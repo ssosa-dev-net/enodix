@@ -8,9 +8,10 @@ app can make and why, and what the app does not protect you from.
 
 Everything here was checked against the source code of the version it
 ships with. The paths are those of Windows unless a Linux path is given.
-`<data folder>` is `%APPDATA%\dev.enodix.app` and `<local folder>` is
-`%LOCALAPPDATA%\dev.enodix.app`; on Linux both are
-`~/.local/share/dev.enodix.app`.
+`<data folder>` is `%APPDATA%\dev.enodix` and `<local folder>` is
+`%LOCALAPPDATA%\dev.enodix`; on Linux both are
+`~/.local/share/dev.enodix`. Up to 0.8.1 they were named `dev.enodix.app`;
+see [The move from the former name](#the-move-from-the-former-name).
 
 ## In short
 
@@ -59,8 +60,8 @@ copy of the key.
 ### Windows Credential Manager (the default)
 
 Each profile is one generic credential named
-`dev.enodix.app:<workspace id>:<profile name in lower case>`, and each
-named secret one named `dev.enodix.app.secret:<workspace id>:<secret name in
+`dev.enodix:<workspace id>:<profile name in lower case>`, and each
+named secret one named `dev.enodix.secret:<workspace id>:<secret name in
 lower case>`. The credential's secret is the profile (or the secret) as
 JSON, passwords included. You can see the entries under **Control Panel,
 Credential Manager, Windows Credentials**.
@@ -79,9 +80,41 @@ reported saved. Another program writing Credential Manager at the same
 moment can still undo a change a moment later, and the app cannot see
 or prevent that.
 
-`enodix-cli clear-keychain` removes every entry named `dev.enodix.app:*` or
-`dev.enodix.app.secret:*`; the uninstaller runs it when you tick its data
-box.
+`enodix-cli clear-keychain` removes every entry named `dev.enodix:*` or
+`dev.enodix.secret:*`, and those of the former name, `dev.enodix.app:*`
+or `dev.enodix.app.secret:*`; the uninstaller runs it when you tick its
+data box.
+
+### The move from the former name
+
+Up to 0.8.1 the app's identifier was `dev.enodix.app`, and its data
+folders and Credential Manager entries were named after it. The first
+start of a later version moves them to `dev.enodix`, before anything
+reads them and before the window opens:
+
+1. Each saved login is written under the new name and read back; the old
+   entries stay for now.
+2. Each file and folder of the two data folders (the vault, known host
+   keys, preferences, the workspace list, logs, job results, config
+   backups, the Python environment) is renamed into the new folder beside
+   it. A rename is done whole or not at all; nothing is copied, so the
+   vault and keys never exist twice on disk.
+3. Once the old folders hold nothing, the old Credential Manager entries
+   whose copy reads the same are deleted, and each old folder is replaced
+   by a short text file of the same name that says where the data went.
+   An older version started afterwards cannot make its folder there, so
+   it does not begin again with no logins and no trusted host keys.
+
+A marker file in the new local folder says a move is under way: a start
+that is cut short (a crash, a power cut) is finished by the next one. A
+move that fails before step 3 (a file held open by another program) is
+undone, the app uses the old name for that start and says so, and the next
+start tries again. While an older version runs, nothing moves. A login
+under the old name that the app cannot read as its own, or whose new name
+already holds something else, is left where it is and named in a notice.
+On Linux the folder's permissions (0700) and the vault's (0600) are kept:
+a rename does not change them. `enodix-cli` never moves anything: until
+the app has moved the data, it reads it under the old name.
 
 ### The vault (if you turn it on)
 
@@ -136,7 +169,7 @@ or off.
 The app has no Linux keychain support yet: the vault is the only store, so
 it must be turned on before any profile can be saved. The vault and its
 lock file are made readable by you alone (mode 0600) and the data folder
-`~/.local/share/dev.enodix.app` yours alone (0700); a vault made by an
+`~/.local/share/dev.enodix` yours alone (0700); a vault made by an
 earlier version is tightened so when it is unlocked. Linux is a supported
 platform; see `docs/guide/linux.md` for what that rests on.
 

@@ -25,7 +25,7 @@
 // (with telnet), a release server for the update check, and tauri-driver.
 // It starts an ssh-agent of its own holding the test key. The app gets a
 // temporary data folder (ENODIX_DATA_DIR) and temporary XDG folders, so
-// the user's ~/.local/share/dev.enodix.app is never touched. The
+// the user's ~/.local/share/dev.enodix is never touched. The
 // desktop's openers are replaced on the app's PATH by scripts that record
 // what they were asked to open (see `fakeOpener`). Copy and paste use the
 // session's clipboard (under WSLg, Windows' clipboard). Pictures of the

@@ -319,6 +319,19 @@ function nsisText(text) {
   return text.replaceAll("$", "$$$$");
 }
 
+/** The app's former identifier, as the core defines it (#185). */
+function formerIdentifier() {
+  const source = readFileSync(
+    join(ROOT, "crates", "core", "src", "data_folders", "former_name.rs"),
+    "utf8",
+  );
+  const found = source.match(/pub const FORMER_IDENTIFIER: &str = "([^"]+)";/);
+  if (!found) fail("the core defines no FORMER_IDENTIFIER");
+  if (found[1] === tauriConfig.identifier)
+    fail("the former identifier is the current one");
+  return found[1];
+}
+
 /** Writes the installer hooks Tauri is given: enodix's values, then
  * src-tauri/installer/hooks.nsh (which explains them); returns the path. */
 function writeInstallerHooks() {
@@ -331,6 +344,9 @@ function writeInstallerHooks() {
     ENODIX_OLD_VENDOR: tauriConfig.identifier.split(".")[1],
     ENODIX_CLI: CLI_EXE,
     ENODIX_WHEEL: wheel,
+    // The identifier up to 0.8.1 (#185): the uninstaller removes what is
+    // left under it too.
+    ENODIX_FORMER_IDENTIFIER: formerIdentifier(),
   };
   const file = join(ROOT, "target", "installer-hooks.nsh");
   const lines = Object.entries(defines).map(

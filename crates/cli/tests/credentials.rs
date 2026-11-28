@@ -779,3 +779,121 @@ fn files(folder: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     found.sort();
     found
 }
+
+/// `clear-keychain` removes the entries under the app's identifier and
+/// under its former one (#185; here this test's own two prefixes, the
+/// former the current with `.app`), and nothing under another prefix.
+#[cfg(windows)]
+#[test]
+fn clear_keychain_removes_the_saved_logins_under_both_names() {
+    use enodix_core::credentials::KeychainStore;
+
+    struct Cleanup(KeychainStore);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = self.0.remove_all();
+        }
+    }
+
+    keychain_support::sweep_leftovers();
+    let setup = Setup::new();
+    let former_prefix = format!("{}.app", setup.keychain_prefix);
+    let current = Cleanup(KeychainStore::new(setup.keychain_prefix.clone()));
+    let former = Cleanup(KeychainStore::new(former_prefix.clone()));
+    let other = Cleanup(KeychainStore::new(format!("{}x", setup.keychain_prefix)));
+    fill(&current.0);
+    fill(&former.0);
+    fill(&other.0);
+    let run = |args: &[&str]| {
+        let mut command = setup.command(args);
+        command.env("ENODIX_FORMER_KEYCHAIN_PREFIX", &former_prefix);
+        without_terminal(&mut command);
+        command.output().expect("the binary starts")
+    };
+
+    refused(
+        &run(&["clear-keychain"]),
+        "this would remove 6 credential profiles and 2 named secrets from the keychain",
+    );
+    assert_eq!(former.0.contents().unwrap().sorted(), contents().sorted());
+
+    let output = run(&["clear-keychain", "--yes"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "removed 6 credential profiles and 2 named secrets from the keychain\n"
+    );
+    assert!(current.0.contents().unwrap().is_empty());
+    assert!(former.0.contents().unwrap().is_empty());
+    assert_eq!(other.0.contents().unwrap().sorted(), contents().sorted());
+}
+
+/// Without `ENODIX_DATA_DIR` the binary finds the data as the app does,
+/// under the system's per-user folders (here a temporary folder given as
+/// them): under the former identifier (#185) while the app has not moved
+/// it yet, under the current one once it has. Seen through the vault each
+/// holds: found, it is refused for want of a terminal; not found, the
+/// binary looks elsewhere.
+#[test]
+fn the_data_is_found_under_the_former_name_until_it_moves() {
+    use enodix_core::data_folders::{take_over, NameFolders, Takeover, FORMER_IDENTIFIER};
+
+    let setup = Setup::new();
+    let system = setup.data.parent().unwrap().join("system");
+    let (roaming, local) = (system.join("Roaming"), system.join("Local"));
+    let identifier = identifier();
+    let former = NameFolders::named(&roaming, &local, FORMER_IDENTIFIER);
+    let current = NameFolders::named(&roaming, &local, &identifier);
+    let run = || {
+        let mut command = Command::new(BINARY);
+        command
+            .args(["credentials", setup.ws(), "site/r1.yaml"])
+            .env_remove("ENODIX_DATA_DIR")
+            .env("ENODIX_KEYCHAIN_PREFIX", &setup.keychain_prefix)
+            .env("APPDATA", &roaming)
+            .env("LOCALAPPDATA", &local)
+            .env("XDG_DATA_HOME", &roaming);
+        without_terminal(&mut command);
+        command.output().expect("the binary starts")
+    };
+    // On one folder per name (Linux), the local folder is the settings one.
+    let (former, current) = if cfg!(windows) {
+        (former, current)
+    } else {
+        (
+            NameFolders::named(&roaming, &roaming, FORMER_IDENTIFIER),
+            NameFolders::named(&roaming, &roaming, &identifier),
+        )
+    };
+    fs::create_dir_all(&former.settings).unwrap();
+    drop(Vault::create_with(&vault_file(&former.settings), PASSWORD, cheap(), contents()).unwrap());
+    refused(&run(), "no terminal to ask for its master password on");
+
+    let taken = take_over(Takeover {
+        former: former.clone(),
+        current: current.clone(),
+        keychains: None,
+        product: "enodix",
+        version: "test",
+        watch: &mut |_| {},
+    });
+    assert!(taken.moved, "{:?}", taken.notices);
+    drop(taken);
+    assert!(Vault::exists(&vault_file(&current.settings)));
+    refused(&run(), "no terminal to ask for its master password on");
+
+    fs::remove_file(vault_file(&current.settings)).unwrap();
+    let output = run();
+    assert!(
+        !stderr(&output).contains("master password"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// The app's identifier, as the binary's build reads it.
+fn identifier() -> String {
+    let config: Value = serde_json::from_str(include_str!("../../../src-tauri/tauri.conf.json"))
+        .expect("tauri.conf.json is JSON");
+    config["identifier"].as_str().unwrap().to_owned()
+}

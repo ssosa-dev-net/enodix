@@ -354,9 +354,9 @@ pty` could not be opened; `tests/serial_pty.rs`, Unix: bytes both ways,
   Cinnamon, KDE's GTK settings), a style named otherwise (`Nordic`, ...).
 - The data folders (#128, 0.5.0; `crates/core/src/data_folders.rs`). On
   Windows the app has a settings folder (`app_data_dir`, roaming
-  `%APPDATA%\dev.enodix.app`: preferences, `state.yaml`, the vault and
+  `%APPDATA%\dev.enodix`: preferences, `state.yaml`, the vault and
   its lock, `known_hosts`, `python.yaml`, the agent's endpoint) and a
-  local one (`app_local_data_dir`, `%LOCALAPPDATA%\dev.enodix.app`:
+  local one (`app_local_data_dir`, `%LOCALAPPDATA%\dev.enodix`:
   `logs` (always was), `configs`, `jobs`, `python`, WebView2's
   `EBWebView`). Elsewhere, and with `ENODIX_DATA_DIR`, one folder
   (`DataFolders::in_one`): Linux and macOS do not change. Shell `setup`:
@@ -431,6 +431,92 @@ pty` could not be opened; `tests/serial_pty.rs`, Unix: bytes both ways,
   after the copy; a 0.4 copy running beside a starting 0.5 holds no lock
   and may write to the old place after the move (the installer closes
   running copies; portable copies side by side do not).
+- The identifier renamed (#185): `dev.enodix.app` (up to 0.8.1) →
+  `dev.enodix` (`tauri.conf.json`, the one place it is spelt; the shell
+  hands it to the core as the `KeychainStore` prefix and the folders it
+  names; `enodix-cli`'s `build.rs` reads it as `ENODIX_IDENTIFIER`). The
+  former one is `data_folders::FORMER_IDENTIFIER`
+  (`crates/core/src/data_folders/former_name.rs`); `scripts/release.mjs`
+  and `scripts/sandbox-installer.ps1` read it from that file by a regex
+  (and fail if absent), the installer gets it as
+  `ENODIX_FORMER_IDENTIFIER`. Shell `setup` without `ENODIX_DATA_DIR`:
+  `data_folders::take_over(Takeover { former, current, keychains, product,
+  version, watch })` first (the former folders are the current ones'
+  siblings, `beside`), then `settle` on the folders of the name in use;
+  `TakenOver { in_use, moved, notices }` (its notices go first in
+  `DataMove`'s, `what` = `FOLDERS` or `KEYCHAIN`); the keychain prefix
+  follows `in_use`, logs are `<former local>\logs` when the former name is
+  used. Keychains only when `ENODIX_CREDENTIAL_STORE` is unset and
+  `KeychainStore::is_supported()`. The move: lock = `.data-moving.lock` of
+  the **current** local folder (made first, blocking); marker `MARKER`
+  (`.identifier-moving`, synced) in the current local folder. No marker:
+  former holds no data (`holds_data` ignores the two locks, the marker and
+  `EBWebView`) and no keychain entries → nothing; the current name holds
+  data or entries → `BothHold`, nothing touched, current used; an older
+  copy running (`alone`: the former local folder's moving and running
+  locks, each `try_lock` for 1 s, then held through the move so an older
+  copy starting meanwhile waits) → `OtherCopyRunning`, the former name
+  used and `TakenOver` holds the current moving lock until it is dropped
+  (after `settle`). Then: marker; `KeychainStore::copy_entries_from`
+  (each former entry, exact-case prefix, written under the new name with
+  the user name decoded from its JSON, read back; same secret already =
+  `already`, another secret = `kept`, not the app's JSON = `unreadable`;
+  former untouched); each entry of each former folder renamed into the
+  current one (current made first with the former's permissions; locks
+  skipped; a current `EBWebView` from a former-name start removed first,
+  any other name in the way = failure). Failure before the commit →
+  `undo`: every entry of the current folders (but locks, marker) renamed
+  back, `remove_copies_of` (only current entries equal to the former's),
+  marker removed, `NotMoved`, former name used; if the undo fails too the
+  marker stays and the current name is used (the next start goes on
+  forward). A start that finds the marker skips the checks and goes
+  forward. **Commit** = all former entries moved (`Committed`); then the
+  Python choice pointed at the moved interpreter (prefix of the former
+  folder replaced), `remove_copied_from` (former entries whose copy reads
+  the same), each former folder: lock files deleted, `remove_dir`, a note
+  `stub_text(product, version, current)` written as `<folder>.note`,
+  synced, renamed to the folder's name (`LeftNote`); marker removed only
+  when all of that worked, else `LeftBehind` and the next start retries.
+  An older version then fails its `create_dir_all` on the note: it cannot
+  start a fresh empty folder (what it shows then is up to that version:
+  not observed). `name_in_use(former, current)` (looking only):
+  `Former` while the former holds data, the current none and no marker:
+  `enodix-cli`'s `data_folder()` and keychain prefix follow it (Windows:
+  `APPDATA`/`LOCALAPPDATA`, elsewhere `XDG_DATA_HOME` or
+  `~/.local/share`). `clear-keychain` counts and removes under both
+  prefixes; with `ENODIX_KEYCHAIN_PREFIX` the former is
+  `ENODIX_FORMER_KEYCHAIN_PREFIX` if set, else none (the uninstaller
+  clears both variables). The uninstaller's `NSIS_HOOK_POSTUNINSTALL`,
+  data box ticked and not an update: `Delete` and `RMDir /r` of
+  `$APPDATA\${ENODIX_FORMER_IDENTIFIER}` and the local one. Tauri's NSIS
+  template uses `BUNDLEID` only for those two data folders and a
+  deep-link protocol (read in the CLI's binary), so the upgrade itself
+  (registry keys under the publisher and product) is not affected. Tests:
+  `tests/data_folders.rs` (`Names`, helper role `take over`):
+  `the_data_under_the_former_name_moves_to_the_current_one`,
+  `an_older_copy_started_afterwards_cannot_begin_an_empty_folder`,
+  `nothing_under_the_former_name_changes_nothing`,
+  `one_folder_per_name_moves_with_its_permissions` (0700 and 0600 on
+  Unix), `a_rename_cut_short_anywhere_is_finished_at_the_next_start` (a
+  helper killed at five steps), `an_older_copy_running_keeps_the_data_where_it_is`,
+  `a_file_that_cannot_move_undoes_the_move` (a file held without sharing
+  on Windows, a read-only folder on Unix), `both_names_holding_data_are_left_alone`,
+  `the_name_in_use_follows_the_move`,
+  `saved_logins_cut_short_anywhere_are_moved_at_the_next_start` (Windows,
+  test prefixes `enodix-test-<hex>` and `<that>.app`); `tests/keychain.rs`:
+  copy, read back, remove, kept, undo, `take_over` with logins and with
+  logins alone; `crates/cli/tests/credentials.rs`:
+  `clear_keychain_removes_the_saved_logins_under_both_names`,
+  `the_data_is_found_under_the_former_name_until_it_moves` (system folders
+  played by `APPDATA`, `LOCALAPPDATA`, `XDG_DATA_HOME` set to a temporary
+  folder). `sandbox-installer.ps1` 1b seeds the older release's data
+  under the former name and checks it under the new one, the notes in
+  place, and the leftovers of both names after the uninstall. Not
+  verified: the move on a real user's folders, what an older version
+  shows when it meets the note, the WebView2 folder held by a lingering
+  `msedgewebview2.exe` (would fail the rename: undone, retried), a former
+  folder on Linux used by an older copy at the moment of the move (no lock
+  there before this version).
 
 ## The release gate (#76)
 

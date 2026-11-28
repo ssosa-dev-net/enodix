@@ -31,10 +31,14 @@ $tauri = Get-Content (Join-Path $root "src-tauri\tauri.conf.json") -Raw | Conver
 $product = $tauri.productName
 $publisher = $tauri.bundle.publisher
 $identifier = $tauri.identifier
+# The identifier up to 0.8.1 (#185), as the core defines it: what an older
+# release keeps is under it.
+$former = [regex]::Match((Get-Content (Join-Path $root "crates\core\src\data_folders\former_name.rs") -Raw), 'pub const FORMER_IDENTIFIER: &str = "([^"]+)";').Groups[1].Value
+if (-not $former) { throw "the core defines no FORMER_IDENTIFIER" }
 $install = Join-Path $env:LOCALAPPDATA $product
 $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$product"
 $vendorKeys = @("HKCU:\Software\$publisher", "HKCU:\Software\$($identifier.Split('.')[1])") | Select-Object -Unique
-$dataFolders = @((Join-Path $env:APPDATA $identifier), (Join-Path $env:LOCALAPPDATA $identifier))
+$dataFolders = @($identifier, $former | ForEach-Object { (Join-Path $env:APPDATA $_), (Join-Path $env:LOCALAPPDATA $_) })
 $problems = New-Object System.Collections.Generic.List[string]
 
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -169,13 +173,18 @@ function StartAndClose([string]$what, [int]$seconds) {
 }
 
 try {
-  Step "the data of an older version moves at the first start of the new one (#128)"
+  Step "the data of an older version moves at the first start of the new one (#128, #185)"
+  # The older release keeps its data under the former identifier; the new
+  # one moves it under its own (#185), then the three of #128 from the
+  # roaming folder to the local one.
   $roaming = Join-Path $env:APPDATA $identifier
   $local = Join-Path $env:LOCALAPPDATA $identifier
+  $formerRoaming = Join-Path $env:APPDATA $former
+  $formerLocal = Join-Path $env:LOCALAPPDATA $former
   Run $Old "/S" "install the older release silently"
   StartAndClose "the older release" 5
-  $settingsBefore = @(Get-ChildItem $roaming -Force -ErrorAction SilentlyContinue | ForEach-Object Name)
-  Write-Output "the older release left in ${roaming}: $($settingsBefore -join ', ')"
+  $settingsBefore = @(Get-ChildItem $formerRoaming -Force -ErrorAction SilentlyContinue | ForEach-Object Name)
+  Write-Output "the older release left in ${formerRoaming}: $($settingsBefore -join ', ')"
 
   # What a version up to 0.4.1 kept there, made up: nested folders, a name
   # with a space and one outside ASCII, an empty file, a file of 3 MiB.
@@ -192,21 +201,22 @@ try {
     "python\Lib\site-packages\marker.txt"           = "moved with the rest`n"
   }
   foreach ($path in $seed.Keys) {
-    $file = Join-Path $roaming $path
+    $file = Join-Path $formerRoaming $path
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $file) | Out-Null
     [System.IO.File]::WriteAllText($file, $seed[$path], (New-Object System.Text.UTF8Encoding($false)))
   }
-  $big = Join-Path $roaming "jobs\ws-1\2026-11-03_09-00-00\output\big.txt"
+  $big = Join-Path $formerRoaming "jobs\ws-1\2026-11-03_09-00-00\output\big.txt"
   $bytes = New-Object byte[] (3 * 1024 * 1024)
   (New-Object System.Random 128).NextBytes($bytes)
   [System.IO.File]::WriteAllBytes($big, $bytes)
 
   # And one thing that stays in the roaming folder: a trusted host key.
+  $formerKept = Join-Path $formerRoaming "known_hosts"
   $kept = Join-Path $roaming "known_hosts"
-  [System.IO.File]::WriteAllText($kept, "[192.0.2.10]:22 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDkjyJ0Q7mqyl3W7Xk9oQqk0dA4mS8pV0mJbq0dY3x7N`n", (New-Object System.Text.UTF8Encoding($false)))
-  $keptHash = (Get-FileHash $kept -Algorithm SHA256).Hash
+  [System.IO.File]::WriteAllText($formerKept, "[192.0.2.10]:22 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDkjyJ0Q7mqyl3W7Xk9oQqk0dA4mS8pV0mJbq0dY3x7N`n", (New-Object System.Text.UTF8Encoding($false)))
+  $keptHash = (Get-FileHash $formerKept -Algorithm SHA256).Hash
   $before = @{}
-  foreach ($name in $moved) { $before[$name] = Tree (Join-Path $roaming $name) }
+  foreach ($name in $moved) { $before[$name] = Tree (Join-Path $formerRoaming $name) }
   Write-Output "put in the roaming folder: $(($moved | ForEach-Object { "$_ ($($before[$_].Count) files)" }) -join ', ')"
 
   Run $New "/S" "install the new release over it silently"
@@ -223,10 +233,17 @@ try {
       Write-Output "$name moved whole to ${local}: $($now.Count) files, the same bytes, none left in $roaming"
     }
   }
-  if (-not (Test-Path $kept)) { Problem "known_hosts is gone from $roaming after the first start" }
+  # In place of each former folder, the note that says where the data went.
+  foreach ($folder in $formerRoaming, $formerLocal) {
+    if (Test-Path $folder -PathType Leaf) { Write-Output "$folder is the note: $((Get-Content $folder -Raw) -replace '\s+', ' ')" }
+    elseif (Test-Path $folder) { Problem "$folder is still a folder after the first start: $((Get-ChildItem $folder -Force | ForEach-Object Name) -join ', ')" }
+    else { Problem "$folder is gone, and no note stands in its place" }
+  }
+  if (-not (Test-Path $kept)) { Problem "known_hosts is not in $roaming after the first start" }
   elseif ((Get-FileHash $kept -Algorithm SHA256).Hash -ne $keptHash) { Problem "known_hosts in $roaming changed at the first start" }
   else { Write-Output "known_hosts stayed in $roaming, unchanged" }
   $settingsAfter = @(Get-ChildItem $roaming -Force -ErrorAction SilentlyContinue | ForEach-Object Name)
+  # What the older release kept in its roaming folder is in the new one.
   $lost = @($settingsBefore | Where-Object { $_ -notin $moved -and $_ -notin $settingsAfter })
   if ($lost.Count) { Problem "gone from $roaming after the first start: $($lost -join ', ')" }
   Write-Output "in $roaming now: $($settingsAfter -join ', ')"

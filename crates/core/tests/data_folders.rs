@@ -18,9 +18,11 @@ use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 use enodix_core::configs::ConfigStore;
+use enodix_core::credentials::KeychainStore;
 use enodix_core::data_folders::{
-    remove_left_environment, settle, settle_with, DataFolders, NoticeKind, SettleOptions, Step,
-    CONFIGS, JOBS, MOVED, MOVING_LOCK, PYTHON, RUNNING_LOCK,
+    name_in_use, remove_left_environment, settle, settle_with, stub_text, take_over, DataFolders,
+    NameFolders, NameInUse, NameStep, NoticeKind, SettleOptions, Step, TakenOver, Takeover,
+    CONFIGS, FOLDERS, JOBS, MARKER, MOVED, MOVING_LOCK, PYTHON, RUNNING_LOCK,
 };
 use enodix_core::job::results::RunStore;
 use enodix_core::python::{environment_interpreter, PythonChoice, Setup};
@@ -49,8 +51,10 @@ const RUN: &str = "2026-01-02_10-00-00";
 #[test]
 fn helper() {
     processes::play();
-    if processes::role().as_deref() == Some(SETTLE) {
-        play_settle();
+    match processes::role().as_deref() {
+        Some(SETTLE) => play_settle(),
+        Some(TAKE_OVER) => play_take_over(),
+        _ => {}
     }
 }
 
@@ -109,8 +113,8 @@ struct Folders {
 impl Folders {
     fn new() -> Self {
         let temp = TempDir::new().unwrap();
-        let settings = temp.path().join("Roaming").join("dev.enodix.app");
-        let local = temp.path().join("Local").join("dev.enodix.app");
+        let settings = temp.path().join("Roaming").join("dev.enodix");
+        let local = temp.path().join("Local").join("dev.enodix");
         fs::create_dir_all(&settings).unwrap();
         fs::create_dir_all(local.join("logs")).unwrap();
         fs::write(local.join("logs").join("session.log"), "a session\n").unwrap();
@@ -831,5 +835,593 @@ fn a_moved_python_environment_still_works() {
         }
         let now = status(Some(&choice), &expected, None);
         assert!(now.ready(), "copy: {copy}: {now:?}");
+    }
+}
+
+// The app's identifier renamed (#185): what is under the former name moves
+// to the current one, whole, and an older copy started afterwards cannot
+// begin again with nothing.
+
+/// The role of a helper that takes over the names the variables give.
+const TAKE_OVER: &str = "take over";
+const FORMER_SETTINGS_VARIABLE: &str = "ENODIX_TEST_FORMER_SETTINGS";
+const FORMER_LOCAL_VARIABLE: &str = "ENODIX_TEST_FORMER_LOCAL";
+/// The keychain prefixes the helper moves between (Windows), if any.
+const FORMER_PREFIX_VARIABLE: &str = "ENODIX_TEST_FORMER_PREFIX";
+const CURRENT_PREFIX_VARIABLE: &str = "ENODIX_TEST_CURRENT_PREFIX";
+const TAKEN_OVER: &str = "taken over";
+
+fn said_name_step(step: &NameStep) -> String {
+    match step {
+        NameStep::Started => "started".into(),
+        NameStep::CopiedEntries => "copied entries".into(),
+        NameStep::Moved { folder, entry } => format!("moved {folder} {entry}"),
+        NameStep::Committed => "committed".into(),
+        NameStep::RemovedEntries => "removed entries".into(),
+        NameStep::LeftNote => "left note".into(),
+    }
+}
+
+fn play_take_over() -> ! {
+    let folder = |name| PathBuf::from(std::env::var_os(name).expect("the helper is told"));
+    let names = Names {
+        _temp: None,
+        former: NameFolders {
+            settings: folder(FORMER_SETTINGS_VARIABLE),
+            local: folder(FORMER_LOCAL_VARIABLE),
+        },
+        current: NameFolders {
+            settings: folder(SETTINGS_VARIABLE),
+            local: folder(LOCAL_VARIABLE),
+        },
+    };
+    let keychains = std::env::var(FORMER_PREFIX_VARIABLE).ok().map(|former| {
+        (
+            KeychainStore::new(former),
+            KeychainStore::new(std::env::var(CURRENT_PREFIX_VARIABLE).unwrap()),
+        )
+    });
+    let stop = std::env::var(STOP_VARIABLE).ok();
+    let taken = names.take_over_with(keychains, &mut |step| {
+        if stop.as_deref() == Some(said_name_step(step).as_str()) {
+            println!("{STOPPED}");
+            std::thread::sleep(Duration::from_secs(60));
+            std::process::exit(0);
+        }
+    });
+    println!("{TAKEN_OVER} {:?}", taken.in_use);
+    std::process::exit(0)
+}
+
+/// The two names' folders in a temporary folder of the test's own, laid
+/// out as Windows has them (a roaming settings folder and a local one); the
+/// former ones hold what a 0.11 left.
+struct Names {
+    _temp: Option<TempDir>,
+    former: NameFolders,
+    current: NameFolders,
+}
+
+const PRODUCT: &str = "enodix";
+const VERSION: &str = "0.9.0";
+
+impl Names {
+    fn new() -> Self {
+        let temp = TempDir::new().unwrap();
+        let roaming = temp.path().join("Roaming");
+        let local = temp.path().join("Local");
+        Self {
+            former: NameFolders::named(&roaming, &local, "dev.enodix.app"),
+            current: NameFolders::named(&roaming, &local, "dev.enodix"),
+            _temp: Some(temp),
+        }
+    }
+
+    /// One folder per name, as on Linux.
+    fn in_one() -> Self {
+        let temp = TempDir::new().unwrap();
+        let share = temp.path().join("share");
+        Self {
+            former: NameFolders::named(&share, &share, "dev.enodix.app"),
+            current: NameFolders::named(&share, &share, "dev.enodix"),
+            _temp: Some(temp),
+        }
+    }
+
+    /// What a 0.11 keeps: preferences, state, the vault, host keys and the
+    /// Python choice in the settings folder; logs, config backups, a kept
+    /// run, the Python environment and WebView2's cache in the local one.
+    fn with_former_data(self) -> Self {
+        let (settings, local) = (&self.former.settings, &self.former.local);
+        fs::create_dir_all(settings).unwrap();
+        for (name, text) in [
+            ("preferences.yaml", "theme: dark\n"),
+            ("state.yaml", "workspaces: []\n"),
+            ("known_hosts", "192.0.2.1 ssh-ed25519 AAAA\n"),
+            ("credentials.vault", "sealed\n"),
+        ] {
+            fs::write(settings.join(name), text).unwrap();
+        }
+        for (path, text) in [
+            ("logs/session.log", "a session\n"),
+            (
+                "configs/a1b2c3/Site/r1/2026-01-01_10-00-00.txt",
+                "hostname r1\n",
+            ),
+            (
+                "jobs/a1b2c3/2026-01-02_10-00-00/output/r1.txt",
+                "r1# show version\n",
+            ),
+            ("python/pyvenv.cfg", "home = C:\\Python\n"),
+            ("EBWebView/Default/Cache", "cache"),
+        ] {
+            let file = local.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+        let interpreter = environment_interpreter(&local.join(PYTHON));
+        fs::create_dir_all(interpreter.parent().unwrap()).unwrap();
+        fs::write(&interpreter, "interpreter").unwrap();
+        // The locks a 0.11 leaves in its local folder.
+        fs::write(local.join(MOVING_LOCK), "").unwrap();
+        fs::write(local.join(RUNNING_LOCK), "").unwrap();
+        PythonChoice {
+            interpreter,
+            setup: Setup::Managed,
+        }
+        .save(settings)
+        .unwrap();
+        self
+    }
+
+    fn take_over_with(
+        &self,
+        keychains: Option<(KeychainStore, KeychainStore)>,
+        watch: &mut dyn FnMut(&NameStep),
+    ) -> TakenOver {
+        take_over(Takeover {
+            former: self.former.clone(),
+            current: self.current.clone(),
+            keychains,
+            product: PRODUCT,
+            version: VERSION,
+            watch,
+        })
+    }
+
+    fn take_over(&self) -> TakenOver {
+        self.take_over_with(None, &mut |_| {})
+    }
+
+    /// Both names' trees: the former settings and local folders, then the
+    /// current ones.
+    fn trees(&self) -> [BTreeMap<String, Vec<u8>>; 4] {
+        [
+            tree(&self.former.settings),
+            tree(&self.former.local),
+            tree(&self.current.settings),
+            tree(&self.current.local),
+        ]
+    }
+
+    /// This test binary as a helper taking over these names, stopping at
+    /// the step `stop`.
+    fn helper(&self, stop: &str, prefixes: Option<(&str, &str)>) -> Child {
+        let pids = self.current.local.parent().unwrap().join("pids");
+        fs::create_dir_all(&pids).unwrap();
+        let mut command = processes::helper(TAKE_OVER, &pids);
+        command
+            .env(FORMER_SETTINGS_VARIABLE, &self.former.settings)
+            .env(FORMER_LOCAL_VARIABLE, &self.former.local)
+            .env(SETTINGS_VARIABLE, &self.current.settings)
+            .env(LOCAL_VARIABLE, &self.current.local)
+            .env(STOP_VARIABLE, stop)
+            .stdout(Stdio::piped())
+            .stdin(Stdio::null());
+        if let Some((former, current)) = prefixes {
+            command
+                .env(FORMER_PREFIX_VARIABLE, former)
+                .env(CURRENT_PREFIX_VARIABLE, current);
+        }
+        command.spawn().unwrap()
+    }
+
+    /// The move is complete: everything the former folders held is in the
+    /// current ones as it was (`expected`, from [`expected_after`]),
+    /// WebView2's cache included; each former folder is the note; no marker
+    /// is left; the Python choice names the moved interpreter.
+    fn check_moved(&self, expected: &[BTreeMap<String, Vec<u8>>; 4]) {
+        let [_, _, settings, local] = self.trees();
+        if self.current.settings == self.current.local {
+            // One tree, read twice: the settings one has the choice pointed.
+            let mut both = expected[1].clone();
+            both.extend(expected[0].clone());
+            assert_eq!(settings, both, "the folder");
+        } else {
+            assert_eq!(settings, expected[0], "the settings folder");
+            assert_eq!(local, expected[1], "the local folder");
+        }
+        for folder in [&self.former.settings, &self.former.local] {
+            let note = fs::read_to_string(folder)
+                .unwrap_or_else(|error| panic!("{} is no note: {error}", folder.display()));
+            assert_eq!(note, stub_text(PRODUCT, VERSION, &self.current));
+        }
+        assert!(!self.current.local.join(MARKER).exists());
+        let choice = PythonChoice::load(&self.current.settings).unwrap();
+        assert_eq!(
+            choice.interpreter,
+            environment_interpreter(&self.current.local.join(PYTHON))
+        );
+        assert_eq!(choice.setup, Setup::Managed);
+        let note = stub_text(PRODUCT, VERSION, &self.current);
+        assert!(
+            note.contains(&self.current.settings.display().to_string())
+                && note.contains(&self.current.local.display().to_string()),
+            "{note}"
+        );
+    }
+}
+
+/// The former trees as the current folders hold them once moved: the same
+/// files, but the Python choice pointed at the moved interpreter (the only
+/// file that changes).
+fn expected_after(names: &Names) -> [BTreeMap<String, Vec<u8>>; 4] {
+    let mut expected = names.trees();
+    let choice = PythonChoice::load(&names.former.settings).unwrap();
+    let inside = choice
+        .interpreter
+        .strip_prefix(&names.former.local)
+        .unwrap()
+        .to_path_buf();
+    let scratch = TempDir::new().unwrap();
+    PythonChoice {
+        interpreter: names.current.local.join(inside),
+        ..choice
+    }
+    .save(scratch.path())
+    .unwrap();
+    expected[0].extend(tree(scratch.path()));
+    expected
+}
+
+#[test]
+fn the_data_under_the_former_name_moves_to_the_current_one() {
+    let names = Names::new().with_former_data();
+    let expected = expected_after(&names);
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current);
+    assert!(taken.moved);
+    assert!(taken.notices.is_empty(), "{:?}", taken.notices);
+    names.check_moved(&expected);
+    drop(taken);
+
+    // The next start finds nothing to move and changes nothing.
+    let again = names.take_over();
+    assert_eq!(again.in_use, NameInUse::Current);
+    assert!(!again.moved);
+    assert!(again.notices.is_empty(), "{:?}", again.notices);
+    names.check_moved(&expected);
+    drop(again);
+    // The stores find the moved data where the next step puts them.
+    let settled = settle(&names.current.settings, &names.current.local);
+    assert!(settled.notices.is_empty(), "{:?}", settled.notices);
+    assert_eq!(settled.folders.configs, names.current.local.join(CONFIGS));
+    assert_eq!(
+        name_in_use(&names.former, &names.current),
+        NameInUse::Current
+    );
+}
+
+/// An older version started after the move asks for its folder as ever
+/// (`create_dir_all`, Tauri's and the app's): the note stands there, so it
+/// cannot make an empty one and begin again with nothing; the note says
+/// where the data went and which version to use.
+#[test]
+fn an_older_copy_started_afterwards_cannot_begin_an_empty_folder() {
+    let names = Names::new().with_former_data();
+    drop(names.take_over());
+    for folder in [&names.former.settings, &names.former.local] {
+        assert!(fs::create_dir_all(folder).is_err(), "{}", folder.display());
+        assert!(fs::create_dir_all(folder.join("logs")).is_err());
+        let note = fs::read_to_string(folder).unwrap();
+        assert!(note.contains(VERSION) && note.contains(PRODUCT), "{note}");
+    }
+}
+
+/// With nothing under the former name (a new user), nothing changes,
+/// nothing is said and no note is left.
+#[test]
+fn nothing_under_the_former_name_changes_nothing() {
+    let names = Names::new();
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current);
+    assert!(!taken.moved && taken.notices.is_empty());
+    assert!(!names.former.settings.exists() && !names.former.local.exists());
+}
+
+/// One folder per name (Linux): it moves the same way, and its
+/// permissions and its files' stay: the folder the user's alone, the vault
+/// readable by the user alone.
+#[test]
+fn one_folder_per_name_moves_with_its_permissions() {
+    let names = Names::in_one().with_former_data();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&names.former.settings, fs::Permissions::from_mode(0o700)).unwrap();
+        let vault = names.former.settings.join("credentials.vault");
+        fs::set_permissions(vault, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let expected = expected_after(&names);
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current);
+    assert!(taken.notices.is_empty(), "{:?}", taken.notices);
+    names.check_moved(&expected);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&names.current.settings), 0o700);
+        assert_eq!(
+            mode(&names.current.settings.join("credentials.vault")),
+            0o600
+        );
+    }
+}
+
+/// Every file of both names' folders, wherever it is (relative path →
+/// bytes), the Python choice and the marker left out.
+fn every_file(trees: &[BTreeMap<String, Vec<u8>>; 4]) -> BTreeMap<String, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    for tree in trees {
+        for (path, bytes) in tree {
+            if !path.ends_with('/') && path != "python.yaml" && path != MARKER {
+                files.insert(path.clone(), bytes.clone());
+            }
+        }
+    }
+    files
+}
+
+/// A move cut short at any step (the process killed) leaves every file
+/// whole in one of the two places, and the next start finishes it.
+#[test]
+fn a_rename_cut_short_anywhere_is_finished_at_the_next_start() {
+    for stop in [
+        "started",
+        "moved settings known_hosts",
+        "moved local configs",
+        "committed",
+        "left note",
+    ] {
+        let names = Names::new().with_former_data();
+        let expected = expected_after(&names);
+        let mut child = names.helper(stop, None);
+        let stopped = line_from(&mut child, STOPPED, Duration::from_secs(60));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(stopped.is_some(), "the helper never reached {stop:?}");
+        assert_eq!(
+            every_file(&names.trees()),
+            every_file(&expected),
+            "{stop}: a file is lost"
+        );
+
+        let taken = names.take_over();
+        assert_eq!(taken.in_use, NameInUse::Current, "{stop}");
+        assert!(taken.notices.is_empty(), "{stop}: {:?}", taken.notices);
+        names.check_moved(&expected);
+    }
+}
+
+/// While a copy of an older version runs on the former folders (it holds
+/// their running lock), nothing moves: this start uses the former name and
+/// says why. Once it has ended, the next start moves the data.
+#[test]
+fn an_older_copy_running_keeps_the_data_where_it_is() {
+    let names = Names::new().with_former_data();
+    let expected = expected_after(&names);
+    let untouched = names.trees();
+    let older = settle(&names.former.settings, &names.former.local);
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Former);
+    let kinds: Vec<_> = taken.notices.iter().map(|n| (n.what, n.kind)).collect();
+    assert_eq!(kinds, [(FOLDERS, NoticeKind::OtherCopyRunning)]);
+    assert_eq!(names.trees()[..2], untouched[..2]);
+    assert!(!names.current.local.join(MARKER).exists());
+    drop(taken);
+    drop(older);
+
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current, "{:?}", taken.notices);
+    names.check_moved(&expected);
+}
+
+/// A file that cannot be moved (held open on Windows; a folder that
+/// refuses elsewhere) stops the move before the commit: what moved goes
+/// back, the start uses the former name and says so, and nothing is lost.
+/// The next start, the file free again, moves everything.
+#[test]
+fn a_file_that_cannot_move_undoes_the_move() {
+    let names = Names::new().with_former_data();
+    let expected = expected_after(&names);
+    let untouched = names.trees();
+    let Some(release) = hold_unmovable(&names.former.local) else {
+        eprintln!("SKIPPED: this user can move anything");
+        return;
+    };
+    let taken = names.take_over();
+    release();
+    assert_eq!(taken.in_use, NameInUse::Former);
+    let kinds: Vec<_> = taken.notices.iter().map(|n| (n.what, n.kind)).collect();
+    assert_eq!(
+        kinds,
+        [(FOLDERS, NoticeKind::NotMoved)],
+        "{:?}",
+        taken.notices
+    );
+    assert_eq!(names.trees()[..2], untouched[..2]);
+    assert!(!names.current.local.join(MARKER).exists());
+    drop(taken);
+
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current, "{:?}", taken.notices);
+    names.check_moved(&expected);
+}
+
+/// Holds the former local folder so that its entries cannot be renamed out
+/// of it: its logs folder's file opened without sharing on Windows (a
+/// folder with an open file in it cannot be renamed); the folder made
+/// read-only elsewhere. `None` where that does not stop a rename.
+fn hold_unmovable(local: &Path) -> Option<Box<dyn FnOnce()>> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(local.join("logs").join("session.log"))
+            .unwrap();
+        Some(Box::new(move || drop(held)))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let before = fs::metadata(local).unwrap().permissions();
+        fs::set_permissions(local, fs::Permissions::from_mode(0o500)).unwrap();
+        let probe = local.join("probe");
+        if fs::write(&probe, "").is_ok() {
+            let _ = fs::remove_file(probe);
+            fs::set_permissions(local, before).unwrap();
+            return None;
+        }
+        let local = local.to_path_buf();
+        Some(Box::new(move || {
+            fs::set_permissions(local, before).unwrap()
+        }))
+    }
+}
+
+/// When both names hold data (an older version run after the move, its
+/// note removed), neither is changed or merged: the current name is used
+/// and the former one reported, at every start.
+#[test]
+fn both_names_holding_data_are_left_alone() {
+    let names = Names::new().with_former_data();
+    fs::create_dir_all(&names.current.settings).unwrap();
+    fs::write(
+        names.current.settings.join("preferences.yaml"),
+        "theme: light\n",
+    )
+    .unwrap();
+    let before = names.trees();
+    for start in 0..2 {
+        let taken = names.take_over();
+        assert_eq!(taken.in_use, NameInUse::Current);
+        let kinds: Vec<_> = taken.notices.iter().map(|n| (n.what, n.kind)).collect();
+        assert_eq!(kinds, [(FOLDERS, NoticeKind::BothHold)], "start {start}");
+        let message = &taken.notices[0].message;
+        assert!(
+            message.contains(&names.former.settings.display().to_string())
+                && message.contains(&names.current.settings.display().to_string()),
+            "{message}"
+        );
+        drop(taken);
+        assert_eq!(names.trees(), before, "start {start}");
+    }
+}
+
+/// `enodix-cli` never moves the data: it reads it under the former name
+/// until the app has moved it, then under the current one.
+#[test]
+fn the_name_in_use_follows_the_move() {
+    let names = Names::new().with_former_data();
+    assert_eq!(
+        name_in_use(&names.former, &names.current),
+        NameInUse::Former
+    );
+    drop(names.take_over());
+    assert_eq!(
+        name_in_use(&names.former, &names.current),
+        NameInUse::Current
+    );
+}
+
+/// The saved logins move with the folders, and a move cut short at any
+/// step, the keychain's included, leaves each login readable under one
+/// name or the other; the next start finishes it, and every login is then
+/// under the current name alone. Test prefixes only (`enodix-test-*`).
+#[cfg(windows)]
+#[test]
+fn saved_logins_cut_short_anywhere_are_moved_at_the_next_start() {
+    use enodix_core::credentials::{
+        CredentialProfile, CredentialStore, ProfileAuth, RemovedEntries, SecretValue,
+    };
+    use support::keychain::{sweep_leftovers, TEST_PREFIX};
+
+    /// Removes everything under both prefixes when dropped.
+    struct Prefixes(KeychainStore, KeychainStore);
+    impl Drop for Prefixes {
+        fn drop(&mut self) {
+            let _ = self.0.remove_all();
+            let _ = self.1.remove_all();
+        }
+    }
+
+    const SCOPE: &str = "ws-185";
+    let profile = CredentialProfile {
+        name: "core".into(),
+        username: "noc".into(),
+        auth: ProfileAuth::Password {
+            password: "pw".into(),
+        },
+        enable_secret: None,
+    };
+    sweep_leftovers();
+    for stop in [
+        "started",
+        "copied entries",
+        "moved settings known_hosts",
+        "committed",
+        "removed entries",
+    ] {
+        let suffix: u64 = rand::random();
+        let current = format!("{TEST_PREFIX}{suffix:016x}");
+        let former = format!("{current}.app");
+        let stores = Prefixes(KeychainStore::new(&former), KeychainStore::new(&current));
+        stores.0.put(SCOPE, &profile).unwrap();
+        stores
+            .0
+            .put_secret(SCOPE, "token", &SecretValue::new("t0ken"))
+            .unwrap();
+        let names = Names::new().with_former_data();
+        let expected = expected_after(&names);
+
+        let mut child = names.helper(stop, Some((&former, &current)));
+        let stopped = line_from(&mut child, STOPPED, Duration::from_secs(60));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(stopped.is_some(), "the helper never reached {stop:?}");
+        for scope_store in [&stores.0, &stores.1] {
+            if let Some(found) = scope_store.get(SCOPE, "core").unwrap() {
+                assert_eq!(found, profile, "{stop}");
+            }
+        }
+        assert!(
+            stores.0.get(SCOPE, "core").unwrap().is_some()
+                || stores.1.get(SCOPE, "core").unwrap().is_some(),
+            "{stop}: the login is under neither name"
+        );
+
+        let taken = names.take_over_with(Some((stores.0.clone(), stores.1.clone())), &mut |_| {});
+        assert_eq!(taken.in_use, NameInUse::Current, "{stop}");
+        assert!(taken.notices.is_empty(), "{stop}: {:?}", taken.notices);
+        names.check_moved(&expected);
+        assert_eq!(stores.1.get(SCOPE, "core").unwrap(), Some(profile.clone()));
+        assert_eq!(
+            stores.1.get_secret(SCOPE, "token").unwrap(),
+            Some(SecretValue::new("t0ken"))
+        );
+        assert_eq!(stores.0.count_all().unwrap(), RemovedEntries::default());
     }
 }

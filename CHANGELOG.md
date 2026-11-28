@@ -7,6 +7,18 @@ in the project's tracker.
 
 ### Changed
 
+- The app's identifier is now `dev.enodix` (it was `dev.enodix.app`, a name
+  macOS reserves for app bundles). The first start of this version moves
+  your data folders and your saved logins in Windows Credential Manager to
+  the new name, before it shows anything: settings, the vault, known host
+  keys, workspaces, logs, job results, config backups and the Python
+  environment. Each login is read back under the new name before the old
+  one is deleted, a move cut short is finished at the next start, one that
+  fails is undone and tried again, and Linux keeps the folder's
+  permissions. Each old folder is replaced with a short note saying where
+  the data went, so an older version started afterwards cannot begin again
+  with no settings. `enodix-cli` finds the data under either name, and
+  `clear-keychain` and the uninstaller remove what is under both [185].
 - The release process has a gate: CI, smoke and lab output on record, 48 hours
   after the last feature merge, a pre-release first. The release workflow now
   checks CI and the wait before building, publishes only pre-releases and no
@@ -17,6 +29,14 @@ in the project's tracker.
   pull request and push to `main`, clipboard steps included, and keeps its
   log and pictures when it fails. A release needs it green
   on the tagged commit, as part of the release gate's CI check [72].
+
+### Security
+
+- Moving to the new identifier never leaves a saved login, the vault or a
+  trusted host key in two places or in none: logins are copied and read
+  back before the old entries go, files are renamed rather than copied,
+  and a move cut short or failed is finished or undone at the next start
+  [185].
 
 ### Fixed
 
