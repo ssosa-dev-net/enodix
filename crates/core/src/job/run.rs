@@ -345,18 +345,20 @@ pub fn start(
             state: HostState::Waiting,
         });
     }
+    let answered = crate::workspace::secret_answer_values(&plan.step);
     let tasks: Vec<_> = plan
         .hosts
         .into_iter()
         .map(|host| {
             let named = (host.id.clone(), host.name.clone());
-            let runner = HostRunner::new(
+            let mut runner = HostRunner::new(
                 manager,
                 events_tx.clone(),
                 &host.id,
                 options.clone(),
                 configs.clone(),
             );
+            runner.answered_secrets.clone_from(&answered);
             (
                 named,
                 tokio::spawn(runner.run(host, room.clone(), cancel.clone())),
@@ -410,6 +412,9 @@ struct HostRunner {
     /// The enable secret once it has been typed, never shown in the
     /// output (a device that echoes it would put it there).
     typed_secret: Option<EnableSecret>,
+    /// The answers to secret-looking variables of a snippet step (#94):
+    /// shown as [`HIDDEN_SECRET`] wherever the device echoes them.
+    answered_secrets: Vec<String>,
     /// The prompt line the device last came back to (trimmed): the one the
     /// next line is typed at. `None` before the first prompt.
     at: Option<String>,
@@ -565,6 +570,7 @@ impl HostRunner {
             text: PlainText::new(),
             backup: None,
             typed_secret: None,
+            answered_secrets: Vec::new(),
             at: None,
             whole_lines: false,
         }
@@ -1192,6 +1198,14 @@ impl HostRunner {
         if let Some(secret) = &self.typed_secret {
             if text.contains(&secret.0) {
                 text = text.replace(&secret.0, HIDDEN_SECRET);
+            }
+        }
+        // Longest first, so a secret that holds another is hidden whole.
+        let mut answered: Vec<&String> = self.answered_secrets.iter().collect();
+        answered.sort_by_key(|answer| std::cmp::Reverse(answer.len()));
+        for answer in answered {
+            if text.contains(answer.as_str()) {
+                text = text.replace(answer.as_str(), HIDDEN_SECRET);
             }
         }
         let Some(text) = self.output.add(text) else {

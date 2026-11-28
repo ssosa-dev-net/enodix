@@ -506,6 +506,21 @@ export function dataNotices(): Promise<DataNotice[]> {
   return invoke<DataNotice[]>("data_notices");
 }
 
+/** What the start's one-time clean-up of kept job runs did (#94). */
+export interface CleanedRuns {
+  runs: number;
+  answers: number;
+  failed: string[];
+}
+
+/**
+ * What the one-time clean-up of kept runs removed (the answers to
+ * secret-looking variables), told once; null when there is nothing to tell.
+ */
+export function runsCleaned(): Promise<CleanedRuns | null> {
+  return invoke<CleanedRuns | null>("runs_cleaned");
+}
+
 /** What kind of folder `path` is; nothing is written. */
 export function folderKind(path: string): Promise<FolderKind> {
   return invoke<FolderKind>("workspace_folder_kind", { path });

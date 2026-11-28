@@ -131,6 +131,22 @@ pub struct RunSkipped {
     pub reason: String,
 }
 
+/// The file in the store's root that says the runs were cleaned of secret
+/// answers (see [`RunStore::clean_secret_answers_once`]).
+const CLEANED_MARKER: &str = ".secret-answers-cleaned";
+
+/// What [`RunStore::clean_secret_answers`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CleanedRuns {
+    /// How many runs had answers removed.
+    pub runs: usize,
+    /// How many answers were removed in all.
+    pub answers: usize,
+    /// The descriptions that could not be cleaned, with why (left as they
+    /// were).
+    pub failed: Vec<String>,
+}
+
 /// A workspace's kept runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RunList {
@@ -352,7 +368,8 @@ impl RunStore {
             id,
             workspace: workspace.to_string(),
             target: target.clone(),
-            step: plan.step.clone(),
+            // The answers to secret-looking variables are never kept (#94).
+            step: crate::workspace::without_secret_answers(&plan.step),
             started: now(),
             ended: None,
             hosts: with_files_of_their_own(hosts),
@@ -566,6 +583,70 @@ impl RunStore {
             return Err(ResultsError::Running(run.to_string()));
         }
         Ok(())
+    }
+
+    /// Takes the answers to secret-looking variables out of every kept run
+    /// of every workspace (#94): the one-time clean-up of runs kept before
+    /// they were left out. Only `run.yaml` changes, and only the entries
+    /// of `step.answers` whose names look like secrets (by
+    /// [`crate::import::is_secret_name`]); the output files, every other
+    /// field and the order of the file are as they were. A file is
+    /// replaced whole (written beside it, then renamed over it), so an
+    /// interruption leaves the old file or the new one, and a second call
+    /// finds nothing more to do. A run still recording is left alone.
+    pub fn clean_secret_answers(&self) -> CleanedRuns {
+        let mut cleaned = CleanedRuns::default();
+        let Ok(workspaces) = fs::read_dir(&self.root) else {
+            return cleaned;
+        };
+        for workspace in workspaces.flatten() {
+            let id = workspace.file_name().to_string_lossy().into_owned();
+            if id.starts_with('.') || !workspace.path().is_dir() {
+                continue;
+            }
+            let Ok(runs) = fs::read_dir(workspace.path()) else {
+                continue;
+            };
+            for run in runs.flatten() {
+                let name = run.file_name().to_string_lossy().into_owned();
+                let file = run.path().join(RUN_FILE);
+                if name.starts_with('.')
+                    || !file.is_file()
+                    || held(&self.active).contains(&(id.clone(), name))
+                {
+                    continue;
+                }
+                match clean_run_file(&file) {
+                    Ok(0) => {}
+                    Ok(answers) => {
+                        cleaned.runs += 1;
+                        cleaned.answers += answers;
+                    }
+                    Err(error) => cleaned.failed.push(format!("{}: {error}", file.display())),
+                }
+            }
+        }
+        cleaned
+    }
+
+    /// [`Self::clean_secret_answers`], the first time only: `None` when
+    /// this store was cleaned before (a marker file in its root says so;
+    /// it is written only when no run failed, so the next start tries
+    /// again).
+    pub fn clean_secret_answers_once(&self) -> Option<CleanedRuns> {
+        let marker = self.root.join(CLEANED_MARKER);
+        if marker.exists() {
+            return None;
+        }
+        let cleaned = self.clean_secret_answers();
+        if cleaned.failed.is_empty() && fs::create_dir_all(&self.root).is_ok() {
+            let _ = fs::write(
+                &marker,
+                "answers to secret-looking variables removed (#94)
+",
+            );
+        }
+        Some(cleaned)
     }
 
     /// The folder of `workspace`'s runs.
@@ -920,6 +1001,47 @@ fn description_error(path: &Path, id: &str, error: io::Error) -> ResultsError {
     }
 }
 
+/// Removes the secret-looking answers from the step in the description
+/// `file`; returns how many it removed. A file with none is not touched;
+/// one with some is replaced whole.
+fn clean_run_file(file: &Path) -> io::Result<usize> {
+    let text = fs::read_to_string(file)?;
+    // Edited as a value, so every other field stays as it is.
+    let mut document: serde_norway::Value = serde_norway::from_str(&text)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let Some(answers) = document
+        .get_mut("step")
+        .filter(|step| step.get("kind").and_then(|kind| kind.as_str()) == Some("snippet"))
+        .and_then(|step| step.get_mut("answers"))
+        .and_then(|answers| answers.as_mapping_mut())
+    else {
+        return Ok(0);
+    };
+    let secret: Vec<serde_norway::Value> = answers
+        .keys()
+        .filter(|name| name.as_str().is_some_and(crate::import::is_secret_name))
+        .cloned()
+        .collect();
+    if secret.is_empty() {
+        return Ok(0);
+    }
+    for name in &secret {
+        answers.remove(name);
+    }
+    let cleaned = serde_norway::to_string(&document)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let beside = file.with_extension("yaml.cleaning");
+    {
+        let mut out = fs::File::create(&beside)?;
+        out.write_all(cleaned.as_bytes())?;
+        out.sync_all()?;
+    }
+    fs::rename(&beside, file).inspect_err(|_| {
+        let _ = fs::remove_file(&beside);
+    })?;
+    Ok(secret.len())
+}
+
 /// The run described in `folder`, called `id`.
 fn read_run(folder: &Path, id: &str) -> Result<StoredRun, ResultsError> {
     let path = folder.join(RUN_FILE);
@@ -930,6 +1052,8 @@ fn read_run(folder: &Path, id: &str) -> Result<StoredRun, ResultsError> {
             reason: error.to_string(),
         })?;
     run.id = id.to_string();
+    // A run kept before #94 and not cleaned yet: its secrets stay unread.
+    run.step = crate::workspace::without_secret_answers(&run.step);
     Ok(run)
 }
 

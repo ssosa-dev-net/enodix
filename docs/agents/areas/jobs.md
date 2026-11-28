@@ -480,10 +480,37 @@ error]`; disabled with a title per `unsaveable`) in JobTab's
   from pre-flight (form names enable_password; the file holds only
   `vlan: '42'`; the saved job asks enable_password again), and the
   external edit's "Old secret" entry shows the notice, not the value, and
-  stays in the file. Known limits: kept runs still hold every answer in
-  `run.yaml` in clear (outside the workspace, as before); a variable named
+  stays in the file. Known limits: a variable named
   without such a word (`{{enable}}`, `{{pw}}`) is kept; naming a named
   secret of the store for such a variable (choice 3) is left for later.
+- Kept runs and secret answers (#94). `RunStore::begin` stores the step
+  through `workspace::without_secret_answers` (the same rule as saved jobs,
+  `is_secret_name`), so `run.yaml` never holds those answers; `read_run`
+  strips them again from a file kept earlier, so Run again (`plan_again`)
+  asks for them whether or not the file was cleaned. A snippet job's
+  `HostRunner` hides the non-empty values of those answers
+  (`workspace::secret_answer_values`) as `HIDDEN_SECRET` in the output it
+  keeps and emits, like the enable secret's echo (`answered_secrets`,
+  `add_output`; complete lines only, longest value first). One-time clean-up:
+  `RunStore::clean_secret_answers()` → `CleanedRuns { runs, answers,
+  failed }` walks `<root>/<workspace>/<run>/run.yaml`, edits only
+  `step.answers` of a snippet step (as a YAML value: every other field,
+  the output files and the order stay), writes `run.yaml.cleaning` and
+  renames it over the file (interrupted: the old or the new file; a stale
+  `.cleaning` is overwritten), leaves a run still recording and an
+  unreadable file alone (`failed`). Twice finds nothing. `..._once()` does
+  it only if `<root>/.secret-answers-cleaned` is absent and writes it when
+  nothing failed (so a failure is tried again at the next start). Shell:
+  `RunsCleaned` state filled at setup, command `runs_cleaned` → the result
+  once (`None` when nothing was removed and nothing failed); `DataNotice.svelte`
+  shows `[data-data-notice-item=runsCleaned][data-runs-cleaned=<runs>]`.
+  Tests (`tests/job_results.rs`): `a_kept_run_holds_no_secret_answer_and_its_echo_is_masked`,
+  `old_runs_are_cleaned_once_of_secret_answers_and_nothing_else`,
+  `the_clean_up_reports_once_and_leaves_a_damaged_run_as_it_was`. Known
+  limits: old output files are not rewritten (an echoed answer in a run kept
+  before stays in `output/`); a secret typed in a script job or in a
+  snippet's own `{{...}}` text, not as an answer, is not an answer and is
+  not masked; a variable not named like a secret is kept.
 - A job run in a real window (#77, redesign spec #61; `src/job/live.rs`).
   Live jobs are the shell's, not one window's: core `LiveJobs` (`start(
 NewLiveJob { id, workspace (root), run, label, target, plan })`,

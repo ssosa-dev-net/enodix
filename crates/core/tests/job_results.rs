@@ -657,3 +657,200 @@ fn a_running_run_is_neither_deleted_nor_exported() {
     runs.delete(ws, &interrupted).unwrap();
     runs.delete(ws, &running).unwrap();
 }
+
+/// A snippet step answering `answers`.
+fn answering(name: &str, answers: &[(&str, &str)]) -> JobStep {
+    JobStep::Snippet {
+        name: name.into(),
+        answers: answers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    }
+}
+
+#[tokio::test]
+async fn a_kept_run_holds_no_secret_answer_and_its_echo_is_masked() {
+    let r1 = TestSshServer::start_device("r1").await;
+    let temp = TempDir::new().unwrap();
+    let workspace = workspace(
+        &temp,
+        &[
+            ("Site/_folder.yaml", "credential_profile: lab\n".into()),
+            ("Site/r1.yaml", host(r1.port())),
+            (
+                "_snippets.yaml",
+                "pw: echo vlan {{vlan}} pass {{enable_password}}\n".into(),
+            ),
+        ],
+    );
+    let store = store(&workspace);
+    let step = answering("pw", &[("vlan", "42"), ("enable_password", "hunter2xyz")]);
+    let planned = plan(&workspace, &store, &folder("Site"), &step);
+    assert!(planned.ready());
+    let runs = RunStore::new(temp.path().join("jobs"));
+    let mut recorder = runs
+        .begin(id(&workspace), &folder("Site"), &planned)
+        .unwrap();
+    let run_id = recorder.id().to_string();
+    let mut job = job::start(&support::manager(), planned, JobOptions::default()).unwrap();
+    let report = tokio::time::timeout(WAIT * 3, async {
+        loop {
+            let event = job.next().await.expect("the job ended without a report");
+            // What the interface would be shown, too.
+            if let JobEvent::Output { text, .. } = &event {
+                assert!(!text.contains("hunter2xyz"), "{text}");
+            }
+            recorder.record(&event).unwrap();
+            if let JobEvent::Finished(report) = event {
+                return report;
+            }
+        }
+    })
+    .await
+    .expect("the job did not finish");
+
+    let shown = &report.hosts[0].output;
+    assert_eq!(report.hosts[0].state, HostState::Done, "{shown}");
+    assert!(shown.contains("vlan 42 pass ********"), "{shown}");
+    // Nothing on disk holds it, in the description or in the output.
+    let folder_of_run = runs.root().join(id(&workspace)).join(&run_id);
+    for file in files(&folder_of_run).iter().filter(|f| !f.ends_with('/')) {
+        let text = fs::read_to_string(folder_of_run.join(file)).unwrap();
+        assert!(!text.contains("hunter2xyz"), "{file}: {text}");
+    }
+    let description = fs::read_to_string(folder_of_run.join(RUN_FILE)).unwrap();
+    assert!(description.contains("vlan"), "{description}");
+    assert!(!description.contains("enable_password"), "{description}");
+
+    // Run again asks for it, and only for it.
+    let kept = runs.run(id(&workspace), &run_id).unwrap();
+    assert_eq!(kept.step, answering("pw", &[("vlan", "42")]));
+    let again = job::plan_again(&workspace, &Profiles::new(&store, &workspace), &kept).unwrap();
+    assert!(!again.ready());
+    assert_eq!(again.missing_variables, ["enable_password"]);
+}
+
+/// Keeps a run in `runs`, then writes its description back as an older
+/// version did, with `step_yaml` for its step: returns the run's folder.
+fn run_kept_by_an_older_version(
+    runs: &RunStore,
+    workspace: &Workspace,
+    planned: &JobPlan,
+    step_yaml: &str,
+) -> std::path::PathBuf {
+    let mut recorder = runs.begin(id(workspace), &folder("Site"), planned).unwrap();
+    record_finished(&mut recorder, planned, &["pass hunter2xyz\n", "two\n"]);
+    let folder = runs.root().join(id(workspace)).join(recorder.id());
+    let text = fs::read_to_string(folder.join(RUN_FILE)).unwrap();
+    let start = text.find("step:").unwrap();
+    let end = text[start..].find("\nstarted:").unwrap() + start + 1;
+    let old = format!("{}step:\n{step_yaml}{}", &text[..start], &text[end..]);
+    fs::write(folder.join(RUN_FILE), old).unwrap();
+    folder
+}
+
+#[test]
+fn old_runs_are_cleaned_once_of_secret_answers_and_nothing_else() {
+    let temp = TempDir::new().unwrap();
+    let (workspace, _store, planned) = site(&temp);
+    let runs = RunStore::new(temp.path().join("jobs"));
+    let with_secrets = "  kind: snippet\n  name: show\n  answers:\n    enable_password: hunter2xyz\n    snmp_community: public123\n    vlan: '42'\n";
+    let dirty = run_kept_by_an_older_version(&runs, &workspace, &planned, with_secrets);
+    let plain = "  kind: snippet\n  name: show\n  answers:\n    vlan: '7'\n";
+    let untouched = run_kept_by_an_older_version(&runs, &workspace, &planned, plain);
+    let script = run_kept_by_an_older_version(
+        &runs,
+        &workspace,
+        &planned,
+        "  kind: script\n  path: tools/key.py\n",
+    );
+    let before: Vec<String> = [&dirty, &untouched, &script]
+        .iter()
+        .map(|f| fs::read_to_string(f.join(RUN_FILE)).unwrap())
+        .collect();
+    let outputs_before = files(&dirty);
+    let output_text = fs::read_to_string(dirty.join("output/Site/r1.txt")).unwrap();
+    // A stale file of an interrupted clean-up is no harm.
+    fs::write(dirty.join("run.yaml.cleaning"), "half").unwrap();
+
+    // Read now, an old run already shows no secret.
+    let ws = id(&workspace);
+    let shown = runs
+        .run(ws, dirty.file_name().unwrap().to_str().unwrap())
+        .unwrap();
+    assert_eq!(shown.step, answering("show", &[("vlan", "42")]));
+
+    let cleaned = runs.clean_secret_answers();
+    assert_eq!((cleaned.runs, cleaned.answers), (1, 2), "{cleaned:?}");
+    assert!(cleaned.failed.is_empty());
+    let after = fs::read_to_string(dirty.join(RUN_FILE)).unwrap();
+    assert!(!after.contains("hunter2xyz") && !after.contains("public123"));
+    assert!(after.contains("vlan") && after.contains("42"), "{after}");
+    // Only those two lines are gone from the description.
+    let expected: Vec<&str> = before[0]
+        .lines()
+        .filter(|l| !l.contains("enable_password") && !l.contains("snmp_community"))
+        .collect();
+    let got: Vec<&str> = after.lines().collect();
+    assert_eq!(got, expected);
+    assert_eq!(
+        fs::read_to_string(untouched.join(RUN_FILE)).unwrap(),
+        before[1]
+    );
+    assert_eq!(
+        fs::read_to_string(script.join(RUN_FILE)).unwrap(),
+        before[2]
+    );
+    assert_eq!(
+        fs::read_to_string(dirty.join("output/Site/r1.txt")).unwrap(),
+        output_text
+    );
+    let mut now = files(&dirty);
+    now.retain(|f| f != "run.yaml.cleaning");
+    let mut was = outputs_before;
+    was.retain(|f| f != "run.yaml.cleaning");
+    assert_eq!(now, was);
+
+    // Twice: nothing more to do, nothing rewritten.
+    assert_eq!(runs.clean_secret_answers(), Default::default());
+    assert_eq!(fs::read_to_string(dirty.join(RUN_FILE)).unwrap(), after);
+}
+
+#[test]
+fn the_clean_up_reports_once_and_leaves_a_damaged_run_as_it_was() {
+    let temp = TempDir::new().unwrap();
+    let (workspace, _store, planned) = site(&temp);
+    let runs = RunStore::new(temp.path().join("jobs"));
+    let dirty = run_kept_by_an_older_version(
+        &runs,
+        &workspace,
+        &planned,
+        "  kind: snippet\n  name: show\n  answers:\n    enable_password: hunter2xyz\n",
+    );
+    let broken = temp
+        .path()
+        .join("jobs")
+        .join(id(&workspace))
+        .join("2020-01-01_00-00-00");
+    fs::create_dir_all(&broken).unwrap();
+    fs::write(broken.join(RUN_FILE), "step: [unclosed\n").unwrap();
+
+    let first = runs.clean_secret_answers_once().expect("the first start");
+    assert_eq!((first.runs, first.answers), (1, 1));
+    assert_eq!(first.failed.len(), 1, "{first:?}");
+    assert_eq!(
+        fs::read_to_string(broken.join(RUN_FILE)).unwrap(),
+        "step: [unclosed\n"
+    );
+    // A failure means it looks again at the next start.
+    let second = runs.clean_secret_answers_once().expect("tried again");
+    assert_eq!((second.runs, second.failed.len()), (0, 1));
+    fs::remove_dir_all(&broken).unwrap();
+    let third = runs.clean_secret_answers_once().expect("last try");
+    assert!(third.failed.is_empty());
+    assert!(runs.clean_secret_answers_once().is_none());
+    assert!(!fs::read_to_string(dirty.join(RUN_FILE))
+        .unwrap()
+        .contains("hunter2xyz"));
+}

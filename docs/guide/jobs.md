@@ -117,11 +117,17 @@ From a run you can:
   device) into a folder you choose. **Browse…** picks the folder.
 - **Run again…**: plan the same job again on the same target, as the
   workspace is now. Hosts added to the folder since are included, and hosts
-  that are gone are skipped.
+  that are gone are skipped. A run does not keep your answers to variables
+  whose names look like secrets (password, secret, key, token, community and
+  the like), so Run again asks for them again, and where the device echoes
+  one in the output it is kept as `********`.
 - **Delete…**: remove the run from disk.
 
 Output can contain whatever the device printed, passwords and keys included.
-Nothing is encrypted and nothing is deleted for you.
+Nothing is encrypted and nothing is deleted for you. Runs kept by versions
+before this one held your answers to secret-looking variables in their
+description file; the first start of this version removes them from those
+files (and says how many) and touches nothing else.
 
 ## Saved jobs
 

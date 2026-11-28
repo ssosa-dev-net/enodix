@@ -3,20 +3,38 @@
   // the local data folder that failed or waits, or data in both folders. A
   // card in the corner that never takes focus, shown until dismissed.
   import { onMount } from "svelte";
-  import { dataNotices, type DataNotice } from "./workspace";
+  import {
+    dataNotices,
+    runsCleaned,
+    type CleanedRuns,
+    type DataNotice,
+  } from "./workspace";
 
   let notices = $state<DataNotice[]>([]);
+  let cleaned = $state<CleanedRuns | null>(null);
+
+  const plural = (count: number, what: string) =>
+    `${count} ${what}${count === 1 ? "" : "s"}`;
 
   onMount(() => {
     dataNotices().then(
       (found) => (notices = found),
       () => {},
     );
+    // Kept runs cleaned of secret answers at this start (#94).
+    runsCleaned().then(
+      (found) => (cleaned = found),
+      () => {},
+    );
   });
 </script>
 
-{#if notices.length > 0}
-  <aside class="notice" aria-live="polite" data-data-notice={notices.length}>
+{#if notices.length > 0 || cleaned}
+  <aside
+    class="notice"
+    aria-live="polite"
+    data-data-notice={notices.length + (cleaned ? 1 : 0)}
+  >
     <p class="title">Where your data is</p>
     {#each notices as notice, index (index)}
       <p
@@ -27,12 +45,34 @@
         {notice.message}
       </p>
     {/each}
+    {#if cleaned}
+      <p
+        class="detail"
+        data-data-notice-item="runsCleaned"
+        data-runs-cleaned={cleaned.runs}
+      >
+        {#if cleaned.runs > 0}
+          {plural(cleaned.answers, "answer")} to secret-looking variables (passwords,
+          keys, communities...) removed from {plural(
+            cleaned.runs,
+            "kept job run",
+          )}. Kept runs no longer hold them; Run again asks for them.
+        {/if}
+        {#if cleaned.failed.length > 0}
+          {plural(cleaned.failed.length, "kept run")} could not be cleaned and will
+          be tried again at the next start: {cleaned.failed.join("; ")}
+        {/if}
+      </p>
+    {/if}
     <div class="actions">
       <button
         type="button"
         data-data-notice-dismiss
         onmousedown={(event) => event.preventDefault()}
-        onclick={() => (notices = [])}>Dismiss</button
+        onclick={() => {
+          notices = [];
+          cleaned = null;
+        }}>Dismiss</button
       >
     </div>
   </aside>
