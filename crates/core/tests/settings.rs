@@ -626,7 +626,7 @@ fn malformed_settings_are_reported_for_that_file() {
             "e.yaml: `serial.parity` must be one of none, odd, even, mark, space",
             "f.yaml: `serial.data_bits` must be a number from 5 to 8",
             "g.yaml: `connect_timeout` must be a number of seconds from 1 to 3600",
-            "h.yaml: `serial.port` must be the name of a serial port, such as COM3",
+            "h.yaml: `serial.port` must be the name of a serial port, such as COM3 or /dev/ttyUSB0",
         ]
     );
     // The host under the bad folder file still loads, without its settings.
