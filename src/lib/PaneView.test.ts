@@ -110,4 +110,44 @@ describe("split dividers", () => {
       .dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
     expect(divider).toHaveBeenCalledWith(2, "right", null);
   });
+
+  test("a drag shows the panes following the pointer and keeps one ratio", () => {
+    const divider = show({
+      kind: "split",
+      direction: "right",
+      children: [pane(1), pane(2)],
+      shares: [0.5, 0.5],
+    });
+    const handle = document.querySelector<HTMLElement>("[data-divider]")!;
+    const rect = (left: number, right: number) =>
+      ({ left, right, top: 0, bottom: 300, width: right - left }) as DOMRect;
+    // jsdom lays nothing out: 800 wide, the divider 4 in the middle.
+    handle.previousElementSibling!.getBoundingClientRect = () => rect(0, 398);
+    handle.getBoundingClientRect = () => rect(398, 402);
+    handle.nextElementSibling!.getBoundingClientRect = () => rect(402, 800);
+    handle.setPointerCapture = () => {};
+    const grows = () =>
+      [...document.querySelectorAll<HTMLElement>(".pane")].map((element) =>
+        Number(element.style.flexGrow),
+      );
+    const event = (type: string, clientX: number) =>
+      handle.dispatchEvent(
+        new MouseEvent(type, { clientX, button: 0, bubbles: true }),
+      );
+
+    event("pointerdown", 400);
+    event("pointermove", 600);
+    flushSync();
+    // At 600: (600 - 2) of the 796 pixels the two panes share.
+    expect(grows()[0]).toBeCloseTo(598 / 796);
+    expect(grows()[1]).toBeCloseTo(198 / 796);
+    expect(divider).not.toHaveBeenCalled();
+
+    event("pointerup", 600);
+    flushSync();
+    expect(divider).toHaveBeenCalledTimes(1);
+    expect(divider).toHaveBeenCalledWith(1, "right", expect.closeTo(598 / 796));
+    // Released: the panes stay where they were put until the core answers.
+    expect(grows()[0]).toBeCloseTo(598 / 796);
+  });
 });

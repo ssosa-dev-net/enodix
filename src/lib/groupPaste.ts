@@ -93,6 +93,9 @@ export interface GroupPasteQuestion {
   lineCount: number;
   environment: Environment | null;
   members: PasteMember[];
+  /** Any member's text holds control characters (shown as marks). */
+  controls: boolean;
+  markerRemoved: boolean;
 }
 
 /** A window's terminal, as a member's lines go through it. */
@@ -225,7 +228,7 @@ export class GroupPaste {
     );
     if (plan.confirm) {
       // The text pasted in; a member filled differently shows its own.
-      const shown = plan.members[0].lines.join("");
+      const shown = plan.members[0].shown;
       const asking = { revision, changed: this.#seen > revision };
       this.#asking = asking;
       let send = false;
@@ -235,8 +238,10 @@ export class GroupPaste {
             text: shown,
             lineCount: plan.members[0].lines.length,
             environment: plan.environment,
+            controls: plan.members.some((each) => each.controls),
+            markerRemoved: plan.members.some((each) => each.markerRemoved),
             members: members.map((member, index) => {
-              const text = plan.members[index].lines.join("");
+              const text = plan.members[index].shown;
               return {
                 name: member.name,
                 environment: member.safety.environment,

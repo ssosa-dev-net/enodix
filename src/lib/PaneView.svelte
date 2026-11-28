@@ -109,6 +109,12 @@
 
   /** The divider being dragged, after the child `index`: its ratio now. */
   let live = $state<{ index: number; ratio: number } | null>(null);
+  // Kept after the release, until the core answers with a layout: the panes
+  // do not jump back and forth.
+  $effect(() => {
+    void node;
+    live = null;
+  });
 
   /** Child `index`'s share, with the divider being dragged applied. */
   function shareOf(split: SplitNode, index: number): number {
@@ -330,8 +336,9 @@
         <SplitDivider
           direction={node.direction}
           ratio={before / (before + node.shares[index])}
-          onlive={(ratio) =>
-            (live = ratio === null ? null : { index: index - 1, ratio })}
+          onlive={(ratio) => {
+            if (ratio !== null) live = { index: index - 1, ratio };
+          }}
           oncommit={(ratio) =>
             handlers.divider(
               edgePane(node.children[index - 1]),

@@ -246,19 +246,35 @@ connection, so it reconnects by itself; one the device closes does not.
 
 ## Paste safety
 
-A paste of more than one line waits for you. A card over that terminal shows
-the exact text and the number of lines; **Paste** sends it and **Cancel**
-drops it. A single line, with or without its line break, is sent at once.
+A paste with a line break in it is what makes a device run something, so it
+waits for you. A card over that terminal shows the text and the number of
+lines; **Paste** sends it and **Cancel** drops it. A line with no line break
+is put in at once: it runs nothing until you press Enter.
 
-Turn the question off with **Ask before pasting more than one line** in
-Preferences. Production hosts ignore that setting.
+- A paste of more than one line asks. Turn that off with **Ask before
+  pasting more than one line** in Preferences.
+- A single line that ends with its line break (`reload` and its Enter) is
+  sent at once by default. Turn on **Ask before pasting a line that ends with
+  a line break** in Preferences to be asked about it too.
+- A production host ignores both settings: any line break, a trailing one
+  included, asks.
+- Control characters always ask, on any host: an escape sequence, a
+  backspace, a carriage return on its own (it hides the start of a line on
+  the card, and the device takes it as Enter), and characters you cannot see
+  or that reorder text on screen (zero-width ones, the byte order mark, the
+  right-to-left controls). The card shows them as marks, `^[` for escape,
+  `^H` for backspace, `^M` and a line break for a carriage return,
+  `\u{202e}` for the others, and says the paste holds them. Text copied
+  from a web page can hide a command this way. The
+  bracketed-paste end marker (`ESC [ 201 ~`) is never sent: it would end the
+  terminal's paste early, so the paste is cleaned of it and the card says so.
 
 A host marked **Production** in its **Environment** setting changes three
 things:
 
 - its tab and the edge of its terminal are red, and the tab says **PROD**;
-- a paste of more than one line always asks, and the card says it is a
-  production device. **Cancel** has the focus;
+- a paste with a line break, a single line with its Enter too, always asks,
+  and the card says it is a production device. **Cancel** has the focus;
 - joining it to [multi-send](multi-send.md) asks first.
 
 Lines go out one at a time. For a device that drops fast input, set the
@@ -372,8 +388,8 @@ font and scrollback as any session, and follows the pane's size.
   session log, and its header has no logging marker.
 - **No multi-send.** A local shell never joins the multi-send group (the
   session menu does not offer it, and adding a pane's tabs leaves it out).
-- **Pasting.** A paste of more than one line asks first, as elsewhere (the
-  question you can turn off in the preferences).
+- **Pasting.** A paste asks first by the same rules as elsewhere (the
+  questions you can turn off in the preferences).
 - **Left out.** Jobs, config backups and the Files tab work on devices and
   skip a local shell. It has no jump host, host key or login.
 - **When it ends.** Typing `exit` closes the session, which shows why and
