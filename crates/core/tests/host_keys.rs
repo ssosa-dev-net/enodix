@@ -5,7 +5,11 @@
 
 mod support;
 
-use enodix_core::known_hosts::{HostKey, HostKeyStatus, KnownHosts, FILE_NAME};
+use std::time::{Duration, Instant};
+
+use enodix_core::known_hosts::{
+    HostKey, HostKeyStatus, KnownHosts, KnownHostsError, FILE_NAME, LOCK_FILE_NAME, LOCK_WAIT,
+};
 use enodix_core::session::{
     CloseReason, HostKeyDecision, HostKeyQuestion, OpenError, SessionEvents, SessionId,
     SessionManager, SessionState, SessionTarget, TerminalSize,
@@ -578,6 +582,57 @@ fn keys_remembered_at_once_by_several_copies_are_all_kept() {
         }
     }
     assert!(lost.is_empty(), "lost: {lost:?}");
+}
+
+/// Another copy of the app that hangs while saving holds the lock: a save
+/// here gives up after `LOCK_WAIT` with an error saying why, rather than
+/// stalling every session of this copy, and leaves the file as it was.
+/// Once the lock is let go of, saving works again.
+#[test]
+fn a_save_gives_up_when_another_copy_holds_the_lock_too_long() {
+    let data = TempDir::new().unwrap();
+    let known_hosts = KnownHosts::in_data_folder(data.path());
+    let key = random_key();
+    known_hosts.remember("r1.lab", 22, &key).unwrap();
+    let before = std::fs::read(data.path().join(FILE_NAME)).unwrap();
+
+    // The hung copy: its own handle on the lock file, locked.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(data.path().join(LOCK_FILE_NAME))
+        .unwrap();
+    held.lock().unwrap();
+
+    let started = Instant::now();
+    let error = known_hosts.remember("r2.lab", 22, &key).unwrap_err();
+    let waited = started.elapsed();
+    match &error {
+        KnownHostsError::Write { reason, .. } => assert!(
+            reason.contains("cannot lock the file") && reason.contains("another copy of the app"),
+            "{reason}"
+        ),
+        other => panic!("not a write error: {other:?}"),
+    }
+    assert!(waited >= LOCK_WAIT, "gave up after {waited:?}");
+    assert!(
+        waited < LOCK_WAIT + Duration::from_secs(5),
+        "waited {waited:?}"
+    );
+    assert_eq!(std::fs::read(data.path().join(FILE_NAME)).unwrap(), before);
+    // A check is not held up meanwhile once the save has given up.
+    assert_eq!(
+        known_hosts.check("r1.lab", 22, &key).unwrap(),
+        HostKeyStatus::Trusted
+    );
+
+    held.unlock().unwrap();
+    drop(held);
+    known_hosts.remember("r2.lab", 22, &key).unwrap();
+    assert_eq!(
+        known_hosts.check("r2.lab", 22, &key).unwrap(),
+        HostKeyStatus::Trusted
+    );
 }
 
 /// `[a]:2222` at port 22 would be written as the entry of `a` at port

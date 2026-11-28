@@ -62,7 +62,21 @@ the key changed (a replaced device, a new key).
 
 Remembered keys are kept per host and port in a `known_hosts` file in the
 app's data folder, in OpenSSH's format. Every jump host on the way is checked
-the same way.
+the same way. Entries copied from `~/.ssh/known_hosts` count whether their
+names are plain or hashed (`|1|…`, as `ssh-keygen -H` and
+`HashKnownHosts yes` write them), so another key under a hashed name is
+shown as a change, not as a first connection.
+
+When a device has keys of several types, the app asks it first for the type
+already stored for it, as OpenSSH does: a device that gains an Ed25519 key in
+an upgrade keeps showing the RSA key you trusted rather than looking changed.
+
+Several copies of the app can remember keys at the same moment: each save
+takes a lock file (`known_hosts.lock`) beside the file, so none loses
+another's key. If another copy hangs while saving, a save gives up after 5
+seconds and the session says the file could not be locked. A host name with
+`[` or `]` is not remembered, since OpenSSH writes a host on another port as
+`[host]:port`.
 
 ### Host certificates
 

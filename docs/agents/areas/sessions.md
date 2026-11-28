@@ -190,10 +190,15 @@ KeysRefused|Failed)`; `CloseReason::offers_password_login()` is true for
   a colon is allowed for IPv6). Entries under hashed names (`|1|salt|hash`)
   count in `check`/`trusted` (`names` in `known_hosts.rs`, #128). Saves
   hold an exclusive `File::lock` on `known_hosts.lock` beside the file
-  (`SaveLock`), from the read to the rename, so copies of the app and the
-  cli take turns; a reader that meets a missing or refused file while a
-  lock file exists waits on a shared lock and reads again (`Reader`; the
-  save's own read never waits: it would deadlock on its own lock).
+  (`SaveLock`), from the read to the rename, so copies of the app take
+  turns (the cli only reads); a reader that meets a missing or refused file
+  while a lock file exists waits on a shared lock and reads again
+  (`Reader`; the save's own read never waits: it would deadlock on its own
+  lock). Both waits are `try_lock` in a loop bounded by `LOCK_WAIT` (5 s,
+  `wait_for_lock`), then a `TimedOut` error, so a hung copy holding the
+  lock cannot stall this one's saves and checks (they share the store's
+  mutex). The reader's wait itself is not exercised by a test: Windows
+  never left the name missing in the review's runs.
   `connect_and_log_in` puts the host-key types of `trusted(host, port)`
   first (`algorithms::prefer_stored_key_types`, RSA = any hash), as
   OpenSSH does: a device that gains Ed25519 keeps presenting its trusted

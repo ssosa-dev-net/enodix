@@ -29,12 +29,15 @@
 //! lock file stays. Readers take no lock, except one that finds no file or
 //! is refused it while a lock file is there: it waits for the writer and
 //! reads again, as Windows can leave the name missing for a moment while a
-//! file is replaced.
+//! file is replaced. Neither waits longer than [`LOCK_WAIT`]: a copy that
+//! hangs while it holds the lock makes the save or read fail with an error
+//! saying so, rather than stalling every session of this copy.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use russh::keys::{HashAlg, PublicKey};
 use serde::Serialize;
@@ -45,6 +48,14 @@ pub const FILE_NAME: &str = "known_hosts";
 /// The name of the lock file beside the known-hosts file (see the module's
 /// documentation).
 pub const LOCK_FILE_NAME: &str = "known_hosts.lock";
+
+/// How long a save, or a read that meets a save going on, waits for the
+/// lock before it fails. Saves hold it for milliseconds, so only a copy
+/// that hangs while saving makes anyone wait this long.
+pub const LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// How often a wait for the lock tries again.
+const LOCK_RETRY: Duration = Duration::from_millis(10);
 
 /// The port at which OpenSSH writes a host by its bare name.
 const SSH_PORT: u16 = 22;
@@ -445,7 +456,7 @@ fn read(file: &Path, reader: Reader) -> io::Result<Option<String>> {
                     io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
                 ) =>
         {
-            match SaveLock::wait_for_any(file) {
+            match SaveLock::wait_for_any(file)? {
                 Some(_waited) => fs::read_to_string(file).map(Some).or_else(missing),
                 None => missing(error),
             }
@@ -467,8 +478,9 @@ enum Reader {
 struct SaveLock(fs::File);
 
 impl SaveLock {
-    /// Waits for the lock of `file` (holders keep it for milliseconds),
-    /// making the lock file, and its folder, if there are none.
+    /// Waits for the lock of `file` (holders keep it for milliseconds), at
+    /// most [`LOCK_WAIT`], making the lock file, and its folder, if there
+    /// are none.
     fn take(file: &Path) -> io::Result<Self> {
         if let Some(folder) = file.parent() {
             fs::create_dir_all(folder)?;
@@ -479,16 +491,45 @@ impl SaveLock {
             .create(true)
             .truncate(false)
             .open(lock_file(file))?;
-        lock.lock()?;
+        wait_for_lock(&lock, fs::File::try_lock)?;
         Ok(Self(lock))
     }
 
     /// Waits for a save of `file` going on, if any copy of the app has ever
-    /// saved it; `None` if there is no lock file (or it cannot be locked).
-    fn wait_for_any(file: &Path) -> Option<Self> {
-        let lock = fs::File::open(lock_file(file)).ok()?;
-        lock.lock_shared().ok()?;
-        Some(Self(lock))
+    /// saved it: `None` if there is no lock file (or it cannot be opened),
+    /// an error if the save takes more than [`LOCK_WAIT`].
+    fn wait_for_any(file: &Path) -> io::Result<Option<Self>> {
+        let Ok(lock) = fs::File::open(lock_file(file)) else {
+            return Ok(None);
+        };
+        wait_for_lock(&lock, fs::File::try_lock_shared)?;
+        Ok(Some(Self(lock)))
+    }
+}
+
+/// Tries `try_lock` on `lock` until it succeeds or [`LOCK_WAIT`] has
+/// passed, so a copy of the app that hangs while saving cannot stall this
+/// one's saves and checks for longer than that.
+fn wait_for_lock(
+    lock: &fs::File,
+    try_lock: fn(&fs::File) -> Result<(), fs::TryLockError>,
+) -> io::Result<()> {
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match try_lock(lock) {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() >= deadline => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "another copy of the app has been saving it for more than {} s",
+                        LOCK_WAIT.as_secs()
+                    ),
+                ));
+            }
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(LOCK_RETRY),
+        }
     }
 }
 
