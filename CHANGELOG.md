@@ -5,6 +5,21 @@ in the project's tracker.
 
 ## Unreleased
 
+### Security
+
+- A paste that holds a line break now asks on a production host even when it
+  is one line: `reload` copied with its Enter no longer runs the moment it is
+  pasted. In a multi-send group of two or more sessions any paste with a line
+  break asks (under **Ask before pasting more than one line**), and always
+  when a member is production. The new setting **Ask before pasting a line
+  that ends with a line break** (off by default) asks about it on other
+  hosts too [113].
+- The paste question no longer hides what is sent. Control characters
+  (escape sequences, backspaces) are shown as marks such as `^[` and `^H`, a
+  paste that holds them always asks on any host, and the bracketed-paste end
+  marker is removed from it so it cannot end the terminal's paste early
+  [114].
+
 ### Changed
 
 - The release process has a gate: CI, smoke and lab output on record, 48 hours

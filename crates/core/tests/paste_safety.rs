@@ -5,7 +5,7 @@
 
 use std::fs;
 
-use enodix_core::paste::{plan_paste, PasteSafety, MAX_PASTE_LINE_DELAY_MS};
+use enodix_core::paste::{plan_paste, PasteRules, PasteSafety, MAX_PASTE_LINE_DELAY_MS};
 use enodix_core::preferences::Preferences;
 use enodix_core::workspace::{
     EditError, Effective, Environment, HostId, Origin, Settings, Workspace,
@@ -31,7 +31,7 @@ fn a_multi_line_paste_waits_for_confirmation_with_its_exact_lines() {
         let plan = plan_paste(
             "interface Gi0/1\r\n shutdown\nend",
             &safety(environment),
-            true,
+            PasteRules::default(),
         );
         assert!(plan.confirm, "{environment:?}");
         assert_eq!(plan.lines, ["interface Gi0/1\r\n", " shutdown\n", "end"]);
@@ -39,21 +39,101 @@ fn a_multi_line_paste_waits_for_confirmation_with_its_exact_lines() {
 }
 
 #[test]
-fn one_line_is_sent_at_once_even_with_its_line_break() {
+fn a_line_with_no_line_break_is_sent_at_once_even_on_production() {
     let production = safety(Some(Environment::Production));
-    for text in ["show version", "show version\n", "show version\r\n"] {
-        let plan = plan_paste(text, &production, true);
-        assert!(!plan.confirm, "{text:?}");
-        assert_eq!(plan.lines, [text]);
+    for rules in [PasteRules::default(), PasteRules::OFF] {
+        let plan = plan_paste("show version", &production, rules);
+        assert!(!plan.confirm);
+        assert_eq!(plan.lines, ["show version"]);
     }
-    let empty = plan_paste("", &production, true);
+    let empty = plan_paste("", &production, PasteRules::default());
     assert!(!empty.confirm);
     assert!(empty.lines.is_empty());
 }
 
 #[test]
+fn production_asks_for_a_line_break_anywhere_whatever_the_preferences_say() {
+    let production = safety(Some(Environment::Production));
+    for text in ["reload\n", "reload\r\n", "reload\r", "a\nb", "\n"] {
+        for rules in [PasteRules::default(), PasteRules::OFF] {
+            let plan = plan_paste(text, &production, rules);
+            assert!(plan.confirm, "{text:?}");
+            assert_eq!(plan.lines.concat(), text);
+        }
+    }
+}
+
+#[test]
+fn other_hosts_ask_for_a_line_that_ends_with_a_line_break_by_preference() {
+    let text = "reload\n";
+    for environment in NOT_MARKED {
+        let host = safety(environment);
+        // As before: one line, with its line break, goes in at once unless
+        // the user asked to be asked (the default).
+        assert!(!plan_paste(text, &host, PasteRules::default()).confirm);
+        assert!(!plan_paste(text, &host, PasteRules::OFF).confirm);
+        // The other preference does not decide for a single line.
+        let multi_only = PasteRules {
+            confirm_multi_line: true,
+            confirm_line_break: false,
+        };
+        assert!(!plan_paste(text, &host, multi_only).confirm);
+        assert!(!PasteRules::default().confirm_line_break);
+        let line_break_only = PasteRules {
+            confirm_multi_line: false,
+            confirm_line_break: true,
+        };
+        assert!(plan_paste(text, &host, line_break_only).confirm);
+        // No line break: nothing runs.
+        assert!(!plan_paste("reload", &host, line_break_only).confirm);
+    }
+}
+
+#[test]
+fn control_characters_always_ask_on_any_host_and_are_shown_as_marks() {
+    let text = "show\x1b[2J version\x08\x08\x7f";
+    for environment in NOT_MARKED
+        .into_iter()
+        .chain([Some(Environment::Production)])
+    {
+        let plan = plan_paste(text, &safety(environment), PasteRules::OFF);
+        assert!(plan.confirm, "{environment:?}");
+        assert!(plan.controls);
+        assert_eq!(plan.shown, "show^[[2J version^H^H^?");
+        // Nothing is taken out of what is sent, except the end marker.
+        assert_eq!(plan.lines.concat(), text);
+    }
+    // Tab and the line breaks are not control characters here.
+    let plain = plan_paste("a\tb", &safety(None), PasteRules::OFF);
+    assert!(!plain.controls && !plain.confirm);
+    assert_eq!(plain.shown, "a\tb");
+    // The 8-bit CSI is one.
+    assert!(plan_paste("a\u{9b}b", &safety(None), PasteRules::OFF).controls);
+}
+
+#[test]
+fn the_bracketed_paste_end_marker_is_removed_and_the_paste_asks() {
+    let plan = plan_paste("ok\x1b[201~\nreload\n", &safety(None), PasteRules::OFF);
+    assert!(plan.confirm && plan.controls && plan.marker_removed);
+    assert!(!plan.lines.concat().contains('\x1b'));
+    assert_eq!(plan.lines, ["ok\n", "reload\n"]);
+    // Removing one marker must not join the pieces of another.
+    let sneaky = plan_paste("a\x1b[2\x1b[201~01~b", &safety(None), PasteRules::OFF);
+    assert!(
+        !sneaky.lines.concat().contains("[201~"),
+        "{:?}",
+        sneaky.lines
+    );
+    assert!(sneaky.confirm);
+    // The 8-bit form.
+    let eight = plan_paste("a\u{9b}201~b", &safety(None), PasteRules::OFF);
+    assert_eq!(eight.lines, ["ab"]);
+    assert!(eight.confirm);
+}
+
+#[test]
 fn blank_lines_and_lone_carriage_returns_count_as_lines() {
-    let plan = plan_paste("a\r\rb\n\n", &safety(None), true);
+    let plan = plan_paste("a\r\rb\n\n", &safety(None), PasteRules::default());
     assert_eq!(plan.lines, ["a\r", "\r", "b\n", "\n"]);
     assert!(plan.confirm);
 }
@@ -63,12 +143,19 @@ fn the_confirmation_can_be_turned_off_except_for_production() {
     let text = "conf t\nno router bgp 65000\n";
     for environment in NOT_MARKED {
         assert!(
-            !plan_paste(text, &safety(environment), false).confirm,
+            !plan_paste(text, &safety(environment), PasteRules::OFF).confirm,
             "{environment:?}"
         );
     }
     // Production hosts always ask, whatever the preference says.
-    assert!(plan_paste(text, &safety(Some(Environment::Production)), false).confirm);
+    assert!(
+        plan_paste(
+            text,
+            &safety(Some(Environment::Production)),
+            PasteRules::OFF
+        )
+        .confirm
+    );
     assert!(PasteSafety {
         environment: Some(Environment::Production),
         line_delay_ms: 0
@@ -83,15 +170,37 @@ fn the_plan_carries_the_line_delay_within_its_limit() {
         environment: None,
         line_delay_ms: 250,
     };
-    assert_eq!(plan_paste("a\nb\n", &slow, true).line_delay_ms, 250);
+    assert_eq!(
+        plan_paste("a\nb\n", &slow, PasteRules::default()).line_delay_ms,
+        250
+    );
     let too_slow = PasteSafety {
         environment: None,
         line_delay_ms: 1_000_000,
     };
     assert_eq!(
-        plan_paste("a\nb\n", &too_slow, true).line_delay_ms,
+        plan_paste("a\nb\n", &too_slow, PasteRules::default()).line_delay_ms,
         MAX_PASTE_LINE_DELAY_MS
     );
+}
+
+#[test]
+fn the_line_break_question_is_off_by_default_and_remembered_when_turned_on() {
+    assert!(!Preferences::default().confirm_line_break_paste);
+    let data = TempDir::new().unwrap();
+    Preferences {
+        confirm_line_break_paste: true,
+        ..Preferences::default()
+    }
+    .save(data.path())
+    .unwrap();
+    let text = fs::read_to_string(data.path().join("preferences.yaml")).unwrap();
+    assert!(text.contains("confirm_line_break_paste: true"), "{text}");
+    let loaded = Preferences::load(data.path());
+    assert!(loaded.confirm_line_break_paste);
+    assert!(loaded.paste_rules().confirm_line_break);
+    let json = serde_json::to_value(Preferences::default()).unwrap();
+    assert_eq!(json["confirmLineBreakPaste"], false);
 }
 
 #[test]
@@ -228,7 +337,7 @@ fn a_production_snippet_of_several_lines_waits_for_confirmation() {
     let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
 
     let safety = workspace.resolve_host(&id).unwrap().paste_safety();
-    let plan = plan_paste(&text, &safety, false);
+    let plan = plan_paste(&text, &safety, PasteRules::OFF);
     assert!(plan.confirm);
     assert_eq!(plan.lines, ["interface Gi0/1\n", " shutdown\n"]);
 }

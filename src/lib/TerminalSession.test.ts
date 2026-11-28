@@ -22,6 +22,7 @@ import {
 
 const ID = 7;
 const SAFE: PasteSafety = { environment: null, lineDelayMs: 0 };
+const PRODUCTION: PasteSafety = { environment: "production", lineDelayMs: 0 };
 
 let shell: FakeShell;
 let component: ReturnType<typeof mount> | null = null;
@@ -30,14 +31,31 @@ let clipboard: string;
 
 beforeEach(() => {
   shell = fakeShell();
-  // As the core plans a paste (`enodix_core::paste`): a line per line,
-  // asked first when there is more than one.
+  // As the core plans a paste (`enodix_core::paste::plan_paste`, the
+  // preferences at their defaults): a line per line, asked first when it
+  // holds control characters, when a production host would get a line
+  // break, or when it has more than one line.
   shell.answer("paste_plan", (args) => {
-    const lines = (args.text as string).split(/(?<=\n)/);
+    const text = args.text as string;
+    const safety = args.safety as PasteSafety;
+    const lines = text.split(/(?<=\n)/);
+    // eslint-disable-next-line no-control-regex
+    const controls = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text);
+    const lineBreak = /[\r\n]/.test(text);
     return {
       lines,
-      confirm: lines.length > 1,
-      lineDelayMs: (args.safety as PasteSafety).lineDelayMs,
+      confirm:
+        controls ||
+        (lineBreak && safety.environment === "production") ||
+        lines.length > 1,
+      lineDelayMs: safety.lineDelayMs,
+      shown: text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, (each) =>
+        each === "\x7f"
+          ? "^?"
+          : "^" + String.fromCharCode(each.charCodeAt(0) + 64),
+      ),
+      controls,
+      markerRemoved: false,
     };
   });
   clipboard = "";
@@ -71,6 +89,7 @@ async function openTab(
   props: {
     groupSize?: number | null;
     ongrouppaste?: (text: string) => void;
+    safety?: PasteSafety;
   } = {},
 ) {
   const open = pending<unknown>();
@@ -96,7 +115,7 @@ async function openTab(
       address: null,
       jumpHost: null,
       role: null,
-      safety: SAFE,
+      safety: props.safety ?? SAFE,
       name: "edge-1",
       shown: true,
       focused: true,
@@ -285,6 +304,10 @@ const CLIPBOARD_PASTES: {
 ];
 
 const TWO_LINES = "show version\nshow clock\n";
+// One line with its line break runs the moment it is pasted (#113).
+const RELOAD = "reload\n";
+// An escape sequence the card must show, not hide (#114).
+const HIDDEN = "show version\x1b[2K\x08\x08\x08";
 
 describe("every paste goes through the paste path", () => {
   for (const { name, start } of CLIPBOARD_PASTES) {
@@ -312,6 +335,59 @@ describe("every paste goes through the paste path", () => {
       expect(ids[0]).not.toBeNull();
     });
   }
+
+  for (const { name, start } of CLIPBOARD_PASTES) {
+    test(`${name}: one line with its line break asks on production`, async () => {
+      const tab = await openTab({ safety: PRODUCTION });
+      await tab.connect();
+      clipboard = RELOAD;
+      start(tab);
+      await settle();
+      expect(shell.called("paste_plan").map((call) => call.args)).toEqual([
+        { text: RELOAD, safety: PRODUCTION },
+      ]);
+      expect(question()?.getAttribute("data-paste-confirm")).toBe("production");
+      expect(pasted()).toEqual([]);
+      await answerQuestion("cancel");
+      expect(pasted()).toEqual([]);
+    });
+
+    test(`${name}: control characters are shown as marks, and asked about`, async () => {
+      const tab = await openTab();
+      await tab.connect();
+      clipboard = HIDDEN;
+      start(tab);
+      await settle();
+      expect(question()).not.toBeNull();
+      expect(document.querySelector("[data-paste-text]")!.textContent).toBe(
+        "show version^[[2K^H^H^H",
+      );
+      expect(document.querySelector("[data-paste-controls]")).not.toBeNull();
+      expect(pasted()).toEqual([]);
+    });
+  }
+
+  test("a snippet with text and a line break asks on production", async () => {
+    const tab = await openTab({ safety: PRODUCTION });
+    await tab.connect();
+    expect(tab.terminal.sendText(RELOAD)).toBe(true);
+    await settle();
+    expect(question()).not.toBeNull();
+    expect(pasted()).toEqual([]);
+    await answerQuestion("send");
+    expect(pasted().map((each) => each.text)).toEqual(["reload\r"]);
+  });
+
+  test("a snippet with control characters shows them as marks", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(HIDDEN);
+    await settle();
+    expect(document.querySelector("[data-paste-text]")!.textContent).toBe(
+      "show version^[[2K^H^H^H",
+    );
+    expect(pasted()).toEqual([]);
+  });
 
   test("a snippet sent to the tab (by click, palette or key) is asked first too", async () => {
     // The Snippets view, the palette and a snippet's key all end in the
@@ -350,8 +426,8 @@ describe("every paste goes through the paste path", () => {
     expect(pasted()).toEqual([]);
   });
 
-  test("one line the core does not ask about goes straight out", async () => {
-    const tab = await openTab();
+  test("a line with no line break goes straight out, even on production", async () => {
+    const tab = await openTab({ safety: PRODUCTION });
     await tab.connect();
     clipboard = "show version";
     tab.press({ key: "v", code: "KeyV", ctrlKey: true });

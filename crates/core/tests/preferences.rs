@@ -39,6 +39,7 @@ fn preferences_are_remembered_across_restarts() {
         right_click_paste: true,
         highlighting: false,
         confirm_multi_line_paste: false,
+        confirm_line_break_paste: true,
         check_for_updates: false,
         ..Preferences::default()
     };
@@ -410,6 +411,7 @@ right_panel_hidden: true
             right_click_paste: true,
             highlighting: false,
             confirm_multi_line_paste: false,
+            confirm_line_break_paste: false,
             check_for_updates: false,
             left_panel_width: 512,
             left_panel_hidden: true,

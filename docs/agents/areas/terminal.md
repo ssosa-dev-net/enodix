@@ -253,13 +253,29 @@ cancel]`; hiding or closing its tab drops it, and shortcuts stay on
   `Workspace::host_paste_safety()` gives every host's (shell:
   `WorkspaceView.host_safety`, interface `hostSafety(id)`). Inherited
   setting `paste_line_delay` (ms, 0–`MAX_PASTE_LINE_DELAY_MS` 10,000,
-  default 0). `plan_paste(text, &safety, confirm_multi_line)` →
-  `PastePlan { lines, confirm, line_delay_ms }`: lines split after
-  CRLF/LF/lone CR (breaks kept); `confirm` = more than one line and
-  (preference on, or production). One line with its break never asks.
-  Preference `Preferences.confirm_multi_line_paste` (default true,
-  `preference-confirm-multi-line-paste`). Shell `paste_plan { text, safety }`
-  (reads the preference). Interface: `pasteText` in `TerminalSession`
+  default 0). `plan_paste(text, &safety, PasteRules)` →
+  `PastePlan { lines, confirm, line_delay_ms, shown, controls,
+  marker_removed }`: lines split after CRLF/LF/lone CR (breaks kept).
+  `confirm` (#113, #114) = control characters (C0 but tab and breaks, DEL,
+  C1) on any host, or a line break anywhere on production (whatever the
+  preferences), or more than one line with `confirm_multi_line`, or a line
+  break with `confirm_line_break`. A line with no break never asks. The
+  bracketed-paste end marker (`ESC [ 201 ~`, and `CSI 201 ~` 8-bit) is
+  removed, repeatedly so removing one cannot join another, and sets
+  `marker_removed` (it holds ESC, so the paste asks); `shown` is the
+  text the card shows (`^[`, `^H`, `^?`; a C1 as `\u{9b}`), which the
+  interface must use, never the raw text. `PasteRules` (`Preferences::
+  paste_rules()`): `Preferences.confirm_multi_line_paste` (default true,
+  `preference-confirm-multi-line-paste`) and `confirm_line_break_paste`
+  (default **false**, today's rule for one line kept;
+  `preference-confirm-line-break-paste`). `plan_group_paste(members,
+  rules)`: any member's own plan asks, or, with more than one member,
+  `confirm_multi_line` and a line break in any member's plan (most
+  imported hosts are not marked). `PasteConfirm` shows
+  `[data-paste-controls]` when `controls`. Shell `paste_plan { text,
+  safety }` (reads the preferences). Known limit: the shell does not
+  enforce the paste question (the interface asks; `session_input` takes
+  what it is sent), as before. Interface: `pasteText` in `TerminalSession`
   queues pastes, plans, shows `PasteConfirm.svelte`
   (`[data-paste-confirm=production|staging|lab|none]`, `[data-paste-lines=n]`,
   `[data-paste-text]`, `[data-paste=cancel|send]`; Cancel focused on

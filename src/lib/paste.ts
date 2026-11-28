@@ -13,6 +13,12 @@ export interface PastePlan {
   confirm: boolean;
   /** Milliseconds to wait between two lines. */
   lineDelayMs: number;
+  /** The text as the question shows it: control characters as `^[`, `^H`. */
+  shown: string;
+  /** The paste holds control characters other than tab and line breaks. */
+  controls: boolean;
+  /** The bracketed-paste end marker was in it and is not sent. */
+  markerRemoved: boolean;
 }
 
 /** For sessions without an inventory host (quick connect). */

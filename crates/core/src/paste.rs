@@ -1,11 +1,16 @@
 //! Paste safety: what a paste (or a snippet, sent the same way) needs before
 //! it reaches a device.
 //!
-//! A paste of more than one line waits for the user to confirm it, seeing
-//! the exact text and how many lines it has. The user may turn that off
-//! (a preference, [`crate::preferences::Preferences::confirm_multi_line_paste`])
-//! for every host except production ones, which always ask. The text is sent
-//! line by line, each line with its own line break, with an optional delay
+//! A paste with a line break in it is what runs something on a device, so it
+//! waits for the user to confirm it, seeing the text and how many lines it
+//! has. On a production host any line break asks, a trailing one included,
+//! whatever the preferences say. Elsewhere the user decides, with two
+//! preferences ([`PasteRules`]): more than one line, and a single line that
+//! ends with its line break. In a multi-send group of several sessions any
+//! line break asks under the first one. A paste with control characters
+//! (an escape sequence, a backspace) asks on every host, shown with visible
+//! marks, and the bracketed-paste end marker is taken out of it. The text is
+//! sent line by line, each line with its own line break, with an optional delay
 //! between lines for slow devices (the inherited `paste_line_delay` setting).
 //!
 //! The environment a host is marked as (production, staging, lab) also gives
@@ -53,32 +58,132 @@ impl PasteSafety {
     }
 }
 
+/// What the user's preferences say about confirming a paste
+/// ([`crate::preferences::Preferences::confirm_multi_line_paste`] and
+/// [`crate::preferences::Preferences::confirm_line_break_paste`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasteRules {
+    /// A paste of more than one line asks (in a multi-send group of
+    /// several sessions: a paste with a line break anywhere asks).
+    pub confirm_multi_line: bool,
+    /// A single line that ends with its line break asks.
+    pub confirm_line_break: bool,
+}
+
+impl PasteRules {
+    /// Both questions turned off: only production hosts and control
+    /// characters still ask.
+    pub const OFF: PasteRules = PasteRules {
+        confirm_multi_line: false,
+        confirm_line_break: false,
+    };
+}
+
+impl Default for PasteRules {
+    fn default() -> Self {
+        Self {
+            confirm_multi_line: true,
+            confirm_line_break: false,
+        }
+    }
+}
+
 /// How a paste goes out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PastePlan {
     /// The text split into lines, each with its own line break (`\r\n`,
-    /// `\n` or `\r`, as pasted); the last one may have none.
+    /// `\n` or `\r`, as pasted); the last one may have none. The
+    /// bracketed-paste end marker is not in them.
     pub lines: Vec<String>,
     /// Whether the user must confirm it, shown the text, before any line
     /// is sent.
     pub confirm: bool,
     /// Milliseconds to wait between two lines.
     pub line_delay_ms: u32,
+    /// The text as the question shows it: control characters as marks
+    /// (`^[`, `^H`, `^?`), everything else as sent.
+    pub shown: String,
+    /// The paste holds control characters other than tab and line breaks.
+    pub controls: bool,
+    /// The bracketed-paste end marker was in the text and is not sent.
+    pub marker_removed: bool,
 }
 
-/// How `text` is pasted into a session with `safety`: confirmed first if it
-/// has more than one line and either the user wants multi-line pastes
-/// confirmed (`confirm_multi_line`) or the host is a production one. One
-/// line, with or without its line break, never asks.
-pub fn plan_paste(text: &str, safety: &PasteSafety, confirm_multi_line: bool) -> PastePlan {
-    let lines = paste_lines(text);
-    let confirm = lines.len() > 1 && (confirm_multi_line || safety.always_confirms());
-    PastePlan {
-        lines,
-        confirm,
-        line_delay_ms: safety.line_delay_ms.min(MAX_PASTE_LINE_DELAY_MS),
+impl PastePlan {
+    /// Whether any line ends with a line break.
+    pub fn has_line_break(&self) -> bool {
+        self.lines
+            .iter()
+            .any(|line| line.ends_with('\n') || line.ends_with('\r'))
     }
+}
+
+/// How `text` is pasted into a session with `safety`. It asks when it holds
+/// control characters; on a production host when it holds a line break;
+/// else when it has more than one line (`confirm_multi_line`) or a line
+/// break (`confirm_line_break`). A line with no line break goes in at once:
+/// it runs nothing.
+pub fn plan_paste(text: &str, safety: &PasteSafety, rules: PasteRules) -> PastePlan {
+    let (clean, marker_removed) = without_paste_end(text);
+    let controls = has_controls(text);
+    let mut plan = PastePlan {
+        lines: paste_lines(&clean),
+        confirm: false,
+        line_delay_ms: safety.line_delay_ms.min(MAX_PASTE_LINE_DELAY_MS),
+        shown: shown(&clean),
+        controls,
+        marker_removed,
+    };
+    let line_break = plan.has_line_break();
+    plan.confirm = controls
+        || (line_break && (safety.always_confirms() || rules.confirm_line_break))
+        || (plan.lines.len() > 1 && rules.confirm_multi_line);
+    plan
+}
+
+/// Control characters that are not tab or a line break: C0 (escape,
+/// backspace, bell, NUL...), DEL and C1 (the 8-bit CSI among them).
+fn is_control(character: char) -> bool {
+    character.is_control() && !matches!(character, '\t' | '\n' | '\r')
+}
+
+fn has_controls(text: &str) -> bool {
+    text.chars().any(is_control)
+}
+
+/// `text` without the bracketed-paste end marker (`ESC [ 201 ~`, or its
+/// 8-bit form), which would end the terminal's bracket early: removing one
+/// can join the pieces of another, so it goes on until none is left.
+fn without_paste_end(text: &str) -> (String, bool) {
+    let mut text = text.to_string();
+    let mut removed = false;
+    loop {
+        let before = text.len();
+        text = text.replace("\u{1b}[201~", "").replace("\u{9b}201~", "");
+        if text.len() == before {
+            return (text, removed);
+        }
+        removed = true;
+    }
+}
+
+/// `text` for the question: each control character as `^` and the
+/// character 64 above it (`^[`, `^H`; `^?` for DEL), a C1 one as `\u{..}`.
+fn shown(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            c if !is_control(c) => shown.push(c),
+            '\u{7f}' => shown.push_str("^?"),
+            c if (c as u32) < 0x20 => {
+                shown.push('^');
+                shown.push(char::from_u32(c as u32 + 64).unwrap_or('?'));
+            }
+            c => shown.push_str(&format!("\\u{{{:x}}}", c as u32)),
+        }
+    }
+    shown
 }
 
 /// Whether a snippet's steps (#23) wait for the user's yes, shown what they
@@ -145,16 +250,18 @@ pub struct GroupPastePlan {
 /// How a paste goes out to the group's `members`, each the text it is to
 /// receive (the same for a paste; a snippet is filled per member) and its
 /// safety. See [`plan_paste`] for each member's own rules.
-pub fn plan_group_paste(
-    members: &[(&str, PasteSafety)],
-    confirm_multi_line: bool,
-) -> GroupPastePlan {
+pub fn plan_group_paste(members: &[(&str, PasteSafety)], rules: PasteRules) -> GroupPastePlan {
     let plans: Vec<PastePlan> = members
         .iter()
-        .map(|(text, safety)| plan_paste(text, safety, confirm_multi_line))
+        .map(|(text, safety)| plan_paste(text, safety, rules))
         .collect();
+    // Several sessions at once: a line break anywhere runs on all of them,
+    // and most imported hosts are not marked, so it asks under the
+    // multi-line preference (production members ask in their own plan).
+    let several = members.len() > 1;
     GroupPastePlan {
-        confirm: plans.iter().any(|plan| plan.confirm),
+        confirm: plans.iter().any(|plan| plan.confirm)
+            || (several && rules.confirm_multi_line && plans.iter().any(PastePlan::has_line_break)),
         environment: members
             .iter()
             .filter_map(|(_, safety)| safety.environment)
