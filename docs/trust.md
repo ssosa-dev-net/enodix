@@ -481,6 +481,12 @@ app, installed with `pip --no-index` (no network). Only libraries you tick
 `pip` with your `pip` configuration (its index, its proxy). Choosing your
 own interpreter installs nothing.
 
+The check of an interpreter and every step of the setup run in a new,
+empty folder of their own that only you can write, removed when the step
+ends; never in the system's temp folder, which on Linux every user of the
+computer shares (Python imports from the folder it runs in first). The
+check imports nothing before it has taken that folder off Python's path.
+
 ## What the app never does
 
 - It sends no telemetry, usage statistics or crash reports, and has no
@@ -550,7 +556,11 @@ own interpreter installs nothing.
   workspace can still cause: the snippets you choose to run send what
   they say, and a built-in definition's commands are sent to a host whose
   backup on login you approved. Its hosts' addresses decide where your
-  logins go. Read a workspace you did not write before you use it, as you
+  logins go. Its serial ports are only ever port names (`COM3`,
+  `\\.\COM3`, or a terminal device under `/dev/tty*`, `/dev/cu*`,
+  `/dev/pts/` or `/dev/serial/`): a network path or any other file is
+  refused, as Windows would otherwise sign in to the server a network path
+  names. Read a workspace you did not write before you use it, as you
   would a script.
 - **Files from a device.** A file is downloaded under the name the device
   gives it, so a name that could leave the folder you chose (`..\`, a

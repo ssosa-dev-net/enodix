@@ -16,8 +16,8 @@
 # With "dry-run" (a build by hand, which never publishes) the failures are
 # printed as warnings and the script exits 0.
 #
-# What it cannot check, and the maintainer does: that the smoke test and the
-# lab suite ran on this commit and their output is attached to the release's
+# What it cannot check, and the maintainer does: that the lab suite ran on this
+# commit and its output is attached to the release's
 # ticket, and that no tag is cut in the middle of a wave.
 set -euo pipefail
 

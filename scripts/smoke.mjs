@@ -36,6 +36,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -48,8 +49,8 @@ import {
   createServer as createTcpServer,
   connect as tcpConnect,
 } from "node:net";
-import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { tmpdir as osTmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import {
@@ -386,6 +387,9 @@ const apps = [];
 const netLogs = { file: "", copies: 0, found: [] };
 /** The watch on the app's connections over the whole run (#115). */
 let connections = null;
+// The temp folder by its long name: on a CI runner it is given as RUNNER~1, and the
+// app reports the long path (a workspace's own path is compared with it).
+const tmpdir = () => realpathSync.native(osTmpdir());
 const userData = mkdtempSync(join(tmpdir(), "enodix-smoke-"));
 // The app's own data folder, listing workspaces but none to reopen, so the
 // first window is the welcome view.
@@ -1713,6 +1717,7 @@ function startApp(env = {}) {
     process.env.SMOKE_NET_LOGS ?? userData,
     "webview-net-log.json",
   );
+  mkdirSync(dirname(netLogs.file), { recursive: true });
   harvestNetLog();
   netLogs.copies += 1;
   const browserArguments = `--remote-debugging-port=${DEVTOOLS_PORT} ${netLogArguments(netLogs.file)}`;
@@ -1958,9 +1963,11 @@ async function pageTargets() {
 }
 
 /** A minimal DevTools protocol client for the app's page. */
-async function connectDevTools() {
-  const page = await until("the app's webview", async () =>
-    (await pageTargets()).at(0),
+async function connectDevTools(timeout = TIMEOUT_MS) {
+  const page = await until(
+    "the app's webview",
+    async () => (await pageTargets()).at(0),
+    timeout,
   );
   return connectTarget(page);
 }
@@ -2558,7 +2565,9 @@ async function main() {
   if (pagePorts.clear.listening.length < 2) connections.allow(CLEAR_PORT);
   if (pagePorts.tls.listening.length < 2) connections.allow(TLS_PORT);
   const app = startApp();
-  const devtools = await connectDevTools();
+  // The first copy on a fresh machine (a CI runner) takes WebView2 a while to
+  // bring up: wait longer than for the later copies.
+  const devtools = await connectDevTools(90000);
 
   const evaluate = evaluateIn(devtools);
   const text = (selector) =>
@@ -2684,6 +2693,7 @@ async function main() {
     await checkContrast(evaluate, name);
     const folder = process.env.SMOKE_SCREENSHOTS;
     if (!folder) return;
+    mkdirSync(folder, { recursive: true });
     const { data } = await devtools.send("Page.captureScreenshot");
     writeFileSync(join(folder, `${name}.png`), Buffer.from(data, "base64"));
   };
@@ -2694,6 +2704,16 @@ async function main() {
   );
   const heading = await until("the app name on screen", () => text("h1"));
   if (heading !== name) fail(`heading ${heading} differs from title ${name}`);
+  // The screen and window the run sees (a CI runner's is small), for reading a
+  // failure that depends on size.
+  console.log(
+    "window:",
+    JSON.stringify(
+      await evaluate(`({ inner: [innerWidth, innerHeight], outer: [outerWidth, outerHeight],
+        screen: [screen.width, screen.height], available: [screen.availWidth, screen.availHeight],
+        ratio: devicePixelRatio })`),
+    ),
+  );
   await screenshot("quick-connect");
   step(`app launched, named "${name}"`);
 
@@ -2964,7 +2984,9 @@ async function main() {
   );
   await devtools.send("Browser.setWindowBounds", {
     windowId,
-    bounds: { width: bounds.width - 300, height: bounds.height - 200 },
+    // 800 px wide whatever the window started at: later steps ("at 800 px")
+    // rely on it, and a CI runner's screen starts it narrower (1028 px).
+    bounds: { width: 800, height: bounds.height - 200 },
   });
   await type("size\r");
   const sizeAfter = await until("a new size from `size`", async () => {

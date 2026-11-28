@@ -18,9 +18,10 @@
 # (the key file's contents) and TAURI_SIGNING_PRIVATE_KEY_PASSWORD, kept in
 # the `release` environment (which only tags v* and main may use). The
 # release script takes them out of its environment before it builds and
-# gives them to the signer alone, after the build. The smoke test, the
-# containerlab suite and the installer checks run on the maintainer's
-# computer before the tag is pushed.
+# gives them to the signer alone, after the build. The smoke test is
+# part of CI (its "Smoke test (Windows)" job), which the release gate
+# requires green on the tagged commit; the containerlab suite and the
+# installer checks run on the maintainer's computer before the tag is pushed.
 name: Release
 
 on:

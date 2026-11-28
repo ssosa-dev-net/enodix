@@ -59,9 +59,12 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// What the check runs inside the interpreter. Passed hex-encoded on one
 /// line (`exec(bytes.fromhex(...))`), so that no shell or batch-file quoting
 /// can damage it. It leaves the current folder out of `sys.path`, so that a
-/// stray `enodix` folder there is not taken for the package.
-const PROBE: &str = r#"import json, sys
+/// stray `enodix` folder there is not taken for the package, and imports
+/// nothing before it has (`sys` is built in): it also runs in a
+/// [`RunFolder`] (#90).
+const PROBE: &str = r#"import sys
 sys.path[:] = [p for p in sys.path if p not in ("", ".")]
+import json
 info = {"probe": 1, "version": list(sys.version_info[:3]), "executable": sys.executable}
 try:
     import enodix
@@ -289,7 +292,11 @@ pub fn probe(candidate: &Candidate) -> Result<Interpreter, ProbeError> {
         return Err(ProbeError::NotFound(program.display().to_string()));
     }
     let code = format!("exec(bytes.fromhex('{}').decode())", hex(PROBE));
-    let mut command = quiet_command(&candidate.program);
+    let folder = RunFolder::new().map_err(|error| ProbeError::CannotStart {
+        program: name.clone(),
+        reason: format!("no private folder to run it in could be made: {error}"),
+    })?;
+    let mut command = quiet_command(&candidate.program, folder.path());
     command.args(&candidate.args).arg("-c").arg(code);
     let mut lines = Vec::new();
     let ended = run(command, Some(PROBE_TIMEOUT), None, &mut |line| {
@@ -961,7 +968,11 @@ pub fn create_environment(
         progress(SetupProgress::Step {
             description: capitalised(&step),
         });
-        let mut command = quiet_command(program);
+        let folder = RunFolder::new().map_err(|error| SetupError::Failed {
+            step: step.clone(),
+            reason: format!("no private folder to run it in could be made: {error}"),
+        })?;
+        let mut command = quiet_command(program, folder.path());
         command.args(&args).env("PIP_NO_INPUT", "1");
         let mut lines = Vec::new();
         let ended = run(command, None, Some(canceller), &mut |line| {
@@ -1054,8 +1065,49 @@ pub(crate) fn leave_the_bundle(command: &mut Command) {
     }
 }
 
+/// An empty folder only this user can write, for a Python the app starts
+/// to run in (#90), removed again when dropped.
+///
+/// Python puts the folder it runs in first on its import path for `-c` and
+/// `-m`, so that folder must not be one where someone else can leave a
+/// module: not the system's temp folder itself, which on Unix every user
+/// shares. A new folder with a random name is made inside it, which fails
+/// if the name is taken, so it is never a folder someone else made; on
+/// Unix it is made for its owner alone (0700). On Windows the temp folder
+/// is the user's own, and the new folder inherits its access.
+pub(crate) struct RunFolder(PathBuf);
+
+impl RunFolder {
+    pub(crate) fn new() -> io::Result<Self> {
+        let path =
+            std::env::temp_dir().join(format!("enodix-python-{}", uuid::Uuid::new_v4().simple()));
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
+        builder.create(&path)?;
+        Ok(Self(path))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for RunFolder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A command with no window of its own (on Windows a console would flash
-/// up for every check), its input closed and its output captured.
+/// up for every check), its input closed and its output captured, started
+/// in `folder` (a [`RunFolder`], or a folder its caller trusts as much).
 ///
 /// Elsewhere it starts in a session of its own, so that it has no
 /// terminal either (as a Windows process without a console: the headless
@@ -1063,14 +1115,14 @@ pub(crate) fn leave_the_bundle(command: &mut Command) {
 /// process group holds the processes it starts (`crate::process`). Start
 /// it with `crate::process::start`. Started from an AppImage, it gets none
 /// of the bundle's variables ([`leave_the_bundle`]).
-pub(crate) fn quiet_command(program: &OsStr) -> Command {
+pub(crate) fn quiet_command(program: &OsStr, folder: &Path) -> Command {
     let mut command = Command::new(program);
     leave_the_bundle(&mut command);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .current_dir(std::env::temp_dir())
+        .current_dir(folder)
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUTF8", "1");
     #[cfg(windows)]
