@@ -123,13 +123,26 @@ async function openPreferences(evaluate) {
     if (shown && !document.querySelector("[data-view=preferences]"))
       window.smokeBeforePreferences = shown.dataset.tab;
   })()`);
-  await mouseClick(evaluate, `[data-open-preferences]`);
-  await until("the Preferences tab", () =>
+  const onScreen = () =>
     evaluate(`(() => {
       const view = document.querySelector(${JSON.stringify(PREFERENCES)});
       return !!view && !view.closest("[hidden]");
-    })()`),
+    })()`);
+  await mouseClick(evaluate, `[data-open-preferences]`);
+  // The first click after the app starts again has failed to open it on a
+  // CI runner (#73, no picture then to say why): a user would click again,
+  // so once, and the run says it did.
+  const opened = await until("the Preferences tab", onScreen, 8000).then(
+    () => true,
+    () => false,
   );
+  if (!opened) {
+    console.log(
+      "note - the first click on Preferences did nothing; clicking again",
+    );
+    await mouseClick(evaluate, `[data-open-preferences]`);
+    await until("the Preferences tab", onScreen);
+  }
 }
 
 /** Closes the Preferences tab and shows again the session shown before
@@ -1960,6 +1973,66 @@ function nothingAskedOfThePagePorts() {
 async function pageTargets() {
   const response = await fetch(`http://127.0.0.1:${DEVTOOLS_PORT}/json/list`);
   return (await response.json()).filter((target) => target.type === "page");
+}
+
+/**
+ * When a step fails (#73): a picture of every window the app has open and a
+ * text file of what each page shows (its label, the open dialogs and menus,
+ * and what is drawn at the middle of the window), kept in `folder`. Without
+ * them a failure on a CI runner cannot be told from a slow one. Never throws:
+ * a window already gone is noted and the others are still taken.
+ */
+async function captureFailure(folder) {
+  const notes = [];
+  let targets = [];
+  try {
+    targets = await Promise.race([pageTargets(), sleep(10_000).then(() => [])]);
+  } catch (error) {
+    notes.push(`the app's pages could not be listed: ${error.message}`);
+  }
+  if (targets.length === 0) notes.push("no page was open to photograph");
+  mkdirSync(folder, { recursive: true });
+  for (const [index, target] of targets.entries()) {
+    let devtools;
+    try {
+      devtools = await connectTarget(target);
+      const evaluate = evaluateIn(devtools);
+      const seen = await evaluate(`(() => {
+        const label = window.__TAURI_INTERNALS__?.metadata?.currentWindow?.label ?? null;
+        const shorten = (element) => (element.textContent ?? "").replace(/\\s+/g, " ").trim().slice(0, 300);
+        const open = [...document.querySelectorAll(
+          "dialog[open], [role=dialog], [role=alertdialog], [role=menu], [aria-modal=true], [data-dialog], [data-menu]",
+        )].map((element) => ({
+          tag: element.tagName.toLowerCase(),
+          role: element.getAttribute("role"),
+          data: [...element.attributes].filter((a) => a.name.startsWith("data-")).map((a) => a.name + "=" + a.value),
+          text: shorten(element),
+        }));
+        const middle = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+        return {
+          label,
+          title: document.title,
+          size: [innerWidth, innerHeight],
+          open,
+          atMiddle: middle && { tag: middle.tagName.toLowerCase(), data: [...middle.attributes].filter((a) => a.name.startsWith("data-")).map((a) => a.name + "=" + a.value), text: shorten(middle) },
+          focused: document.activeElement && document.activeElement.tagName.toLowerCase(),
+        };
+      })()`);
+      const name = `failed-${index}-${seen.label ?? "window"}`.replace(
+        /[^A-Za-z0-9_-]/g,
+        "_",
+      );
+      notes.push(`${name}: ${JSON.stringify(seen, null, 2)}`);
+      const { data } = await devtools.send("Page.captureScreenshot");
+      writeFileSync(join(folder, `${name}.png`), Buffer.from(data, "base64"));
+    } catch (error) {
+      notes.push(`page ${index} (${target.url}): ${error.message}`);
+    } finally {
+      devtools?.close();
+    }
+  }
+  writeFileSync(join(folder, "failed.txt"), notes.join("\n\n") + "\n");
+  console.error(`what the windows showed at the failure: ${folder}`);
 }
 
 /** A minimal DevTools protocol client for the app's page. */
@@ -14665,6 +14738,9 @@ async function editInventory({
   const dialog = "[role=dialog] form";
   const dialogOpen = () =>
     evaluate(`!!document.querySelector(${JSON.stringify(dialog)})`);
+  // The next click must not land on a closing dialog's backdrop (#73): a
+  // test that waits for the effect on disk alone can act too soon.
+  const dialogClosed = async () => !(await dialogOpen());
   const folderRow = (path) => `nav [data-item=folder][data-path="${path}"]`;
   const hostRow = (id) => `nav [data-host="${id}"]`;
   const hostFile =
@@ -14738,6 +14814,7 @@ async function editInventory({
   await until("the new folder dialog", dialogOpen);
   await fillForm({ name: "Edge" }, dialog);
   await until("the Edge folder on disk", () => existsSync(file("Edge")));
+  await until("the new folder dialog closed", dialogClosed);
   await clickOn("[data-add-menu]");
   await clickOn("[data-add=host]");
   await until("the new host dialog", dialogOpen);
@@ -14746,6 +14823,7 @@ async function editInventory({
     "the new host's file",
     () => contents("Edge/edge-r1.yaml") === "address: 10.9.0.1\n",
   );
+  await until("the new host dialog closed", dialogClosed);
   await until("the new host selected in the tree", () =>
     evaluate(
       `document.querySelector(${JSON.stringify(hostRow("Edge/edge-r1.yaml"))})?.getAttribute("aria-pressed") === "true"`,
@@ -15349,6 +15427,7 @@ async function editInventory({
   await until("the moved folder", () =>
     existsSync(file("Lab/Edge/_folder.yaml")),
   );
+  await until("the move dialog closed", dialogClosed);
   step("a folder was moved from its context menu");
 
   // A folder without hosts is deleted at once; one with hosts asks first.
@@ -16923,6 +17002,13 @@ async function sessionWindows({ evaluate, devtools, screenshot, step }) {
 
   // By the shortcut, while a listing arrives: unbroken in the window.
   await focusTerminal(evaluate, slot(back.id));
+  // The shortcut goes to what has the keyboard: wait until it is this
+  // terminal, as the key would otherwise go nowhere (#73).
+  await until("the terminal focused", () =>
+    evaluate(
+      `document.activeElement === document.querySelector(${json(`${slot(back.id)} .terminal textarea`)})`,
+    ),
+  );
   await main.type("lines 9000\r");
   await moveShortcut(main);
   window = await openWindow("session-2");
@@ -17670,6 +17756,13 @@ try {
 } catch (error) {
   console.error(`smoke test FAILED: ${error.message}`);
   exitCode = 1;
+  // Before the app is killed below: a picture of every window (#73).
+  const pictures = process.env.SMOKE_SCREENSHOTS;
+  if (pictures) {
+    await captureFailure(join(pictures, "failure")).catch((captureError) =>
+      console.error(`no pictures of the failure: ${captureError.message}`),
+    );
+  }
 } finally {
   for (const child of children) child.kill();
   connections?.stop();

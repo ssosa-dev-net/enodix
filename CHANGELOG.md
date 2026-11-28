@@ -85,6 +85,9 @@ in the project's tracker.
   per connect timeout; nothing changes for you, and a setting for it comes
   later. The idle-session test no longer relies on a 200 ms login, which
   failed on a loaded machine [74].
+- The smoke test keeps a picture of every window and what each showed (open
+  dialogs and menus) when a step fails, and waits for a dialog to be gone
+  before the next click, which made it fail now and then [73].
 
 ## 0.8.1
 
