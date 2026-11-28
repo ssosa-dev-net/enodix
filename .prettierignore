@@ -5,3 +5,4 @@
 /docs/
 package-lock.json
 /crates/core/tests/fixtures/
+/src/test/paste-plans.json

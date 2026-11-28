@@ -5,7 +5,8 @@
 //! only from this file, and this test fails when the file is not what the
 //! core plans (default preferences). After changing the rule or the cases,
 //! rewrite the file with `UPDATE_PASTE_PLANS=1 cargo test -p enodix-core
-//! --test paste_plan_fixtures` and look at the diff.
+//! --test paste_plan_fixtures` and look at the diff. (Prettier skips the
+//! file, so what this writes needs no formatting.)
 
 use std::fs;
 use std::path::PathBuf;
