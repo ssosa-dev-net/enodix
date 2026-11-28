@@ -119,8 +119,15 @@ From a run you can:
   workspace is now. Hosts added to the folder since are included, and hosts
   that are gone are skipped. A run does not keep your answers to variables
   whose names look like secrets (password, secret, key, token, community and
-  the like), so Run again asks for them again, and where the device echoes
-  one in the output it is kept as `********`.
+  the like), so Run again asks for them again. Where it shows the line it
+  sent, an answer is hidden as `********`: in the device's echo of the line
+  (the prompt, then the line you sent) and in the error message that quotes
+  the line ("no prompt after ..."). It is hidden only there, never by
+  searching the text for it, so an answer such as `1`, `a` or `show` cannot
+  turn ordinary output into asterisks. What a command prints is the device's
+  and stays as it was, an answer in it included. The echo is recognised even if the device shows its blanks differently
+  or wraps it over several lines; a device that does not echo shows
+  nothing to hide, and its output is left as it is.
 - **Delete…**: remove the run from disk.
 
 Output can contain whatever the device printed, passwords and keys included.

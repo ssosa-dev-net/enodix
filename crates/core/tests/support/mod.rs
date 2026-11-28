@@ -395,9 +395,28 @@ pub enum Misbehaviour {
     Pause(Duration),
 }
 
+/// How a shell echoes what is typed; see [`ServerQuirks::echo`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EchoStyle {
+    /// Every byte as typed.
+    #[default]
+    Normal,
+    /// Nothing at all: a device that does not echo.
+    Off,
+    /// A line break after every `n` bytes typed: a terminal width.
+    WrapAt(usize),
+    /// Blanks are echoed only when something else follows them: a line
+    /// editor that shows no trailing blanks.
+    TrimBlanks,
+    /// A pause of this long after `n` bytes, so that the echo arrives in
+    /// two reads.
+    PauseAfter(usize, Duration),
+}
+
 /// How a test server misbehaves on purpose; see [`TestSshServer::quirks`].
 #[derive(Default)]
 pub struct ServerQuirks {
+    echo: Mutex<EchoStyle>,
     misbehave: Mutex<HashMap<Stage, Misbehaviour>>,
     auth_banner: Mutex<Option<String>>,
     shell_banner: Mutex<Option<Vec<u8>>>,
@@ -406,6 +425,11 @@ pub struct ServerQuirks {
 }
 
 impl ServerQuirks {
+    /// From now on, shells echo what is typed in this style.
+    pub fn echo(&self, style: EchoStyle) {
+        *self.echo.lock().unwrap() = style;
+    }
+
     /// From now on, the server refuses to forward connections, as a jump
     /// host whose administrator does not allow it (`AllowTcpForwarding
     /// no`).
@@ -2452,7 +2476,39 @@ impl Handler for ScriptedShell {
                 session.data(channel, &b"\r\n"[..])?;
                 self.run_line(channel, session)?;
             } else {
-                session.data(channel, vec![byte])?;
+                let style = *self.quirks.echo.lock().unwrap();
+                let typed = self.channels.entry(channel).or_default().line.len();
+                let blank = byte == b' ' || byte == b'\t';
+                match style {
+                    EchoStyle::Normal => session.data(channel, vec![byte])?,
+                    EchoStyle::Off => {}
+                    EchoStyle::WrapAt(width) => {
+                        session.data(channel, vec![byte])?;
+                        if width > 0 && (typed + 1).is_multiple_of(width) {
+                            session.data(channel, &b"\r\n"[..])?;
+                        }
+                    }
+                    EchoStyle::TrimBlanks => {
+                        // Blanks wait for the byte after them.
+                        if !blank {
+                            let line = &self.channels[&channel].line;
+                            let held = line
+                                .iter()
+                                .rev()
+                                .take_while(|b| **b == b' ' || **b == b'\t')
+                                .count();
+                            let mut shown = line[line.len() - held..].to_vec();
+                            shown.push(byte);
+                            session.data(channel, shown)?;
+                        }
+                    }
+                    EchoStyle::PauseAfter(count, pause) => {
+                        if typed == count {
+                            tokio::time::sleep(pause).await;
+                        }
+                        session.data(channel, vec![byte])?;
+                    }
+                }
                 self.channels.entry(channel).or_default().line.push(byte);
             }
         }

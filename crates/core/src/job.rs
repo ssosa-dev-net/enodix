@@ -461,6 +461,10 @@ struct HostWork {
     /// The snippet's lines for this host; empty while variables are
     /// missing (and for a config backup).
     lines: Vec<String>,
+    /// The same lines with the answers to secret-looking variables
+    /// hidden: what a failure reason and the kept output may show of them
+    /// (#94). Equal to `lines` when there are none.
+    shown_lines: Vec<String>,
     /// For a config backup: what fetches the configuration.
     backup: Option<BackupWork>,
     /// For filling in from devices: the NAPALM driver.
@@ -744,11 +748,39 @@ pub fn plan(
     if let Some(snippet) = workspace.snippet(name).filter(|s| s.steps.is_some()) {
         return Err(PlanError::SnippetHasSteps(snippet.name.clone()));
     }
+    let step_answers = answers;
     let answers: Variables = answers.iter().collect();
     let ids: Vec<Option<HostId>> = plan.hosts.iter().map(|h| Some(h.id.clone())).collect();
     match workspace.expand_snippet_for_each(name, &ids, &answers) {
         Ok(lines) => {
-            for (host, lines) in plan.hosts.iter_mut().zip(lines) {
+            // The lines again with the secret-looking answers hidden, for
+            // what is kept of them (#94).
+            let hidden: Variables = step_answers
+                .iter()
+                .map(|(name, answer)| {
+                    let hide = crate::import::is_secret_name(name) && !answer.is_empty();
+                    (
+                        name,
+                        if hide {
+                            run::HIDDEN_SECRET
+                        } else {
+                            answer.as_str()
+                        },
+                    )
+                })
+                .collect();
+            // Failing closed: if the second expansion cannot be made as
+            // wanted, every line is shown as hidden whole.
+            let mut shown = workspace
+                .expand_snippet_for_each(name, &ids, &hidden)
+                .unwrap_or_default();
+            shown.resize(lines.len(), Vec::new());
+            for ((host, lines), shown) in plan.hosts.iter_mut().zip(lines).zip(shown) {
+                host.work.shown_lines = if shown.len() == lines.len() {
+                    shown
+                } else {
+                    vec![run::HIDDEN_SECRET.to_string(); lines.len()]
+                };
                 host.work.lines = lines;
             }
         }
@@ -923,6 +955,7 @@ fn runnable(
         privilege_prompt: given(&definition.privilege_prompt),
         disable_paging: given(&definition.disable_paging),
         lines: Vec::new(),
+        shown_lines: Vec::new(),
         backup,
         napalm_driver: None,
         remote: None,
@@ -962,6 +995,7 @@ fn script_runnable(
         privilege_prompt: None,
         disable_paging: None,
         lines: Vec::new(),
+        shown_lines: Vec::new(),
         backup: None,
         napalm_driver: None,
         remote: None,
@@ -1023,6 +1057,7 @@ fn enrich_runnable(
         privilege_prompt: None,
         disable_paging: None,
         lines: Vec::new(),
+        shown_lines: Vec::new(),
         backup: None,
         napalm_driver: Some(driver),
         remote: None,
@@ -1117,6 +1152,7 @@ fn file_runnable(
         privilege_prompt: None,
         disable_paging: None,
         lines: Vec::new(),
+        shown_lines: Vec::new(),
         backup: None,
         napalm_driver: None,
         remote: Some(crate::files::join_path(&folder, name)),

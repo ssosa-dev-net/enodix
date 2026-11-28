@@ -511,6 +511,8 @@ export interface CleanedRuns {
   runs: number;
   answers: number;
   failed: string[];
+  /** Reasons left as they were: they may quote a short answer. */
+  left: string[];
 }
 
 /**

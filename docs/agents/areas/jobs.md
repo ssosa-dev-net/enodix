@@ -488,12 +488,32 @@ error]`; disabled with a title per `unsaveable`) in JobTab's
   `is_secret_name`), so `run.yaml` never holds those answers; `read_run`
   strips them again from a file kept earlier, so Run again (`plan_again`)
   asks for them whether or not the file was cleaned. A snippet job's
-  `HostRunner` hides the non-empty values of those answers
-  (`workspace::secret_answer_values`) as `HIDDEN_SECRET` in the output it
-  keeps and emits, like the enable secret's echo (`answered_secrets`,
-  `add_output`; complete lines only, longest value first). One-time clean-up:
-  `RunStore::clean_secret_answers()` → `CleanedRuns { runs, answers,
-  failed }` walks `<root>/<workspace>/<run>/run.yaml`, edits only
+  `HostRunner` never builds a failure reason from them: `plan` expands the
+  snippet a second time with the secret-looking answers as `HIDDEN_SECRET`
+  (`HostWork::shown_lines`), and the reasons quote that line
+  (`no prompt after "<line>"`, the password question). The echo in the
+  output is rewritten, not searched for the answer: `HostRunner::hide_echo`
+  (`Echo`, set while a line that holds an answer is sent, cleared when
+  `send` returns) takes the first output after the send that is the prompt
+  the line was typed at (`at`) followed by the line, compared without any
+  whitespace (trailing blanks, leading blanks, tabs shown as spaces, an
+  echo wrapped over up to 12 lines); a start that matches so far is held
+  back until the next line settles it, and one the device never finished
+  is kept as the line shown too (`end_echo`), as the first line's prompt
+  and the shown line. So the rule cannot touch ordinary
+  output: a one-character answer, a common word and a word inside a longer
+  one are all left alone
+  (`short_or_common_answers_do_not_turn_ordinary_output_into_asterisks`,
+  `a_short_answer_in_a_failure_reason_is_hidden_where_it_was_typed_only`).
+  Every place an answer can reach kept text, and its test, is listed in the
+  comment before `the_echo_is_hidden_whatever_its_blanks_are` in
+  `tests/job_results.rs`; the test server's `EchoStyle` quirk (normal, off,
+  wrapped, trailing blanks dropped, a pause in the middle) drives them. A
+  reason that is not closed by a quote and holds a removed answer is
+  listed in `CleanedRuns.left` too.
+  What a command prints (`echo x`) is the device's and keeps the answer.
+  One-time clean-up:  `RunStore::clean_secret_answers()` → `CleanedRuns { runs, answers,
+  failed, left }` walks `<root>/<workspace>/<run>/run.yaml`, edits only
   `step.answers` of a snippet step (as a YAML value: every other field,
   the output files and the order stay), writes `run.yaml.cleaning` and
   renames it over the file (interrupted: the old or the new file; a stale
@@ -510,7 +530,20 @@ error]`; disabled with a title per `unsaveable`) in JobTab's
   limits: old output files are not rewritten (an echoed answer in a run kept
   before stays in `output/`); a secret typed in a script job or in a
   snippet's own `{{...}}` text, not as an answer, is not an answer and is
-  not masked; a variable not named like a secret is kept.
+  not hidden; a variable not named like a secret is kept; a device that
+  wraps an echoed line at the terminal's width is not recognised (the line
+  stays as shown); what a command prints is not rewritten; a run that
+  cannot be cleaned (read-only file) is retried and named in the notice at
+  every start. Old reasons: the clean-up (and `read_run`, and `export` on
+  its copy) hides the removed values only inside the double quotes of
+  `hosts[].state.reason` and `cancel_reason` (`hide_in_reason`), as a whole
+  word, for answers of `SAFE_ANSWER_LENGTH` (4) characters or more, and
+  never anywhere else. A shorter answer, or one inside a longer word, is
+  left as it was and listed in `CleanedRuns.left` ("<workspace>/<run>: the
+  failure reason of <host>"; the notice says how many), since it cannot be
+  told from ordinary text; an export of such a run still holds it there.
+  Tests: `old_failure_reasons_are_cleaned_read_and_exported_without_the_secret`,
+  `the_clean_up_never_rewrites_text_it_cannot_tell_from_the_answer`.
 - A job run in a real window (#77, redesign spec #61; `src/job/live.rs`).
   Live jobs are the shell's, not one window's: core `LiveJobs` (`start(
 NewLiveJob { id, workspace (root), run, label, target, plan })`,

@@ -35,7 +35,9 @@
     aria-live="polite"
     data-data-notice={notices.length + (cleaned ? 1 : 0)}
   >
-    <p class="title">Where your data is</p>
+    <p class="title">
+      {notices.length > 0 ? "Where your data is" : "Kept job runs"}
+    </p>
     {#each notices as notice, index (index)}
       <p
         class="detail"
@@ -57,6 +59,14 @@
             cleaned.runs,
             "kept job run",
           )}. Kept runs no longer hold them; Run again asks for them.
+        {/if}
+        {#if cleaned.left.length > 0}
+          {plural(cleaned.left.length, "failure reason")} may still quote an answer
+          too short to tell from ordinary text, and {cleaned.left.length === 1
+            ? "was"
+            : "were"} left as {cleaned.left.length === 1
+            ? "it was"
+            : "they were"}.
         {/if}
         {#if cleaned.failed.length > 0}
           {plural(cleaned.failed.length, "kept run")} could not be cleaned and will
