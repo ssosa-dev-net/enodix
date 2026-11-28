@@ -523,12 +523,25 @@ own interpreter installs nothing.
   only asks: a session to such a host asks you before the login whether to
   forward your SSH agent, and nothing is forwarded unless you say so on
   this computer (an "always" is kept in the app's data folder, never in the
-  workspace, and covers that workspace, host, address and port only). Its scripts are code that runs as you, and its
-  platform definitions say what is sent at login (paging off, privileged
-  mode, the show command of back up on login; each must be one line, and a
-  definition whose command holds a line break is refused). Its hosts'
-  addresses decide where your logins go. Read a workspace you did not
-  write before you use it, as you would a script.
+  workspace, and covers that workspace, host, address and port only). Its scripts are code that runs as you. Its
+  platform definitions say what a job and a backup on login send (paging
+  off, privileged mode, the show command) and when your enable secret is
+  typed (the privilege password pattern); each command must be one line,
+  and a definition whose command holds a line break is refused. A
+  definition the workspace adds or changes is used for neither until you
+  have read and approved it on this computer: a job's pre-flight shows it
+  and the job refuses its hosts without connecting to them, and a backup on
+  login asks first. Its **Back up on login** setting only asks too: the
+  first backup of a host on this computer names the lines it would send
+  and sends nothing until you say so. These approvals are kept in the
+  app's data folder (`approvals.json`), never in the workspace; a
+  definition's covers it exactly as you read it, by a digest of every
+  command, pattern and name, so a changed definition asks again. What a
+  workspace can still cause: the snippets you choose to run send what
+  they say, and a built-in definition's commands are sent to a host whose
+  backup on login you approved. Its hosts' addresses decide where your
+  logins go. Read a workspace you did not write before you use it, as you
+  would a script.
 - **Files from a device.** A file is downloaded under the name the device
   gives it, so a name that could leave the folder you chose (`..\`, a
   drive, `\\server`) or that Windows cannot hold is refused: rename it on

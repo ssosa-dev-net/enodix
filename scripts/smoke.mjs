@@ -8354,9 +8354,32 @@ async function jobs({
     await until("jobs-b1's prompt in a terminal", async () =>
       (await screen()).includes("lab-r1#"),
     );
-    await until(
-      "the backup on login",
-      async () => (await backupMarker()) !== null,
+    // The setting is the workspace's (#89): the first backup on login of
+    // the host asks, naming what it sends, and sends nothing until then.
+    const question = `${SHOWN_SESSION} [data-login-backup-question]`;
+    await until("the backup on login's question", () => exists(question));
+    if ((await backupMarker())?.kind !== "asking") {
+      fail(`the header while the backup asks: ${json(await backupMarker())}`);
+    }
+    const asked = await evaluate(
+      `[...document.querySelectorAll(${json(`${question} [data-login-backup-command]`)})].map((c) => c.textContent)`,
+    );
+    if (!asked.includes("show running-config")) {
+      fail(`the question names ${json(asked)}`);
+    }
+    await screenshot("backup-on-login-question");
+    await clickOn(`${question} [data-login-backup-decision=always]`);
+    await until("the question answered", async () => !(await exists(question)));
+    if (
+      !readFileSync(join(appData, "approvals.json"), "utf8").includes("jobs-b1")
+    ) {
+      fail("the answer was not kept in the data folder");
+    }
+    step(
+      "the first backup on login asked, naming its commands, and the answer was kept on this computer",
+    );
+    await until("the backup on login", async () =>
+      ["saved", "unchanged", "failed"].includes((await backupMarker())?.kind),
     );
     const unchanged = await backupMarker();
     if (unchanged.kind !== "unchanged" || unchanged.version !== third.version) {

@@ -24,7 +24,9 @@
   import { forgetFinished, launchJob, type LiveJob } from "./jobs.svelte";
   import { jobDrafts, showPlan, started } from "./jobTabs.svelte";
   import { inventory } from "./inventory.svelte";
+  import PlatformReview from "./PlatformReview.svelte";
   import SaveJobForm from "./SaveJobForm.svelte";
+  import { approvePlatform, type PlatformInUse } from "./workspace";
   import { openView } from "./views";
   import { detachRun } from "./windows";
   import { python, pythonOff, refreshPython } from "./python.svelte";
@@ -243,6 +245,26 @@
       started(subject, live.run);
       step = "running";
     });
+  }
+
+  /**
+   * Approves a definition from the workspace as the pre-flight shows it
+   * (#89), then plans again so that its hosts no longer warn.
+   */
+  async function approve(platform: PlatformInUse) {
+    let approved = false;
+    await attempt(async () => {
+      await approvePlatform(platform.definition.name, platform.digest);
+      approved = true;
+    });
+    if (approved) await preflight();
+  }
+
+  /** Where a host's definition comes from, after its name. */
+  function sourceText(platform: PlatformInUse | undefined): string {
+    if (platform?.source === "changed") return " (changed by the workspace)";
+    if (platform?.source === "workspace") return " (the workspace's)";
+    return "";
   }
 
   /** Planned hosts the run would refuse for a host key (#129). */
@@ -566,6 +588,30 @@
         >
       {/if}
     </p>
+    {#each plan.unapprovedPlatforms as platform (platform.digest)}
+      <div
+        class="unapproved-platform"
+        data-job-unapproved-platform={platform.definition.name}
+      >
+        <p>
+          The workspace's definition of <strong
+            >{platform.definition.name}</strong
+          >
+          drives some of these hosts and is not approved on this computer: the job
+          sends its commands, and types the enable secret when its privilege question
+          matches. Read it before you approve it.
+        </p>
+        <PlatformReview {platform} />
+        <div class="approve-row">
+          <button
+            type="button"
+            data-platform-approve={platform.definition.name}
+            disabled={busy}
+            onclick={() => approve(platform)}>Approve on this computer</button
+          >
+        </div>
+      </div>
+    {/each}
     <div class="scroll">
       <table>
         <thead>
@@ -591,11 +637,18 @@
               <td class="details" data-job-destination={host.destination}>
                 {[
                   host.destination ? `To ${host.destination}` : "",
-                  host.platform ? `Platform ${host.platform}` : "",
+                  host.platform
+                    ? `Platform ${host.platform}${sourceText(host.platformInUse)}`
+                    : "",
                   host.environment === "production" ? "production" : "",
                 ]
                   .filter(Boolean)
                   .join(" · ")}
+                {#if host.platformWarning}
+                  <span class="host-key-warning" data-job-platform-warning
+                    >{host.platformWarning}</span
+                  >
+                {/if}
                 {#if host.hostKeys}
                   <span
                     class="host-key-warning"
@@ -997,6 +1050,25 @@
 
   .untrusted {
     color: var(--warning);
+  }
+
+  .unapproved-platform {
+    display: grid;
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-3);
+    border: 1px solid var(--warning-border);
+    border-radius: var(--radius-md);
+    background: var(--warning-bg);
+  }
+
+  .unapproved-platform p {
+    margin: 0;
+    font-size: var(--text-sm);
+  }
+
+  .approve-row {
+    display: flex;
+    justify-content: flex-end;
   }
 
   tr.production .outcome {

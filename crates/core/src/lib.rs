@@ -6,6 +6,7 @@
 //! through this API).
 
 pub mod app_state;
+pub mod approvals;
 pub mod configs;
 pub mod credentials;
 pub mod data_folders;

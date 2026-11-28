@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use enodix_core::approvals::LoginBackupKey;
 use enodix_core::configs::{ConfigStore, SaveOutcome};
 use enodix_core::credentials::{
     CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
@@ -37,7 +38,7 @@ use enodix_core::credentials::{
 use enodix_core::diff::DiffLine;
 use enodix_core::job::{
     self, HostResult, HostState, JobEvent, JobOptions, JobStep, JobTarget, LoginBackup,
-    LoginBackupOutcome, SessionLogin, JOB_TERMINAL_SIZE,
+    LoginBackupGate, LoginBackupOutcome, SessionLogin, JOB_TERMINAL_SIZE,
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::logging::{LogFolder, SessionLog};
@@ -1440,12 +1441,28 @@ async fn second_channel(run: &LabRun, device: &Device) -> Result<String, String>
     let profiles = run.profiles();
     let id = device.host_id();
     let configs = run.config_store(device, "login")?;
+    // Approved on this computer, as the user would at the first login
+    // (#89), with the definition if it is the lab workspace's.
+    let gate = LoginBackupGate::default();
+    let workspace_id = run.workspace.id().ok_or("the lab workspace has no id")?;
+    gate.approvals()
+        .approve_login_backup(LoginBackupKey {
+            workspace: workspace_id.to_string(),
+            host: id.to_string(),
+        })
+        .map_err(|error| error.to_string())?;
+    if let Some(listed) = run.workspace.host_platform_listed(&id) {
+        gate.approvals()
+            .approve_platform(&listed.definition)
+            .map_err(|error| error.to_string())?;
+    }
     let backup = LoginBackup::plan(
         &run.workspace,
         &profiles,
         &id,
         SessionLogin::Profile,
         configs,
+        &gate,
     )
     .ok_or("no backup on login applies to the device")?
     .with_command_timeout(run.timeout());
@@ -1480,6 +1497,7 @@ async fn second_channel(run: &LabRun, device: &Device) -> Result<String, String>
         LoginBackupOutcome::Failed { reason } => {
             return Err(format!("the backup on login failed: {reason}"))
         }
+        other => return Err(format!("the backup on login did not run: {other:?}")),
     };
 
     // Then a channel of our own on the same connection.
@@ -2155,6 +2173,9 @@ impl<'a> Conversation<'a> {
     /// The next backup on login the session reports, waiting at most
     /// `wait` for it (output meanwhile is kept for the next wait).
     pub async fn backup(&mut self, wait: Duration) -> Result<LoginBackupOutcome, String> {
+        // Said before anything is sent (#89): not how it ended.
+        self.backups
+            .retain(|outcome| *outcome != LoginBackupOutcome::Started);
         if !self.backups.is_empty() {
             return Ok(self.backups.remove(0));
         }
@@ -2168,6 +2189,7 @@ impl<'a> Conversation<'a> {
                     ))
                 }
                 Ok(None) => return Err("the session's events ended".into()),
+                Ok(Some(SessionEvent::Backup(LoginBackupOutcome::Started))) => {}
                 Ok(Some(SessionEvent::Backup(outcome))) => return Ok(outcome),
                 Ok(Some(SessionEvent::Output(bytes))) => {
                     self.events.acknowledge(bytes.len());

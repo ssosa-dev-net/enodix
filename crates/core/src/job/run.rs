@@ -11,6 +11,7 @@ use tokio::time::Instant;
 
 use super::script::{self, ScriptOptions};
 use super::{file, BackupWork, EnableSecret, JobPlan, JobStep, PlannedHost};
+use crate::approvals::Approvals;
 use crate::configs::{ConfigStore, SaveOutcome};
 use crate::enrich::CollectedFacts;
 use crate::files::Hashes;
@@ -85,6 +86,11 @@ pub struct JobOptions {
     /// How a script step runs its script (the interpreter, the headless
     /// binary); a script job cannot start without it.
     pub script: Option<ScriptOptions>,
+    /// What the user has approved on this computer: a host driven by a
+    /// platform definition from the workspace that is not approved here
+    /// fails without being connected to (#89). None by default, so only
+    /// built-in definitions run.
+    pub approvals: Approvals,
 }
 
 impl Default for JobOptions {
@@ -96,6 +102,7 @@ impl Default for JobOptions {
             output_limit: DEFAULT_OUTPUT_LIMIT,
             configs: None,
             script: None,
+            approvals: Approvals::in_memory(),
         }
     }
 }
@@ -586,6 +593,14 @@ impl HostRunner {
         // `parallel` connections are ever open.
         let mut permit = None;
         let mut session: Opened = None;
+        // Read as the host starts: an approval given since pre-flight
+        // counts, one taken back does too.
+        if let Some(platform) = &host.work.platform {
+            if !self.options.approvals.trusts(platform) {
+                let reason = super::platform_not_approved(platform, "nothing was sent to it");
+                return self.finish(host, session, failed(reason)).await;
+            }
+        }
         let state = tokio::select! {
             state = async {
                 match room.acquire_owned().await {

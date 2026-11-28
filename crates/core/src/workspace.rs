@@ -944,8 +944,17 @@ impl Workspace {
     /// The definition the platform that applies to host `id` (its own or
     /// inherited) names, if any (see [`Self::platform`]).
     pub fn host_platform(&self, id: &HostId) -> Option<&PlatformDefinition> {
+        Some(&self.host_platform_listed(id)?.definition)
+    }
+
+    /// The same definition as [`Self::host_platform`], with where it comes
+    /// from: what decides whether it needs the user's approval before
+    /// anything is sent with it out of sight (`crate::approvals`).
+    pub fn host_platform_listed(&self, id: &HostId) -> Option<&ListedPlatform> {
         let resolved = self.resolve_host(id)?;
-        self.platform(&resolved.settings.platform?.value)
+        let found =
+            crate::platform::find_listed(&self.platforms, &resolved.settings.platform?.value)?;
+        found.error.is_none().then_some(found)
     }
 
     /// Where files belong on host `id`: the file folder of the definition

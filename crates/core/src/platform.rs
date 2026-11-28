@@ -61,6 +61,45 @@ impl PlatformDefinition {
         self.other_names.iter().any(|name| same(name, text))
     }
 
+    /// What identifies the definition exactly: every field that is set
+    /// (its name and other names, each pattern and each command, the file
+    /// folder), as SHA-256 in hex. An approval of a definition from a
+    /// workspace is kept against it (`crate::approvals`), so that any
+    /// change to the definition asks again. A field that is not set adds
+    /// nothing, so a field added to definitions later leaves the digest of
+    /// a definition that does not use it as it was.
+    pub fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        let mut field = |key: &str, text: &str| {
+            for part in [key, text] {
+                hash.update((part.len() as u64).to_le_bytes());
+                hash.update(part.as_bytes());
+            }
+        };
+        field("name", &self.name);
+        for other in &self.other_names {
+            field(OTHER_NAMES, other);
+        }
+        field(PROMPT, &self.prompt);
+        for (key, value) in [
+            (DISABLE_PAGING, &self.disable_paging),
+            (PRIVILEGE_COMMAND, &self.privilege_command),
+            (PRIVILEGE_PROMPT, &self.privilege_prompt),
+            (SHOW_CONFIG, &self.show_config),
+            (IGNORED_LINES, &self.ignored_lines),
+            (FILE_FOLDER, &self.file_folder),
+        ] {
+            if let Some(value) = value {
+                field(key, value);
+            }
+        }
+        hash.finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
     /// Each of the definition's patterns and commands that cannot be used,
     /// as "`key`: why"; `Ok` when all of them can. A command is one line
     /// sent to the device: a line break or another control character in it
@@ -135,6 +174,37 @@ pub struct ListedPlatform {
     /// Why one of its patterns cannot be used, if one cannot: such a
     /// definition is not used (no host's platform finds it).
     pub error: Option<String>,
+}
+
+impl PlatformSource {
+    /// Whether a definition from here comes from the workspace (its own, or
+    /// a built-in one it changes): such a definition is used for nothing
+    /// sent out of sight (a job's commands, a backup on login) until the
+    /// user has approved it on this computer (`crate::approvals`).
+    pub fn from_workspace(self) -> bool {
+        self != Self::BuiltIn
+    }
+}
+
+/// The definition that drives a host, where it comes from and its
+/// [digest](PlatformDefinition::digest): what the user is shown, and
+/// approves, before a definition from the workspace is used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformInUse {
+    pub definition: PlatformDefinition,
+    pub source: PlatformSource,
+    pub digest: String,
+}
+
+impl From<&ListedPlatform> for PlatformInUse {
+    fn from(listed: &ListedPlatform) -> Self {
+        Self {
+            digest: listed.definition.digest(),
+            definition: listed.definition.clone(),
+            source: listed.source,
+        }
+    }
 }
 
 /// A definition the app ships.

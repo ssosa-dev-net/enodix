@@ -317,6 +317,45 @@ confirmedProduction, parallel?, label }` checks `ready` before and after
   started with no confirmation or with the lab host's, then it runs
   `echo prod-plan` on jobs-r1 only; the lab tab runs `echo lab-plan` on
   its host only; the started plan cannot start again.
+- Approved platform definitions (#89, `src/approvals.rs`, `job.rs`
+  `JobPlan::check_platforms`, `run.rs` `HostRunner::run`). A definition
+  from the workspace (`PlatformSource::Changed | Workspace`,
+  `from_workspace()`) drives nothing sent out of sight until approved on
+  this computer. `runnable` (snippet and config backup only: the steps
+  that send the definition's commands) puts `PlatformInUse { definition,
+  source, digest }` (`platform.rs`, from `Workspace::host_platform_listed`)
+  in `HostWork.platform` and `PlannedHost.platform_in_use` (camelCase
+  `platformInUse`, skipped when none: script, enrich and file jobs send no
+  definition commands, so they carry none and are not gated; #166's
+  checksum command will have to set it for file jobs). `plan` stays
+  store-free (as for host keys); `plan.check_platforms(&Approvals)` (the
+  shell's `keep_plan`, beside `check_host_keys`) sets
+  `PlannedHost.platform_warning` ("its platform definition eos is a
+  built-in one the workspace changes and is not approved on this
+  computer, so the job will refuse this host: read its commands and
+  patterns in the job's pre-flight and approve it there") and
+  `JobPlan.unapproved_platforms` (each once, by digest, hosts' order).
+  The run decides: `JobOptions.approvals` (default `Approvals::in_memory()`,
+  none: only built-in definitions run; the shell passes the data
+  folder's) is read as each host starts, before it takes a room; an
+  untrusted one fails `HostState::Failed` with "... so nothing was sent to
+  it ..." and no connection. `Approvals::trusts` works the digest out
+  again from the definition (a `PlatformInUse.digest` is for show) and
+  counts `BuiltIn` only when the definition equals the shipped one. Shell:
+  `Shell.approvals` (`Approvals::in_data_folder`, the same store as the
+  backup on login gate's), `platform_approve { name, digest }` (refuses a
+  built-in-as-shipped definition and a digest that no longer matches the
+  open workspace's: "changed since it was shown: plan again").
+  Interface: `JobTab` details "Platform eos (changed by the workspace)" /
+  "(the workspace's)", `[data-job-platform-warning]`, one
+  `[data-job-unapproved-platform=<name>]` box per definition with
+  `PlatformReview.svelte` (`[data-platform-review][data-platform-source]`,
+  every command and pattern) and `[data-platform-approve=<name>]`, which
+  approves and plans again. Tests: `tests/platform_approvals.rs` (digest,
+  the store, forged built-ins, an unreadable file, pre-flight sources and
+  warnings, the run refusing with no connection then running once
+  approved, a definition changed after approval refused again). Not in
+  the smoke yet: the smoke's jobs use built-in definitions.
 - Host keys at pre-flight (#129, `job.rs` `JobPlan::check_host_keys`,
   `HostKeyWarning`, `UntrustedKey`, private `KeyPlace` in `HostWork.keys`).
   A job refuses a host whose key is not trusted yet (a session's

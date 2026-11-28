@@ -7,13 +7,19 @@ mod support;
 
 use std::fs;
 use std::sync::Arc;
+use std::time::Duration;
 
+use enodix_core::approvals::{Approvals, LoginBackupKey};
 use enodix_core::configs::ConfigStore;
 use enodix_core::credentials::{
     CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
 };
-use enodix_core::job::{LoginBackup, LoginBackupOutcome, SessionLogin};
+use enodix_core::job::{
+    LoginBackup, LoginBackupDecision, LoginBackupGate, LoginBackupOutcome, LoginBackupQuestion,
+    NotAsking, SessionLogin,
+};
 use enodix_core::layout::WindowId;
+use enodix_core::platform::PlatformSource;
 use enodix_core::session::{
     CloseReason, OpenError, OpenOptions, SessionError, SessionEvent, SessionEvents, SessionId,
     SessionManager, SessionRelays, SessionState, SessionTarget, SshTarget, TerminalSize,
@@ -80,10 +86,28 @@ struct Site {
     workspace: Workspace,
     store: MemoryStore,
     configs: ConfigStore,
+    /// Approves r1's backup on login unless the test says otherwise.
+    gate: LoginBackupGate,
 }
 
 impl Site {
+    /// The site, with r1's backup on login approved on this computer.
     fn new(server: &TestSshServer) -> Self {
+        let site = Self::unapproved(server);
+        site.gate
+            .approvals()
+            .approve_login_backup(site.key())
+            .unwrap();
+        site
+    }
+
+    /// The site, as on a computer where nothing of it was approved.
+    fn unapproved(server: &TestSshServer) -> Self {
+        Self::with_files(server, &[])
+    }
+
+    /// The site with `more` files (a platforms file), nothing approved.
+    fn with_files(server: &TestSshServer, more: &[(&str, String)]) -> Self {
         let temp = TempDir::new().unwrap();
         let workspace = workspace(
             &temp,
@@ -93,15 +117,28 @@ impl Site {
                     "credential_profile: lab\nbackup_on_login: true\n".into(),
                 ),
                 ("Site/r1.yaml", host(server, "")),
-            ],
+            ]
+            .into_iter()
+            .chain(more.iter().cloned())
+            .collect::<Vec<_>>(),
         );
         let store = profiles_store(&workspace);
         let configs = ConfigStore::new(temp.path().join("data").join("configs"));
+        let gate = LoginBackupGate::new(Approvals::in_data_folder(&temp.path().join("data")));
         Self {
             temp,
             workspace,
             store,
             configs,
+            gate,
+        }
+    }
+
+    /// What approves r1's backup on login.
+    fn key(&self) -> LoginBackupKey {
+        LoginBackupKey {
+            workspace: self.id().to_string(),
+            host: r1().to_string(),
         }
     }
 
@@ -116,6 +153,7 @@ impl Site {
             &r1(),
             login,
             self.configs.clone(),
+            &self.gate,
         )
     }
 
@@ -173,6 +211,8 @@ async fn output_ending_with(events: &mut SessionEvents, expected: &[u8], seen: &
                     events.acknowledge(bytes.len());
                     seen.output.extend_from_slice(&bytes);
                 }
+                // Said before anything is sent: not an outcome.
+                Some(SessionEvent::Backup(LoginBackupOutcome::Started)) => {}
                 Some(SessionEvent::Backup(outcome)) => seen.backups.push(outcome),
                 other => panic!("expected output, got {other:?}"),
             }
@@ -201,6 +241,7 @@ async fn backup_outcome(events: &mut SessionEvents, seen: &mut Seen) -> LoginBac
                     events.acknowledge(bytes.len());
                     seen.output.extend_from_slice(&bytes);
                 }
+                Some(SessionEvent::Backup(LoginBackupOutcome::Started)) => {}
                 Some(SessionEvent::Backup(outcome)) => return outcome,
                 other => panic!("expected the backup outcome, got {other:?}"),
             }
@@ -556,6 +597,7 @@ async fn no_backup_applies_when_the_setting_is_off_or_cannot_work() {
             &HostId::new(id),
             SessionLogin::Profile,
             configs.clone(),
+            &LoginBackupGate::default(),
         )
     };
     assert_eq!(
@@ -651,6 +693,7 @@ async fn the_outcome_is_kept_for_a_window_taking_the_session_later() {
     let outcome = tokio::time::timeout(WAIT * 3, async {
         loop {
             match received.recv().await {
+                Some(SessionEvent::Backup(LoginBackupOutcome::Started)) => {}
                 Some(SessionEvent::Backup(outcome)) => return outcome,
                 Some(SessionEvent::Output(bytes)) => relays.acknowledge(id, key, bytes.len()),
                 Some(_) => {}
@@ -668,4 +711,215 @@ async fn the_outcome_is_kept_for_a_window_taking_the_session_later() {
         "{outcome:?}"
     );
     assert_eq!(relays.reported(id).unwrap().backup, Some(outcome));
+}
+
+/// The next backup event, keeping the terminal's output meanwhile.
+async fn next_backup_event(events: &mut SessionEvents, seen: &mut Seen) -> LoginBackupOutcome {
+    tokio::time::timeout(WAIT * 3, async {
+        loop {
+            match events.next().await {
+                Some(SessionEvent::Output(bytes)) => {
+                    events.acknowledge(bytes.len());
+                    seen.output.extend_from_slice(&bytes);
+                }
+                Some(SessionEvent::Backup(outcome)) => return outcome,
+                other => panic!("expected a backup event, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("no backup event arrived")
+}
+
+/// Opens r1 and waits until its prompt shows; the backup's first event
+/// may already have come.
+async fn opened(
+    site: &Site,
+    manager: &SessionManager,
+    server: &TestSshServer,
+) -> (SessionId, SessionEvents, Seen) {
+    let (id, mut events) = site.open(manager, SessionLogin::Profile);
+    let mut seen = Seen::default();
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    output_ending_with(&mut events, &server.prompt(), &mut seen).await;
+    (id, events, seen)
+}
+
+/// The question the backup asks, from what has arrived or arrives next.
+async fn question(events: &mut SessionEvents, seen: &mut Seen) -> LoginBackupQuestion {
+    let outcome = match seen.backups.pop() {
+        Some(outcome) => outcome,
+        None => next_backup_event(events, seen).await,
+    };
+    let LoginBackupOutcome::Asking { question } = outcome else {
+        panic!("the backup did not ask: {outcome:?}");
+    };
+    *question
+}
+
+/// The backup on login is the workspace's setting (#89): on a computer
+/// where the user never approved it for the host, it asks first, showing
+/// every line it would send, and nothing is sent until the answer.
+#[tokio::test]
+async fn the_first_backup_on_login_of_a_host_asks_and_sends_nothing_before_the_answer() {
+    let server = TestSshServer::start_device("r1").await;
+    let site = Site::unapproved(&server);
+    let manager = support::manager();
+    let (id, mut events, mut seen) = opened(&site, &manager, &server).await;
+
+    let asked = question(&mut events, &mut seen).await;
+    assert_eq!(asked.name, "r1");
+    assert_eq!(
+        asked.commands,
+        ["enable", "terminal length 0", "show running-config"]
+    );
+    // The built-in definition: nothing more to approve than the backup.
+    assert_eq!(asked.platform.definition.name, "eos");
+    assert_eq!(asked.platform.source, PlatformSource::BuiltIn);
+    assert!(asked.platform_approved);
+
+    // While it asks, the terminal works and no second shell is opened.
+    terminal_answers(&manager, id, &mut events, &server, &mut seen).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(server.shell_requests(), 1);
+    assert!(site.versions().is_empty());
+
+    site.gate.decide(id, LoginBackupDecision::Always).unwrap();
+    assert_eq!(
+        next_backup_event(&mut events, &mut seen).await,
+        LoginBackupOutcome::Started
+    );
+    let LoginBackupOutcome::Saved { .. } = backup_outcome(&mut events, &mut seen).await else {
+        panic!("the backup did not save");
+    };
+    // The answer is kept on this computer, so it does not ask again.
+    assert!(site.gate.approvals().login_backup_approved(&site.key()));
+    // Answered once only.
+    assert_eq!(
+        site.gate.decide(id, LoginBackupDecision::Always),
+        Err(NotAsking)
+    );
+    manager.close(id).unwrap();
+
+    // A new manager over the same data folder: no question.
+    let again = support::manager();
+    let fresh = LoginBackupGate::new(Approvals::in_data_folder(&site.temp.path().join("data")));
+    let site = Site {
+        gate: fresh,
+        ..site
+    };
+    let (_, mut events, mut seen) = opened(&site, &again, &server).await;
+    assert_eq!(
+        next_backup_event(&mut events, &mut seen).await,
+        LoginBackupOutcome::Started
+    );
+    assert!(matches!(
+        backup_outcome(&mut events, &mut seen).await,
+        LoginBackupOutcome::Unchanged { .. }
+    ));
+}
+
+#[tokio::test]
+async fn not_now_sends_nothing_and_the_next_connection_asks_again() {
+    let server = TestSshServer::start_device("r1").await;
+    let site = Site::unapproved(&server);
+    let manager = support::manager();
+    let (id, mut events, mut seen) = opened(&site, &manager, &server).await;
+    question(&mut events, &mut seen).await;
+
+    site.gate.decide(id, LoginBackupDecision::NotNow).unwrap();
+    assert_eq!(
+        next_backup_event(&mut events, &mut seen).await,
+        LoginBackupOutcome::Declined
+    );
+    terminal_answers(&manager, id, &mut events, &server, &mut seen).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(server.shell_requests(), 1);
+    assert!(site.versions().is_empty());
+    assert!(!site.gate.approvals().login_backup_approved(&site.key()));
+
+    // Reconnecting asks again.
+    manager.close(id).unwrap();
+    let (second, mut events, mut seen) = opened(&site, &manager, &server).await;
+    question(&mut events, &mut seen).await;
+    // Closing while it asks sends nothing either.
+    manager.close(second).unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        site.gate.decide(second, LoginBackupDecision::Always),
+        Err(NotAsking)
+    );
+    assert_eq!(server.shell_requests(), 2);
+    assert!(site.versions().is_empty());
+}
+
+/// The privilege prompt pattern of a definition the workspace changes
+/// decides when the enable secret is typed: a backup with such a
+/// definition asks even for a host whose backup was approved, shows the
+/// definition, and approving it is kept by its digest, so that changing it
+/// again asks again.
+#[tokio::test]
+async fn a_definition_the_workspace_changes_is_shown_and_asked_for_even_on_an_approved_host() {
+    let server = TestSshServer::start_device("r1").await;
+    let changed = "eos:\n  show_config: show running-config\n  ignored_lines: '^! (Command|Time|device|Startup):'\n";
+    let site = Site::with_files(&server, &[("_platforms.yaml", changed.into())]);
+    site.gate
+        .approvals()
+        .approve_login_backup(site.key())
+        .unwrap();
+    let manager = support::manager();
+    let (id, mut events, mut seen) = opened(&site, &manager, &server).await;
+
+    let asked = question(&mut events, &mut seen).await;
+    assert_eq!(asked.platform.source, PlatformSource::Changed);
+    assert!(!asked.platform_approved);
+    assert_eq!(
+        asked.platform.definition.ignored_lines.as_deref(),
+        Some("^! (Command|Time|device|Startup):")
+    );
+    assert_eq!(asked.platform.digest, asked.platform.definition.digest());
+    assert!(site.versions().is_empty());
+
+    site.gate.decide(id, LoginBackupDecision::Always).unwrap();
+    assert!(matches!(
+        backup_outcome(&mut events, &mut seen).await,
+        LoginBackupOutcome::Saved { .. }
+    ));
+    assert!(site
+        .gate
+        .approvals()
+        .platform_approved(&asked.platform.digest));
+    manager.close(id).unwrap();
+
+    // The same definition: no question.
+    let (second, mut events, mut seen) = opened(&site, &manager, &server).await;
+    assert_eq!(
+        next_backup_event(&mut events, &mut seen).await,
+        LoginBackupOutcome::Started
+    );
+    backup_outcome(&mut events, &mut seen).await;
+    manager.close(second).unwrap();
+
+    // Changed again (one more pattern): asks again.
+    fs::write(
+        site.workspace.root().join("_platforms.yaml"),
+        "eos:\n  show_config: show running-config\n  privilege_prompt: '.'\n",
+    )
+    .unwrap();
+    let reloaded = Workspace::open(site.workspace.root()).unwrap();
+    let site = Site {
+        workspace: reloaded,
+        ..site
+    };
+    let (third, mut events, mut seen) = opened(&site, &manager, &server).await;
+    let asked = question(&mut events, &mut seen).await;
+    assert!(!asked.platform_approved);
+    assert_eq!(
+        asked.platform.definition.privilege_prompt.as_deref(),
+        Some(".")
+    );
+    site.gate
+        .decide(third, LoginBackupDecision::NotNow)
+        .unwrap();
 }
