@@ -7,6 +7,22 @@ in the project's tracker.
 
 ### Security
 
+- A paste that holds a line break now asks on a production host even when it
+  is one line: `reload` copied with its Enter no longer runs the moment it is
+  pasted. In a multi-send group of two or more sessions any paste with a line
+  break asks (under **Ask before pasting more than one line**), and always
+  when a member is production. The new setting **Ask before pasting a line
+  that ends with a line break** (off by default) asks about it on other
+  hosts too [113].
+- The paste question no longer hides what is sent. Control characters
+  (escape sequences, backspaces) are shown as marks such as `^[` and `^H`, a
+  paste that holds them always asks on any host, and the bracketed-paste end
+  marker is removed from it so it cannot end the terminal's paste early.
+  A carriage return on its own, which hid the start of a line on the card,
+  is drawn as `^M` and a line break, and the invisible and right-to-left
+  controls (zero-width characters, the byte order mark, `U+202E` and the
+  like) are shown as `\u{..}` marks and ask too [114].
+
 - A serial port setting can only be a port's name: `COM3` or `\\.\COM3` on
   Windows, a terminal device under `/dev/tty*`, `/dev/cu*`, `/dev/pts/` or
   `/dev/serial/` on Linux and macOS. A workspace could set a network path,

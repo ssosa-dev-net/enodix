@@ -326,7 +326,7 @@ When you rename or move a host or a folder in the app, every `jump_host` that na
 `environment` marks a host as `production`, `staging` or `lab`. Setting it on a folder marks everything below.
 
 - Sessions get a coloured tab and border, red for production, so you see where you are before you type.
-- A paste of more than one line into a production host always asks first, even if you turned that confirmation off in **Preferences**.
+- A paste with a line break into a production host, one line with its Enter included, always asks first, even if you turned those questions off in **Preferences**.
 - Joining a production session to a multi-send group asks first.
 
 See [sessions.md](sessions.md) and [multi-send.md](multi-send.md) for how this plays out in terminals.

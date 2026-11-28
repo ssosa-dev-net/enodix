@@ -318,6 +318,8 @@
     lineCount: number;
     environment: Environment | null;
     members: PasteMember[];
+    controls: boolean;
+    markerRemoved: boolean;
     answer: (send: boolean) => void;
   } | null>(null);
 
@@ -2010,6 +2012,8 @@
                 environment={question.environment}
                 lineDelayMs={0}
                 members={question.members}
+                controls={question.controls}
+                markerRemoved={question.markerRemoved}
                 onsend={() => question.answer(true)}
                 oncancel={() => question.answer(false)}
               />

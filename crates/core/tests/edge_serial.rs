@@ -53,7 +53,12 @@ fn megabyte_paste() -> Vec<String> {
         .map(|n| format!("interface Ethernet{n} description pasted line number {n}\r"))
         .collect();
     assert!(text.len() > 1 << 20);
-    plan_paste(&text, &PasteSafety::default(), false).lines
+    plan_paste(
+        &text,
+        &PasteSafety::default(),
+        enodix_core::paste::PasteRules::OFF,
+    )
+    .lines
 }
 
 #[tokio::test(flavor = "multi_thread")]

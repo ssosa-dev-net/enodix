@@ -3454,8 +3454,8 @@ fn paste_plan(
     text: String,
     safety: PasteSafety,
 ) -> PastePlan {
-    let confirm = preferred.lock().confirm_multi_line_paste;
-    plan_paste(&text, &safety, confirm)
+    let rules = preferred.lock().paste_rules();
+    plan_paste(&text, &safety, rules)
 }
 
 /// One member of the multi-send group a paste goes to: the text it is to
@@ -3473,12 +3473,12 @@ fn paste_plan_group(
     preferred: State<'_, UserPreferences>,
     members: Vec<GroupPasteMember>,
 ) -> GroupPastePlan {
-    let confirm = preferred.lock().confirm_multi_line_paste;
+    let rules = preferred.lock().paste_rules();
     let members: Vec<(&str, PasteSafety)> = members
         .iter()
         .map(|member| (member.text.as_str(), member.safety))
         .collect();
-    plan_group_paste(&members, confirm)
+    plan_group_paste(&members, rules)
 }
 
 /// A tab about to join the multi-send group, with its session's safety.
