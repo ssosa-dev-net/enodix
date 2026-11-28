@@ -818,7 +818,10 @@ isolate` taken out, the run fails on the host-key question's Trust once
   Judged in node as each line arrives: allowed are a listening socket on
   loopback, a connection to loopback owned by the test or the app, or to a
   loopback port the test named (`CLOSED_PORT` 1, for the refused
-  connection, has no owner); anything else (any non-loopback remote, a
+  connection, has no owner), or one whose *local* port is a port the test
+  named (the DevTools port: the app's end of the test's own client, whose
+  row can be gone from the table before the sample reads it, so its owner
+  cannot be told, #73); anything else (any non-loopback remote, a
   listener on `0.0.0.0`, a UDP socket on a non-loopback address) is a
   problem with the step that was running. Three things of WebView2's own
   are known and handled by name:
