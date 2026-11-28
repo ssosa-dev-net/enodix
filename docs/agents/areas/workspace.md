@@ -55,7 +55,7 @@ The workspace folder format and everything read from it (`crates/core/src/worksp
   file problem / `EditError` "would listen on …", in
   `ForwardSetting::port_forward`; `PortForward::parse` itself still reads
   any address); `ResolvedHost::port_forwards()`; see `sessions.md`),
-  `serial` (mapping: `port` (e.g. `COM3`), `baud_rate`, `data_bits` 5–8,
+  `serial` (mapping: `port` (e.g. `COM3`; only a port name of either system, #90, see `sessions.md`), `baud_rate`, `data_bits` 5–8,
   `parity`, `stop_bits` 1–2, `flow_control`; each inherits on its own;
   `EffectiveSerial.port` is `None` when unset). `Host.settings` /
   `Folder.settings` (+ `Folder.tags`) are what a level sets itself

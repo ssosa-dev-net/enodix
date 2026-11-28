@@ -44,7 +44,10 @@ The app appears in the application menu with its icon.
   there is no default otherwise. Start the app from a session where it is
   set.
 - **Serial ports** are the system's (`/dev/ttyUSB0`, `/dev/ttyS0`, ...).
-  Opening one usually needs your user in the `dialout` group.
+  Opening one usually needs your user in the `dialout` group. Only a
+  terminal device under `/dev/tty*`, `/dev/cu*`, `/dev/pts/` or
+  `/dev/serial/` is opened (see the serial settings in the inventory
+  guide); a Bluetooth `/dev/rfcomm0` is not, for now.
 - **Light and dark.** With the theme on "system", the .deb and the .rpm
   follow the desktop's light and dark switch while they run. The AppImage
   picks Adwaita light or dark when it starts, from the desktop's colour
