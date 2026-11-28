@@ -146,8 +146,7 @@ building anything, one that fails the gate's automatic checks.
 
 1. On a branch, set the version and the changelog (step 1 of "Each release"
    below), open a pull request and merge it once CI passes.
-2. On your computer, from the merged `main`: the checks CI cannot run, the
-   smoke test (`npm run app:build && npm run smoke:hidden`), the containerlab
+2. On your computer, from the merged `main`: the checks CI cannot run, the containerlab
    suite (`npm run test:lab`) and the installer check in Windows Sandbox with
    the previous release (step 4 below, built with `npm run release -- --unsigned`).
 3. If the workflow changed since the last release, try it first: Actions,
@@ -180,10 +179,13 @@ Decided on 2026-11-28 (ticket #76) after 0.8.0 shipped two regressions that
 a smoke run would have caught. Nothing is tagged until all of this holds:
 
 1. **Evidence on record.** On the release's ticket, attached or pasted: the
-   green CI run on the commit to be tagged, the output of
-   `npm run app:build && npm run smoke:hidden` on that commit, and the output
-   of `npm run test:lab`. The installer checks of step 4 of "Each release"
-   go there too.
+   green CI run on the commit to be tagged (the smoke test is part of it: the
+   "Smoke test (Windows)" job) and the output of `npm run test:lab`. A local
+   `npm run app:build && npm run smoke:hidden` is only needed when that job
+   cannot run or a step needs repeating. A pull request that adds or changes a
+   screen adds its smoke steps (`scripts/smoke.mjs`) in the same pull request;
+   the release gate counts on the smoke job having something to check. The
+   installer checks of step 4 of "Each release" go there too.
 2. **48 hours** between the last feature merge and the tag. A feature merge
    is any commit since the previous release that changes more than
    documentation, the changelog and the version lines of the manifests
@@ -314,7 +316,10 @@ not on PyPI.
    code of the version it ships with.
 2. `npm run check`, `npm run test:python` (the Python bridge: needs Python
    3.10+ and, the first time, the network for Nornir), and
-   `npm run app:build && npm run smoke`. The Dependencies workflow must be
+   the smoke test passing in CI on the commit to tag (the "Smoke test
+   (Windows)" job; the release gate needs CI, smoke job included, green on the tagged commit;
+   repeat it locally with `npm run app:build && npm run smoke:hidden` if a
+   step failed there). The Dependencies workflow must be
    green, and each advisory `deny.toml` ignores looked at again: drop the
    ones a dependency update has fixed (`cargo deny check` then reports an
    ignore that matches nothing).
