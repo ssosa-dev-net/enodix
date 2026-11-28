@@ -16,7 +16,7 @@ PackageMismatch` (package version ≠ `package_version(app version)`, the
 exec(bytes.fromhex(...))` (one line, so batch-file quoting cannot hurt it;
   drops `""`/`.` from `sys.path`), JSON with version, `sys.executable`,
   `enodix.__version__` or the import error; 30 s timeout (a timeout or cancel ends the process tree, see #56; since #124 through `crate::process`, below); no console
-  window (`CREATE_NO_WINDOW`), cwd = temp dir; from an AppImage none of
+  window (`CREATE_NO_WINDOW`), cwd = a `RunFolder` (#90: `temp/enodix-python-<uuid>`, made with `DirBuilder::create` so a taken name fails, 0700 on Unix, removed on drop; `quiet_command(program, folder)` takes the folder; the probe imports only `sys` before cleaning `sys.path`; `tests/python_working_folder.rs` points TMP/TEMP/TMPDIR at a folder with a planted `json.py`); from an AppImage none of
   what points into `APPDIR` (its `PYTHONHOME` broke the system's Python,
   #114, `tests/bundle_environment.rs`). `find_python(candidates)`
   (`system_candidates()`: `py -3` on Windows, `python3`, `python`) →
@@ -361,7 +361,8 @@ cancel|close]`, `[data-enrich-report=filled|unchanged|skipped|failed]
   enrichment's `-m enodix.enrich`) runs with the interpreter's folder as
   its current folder, not the workspace's (`-m` puts the current folder
   first on the import path; a workspace's own `enodix` package would
-  replace the app's). Workspace scripts still run in the workspace. The
+  replace the app's). An interpreter given without a folder runs it in a
+  `RunFolder` instead of the workspace (#90). Workspace scripts still run in the workspace. The
   targets file is created 0600 on Unix (`write_private`). The Python
   package's `find_cli` searches `PATH` itself (`_on_path`), never the
   current folder, for the binary's own name only.
