@@ -20,6 +20,12 @@
   const MIN = 0.05;
 
   let drag: { last: number } | null = null;
+  // Keys pressed faster than the core answers add up from the last one sent.
+  let sent: number | null = null;
+  $effect(() => {
+    void ratio;
+    sent = null;
+  });
 
   const clamp = (value: number) => Math.min(Math.max(value, MIN), 1 - MIN);
   const across = $derived(direction === "right");
@@ -68,7 +74,8 @@
     const step = keys[event.key as keyof typeof keys];
     if (step === undefined) return;
     event.preventDefault();
-    oncommit(clamp(ratio + step * KEY_STEP));
+    sent = clamp((sent ?? ratio) + step * KEY_STEP);
+    oncommit(sent);
   }
 </script>
 

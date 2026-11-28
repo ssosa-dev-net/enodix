@@ -77,6 +77,22 @@ describe("split dividers", () => {
     expect(divider).toHaveBeenCalledTimes(1);
   });
 
+  test("keys pressed before the core answers add up", () => {
+    const divider = show({
+      kind: "split",
+      direction: "right",
+      children: [pane(1), pane(2)],
+      shares: [0.5, 0.5],
+    });
+    const handle = document.querySelector<HTMLElement>("[data-divider]")!;
+    for (let i = 0; i < 3; i += 1) {
+      handle.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }),
+      );
+    }
+    expect(divider).toHaveBeenLastCalledWith(1, "right", expect.closeTo(0.44));
+  });
+
   test("a double click evens the two panes", () => {
     const divider = show({
       kind: "split",
