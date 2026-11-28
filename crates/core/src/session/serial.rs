@@ -57,6 +57,89 @@ pub struct SerialTarget {
     pub parameters: SerialParameters,
 }
 
+/// The form a serial port's name has on a system (#90). The name is
+/// checked before the driver is asked to open it: on Windows the driver
+/// opens any path it is given that starts with a backslash (a network path
+/// would sign in to the server it names), and on Unix any file.
+///
+/// Both rules are plain text rules, the same on every system: the
+/// workspace is checked against both (one file serves Windows and Linux
+/// computers alike), and the port is opened only if this system's rule
+/// takes it. The check is on the name's form, not on what is plugged in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortNameRule {
+    /// A bare device name with no `\`, `/` or `:` (`COM3`, a com0com
+    /// pair's `CNCA0`), or that name after the `\\.\` prefix.
+    Windows,
+    /// `/dev/tty*`, `/dev/cu*`, `/dev/pts/*` or `/dev/serial/*`, with no
+    /// `..` in the path. Once open it must also be a terminal.
+    Unix,
+}
+
+/// The Unix places a serial port's device is found.
+const UNIX_PORT_PLACES: [&str; 4] = ["/dev/tty", "/dev/cu", "/dev/pts/", "/dev/serial/"];
+
+impl PortNameRule {
+    /// The rule of the system the app runs on.
+    pub fn this_system() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Unix
+        }
+    }
+
+    /// What is wrong with `name` as a port's name under this rule, if
+    /// anything: a sentence that says what a port name looks like.
+    pub fn problem(self, name: &str) -> Option<String> {
+        let fits = match self {
+            Self::Windows => windows_port_name(name),
+            Self::Unix => unix_port_name(name),
+        };
+        (!fits).then(|| match self {
+            Self::Windows => format!(
+                "`{}` is not the name of a serial port: on Windows a port is named like COM3 or \\\\.\\COM3",
+                name.escape_debug()
+            ),
+            Self::Unix => format!(
+                "`{}` is not the name of a serial port: a port is a device such as /dev/ttyUSB0, /dev/cu.usbserial or /dev/serial/by-id/…",
+                name.escape_debug()
+            ),
+        })
+    }
+
+    /// Whether `name` is a port's name on some system: what a workspace
+    /// may hold.
+    pub fn fits_any(name: &str) -> bool {
+        windows_port_name(name) || unix_port_name(name)
+    }
+}
+
+fn windows_port_name(name: &str) -> bool {
+    let device = name.strip_prefix(r"\\.\").unwrap_or(name);
+    !device.is_empty()
+        // `.` and `..` are folders, not devices.
+        && !device.chars().all(|c| c == '.')
+        && device.chars().all(|c| {
+            !c.is_control()
+                && !c.is_whitespace()
+                && !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+}
+
+fn unix_port_name(name: &str) -> bool {
+    let place = UNIX_PORT_PLACES
+        .iter()
+        .find(|place| name.starts_with(*place));
+    let Some(place) = place else {
+        return false;
+    };
+    // `/dev/pts/` and `/dev/serial/` are folders: a device is under them.
+    (!place.ends_with('/') || name.len() > place.len())
+        && !name.split('/').any(|part| part == "..")
+        && !name.chars().any(char::is_control)
+}
+
 /// Serial line parameters. The default is 9600 8N1 without flow control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -200,7 +283,11 @@ impl SerialPorts for SystemSerialPorts {
             FlowControl::Hardware => serialport::FlowControl::Hardware,
             FlowControl::Software => serialport::FlowControl::Software,
         };
-        let mut opened = serialport::new(port, parameters.baud_rate)
+        // Only a port's name reaches the driver (#90), whoever asks.
+        if let Some(problem) = PortNameRule::this_system().problem(port) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, problem));
+        }
+        let opened = serialport::new(port, parameters.baud_rate)
             .data_bits(data_bits)
             .parity(parity)
             .stop_bits(stop_bits)
@@ -209,7 +296,12 @@ impl SerialPorts for SystemSerialPorts {
             // Like terminal programs do: some console cables and devices
             // only talk while DTR (and RTS) are up.
             .dtr_on_open(true)
-            .open()?;
+            .open_native()?;
+        // A device under the port places that is no terminal is closed
+        // again (dropping it) and refused.
+        #[cfg(unix)]
+        must_be_a_terminal(std::os::fd::AsRawFd::as_raw_fd(&opened), port)?;
+        let mut opened: Box<dyn serialport::SerialPort> = Box::new(opened);
         // Best effort, as the driver does for DTR: a line without modem
         // lines (a pseudo terminal, such as a console forwarded by `socat
         // pty,...`) refuses it (ENOTTY) and is still a working line (#58).
@@ -249,6 +341,23 @@ fn port_info(port: serialport::SerialPortInfo) -> SerialPortInfo {
             .to_string(),
         name: port.port_name,
         kind,
+    }
+}
+
+/// Refuses an open descriptor that is not a terminal (#90).
+#[cfg(unix)]
+fn must_be_a_terminal(fd: std::os::fd::RawFd, port: &str) -> io::Result<()> {
+    // SAFETY: isatty only reads the descriptor's state.
+    if unsafe { libc::isatty(fd) } == 1 {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "`{}` is not a serial port: it opened, but is not a terminal device",
+                port.escape_debug()
+            ),
+        ))
     }
 }
 
@@ -661,4 +770,38 @@ fn send_break(line: &mut dyn SerialLine) -> io::Result<()> {
     line.set_break(true)?;
     thread::sleep(BREAK_DURATION);
     line.set_break(false)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    use super::must_be_a_terminal;
+
+    #[test]
+    fn a_file_that_opened_is_refused_for_not_being_a_terminal() {
+        let file = tempfile::tempfile().unwrap();
+        let error = must_be_a_terminal(file.as_raw_fd(), "/dev/ttyX").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("not a terminal"), "{error}");
+    }
+
+    #[test]
+    fn a_pseudo_terminal_is_a_terminal() {
+        let (mut device, mut line) = (-1, -1);
+        // SAFETY: openpty writes two descriptors into the integers given.
+        let done = unsafe {
+            libc::openpty(
+                &mut device,
+                &mut line,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(done, 0);
+        // SAFETY: both were just opened and are owned here.
+        let (_device, line) = unsafe { (OwnedFd::from_raw_fd(device), OwnedFd::from_raw_fd(line)) };
+        must_be_a_terminal(line.as_raw_fd(), "/dev/pts/0").unwrap();
+    }
 }

@@ -587,6 +587,27 @@ parameters }`, `serial_ports`, `session_break`, `Opened.transport`.
   COM250) and the smoke's `serial` part. Break, unplug, DTR/RTS on a real
   adapter: not verified yet. Never open the machine's real ports in tests
   (this one's COM4 is not a console).
+- Serial port names (#90). `PortNameRule::{Windows, Unix}` (plain text
+  rules, both tested on every system; `this_system()`, `problem(name)` →
+  a sentence naming what a port looks like, `fits_any(name)`). Windows: a
+  bare device name with no `\`, `/`, `:`, wildcard, blank or control
+  character and not all dots (`COM3`, `CNCA0`), optionally after `\\.\`.
+  Unix: `/dev/tty*`, `/dev/cu*`, `/dev/pts/<x>`, `/dev/serial/<x>`, no
+  `..` component. `SystemSerialPorts::open` checks this system's rule
+  after the parameters (InvalidInput, so the mark parity test keeps its
+  reason) and before the driver; on Unix it opens with `open_native` and
+  refuses a descriptor that is not `isatty` (`must_be_a_terminal`, unit
+  tests in `serial.rs`). The virtual ports of `support/serial.rs` are not
+  checked (their `COM3` runs on Linux too): the rule is the system seam's.
+  The workspace (`serial_from_mapping`, the edit's `checked`) takes a name
+  that fits either rule (one workspace serves both systems): file problem
+  "`serial.port` must be the name of a serial port, such as COM3 or
+  /dev/ttyUSB0", `EditError::Invalid`. Tests: `tests/serial_port_names.rs`
+  (both rules both ways, the listed ports, load, edit, open through the
+  real driver only with refused names or names no machine has). Known
+  limits: a Bluetooth `/dev/rfcomm*` is refused; on Windows a bare device
+  that is no port (`PhysicalDrive0`) fits the rule and is refused by the
+  driver itself (`GetCommState` fails before anything is written).
 - XMODEM and YMODEM on serial sessions (#47, `session/modem.rs`).
   `SessionManager::start_transfer(id, TransferRequest { protocol:
 ModemProtocol::Xmodem|XmodemCrc|Xmodem1k|Ymodem, action:

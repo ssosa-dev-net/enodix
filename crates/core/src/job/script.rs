@@ -37,7 +37,7 @@ use super::{JobPlan, JobStep, PlannedScript, ScriptRun};
 use crate::enrich::{CollectedFacts, ENRICH_TITLE, FACTS_VARIABLE};
 use crate::logging::PlainText;
 use crate::process;
-use crate::python::quiet_command;
+use crate::python::{quiet_command, RunFolder};
 use crate::workspace::HostId;
 
 /// The host id a script job reports its output and state under (in
@@ -260,27 +260,36 @@ impl Runner {
         if *cancel.borrow() {
             return Ok(Ended::Cancelled);
         }
-        let mut command = quiet_command(options.interpreter.as_os_str());
-        command.arg("-u");
         // A workspace's own script runs in the workspace. The app's own
         // module (`-m`, which puts the current folder first on Python's
         // import path) runs in the interpreter's folder instead: a workspace
         // holding an `enodix` package of its own would otherwise replace the
         // app's (a shared workspace's code, run by Fill in from devices).
-        // The workspace is still given by ENODIX_WORKSPACE.
+        // An interpreter named without a folder runs it in a private folder
+        // of its own (#90). The workspace is still given by
+        // ENODIX_WORKSPACE.
+        let private;
         let folder = match &script.run {
-            ScriptRun::File(file) => {
-                command.arg(file);
-                script.root.as_path()
-            }
-            ScriptRun::Module(module) => {
-                command.arg("-m").arg(module);
-                options
-                    .interpreter
-                    .parent()
-                    .filter(|parent| parent.is_dir())
-                    .unwrap_or(&script.root)
-            }
+            ScriptRun::File(_) => script.root.as_path(),
+            ScriptRun::Module(_) => match options
+                .interpreter
+                .parent()
+                .filter(|parent| parent.is_dir())
+            {
+                Some(parent) => parent,
+                None => {
+                    private = RunFolder::new().map_err(|error| {
+                        format!("no private folder to run the script in could be made: {error}")
+                    })?;
+                    private.path()
+                }
+            },
+        };
+        let mut command = quiet_command(options.interpreter.as_os_str(), folder);
+        command.arg("-u");
+        match &script.run {
+            ScriptRun::File(file) => command.arg(file),
+            ScriptRun::Module(module) => command.arg("-m").arg(module),
         };
         if let Some(facts) = &self.facts {
             command.env(FACTS_VARIABLE, facts);
