@@ -11597,6 +11597,8 @@ async function pasteSafety({
       "one line with its line break asked on production; Cancel sent nothing",
     );
 
+    writeClipboard("later 0 prod-one\nlater 0 prod-two\n");
+
     // Confirmed: the lines go out one by one, the folder's 400 ms apart.
     await pasteKeys();
     await until("the production paste confirmation", confirmation);
