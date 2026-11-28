@@ -27,7 +27,9 @@ interface, xterm.js. What it does is in `README.md` and `docs/`; what comes next
   `Channel` as raw bytes, never the event system.
 - `src/` — the interface. It only renders; `src/lib/session.ts` and
   `src/lib/workspace.ts` wrap the IPC. Components use only the design tokens
-  of `src/app.css` in their styles.
+  of `src/app.css` in their styles. Its tests (`*.test.ts`, vitest) sit
+  beside what they test; `src/test/` is their harness, a stand-in shell
+  on the other side of the IPC (`testing.md`).
 - `scripts/` — `smoke.mjs` (the end-to-end smoke test that drives the built
   app) and the release, wheel and Linux scripts.
 - `docs/` — the spec, the user docs (`interface.md` is the user's map of the
@@ -60,7 +62,7 @@ not here. This file holds only what every session needs.
 | `tunnels.md`        | Tunnels that let scripts reach hosts behind jump hosts (core, cli and Python sides)                                                                                                                                    |
 | `cli.md`            | `enodix-cli`: the inventory and credentials commands, where it finds credentials, its tests and packaging                                                                                                              |
 | `python-bridge.md`  | The `enodix` Python package, the Nornir inventory plugin, the wheel, `npm run test:python`                                                                                                                             |
-| `testing.md`        | Any test: the layout of `tests/`, the session test harness, the containerlab suite, the example server, what the smoke test covers                                                                                     |
+| `testing.md`        | Any test: the layout of `tests/`, the session test harness, the interface tests, the containerlab suite, the example server, what the smoke test covers                                                                |
 | `release-linux.md`  | Packaging, the update check, the Linux checks and the Linux release                                                                                                                                                    |
 
 Rules from those files that must hold whatever the task:
@@ -82,6 +84,9 @@ Rules from those files that must hold whatever the task:
   change that adds or alters a screen adds its smoke steps. Run it locally
   with `npm run smoke:hidden` on an unlocked workstation (its clipboard steps
   fail otherwise), and only when no other run holds its fixed ports.
+- In the shell, never call anything that locks the workspace while holding
+  `shell.workspace()`: the second lock never returns. The shell's lock
+  check (`src-tauri/src/tests/workspace_lock.rs`) fails on it (`testing.md`).
 
 ## Commands
 
@@ -92,6 +97,7 @@ Run from the repo root (Git Bash on Windows).
 | Install JS dependencies        | `npm install`                                             |
 | Everything below, in one go    | `npm run check` (format check, lint, tests)               |
 | Tests (core, in-process SSH)   | `npm test` (= `cargo test --workspace`)                   |
+| Interface tests (vitest)       | `npm run test:ui` (one: `npx vitest run <file>`)          |
 | One test                       | `cargo test -p enodix-core --test ssh_session <name>`     |
 | Lint (clippy + svelte-check)   | `npm run lint`                                            |
 | Typecheck the interface only   | `npm run typecheck`                                       |
@@ -100,6 +106,7 @@ Run from the repo root (Git Bash on Windows).
 | Build the app (no installer)   | `npm run app:build` → `target/release/enodix.exe`         |
 | Update-check tests             | `cargo test -p enodix-core --test update_check`           |
 | Headless binary tests          | `cargo test -p enodix-cli`                                |
+| Shell tests (no window)        | `cargo test -p enodix` (commands on Tauri's mock runtime) |
 | End-to-end smoke test (CI too) | `npm run app:build && npm run smoke`                      |
 | The same, out of sight         | `npm run smoke:hidden` (a desktop of its own, Windows)    |
 | The same, in Windows Sandbox   | `npm run smoke:sandbox` (setup: `testing.md`)             |

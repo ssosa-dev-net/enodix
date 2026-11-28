@@ -1,6 +1,6 @@
 # Testing
 
-The core's integration tests and their support, the containerlab device suite, the example server and the smoke test. Each feature's own tests are named in its area file.
+The core's integration tests and their support, the interface tests, the containerlab device suite, the example server and the smoke test. Each feature's own tests are named in its area file.
 
 - CI (2026-11-22, PR #1 on GitHub): `.github/workflows/ci.yml` runs on
   pushes to `main` and pull requests, on `ubuntu-24.04` and
@@ -30,6 +30,130 @@ The core's integration tests and their support, the containerlab device suite, t
   `npm audit --omit=dev` on pushes, pull requests and Mondays. Not on CI: the
   containerlab suite and the installer checks (they need the lab, Windows
   Sandbox). The smoke test is, since #72: see "Smoke test in CI" below.
+
+- The shell's tests (#70, `src-tauri/src/tests/`, `cargo test -p
+  enodix`; part of `npm test` and of CI on Linux and Windows). The app as
+  `run` builds it (`with_app`: its state, its main window, every command)
+  on Tauri's mock runtime (`tauri` dev-dependency feature `test`): in the
+  shell's test build `Runtime`, `AppHandle` and `WebviewWindow` (aliases
+  at the top of `lib.rs`) are `MockRuntime`'s, in every other build
+  `Wry`'s, so the commands are the app's own, unchanged. `Start` is what
+  `run` reads from the environment (data folder, credential store) plus
+  the serial ports; a test gives its own (a temp data folder, `memory`,
+  `VirtualSerialPorts`), so it sets no variable and touches no keychain.
+  On Windows a test binary needs the app's manifest (Common Controls v6,
+  which Tauri's dialogs import from) or it never starts
+  (`STATUS_ENTRYPOINT_NOT_FOUND`); tauri-build's resource file reaches the
+  app's binary alone, so `src-tauri/build.rs` builds without its manifest
+  and embeds the same one through the linker in every binary
+  (`/MANIFEST:EMBED`, `/MANIFESTINPUT`, `/MANIFESTUAC:NO`: the app's
+  manifest says what it said, the one Common Controls dependency and no
+  UAC section; the linker writes the XML out again, so its bytes differ).
+  `tests/app.rs`: `TestApp::start()` / `with_serial_ports(ports)`;
+  `invoke(command, json)` calls a command from the main window through
+  the IPC as the page does (arguments by their camelCase names) on a
+  thread of its own, and panics if it has not answered within
+  `COMMAND_WAIT` (20 s: a deadlock) or ended without answering (it
+  panicked); `channel()` is a page's `new Channel()`: the builder's
+  `channel_interceptor` routes what the app sends on it to the test.
+  `open_session(target)` opens a tab (`layout_edit` `openTab`) and calls
+  `session_open` with all eight channels; `TestSession` reads like a
+  terminal: `output_showing(text)` acknowledges every chunk
+  (`session_acknowledge`), answers ConPTY's cursor query (`ESC [ 6 n`,
+  origin `reply`) and matches with CSI and OSC sequences left out;
+  `connected()`, `closed()`, `host_key_question()`, `type_text`,
+  `reconnect()` (`session_reconnect` with new channels, read from then
+  on; its refusal as `Err`), `close()`; `workspace_answers()` calls `workspace_current`, which waits
+  for ever if a command left the workspace held. The test servers are the
+  core's (`#[path]` to `crates/core/tests/support/mod.rs`; the shell has
+  the core's test dev-dependencies for them). `tests/sessions.rs` opens
+  each kind of session that way: a workspace SSH host (host key question
+  answered `trustOnce`, logged in with a profile saved by
+  `profile_save`, `size` shows the tab's size), telnet (the device's
+  `Username: `), serial on a virtual port (its settings opened, both
+  ways), the local shell (`ENODIX_WORKSPACE` reaches it) and the system
+  ssh tab (the system's `ssh` to a closed port: it says so and the tab's
+  session closes; no agent, no known hosts written; needs an `ssh` on the
+  `PATH`, as CI's runners have). Both of those inherit the developer's
+  environment: the local shell runs the user's profile, and the system
+  `ssh` reads `~/.ssh/config` (a `Host 127.0.0.1` entry with a
+  `ProxyCommand` would change what it does; the agent is never asked, as
+  the connect fails first). A telnet host is also closed and reconnected
+  in its tab (`session_reconnect` works the host out again holding the
+  workspace), then refused once its file is gone, the workspace answering
+  after both. With #67's fix undone the system ssh test
+  fails in 0.1 s (debug builds panic on the second lock, below) or in 20
+  s without that check, and the lock check names the line (all three
+  seen on Windows, 2026-11-28). `tests/workspace_lock.rs` is a lint run as a
+  test: it parses every `.rs` file of `src-tauri/src` outside `tests`
+  (`syn`, `full` + `visit`; `proc-macro2` `span-locations` for lines) and
+  fails on any call, made while `Shell::workspace()` is held, of a
+  function that locks it again: the lock is `.workspace()` on the shell,
+  which is `shell`, an argument whose type names `Shell`, a name bound to
+  it (`let me: &Shell = …`, `let me = &shell`), a field named `shell`,
+  `self` in `impl Shell`, `….state::<Shell>()`, or `.clone()`,
+  `.inner()`, `.as_ref()` of one of those. `.workspace()` on any other
+  receiver but `profiles`, or a locking `Shell` method (`open`,
+  `reload_from_disk`…) on any other plain name, fails the check as
+  unknown (name it `shell`); a call chain (`OpenOptions::new()….open()`,
+  `files.browsers.open()`) is taken for what it names. A function locks if it
+  takes the lock or calls one that does (to a fixed point); the lock is
+  held from `let guard = shell.workspace();` to its block's end or
+  `drop(guard)`, for a whole statement when taken in its temporaries
+  (`match`, `if let`, `while let` scrutinees included; a plain `if`'s
+  condition only for itself), and inside the closure a helper calls
+  holding it (`read`, `edit`, `with_profiles`, `keep_plan`…, found the
+  same way); names bound locally are not functions; macro arguments are
+  read where they parse. Not followed: a closure kept in a variable and
+  called later, a call through a trait object. Its own cases (0.8.0's
+  arm caught at its line, the fixed one passing, drops, blocks,
+  conditions, closures, helpers of helpers, by name, in a macro, by
+  `state::<Shell>()`, the shell by another name, an unknown receiver) are
+  beside it. Besides,
+  `Shell::workspace` returns a `WorkspaceGuard` that marks its thread
+  (`HOLDING_WORKSPACE`); a debug build panics on a second lock on that
+  thread instead of hanging (a release build is unchanged), so a test
+  that reaches such a call fails at once.
+- Interface tests (#71): `npm run test:ui` (`vitest run`; one file:
+  `npx vitest run src/lib/groupPaste.test.ts`, by name: `-t "<words>"`,
+  watching: `npx vitest`). About 3 s, no build, no Rust; in `npm run check`
+  and in CI (step "Interface tests", both runners). Vitest is set up in
+  `vite.config.ts`'s `test` (Svelte's browser build when `mode` is `test`):
+  jsdom for the page, `src/**/*.test.ts` next to what they test. They run
+  the real components and the real xterm.js (opened on the page; jsdom
+  draws nothing, so xterm.js keeps its DOM renderer and lays nothing out:
+  no mouse reports, as cells have no size; the wheel in the alternate
+  screen does give arrows). `src/test/setup.ts` adds what jsdom lacks
+  (`matchMedia`, `ResizeObserver`, a canvas without a context) and clears
+  the shell after each test. `src/test/shell.ts` is the stand-in for the
+  shell on the other side of the IPC (Tauri's `@tauri-apps/api/mocks`):
+  `fakeShell()` records every command (`calls`, `called(name)`), answers
+  those a test gives (`answer(name, fn)`: a value, a promise, or a throw
+  the page sees as a refusal), answers the page's own background ones
+  with nothing to show (`forwards_list`, `highlight_lines`), and sends
+  events (`emit`, for `listen`); `pending()` for an answer the test gives
+  later (a slow `session_open`), `sessionEvents(channels)` sends output and
+  states on a session's channels as the shell does, `sentText(call)` reads
+  a `session_input`/`session_write`, `settle()` lets queued work run. Tests
+  assert what the shell would receive and what the page shows, never a
+  component's internals; answer a command as the shell does (e.g.
+  `paste_plan` asks for more than one line). Files:
+  `TerminalSession.test.ts` (mounts the tab: input before `session_open`
+  answers is sent once it does, in order, its output acknowledged then,
+  nothing when refused (0.8.0's empty local shell); every way a paste
+  starts (Ctrl+V, Ctrl+Shift+V, on Dvorak and a Russian layout,
+  Shift+Insert, right click, the browser's paste event, `sendText` for a
+  snippet) is planned by `paste_plan`, asked, and sends nothing before the
+  answer; Cancel, a session closing while asked, an unplannable paste, the
+  group's paste), `terminalInput.test.ts` (origins with real key, wheel,
+  focus and device events; a missing xterm.js hook throws),
+  `keyBindings.test.ts` (`typedLetter`, `chordsOf`, `bindingOf` on QWERTY,
+  AZERTY, Dvorak and Russian), `groupPaste.test.ts` (the group changing
+  while asked, before asking, or unseen by the window sends nothing; lines
+  from other windows). Not covered here: App's own snippet routing (view,
+  palette and bound key all call the tab's `sendText`; App is not
+  mounted), mouse reports, real layout and the WebGL renderer (the smoke
+  test has those).
 
 - `tests/` — integration tests through the public API only.
   `output_flow.rs` covers batching and flow control;
@@ -115,7 +239,9 @@ The core's integration tests and their support, the containerlab device suite, t
   screen, bracketed paste, application cursor keys; #84). Docker is not
   assumed. Public-key auth: it accepts a per-server Ed25519 key
   (`write_client_key(path, passphrase)`) and the RSA fixture
-  `RSA_CLIENT_KEY` (`tests/fixtures/keys/`, a throwaway test key);
+  `rsa_client_key()` (`tests/fixtures/keys/`, a throwaway test key;
+  `core_folder()` finds the core's fixtures from whichever crate includes
+  the harness);
   `client_key()` gives the Ed25519 one. User `OTP_USERNAME` needs
   `PASSWORD` then `ONE_TIME_CODE` (keyboard-interactive; two rounds if
   keyboard-interactive starts it); `start_offering(&[MethodKind])` limits
@@ -239,7 +365,10 @@ The core's integration tests and their support, the containerlab device suite, t
   in one breath). User `THREE_QUESTIONS_USERNAME`: three
   keyboard-interactive rounds. `support/proxy.rs`: `LinkProxy::to_ssh(&server)`
   (trusts the key at its port; `target()`), `stall()` (nothing crosses,
-  nothing closes), `resume()`, `cut()` (every connection so far).
+  nothing closes), `resume()`, `cut()` (every connection so far),
+  `writes_to_server()` / `writes_to_client()` (writes passed each way so
+  far; the idle keepalive test in `edge_ssh.rs` reads them to see that
+  keepalives went out and were answered, #74).
   The proxy also stands in front of the telnet test device
   (`LinkProxy::start(port)`, #133). `support/telnet.rs` answers `DO
   TIMING-MARK` with `WILL TIMING-MARK` in order (as IOS and BSD telnetd
@@ -424,8 +553,9 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   `runneradmin`), unlocked: `Set-Clipboard` / `Get-Clipboard` work there (probed on a
   runner, 2026-11-28), so no step is skipped or set apart. WebView2 157 is preinstalled. On failure
   the log, pictures and net logs are the artifact `smoke-failure` (14 days).
-  `release.yml`'s `version` job refuses a tag whose commit has no successful
-  `Smoke test (Windows)` check run. The cache is rust-cache's (`shared-key:
+  The release gate (`scripts/release-gate.sh`) needs a green `ci.yml` run on the
+  tagged commit, and the smoke job is part of that run, so a tag without a
+  passing smoke run is refused. The cache is rust-cache's (`shared-key:
   smoke`).
   **Where to run it.** `npm run smoke` puts the app's windows on the
   desktop it is started from and takes the keyboard focus: on a computer
