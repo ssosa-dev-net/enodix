@@ -27,9 +27,9 @@ The core's integration tests and their support, the interface tests, the contain
   Python tests (a restored venv had pip half there).
   `.github/workflows/dependencies.yml` runs `cargo deny check` (0.20.2,
   `deny.toml`: every exception listed with its reason) and
-  `npm audit --omit=dev` on pushes, pull requests and Mondays. Not on CI: the smoke
-  test, the containerlab suite, the installer checks (they need a desktop,
-  the lab, Windows Sandbox).
+  `npm audit --omit=dev` on pushes, pull requests and Mondays. Not on CI: the
+  containerlab suite and the installer checks (they need the lab, Windows
+  Sandbox). The smoke test is, since #72: see "Smoke test in CI" below.
 
 - The shell's tests (#70, `src-tauri/src/tests/`, `cargo test -p
   enodix`; part of `npm test` and of CI on Linux and Windows). The app as
@@ -451,7 +451,7 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   also requires that the device asked the question, and that a job with a
   wrong secret fails the host as refused. Smoke on a locked workstation: the
   clipboard steps fail (even PowerShell's Get-/Set-Clipboard fail while
-  LogonUI runs), so run the smoke unlocked.
+  LogonUI runs), so run the smoke unlocked (CI's runner is never locked).
 - Script lab checks (#93): `tests/lab/scripts.rs` holds what
   `lab_enrichment` and `lab_tunnel_ports` share (`ENODIX_LAB_PYTHON`,
   the cli, `ScriptWorkspace::prepare`: devices behind `jump.yaml`, keys
@@ -537,6 +537,31 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   check list, under WSLg or on a Linux desktop; much smaller than the
   smoke test. Details in `release-linux.md`.
 - `scripts/smoke.mjs` — end-to-end smoke test that drives the built app.
+  **Smoke test in CI (#72).** The `smoke` job of `ci.yml`, named
+  `Smoke test (Windows)` (a branch rule that requires it, once the maintainer
+  sets one, names it: rename it only together with that rule; it runs on every
+  pull request and is to be made required after about ten green runs in a row), on `windows-latest`, for every pull request and push to
+  `main`. It builds `npm run app:build` and the test server (debug example),
+  then runs `node scripts/smoke.mjs` on the runner's own desktop (the
+  hidden-desktop way fails there: WebView2 cannot create its window on a
+  desktop `run-on-desktop.py` makes, "Invalid window handle", 2026-11-28),
+  with `SMOKE_TEST_SERVER`,
+  `SMOKE_PYTHON` (setup-python's), `SMOKE_WEBVIEW2_POLICY=1` (the runner's
+  user is an elevated administrator, so WebView2 ignores the environment's
+  arguments, as in Windows Sandbox), `SMOKE_SCREENSHOTS` and `SMOKE_NET_LOGS`.
+  **Clipboard:** the runner's job is in an interactive session (id 2, user
+  `runneradmin`), unlocked: `Set-Clipboard` / `Get-Clipboard` work there (probed on a
+  runner, 2026-11-28), so no step is skipped or set apart. WebView2 157 is preinstalled. On failure or
+  cancel (a timeout) the log, pictures and net logs are the artifact
+  `smoke-failure` (14 days). The first app start waits up to 90 s for the
+  webview (a fresh runner is slow); later starts the usual 15 s.
+  The release gate (`scripts/release-gate.sh`) needs a green `ci.yml` run on the
+  tagged commit, and the smoke job is part of that run, so a tag without a
+  passing smoke run is refused. The gate never reads the job's name: it
+  checks that a `ci.yml` run on the commit finished green. So removing the
+  job, or skipping it with an `if:`, would NOT stop a release; keep it
+  running on every commit. The cache is rust-cache's (`shared-key:
+  smoke`).
   **Where to run it.** `npm run smoke` puts the app's windows on the
   desktop it is started from and takes the keyboard focus: on a computer
   someone is using it interrupts them, and their own typing and clicking

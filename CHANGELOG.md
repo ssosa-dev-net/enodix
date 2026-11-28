@@ -28,6 +28,11 @@ in the project's tracker.
   longer starts the PyPI and winget upload by itself; every pull request's
   review is written down in `docs/dev/releasing.md` [76].
 
+- The end-to-end smoke test now runs in CI on a Windows runner for every
+  pull request and push to `main`, clipboard steps included, and keeps its
+  log and pictures when it fails. A release needs it green
+  on the tagged commit, as part of the release gate's CI check [72].
+
 ### Fixed
 
 - Documentation that no longer matched the app: which workspaces the
