@@ -687,6 +687,7 @@ impl TestSshServer {
         }
         let config = Arc::new(config);
         let quirks = Arc::<ServerQuirks>::default();
+        release_closed_port(port);
         let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         known_hosts()
@@ -1107,11 +1108,47 @@ impl Drop for HangUpServer {
     }
 }
 
-/// A loopback port nothing listens on.
+/// A loopback port nothing listens on, and that nothing else can take: a
+/// connection to it is refused for as long as the test process lives.
+///
+/// Binding port 0, reading the port and dropping the listener leaves the port
+/// free for any other test or program to bind before the connection is made,
+/// and the connection then succeeds (the flaky `jump_hosts.rs` and
+/// `update_check.rs` failures, #186). Here the socket is bound and kept, and
+/// never made to listen: the system refuses connections to it and gives its
+/// port to nobody else. Always get such a port from here.
 pub async fn closed_port() -> u16 {
-    // Bind a free port, then stop listening on it.
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    listener.local_addr().unwrap().port()
+    unlistened_port()
+}
+
+/// [`closed_port`] for a test that is not async.
+pub fn unlistened_port() -> u16 {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    socket
+        .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+        .unwrap();
+    let port = socket
+        .local_addr()
+        .unwrap()
+        .as_socket()
+        .expect("an IP address")
+        .port();
+    held_ports().lock().unwrap().insert(port, socket);
+    port
+}
+
+/// The sockets [`closed_port`] keeps, by port.
+fn held_ports() -> &'static Mutex<HashMap<u16, socket2::Socket>> {
+    static HELD: OnceLock<Mutex<HashMap<u16, socket2::Socket>>> = OnceLock::new();
+    HELD.get_or_init(Mutex::default)
+}
+
+/// Lets go of a port [`closed_port`] gave, for a test in which "the device
+/// comes up on that port" later: a server started on a port (`start_on`)
+/// calls this first.
+fn release_closed_port(port: u16) {
+    held_ports().lock().unwrap().remove(&port);
 }
 
 /// A target that logs in as [`USERNAME`] with [`PASSWORD`] at `host:port`,

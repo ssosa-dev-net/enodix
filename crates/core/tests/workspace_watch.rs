@@ -58,12 +58,17 @@ fn watched_with(options: WatchOptions) -> Watched {
 impl Watched {
     /// The next notification; fails if none comes in time.
     fn next_change(&self) -> Changes {
+        self.next_change_within(REPORTED_WITHIN)
+    }
+
+    /// [`Watched::next_change`] with a longer time to report in.
+    fn next_change_within(&self, within: Duration) -> Changes {
         let started = Instant::now();
         let change = self
             .changes
-            .recv_timeout(REPORTED_WITHIN)
+            .recv_timeout(within)
             .expect("no change notification in time");
-        assert!(started.elapsed() <= REPORTED_WITHIN);
+        assert!(started.elapsed() <= within);
         change
     }
 
@@ -71,6 +76,11 @@ impl Watched {
     /// `files`, and reloads the workspace, which must report a change.
     fn reload_after_change(&mut self, files: &[&str]) -> Changes {
         let change = self.next_change();
+        self.reload_with(change, files)
+    }
+
+    /// [`Watched::reload_after_change`] for a notification already received.
+    fn reload_with(&mut self, change: Changes, files: &[&str]) -> Changes {
         for file in files {
             assert!(
                 change.files.iter().any(|changed| changed == file),
@@ -196,7 +206,19 @@ fn a_folder_settings_file_edited_on_disk_changes_what_is_inherited() {
 
 #[test]
 fn a_burst_of_changes_is_reported_once() {
-    let mut w = watched();
+    // The watcher reports a batch once the folder has been quiet for `quiet`,
+    // or after `max_delay` if it never is (that split is by design, and is
+    // what `a_change_that_never_stops_is_still_reported_in_time` checks). On
+    // a loaded machine writing 200 files can take longer than the default
+    // 300 ms of quiet, or 1.5 s in all, and the burst then arrives as two
+    // batches (#186). So this test gives the burst far more time than it can
+    // need: a stall of seconds, not a loaded runner, would split it.
+    let quiet = Duration::from_secs(4);
+    let mut w = watched_with(WatchOptions {
+        quiet,
+        max_delay: Duration::from_secs(60),
+        ..WatchOptions::default()
+    });
 
     // What a git pull does: many files at once, in several folders.
     fs::create_dir(w.path("Pulled")).unwrap();
@@ -209,7 +231,8 @@ fn a_burst_of_changes_is_reported_once() {
     }
     fs::remove_file(w.path("Access/sw1.yaml")).unwrap();
 
-    w.reload_after_change(&["Pulled/host-0.yaml", "Core/host-199.yaml"]);
+    let change = w.next_change_within(quiet + REPORTED_WITHIN);
+    w.reload_with(change, &["Pulled/host-0.yaml", "Core/host-199.yaml"]);
     w.assert_no_change();
     assert_eq!(w.workspace.folder("Pulled").unwrap().hosts.len(), 100);
     assert!(w.has_host("Core/host-1.yaml"));

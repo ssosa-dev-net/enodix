@@ -446,11 +446,7 @@ async fn a_server_that_never_answers_times_out() {
 
 #[tokio::test]
 async fn an_unreachable_server_is_reported() {
-    // A port nothing listens on.
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    let port = support::closed_port().await;
     let source = UpdateSource::new(&format!("http://127.0.0.1:{port}/latest.json")).unwrap();
     let checker = UpdateChecker::new(Some(source), "0.1.0", InstallKind::Installed).unwrap();
 
