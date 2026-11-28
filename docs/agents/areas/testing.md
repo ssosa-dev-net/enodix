@@ -538,9 +538,9 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   smoke test. Details in `release-linux.md`.
 - `scripts/smoke.mjs` — end-to-end smoke test that drives the built app.
   **Smoke test in CI (#72).** The `smoke` job of `ci.yml`, named
-  `Smoke test (Windows)` (the name is the required check's and the release
-  gate's: do not rename it without changing `release.yml` and the
-  repository's rule), on `windows-latest`, for every pull request and push to
+  `Smoke test (Windows)` (a branch rule that requires it, once the maintainer
+  sets one, names it: rename it only together with that rule; it runs on every
+  pull request and is to be made required after about ten green runs in a row), on `windows-latest`, for every pull request and push to
   `main`. It builds `npm run app:build` and the test server (debug example),
   then runs `node scripts/smoke.mjs` on the runner's own desktop (the
   hidden-desktop way fails there: WebView2 cannot create its window on a
@@ -551,11 +551,16 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   arguments, as in Windows Sandbox), `SMOKE_SCREENSHOTS` and `SMOKE_NET_LOGS`.
   **Clipboard:** the runner's job is in an interactive session (id 2, user
   `runneradmin`), unlocked: `Set-Clipboard` / `Get-Clipboard` work there (probed on a
-  runner, 2026-11-28), so no step is skipped or set apart. WebView2 157 is preinstalled. On failure
-  the log, pictures and net logs are the artifact `smoke-failure` (14 days).
+  runner, 2026-11-28), so no step is skipped or set apart. WebView2 157 is preinstalled. On failure or
+  cancel (a timeout) the log, pictures and net logs are the artifact
+  `smoke-failure` (14 days). The first app start waits up to 90 s for the
+  webview (a fresh runner is slow); later starts the usual 15 s.
   The release gate (`scripts/release-gate.sh`) needs a green `ci.yml` run on the
   tagged commit, and the smoke job is part of that run, so a tag without a
-  passing smoke run is refused. The cache is rust-cache's (`shared-key:
+  passing smoke run is refused. The gate never reads the job's name: it
+  checks that a `ci.yml` run on the commit finished green. So removing the
+  job, or skipping it with an `if:`, would NOT stop a release; keep it
+  running on every commit. The cache is rust-cache's (`shared-key:
   smoke`).
   **Where to run it.** `npm run smoke` puts the app's windows on the
   desktop it is started from and takes the keyboard focus: on a computer

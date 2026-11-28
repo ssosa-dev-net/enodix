@@ -182,8 +182,10 @@ a smoke run would have caught. Nothing is tagged until all of this holds:
    green CI run on the commit to be tagged (the smoke test is part of it: the
    "Smoke test (Windows)" job) and the output of `npm run test:lab`. A local
    `npm run app:build && npm run smoke:hidden` is only needed when that job
-   cannot run or a step needs repeating. The installer checks of step 4 of
-   "Each release" go there too.
+   cannot run or a step needs repeating. A pull request that adds or changes a
+   screen adds its smoke steps (`scripts/smoke.mjs`) in the same pull request;
+   the release gate counts on the smoke job having something to check. The
+   installer checks of step 4 of "Each release" go there too.
 2. **48 hours** between the last feature merge and the tag. A feature merge
    is any commit since the previous release that changes more than
    documentation, the changelog and the version lines of the manifests

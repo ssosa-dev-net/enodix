@@ -80,7 +80,9 @@ Rules from those files that must hold whatever the task:
   serial ports, and touch the keychain only under a random `enodix-test-*`
   prefix (`testing.md`). The opt-in containerlab suite is the one exception
   for the agent.
-- The smoke test runs in CI ("Smoke test (Windows)", a required check). A
+- The smoke test runs in CI ("Smoke test (Windows)"; it runs on every pull
+  request and will be made a required check after about ten green runs in a
+  row). A
   change that adds or alters a screen adds its smoke steps. Run it locally
   with `npm run smoke:hidden` on an unlocked workstation (its clipboard steps
   fail otherwise), and only when no other run holds its fixed ports.

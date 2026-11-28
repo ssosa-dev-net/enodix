@@ -50,7 +50,7 @@ import {
   connect as tcpConnect,
 } from "node:net";
 import { tmpdir as osTmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import {
@@ -1717,6 +1717,7 @@ function startApp(env = {}) {
     process.env.SMOKE_NET_LOGS ?? userData,
     "webview-net-log.json",
   );
+  mkdirSync(dirname(netLogs.file), { recursive: true });
   harvestNetLog();
   netLogs.copies += 1;
   const browserArguments = `--remote-debugging-port=${DEVTOOLS_PORT} ${netLogArguments(netLogs.file)}`;
@@ -1962,13 +1963,11 @@ async function pageTargets() {
 }
 
 /** A minimal DevTools protocol client for the app's page. */
-async function connectDevTools() {
-  // A copy started on a fresh machine (a CI runner) takes WebView2 a while to
-  // bring up the first time: wait longer than for anything else.
+async function connectDevTools(timeout = TIMEOUT_MS) {
   const page = await until(
     "the app's webview",
     async () => (await pageTargets()).at(0),
-    90000,
+    timeout,
   );
   return connectTarget(page);
 }
@@ -2566,7 +2565,9 @@ async function main() {
   if (pagePorts.clear.listening.length < 2) connections.allow(CLEAR_PORT);
   if (pagePorts.tls.listening.length < 2) connections.allow(TLS_PORT);
   const app = startApp();
-  const devtools = await connectDevTools();
+  // The first copy on a fresh machine (a CI runner) takes WebView2 a while to
+  // bring up: wait longer than for the later copies.
+  const devtools = await connectDevTools(90000);
 
   const evaluate = evaluateIn(devtools);
   const text = (selector) =>
