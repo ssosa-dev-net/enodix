@@ -16,7 +16,7 @@ use tempfile::TempDir;
 
 use super::app::{TestApp, COLS, ROWS};
 use super::support::serial::VirtualSerialPorts;
-use super::support::telnet::{TestTelnetServer, USERNAME_PROMPT};
+use super::support::telnet::{TestTelnetServer, PASSWORD_PROMPT, TELNET_PROMPT, USERNAME_PROMPT};
 use super::support::{closed_port, TestSshServer, PASSWORD, PROMPT, USERNAME};
 
 /// A workspace folder made of `files` (path, text).
@@ -187,4 +187,54 @@ fn the_system_ssh_tab_opens_and_runs_the_systems_client() {
     let closed = session.closed();
     assert!(closed["reason"].is_string(), "{closed}");
     app.workspace_answers();
+}
+
+#[test]
+fn a_closed_telnet_host_reconnects_and_a_host_gone_from_the_workspace_is_refused() {
+    // `session_reconnect` works the host out again while it holds the
+    // workspace: it must let it go, after a reconnect and after a refusal.
+    let server = block_on(TestTelnetServer::start());
+    let (_temp, root) = workspace(&[(
+        "sw1.yaml",
+        format!(
+            "address: 127.0.0.1\nport: {}\nprotocol: telnet\n",
+            server.port()
+        ),
+    )]);
+    let app = TestApp::start();
+    open(&app, &root);
+
+    let mut session = app.open_session(json!({ "kind": "telnet", "id": host("sw1.yaml") }));
+    session.connected();
+    log_in_by_telnet(&mut session);
+    session.type_text("exit\r");
+    session.closed();
+
+    session.reconnect().expect("the host reconnects");
+    app.workspace_answers();
+    session.connected();
+    log_in_by_telnet(&mut session);
+    // The tab's size reached the device again.
+    session.type_text("size\r");
+    session.output_showing(&format!("{COLS}x{ROWS}"));
+    app.workspace_answers();
+
+    session.type_text("exit\r");
+    session.closed();
+    fs::remove_file(root.join("sw1.yaml")).unwrap();
+    open(&app, &root);
+    let refused = session
+        .reconnect()
+        .expect_err("a host no longer in the workspace is not reconnected");
+    assert!(refused["reason"].is_string(), "{refused}");
+    app.workspace_answers();
+}
+
+/// Logs in at the test telnet server's prompts.
+fn log_in_by_telnet(session: &mut super::app::TestSession<'_>) {
+    session.output_showing(&String::from_utf8_lossy(USERNAME_PROMPT));
+    session.type_text(&format!("{USERNAME}\r"));
+    session.output_showing(&String::from_utf8_lossy(PASSWORD_PROMPT));
+    session.type_text(&format!("{PASSWORD}\r"));
+    session.output_showing(&String::from_utf8_lossy(TELNET_PROMPT));
 }

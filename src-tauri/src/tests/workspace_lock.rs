@@ -52,7 +52,17 @@ struct Function {
     /// Every name it binds (arguments, `let`, closures, patterns): a call
     /// or a path by one of these is not a function of the shell's.
     locals: BTreeSet<String>,
+    /// Its arguments whose type names the shell (`&Shell`,
+    /// `State<'_, Shell>`).
+    shells: BTreeSet<String>,
     body: Block,
+}
+
+/// Whether the type `ty` names `Shell` (`&Shell`, `State<'_, Shell>`).
+fn names_shell(ty: &Type) -> bool {
+    quote_of(ty)
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|word| word == "Shell")
 }
 
 /// Every name bound by a pattern in what is visited.
@@ -165,6 +175,17 @@ impl Source {
                 FnArg::Receiver(_) => None,
             })
             .collect();
+        let shells = signature
+            .inputs
+            .iter()
+            .filter_map(|input| match input {
+                FnArg::Typed(typed) if names_shell(&typed.ty) => match &*typed.pat {
+                    Pat::Ident(ident) => Some(ident.ident.to_string()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
         let mut bindings = Bindings::default();
         bindings.visit_signature(signature);
         bindings.visit_block(body);
@@ -174,6 +195,7 @@ impl Source {
             owner: owner.map(str::to_owned),
             params,
             locals: bindings.0,
+            shells,
             body: body.clone(),
         });
     }
@@ -248,6 +270,10 @@ struct Scan<'a> {
     locks: bool,
     /// Its arguments it calls holding the lock, by position.
     held_params: BTreeSet<usize>,
+    /// The names that are the shell here: `shell`, its arguments typed
+    /// so, and what is bound to the shell (`let me: &Shell = …`,
+    /// `let me = &shell`).
+    shells: BTreeSet<String>,
     faults: Vec<Fault>,
     unknown: Vec<String>,
 }
@@ -262,6 +288,9 @@ impl<'a> Scan<'a> {
             own: 0,
             locks: false,
             held_params: BTreeSet::new(),
+            shells: std::iter::once("shell".to_owned())
+                .chain(function.shells.iter().cloned())
+                .collect(),
             faults: Vec::new(),
             unknown: Vec::new(),
         };
@@ -350,16 +379,42 @@ impl<'a> Scan<'a> {
                 let Some(name) = path.path.get_ident() else {
                     return false;
                 };
-                name == "shell"
+                self.shells.contains(&name.to_string())
                     || (name == "self" && self.function.owner.as_deref() == Some("Shell"))
             }
-            Expr::MethodCall(call) => {
-                matches!(call.method.to_string().as_str(), "state" | "try_state")
-                    && call.turbofish.as_ref().is_some_and(|turbofish| {
-                        quote_of(&turbofish.args).replace(' ', "") == "Shell"
-                    })
-            }
+            // `app.shell`, `self.shell`.
+            Expr::Field(field) => quote_of(&field.member) == "shell",
+            Expr::MethodCall(call) => match call.method.to_string().as_str() {
+                "state" | "try_state" => call
+                    .turbofish
+                    .as_ref()
+                    .is_some_and(|turbofish| quote_of(&turbofish.args).replace(' ', "") == "Shell"),
+                // The same shell, by another way.
+                "clone" | "inner" | "as_ref" | "deref" => {
+                    call.args.is_empty() && self.is_shell(&call.receiver)
+                }
+                _ => false,
+            },
             _ => false,
+        }
+    }
+
+    /// Notes a name bound to the shell: `let me: &Shell = …;` or
+    /// `let me = &shell;`.
+    fn note_shell_binding(&mut self, local: &Local) {
+        let (pat, typed) = match &local.pat {
+            Pat::Type(typed) => (&*typed.pat, names_shell(&typed.ty)),
+            other => (other, false),
+        };
+        let Pat::Ident(ident) = pat else {
+            return;
+        };
+        let from_shell = local
+            .init
+            .as_ref()
+            .is_some_and(|init| init.diverge.is_none() && self.is_shell(&init.expr));
+        if typed || from_shell {
+            self.shells.insert(ident.ident.to_string());
         }
     }
 
@@ -378,6 +433,19 @@ impl<'a> Scan<'a> {
                 ));
             }
             return Vec::new();
+        }
+        // A method of the shell's that locks, called on a name this check
+        // cannot tell is the shell (`me.open(…)`): it may be the shell.
+        // A chain (`OpenOptions::new()….open(…)`, `files.browsers.open(…)`)
+        // is taken for what it names.
+        let named = matches!(&*call.receiver, Expr::Path(path) if path.path.get_ident().is_some());
+        if named && self.checked.lockers.contains(&format!("Shell::{method}")) {
+            self.unknown.push(format!(
+                "{}: {}: `{}.{method}(…)`",
+                self.function.file,
+                self.function.name,
+                quote_of(&call.receiver)
+            ));
         }
         self.source
             .methods
@@ -507,6 +575,11 @@ impl<'ast> Visit<'ast> for Scan<'_> {
 
     fn visit_item(&mut self, _: &'ast Item) {
         // A function inside a function is a function of its own.
+    }
+
+    fn visit_local(&mut self, local: &'ast Local) {
+        visit::visit_local(self, local);
+        self.note_shell_binding(local);
     }
 
     fn visit_expr_closure(&mut self, closure: &'ast ExprClosure) {
@@ -873,16 +946,90 @@ fn a_closure_run_under_the_lock_and_helpers_of_helpers_are_followed() {
     );
 }
 
+/// A method of the shell's that locks the workspace for a moment.
+const ROOT_NOW: &str = r#"
+impl Shell {
+    fn root_now(&self) -> Option<PathBuf> {
+        self.workspace()
+            .as_ref()
+            .map(|workspace| workspace.root().to_path_buf())
+    }
+}
+"#;
+
+#[test]
+fn the_shell_by_another_name_is_the_shell() {
+    let checked = check(&[
+        ("lib.rs", ROOT_NOW),
+        (
+            "session.rs",
+            r#"
+            fn typed(shell: State<'_, Shell>) {
+                let guard = shell.workspace();
+                let me: &Shell = &shell;
+                let _root = me.root_now();
+            }
+
+            fn bound(shell: State<'_, Shell>) {
+                let guard = shell.workspace();
+                let me = &shell;
+                let _root = me.root_now();
+            }
+
+            fn argument(held: &Shell) {
+                let guard = held.workspace();
+                let _root = held.root_now();
+            }
+
+            fn cloned(app: &AppHandle) {
+                let shell = app.state::<Shell>();
+                let again = shell.inner().clone();
+                let guard = again.workspace();
+                let _root = again.root_now();
+            }
+
+            fn field(app: &App) {
+                let guard = app.shell.workspace();
+                let _root = app.shell.root_now();
+            }
+            "#,
+        ),
+    ]);
+    assert!(checked.unknown.is_empty(), "{:?}", checked.unknown);
+    assert_eq!(
+        callees(&checked),
+        [
+            ("argument".to_owned(), "Shell::root_now".to_owned()),
+            ("bound".to_owned(), "Shell::root_now".to_owned()),
+            ("cloned".to_owned(), "Shell::root_now".to_owned()),
+            ("field".to_owned(), "Shell::root_now".to_owned()),
+            ("typed".to_owned(), "Shell::root_now".to_owned()),
+        ]
+    );
+}
+
 #[test]
 fn a_lock_this_check_cannot_name_fails_it() {
-    let checked = check(&[(
-        "lib.rs",
-        r#"
-        fn other(held: &Shell, profiles: &Profiles<'_>) {
-            let mine = profiles.workspace();
-            let guard = held.workspace();
-        }
-        "#,
-    )]);
-    assert_eq!(checked.unknown, ["lib.rs: other: `held.workspace()`"]);
+    let checked = check(&[
+        ("lib.rs", ROOT_NOW),
+        (
+            "session.rs",
+            r#"
+            fn other(held: &Thing, profiles: &Profiles<'_>) {
+                let mine = profiles.workspace();
+                let guard = held.workspace();
+                let _root = held.root_now();
+                // A chain names what it is: not the shell.
+                let _file = OpenOptions::new().append(true).open(path);
+            }
+            "#,
+        ),
+    ]);
+    assert_eq!(
+        checked.unknown,
+        [
+            "session.rs: other: `held.workspace()`",
+            "session.rs: other: `held.root_now(…)`",
+        ]
+    );
 }

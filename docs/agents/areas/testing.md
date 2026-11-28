@@ -47,7 +47,8 @@ The core's integration tests and their support, the interface tests, the contain
   app's binary alone, so `src-tauri/build.rs` builds without its manifest
   and embeds the same one through the linker in every binary
   (`/MANIFEST:EMBED`, `/MANIFESTINPUT`, `/MANIFESTUAC:NO`: the app's
-  manifest is byte for byte what it was).
+  manifest says what it said, the one Common Controls dependency and no
+  UAC section; the linker writes the XML out again, so its bytes differ).
   `tests/app.rs`: `TestApp::start()` / `with_serial_ports(ports)`;
   `invoke(command, json)` calls a command from the main window through
   the IPC as the page does (arguments by their camelCase names) on a
@@ -61,7 +62,8 @@ The core's integration tests and their support, the interface tests, the contain
   (`session_acknowledge`), answers ConPTY's cursor query (`ESC [ 6 n`,
   origin `reply`) and matches with CSI and OSC sequences left out;
   `connected()`, `closed()`, `host_key_question()`, `type_text`,
-  `close()`; `workspace_answers()` calls `workspace_current`, which waits
+  `reconnect()` (`session_reconnect` with new channels, read from then
+  on; its refusal as `Err`), `close()`; `workspace_answers()` calls `workspace_current`, which waits
   for ever if a command left the workspace held. The test servers are the
   core's (`#[path]` to `crates/core/tests/support/mod.rs`; the shell has
   the core's test dev-dependencies for them). `tests/sessions.rs` opens
@@ -72,16 +74,29 @@ The core's integration tests and their support, the interface tests, the contain
   ways), the local shell (`ENODIX_WORKSPACE` reaches it) and the system
   ssh tab (the system's `ssh` to a closed port: it says so and the tab's
   session closes; no agent, no known hosts written; needs an `ssh` on the
-  `PATH`, as CI's runners have). With #67's fix undone the system ssh test
+  `PATH`, as CI's runners have). Both of those inherit the developer's
+  environment: the local shell runs the user's profile, and the system
+  `ssh` reads `~/.ssh/config` (a `Host 127.0.0.1` entry with a
+  `ProxyCommand` would change what it does; the agent is never asked, as
+  the connect fails first). A telnet host is also closed and reconnected
+  in its tab (`session_reconnect` works the host out again holding the
+  workspace), then refused once its file is gone, the workspace answering
+  after both. With #67's fix undone the system ssh test
   fails in 0.1 s (debug builds panic on the second lock, below) or in 20
   s without that check, and the lock check names the line (all three
   seen on Windows, 2026-11-28). `tests/workspace_lock.rs` is a lint run as a
   test: it parses every `.rs` file of `src-tauri/src` outside `tests`
   (`syn`, `full` + `visit`; `proc-macro2` `span-locations` for lines) and
   fails on any call, made while `Shell::workspace()` is held, of a
-  function that locks it again: the lock is `.workspace()` on `shell`,
-  `self` in `impl Shell` or `….state::<Shell>()` (any other receiver but
-  `profiles` fails the check: name it `shell`); a function locks if it
+  function that locks it again: the lock is `.workspace()` on the shell,
+  which is `shell`, an argument whose type names `Shell`, a name bound to
+  it (`let me: &Shell = …`, `let me = &shell`), a field named `shell`,
+  `self` in `impl Shell`, `….state::<Shell>()`, or `.clone()`,
+  `.inner()`, `.as_ref()` of one of those. `.workspace()` on any other
+  receiver but `profiles`, or a locking `Shell` method (`open`,
+  `reload_from_disk`…) on any other plain name, fails the check as
+  unknown (name it `shell`); a call chain (`OpenOptions::new()….open()`,
+  `files.browsers.open()`) is taken for what it names. A function locks if it
   takes the lock or calls one that does (to a fixed point); the lock is
   held from `let guard = shell.workspace();` to its block's end or
   `drop(guard)`, for a whole statement when taken in its temporaries
@@ -93,7 +108,8 @@ The core's integration tests and their support, the interface tests, the contain
   called later, a call through a trait object. Its own cases (0.8.0's
   arm caught at its line, the fixed one passing, drops, blocks,
   conditions, closures, helpers of helpers, by name, in a macro, by
-  `state::<Shell>()`, an unknown receiver) are beside it. Besides,
+  `state::<Shell>()`, the shell by another name, an unknown receiver) are
+  beside it. Besides,
   `Shell::workspace` returns a `WorkspaceGuard` that marks its thread
   (`HOLDING_WORKSPACE`); a debug build panics on a second lock on that
   thread instead of hanging (a release build is unchanged), so a test

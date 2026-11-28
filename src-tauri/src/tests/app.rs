@@ -192,6 +192,28 @@ impl TestApp {
     /// sends it) in a new tab, as a terminal does.
     pub fn open_session(&self, target: Value) -> TestSession<'_> {
         let tab = self.open_tab();
+        let (mut args, channels) = self.session_channels();
+        args["target"] = target;
+        args["tab"] = json!(tab);
+        args["name"] = json!("test");
+        args["title"] = json!("test");
+        let opened = self.call("session_open", args);
+        TestSession {
+            app: self,
+            id: opened["id"].as_u64().expect("an id"),
+            consumer: opened["consumer"].as_u64().expect("a consumer key"),
+            opened,
+            output: channels.output,
+            states: channels.states,
+            host_keys: channels.host_keys,
+            seen: Vec::new(),
+            answered: 0,
+        }
+    }
+
+    /// The size and the eight channels a terminal passes to
+    /// `session_open` and `session_reconnect`, and the ones a test reads.
+    fn session_channels(&self) -> (Value, Channels) {
         let (on_output, output) = self.channel();
         let (on_state, states) = self.channel();
         let (on_prompt, _) = self.channel();
@@ -200,36 +222,31 @@ impl TestApp {
         let (on_algorithms, _) = self.channel();
         let (on_log_failure, _) = self.channel();
         let (on_backup, _) = self.channel();
-        let opened = self.call(
-            "session_open",
-            json!({
-                "target": target,
-                "tab": tab,
-                "name": "test",
-                "title": "test",
-                "size": { "cols": COLS, "rows": ROWS },
-                "onOutput": on_output,
-                "onState": on_state,
-                "onPrompt": on_prompt,
-                "onHostKey": on_host_key,
-                "onAgentForwarding": on_agent_forwarding,
-                "onAlgorithms": on_algorithms,
-                "onLogFailure": on_log_failure,
-                "onBackup": on_backup,
-            }),
-        );
-        TestSession {
-            app: self,
-            id: opened["id"].as_u64().expect("an id"),
-            consumer: opened["consumer"].as_u64().expect("a consumer key"),
-            opened,
+        let args = json!({
+            "size": { "cols": COLS, "rows": ROWS },
+            "onOutput": on_output,
+            "onState": on_state,
+            "onPrompt": on_prompt,
+            "onHostKey": on_host_key,
+            "onAgentForwarding": on_agent_forwarding,
+            "onAlgorithms": on_algorithms,
+            "onLogFailure": on_log_failure,
+            "onBackup": on_backup,
+        });
+        let channels = Channels {
             output,
             states,
             host_keys,
-            seen: Vec::new(),
-            answered: 0,
-        }
+        };
+        (args, channels)
     }
+}
+
+/// The channels of a session a test reads.
+struct Channels {
+    output: Receiver<InvokeResponseBody>,
+    states: Receiver<InvokeResponseBody>,
+    host_keys: Receiver<InvokeResponseBody>,
 }
 
 /// A session opened through `session_open`, read as a terminal reads it:
@@ -324,6 +341,24 @@ impl TestSession<'_> {
             "session_input",
             json!({ "id": self.id, "data": bytes, "origin": origin, "paste": null }),
         );
+    }
+
+    /// Reconnects the closed session in its tab, as its Reconnect button
+    /// does: with new channels, read from then on. Returns what
+    /// `session_reconnect` answered, or its refusal.
+    pub fn reconnect(&mut self) -> Result<Value, Value> {
+        let (mut args, channels) = self.app.session_channels();
+        args["id"] = json!(self.id);
+        let reconnected = self.app.invoke("session_reconnect", args)?;
+        self.consumer = reconnected["consumer"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("no consumer key: {reconnected}"));
+        self.output = channels.output;
+        self.states = channels.states;
+        self.host_keys = channels.host_keys;
+        self.seen.clear();
+        self.answered = 0;
+        Ok(reconnected)
     }
 
     /// Closes the session, as closing its tab does.
