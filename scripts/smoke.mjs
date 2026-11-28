@@ -11924,6 +11924,11 @@ async function safetyInSessionWindows({
       input.dispatchEvent(new Event("input", { bubbles: true }));
       form.requestSubmit();
     })()`);
+    // One line with its line break asks on production (#113).
+    await until("the filled snippet's question there", () =>
+      there(`!!document.querySelector("${shown} [data-paste=send]")`),
+    );
+    await mouseClick(there, `${shown} [data-paste=send]`);
     await until("the filled snippet run there", () => ranThere("win-filled"));
     step(
       "a snippet's variables were asked over the pane in the session window",
@@ -16417,6 +16422,12 @@ async function multiSend({
       { "variable-0": "quick" },
       `${SHOWN_SESSION} [data-snippet-variables] form`,
     );
+    // A line with its line break asks a group with a production member (#113).
+    await show(b);
+    await until("the group snippet's question", () =>
+      exists(`${slot(b)} [data-paste=send]`),
+    );
+    await clickOn(`${slot(b)} [data-paste=send]`);
     for (const tab of [b, a]) {
       await show(tab);
       await until(`the answer in tab ${tab}`, async () =>
