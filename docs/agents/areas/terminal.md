@@ -257,14 +257,25 @@ cancel]`; hiding or closing its tab drops it, and shortcuts stay on
   `PastePlan { lines, confirm, line_delay_ms, shown, controls,
   marker_removed }`: lines split after CRLF/LF/lone CR (breaks kept).
   `confirm` (#113, #114) = control characters (C0 but tab and breaks, DEL,
-  C1) on any host, or a line break anywhere on production (whatever the
+  C1, zero-width and format characters U+200B-200F, U+2060-2064, U+FEFF,
+  U+061C, the bidirectional controls U+202A-202E and U+2066-206F, and a
+  lone CR, one not followed by LF; shown as `^X`, `\u{..}` and `^M` plus a
+  line break) on any host, or a line break anywhere on production (whatever the
   preferences), or more than one line with `confirm_multi_line`, or a line
   break with `confirm_line_break`. A line with no break never asks. The
   bracketed-paste end marker (`ESC [ 201 ~`, and `CSI 201 ~` 8-bit) is
   removed, repeatedly so removing one cannot join another, and sets
   `marker_removed` (it holds ESC, so the paste asks); `shown` is the
   text the card shows (`^[`, `^H`, `^?`; a C1 as `\u{9b}`), which the
-  interface must use, never the raw text. `PasteRules` (`Preferences::
+  interface must use, never the raw text (the card, the group card and the
+  tests: `groupPaste.test.ts` fails if the group card shows `lines.join`
+  again). The interface tests' fake `paste_plan` answers only from
+  `src/test/paste-plans.json`, which the Rust test
+  `paste_plan_fixtures.rs` keeps equal to what the core plans (rewrite it
+  with `UPDATE_PASTE_PLANS=1 cargo test -p enodix-core --test
+  paste_plan_fixtures` after changing the rule or its cases). Known limit
+  (before #113): a very long line or many lines can push the risky part
+  out of view in the card while Paste stays clickable. `PasteRules` (`Preferences::
   paste_rules()`): `Preferences.confirm_multi_line_paste` (default true,
   `preference-confirm-multi-line-paste`) and `confirm_line_break_paste`
   (default **false**, today's rule for one line kept;

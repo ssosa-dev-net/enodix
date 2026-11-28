@@ -126,7 +126,7 @@ impl PastePlan {
 /// it runs nothing.
 pub fn plan_paste(text: &str, safety: &PasteSafety, rules: PasteRules) -> PastePlan {
     let (clean, marker_removed) = without_paste_end(text);
-    let controls = has_controls(text);
+    let controls = has_controls(text) || has_lone_return(&clean);
     let mut plan = PastePlan {
         lines: paste_lines(&clean),
         confirm: false,
@@ -142,14 +142,37 @@ pub fn plan_paste(text: &str, safety: &PasteSafety, rules: PasteRules) -> PasteP
     plan
 }
 
-/// Control characters that are not tab or a line break: C0 (escape,
-/// backspace, bell, NUL...), DEL and C1 (the 8-bit CSI among them).
+/// Characters the user cannot see, or that change what they see, which is
+/// not what the device gets: C0 controls (escape, backspace, bell, NUL...)
+/// but tab and the line breaks, DEL, C1 (the 8-bit CSI among them), and the
+/// invisible format characters: zero-width ones, the byte order mark and the
+/// bidirectional controls that reorder text on screen ("Trojan Source").
 fn is_control(character: char) -> bool {
-    character.is_control() && !matches!(character, '\t' | '\n' | '\r')
+    (character.is_control() && !matches!(character, '\t' | '\n' | '\r'))
+        || matches!(
+            character,
+            '\u{61c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206f}'
+                | '\u{feff}'
+        )
 }
 
 fn has_controls(text: &str) -> bool {
     text.chars().any(is_control)
+}
+
+/// Whether `text` has a carriage return that is not followed by a line
+/// feed: drawn on a line it hides what came before it, and the device takes
+/// it as Enter.
+fn has_lone_return(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes
+        .iter()
+        .enumerate()
+        .any(|(index, &byte)| byte == b'\r' && bytes.get(index + 1) != Some(&b'\n'))
 }
 
 /// `text` without the bracketed-paste end marker (`ESC [ 201 ~`, or its
@@ -169,11 +192,16 @@ fn without_paste_end(text: &str) -> (String, bool) {
 }
 
 /// `text` for the question: each control character as `^` and the
-/// character 64 above it (`^[`, `^H`; `^?` for DEL), a C1 one as `\u{..}`.
+/// character 64 above it (`^[`, `^H`; `^?` for DEL), the others of
+/// [`is_control`] as `\u{..}`, and a carriage return that is not part of a
+/// CRLF as `^M` and a line break, as the device takes it for one.
 fn shown(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
-    for character in text.chars() {
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
         match character {
+            '\r' if characters.peek() == Some(&'\n') => shown.push('\r'),
+            '\r' => shown.push_str("^M\n"),
             c if !is_control(c) => shown.push(c),
             '\u{7f}' => shown.push_str("^?"),
             c if (c as u32) < 0x20 => {

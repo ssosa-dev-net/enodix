@@ -255,10 +255,14 @@ is put in at once: it runs nothing until you press Enter.
   a line break** in Preferences to be asked about it too.
 - A production host ignores both settings: any line break, a trailing one
   included, asks.
-- Control characters (an escape sequence, a backspace, a carriage return
-  that hides the start of a line) always ask, on any host. The card shows
-  them as marks, `^[` for escape and `^H` for backspace, and says the paste
-  holds them. Text copied from a web page can hide a command this way. The
+- Control characters always ask, on any host: an escape sequence, a
+  backspace, a carriage return on its own (it hides the start of a line on
+  the card, and the device takes it as Enter), and characters you cannot see
+  or that reorder text on screen (zero-width ones, the byte order mark, the
+  right-to-left controls). The card shows them as marks, `^[` for escape,
+  `^H` for backspace, `^M` and a line break for a carriage return,
+  `\u{202e}` for the others, and says the paste holds them. Text copied
+  from a web page can hide a command this way. The
   bracketed-paste end marker (`ESC [ 201 ~`) is never sent: it would end the
   terminal's paste early, so the paste is cleaned of it and the card says so.
 

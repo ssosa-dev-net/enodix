@@ -398,3 +398,152 @@ fn a_malformed_paste_line_delay_is_reported_for_that_file() {
         [format!("a.yaml: {message}"), format!("b.yaml: {message}")]
     );
 }
+
+// --- What a hostile paste can do (found by the review of #113 and #114) ---
+
+const ALL_RULES: [PasteRules; 4] = [
+    PasteRules::OFF,
+    PasteRules {
+        confirm_multi_line: true,
+        confirm_line_break: false,
+    },
+    PasteRules {
+        confirm_multi_line: false,
+        confirm_line_break: true,
+    },
+    PasteRules {
+        confirm_multi_line: true,
+        confirm_line_break: true,
+    },
+];
+
+#[test]
+fn every_line_break_form_asks_on_production() {
+    let production = safety(Some(Environment::Production));
+    for text in [
+        "reload\n",
+        "reload\r",
+        "reload\r\n",
+        "\n",
+        "\r",
+        "\r\n",
+        "\n\nreload",
+        "\r\rreload",
+        "reload\x0b",
+        "reload\x0c",
+        "reload\u{85}",
+        "show\rreload",
+    ] {
+        for rules in ALL_RULES {
+            assert!(
+                plan_paste(text, &production, rules).confirm,
+                "{text:?} {rules:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unicode_line_and_paragraph_separators_are_not_a_line_break() {
+    // A device gets them as UTF-8 bytes, not as Enter.
+    let production = safety(Some(Environment::Production));
+    let plan = plan_paste("reload\u{2028}", &production, PasteRules::OFF);
+    assert!(!plan.confirm);
+    assert_eq!(plan.lines.len(), 1);
+}
+
+#[test]
+fn a_very_long_line_asks_only_with_its_line_break() {
+    let production = safety(Some(Environment::Production));
+    let long = "a".repeat(2_000_000);
+    assert!(!plan_paste(&long, &production, PasteRules::OFF).confirm);
+    let plan = plan_paste(&format!("{long}\n"), &production, PasteRules::OFF);
+    assert!(plan.confirm);
+    assert_eq!(plan.lines.len(), 1);
+}
+
+#[test]
+fn a_carriage_return_inside_the_text_is_shown_and_always_asks() {
+    // `show ver` Enter, then `reload` Enter: drawn on one line it would
+    // read `show verreload`.
+    for environment in NOT_MARKED
+        .into_iter()
+        .chain([Some(Environment::Production)])
+    {
+        for rules in ALL_RULES {
+            let plan = plan_paste("show ver\rreload", &safety(environment), rules);
+            assert!(plan.confirm && plan.controls, "{environment:?} {rules:?}");
+            assert_eq!(plan.lines, ["show ver\r", "reload"]);
+            assert_eq!(plan.shown, "show ver^M\nreload");
+        }
+    }
+    // A trailing one is marked too, and a CRLF is just a line break.
+    let trailing = plan_paste("reload\r", &safety(None), PasteRules::OFF);
+    assert!(trailing.confirm && trailing.controls);
+    assert_eq!(trailing.shown, "reload^M\n");
+    let crlf = plan_paste("a\r\nb\r\n", &safety(None), PasteRules::OFF);
+    assert!(!crlf.controls && !crlf.confirm);
+    assert_eq!(crlf.shown, "a\r\nb\r\n");
+}
+
+#[test]
+fn bidirectional_and_invisible_characters_are_shown_and_ask() {
+    let bidi = [
+        '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}',
+    ];
+    let invisible = [
+        '\u{200b}', '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}', '\u{2060}', '\u{feff}',
+        '\u{61c}',
+    ];
+    for character in bidi.into_iter().chain(invisible) {
+        let text = format!("show ver{character}sion");
+        let plan = plan_paste(&text, &safety(None), PasteRules::OFF);
+        assert!(plan.confirm && plan.controls, "U+{:04X}", character as u32);
+        assert!(
+            !plan.shown.contains(character),
+            "U+{:04X}",
+            character as u32
+        );
+        assert_eq!(
+            plan.shown,
+            format!("show ver\\u{{{:x}}}sion", character as u32)
+        );
+    }
+    // Text in other scripts is not a control.
+    let plain = plan_paste("שלום привет 日本", &safety(None), PasteRules::OFF);
+    assert!(!plain.controls && !plain.confirm);
+}
+
+#[test]
+fn what_the_question_shows_is_what_is_sent() {
+    let plan = plan_paste(
+        "ok\x1b[201~\nre\x1b[20\u{9b}201~1~load\n",
+        &safety(None),
+        PasteRules::OFF,
+    );
+    assert!(plan.marker_removed);
+    let sent = plan.lines.concat();
+    assert!(
+        !sent.contains("[201~") && !sent.contains("\u{9b}201~"),
+        "{sent:?}"
+    );
+    assert_eq!(sent.replace('\x1b', "^["), plan.shown);
+}
+
+#[test]
+fn controls_are_marked_one_by_one() {
+    for (text, shown) in [
+        ("a\x1bb", "a^[b"),
+        ("a\x00b", "a^@b"),
+        ("a\x08b", "a^Hb"),
+        ("a\x7fb", "a^?b"),
+        ("a\u{85}b", "a\\u{85}b"),
+        ("a\u{9b}31mb", "a\\u{9b}31mb"),
+        ("a\x0bb\x0cc", "a^Kb^Lc"),
+    ] {
+        let plan = plan_paste(text, &safety(None), PasteRules::OFF);
+        assert!(plan.confirm && plan.controls, "{text:?}");
+        assert_eq!(plan.shown, shown);
+    }
+}

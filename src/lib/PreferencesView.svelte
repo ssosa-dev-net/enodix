@@ -402,7 +402,8 @@
               confirmMultiLinePaste: event.currentTarget.checked,
             })}
         />
-        Ask before pasting more than one line (production hosts always ask)
+        Ask before pasting more than one line, or any line break in a multi-send group
+        (production hosts always ask)
       </label>
 
       <span></span>
