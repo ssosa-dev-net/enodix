@@ -12130,6 +12130,36 @@ async function inputOrigins({
   await until("Ctrl+C, as typed", found("typed", /^\x03$/));
   step("the terminal's answers to device queries are told from typed input");
 
+  // Ctrl+6 and Ctrl+Shift+6 (Cisco's escape) both send 0x1E, as typed (#99).
+  const ctrlSix = async (modifiers, key) => {
+    const press = { key, code: "Digit6", windowsVirtualKeyCode: 54 };
+    await devtools.send("Input.dispatchKeyEvent", {
+      type: "keyDown",
+      modifiers,
+      ...press,
+    });
+    await devtools.send("Input.dispatchKeyEvent", {
+      type: "keyUp",
+      modifiers,
+      ...press,
+    });
+  };
+  const escapes = async () =>
+    (await recent()).filter(
+      (input) => input.origin === "typed" && input.data === "\x1e",
+    ).length;
+  await ctrlSix(2, "6");
+  await until(
+    "Ctrl+6 sent 0x1E, as typed",
+    async () => (await escapes()) === 1,
+  );
+  await ctrlSix(2 | 8, "^");
+  await until(
+    "Ctrl+Shift+6 sent 0x1E, as typed",
+    async () => (await escapes()) === 2,
+  );
+  step("Ctrl+6 and Ctrl+Shift+6 each send 0x1E as typed input");
+
   await evaluate(`(() => {
     const data = new DataTransfer();
     data.setData("text/plain", "pasted-34");

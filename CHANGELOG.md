@@ -12,6 +12,12 @@ in the project's tracker.
   inherited like the terminal type, for devices that want `^H`. Only a typed
   key changes; a paste never does [100].
 
+### Fixed
+
+- **Ctrl+Shift+6** (Ctrl-^, Cisco's escape that stops a ping or a
+  traceroute) sent nothing in a terminal; it now sends 0x1E, like Ctrl+6,
+  on any keyboard layout [99].
+
 ### Security
 
 - A paste that holds a line break now asks on a production host even when it

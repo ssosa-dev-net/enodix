@@ -1213,6 +1213,16 @@
       if (ctrl && letter("v")) return () => void paste();
       if (!ctrl && shift && event.key === "Insert") return () => void paste();
       if (ctrl && shift && letter("f")) return openSearch;
+      // Ctrl-^ (Cisco's escape): xterm.js sends nothing for Ctrl+Shift+6,
+      // so the byte is sent here, as typed input (it reaches the group and
+      // stops a snippet's steps like any key). The key that prints ^ with
+      // Ctrl held, or the physical 6 key with Ctrl+Shift, on any layout;
+      // Ctrl+6 alone is xterm.js's. One press, one byte.
+      if (ctrl && (event.key === "^" || (shift && event.code === "Digit6"))) {
+        return () => {
+          if (!event.repeat) terminal.input("\x1e", true);
+        };
+      }
       return null;
     };
     /** The key whose press was taken, so that its keypress and keyup are. */

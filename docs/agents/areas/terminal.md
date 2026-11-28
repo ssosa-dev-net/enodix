@@ -142,7 +142,12 @@ right-click-paste`, saved on `change`). Zoom: Ctrl+= / Ctrl+- / Ctrl+0
   (`attachCustomKeyEventHandler`): Ctrl+Shift+C / Ctrl+Insert copy,
   Ctrl+C copies only with a selection (else ^C goes out), Ctrl+V /
   Ctrl+Shift+V / Shift+Insert paste (so ^V no longer reaches devices,
-  as in Windows Terminal), Ctrl+Shift+F opens the search bar
+  as in Windows Terminal), Ctrl+Shift+6 and Ctrl+ the key that prints `^`
+  send 0x1E through `terminal.input(..., true)` (#99: xterm.js sends nothing
+  for Ctrl+Shift+digit; plain Ctrl+6 is xterm.js's; one press sends one
+  byte, repeats are taken and send nothing; the app's shortcuts run first,
+  so a user's binding on the chord wins; typed origin, so it reaches the
+  group), Ctrl+Shift+F opens the search bar
   (`[data-terminal-search]`, `[data-search-results]` "n of m",
   `[data-search=previous|next|close]`, Enter / Shift+Enter, Escape from
   any of the bar's controls (the form's keydown; the arrows keep the keys
