@@ -1963,8 +1963,12 @@ async function pageTargets() {
 
 /** A minimal DevTools protocol client for the app's page. */
 async function connectDevTools() {
-  const page = await until("the app's webview", async () =>
-    (await pageTargets()).at(0),
+  // A copy started on a fresh machine (a CI runner) takes WebView2 a while to
+  // bring up the first time: wait longer than for anything else.
+  const page = await until(
+    "the app's webview",
+    async () => (await pageTargets()).at(0),
+    90000,
   );
   return connectTarget(page);
 }
