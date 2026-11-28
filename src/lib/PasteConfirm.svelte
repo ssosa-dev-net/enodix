@@ -27,6 +27,10 @@
      * each with its own delay; `environment` is then the strictest one.
      */
     members?: PasteMember[];
+    /** The paste holds control characters, shown as marks (`^[`, `^H`). */
+    controls?: boolean;
+    /** The bracketed-paste end marker was taken out of it. */
+    markerRemoved?: boolean;
     onsend: () => void;
     oncancel: () => void;
   }
@@ -38,6 +42,8 @@
     environment,
     lineDelayMs,
     members,
+    controls = false,
+    markerRemoved = false,
     onsend,
     oncancel,
   }: Props = $props();
@@ -92,6 +98,13 @@
       <p class="warning" data-paste-production>
         This is a {ENVIRONMENT_NAMES[environment].toLowerCase()} device. Check that
         it is the right one.
+      </p>
+    {/if}
+    {#if controls}
+      <p class="warning" data-paste-controls>
+        This paste holds control characters, shown as marks such as ^[ (escape)
+        and ^H (backspace). Check what they do before pasting.{#if markerRemoved}
+          The end of a bracketed paste was in it and has been left out.{/if}
       </p>
     {/if}
     <pre data-paste-text>{text}</pre>

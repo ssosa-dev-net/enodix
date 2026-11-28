@@ -17,7 +17,7 @@ the workspace, so the whole team shares them.
 Each line of the snippet is sent as a line of its own, as if you had pasted
 it. So the same rules apply: a snippet of more than one line asks first if
 you keep **Ask before pasting more than one line** on in Preferences, and
-always asks on a production host. See [paste safety](sessions.md#paste-safety).
+always asks on a production host, even for one line. See [paste safety](sessions.md#paste-safety).
 A host's **Paste line delay (ms)** spaces the lines out.
 
 You can also press Ctrl+K and start with `>`: `>interface errors` lists the

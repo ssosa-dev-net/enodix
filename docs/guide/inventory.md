@@ -114,6 +114,8 @@ These keys can be written in a host file or in a `_folder.yaml`, and the nearest
 | `environment` | `production`, `staging` or `lab` | none |
 | `paste_line_delay` | Milliseconds to wait between pasted lines, 0 to 10000, for devices that drop fast input | 0 |
 | `terminal_type` | The terminal type the session announces to the device: `xterm-256color`, `xterm`, `vt100`, `ansi` or `linux` | `xterm-256color` |
+| `backspace` | What the Backspace key sends: `delete` (DEL, `0x7F`) or `control-h` (`^H`, `0x08`), for devices that show `^?` on the line. Only the plain key (also with Shift) changes: Ctrl+Backspace still sends `^H` and Alt+Backspace `ESC DEL`. A session keeps what the host said when it connected | `delete` |
+| `delete_key` | What the Delete key sends: `vt220` (the sequence `ESC [ 3 ~`), `delete` (DEL) or `control-h` | `vt220` |
 
 Serial lines are described by a `serial` mapping. Each key inherits on its own:
 
@@ -172,7 +174,7 @@ Keys that enodix does not know are kept as they are when the app saves a host, s
 
 ## Folders and inheritance
 
-A folder can hold a `_folder.yaml` file. It can set a `description`, `tags`, and any of the connection settings above (`platform`, `protocol`, `port`, `credential_profile`, `jump_host`, `legacy_crypto`, `agent_forwarding`, `connect_timeout`, `logging`, `auto_reconnect`, `log_timestamps`, `backup_on_login`, `environment`, `paste_line_delay`, `terminal_type`, `encoding`, `serial`, `web_links` and `forwards`). Everything below the folder inherits them.
+A folder can hold a `_folder.yaml` file. It can set a `description`, `tags`, and any of the connection settings above (`platform`, `protocol`, `port`, `credential_profile`, `jump_host`, `legacy_crypto`, `agent_forwarding`, `connect_timeout`, `logging`, `auto_reconnect`, `log_timestamps`, `backup_on_login`, `environment`, `paste_line_delay`, `terminal_type`, `backspace`, `delete_key`, `encoding`, `serial`, `web_links` and `forwards`). Everything below the folder inherits them.
 
 ```yaml
 # Europe/_folder.yaml
@@ -326,7 +328,7 @@ When you rename or move a host or a folder in the app, every `jump_host` that na
 `environment` marks a host as `production`, `staging` or `lab`. Setting it on a folder marks everything below.
 
 - Sessions get a coloured tab and border, red for production, so you see where you are before you type.
-- A paste of more than one line into a production host always asks first, even if you turned that confirmation off in **Preferences**.
+- A paste with a line break into a production host, one line with its Enter included, always asks first, even if you turned those questions off in **Preferences**.
 - Joining a production session to a multi-send group asks first.
 
 See [sessions.md](sessions.md) and [multi-send.md](multi-send.md) for how this plays out in terminals.

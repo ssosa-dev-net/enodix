@@ -35,10 +35,14 @@ joined. Keys, Enter and Ctrl+C all go to each device.
 
 Pastes and snippets are planned once for the whole group:
 
-- a single line goes straight to every member;
-- more than one line asks once, over the pane you pasted in. The card lists
-  the members, the exact text, the number of lines and any member's line
-  delay; **Paste** sends it to all of them, **Cancel** to none;
+- a line with no line break goes straight to every member: it runs nothing;
+- a paste with a line break anywhere asks once, over the pane you pasted
+  in, with two or more members, so `reload` and its Enter never reaches
+  twelve unmarked switches unasked (turn that off with **Ask before pasting
+  more than one line** in Preferences). With a production member it always
+  asks. The card lists the members, the text, the number of lines and any
+  member's line delay; **Paste** sends it to all of them, **Cancel** to none.
+  Control characters ask too and are shown as marks, as for one session;
 - a snippet is filled from each member's own host, and the card shows a
   member's text when it differs from the others. See [Snippets](snippets.md).
   A snippet with steps is not sent to the group: it runs on one session at a
@@ -82,8 +86,8 @@ its card is open.
 ## Limits
 
 - Typed keys never ask, even with a production host in the group. The
-  question is asked when a production host joins and for pastes of more than
-  one line. Check who is in the group before you type.
+  question is asked when a production host joins and for pastes with a
+  line break. Check who is in the group before you type.
 - Members are not synchronised. Each device answers at its own pace, and a
   command that behaves differently on two platforms behaves differently.
 - A member that is connecting or disconnected receives nothing, and what it

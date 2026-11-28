@@ -330,6 +330,45 @@
       note: "A wait between pasted lines, for devices that drop fast input.",
     },
     {
+      key: "backspace",
+      label: "Backspace sends",
+      input: {
+        kind: "choice",
+        options: [
+          ["delete", "DEL (^?)"],
+          ["control-h", "Backspace (^H)"],
+        ],
+      },
+      own: (s) => s.backspace ?? "",
+      set: (s, v) => ({
+        ...s,
+        backspace: (v || null) as Settings["backspace"],
+      }),
+      effective: (e) => e.backspace,
+      note:
+        "Some devices, boot loaders and terminal servers want ^H, and show " +
+        "^? on the line otherwise. Applies to the next connection.",
+    },
+    {
+      key: "delete_key",
+      label: "Delete sends",
+      input: {
+        kind: "choice",
+        options: [
+          ["vt220", "Escape sequence (ESC [ 3 ~)"],
+          ["delete", "DEL (^?)"],
+          ["control-h", "Backspace (^H)"],
+        ],
+      },
+      own: (s) => s.delete_key ?? "",
+      set: (s, v) => ({
+        ...s,
+        delete_key: (v || null) as Settings["delete_key"],
+      }),
+      effective: (e) => e.delete_key,
+      note: "What the Delete key sends. Applies to the next connection.",
+    },
+    {
       key: "terminal_type",
       label: "Terminal type",
       input: {

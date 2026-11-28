@@ -174,6 +174,15 @@ impl TestApp {
         self._data.path()
     }
 
+    /// Runs `action` while the workspace is locked, as an import or a save
+    /// holds it. What `action` calls must not wait for the workspace (it
+    /// would never get it: the deadlock check of [`Self::invoke`] fails it).
+    pub fn while_workspace_is_locked<T>(&self, action: impl FnOnce() -> T) -> T {
+        let shell = self._app.state::<crate::Shell>();
+        let _held = shell.workspace();
+        action()
+    }
+
     /// Opens the workspace folder `root`, as the workspace switcher does.
     pub fn open_workspace(&self, root: &Path) -> Value {
         self.call("workspace_open", json!({ "path": root, "confirmed": true }))
@@ -341,7 +350,7 @@ impl TestSession<'_> {
         self.send(text.as_bytes(), "typed");
     }
 
-    fn send(&self, bytes: &[u8], origin: &str) {
+    pub fn send(&self, bytes: &[u8], origin: &str) {
         self.app.call(
             "session_input",
             json!({ "id": self.id, "data": bytes, "origin": origin, "paste": null }),

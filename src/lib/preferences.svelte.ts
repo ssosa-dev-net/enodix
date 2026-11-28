@@ -29,8 +29,11 @@ export interface Preferences {
   rightClickPaste: boolean;
   /** Keyword highlighting in every terminal. */
   highlighting: boolean;
-  /** A multi-line paste asks first (production hosts always ask). */
+  /** A paste of more than one line asks first (in a multi-send group, any
+   * line break); production hosts always ask for a line break. */
   confirmMultiLinePaste: boolean;
+  /** A single line that ends with its line break asks first too. */
+  confirmLineBreakPaste: boolean;
   /** Look for a newer version at start (off: no connection on its own). */
   checkForUpdates: boolean;
   /** The side view the rail selected; `leftPanelWidth` is its width and
@@ -88,6 +91,7 @@ export const preferences = $state({
     rightClickPaste: false,
     highlighting: true,
     confirmMultiLinePaste: true,
+    confirmLineBreakPaste: false,
     checkForUpdates: true,
     sideView: "hosts",
     leftPanelWidth: PANEL_WIDTHS.left,
