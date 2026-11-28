@@ -395,7 +395,7 @@ fn move_all(
             continue;
         }
         fs::create_dir_all(to)
-            .and_then(|()| fs::set_permissions(to, meta.permissions()))
+            .and_then(|()| fs::set_permissions(to, owners_too(meta.permissions())))
             .map_err(|error| format!("{} cannot be made ({error})", to.display()))?;
         let entries = fs::read_dir(from)
             .map_err(|error| format!("{} cannot be read ({error})", from.display()))?;
@@ -434,6 +434,26 @@ fn move_all(
         }
     }
     Ok(copied)
+}
+
+/// A former folder's permissions for the current one, which the app must
+/// be able to write itself (its marker, its locks, an undo): the owner's
+/// read, write and search always kept; the rest (Linux: nobody else's,
+/// 0700) as the former folder had it.
+fn owners_too(permissions: fs::Permissions) -> fs::Permissions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::Permissions::from_mode(permissions.mode() & 0o7777 | 0o700)
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows: the read-only flag, which a folder ignores anyway.
+        let mut permissions = permissions;
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        permissions
+    }
 }
 
 /// Undoes [`move_all`]: every entry of the current folders (all of them the
