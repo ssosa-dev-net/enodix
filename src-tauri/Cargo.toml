@@ -34,6 +34,8 @@ rand = { version = "0.10", features = ["thread_rng"] }
 russh = { workspace = true }
 russh-sftp = { workspace = true }
 sha2 = "0.11"
+# `closed_port` in the core's test support (#186).
+socket2 = { version = "0.6.5", features = ["all"] }
 tempfile = "3"
 # Reading the shell's own source for the workspace lock check.
 syn = { version = "2", features = ["full", "visit"] }

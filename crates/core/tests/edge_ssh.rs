@@ -816,7 +816,11 @@ async fn paste_into_a_slow_device(lines: u32, delay: Option<Duration>) {
     let text: String = (1..=lines)
         .map(|n| format!("interface Ethernet{n} description pasted line {n}\n"))
         .collect();
-    let plan = plan_paste(&text, &PasteSafety::default(), false);
+    let plan = plan_paste(
+        &text,
+        &PasteSafety::default(),
+        enodix_core::paste::PasteRules::OFF,
+    );
     if let Some(delay) = delay {
         server.quirks().read_input_slowly(delay);
     }

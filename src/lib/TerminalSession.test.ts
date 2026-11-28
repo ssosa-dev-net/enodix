@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import TerminalSession from "./TerminalSession.svelte";
 import { preferences } from "./preferences.svelte";
 import type { PasteSafety } from "./workspace";
+import plans from "../test/paste-plans.json";
 import {
   fakeShell,
   opened,
@@ -20,8 +21,15 @@ import {
   type SessionChannels,
 } from "../test/shell";
 
+const PLANS = plans as {
+  text: string;
+  environment: PasteSafety["environment"];
+  plan: { lines: string[]; confirm: boolean; shown: string; controls: boolean };
+}[];
+
 const ID = 7;
 const SAFE: PasteSafety = { environment: null, lineDelayMs: 0 };
+const PRODUCTION: PasteSafety = { environment: "production", lineDelayMs: 0 };
 
 let shell: FakeShell;
 let component: ReturnType<typeof mount> | null = null;
@@ -30,15 +38,21 @@ let clipboard: string;
 
 beforeEach(() => {
   shell = fakeShell();
-  // As the core plans a paste (`enodix_core::paste`): a line per line,
-  // asked first when there is more than one.
+  // The core's plan, from `src/test/paste-plans.json`: the Rust test
+  // `paste_plan_fixtures` fails when that file is not what the core plans,
+  // so this fake cannot drift from the rule. A text it does not have is an
+  // error: add it to the cases of that test.
   shell.answer("paste_plan", (args) => {
-    const lines = (args.text as string).split(/(?<=\n)/);
-    return {
-      lines,
-      confirm: lines.length > 1,
-      lineDelayMs: (args.safety as PasteSafety).lineDelayMs,
-    };
+    const text = args.text as string;
+    const safety = args.safety as PasteSafety;
+    const found = PLANS.find(
+      (each) => each.text === text && each.environment === safety.environment,
+    );
+    if (!found)
+      throw new Error(
+        `no planned paste for ${JSON.stringify(text)} on ${safety.environment}: add it to paste_plan_fixtures.rs`,
+      );
+    return { ...found.plan, lineDelayMs: safety.lineDelayMs };
   });
   clipboard = "";
   Object.defineProperty(navigator, "clipboard", {
@@ -71,6 +85,7 @@ async function openTab(
   props: {
     groupSize?: number | null;
     ongrouppaste?: (text: string) => void;
+    safety?: PasteSafety;
   } = {},
 ) {
   const open = pending<unknown>();
@@ -96,7 +111,7 @@ async function openTab(
       address: null,
       jumpHost: null,
       role: null,
-      safety: SAFE,
+      safety: props.safety ?? SAFE,
       name: "edge-1",
       shown: true,
       focused: true,
@@ -285,6 +300,10 @@ const CLIPBOARD_PASTES: {
 ];
 
 const TWO_LINES = "show version\nshow clock\n";
+// One line with its line break runs the moment it is pasted (#113).
+const RELOAD = "reload\n";
+// An escape sequence the card must show, not hide (#114).
+const HIDDEN = "show version\x1b[2K\x08\x08\x08";
 
 describe("every paste goes through the paste path", () => {
   for (const { name, start } of CLIPBOARD_PASTES) {
@@ -312,6 +331,59 @@ describe("every paste goes through the paste path", () => {
       expect(ids[0]).not.toBeNull();
     });
   }
+
+  for (const { name, start } of CLIPBOARD_PASTES) {
+    test(`${name}: one line with its line break asks on production`, async () => {
+      const tab = await openTab({ safety: PRODUCTION });
+      await tab.connect();
+      clipboard = RELOAD;
+      start(tab);
+      await settle();
+      expect(shell.called("paste_plan").map((call) => call.args)).toEqual([
+        { text: RELOAD, safety: PRODUCTION },
+      ]);
+      expect(question()?.getAttribute("data-paste-confirm")).toBe("production");
+      expect(pasted()).toEqual([]);
+      await answerQuestion("cancel");
+      expect(pasted()).toEqual([]);
+    });
+
+    test(`${name}: control characters are shown as marks, and asked about`, async () => {
+      const tab = await openTab();
+      await tab.connect();
+      clipboard = HIDDEN;
+      start(tab);
+      await settle();
+      expect(question()).not.toBeNull();
+      expect(document.querySelector("[data-paste-text]")!.textContent).toBe(
+        "show version^[[2K^H^H^H",
+      );
+      expect(document.querySelector("[data-paste-controls]")).not.toBeNull();
+      expect(pasted()).toEqual([]);
+    });
+  }
+
+  test("a snippet with text and a line break asks on production", async () => {
+    const tab = await openTab({ safety: PRODUCTION });
+    await tab.connect();
+    expect(tab.terminal.sendText(RELOAD)).toBe(true);
+    await settle();
+    expect(question()).not.toBeNull();
+    expect(pasted()).toEqual([]);
+    await answerQuestion("send");
+    expect(pasted().map((each) => each.text)).toEqual(["reload\r"]);
+  });
+
+  test("a snippet with control characters shows them as marks", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(HIDDEN);
+    await settle();
+    expect(document.querySelector("[data-paste-text]")!.textContent).toBe(
+      "show version^[[2K^H^H^H",
+    );
+    expect(pasted()).toEqual([]);
+  });
 
   test("a snippet sent to the tab (by click, palette or key) is asked first too", async () => {
     // The Snippets view, the palette and a snippet's key all end in the
@@ -350,8 +422,8 @@ describe("every paste goes through the paste path", () => {
     expect(pasted()).toEqual([]);
   });
 
-  test("one line the core does not ask about goes straight out", async () => {
-    const tab = await openTab();
+  test("a line with no line break goes straight out, even on production", async () => {
+    const tab = await openTab({ safety: PRODUCTION });
     await tab.connect();
     clipboard = "show version";
     tab.press({ key: "v", code: "KeyV", ctrlKey: true });
@@ -499,5 +571,121 @@ describe("the backup on login's question (#89)", () => {
     await settle();
     expect(bar()).toBe(null);
     expect(marker()?.textContent?.trim()).toBe("Not backed up");
+  });
+});
+
+// Attacks found by the review of the paste question: what the card shows
+// is what is sent, whatever the text holds.
+describe("the card shows what is sent", () => {
+  const plan = (lines: string[], shown: string, controls = true) => ({
+    lines,
+    confirm: true,
+    lineDelayMs: 0,
+    shown,
+    controls,
+    markerRemoved: true,
+  });
+
+  for (const { name, start } of CLIPBOARD_PASTES) {
+    test(`${name}: the core's text is drawn as text and its lines are sent`, async () => {
+      const shown = '<img src=x onerror="window.__xss=1">^[[201~?';
+      shell.answer("paste_plan", () => plan(["ok\n", "reload\n"], shown));
+      const tab = await openTab({ safety: PRODUCTION });
+      await tab.connect();
+      clipboard = "ok\x1b[201~\nreload\n";
+      start(tab);
+      await settle();
+      const card = question()!;
+      expect(card.querySelector("img")).toBeNull();
+      expect(card.querySelector("[data-paste-text]")!.textContent).toBe(shown);
+      expect(card.querySelector("[data-paste-controls]")).not.toBeNull();
+      expect(pasted()).toEqual([]);
+      await answerQuestion("send");
+      expect(pasted().map((each) => each.text)).toEqual(["ok\r", "reload\r"]);
+    });
+
+    test(`${name}: a carriage return inside the text is drawn as a mark`, async () => {
+      const tab = await openTab();
+      await tab.connect();
+      clipboard = "show ver\rreload";
+      start(tab);
+      await settle();
+      expect(document.querySelector("[data-paste-text]")!.textContent).toBe(
+        "show ver^M\nreload",
+      );
+      expect(document.querySelector("[data-paste-controls]")).not.toBeNull();
+      expect(pasted()).toEqual([]);
+    });
+
+    test(`${name}: a bidirectional control is drawn as a mark`, async () => {
+      const tab = await openTab();
+      await tab.connect();
+      clipboard = "show ver\u202esion";
+      start(tab);
+      await settle();
+      expect(document.querySelector("[data-paste-text]")!.textContent).toBe(
+        "show ver\\u{202e}sion",
+      );
+      expect(pasted()).toEqual([]);
+    });
+  }
+
+  test("bracketed paste on: each line is bracketed once, no marker inside", async () => {
+    shell.answer("paste_plan", () => plan(["ok\n", "reload\n"], "x"));
+    const tab = await openTab({ safety: PRODUCTION });
+    await tab.connect();
+    await tab.output("\x1b[?2004h");
+    clipboard = "ok\x1b[201~\nreload\n";
+    tab.press({ key: "v", code: "KeyV", ctrlKey: true });
+    await settle();
+    await answerQuestion("send");
+    expect(pasted().map((each) => each.text)).toEqual([
+      "\x1b[200~ok\r\x1b[201~",
+      "\x1b[200~reload\r\x1b[201~",
+    ]);
+  });
+
+  test("a plan the core refuses sends nothing", async () => {
+    shell.answer("paste_plan", () => {
+      throw new Error("no plan");
+    });
+    const tab = await openTab({ safety: PRODUCTION });
+    await tab.connect();
+    clipboard = "reload\n";
+    tab.press({ key: "v", code: "KeyV", ctrlKey: true });
+    await settle();
+    expect(pasted()).toEqual([]);
+  });
+
+  test("Cancel on a single production line sends nothing and has the focus", async () => {
+    const tab = await openTab({ safety: PRODUCTION });
+    await tab.connect();
+    clipboard = "reload\r";
+    tab.press({ key: "v", code: "KeyV", ctrlKey: true });
+    await settle();
+    expect(question()).not.toBeNull();
+    expect(document.activeElement?.getAttribute("data-paste")).toBe("cancel");
+    // The trailing carriage return is marked too.
+    expect(document.querySelector("[data-paste-text]")!.textContent).toBe(
+      "reload^M\n",
+    );
+    await answerQuestion("cancel");
+    expect(pasted()).toEqual([]);
+  });
+
+  test("in the multi-send group the tab plans nothing itself", async () => {
+    const groupPastes: string[] = [];
+    const tab = await openTab({
+      safety: PRODUCTION,
+      groupSize: 2,
+      ongrouppaste: (text) => groupPastes.push(text),
+    });
+    await tab.connect();
+    clipboard = "reload\n";
+    tab.press({ key: "v", code: "KeyV", ctrlKey: true });
+    await settle();
+    expect(groupPastes).toEqual(["reload\n"]);
+    expect(shell.called("paste_plan")).toEqual([]);
+    expect(pasted()).toEqual([]);
   });
 });

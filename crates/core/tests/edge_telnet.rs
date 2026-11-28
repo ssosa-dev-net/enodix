@@ -224,7 +224,11 @@ async fn a_megabyte_pasted_into_a_slow_device_arrives_whole_and_closing_does_not
         .map(|n| format!("interface Ethernet{n} description pasted line number {n}\r"))
         .collect();
     assert!(text.len() > 1 << 20);
-    let plan = plan_paste(&text, &PasteSafety::default(), false);
+    let plan = plan_paste(
+        &text,
+        &PasteSafety::default(),
+        enodix_core::paste::PasteRules::OFF,
+    );
     let expected = text.replace('\r', "\r\n").into_bytes();
 
     // A device that takes 1 KiB at a time and keeps up.

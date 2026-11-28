@@ -2794,6 +2794,7 @@ async fn session_reconnect(
     shell: State<'_, Shell>,
     configs: State<'_, Configs>,
     relays: State<'_, SessionRelays>,
+    records: State<'_, SessionRecords>,
     id: u64,
     size: Size,
     on_output: Channel<InvokeResponseBody>,
@@ -2825,6 +2826,10 @@ async fn session_reconnect(
                 }
                 Ok(Reconnection::AsMade { note }) => Some((None, note)),
                 Ok(Reconnection::Again(host)) => {
+                    // Its Backspace and Delete keys are the host's now (#100).
+                    if let Some(workspace) = guard.as_ref() {
+                        records.reconnected(session, workspace);
+                    }
                     let options = open
                         .as_ref()
                         .map(|profiles| host_options(&shell, &configs, profiles, &host))
@@ -3265,10 +3270,12 @@ fn session_decide_host_key(
 /// (`Windows::input_targets`). `paste`: the id the interface gives all lines
 /// of one paste, so a paste that stops a snippet's steps is refused whole.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn session_input(
     manager: State<'_, SessionManager>,
     tabs: State<'_, Tabs>,
     runs: State<'_, StepRuns>,
+    records: State<'_, SessionRecords>,
     id: u64,
     data: Vec<u8>,
     origin: InputOrigin,
@@ -3278,7 +3285,10 @@ fn session_input(
     // The user's input stops a snippet's steps running on a target, which
     // then does not get it (#23).
     let targets = runs.user_input_of(targets, origin, paste);
-    manager.write_to_each(&targets, &data);
+    // Backspace and Delete send what each target's host wants (#100).
+    for (targets, data) in records.route_input(&targets, origin, &data) {
+        manager.write_to_each(&targets, &data);
+    }
 }
 
 /// Input for the session `id` alone: the terminal's own replies to the
@@ -3503,8 +3513,8 @@ fn paste_plan(
     text: String,
     safety: PasteSafety,
 ) -> PastePlan {
-    let confirm = preferred.lock().confirm_multi_line_paste;
-    plan_paste(&text, &safety, confirm)
+    let rules = preferred.lock().paste_rules();
+    plan_paste(&text, &safety, rules)
 }
 
 /// One member of the multi-send group a paste goes to: the text it is to
@@ -3522,12 +3532,12 @@ fn paste_plan_group(
     preferred: State<'_, UserPreferences>,
     members: Vec<GroupPasteMember>,
 ) -> GroupPastePlan {
-    let confirm = preferred.lock().confirm_multi_line_paste;
+    let rules = preferred.lock().paste_rules();
     let members: Vec<(&str, PasteSafety)> = members
         .iter()
         .map(|member| (member.text.as_str(), member.safety))
         .collect();
-    plan_group_paste(&members, confirm)
+    plan_group_paste(&members, rules)
 }
 
 /// A tab about to join the multi-send group, with its session's safety.

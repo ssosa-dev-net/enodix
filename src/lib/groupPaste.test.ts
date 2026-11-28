@@ -46,6 +46,9 @@ beforeEach(() => {
         lines: text.split(/(?<=\n)/),
         confirm: true,
         lineDelayMs: safety.lineDelayMs,
+        shown: text,
+        controls: false,
+        markerRemoved: false,
       })),
       confirm: true,
       environment: "production",
@@ -203,6 +206,9 @@ describe("a group paste", () => {
         lines: ["reload\n"],
         confirm: true,
         lineDelayMs: 0,
+        shown: "reload\n",
+        controls: false,
+        markerRemoved: false,
       })),
       confirm: true,
       environment: "production",
@@ -224,6 +230,35 @@ describe("a group paste", () => {
     // Sent at revision 4 and refused whole: no member got a line.
     expect(shell.called("group_paste_send")).toHaveLength(1);
     expect(failures).toEqual(["the multi-send group changed: a tab left"]);
+  });
+
+  test("the question shows the core's text, not the lines joined", async () => {
+    // Where the two differ (a carriage return, a control character) the
+    // card must draw what the core says to show.
+    shell.answer("paste_plan_group", (args) => {
+      const members = args.members as { text: string; safety: typeof SAFE }[];
+      return {
+        members: members.map(({ text, safety }) => ({
+          lines: text.split(/(?<=\n)/),
+          confirm: true,
+          lineDelayMs: safety.lineDelayMs,
+          shown: "show ver^M\nreload",
+          controls: true,
+          markerRemoved: false,
+        })),
+        confirm: true,
+        environment: "production",
+      };
+    });
+    const { paste, questions } = pastingWindow();
+    paste.paste(1, "show ver\rreload");
+    await settle();
+    expect(questions).toHaveLength(1);
+    expect(questions[0].question.text).toBe("show ver^M\nreload");
+    expect(questions[0].question.controls).toBe(true);
+    expect(
+      questions[0].question.members.every((member) => member.text === null),
+    ).toBe(true);
   });
 
   test("pastes go one at a time, in order", async () => {

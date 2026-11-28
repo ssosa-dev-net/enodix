@@ -2,7 +2,9 @@
 //! join the multi-send group, and how one paste is planned for every member
 //! of the group: one confirmation, each member its own line delay.
 
-use enodix_core::paste::{confirm_joining, plan_group_paste, PasteSafety, MAX_PASTE_LINE_DELAY_MS};
+use enodix_core::paste::{
+    confirm_joining, plan_group_paste, PasteRules, PasteSafety, MAX_PASTE_LINE_DELAY_MS,
+};
 use enodix_core::workspace::Environment;
 
 fn safety(environment: Option<Environment>, line_delay_ms: u32) -> PasteSafety {
@@ -50,11 +52,14 @@ fn a_production_session_asks_to_join_even_with_paste_confirmation_off() {
 fn a_multi_line_paste_to_the_group_asks_once_if_any_member_would_ask() {
     let text = "conf t\nhostname x\nend\n";
     // With the preference on, every member would ask.
-    let plan = plan_group_paste(&[(text, NONE), (text, NONE)], true);
+    let plan = plan_group_paste(&[(text, NONE), (text, NONE)], PasteRules::default());
     assert!(plan.confirm);
 
     // With it off, only a production member asks, and then the group does.
-    let plan = plan_group_paste(&[(text, NONE), (text, production()), (text, NONE)], false);
+    let plan = plan_group_paste(
+        &[(text, NONE), (text, production()), (text, NONE)],
+        PasteRules::OFF,
+    );
     assert!(plan.confirm);
     assert_eq!(plan.environment, Some(Environment::Production));
 }
@@ -68,7 +73,7 @@ fn with_the_preference_off_and_no_production_member_the_paste_is_not_confirmed()
             (text, safety(Some(Environment::Staging), 0)),
             (text, NONE),
         ],
-        false,
+        PasteRules::OFF,
     );
     assert!(!plan.confirm);
     // The strictest environment is still shown.
@@ -76,12 +81,60 @@ fn with_the_preference_off_and_no_production_member_the_paste_is_not_confirmed()
 }
 
 #[test]
-fn a_single_line_never_asks_even_with_production_members() {
-    for text in ["show version", "show version\r\n"] {
-        let plan = plan_group_paste(&[(text, production()), (text, production())], true);
-        assert!(!plan.confirm, "{text:?}");
-        assert!(plan.members.iter().all(|member| member.lines.len() == 1));
+fn a_line_with_no_line_break_never_asks_even_with_production_members() {
+    let plan = plan_group_paste(
+        &[
+            ("show version", production()),
+            ("show version", production()),
+        ],
+        PasteRules::default(),
+    );
+    assert!(!plan.confirm);
+    assert!(plan.members.iter().all(|member| member.lines.len() == 1));
+}
+
+#[test]
+fn one_line_with_its_line_break_asks_when_any_member_is_production() {
+    // `reload` and its Enter would run on a production router at once
+    // (#113): whatever the preferences say.
+    for text in ["reload\n", "reload\r\n", "reload\r"] {
+        let plan = plan_group_paste(&[(text, NONE), (text, production())], PasteRules::OFF);
+        assert!(plan.confirm, "{text:?}");
+        assert_eq!(plan.environment, Some(Environment::Production));
     }
+}
+
+#[test]
+fn one_line_with_its_line_break_asks_in_a_group_of_unmarked_hosts() {
+    // Most imported hosts have no environment: twelve of them must not
+    // all take `reload` and its line break at once without a question.
+    let text = "reload\n";
+    let two = [(text, NONE), (text, NONE)];
+    assert!(plan_group_paste(&two, PasteRules::default()).confirm);
+    // "Ask before pasting more than one line" is what decides for a group,
+    // even when "a line that ends with a line break" is off.
+    let multi_only = PasteRules {
+        confirm_multi_line: true,
+        confirm_line_break: false,
+    };
+    assert!(plan_group_paste(&two, multi_only).confirm);
+    // A single session of it would not ask.
+    assert!(!plan_group_paste(&two[..1], multi_only).confirm);
+    assert!(!plan_group_paste(&two, PasteRules::OFF).confirm);
+}
+
+#[test]
+fn a_line_break_in_the_middle_of_the_text_asks_the_group_too() {
+    let plan = plan_group_paste(&[("a\nb", NONE), ("a\nb", NONE)], PasteRules::default());
+    assert!(plan.confirm);
+}
+
+#[test]
+fn control_characters_ask_the_group_whatever_the_preferences_say() {
+    let plan = plan_group_paste(&[("a\x08b", NONE), ("a\x08b", NONE)], PasteRules::OFF);
+    assert!(plan.confirm);
+    assert!(plan.members.iter().all(|member| member.controls));
+    assert_eq!(plan.members[0].shown, "a^Hb");
 }
 
 #[test]
@@ -92,7 +145,7 @@ fn each_member_keeps_its_own_lines_and_line_delay() {
             ("a\r\nb", safety(Some(Environment::Lab), 250)),
             ("a\nb\n", safety(Some(Environment::Production), 1_000_000)),
         ],
-        true,
+        PasteRules::default(),
     );
     let delays: Vec<u32> = plan.members.iter().map(|m| m.line_delay_ms).collect();
     assert_eq!(delays, [0, 250, MAX_PASTE_LINE_DELAY_MS]);
@@ -103,7 +156,10 @@ fn each_member_keeps_its_own_lines_and_line_delay() {
 #[test]
 fn members_filled_differently_ask_if_any_of_them_has_several_lines() {
     // A snippet value holding a line break gives one member more lines.
-    let plan = plan_group_paste(&[("one\n", NONE), ("one\ntwo\n", NONE)], true);
+    let plan = plan_group_paste(
+        &[("one\n", NONE), ("one\ntwo\n", NONE)],
+        PasteRules::default(),
+    );
     assert!(plan.confirm);
 }
 
@@ -112,7 +168,7 @@ fn the_strictest_environment_is_production_then_staging_then_lab() {
     let text = "a\nb\n";
     let environment = |members: &[PasteSafety]| {
         let members: Vec<_> = members.iter().map(|&safety| (text, safety)).collect();
-        plan_group_paste(&members, true).environment
+        plan_group_paste(&members, PasteRules::default()).environment
     };
     let lab = safety(Some(Environment::Lab), 0);
     let staging = safety(Some(Environment::Staging), 0);

@@ -10,6 +10,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use serde::Serialize;
 
 use super::{SessionId, Transport};
+use crate::keys::KeyMap;
+use crate::layout::InputOrigin;
 use crate::paste::PasteSafety;
 use crate::workspace::{HostId, HostMove, Role, Workspace};
 
@@ -33,6 +35,10 @@ pub struct SessionRecord {
     pub workspace: Option<PathBuf>,
     /// The host's environment and paste line delay.
     pub safety: PasteSafety,
+    /// What the host's Backspace and Delete keys send (#100); the interface
+    /// does not need it, the core rewrites the keys.
+    #[serde(skip)]
+    pub keys: KeyMap,
     /// The host's role.
     pub role: Option<Role>,
     /// Why the session is not safe, when it is not an enodix session at all:
@@ -53,6 +59,7 @@ impl SessionRecord {
             host: None,
             workspace: None,
             safety: PasteSafety::default(),
+            keys: KeyMap::default(),
             role: None,
             insecure: None,
         }
@@ -95,6 +102,7 @@ impl SessionRecord {
             host: Some(id.clone()),
             workspace: Some(workspace.root().to_path_buf()),
             safety: resolved.paste_safety(),
+            keys: KeyMap::of(&resolved.settings),
             role: workspace.host_role(id),
             insecure: None,
         })
@@ -168,6 +176,55 @@ impl SessionRecords {
             return PasteSafety::default();
         };
         workspace.map_or(record.safety, |workspace| record.safety_in(workspace))
+    }
+
+    /// `session` connects again (a reconnect by hand, Enter on a closed
+    /// tab, or the automatic tries): its keys are what its host sets in
+    /// `workspace` now (#100), as its target is worked out again. A host no
+    /// longer there, or a session of another workspace, keeps its own.
+    pub fn reconnected(&self, session: SessionId, workspace: &Workspace) {
+        let mut records = self.lock();
+        let Some(record) = records.get_mut(&session) else {
+            return;
+        };
+        if let Some(resolved) = record
+            .host_in(workspace)
+            .and_then(|host| workspace.resolve_host(host))
+        {
+            record.keys = KeyMap::of(&resolved.settings);
+        }
+    }
+
+    /// What `targets` get of `data`, input from the terminal of `origin`
+    /// (#100): the targets that get the same bytes together, in their
+    /// order of first appearance. Each session's Backspace and Delete keys
+    /// are what its host set when it opened (a running session keeps its
+    /// own, as with the terminal type), so this never waits on the
+    /// workspace: typing must not. Only a typed lone Backspace or Delete is
+    /// looked up at all.
+    pub fn route_input(
+        &self,
+        targets: &[SessionId],
+        origin: InputOrigin,
+        data: &[u8],
+    ) -> Vec<(Vec<SessionId>, Vec<u8>)> {
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        if !KeyMap::is_key(origin, data) {
+            return vec![(targets.to_vec(), data.to_vec())];
+        }
+        let records = self.lock();
+        let mut routes: Vec<(Vec<SessionId>, Vec<u8>)> = Vec::new();
+        for &target in targets {
+            let keys = records.get(&target).map(|r| r.keys).unwrap_or_default();
+            let sends = keys.translate(origin, data).into_owned();
+            match routes.iter_mut().find(|(_, bytes)| *bytes == sends) {
+                Some((ids, _)) => ids.push(target),
+                None => routes.push((vec![target], sends)),
+            }
+        }
+        routes
     }
 
     /// The hosts of `moves` in the workspace at `root` have new ids: the
