@@ -14,7 +14,16 @@
   import Trash from "@lucide/svelte/icons/trash";
   import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import IconButton from "./IconButton.svelte";
-  import type { ProfileSummary } from "./credentials";
+  import { onMount } from "svelte";
+  import {
+    agentRequests,
+    askedFor,
+    onAgentRequest,
+    outcome,
+    programName,
+    type AgentRequest,
+    type ProfileSummary,
+  } from "./credentials";
   import { inventory } from "./inventory.svelte";
   import { openView } from "./views";
   import ProfileForm from "./ProfileForm.svelte";
@@ -32,6 +41,32 @@
     | { kind: "deleteSecret"; name: string };
 
   let mode = $state<Mode>({ kind: "list" });
+  /** What the credential agent was asked lately (#95), newest first. */
+  let asked = $state<AgentRequest[]>([]);
+  /** How many of them the list shows. */
+  const ASKED_SHOWN = 20;
+
+  /** What handed something out, and what did not, newest first: kept
+   * apart by the core so that the second never pushes out the first. */
+  const handedOut = $derived(asked.filter((request) => request.found));
+  const gotNothing = $derived(asked.filter((request) => !request.found));
+
+  function reloadAsked() {
+    agentRequests().then(
+      (requests) => (asked = requests),
+      () => {},
+    );
+  }
+
+  onMount(() => {
+    reloadAsked();
+    const stop = onAgentRequest(reloadAsked);
+    return () => void stop.then((unlisten) => unlisten());
+  });
+
+  function when(request: AgentRequest): string {
+    return new Date(request.atMs).toLocaleTimeString();
+  }
   let error = $state<string | null>(null);
 
   const workspace = $derived(inventory.workspace);
@@ -309,6 +344,48 @@
           </li>
         {/each}
       </ul>
+
+      <h3>Asked by programs</h3>
+      {#snippet asking(request: AgentRequest)}
+        <li
+          data-agent-request={request.name}
+          data-agent-request-found={request.found}
+          data-agent-request-refused={request.refused !== null}
+          title={request.program ?? undefined}
+        >
+          <span class="text">
+            <strong>{programName(request)}: {askedFor(request)}</strong>
+            <small
+              >{when(request)}, {request.job === null
+                ? "outside a job"
+                : request.outside
+                  ? `showed the token of job ${request.job} from outside it`
+                  : `job ${request.job}`}, {outcome(request)}{request.count > 1
+                ? ` (${request.count} times)`
+                : ""}</small
+            >
+          </span>
+        </li>
+      {/snippet}
+      <ul data-agent-requests="given">
+        {#each handedOut.slice(0, ASKED_SHOWN) as request, index (index)}
+          {@render asking(request)}
+        {:else}
+          <li class="empty-line">
+            What scripts and other programs were given lately: a job's script
+            gets only its hosts' logins, any other program only this
+            workspace's.
+          </li>
+        {/each}
+      </ul>
+      {#if gotNothing.length > 0}
+        <p class="note">Got nothing (refused, or not there):</p>
+        <ul data-agent-requests="nothing">
+          {#each gotNothing.slice(0, ASKED_SHOWN) as request, index (index)}
+            {@render asking(request)}
+          {/each}
+        </ul>
+      {/if}
     </div>
   {/if}
 </div>

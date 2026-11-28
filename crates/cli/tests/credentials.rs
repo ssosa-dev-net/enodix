@@ -17,9 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use enodix_core::credentials::{
-    vault_file, ActiveStore, AgentEndpoint, AgentServer, CredentialProfile, CredentialStore,
-    KdfParams, MemoryStore, ProfileAuth, ScopedProfile, ScopedSecret, SecretValue, StoreContents,
-    Vault,
+    vault_file, ActiveStore, AgentAccess, AgentEndpoint, AgentServer, CredentialProfile,
+    CredentialStore, KdfParams, MemoryStore, ProfileAuth, ScopedProfile, ScopedSecret, SecretValue,
+    StoreContents, Vault,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -95,7 +95,12 @@ impl Setup {
     }
 
     fn serve(&self, store: Arc<dyn CredentialStore>) -> AgentServer {
-        AgentServer::start(AgentEndpoint::for_data_folder(&self.data), store).unwrap()
+        AgentServer::start(
+            AgentEndpoint::for_data_folder(&self.data),
+            store,
+            AgentAccess::open_to(SCOPE),
+        )
+        .unwrap()
     }
 
     fn create_vault(&self) {

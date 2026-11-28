@@ -97,6 +97,7 @@ pub async fn check(lab: &Lab) -> Result<Checked, String> {
                 ("ENODIX_DATA_DIR".into(), data.clone().into()),
                 ("PYTHONPATH".into(), scripts::package().into()),
             ],
+            agent: None,
         }),
         ..JobOptions::default()
     };

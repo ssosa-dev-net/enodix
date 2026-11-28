@@ -378,8 +378,9 @@ SHA-256>`, else `<dir>/agent.sock` (so the smoke's and tests' data folders each 
 agent), enable_secret }`, `NamedSecret { format, name, value }`. Shell:
   `Shell.credentials` is `Arc<ActiveStore>`; setup starts the agent on the
   data folder (`CredentialAgent` state; a failure is logged and the app
-  goes on; a squatted name thus only disables the agent). Trusts every
-  process of the same user (as an SSH agent), for every scope. Tests:
+  goes on; a squatted name thus only disables the agent). Since #95 it
+  no longer trusts every process of the user for every scope: see the
+  next entry. Tests:
   `tests/credential_agent.rs` (memory store, unlocked vault, locked then
   unlocked `ActiveStore`, read-only, two clients, second server refused,
   the DACL / socket mode; refused cases since #127: Windows
@@ -391,6 +392,94 @@ agent), enable_secret }`, `NamedSecret { format, name, value }`. Shell:
   (mode 0666, a file, a symlink to another agent's socket). Not playable:
   a real other user, so neither the pipe server SID check nor the Unix
   owner and peer checks are refused in a test).
+- Who the agent answers (#95, `src/credentials/access.rs`).
+  `AgentServer::start(endpoint, store, Arc<AgentAccess>)`. `AgentAccess`:
+  `new()` (answers nothing), `open_to(scope)`, `set_open_scopes(..)` (the
+  shell's `answer_for`, in `Shell::open` and after a reload: the open
+  workspace's `credential_scope()`), `grant(job, scope, profiles)` →
+  `JobGrant` (token: 32 bytes of `getrandom` 0.3 as 64 hex, `Debug` hides
+  it; dropped = revoked), `JobGrant::admit(Option<Members>)` (crate) once
+  the job's `Tree` runs: `process::Tree::members()` is a `Weak` of the
+  Windows job object (the tree's `Arc` stays the one strong handle, so
+  kill-on-close still works) or the Unix process group the keeper holds;
+  `None` (`Held::Unheld`) refuses the token saying the processes could not
+  be held together. `recent()`: newest first, ordered by a turn counter
+  (not the clock), up to `RECENT_REQUESTS` (100) that handed something out
+  and 100 that did not, kept apart so the second never pushes out the
+  first. `on_request(fn)`: told only of new entries (the shell emits
+  `credential-agent-request` with the `AgentRequest`).
+  `AgentRequest { at_ms, kind, scope, name, program, process, job,
+outside, refused, found, count }`: `outside` = the asker is no job's
+  process (also for a job's token shown from outside it), `found` =
+  something was handed out (an answer of nothing is not), `count` =
+  requests that handed nothing out, the same in every field but the
+  time, folded into one.
+  Protocol: a `token` field on `profile` / `secret` requests, answer
+  `refused {message}` (`AgentStore` → `StoreError("the app refused to give
+it out: …")`). `answer` asks `AgentAccess::check` (→ `Verdict` or the
+  refusal, recorded at once), then the store, then records with
+  `answered(.., found)`. `serve_connection` waits `REFUSAL_DELAY` (25 ms)
+  before each answer of nothing (refused, or `None` from the store) after
+  `REFUSALS_BEFORE_DELAY` (20) on one connection.
+  The asker of each connection: Windows `GetNamedPipeClientProcessId`, the
+  process opened at accept (`PROCESS_QUERY_LIMITED_INFORMATION`),
+  `QueryFullProcessImageNameW`, membership `IsProcessInJob`; Unix
+  `peer_cred().pid()`, `/proc/<pid>/exe` (Linux only; elsewhere no program
+  name), membership `getpgid(pid) == group`.
+  Rules (`decide`): first the grant whose members the asker is
+  (`Grant::has`): a job's process gets that grant whatever it shows (no
+  token: the same; another job's token: refused, "not one of the job's
+  processes"), only its hosts' and their jump hosts' profiles (folded
+  names) and its scope's secrets. Otherwise a token is refused (unknown or
+  ended, not started, unheld, or shown from outside its job), never
+  downgraded to no token; no token: the open scopes only. Refusals never
+  say whether a profile exists. `AgentStore::connect` asks with
+  `AgentToken::from_environment()` (`AGENT_TOKEN_VARIABLE`),
+  `connect_with(endpoint, token)` explicitly.
+  Script jobs: `ScriptOptions.agent: Option<Arc<AgentAccess>>` (the
+  shell's `job_start` sets it); the plan's `PlannedScript { scope,
+profiles }` (`job::script_profiles`, made when planned: a kept plan run
+  later uses the profile names of then); `execute` removes any inherited
+  token, sets the grant's after `options.environment`, admits after
+  `process::start`.
+  Interface: `AgentRequestNotice.svelte` (requests with `outside`; what
+  was handed out stays until dismissed, the rest counted:
+  `[data-agent-notice]`, `[data-agent-notice-item=given|stolen|refused]`,
+  `[data-agent-notice-more=given|stolen]`, `[data-agent-notice-dismiss]`),
+  the Credentials view's **Asked by programs** (`[data-agent-requests=
+given|nothing]`, `[data-agent-request=<name>]`,
+  `[data-agent-request-found]`, `[data-agent-request-refused]`; reloaded
+  from `credential_agent_requests` on each event).
+  Tests: `tests/credential_agent.rs` (no token: open scope only, the
+  program named; a forged token; a grant before start and after drop; a
+  flood of refusals and of names not there never pushes out what was
+  handed out, folds, is slowed), `tests/credential_agent_jobs.rs` (this
+  test binary as the asker inside a script job: its hosts' and jump
+  host's profiles and nothing else, with or without its token; the token
+  refused to the test process while the job runs and marked `outside`,
+  after the job ended, to another running job's process; odd tokens; a
+  token in the given environment replaced), the unit test of the unheld
+  refusal, `src-tauri/src/tests/agent.rs`,
+  `src/lib/AgentRequestNotice.test.ts`.
+  Known limits: a process a script has started outside its job (Windows:
+  WMI, the task scheduler, a service, a program already running; Unix:
+  `setsid`, a daemon) gets the open workspace's logins as any program
+  outside a job, shown as such (`docs/trust.md` says so); the keychain
+  read directly; no "ask once per program" question (a notice only); the
+  slowing is per connection. A review's test that seemed to show a job
+  that never ended had overwritten the job's own interpreter batch file
+  (`asker.cmd`) while cmd.exe ran it, so the interpreter itself started
+  the waiting helper; with another name the job ends at once.
+  For later issues: #159 (jobs without the window): the endpoint comes
+  only from the data folder, so a headless runner beside a running app
+  gets `InUse`; it needs an endpoint of its own given to the job, or a way
+  to ask the running app for a grant, and under a schedule nobody sees
+  the notice, so it should answer tokens only (`AgentAccess::new()`).
+  #161 (sessions offered to scripts): grants are tied to jobs
+  (`JobGrant`, profiles, `AgentRequestKind` Profile|Secret); sessions need
+  a kind of their own and a grant a session's script can hold, and the
+  tokenless path for the open workspace must never extend to driving a
+  live session.
 - Credentials view (#66). `CredentialsView.svelte` replaces the profiles
   dialog (gone, with `profiles.dialog`): `[data-credentials][data-mode=
 list|edit|secret|delete|deleteSecret]`, header `[data-profile-new]`;

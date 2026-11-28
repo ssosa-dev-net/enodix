@@ -125,8 +125,12 @@ What you get:
   this computer stops the load and names the host: set it up, limit the
   inventory, or load with `credentials: False`.
 
-Credentials come from the running app (unlocked) like from an SSH agent;
-with the app closed, from the keychain, or from the vault after asking for
+Credentials come from the running app (unlocked) like from an SSH agent.
+While the app runs it decides what it gives: a script it runs as a job
+gets only the logins of the job's hosts, and any other program (a script
+you start yourself) only those of the workspace open in the app; a login
+of another workspace is refused while the app runs, and the app shows
+each such request. With the app closed, from the keychain, or from the vault after asking for
 its master password in your terminal. Without a terminal (or with a console
 nobody sees, as a scheduled task run while nobody is logged on has) and
 without the running app unlocked, a vault is refused at once, saying so:
@@ -291,13 +295,16 @@ The script finds the job in its environment:
 | `ENODIX_WORKSPACE`   | The workspace folder: the default `workspace` everywhere. |
 | `ENODIX_JOB_TARGETS` | A JSON file naming the job's hosts (`hosts`: host ids).   |
 | `ENODIX_CLI`         | The headless binary beside the app.                       |
+| `ENODIX_AGENT_TOKEN` | The job's token: the binary asks the app with it.         |
 
 While `ENODIX_JOB_TARGETS` is set, the binary (and so this package) shows
 only the job's hosts and hands over only their logins: a folder, filter or
 host limit of the script's own narrows that further, a host outside the job
 is refused, and so is any other workspace (the workspace's named secrets
-stay readable). This guards against mistakes, not against the script: it
-runs as you and could undo it. So in a job this is enough:
+stay readable). The app enforces the same for what it gives out: it
+answers the job's processes, with or without the token, only with the
+job's hosts' logins (and their jump hosts'), and the token is refused in
+any other process and once the job has ended. So in a job this is enough:
 
 ```python
 from nornir import InitNornir

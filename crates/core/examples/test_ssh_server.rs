@@ -270,8 +270,8 @@ fn serve_credentials(
     server: &support::TestSshServer,
 ) -> enodix_core::credentials::AgentServer {
     use enodix_core::credentials::{
-        AgentEndpoint, AgentServer, CredentialProfile, CredentialStore, MemoryStore, ProfileAuth,
-        SecretValue,
+        AgentAccess, AgentEndpoint, AgentServer, CredentialProfile, CredentialStore, MemoryStore,
+        ProfileAuth, SecretValue,
     };
 
     std::fs::create_dir_all(folder).unwrap_or_else(|error| {
@@ -315,6 +315,8 @@ fn serve_credentials(
     let agent = AgentServer::start(
         AgentEndpoint::for_data_folder(folder),
         std::sync::Arc::new(store),
+        // The smoke's binary asks as a program outside a job.
+        AgentAccess::open_to(scope),
     )
     .unwrap_or_else(|error| {
         eprintln!("cannot serve credentials for {}: {error}", folder.display());

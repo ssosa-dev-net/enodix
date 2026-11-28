@@ -27,7 +27,12 @@ it, and the terminals in tabs and split panes.
   foot. Clicking the open view's icon folds the side view away; any icon
   while folded opens its view. The Hosts icon is marked while workspace
   files have problems and the view is not shown; the Jobs icon counts
-  running jobs; Credentials is marked while profiles are missing.
+  running jobs; Credentials is marked while profiles are missing. The
+  Credentials view also lists, under **Asked by programs**, what scripts
+  and other programs asked the app for lately.
+- **Credential request notice** (bottom right): a program that is not a
+  job of the app asked for a login or a secret; it names the program and
+  what it got. **Dismiss** hides it.
 - **Side view**: what the rail selected, resizable by its edge
   (double-click resets it). The side view, its width and whether it is
   folded are remembered.

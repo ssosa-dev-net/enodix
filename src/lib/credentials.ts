@@ -3,6 +3,7 @@
 // sees what a profile is, not what it holds.
 
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { Protocol } from "./workspace";
 
@@ -89,4 +90,67 @@ export function hostLogin(id: string, protocol: Protocol | null = null) {
 export async function pickKeyFile(): Promise<string | null> {
   const file = await open({ title: "Choose a private key file" });
   return typeof file === "string" ? file : null;
+}
+
+/** One request the credential agent was asked (#95), newest first. */
+export interface AgentRequest {
+  /** When, in milliseconds since 1970. */
+  atMs: number;
+  kind: "profile" | "secret";
+  /** The workspace's credential scope it was asked in. */
+  scope: string;
+  name: string;
+  /** The asking program's file, if the system says. */
+  program: string | null;
+  process: number | null;
+  /** The job it was answered for, or whose token it showed (its script). */
+  job: string | null;
+  /** The asker was outside every job (or showed a job's token from
+   * outside that job): what the app shows at once. */
+  outside: boolean;
+  /** Why it was refused, or null: it was answered. */
+  refused: string | null;
+  /** Whether something was handed out (an answer of nothing is not: a
+   * name that is not there). */
+  found: boolean;
+  /** How many times: the same requests that handed nothing out are kept
+   * as one. */
+  count: number;
+}
+
+/** What the request got, for the user. */
+export function outcome(request: AgentRequest): string {
+  if (request.refused !== null) return `refused: ${request.refused}`;
+  return request.found ? "given" : "nothing there";
+}
+
+/** The event the shell sends for each request the agent is asked. */
+export const AGENT_REQUEST_EVENT = "credential-agent-request";
+
+/** What the credential agent was asked lately, newest first. */
+export function agentRequests() {
+  return invoke<AgentRequest[]>("credential_agent_requests");
+}
+
+/** Calls `heard` with each request the credential agent is asked from now
+ * on; resolves to the function that stops listening. */
+export function onAgentRequest(heard: (request: AgentRequest) => void) {
+  return listen<AgentRequest>(AGENT_REQUEST_EVENT, (event) =>
+    heard(event.payload),
+  );
+}
+
+/** The program's file name, without its folder. */
+export function programName(request: AgentRequest): string {
+  if (!request.program) {
+    return request.process === null
+      ? "A program"
+      : `Process ${request.process}`;
+  }
+  return request.program.split(/[\\/]/).pop() || request.program;
+}
+
+/** What was asked, for the user: `the profile lab`. */
+export function askedFor(request: AgentRequest): string {
+  return `the ${request.kind === "profile" ? "profile" : "secret"} ${request.name}`;
 }

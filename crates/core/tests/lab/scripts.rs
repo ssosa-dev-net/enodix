@@ -18,8 +18,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use enodix_core::credentials::{
-    AgentEndpoint, AgentServer, CredentialProfile, CredentialStore, MemoryStore, ProfileAuth,
-    Profiles,
+    AgentAccess, AgentEndpoint, AgentServer, CredentialProfile, CredentialStore, MemoryStore,
+    ProfileAuth, Profiles,
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::SessionManager;
@@ -157,8 +157,13 @@ impl ScriptWorkspace {
                 )
                 .map_err(|error| error.0)?;
         }
-        let agent = AgentServer::start(AgentEndpoint::for_data_folder(&data), store.clone())
-            .map_err(|e| format!("the credential agent: {e}"))?;
+        let agent = AgentServer::start(
+            AgentEndpoint::for_data_folder(&data),
+            store.clone(),
+            // The lab's scripts run outside a job of the app.
+            AgentAccess::open_to(&workspace.credential_scope()),
+        )
+        .map_err(|e| format!("the credential agent: {e}"))?;
         // The tunnels refuse keys the app has not trusted: trust them as a
         // terminal session would, in the data folder the binary reads.
         if lab.jump_host.is_some() {

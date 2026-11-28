@@ -142,9 +142,13 @@ profile and secret in it, after asking. Your workspaces are not touched.
 
 Python scripts never need a password written in them. The `enodix` Python
 package asks the running app for a host's login or a named secret by name.
-The app answers for the workspace the script names, not only the open one.
-A job limits `enodix-cli` to the job's hosts, but that is a guard against
-mistakes, not a sandbox. If the app is not running, `enodix-cli` reads
+A script the app runs as a job gets only the logins of the job's hosts:
+the app gives the job a token and checks that whoever asks with it is one
+of the job's processes. Any other program (a script you start in a
+terminal) is answered only for the workspace open in the app; each such
+request shows in a notice, and the Credentials view lists, under **Asked
+by programs**, what was asked lately, by which program, and whether it was
+given. If the app is not running, `enodix-cli` reads
 Credential Manager itself, or asks for the master password on the terminal
 when the vault is on. Nothing is written to disk. See
 [the Python guide](../../python/README.md) for how to load the inventory with
@@ -156,8 +160,9 @@ can ask for it.
 [trust.md](../trust.md) is the full story: the names of the Credential
 Manager entries, how the vault is encrypted, which files are plain text, and
 what the app does not protect against. In short: only the vault is encrypted
-by the app; anything running as you can still ask for a login while the app
-is open.
+by the app; anything running as you can still ask for the open workspace's
+logins while the app is open (and is shown doing so), and can read the
+system keychain itself.
 
 ## Limits
 

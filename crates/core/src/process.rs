@@ -39,7 +39,9 @@ pub(crate) struct Tree {
     /// The job object holding them all (`None`: it could not be made,
     /// and [`Tree::stop`] falls back to ending the process tree).
     #[cfg(windows)]
-    job: Option<std::os::windows::io::OwnedHandle>,
+    /// Shared only weakly (the credential agent's view of the job, #95):
+    /// this is the one strong handle, so the job still ends with it.
+    job: Option<std::sync::Arc<std::os::windows::io::OwnedHandle>>,
     /// The writing end of the keeper's pipe (`None`: no keeper, as the
     /// program leads no process group).
     #[cfg(unix)]
@@ -52,7 +54,7 @@ impl Tree {
     /// then its id cannot name anything else.
     pub(crate) fn stop(&mut self) {
         #[cfg(windows)]
-        windows::stop(self.job.as_ref(), &self.child);
+        windows::stop(self.job.as_deref(), &self.child);
         #[cfg(unix)]
         if let Ok(group) = libc::pid_t::try_from(self.child.id()) {
             // SAFETY: a plain system call; a negative id names the group
@@ -63,6 +65,26 @@ impl Tree {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+impl Tree {
+    /// The program and the processes it starts, as the credential agent
+    /// recognises them (#95); `None` when they are not held together.
+    pub(crate) fn members(&self) -> Option<crate::credentials::Members> {
+        #[cfg(windows)]
+        {
+            self.job
+                .as_ref()
+                .map(|job| crate::credentials::Members::Job(std::sync::Arc::downgrade(job)))
+        }
+        #[cfg(unix)]
+        {
+            self._keeper.as_ref()?;
+            libc::pid_t::try_from(self.child.id())
+                .ok()
+                .map(crate::credentials::Members::Group)
+        }
     }
 }
 
@@ -135,7 +157,7 @@ mod windows {
         }
         Ok(Tree {
             child,
-            job: job.ok(),
+            job: job.ok().map(std::sync::Arc::new),
         })
     }
 

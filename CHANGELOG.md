@@ -7,6 +7,14 @@ in the project's tracker.
 
 ### Security
 
+- The credential agent answers only what the asker may have. A script job
+  gets a token of its own and, with it, only the logins of its hosts (and
+  their jump hosts) and its workspace's named secrets, while it runs and
+  only in its own processes. Any other program is answered only for the
+  workspace open in the app; the app shows a notice for each such request,
+  and the Credentials view lists what was asked lately and by which
+  program. Before, any program running as you could ask for any login of
+  any workspace while the app ran [95].
 - A serial port setting can only be a port's name: `COM3` or `\\.\COM3` on
   Windows, a terminal device under `/dev/tty*`, `/dev/cu*`, `/dev/pts/` or
   `/dev/serial/` on Linux and macOS. A workspace could set a network path,

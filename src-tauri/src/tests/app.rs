@@ -169,6 +169,11 @@ impl TestApp {
         (json!(format!("{CHANNEL_PREFIX}{id}")), receiver)
     }
 
+    /// The app's data folder (where its credential agent listens).
+    pub fn data_folder(&self) -> &Path {
+        self._data.path()
+    }
+
     /// Opens the workspace folder `root`, as the workspace switcher does.
     pub fn open_workspace(&self, root: &Path) -> Value {
         self.call("workspace_open", json!({ "path": root, "confirmed": true }))

@@ -212,10 +212,58 @@ variables, none of which holds a secret: `ENODIX_WORKSPACE` (the workspace
 folder), `ENODIX_CLI` (where `enodix-cli` is), `ENODIX_DATA_DIR` (so
 `enodix-cli` finds this app's agent), `ENODIX_JOB_TARGETS` (a temporary
 file listing the job's hosts, removed when the job ends) and, for **Fill in
-from devices**, `ENODIX_FACTS_FILE`. `enodix-cli` then hands out only the
-logins of the job's hosts. That limit guards against mistakes; it is not a
-sandbox: a script can drop the variable, and any program running as you
-can ask the agent for any login of any workspace while the app runs.
+from devices**, `ENODIX_FACTS_FILE`, and `ENODIX_AGENT_TOKEN`, a random token the app
+made for that job.
+
+The app, not the script, decides what the agent gives out:
+
+- A program that asks with a job's token gets only the logins of that
+  job's hosts (their credential profiles and their jump hosts'), and that
+  job's workspace's named secrets. The token is refused once the job has
+  ended, and refused to a program that is not one of the job's processes
+  (on Windows, not in the job object the app holds the script in; on Linux
+  and macOS, not in the job's process group): any program running as you
+  can read a process's environment, so the token alone is not enough.
+- A job's process that asks without its token (a script can drop the
+  variable) gets the same as with it, never more: the app recognises the
+  job's processes by the job object or process group, not by the token.
+- A program that asks without a token from outside every job, such as a
+  script you run from a terminal, gets only the logins and secrets of the
+  workspace open in the app. The app shows each such request in a notice
+  in the corner of the window, naming the program and what it got, and
+  the Credentials view lists under **Asked by programs** what was asked
+  lately. What was handed out stays listed however many requests that got
+  nothing follow (they are kept apart, the same one counted once, and a
+  connection that keeps getting nothing is slowed down). A job's token
+  shown from outside its job is shown too.
+
+What a script can still do: get the open workspace's logins by having a
+program outside its job ask. The agent recognises a job's processes by the
+job object (Windows) or the process group (Linux and macOS) the app holds
+the script in; a process the script has started outside them is, to the
+agent, just another program of yours, and gets what any program outside a
+job gets: the open workspace's logins and secrets, never another
+workspace's and never more than that. Ways a script can do this:
+
+- on Windows, by having something else start the process for it: WMI
+  (`Win32_Process.Create`), the task scheduler, a service, or a program
+  that is already running (Explorer, an Office application);
+- on Linux and macOS, with `setsid`, `setpgid`, a double fork or a daemon,
+  `systemd-run --user`, `at` or cron.
+
+The same holds for a job whose processes the app could not hold together
+(no job object could be made, or no process group): its token is refused,
+and its processes count as programs outside a job.
+
+When this happens you see it: the request is marked as from outside a
+job, the notice names the program (on macOS only its process number) and
+what it got, and the Credentials view lists it. If you did not start that
+program, close it and treat the open workspace's logins as known to it.
+
+What the agent cannot stop at all: a program running as you can read the
+system keychain itself (Credential Manager keeps no list of which program
+may read an entry). With the vault on and unlocked only in the app, the
+agent is the only way in while the app runs.
 
 A script's own connections check the device's host key against the keys
 the app trusts when the Python package sets them up: through a tunnel, and

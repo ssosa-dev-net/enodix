@@ -61,6 +61,8 @@ tokio = { workspace = true, features = ["fs"] }
 unicode-normalization = "0.1"
 # Checking web links before they are opened (http and https only).
 url = "2"
+# The credential agent's job tokens: random bytes from the system (#95).
+getrandom = "0.3"
 # Workspace identifiers (random, so that two workspaces never share one).
 uuid = { version = "1", features = ["v4"] }
 

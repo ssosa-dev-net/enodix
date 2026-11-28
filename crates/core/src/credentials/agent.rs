@@ -15,9 +15,11 @@
 //! as many as the client likes on one connection. It is private to this
 //! module: the app and the binary come from the same build.
 //!
-//! Like an SSH agent, the agent trusts every process of the same user.
-//! Secrets travel only over the pipe and are wiped from the buffers that
-//! carried them.
+//! Only programs of the same user can connect, and what each is answered
+//! is decided by [`AgentAccess`] (#95): a job's processes with the job's
+//! token get that job's hosts' logins, any other program only the open
+//! workspace's. Secrets travel only over the pipe and are wiped from the
+//! buffers that carried them.
 
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -33,6 +35,9 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroize;
 
+use super::access::{
+    peer, AgentAccess, AgentRequestKind, AgentToken, Asker, REFUSALS_BEFORE_DELAY, REFUSAL_DELAY,
+};
 use super::{
     CredentialProfile, CredentialStore, ProfileAuth, SecretValue, StoreContents, StoreError,
     VaultError, VaultStatus,
@@ -128,8 +133,19 @@ impl From<io::Error> for AgentError {
 #[serde(tag = "request", rename_all = "snake_case")]
 enum Request {
     Status,
-    Profile { scope: String, name: String },
-    Secret { scope: String, name: String },
+    Profile {
+        scope: String,
+        name: String,
+        /// A job's token ([`AgentToken`]), if the asker has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+    },
+    Secret {
+        scope: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -146,12 +162,24 @@ enum Answer {
     },
     /// The store is a vault that is not unlocked.
     Locked,
+    /// The asker may not have it ([`AgentAccess`]).
+    Refused {
+        message: String,
+    },
     Failed {
         message: String,
     },
 }
 
 impl Answer {
+    /// Whether it hands a profile or a secret out.
+    fn hands_out(&self) -> bool {
+        matches!(
+            self,
+            Self::Profile { profile: Some(_) } | Self::Secret { value: Some(_) }
+        )
+    }
+
     fn wipe(&mut self) {
         match self {
             Self::Profile {
@@ -163,28 +191,45 @@ impl Answer {
     }
 }
 
-/// What the agent answers `request` with, from `store`.
-fn answer(store: &dyn CredentialStore, request: Request) -> Answer {
-    if let Request::Status = request {
-        return Answer::Status {
-            status: store.vault_status(),
-        };
-    }
-    if store.vault_status() == VaultStatus::Locked {
-        return Answer::Locked;
-    }
-    let failed = |error: StoreError| Answer::Failed { message: error.0 };
-    match request {
-        Request::Status => unreachable!("answered above"),
-        Request::Profile { scope, name } => match store.get(&scope, &name) {
-            Ok(profile) => Answer::Profile { profile },
-            Err(error) => failed(error),
-        },
-        Request::Secret { scope, name } => match store.get_secret(&scope, &name) {
-            Ok(value) => Answer::Secret { value },
-            Err(error) => failed(error),
-        },
-    }
+/// What the agent answers `asker`'s `request` with, from `store`, as
+/// `access` allows.
+fn answer(
+    store: &dyn CredentialStore,
+    access: &AgentAccess,
+    asker: &Asker,
+    request: Request,
+) -> Answer {
+    let (kind, scope, name, token) = match request {
+        Request::Status => {
+            return Answer::Status {
+                status: store.vault_status(),
+            }
+        }
+        Request::Profile { scope, name, token } => (AgentRequestKind::Profile, scope, name, token),
+        Request::Secret { scope, name, token } => (AgentRequestKind::Secret, scope, name, token),
+    };
+    let token = token.map(AgentToken::from_text);
+    let verdict = match access.check(asker, token.as_ref(), kind, &scope, &name) {
+        Ok(verdict) => verdict,
+        Err(message) => return Answer::Refused { message },
+    };
+    let answer = if store.vault_status() == VaultStatus::Locked {
+        Answer::Locked
+    } else {
+        let failed = |error: StoreError| Answer::Failed { message: error.0 };
+        match kind {
+            AgentRequestKind::Profile => match store.get(&scope, &name) {
+                Ok(profile) => Answer::Profile { profile },
+                Err(error) => failed(error),
+            },
+            AgentRequestKind::Secret => match store.get_secret(&scope, &name) {
+                Ok(value) => Answer::Secret { value },
+                Err(error) => failed(error),
+            },
+        }
+    };
+    access.answered(asker, kind, &scope, &name, &verdict, answer.hands_out());
+    answer
 }
 
 /// The running agent. Dropping it stops listening (connections being
@@ -204,11 +249,13 @@ impl fmt::Debug for AgentServer {
 }
 
 impl AgentServer {
-    /// Starts answering at `endpoint` from `store`, on a thread of its own.
-    /// Refused ([`AgentError::InUse`]) if something already listens there.
+    /// Starts answering at `endpoint` from `store`, as `access` allows, on
+    /// a thread of its own. Refused ([`AgentError::InUse`]) if something
+    /// already listens there.
     pub fn start(
         endpoint: AgentEndpoint,
         store: Arc<dyn CredentialStore>,
+        access: Arc<AgentAccess>,
     ) -> Result<Self, AgentError> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -220,7 +267,7 @@ impl AgentServer {
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let thread = std::thread::Builder::new()
             .name("credential agent".into())
-            .spawn(move || runtime.block_on(listener.serve(store, stopped)))?;
+            .spawn(move || runtime.block_on(listener.serve(store, access, stopped)))?;
         Ok(Self {
             endpoint,
             stop: Some(stop),
@@ -244,10 +291,16 @@ impl Drop for AgentServer {
     }
 }
 
-/// Answers the requests of one connection until it closes.
-async fn serve_connection<S: AsyncRead + AsyncWrite>(stream: S, store: Arc<dyn CredentialStore>) {
+/// Answers the requests of one connection (from `asker`) until it closes.
+async fn serve_connection<S: AsyncRead + AsyncWrite>(
+    stream: S,
+    store: Arc<dyn CredentialStore>,
+    access: Arc<AgentAccess>,
+    asker: Arc<Asker>,
+) {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = tokio::io::BufReader::new(reader);
+    let mut refusals: u32 = 0;
     loop {
         let mut line = Vec::new();
         match (&mut reader)
@@ -267,16 +320,33 @@ async fn serve_connection<S: AsyncRead + AsyncWrite>(stream: S, store: Arc<dyn C
             // other connections go on meanwhile.
             Ok(request) => {
                 let store = store.clone();
-                tokio::task::spawn_blocking(move || answer(store.as_ref(), request))
-                    .await
-                    .unwrap_or_else(|error| Answer::Failed {
-                        message: error.to_string(),
-                    })
+                let access = access.clone();
+                let asker = asker.clone();
+                tokio::task::spawn_blocking(move || {
+                    answer(store.as_ref(), &access, &asker, request)
+                })
+                .await
+                .unwrap_or_else(|error| Answer::Failed {
+                    message: error.to_string(),
+                })
             }
             Err(error) => Answer::Failed {
                 message: format!("the request is not understood: {error}"),
             },
         };
+        // A connection that keeps getting nothing (refusals, names that are
+        // not there) is slowed down (#95).
+        if matches!(
+            answer,
+            Answer::Refused { .. }
+                | Answer::Profile { profile: None }
+                | Answer::Secret { value: None }
+        ) {
+            refusals = refusals.saturating_add(1);
+            if refusals > REFUSALS_BEFORE_DELAY {
+                tokio::time::sleep(REFUSAL_DELAY).await;
+            }
+        }
         let mut text = serde_json::to_vec(&answer).unwrap_or_default();
         answer.wipe();
         text.push(b'\n');
@@ -463,7 +533,9 @@ mod listener {
 
     use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 
-    use super::{security, serve_connection, AgentEndpoint, AgentError, CredentialStore};
+    use super::{
+        peer, security, serve_connection, AgentAccess, AgentEndpoint, AgentError, CredentialStore,
+    };
 
     pub struct Listener {
         name: String,
@@ -493,6 +565,7 @@ mod listener {
         pub async fn serve(
             mut self,
             store: Arc<dyn CredentialStore>,
+            access: Arc<AgentAccess>,
             mut stop: oneshot::Receiver<()>,
         ) {
             loop {
@@ -509,7 +582,9 @@ mod listener {
                         };
                         let client = std::mem::replace(&mut self.next, next);
                         if connected.is_ok() {
-                            tokio::spawn(serve_connection(client, store.clone()));
+                            use std::os::windows::io::AsRawHandle;
+                            let asker = Arc::new(peer::of_pipe(client.as_raw_handle()));
+                            tokio::spawn(serve_connection(client, store.clone(), access.clone(), asker));
                         }
                     }
                 }
@@ -545,7 +620,7 @@ mod listener {
     use tokio::net::UnixListener;
     use tokio::sync::oneshot;
 
-    use super::{serve_connection, AgentEndpoint, AgentError, CredentialStore};
+    use super::{peer, serve_connection, AgentAccess, AgentEndpoint, AgentError, CredentialStore};
 
     pub struct Listener {
         path: PathBuf,
@@ -591,7 +666,12 @@ mod listener {
             })
         }
 
-        pub async fn serve(self, store: Arc<dyn CredentialStore>, mut stop: oneshot::Receiver<()>) {
+        pub async fn serve(
+            self,
+            store: Arc<dyn CredentialStore>,
+            access: Arc<AgentAccess>,
+            mut stop: oneshot::Receiver<()>,
+        ) {
             loop {
                 tokio::select! {
                     _ = &mut stop => break,
@@ -601,11 +681,13 @@ mod listener {
                             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                             continue;
                         };
-                        let same_user = stream
-                            .peer_cred()
-                            .is_ok_and(|peer| peer.uid() == self.owner);
-                        if same_user {
-                            tokio::spawn(serve_connection(stream, store.clone()));
+                        let Ok(credentials) = stream.peer_cred() else {
+                            continue;
+                        };
+                        if credentials.uid() == self.owner {
+                            let process = credentials.pid().and_then(|pid| u32::try_from(pid).ok());
+                            let asker = Arc::new(peer::of_process(process));
+                            tokio::spawn(serve_connection(stream, store.clone(), access.clone(), asker));
                         }
                     }
                 }
@@ -789,6 +871,8 @@ fn peer_user(stream: &std::os::unix::net::UnixStream) -> io::Result<u32> {
 /// vault on the other side refuses with [`VaultError::Locked`]'s message.
 pub struct AgentStore {
     endpoint: AgentEndpoint,
+    /// The job's token it asks with, if it has one.
+    token: Option<AgentToken>,
     connection: Mutex<Connection>,
 }
 
@@ -801,12 +885,27 @@ impl fmt::Debug for AgentStore {
 }
 
 impl AgentStore {
-    /// Connects to the agent at `endpoint`; `None` if none is running.
+    /// Connects to the agent at `endpoint`; `None` if none is running. It
+    /// asks with the token this process was given
+    /// ([`AgentToken::from_environment`]): a job's processes have one.
     pub fn connect(endpoint: &AgentEndpoint) -> Result<Option<Self>, AgentError> {
+        Self::connect_with(endpoint, AgentToken::from_environment())
+    }
+
+    /// Connects to the agent at `endpoint`, asking with `token`.
+    pub fn connect_with(
+        endpoint: &AgentEndpoint,
+        token: Option<AgentToken>,
+    ) -> Result<Option<Self>, AgentError> {
         Ok(Connection::open(endpoint)?.map(|connection| Self {
             endpoint: endpoint.clone(),
+            token,
             connection: Mutex::new(connection),
         }))
+    }
+
+    fn token(&self) -> Option<String> {
+        self.token.as_ref().map(|token| token.as_str().to_string())
     }
 
     /// Whether the store the agent serves is a vault, and whether it is
@@ -828,6 +927,9 @@ impl AgentStore {
     fn read(&self, request: &Request) -> Result<Answer, StoreError> {
         match self.ask(request) {
             Ok(Answer::Locked) => Err(StoreError(VaultError::Locked.to_string())),
+            Ok(Answer::Refused { message }) => Err(StoreError(format!(
+                "the app refused to give it out: {message}"
+            ))),
             Ok(Answer::Failed { message }) => Err(StoreError(message)),
             Ok(answer) => Ok(answer),
             Err(error) => Err(StoreError(error.to_string())),
@@ -846,6 +948,7 @@ fn unexpected(answer: &Answer) -> AgentError {
         Answer::Profile { .. } => "profile",
         Answer::Secret { .. } => "secret",
         Answer::Locked => "locked",
+        Answer::Refused { .. } => "refused",
         Answer::Failed { .. } => "failed",
     };
     AgentError::Protocol(format!("a {kind} answer"))
@@ -864,6 +967,7 @@ impl CredentialStore for AgentStore {
         let request = Request::Profile {
             scope: scope.into(),
             name: name.into(),
+            token: self.token(),
         };
         match self.read(&request)? {
             Answer::Profile { profile } => Ok(profile),
@@ -887,6 +991,7 @@ impl CredentialStore for AgentStore {
         let request = Request::Secret {
             scope: scope.into(),
             name: name.into(),
+            token: self.token(),
         };
         match self.read(&request)? {
             Answer::Secret { value } => Ok(value),

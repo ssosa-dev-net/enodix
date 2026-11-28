@@ -11,6 +11,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use enodix_core::app_state::{resolved_path, same_folder};
+use enodix_core::credentials::AGENT_TOKEN_VARIABLE;
 use enodix_core::inventory::{export_within, InventoryExport, Limit};
 use enodix_core::job::script::{ScriptTargets, TARGETS_VARIABLE};
 use enodix_core::known_hosts::KnownHosts;
@@ -78,7 +79,10 @@ vault and neither {PRODUCT} unlocked nor a terminal, they are refused.
 Run by a script job of {PRODUCT} ({TARGETS_VARIABLE} names the job's
 hosts), every command reads only that job's workspace, inventory shows only
 the job's hosts, and credentials are given only for them (the workspace's
-named secrets stay readable): a guard against mistakes, not a sandbox.
+named secrets stay readable). {PRODUCT} itself enforces this for what
+it gives out: a job's processes ask with the job's token ({AGENT_TOKEN_VARIABLE})
+and get only its hosts' logins; any other program is answered only for the
+workspace open in {PRODUCT}.
 "
     )
 }

@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 use std::net::{TcpListener, TcpStream};
 
 use enodix_core::credentials::{
-    vault_file, AgentEndpoint, AgentServer, CredentialProfile, CredentialStore, KdfParams,
-    MemoryStore, ProfileAuth, StoreContents, Vault,
+    vault_file, AgentAccess, AgentEndpoint, AgentServer, CredentialProfile, CredentialStore,
+    KdfParams, MemoryStore, ProfileAuth, StoreContents, Vault,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -90,7 +90,12 @@ impl Setup {
                 },
             )
             .unwrap();
-        AgentServer::start(AgentEndpoint::for_data_folder(&self.data), Arc::new(store)).unwrap()
+        AgentServer::start(
+            AgentEndpoint::for_data_folder(&self.data),
+            Arc::new(store),
+            AgentAccess::open_to(SCOPE),
+        )
+        .unwrap()
     }
 
     /// Trusts [`DEVICE_KEY`] for 127.0.0.1 at `port`, as the app would.

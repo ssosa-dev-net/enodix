@@ -139,9 +139,11 @@ Some(&hosts))` intersects any limit, `--host` outside →
   confirmed) lists 3 hosts, reads the example device's SSH banner, gets
   the login's username over the agent, exit 0; run tab output, exit
   status, targets, search, Run again's pre-flight; `Jobs/bridge_slow.py`
-  cancelled keeping its first line. Known limits: the scope is a guard
-  against mistakes, not a sandbox (a script can unset the variable or
-  call the store itself; named secrets stay readable); hosts behind jump
+  cancelled keeping its first line. Since #95 the app enforces it: the
+  job's token (`ENODIX_AGENT_TOKEN`, see `credentials.md`) gives only its
+  hosts' and their jump hosts' profiles and its workspace's named
+  secrets; the binary's own scope stays a guard against mistakes. Known
+  limits: a script can still read the keychain itself; hosts behind jump
   hosts go through the tunnels (#60); no timeout (cancel it); a vault the app has not unlocked is refused
   (no console to ask on); the script's own host-key handling applies.
 - Ending with the app (#124; found by review 3 of #112, finding 1).

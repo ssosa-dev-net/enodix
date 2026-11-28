@@ -24,9 +24,9 @@ use std::time::Duration;
 
 use enodix_core::configs::ConfigStore;
 use enodix_core::credentials::{
-    vault_file, ActiveStore, AgentEndpoint, AgentServer, AgentStore, CredentialProfile,
-    CredentialStore, KdfParams, MemoryStore, ProfileAuth, Profiles, ScopedProfile, Secrets,
-    StoreContents, Vault, VaultStatus,
+    vault_file, ActiveStore, AgentAccess, AgentEndpoint, AgentServer, AgentStore,
+    CredentialProfile, CredentialStore, KdfParams, MemoryStore, ProfileAuth, Profiles,
+    ScopedProfile, Secrets, StoreContents, Vault, VaultStatus,
 };
 use enodix_core::job::{self, JobStep, JobTarget, LoginBackup, SessionLogin, SkipReason};
 use enodix_core::known_hosts::KnownHosts;
@@ -345,6 +345,7 @@ fn the_credential_agent_passes_on_a_refusing_keychain_and_a_locked_vault_at_once
     let server = AgentServer::start(
         AgentEndpoint::for_data_folder(&data),
         Arc::new(refusing_keychain()),
+        AgentAccess::open_to(SCOPE),
     )
     .unwrap();
     let message = ask_agent(&data, workspace(&temp));
@@ -355,7 +356,12 @@ fn the_credential_agent_passes_on_a_refusing_keychain_and_a_locked_vault_at_once
     let data = other.path().join("data");
     fs::create_dir_all(&data).unwrap();
     let store = Arc::new(locked_vault(&data));
-    let _server = AgentServer::start(AgentEndpoint::for_data_folder(&data), store).unwrap();
+    let _server = AgentServer::start(
+        AgentEndpoint::for_data_folder(&data),
+        store,
+        AgentAccess::open_to(SCOPE),
+    )
+    .unwrap();
     let message = ask_agent(&data, workspace(&other));
     assert!(message.contains("locked"), "{message}");
 }
