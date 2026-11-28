@@ -188,7 +188,7 @@ a smoke run would have caught. Nothing is tagged until all of this holds:
    installer checks of step 4 of "Each release" go there too.
 2. **48 hours** between the last feature merge and the tag. A feature merge
    is any commit since the previous release that changes more than
-   documentation, the changelog and the version lines of the manifests
+   documentation, the changelog (`CHANGELOG.md` and `changelog.d/`) and the version lines of the manifests
    (`Cargo.toml`, `Cargo.lock`, `package.json`, `package-lock.json`,
    `tauri.conf.json`), and the issue templates, pull request template and
    `CODEOWNERS` under `.github/`. A dependency bump, a lock file change and
@@ -247,8 +247,8 @@ comment on the pull request.
   `session/`, `job/`, `files/` or the platform definitions; the lrzsz test
   for modem code.
 - **Docs in step with the change**: the area note in `docs/agents/areas/`,
-  the user guide, `docs/guide/interface.md` when a feature moves, and the
-  changelog.
+  the user guide, `docs/guide/interface.md` when a feature moves, and a
+  changelog fragment (`changelog.d/`, see its README).
 - **Approval and green CI** before the squash merge.
 - **A flaky test** is re-run on its own and the failure recorded in the
   pull request. It is never skipped, ignored or quarantined to get a merge.
@@ -309,8 +309,11 @@ not on PyPI.
 
 1. Set the version in `Cargo.toml` (`[workspace.package] version`) and
    `package.json` (the script refuses if they differ). Versions are semver;
-   the app offers only a higher version than its own. In `CHANGELOG.md`,
-   rename "Unreleased" to the version and start a new "Unreleased" above it.
+   the app offers only a higher version than its own. In the changelog,
+   run `node scripts/changelog.mjs release <version>`: it writes the
+   fragments of `changelog.d/` under a new version heading in `CHANGELOG.md`
+   (sections in a fixed order, entries by issue number) and deletes them;
+   read the result. Between releases nobody edits `CHANGELOG.md`.
    Read `docs/trust.md` against the code of this version and correct what
    changed, since it says of itself that it was checked against the source
    code of the version it ships with.

@@ -79,8 +79,8 @@ version_only() {
 
 while read -r sha stamp; do
   files=$(git diff-tree --root --no-commit-id --name-only -r -m --first-parent "$sha")
-  # Everything outside documentation, the changelog and the manifests.
-  if printf '%s\n' "$files" | grep -vE '^(docs/|\.github/(ISSUE_TEMPLATE/|pull_request_template\.md$|CODEOWNERS$)|CHANGELOG\.md$|README\.md$|ROADMAP\.md$|CLAUDE\.md$|Cargo\.toml$|Cargo\.lock$|package\.json$|package-lock\.json$|src-tauri/tauri\.conf\.json$|crates/[^/]+/Cargo\.toml$|$)' | grep . >/dev/null; then
+  # Everything outside documentation, the changelog (CHANGELOG.md and changelog.d/) and the manifests.
+  if printf '%s\n' "$files" | grep -vE '^(docs/|\.github/(ISSUE_TEMPLATE/|pull_request_template\.md$|CODEOWNERS$)|CHANGELOG\.md$|changelog\.d/|README\.md$|ROADMAP\.md$|CLAUDE\.md$|Cargo\.toml$|Cargo\.lock$|package\.json$|package-lock\.json$|src-tauri/tauri\.conf\.json$|crates/[^/]+/Cargo\.toml$|$)' | grep . >/dev/null; then
     last="$sha $stamp"
     break
   fi
