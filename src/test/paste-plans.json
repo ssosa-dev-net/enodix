@@ -1,0 +1,146 @@
+[
+  {
+    "environment": null,
+    "plan": {
+      "confirm": false,
+      "controls": false,
+      "lineDelayMs": 0,
+      "lines": ["show version"],
+      "markerRemoved": false,
+      "shown": "show version"
+    },
+    "text": "show version"
+  },
+  {
+    "environment": "production",
+    "plan": {
+      "confirm": false,
+      "controls": false,
+      "lineDelayMs": 0,
+      "lines": ["show version"],
+      "markerRemoved": false,
+      "shown": "show version"
+    },
+    "text": "show version"
+  },
+  {
+    "environment": null,
+    "plan": {
+      "confirm": true,
+      "controls": false,
+      "lineDelayMs": 0,
+      "lines": ["show version\n", "show clock\n"],
+      "markerRemoved": false,
+      "shown": "show version\nshow clock\n"
+    },
+    "text": "show version\nshow clock\n"
+  },
+  {
+    "environment": null,
+    "plan": {
+      "confirm": true,
+      "controls": false,
+      "lineDelayMs": 0,
+      "lines": ["conf t\n", "end\n"],
+      "markerRemoved": false,
+      "shown": "conf t\nend\n"
+    },
+    "text": "conf t\nend\n"
+  },
+  {
+    "environment": null,
+    "plan": {
+      "confirm": false,
+      "controls": false,
+      "lineDelayMs": 0,
+      "lines": ["show run\n"],
+      "markerRemoved": false,
+      "shown": "show run\n"
+    },
+    "text": "show run\n"
+  },
+  {
+    "environment": null,
+    "plan": {
+      "confirm": false,
+      "controls": false,
+      "lineDelayMs": 0,
+      "lines": ["reload\n"],
+      "markerRemoved": false,
+      "shown": "reload\n"
+    },
+    "text": "reload\n"
+  },
+  {
+    "environment": "production",
+    "plan": {
+      "confirm": true,
+      "controls": false,
+      "lineDelayMs": 0,
+      "lines": ["reload\n"],
+      "markerRemoved": false,
+      "shown": "reload\n"
+    },
+    "text": "reload\n"
+  },
+  {
+    "environment": "production",
+    "plan": {
+      "confirm": true,
+      "controls": true,
+      "lineDelayMs": 0,
+      "lines": ["reload\r"],
+      "markerRemoved": false,
+      "shown": "reload^M\n"
+    },
+    "text": "reload\r"
+  },
+  {
+    "environment": null,
+    "plan": {
+      "confirm": true,
+      "controls": true,
+      "lineDelayMs": 0,
+      "lines": ["show version\u001b[2K\b\b\b"],
+      "markerRemoved": false,
+      "shown": "show version^[[2K^H^H^H"
+    },
+    "text": "show version\u001b[2K\b\b\b"
+  },
+  {
+    "environment": null,
+    "plan": {
+      "confirm": true,
+      "controls": true,
+      "lineDelayMs": 0,
+      "lines": ["show ver\r", "reload"],
+      "markerRemoved": false,
+      "shown": "show ver^M\nreload"
+    },
+    "text": "show ver\rreload"
+  },
+  {
+    "environment": null,
+    "plan": {
+      "confirm": true,
+      "controls": true,
+      "lineDelayMs": 0,
+      "lines": ["show ver‮sion"],
+      "markerRemoved": false,
+      "shown": "show ver\\u{202e}sion"
+    },
+    "text": "show ver‮sion"
+  },
+  {
+    "environment": "production",
+    "plan": {
+      "confirm": true,
+      "controls": true,
+      "lineDelayMs": 0,
+      "lines": ["ok\n", "reload\n"],
+      "markerRemoved": true,
+      "shown": "ok\nreload\n"
+    },
+    "text": "ok\u001b[201~\nreload\n"
+  }
+]

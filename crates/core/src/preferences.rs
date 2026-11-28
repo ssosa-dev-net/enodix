@@ -253,6 +253,9 @@ pub struct Preferences {
     /// A paste of more than one line asks first. Turning it off only
     /// applies to non-production hosts: see [`crate::paste`].
     pub confirm_multi_line_paste: bool,
+    /// A single line that ends with its line break asks first (#113). Off by
+    /// default, as before; a production host always asks.
+    pub confirm_line_break_paste: bool,
     /// The app looks for a newer release once at start (see
     /// [`crate::update`]). Off, it makes no connection on its own.
     pub check_for_updates: bool,
@@ -292,6 +295,7 @@ impl Default for Preferences {
             right_click_paste: false,
             highlighting: true,
             confirm_multi_line_paste: true,
+            confirm_line_break_paste: false,
             check_for_updates: true,
             side_view: SideView::Hosts,
             left_panel_width: DEFAULT_LEFT_PANEL_WIDTH,
@@ -306,6 +310,14 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    /// What these preferences say about confirming a paste.
+    pub fn paste_rules(&self) -> crate::paste::PasteRules {
+        crate::paste::PasteRules {
+            confirm_multi_line: self.confirm_multi_line_paste,
+            confirm_line_break: self.confirm_line_break_paste,
+        }
+    }
+
     /// Reads the preferences kept in `data_folder`. A missing or unreadable
     /// file gives the defaults; a bad value gives that value's default.
     pub fn load(data_folder: &Path) -> Self {
@@ -326,6 +338,8 @@ impl Preferences {
             highlighting: read(&mapping, "highlighting").unwrap_or(defaults.highlighting),
             confirm_multi_line_paste: read(&mapping, "confirm_multi_line_paste")
                 .unwrap_or(defaults.confirm_multi_line_paste),
+            confirm_line_break_paste: read(&mapping, "confirm_line_break_paste")
+                .unwrap_or(defaults.confirm_line_break_paste),
             check_for_updates: read(&mapping, "check_for_updates")
                 .unwrap_or(defaults.check_for_updates),
             side_view: read(&mapping, "side_view").unwrap_or(defaults.side_view),
@@ -370,6 +384,10 @@ impl Preferences {
         put(
             "confirm_multi_line_paste",
             preferences.confirm_multi_line_paste.into(),
+        );
+        put(
+            "confirm_line_break_paste",
+            preferences.confirm_line_break_paste.into(),
         );
         put("check_for_updates", preferences.check_for_updates.into());
         put(

@@ -37,6 +37,8 @@ pub(super) const ENVIRONMENT: &str = "environment";
 pub(super) const PASTE_LINE_DELAY: &str = "paste_line_delay";
 pub(super) const TERMINAL_TYPE: &str = "terminal_type";
 pub(super) const ENCODING: &str = "encoding";
+pub(super) const BACKSPACE: &str = "backspace";
+pub(super) const DELETE_KEY: &str = "delete_key";
 pub(super) const PLATFORM: &str = "platform";
 pub(super) const SERIAL: &str = "serial";
 pub(super) const WEB_LINKS: &str = "web_links";
@@ -100,6 +102,10 @@ pub struct Settings {
     pub terminal_type: Option<TerminalType>,
     /// The character encoding of what the device sends and takes.
     pub encoding: Option<Encoding>,
+    /// What the Backspace key sends (#100).
+    pub backspace: Option<BackspaceKey>,
+    /// What the Delete key sends (#100).
+    pub delete_key: Option<DeleteKey>,
     /// The kind of device (`eos`, `srlinux`, ...), as written; any text.
     pub platform: Option<String>,
     /// Links set here, in file order; names are unique.
@@ -315,6 +321,41 @@ impl Default for TerminalType {
     }
 }
 
+choice!(
+    /// What the Backspace key sends (#100). Some devices, boot loaders and
+    /// terminal servers want `^H`.
+    BackspaceKey {
+        Delete = "delete",
+        ControlH = "control-h",
+    }
+);
+
+choice!(
+    /// What the Delete key sends (#100): the VT220 sequence `ESC [ 3 ~`, a
+    /// DEL (`0x7F`) or a `^H`.
+    DeleteKey {
+        Vt220 = "vt220",
+        Delete = "delete",
+        ControlH = "control-h",
+    }
+);
+
+// The `choice!` macro defines the enum, so the default is written out.
+#[allow(clippy::derivable_impls)]
+impl Default for BackspaceKey {
+    fn default() -> Self {
+        Self::Delete
+    }
+}
+
+// The `choice!` macro defines the enum, so the default is written out.
+#[allow(clippy::derivable_impls)]
+impl Default for DeleteKey {
+    fn default() -> Self {
+        Self::Vt220
+    }
+}
+
 choice!(Parity {
     None = "none",
     Odd = "odd",
@@ -375,6 +416,10 @@ pub struct EffectiveSettings {
     pub terminal_type: Effective<TerminalType>,
     /// UTF-8 by default.
     pub encoding: Effective<Encoding>,
+    /// DEL (`0x7F`) by default.
+    pub backspace: Effective<BackspaceKey>,
+    /// The `ESC [ 3 ~` sequence by default.
+    pub delete_key: Effective<DeleteKey>,
     pub platform: Option<Effective<String>>,
     /// Merged by name: the order a name first appears, from the root down.
     pub web_links: Vec<Effective<WebLink>>,
@@ -481,6 +526,8 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
             TerminalType::default(),
         ),
         encoding: or_default(nearest(levels, |s| s.encoding), Encoding::default()),
+        backspace: or_default(nearest(levels, |s| s.backspace), BackspaceKey::default()),
+        delete_key: or_default(nearest(levels, |s| s.delete_key), DeleteKey::default()),
         platform: nearest(levels, |s| s.platform.clone()),
         web_links,
         forwards,
@@ -534,6 +581,13 @@ pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, Str
             TerminalType::expected,
         )?,
         encoding: read_choice(document, ENCODING, Encoding::parse, Encoding::expected)?,
+        backspace: read_choice(
+            document,
+            BACKSPACE,
+            BackspaceKey::parse,
+            BackspaceKey::expected,
+        )?,
+        delete_key: read_choice(document, DELETE_KEY, DeleteKey::parse, DeleteKey::expected)?,
         // Read as host files always did: a number is its text, blank unset.
         platform: detail_text(document, PLATFORM)?,
         web_links: read_web_links(document)?,
@@ -901,6 +955,16 @@ pub(super) fn apply_settings(
         ENCODING,
         text(current.encoding.map(Encoding::as_str)),
         text(edit.encoding.map(Encoding::as_str)),
+    );
+    update(
+        BACKSPACE,
+        text(current.backspace.map(BackspaceKey::as_str)),
+        text(edit.backspace.map(BackspaceKey::as_str)),
+    );
+    update(
+        DELETE_KEY,
+        text(current.delete_key.map(DeleteKey::as_str)),
+        text(edit.delete_key.map(DeleteKey::as_str)),
     );
     update(
         TERMINAL_TYPE,

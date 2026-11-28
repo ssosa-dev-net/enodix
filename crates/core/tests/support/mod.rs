@@ -687,7 +687,10 @@ impl TestSshServer {
         }
         let config = Arc::new(config);
         let quirks = Arc::<ServerQuirks>::default();
-        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let listener = match take_closed_port(port) {
+            Some(listener) => listener,
+            None => TcpListener::bind(("127.0.0.1", port)).await.unwrap(),
+        };
         let port = listener.local_addr().unwrap().port();
         known_hosts()
             .remember("127.0.0.1", port, host_key.public_key())
@@ -1107,11 +1110,51 @@ impl Drop for HangUpServer {
     }
 }
 
-/// A loopback port nothing listens on.
+/// A loopback port nothing listens on, and that nothing else can take: a
+/// connection to it is refused for as long as the test process lives.
+///
+/// Binding port 0, reading the port and dropping the listener leaves the port
+/// free for any other test or program to bind before the connection is made,
+/// and the connection then succeeds (the flaky `jump_hosts.rs` and
+/// `update_check.rs` failures, #186). Here the socket is bound and kept, and
+/// never made to listen: the system refuses connections to it and gives its
+/// port to nobody else. Always get such a port from here.
 pub async fn closed_port() -> u16 {
-    // Bind a free port, then stop listening on it.
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    listener.local_addr().unwrap().port()
+    unlistened_port()
+}
+
+/// [`closed_port`] for a test that is not async.
+pub fn unlistened_port() -> u16 {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    socket
+        .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+        .unwrap();
+    let port = socket
+        .local_addr()
+        .unwrap()
+        .as_socket()
+        .expect("an IP address")
+        .port();
+    held_ports().lock().unwrap().insert(port, socket);
+    port
+}
+
+/// The sockets [`closed_port`] keeps, by port.
+fn held_ports() -> &'static Mutex<HashMap<u16, socket2::Socket>> {
+    static HELD: OnceLock<Mutex<HashMap<u16, socket2::Socket>>> = OnceLock::new();
+    HELD.get_or_init(Mutex::default)
+}
+
+/// The listener for a port [`closed_port`] gave, for a test in which "the
+/// device comes up on that port" later: a server started on a port
+/// (`start_on`) takes over the held socket and listens on it, so the port is
+/// never free in between. `None` for any other port.
+fn take_closed_port(port: u16) -> Option<tokio::net::TcpListener> {
+    let socket = held_ports().lock().unwrap().remove(&port)?;
+    socket.listen(1024).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    Some(tokio::net::TcpListener::from_std(std::net::TcpListener::from(socket)).unwrap())
 }
 
 /// A target that logs in as [`USERNAME`] with [`PASSWORD`] at `host:port`,
