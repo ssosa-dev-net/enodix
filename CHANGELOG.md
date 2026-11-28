@@ -5,6 +5,24 @@ in the project's tracker.
 
 ## Unreleased
 
+### Security
+
+- A serial port setting can only be a port's name: `COM3` or `\\.\COM3` on
+  Windows, a terminal device under `/dev/tty*`, `/dev/cu*`, `/dev/pts/` or
+  `/dev/serial/` on Linux and macOS. A workspace could set a network path,
+  which Windows would open (signing in to that server) when you connected,
+  or any file on Linux. Anything else is a problem of the workspace file,
+  and is refused again when a session opens, quick connect included [90].
+- Python started by the app (the interpreter check, the setup) no longer
+  runs in the system's temp folder, from which it would import a module
+  another user of the computer left there; it runs in a new folder only you
+  can write [90].
+- Moving to the new identifier never leaves a saved login, the vault or a
+  trusted host key in two places or in none: logins are copied and read
+  back before the old entries go, files are renamed rather than copied,
+  and a move cut short or failed is finished or undone at the next start
+  [185].
+
 ### Changed
 
 - The app's identifier is now `dev.enodix` (it was `dev.enodix.app`, a name
@@ -29,14 +47,6 @@ in the project's tracker.
   pull request and push to `main`, clipboard steps included, and keeps its
   log and pictures when it fails. A release needs it green
   on the tagged commit, as part of the release gate's CI check [72].
-
-### Security
-
-- Moving to the new identifier never leaves a saved login, the vault or a
-  trusted host key in two places or in none: logins are copied and read
-  back before the old entries go, files are renamed rather than copied,
-  and a move cut short or failed is finished or undone at the next start
-  [185].
 
 ### Fixed
 
