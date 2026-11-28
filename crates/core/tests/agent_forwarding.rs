@@ -16,7 +16,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use enodix_core::approvals::LoginBackupKey;
 use enodix_core::configs::ConfigStore;
 use enodix_core::credentials::Profiles;
 use enodix_core::job::{
@@ -554,12 +553,6 @@ async fn the_backup_on_login_channel_does_not_ask_for_the_agent() {
     let configs = ConfigStore::new(lab.temp.path().join("data").join("configs"));
     // Approved on this computer, so that it runs without asking (#89).
     let gate = LoginBackupGate::default();
-    gate.approvals()
-        .approve_login_backup(LoginBackupKey {
-            workspace: lab.id(),
-            host: r1.to_string(),
-        })
-        .unwrap();
     let backup = LoginBackup::plan(
         &lab.workspace,
         &profiles,
@@ -569,6 +562,9 @@ async fn the_backup_on_login_channel_does_not_ask_for_the_agent() {
         &gate,
     )
     .expect("the backup applies");
+    gate.approvals()
+        .approve_login_backup(backup.key().clone())
+        .unwrap();
     // Opened by its target, which forwards the agent (allowed explicitly).
     let target = profiles.profile_target(&r1).unwrap();
     assert!(target.agent_forwarding);

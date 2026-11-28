@@ -172,7 +172,10 @@ failed][data-version]` ("Backed up" / "Not backed up", reason in the
 - Backup on login approval (#89, `job/login.rs`, `src/approvals.rs`). The
   setting and perhaps the definition are the workspace's, so a backup
   runs without asking only when `Approvals::login_backup_approved(
-  LoginBackupKey { workspace id, host id })` and `trusts(platform)`.
+  LoginBackupKey { workspace id, host id, address, port, profile })` (all
+  the workspace's to change, so all kept, as agent forwarding keeps
+  address and port; built once at `plan`, `LoginBackup::key()`) and
+  `trusts(platform)`.
   Otherwise, in the spawned task, before anything is sent:
   `report_backup(LoginBackupOutcome::Asking { question:
   LoginBackupQuestion { name, commands (privilege, paging, show config, in

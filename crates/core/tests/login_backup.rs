@@ -134,12 +134,12 @@ impl Site {
         }
     }
 
-    /// What approves r1's backup on login.
+    /// What approves r1's backup on login: the host as planned now.
     fn key(&self) -> LoginBackupKey {
-        LoginBackupKey {
-            workspace: self.id().to_string(),
-            host: r1().to_string(),
-        }
+        self.backup(SessionLogin::Profile)
+            .expect("the backup applies")
+            .key()
+            .clone()
     }
 
     fn profiles(&self) -> Profiles<'_> {

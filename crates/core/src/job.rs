@@ -403,7 +403,8 @@ pub struct PlannedHost {
     /// The name of the platform definition that drives it.
     pub platform: String,
     /// For a job that sends the definition's commands (a snippet, a
-    /// config backup): that definition, where it comes from (built in,
+    /// config backup), or a file job whose destination is the definition's
+    /// file folder: that definition, where it comes from (built in,
     /// changed by the workspace, the workspace's own) and its digest.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform_in_use: Option<PlatformInUse>,
@@ -1164,10 +1165,15 @@ fn file_runnable(
             jump_host: jump.name.clone(),
         });
     }
-    let definition = workspace.host_platform(id).cloned();
+    let listed = workspace.host_platform_listed(id);
+    let definition = listed.map(|listed| listed.definition.clone());
     let platform = host.settings.platform.as_ref().map(|p| p.value.clone());
+    // The definition's file folder is the workspace's choice of where the
+    // file goes (#89): a host whose destination comes from it runs only as
+    // a definition from the workspace that drives it is approved.
+    let mut from_definition = None;
     let folder = if destination.trim().is_empty() {
-        definition
+        let folder = definition
             .as_ref()
             .and_then(|definition| given(&definition.file_folder))
             .map(|folder| folder.trim().to_string())
@@ -1176,7 +1182,9 @@ fn file_runnable(
                     .as_ref()
                     .map(|definition| definition.name.clone())
                     .or_else(|| platform.clone()),
-            })?
+            })?;
+        from_definition = listed.map(PlatformInUse::from);
+        folder
     } else {
         Template::parse(destination.trim())
             .fill(&host.variables())
@@ -1199,7 +1207,7 @@ fn file_runnable(
         napalm_driver: None,
         remote: Some(crate::files::join_path(&folder, name)),
         definition,
-        platform: None,
+        platform: from_definition,
     };
     Ok((work, platform.unwrap_or_default()))
 }

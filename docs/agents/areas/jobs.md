@@ -326,8 +326,20 @@ confirmedProduction, parallel?, label }` checks `ready` before and after
   source, digest }` (`platform.rs`, from `Workspace::host_platform_listed`)
   in `HostWork.platform` and `PlannedHost.platform_in_use` (camelCase
   `platformInUse`, skipped when none: script, enrich and file jobs send no
-  definition commands, so they carry none and are not gated; #166's
-  checksum command will have to set it for file jobs). `plan` stays
+  definition commands, so they carry none and are not gated; a file job
+  carries it when its destination is the definition's `file_folder`,
+  none for a typed destination, and `file.rs` `Sender::run` refuses it
+  before taking a room, as `HostRunner::run` does (`file::spawn` takes
+  `options.approvals`); #166's checksum command will have to set it for
+  every file job that runs it). `PlatformInUse.built_in` (camelCase
+  `builtIn`, skipped when none) is the shipped definition for a
+  `Changed` one, outside the digest, so `PlatformReview` can show each
+  changed value beside the built-in one (`[data-platform-field=<key>]
+  [data-platform-changed]`, `[data-platform-built-in]`), cleared ones
+  too; it writes invisible and bidi characters out (`src/lib/visible.ts`,
+  the same set as `platform::invisible`). `Approvals::approve_shown(&ws,
+  name, digest) -> Result<(), ApproveError>` (NoSuchPlatform, BuiltIn,
+  Changed, Store) is what `platform_approve` calls. `plan` stays
   store-free (as for host keys); `plan.check_platforms(&Approvals)` (the
   shell's `keep_plan`, beside `check_host_keys`) sets
   `PlannedHost.platform_warning` ("its platform definition eos is a
@@ -343,9 +355,8 @@ confirmedProduction, parallel?, label }` checks `ready` before and after
   again from the definition (a `PlatformInUse.digest` is for show) and
   counts `BuiltIn` only when the definition equals the shipped one. Shell:
   `Shell.approvals` (`Approvals::in_data_folder`, the same store as the
-  backup on login gate's), `platform_approve { name, digest }` (refuses a
-  built-in-as-shipped definition and a digest that no longer matches the
-  open workspace's: "changed since it was shown: plan again").
+  backup on login gate's), `platform_approve { name, digest }` (wiring
+  over `approve_shown`).
   Interface: `JobTab` details "Platform eos (changed by the workspace)" /
   "(the workspace's)", `[data-job-platform-warning]`, one
   `[data-job-unapproved-platform=<name>]` box per definition with

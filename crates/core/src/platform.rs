@@ -104,7 +104,11 @@ impl PlatformDefinition {
     /// as "`key`: why"; `Ok` when all of them can. A command is one line
     /// sent to the device: a line break or another control character in it
     /// would send more than it shows (from a shared workspace, commands the
-    /// user never sees, at every login with back up on login).
+    /// user never sees, at every login with back up on login). A character
+    /// that shows as nothing or turns the text around ([`invisible`]) would
+    /// make it read otherwise than it sends when the user approves it
+    /// (#89). The file folder is a path the device is given, held to the
+    /// same.
     pub fn check(&self) -> Result<(), String> {
         let mut errors = Vec::new();
         for (key, command) in [
@@ -118,6 +122,20 @@ impl PlatformDefinition {
             {
                 errors.push(format!(
                     "`{key}`: a command is one line: it cannot hold a line break or another control character"
+                ));
+            } else if command
+                .as_ref()
+                .is_some_and(|line| line.chars().any(invisible))
+            {
+                errors.push(format!(
+                    "`{key}`: a command cannot hold a character that shows as nothing or turns the text around"
+                ));
+            }
+        }
+        if let Some(folder) = &self.file_folder {
+            if folder.chars().any(|c| c.is_control() || invisible(c)) {
+                errors.push(format!(
+                    "`{FILE_FOLDER}`: a folder is one line: it cannot hold a line break, another control character, or a character that shows as nothing or turns the text around"
                 ));
             }
         }
@@ -195,14 +213,25 @@ pub struct PlatformInUse {
     pub definition: PlatformDefinition,
     pub source: PlatformSource,
     pub digest: String,
+    /// For a built-in definition the workspace changes: the built-in one,
+    /// so that the user sees what the workspace changes (a value it
+    /// clears included). Not part of the digest, which is the
+    /// definition's. `None` otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub built_in: Option<PlatformDefinition>,
 }
 
 impl From<&ListedPlatform> for PlatformInUse {
     fn from(listed: &ListedPlatform) -> Self {
+        let built_in = (listed.source == PlatformSource::Changed)
+            .then(|| built_in_platform(&listed.definition.name))
+            .flatten()
+            .map(BuiltInPlatform::definition);
         Self {
             digest: listed.definition.digest(),
             definition: listed.definition.clone(),
             source: listed.source,
+            built_in,
         }
     }
 }
@@ -391,6 +420,27 @@ fn check_pattern(pattern: &str) -> Result<(), String> {
     Regex::new(pattern)
         .map(|_| ())
         .map_err(|error| format!("the pattern {pattern:?} cannot be used: {error}"))
+}
+
+/// Whether `c` shows as nothing, or changes the direction of the text
+/// around it, where the user reads a definition: the Unicode format
+/// characters (bidi embeddings, overrides and isolates, zero-width
+/// characters, the soft hyphen, the byte order mark, tags) and the line
+/// and paragraph separators.
+pub fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
 }
 
 /// Names are the same ignoring case and surrounding blanks.

@@ -108,6 +108,14 @@ pub fn approving(plan: &JobPlan) -> Approvals {
     approvals
 }
 
+/// The default options, with [`approving`]'s approvals.
+pub fn approved(plan: &JobPlan) -> JobOptions {
+    JobOptions {
+        approvals: approving(plan),
+        ..JobOptions::default()
+    }
+}
+
 /// A password profile named `name` for `username`.
 pub fn profile(name: &str, username: &str) -> CredentialProfile {
     CredentialProfile {

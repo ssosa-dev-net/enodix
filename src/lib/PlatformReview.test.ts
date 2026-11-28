@@ -1,0 +1,70 @@
+// What the user approves is what is sent (#89): invisible and bidi
+// characters are written out, and a changed definition shows what it
+// changes, cleared values included.
+
+import { flushSync, mount, unmount } from "svelte";
+import { afterEach, expect, test } from "vitest";
+import PlatformReview from "./PlatformReview.svelte";
+import { visible } from "./visible";
+import type { PlatformDefinition } from "./workspace";
+
+let component: ReturnType<typeof mount> | null = null;
+
+afterEach(() => {
+  if (component) unmount(component);
+  component = null;
+  document.body.innerHTML = "";
+});
+
+test("invisible and bidi characters are written out, other text is kept", () => {
+  expect(visible("en\u200Bable")).toBe("en\\u{200B}able");
+  expect(visible("terminal length 0\u202E")).toBe("terminal length 0\\u{202E}");
+  expect(visible("show run\u2028reload")).toBe("show run\\u{2028}reload");
+  expect(visible("tag\u{E0041}")).toBe("tag\\u{E0041}");
+  expect(visible("Größe  flash:")).toBe("Größe  flash:");
+});
+
+const EOS: PlatformDefinition = {
+  name: "eos",
+  otherNames: ["arista_eos"],
+  prompt: "[>#]",
+  disablePaging: "terminal length 0",
+  privilegeCommand: "enable",
+  privilegePrompt: "(?i)password:",
+  showConfig: "show running-config",
+  ignoredLines: "^!",
+  fileFolder: "/mnt/flash",
+};
+
+test("a changed definition says what it changes from the built-in one", () => {
+  const target = document.body.appendChild(document.createElement("div"));
+  component = mount(PlatformReview, {
+    target,
+    props: {
+      platform: {
+        definition: {
+          ...EOS,
+          privilegeCommand: null,
+          showConfig: "show run\u200B",
+        },
+        source: "changed",
+        digest: "00".repeat(32),
+        builtIn: EOS,
+      },
+    },
+  });
+  flushSync();
+  const field = (key: string) =>
+    target.querySelector<HTMLElement>(`[data-platform-field=${key}]`)!;
+  // Cleared: still listed, with the built-in value.
+  expect(field("privilegeCommand").dataset.platformChanged).toBe("true");
+  expect(field("privilegeCommand").textContent).toContain("cleared");
+  expect(field("privilegeCommand").textContent).toContain("enable");
+  expect(field("showConfig").textContent).toContain("show run\\u{200B}");
+  expect(field("showConfig").textContent).toContain("show running-config");
+  // Unchanged values say nothing more.
+  expect(field("disablePaging").dataset.platformChanged).toBe("false");
+  expect(field("disablePaging").querySelector("[data-platform-built-in]")).toBe(
+    null,
+  );
+});

@@ -127,11 +127,13 @@ fn ids(plan: &JobPlan) -> Vec<&str> {
     plan.hosts.iter().map(|host| host.id.as_str()).collect()
 }
 
-/// The options a run gets by default: the plan's own parallel number.
+/// The options a run gets by default: the plan's own parallel number, the
+/// tests' own definitions (whose file folders they send to) approved as in
+/// pre-flight (#89).
 fn options(plan: &JobPlan) -> JobOptions {
     JobOptions {
         parallel: plan.default_parallel,
-        ..JobOptions::default()
+        ..support::jobs::approved(plan)
     }
 }
 
@@ -729,7 +731,7 @@ async fn cancel_stops_the_run_removes_the_partial_file_and_marks_hosts_not_start
     first.sftp_quirks().hold_from(1024 * 1024);
     let options = JobOptions {
         parallel: 1,
-        ..JobOptions::default()
+        ..support::jobs::approved(&planned)
     };
     let mut job = job::start(&support::manager(), planned, options).unwrap();
     let mut events = Vec::new();

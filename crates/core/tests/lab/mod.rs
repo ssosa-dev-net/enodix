@@ -30,7 +30,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use enodix_core::approvals::LoginBackupKey;
 use enodix_core::configs::{ConfigStore, SaveOutcome};
 use enodix_core::credentials::{
     CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
@@ -1444,13 +1443,6 @@ async fn second_channel(run: &LabRun, device: &Device) -> Result<String, String>
     // Approved on this computer, as the user would at the first login
     // (#89), with the definition if it is the lab workspace's.
     let gate = LoginBackupGate::default();
-    let workspace_id = run.workspace.id().ok_or("the lab workspace has no id")?;
-    gate.approvals()
-        .approve_login_backup(LoginBackupKey {
-            workspace: workspace_id.to_string(),
-            host: id.to_string(),
-        })
-        .map_err(|error| error.to_string())?;
     if let Some(listed) = run.workspace.host_platform_listed(&id) {
         gate.approvals()
             .approve_platform(&listed.definition)
@@ -1466,6 +1458,9 @@ async fn second_channel(run: &LabRun, device: &Device) -> Result<String, String>
     )
     .ok_or("no backup on login applies to the device")?
     .with_command_timeout(run.timeout());
+    gate.approvals()
+        .approve_login_backup(backup.key().clone())
+        .map_err(|error| error.to_string())?;
     let options = OpenOptions {
         log: None,
         when_connected: Some(Arc::new(backup)),

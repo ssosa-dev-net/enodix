@@ -531,12 +531,22 @@ own interpreter installs nothing.
   definition the workspace adds or changes is used for neither until you
   have read and approved it on this computer: a job's pre-flight shows it
   and the job refuses its hosts without connecting to them, and a backup on
-  login asks first. Its **Back up on login** setting only asks too: the
-  first backup of a host on this computer names the lines it would send
-  and sends nothing until you say so. These approvals are kept in the
+  login asks first; so does a file job that would put the file in the
+  definition's file folder. Its **Back up on login** setting only asks too:
+  the first backup of a host on this computer names the lines it would send
+  and sends nothing until you say so, and asks again if the host's address,
+  port or credential profile changes. What it does not gate, because you
+  see it happen: a snippet with steps waits on the definition's prompt
+  pattern in the session you are watching, after its preview, and the
+  Files tab starts in the definition's file folder (SFTP lists it; over SCP
+  it is the path the form offers you). These approvals are kept in the
   app's data folder (`approvals.json`), never in the workspace; a
   definition's covers it exactly as you read it, by a digest of every
-  command, pattern and name, so a changed definition asks again. What a
+  command, pattern and name, so a changed definition asks again. A
+  command or file folder holding a character that shows as nothing or
+  turns the text around is refused, and what is shown for approval
+  writes such characters out. The app has no list of approvals yet: to
+  take them back, delete `approvals.json` or an entry in it. What a
   workspace can still cause: the snippets you choose to run send what
   they say, and a built-in definition's commands are sent to a host whose
   backup on login you approved. Its hosts' addresses decide where your

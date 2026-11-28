@@ -332,6 +332,7 @@ pub fn start(
             overwrite,
             options.parallel,
             manager.known_hosts(),
+            options.approvals.clone(),
             events_tx,
             cancel,
         );

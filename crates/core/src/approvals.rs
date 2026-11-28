@@ -35,9 +35,27 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 
 use crate::platform::{PlatformDefinition, PlatformInUse, PlatformSource};
+use crate::workspace::Workspace;
 
 /// The approvals file's name inside the data folder.
 pub const FILE_NAME: &str = "approvals.json";
+
+/// Why [`Approvals::approve_shown`] approved nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum ApproveError {
+    /// The workspace has no definition of that name.
+    #[error("there is no platform {0}")]
+    NoSuchPlatform(String),
+    /// The definition is built in, as shipped: it needs no approval.
+    #[error("the platform {0} is built in and needs no approval")]
+    BuiltIn(String),
+    /// The definition is no longer the one shown (a live reload since).
+    #[error("the platform {0} has changed since it was shown: plan again to read it as it is now")]
+    Changed(String),
+    /// The approvals file could not be written (or read, to add to it).
+    #[error("the approval could not be kept: {0}")]
+    Store(#[from] io::Error),
+}
 
 /// A platform definition the user approved: its digest, and its name then
 /// (for the user reading the file).
@@ -48,14 +66,22 @@ pub struct ApprovedPlatform {
 }
 
 /// What an approval of a backup on login covers: this host of this
-/// workspace. Another host, a moved host (its id changes) or the same
-/// files opened as another workspace ask again.
+/// workspace, at this address and port, logging in with this profile (whose
+/// enable secret the backup may type). The workspace writes all of them, so
+/// all of them are kept: another host, a moved host (its id changes), a
+/// changed address, port or profile, or the same files opened as another
+/// workspace ask again, as for agent forwarding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoginBackupKey {
     /// The workspace's id (`_workspace.yaml`).
     pub workspace: String,
     /// The host's id in that workspace.
     pub host: String,
+    /// The address and port the host is reached at.
+    pub address: String,
+    pub port: u16,
+    /// The credential profile that applies to it, if any.
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -167,6 +193,31 @@ impl Approvals {
                 });
             }
         })
+    }
+
+    /// Approves the definition called `name` (ignoring case) of
+    /// `workspace`, as the user was shown it: refused unless its digest is
+    /// still `digest` (the workspace was not reloaded with another one
+    /// meanwhile) and it comes from the workspace.
+    pub fn approve_shown(
+        &self,
+        workspace: &Workspace,
+        name: &str,
+        digest: &str,
+    ) -> Result<(), ApproveError> {
+        let listed = workspace
+            .platforms()
+            .iter()
+            .find(|listed| listed.definition.is_named(name))
+            .ok_or_else(|| ApproveError::NoSuchPlatform(name.trim().to_string()))?;
+        let named = listed.definition.name.clone();
+        if !listed.source.from_workspace() {
+            return Err(ApproveError::BuiltIn(named));
+        }
+        if listed.definition.digest() != digest {
+            return Err(ApproveError::Changed(named));
+        }
+        Ok(self.approve_platform(&listed.definition)?)
     }
 
     /// The definitions approved, in the order they were.

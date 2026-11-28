@@ -387,6 +387,9 @@ privilege_command, privilege_prompt, show_config, ignored_lines,
 file_folder }`
   (camelCase over IPC; patterns = `prompt`, `privilege_prompt`,
   `ignored_lines`, `regex` syntax; `check()` names each bad one).
+  `check()` since #89 also refuses `platform::invisible` characters
+  (format characters, U+2028/U+2029) in the three commands, and control
+  or invisible ones in `file_folder`.
   `PlatformDefinition::digest()` (#89): SHA-256 hex over each set field
   as length-prefixed (key, value) pairs in a fixed order (other names one
   pair each); an unset field adds nothing, so a new optional field leaves

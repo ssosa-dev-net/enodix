@@ -4,6 +4,7 @@
   // commands where the user does not see them. Nothing is sent until the
   // user answers here; the terminal stays usable meanwhile.
   import PlatformReview from "./PlatformReview.svelte";
+  import { visible } from "./visible";
   import type { LoginBackupDecision, LoginBackupQuestion } from "./session";
 
   interface Props {
@@ -21,10 +22,12 @@
   data-login-backup-question
 >
   <p>
-    The workspace asks to back up <strong>{question.name}</strong> at each
-    login. The app would send, on a second channel you do not see:
+    The workspace asks to back up <strong>{visible(question.name)}</strong> at
+    each login. The app would send, on a second channel you do not see:
     {#each question.commands as command, index (index)}
-      {index > 0 ? ", " : ""}<code data-login-backup-command>{command}</code>
+      {index > 0 ? ", " : ""}<code data-login-backup-command
+        >{visible(command)}</code
+      >
     {/each}{#if question.enableSecretOf}
       , and type the enable secret of <strong>{question.enableSecretOf}</strong>
       when the device asks for it{/if}.
@@ -73,6 +76,7 @@
 
   code {
     font-family: var(--font-mono);
+    white-space: pre-wrap;
   }
 
   .actions {

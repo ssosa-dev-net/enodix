@@ -16,7 +16,12 @@ in the project's tracker.
   the workspace's, shows an unapproved one with every command and pattern,
   and the run refuses its hosts without connecting to them. The first
   backup on login of a host asks, naming the lines it would send, and the
-  header says **Backing up** while it runs [89].
+  header says **Backing up** while it runs. A file job that puts the file
+  in a definition's file folder needs the same approval. A command or file
+  folder holding a character that shows as nothing or turns the text
+  around is refused. After updating, you are asked once per host with
+  backup on login (again if its address, port or profile changes) and once
+  per definition of the workspace that a job uses [89].
 
 ### Changed
 

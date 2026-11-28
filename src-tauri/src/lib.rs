@@ -3237,30 +3237,12 @@ fn session_decide_login_backup(
 /// longer `digest` (it changed since), or it is built in as shipped (#89).
 #[tauri::command]
 fn platform_approve(shell: State<'_, Shell>, name: String, digest: String) -> Result<(), String> {
-    let definition = {
-        let guard = shell.workspace();
-        let workspace = guard.as_ref().ok_or("no workspace is open")?;
-        let listed = workspace
-            .platforms()
-            .iter()
-            .find(|listed| listed.definition.is_named(&name))
-            .ok_or_else(|| format!("there is no platform {name}"))?;
-        if !listed.source.from_workspace() {
-            return Err(format!(
-                "the platform {name} is built in and needs no approval"
-            ));
-        }
-        if listed.definition.digest() != digest {
-            return Err(format!(
-                "the platform {name} has changed since it was shown: plan again to read it as it is now"
-            ));
-        }
-        listed.definition.clone()
-    };
+    let guard = shell.workspace();
+    let workspace = guard.as_ref().ok_or("no workspace is open")?;
     shell
         .approvals
-        .approve_platform(&definition)
-        .map_err(|error| format!("the approval could not be kept: {error}"))
+        .approve_shown(workspace, &name, &digest)
+        .map_err(|error| error.to_string())
 }
 
 /// Decides whether to trust the host key the session asked about last.

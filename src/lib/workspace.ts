@@ -349,6 +349,8 @@ export interface PlatformInUse {
   definition: PlatformDefinition;
   source: "builtIn" | "changed" | "workspace";
   digest: string;
+  /** For a built-in definition the workspace changes: the built-in one. */
+  builtIn?: PlatformDefinition;
 }
 
 /**

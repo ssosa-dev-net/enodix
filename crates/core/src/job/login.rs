@@ -185,6 +185,8 @@ pub struct LoginBackup {
     command_timeout: Duration,
     /// The definition that drives it.
     platform: PlatformInUse,
+    /// What its approval covers.
+    key: LoginBackupKey,
     gate: LoginBackupGate,
 }
 
@@ -241,6 +243,13 @@ impl LoginBackup {
                 .filter(|target| target.jump_hosts.iter().all(|j| j.auth != SshAuth::Prompt)),
             SessionLogin::Typed => None,
         };
+        let key = LoginBackupKey {
+            workspace: workspace_id.clone(),
+            host: id.to_string(),
+            address: host.host.address.clone(),
+            port: host.settings.port.as_ref().map_or(22, |port| port.value),
+            profile: profile.clone(),
+        };
         let work = HostWork {
             target,
             profile,
@@ -277,6 +286,7 @@ impl LoginBackup {
             store,
             workspace: workspace_id,
             command_timeout: DEFAULT_COMMAND_TIMEOUT,
+            key,
             platform,
             gate: gate.clone(),
         })
@@ -297,18 +307,16 @@ impl LoginBackup {
         &self.host.id
     }
 
-    /// What an approval of it covers.
-    fn key(&self) -> LoginBackupKey {
-        LoginBackupKey {
-            workspace: self.workspace.clone(),
-            host: self.host.id.to_string(),
-        }
+    /// What an approval of it covers: the host, where it is reached and
+    /// the profile that applies, as planned.
+    pub fn key(&self) -> &LoginBackupKey {
+        &self.key
     }
 
     /// Whether it may run without asking, as the approvals are now.
     fn approved(&self) -> bool {
         let approvals = self.gate.approvals();
-        approvals.login_backup_approved(&self.key()) && approvals.trusts(&self.platform)
+        approvals.login_backup_approved(&self.key) && approvals.trusts(&self.platform)
     }
 
     /// What it asks before running.
@@ -372,7 +380,7 @@ impl LoginBackup {
         if self.platform.source.from_workspace() {
             let _ = approvals.approve_platform(&self.platform.definition);
         }
-        let _ = approvals.approve_login_backup(self.key());
+        let _ = approvals.approve_login_backup(self.key.clone());
     }
 }
 
