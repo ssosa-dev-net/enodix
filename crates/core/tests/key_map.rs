@@ -6,6 +6,7 @@ use std::fs;
 
 use enodix_core::keys::KeyMap;
 use enodix_core::layout::InputOrigin;
+use enodix_core::session::{SessionId, SessionRecord, SessionRecords};
 use enodix_core::workspace::{
     BackspaceKey, DeleteKey, Effective, HostId, Origin, Settings, Workspace,
 };
@@ -174,5 +175,115 @@ fn only_a_lone_typed_key_is_rewritten() {
     assert_eq!(
         old.translate(InputOrigin::Typed, b"\x1b[3;5~").as_ref(),
         b"\x1b[3;5~"
+    );
+}
+
+fn record_of(workspace: &Workspace, id: &str) -> SessionRecord {
+    SessionRecord {
+        keys: keys_of(workspace, id),
+        ..SessionRecord::new(id, id)
+    }
+}
+
+/// Typed in a tab of the multi-send group, a key goes to every member: each
+/// one gets what its own host wants.
+#[test]
+fn each_target_of_typed_input_gets_what_its_own_host_wants() {
+    let (_temp, workspace) = workspace();
+    let records = SessionRecords::new();
+    let (old, plain, none) = (SessionId(1), SessionId(2), SessionId(3));
+    records.record(old, record_of(&workspace, "Old/sw1.yaml"));
+    records.record(plain, record_of(&workspace, "new.yaml"));
+    // A session with no record (a quick connection) sends the default.
+
+    let routes = records.route_input(&[old, plain, none], InputOrigin::Typed, b"\x7f");
+    assert_eq!(
+        routes,
+        vec![
+            (vec![old], b"\x08".to_vec()),
+            (vec![plain, none], b"\x7f".to_vec())
+        ]
+    );
+
+    // The same bytes together: one write for them all.
+    let routes = records.route_input(&[plain, none], InputOrigin::Typed, b"\x7f");
+    assert_eq!(routes, vec![(vec![plain, none], b"\x7f".to_vec())]);
+}
+
+#[test]
+fn input_that_is_not_a_typed_key_goes_to_every_target_as_it_is() {
+    let (_temp, workspace) = workspace();
+    let records = SessionRecords::new();
+    let (old, plain) = (SessionId(1), SessionId(2));
+    records.record(old, record_of(&workspace, "Old/sw1.yaml"));
+    records.record(plain, record_of(&workspace, "new.yaml"));
+
+    for (origin, data) in [
+        (InputOrigin::Pasted, &b"\x7f"[..]),
+        (InputOrigin::Pasted, b"\x1b[3~"),
+        (InputOrigin::GroupPaste, b"\x7f"),
+        (InputOrigin::Reply, b"\x7f"),
+        (InputOrigin::Mouse, b"\x7f"),
+        (InputOrigin::Typed, b"ls\r"),
+    ] {
+        assert_eq!(
+            records.route_input(&[old, plain], origin, data),
+            vec![(vec![old, plain], data.to_vec())],
+            "{origin:?} {data:?}"
+        );
+    }
+    assert!(records
+        .route_input(&[], InputOrigin::Typed, b"\x7f")
+        .is_empty());
+}
+
+/// A session that connects again has the keys its host has now.
+#[test]
+fn a_reconnected_session_takes_the_keys_its_host_has_now() {
+    let (_temp, mut workspace) = workspace();
+    let records = SessionRecords::new();
+    let session = SessionId(1);
+    let record = SessionRecord::for_host(
+        &workspace,
+        &HostId::new("new.yaml"),
+        enodix_core::session::Transport::Ssh,
+        "new",
+        "new",
+    )
+    .unwrap();
+    assert_eq!(record.keys, KeyMap::default());
+    records.record(session, record);
+
+    let mut host = workspace.host(&HostId::new("new.yaml")).unwrap().clone();
+    host.settings.backspace = Some(BackspaceKey::ControlH);
+    workspace.write_host(&host).unwrap();
+    // Until it connects again, it keeps what it opened with.
+    assert_eq!(
+        records.route_input(&[session], InputOrigin::Typed, b"\x7f"),
+        vec![(vec![session], b"\x7f".to_vec())]
+    );
+    records.reconnected(session, &workspace);
+    assert_eq!(
+        records.route_input(&[session], InputOrigin::Typed, b"\x7f"),
+        vec![(vec![session], b"\x08".to_vec())]
+    );
+
+    // A host no longer in the workspace keeps the keys it had.
+    records.record(
+        SessionId(2),
+        SessionRecord::for_host(
+            &workspace,
+            &HostId::new("Old/sw1.yaml"),
+            enodix_core::session::Transport::Ssh,
+            "sw1",
+            "sw1",
+        )
+        .unwrap(),
+    );
+    workspace.delete_host(&HostId::new("Old/sw1.yaml")).unwrap();
+    records.reconnected(SessionId(2), &workspace);
+    assert_eq!(
+        records.route_input(&[SessionId(2)], InputOrigin::Typed, b"\x7f"),
+        vec![(vec![SessionId(2)], b"\x08".to_vec())]
     );
 }

@@ -35,11 +35,17 @@ impl KeyMap {
         }
     }
 
+    /// Whether `input` of `origin` is a key that may be rewritten: a typed
+    /// lone Backspace or Delete.
+    pub fn is_key(origin: InputOrigin, input: &[u8]) -> bool {
+        origin == InputOrigin::Typed && (input == TERMINAL_BACKSPACE || input == TERMINAL_DELETE)
+    }
+
     /// `input` typed in the terminal, as it goes to the device: a lone
     /// Backspace or Delete key changed to what the host wants, anything
     /// else (and anything not typed) as it is.
     pub fn translate<'a>(&self, origin: InputOrigin, input: &'a [u8]) -> Cow<'a, [u8]> {
-        if origin != InputOrigin::Typed {
+        if !Self::is_key(origin, input) {
             return Cow::Borrowed(input);
         }
         let sends: &[u8] = if input == TERMINAL_BACKSPACE {

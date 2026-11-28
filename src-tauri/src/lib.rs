@@ -2772,6 +2772,7 @@ async fn session_reconnect(
     shell: State<'_, Shell>,
     configs: State<'_, Configs>,
     relays: State<'_, SessionRelays>,
+    records: State<'_, SessionRecords>,
     id: u64,
     size: Size,
     on_output: Channel<InvokeResponseBody>,
@@ -2803,6 +2804,10 @@ async fn session_reconnect(
                 }
                 Ok(Reconnection::AsMade { note }) => Some((None, note)),
                 Ok(Reconnection::Again(host)) => {
+                    // Its Backspace and Delete keys are the host's now (#100).
+                    if let Some(workspace) = guard.as_ref() {
+                        records.reconnected(session, workspace);
+                    }
                     let options = open
                         .as_ref()
                         .map(|profiles| host_options(&shell, &configs, profiles, &host))
@@ -3219,7 +3224,6 @@ fn session_decide_host_key(
 #[allow(clippy::too_many_arguments)]
 fn session_input(
     manager: State<'_, SessionManager>,
-    shell: State<'_, Shell>,
     tabs: State<'_, Tabs>,
     runs: State<'_, StepRuns>,
     records: State<'_, SessionRecords>,
@@ -3233,20 +3237,8 @@ fn session_input(
     // then does not get it (#23).
     let targets = runs.user_input_of(targets, origin, paste);
     // Backspace and Delete send what each target's host wants (#100).
-    let keys: Vec<_> = {
-        let workspace = shell.workspace();
-        targets
-            .iter()
-            .map(|&target| records.keys(target, workspace.as_ref()))
-            .collect()
-    };
-    let sends = |key_map: &enodix_core::keys::KeyMap| key_map.translate(origin, &data).into_owned();
-    if keys.iter().all(|map| sends(map) == data) {
+    for (targets, data) in records.route_input(&targets, origin, &data) {
         manager.write_to_each(&targets, &data);
-    } else {
-        for (target, map) in targets.iter().zip(&keys) {
-            manager.write_to_each(&[*target], &sends(map));
-        }
     }
 }
 

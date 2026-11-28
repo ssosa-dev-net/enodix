@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use super::{SessionId, Transport};
 use crate::keys::KeyMap;
+use crate::layout::InputOrigin;
 use crate::paste::PasteSafety;
 use crate::workspace::{HostId, HostMove, Role, Workspace};
 
@@ -132,15 +133,6 @@ impl SessionRecord {
             .and_then(|host| workspace.resolve_host(host))
             .map_or(self.safety, |resolved| resolved.paste_safety())
     }
-
-    /// What the session's Backspace and Delete keys send: the host's
-    /// settings as `workspace` has them now, as [`Self::safety_in`] does,
-    /// otherwise what it opened with.
-    pub fn keys_in(&self, workspace: &Workspace) -> KeyMap {
-        self.host_in(workspace)
-            .and_then(|host| workspace.resolve_host(host))
-            .map_or(self.keys, |resolved| KeyMap::of(&resolved.settings))
-    }
 }
 
 /// Every session's record, by session id, until it is forgotten.
@@ -186,13 +178,53 @@ impl SessionRecords {
         workspace.map_or(record.safety, |workspace| record.safety_in(workspace))
     }
 
-    /// What `session`'s Backspace and Delete keys send (#100): default for a
-    /// session without a record.
-    pub fn keys(&self, session: SessionId, workspace: Option<&Workspace>) -> KeyMap {
-        let Some(record) = self.get(session) else {
-            return KeyMap::default();
+    /// `session` connects again (a reconnect by hand, Enter on a closed
+    /// tab, or the automatic tries): its keys are what its host sets in
+    /// `workspace` now (#100), as its target is worked out again. A host no
+    /// longer there, or a session of another workspace, keeps its own.
+    pub fn reconnected(&self, session: SessionId, workspace: &Workspace) {
+        let mut records = self.lock();
+        let Some(record) = records.get_mut(&session) else {
+            return;
         };
-        workspace.map_or(record.keys, |workspace| record.keys_in(workspace))
+        if let Some(resolved) = record
+            .host_in(workspace)
+            .and_then(|host| workspace.resolve_host(host))
+        {
+            record.keys = KeyMap::of(&resolved.settings);
+        }
+    }
+
+    /// What `targets` get of `data`, input from the terminal of `origin`
+    /// (#100): the targets that get the same bytes together, in their
+    /// order of first appearance. Each session's Backspace and Delete keys
+    /// are what its host set when it opened (a running session keeps its
+    /// own, as with the terminal type), so this never waits on the
+    /// workspace: typing must not. Only a typed lone Backspace or Delete is
+    /// looked up at all.
+    pub fn route_input(
+        &self,
+        targets: &[SessionId],
+        origin: InputOrigin,
+        data: &[u8],
+    ) -> Vec<(Vec<SessionId>, Vec<u8>)> {
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        if !KeyMap::is_key(origin, data) {
+            return vec![(targets.to_vec(), data.to_vec())];
+        }
+        let records = self.lock();
+        let mut routes: Vec<(Vec<SessionId>, Vec<u8>)> = Vec::new();
+        for &target in targets {
+            let keys = records.get(&target).map(|r| r.keys).unwrap_or_default();
+            let sends = keys.translate(origin, data).into_owned();
+            match routes.iter_mut().find(|(_, bytes)| *bytes == sends) {
+                Some((ids, _)) => ids.push(target),
+                None => routes.push((vec![target], sends)),
+            }
+        }
+        routes
     }
 
     /// The hosts of `moves` in the workspace at `root` have new ids: the

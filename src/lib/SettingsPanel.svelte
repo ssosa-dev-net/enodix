@@ -347,7 +347,7 @@
       effective: (e) => e.backspace,
       note:
         "Some devices, boot loaders and terminal servers want ^H, and show " +
-        "^? on the line otherwise. Applies to the next key you type.",
+        "^? on the line otherwise. Applies to the next connection.",
     },
     {
       key: "delete_key",
@@ -366,7 +366,7 @@
         delete_key: (v || null) as Settings["delete_key"],
       }),
       effective: (e) => e.delete_key,
-      note: "What the Delete key sends. Applies to the next key you type.",
+      note: "What the Delete key sends. Applies to the next connection.",
     },
     {
       key: "terminal_type",

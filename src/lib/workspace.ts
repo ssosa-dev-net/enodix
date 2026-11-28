@@ -16,11 +16,11 @@ export interface CustomField {
 export type Protocol = "ssh" | "telnet" | "serial";
 export type Environment = "production" | "staging" | "lab";
 
-/** How a device's bytes stand for characters. */
 /** What the Backspace key sends (#100). */
 export type BackspaceKey = "delete" | "control-h";
 /** What the Delete key sends (#100). */
 export type DeleteKey = "vt220" | "delete" | "control-h";
+/** How a device's bytes stand for characters. */
 export type Encoding = "utf-8" | "iso-8859-1" | "windows-1252" | "cp437";
 
 /** The terminal type a session announces (`TERM`). */

@@ -272,13 +272,83 @@ fn backspace_and_delete_send_what_the_host_wants_and_only_when_typed() {
     session.connected();
     session.output_showing(&String::from_utf8_lossy(PROMPT));
 
-    // The scripted shell echoes what it receives.
-    session.send(b"a\x7f", "pasted");
-    session.output_showing("a\x7f");
+    // The scripted shell echoes what it receives. Only a typed key changes:
+    // the same bytes pasted, or sent as the terminal's reply, do not.
+    session.send(b"\x7f", "pasted");
+    session.send(b"\x7f", "reply");
+    session.send(b"|", "typed");
+    session.output_showing("\x7f\x7f|");
+    // Typing goes through while the workspace is locked (an import or a
+    // save holds it): it does not wait for it.
+    app.while_workspace_is_locked(|| {
+        session.send(b"\x7f", "typed");
+        session.send(b"\x1b[3~", "typed");
+    });
+    session.output_showing("|\x08\x7f");
+    app.workspace_answers();
+    session.close();
+}
+
+#[test]
+fn a_reconnect_by_hand_or_after_a_drop_takes_the_keys_the_host_has_now() {
+    let server = block_on(TestSshServer::start());
+    let file = |extra: &str| {
+        format!(
+            "address: 127.0.0.1\nport: {}\ncredential_profile: lab\nauto_reconnect: true\n{extra}",
+            server.port()
+        )
+    };
+    let (_temp, root) = workspace(&[("r1.yaml", file(""))]);
+    let app = TestApp::start();
+    open(&app, &root);
+    app.call(
+        "profile_save",
+        json!({
+            "previous": null,
+            "draft": {
+                "name": "lab",
+                "username": USERNAME,
+                "auth": { "kind": "password", "password": PASSWORD },
+            },
+        }),
+    );
+    let mut session = app.open_session(json!({ "kind": "host", "id": host("r1.yaml") }));
+    session.host_key_question();
+    app.call(
+        "session_decide_host_key",
+        json!({ "id": session.id, "decision": "trustAndRemember" }),
+    );
+    session.connected();
+    session.output_showing(&String::from_utf8_lossy(PROMPT));
     session.send(b"\x7f", "typed");
-    session.output_showing("a\x7f\x08");
-    session.send(b"\x1b[3~", "typed");
-    session.output_showing("a\x7f\x08\x7f");
+    session.output_showing("\x7f");
+    // The scripted shell keeps the byte in its line: end that line.
+    session.send(b"\r", "typed");
+
+    // The host is edited, and the session closes as the device ends it:
+    // reconnecting by hand sends the new key.
+    fs::write(root.join("r1.yaml"), file("backspace: control-h\n")).unwrap();
+    open(&app, &root);
+    session.send(b"exit\r", "typed");
+    session.closed();
+    session.reconnect().expect("the host reconnects");
+    session.connected();
+    session.output_showing(&String::from_utf8_lossy(PROMPT));
+    session.send(b"\x7f", "typed");
+    session.output_showing("\x08");
+    session.send(b"\r", "typed");
+
+    // Edited back, the connection is lost and the automatic try (the
+    // interface calls the same command) takes the default again.
+    fs::write(root.join("r1.yaml"), file("")).unwrap();
+    open(&app, &root);
+    session.send(b"drop\r", "typed");
+    session.closed();
+    session.reconnect().expect("the host reconnects");
+    session.connected();
+    session.output_showing(&String::from_utf8_lossy(PROMPT));
+    session.send(b"\x7f", "typed");
+    session.output_showing("\x7f");
     app.workspace_answers();
     session.close();
 }
