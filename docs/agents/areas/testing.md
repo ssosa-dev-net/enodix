@@ -169,7 +169,16 @@ The core's integration tests and their support, the interface tests, the contain
   silence or `max_delay`, so a test that needs a burst in one notification
   (`workspace_watch.rs`) sets `quiet` far above what writing the files can
   take on a loaded runner (4 s) and `max_delay` above that; the split at
-  `max_delay` is by design, not a fault of the core.
+  `max_delay` is by design, not a fault of the core. A test asserting "no
+  second notification" waits longer than the `quiet` it set
+  (`assert_no_change_within(quiet + SETTLE)`): a second batch cannot be
+  reported sooner than `quiet` after its first event, so a shorter wait
+  proves nothing. Checked by mutation (#186): the watcher sending its own
+  batch again after reporting it fails `a_burst_of_changes_is_reported_once`.
+  A server started with `start_on(port)` on a port `closed_port()` gave takes
+  over the held socket and listens on it, so the port is never free between.
+  A held port is not exclusive against a Windows socket that sets
+  `SO_REUSEADDR`; nothing in the tests does.
 - `tests/` — integration tests through the public API only.
   `output_flow.rs` covers batching and flow control;
   `session_handover.rs` handing a session from one consumer to another

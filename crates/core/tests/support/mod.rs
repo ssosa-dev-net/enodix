@@ -687,8 +687,10 @@ impl TestSshServer {
         }
         let config = Arc::new(config);
         let quirks = Arc::<ServerQuirks>::default();
-        release_closed_port(port);
-        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let listener = match take_closed_port(port) {
+            Some(listener) => listener,
+            None => TcpListener::bind(("127.0.0.1", port)).await.unwrap(),
+        };
         let port = listener.local_addr().unwrap().port();
         known_hosts()
             .remember("127.0.0.1", port, host_key.public_key())
@@ -1144,11 +1146,15 @@ fn held_ports() -> &'static Mutex<HashMap<u16, socket2::Socket>> {
     HELD.get_or_init(Mutex::default)
 }
 
-/// Lets go of a port [`closed_port`] gave, for a test in which "the device
-/// comes up on that port" later: a server started on a port (`start_on`)
-/// calls this first.
-fn release_closed_port(port: u16) {
-    held_ports().lock().unwrap().remove(&port);
+/// The listener for a port [`closed_port`] gave, for a test in which "the
+/// device comes up on that port" later: a server started on a port
+/// (`start_on`) takes over the held socket and listens on it, so the port is
+/// never free in between. `None` for any other port.
+fn take_closed_port(port: u16) -> Option<tokio::net::TcpListener> {
+    let socket = held_ports().lock().unwrap().remove(&port)?;
+    socket.listen(1024).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    Some(tokio::net::TcpListener::from_std(std::net::TcpListener::from(socket)).unwrap())
 }
 
 /// A target that logs in as [`USERNAME`] with [`PASSWORD`] at `host:port`,

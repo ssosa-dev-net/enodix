@@ -97,7 +97,14 @@ impl Watched {
 
     /// Fails if a notification arrives within [`SETTLE`].
     fn assert_no_change(&self) {
-        match self.changes.recv_timeout(SETTLE) {
+        self.assert_no_change_within(SETTLE);
+    }
+
+    /// Fails if a notification arrives within `within`. A test asserting "no
+    /// second notification" must wait longer than the watcher's own `quiet`:
+    /// a second batch cannot be reported sooner after its first event.
+    fn assert_no_change_within(&self, within: Duration) {
+        match self.changes.recv_timeout(within) {
             Err(RecvTimeoutError::Timeout) => {}
             other => panic!("unexpected notification: {other:?}"),
         }
@@ -233,7 +240,8 @@ fn a_burst_of_changes_is_reported_once() {
 
     let change = w.next_change_within(quiet + REPORTED_WITHIN);
     w.reload_with(change, &["Pulled/host-0.yaml", "Core/host-199.yaml"]);
-    w.assert_no_change();
+    // Silence for longer than a second batch would need to be reported.
+    w.assert_no_change_within(quiet + SETTLE);
     assert_eq!(w.workspace.folder("Pulled").unwrap().hosts.len(), 100);
     assert!(w.has_host("Core/host-1.yaml"));
     assert!(!w.has_host("Access/sw1.yaml"));

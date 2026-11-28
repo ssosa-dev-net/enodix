@@ -450,10 +450,13 @@ async fn an_unreachable_server_is_reported() {
     let source = UpdateSource::new(&format!("http://127.0.0.1:{port}/latest.json")).unwrap();
     let checker = UpdateChecker::new(Some(source), "0.1.0", InstallKind::Installed).unwrap();
 
-    assert!(matches!(
-        checker.check_now().await,
-        UpdateStatus::Failed { .. }
-    ));
+    match checker.check_now().await {
+        UpdateStatus::Failed { reason } => assert!(
+            reason.contains("could not be reached"),
+            "failed for another reason: {reason}"
+        ),
+        other => panic!("not reported as failed: {other:?}"),
+    }
 }
 
 #[tokio::test]
