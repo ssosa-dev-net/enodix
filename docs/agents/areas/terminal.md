@@ -407,7 +407,10 @@ cancel]`; hiding or closing its tab drops it, and shortcuts stay on
   `TerminalSession`: each `Input { data, binary, origin }` has origin
   `typed | pasted | reply | mouse`; only typed is shared (since #123; a
   paste reaches the group only as a group paste, "Multi-send safety").
-  Every origin still goes to the terminal's own session. Mechanism:
+  Every origin still goes to the terminal's own session. A typed lone
+  Backspace (`0x7F`) or Delete (`ESC [ 3 ~`) may reach a device as another
+  byte (the `backspace` and `delete_key` settings, #100; `workspace.md`):
+  `SessionRecords::route_input` rewrites only that, per target. Mechanism:
   xterm.js's internal `_core.coreService.onUserInput` fires synchronously
   just before `onData` only for user input (`wasUserInput`: keys, IME
   composition incl. its `setTimeout` paths, pastes, mouse); everything
