@@ -19,7 +19,7 @@ use serde_norway::{Mapping, Value};
 
 use super::{detail_text, normalize, optional_text, EditError};
 use crate::paste::MAX_PASTE_LINE_DELAY_MS;
-use crate::session::PortForward;
+use crate::session::{PortForward, PortNameRule};
 
 /// File keys of the settings.
 pub(super) const PROTOCOL: &str = "protocol";
@@ -46,6 +46,8 @@ pub(super) const FORWARDS: &str = "forwards";
 
 /// Serial parameter keys, inside `serial`.
 const SERIAL_PORT: &str = "port";
+/// What a serial port's setting must be, after the setting's name.
+const SERIAL_PORT_RULE: &str = "must be the name of a serial port, such as COM3 or /dev/ttyUSB0";
 const BAUD_RATE: &str = "baud_rate";
 const DATA_BITS: &str = "data_bits";
 const PARITY: &str = "parity";
@@ -664,13 +666,18 @@ fn serial_from_mapping(serial: &Mapping) -> Result<SerialSettings, String> {
             }
         })
     };
+    let port_error = || format!("`{}` {SERIAL_PORT_RULE}", key(SERIAL_PORT));
+    let port = optional_text(serial, SERIAL_PORT).map_err(|_| port_error())?;
+    // Only a port's name, of either system (#90): the file may be shared
+    // between Windows and Linux computers.
+    if port
+        .as_deref()
+        .is_some_and(|port| !PortNameRule::fits_any(port))
+    {
+        return Err(port_error());
+    }
     Ok(SerialSettings {
-        port: optional_text(serial, SERIAL_PORT).map_err(|_| {
-            format!(
-                "`{}` must be the name of a serial port, such as COM3",
-                key(SERIAL_PORT)
-            )
-        })?,
+        port,
         baud_rate: number(BAUD_RATE, 1, u64::from(u32::MAX))?.map(|n| n as u32),
         data_bits: number(DATA_BITS, 5, 8)?.map(|n| n as u8),
         parity: read_choice(serial, PARITY, Parity::parse, Parity::expected)
@@ -768,6 +775,11 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
     let invalid = |message: &str| Err(EditError::Invalid(message.into()));
     if edit.port == Some(0) {
         return invalid("the port must be a number from 1 to 65535");
+    }
+    if normalize(edit.serial.port.as_deref()).is_some_and(|port| !PortNameRule::fits_any(&port)) {
+        return Err(EditError::Invalid(format!(
+            "the serial port {SERIAL_PORT_RULE}"
+        )));
     }
     if edit
         .connect_timeout

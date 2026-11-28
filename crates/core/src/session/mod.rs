@@ -69,8 +69,8 @@ pub use record::{SessionRecord, SessionRecords};
 pub use relay::{Attached, Consumer, ConsumerGone, ConsumerKey, HandoverError, Relay, Reported};
 pub use relays::SessionRelays;
 pub use serial::{
-    SerialLine, SerialParameters, SerialPortInfo, SerialPortKind, SerialPorts, SerialTarget,
-    SystemSerialPorts, BREAK_DURATION, SERIAL_POLL,
+    PortNameRule, SerialLine, SerialParameters, SerialPortInfo, SerialPortKind, SerialPorts,
+    SerialTarget, SystemSerialPorts, BREAK_DURATION, SERIAL_POLL,
 };
 pub(crate) use ssh::JumpConnections;
 pub use system_ssh::{

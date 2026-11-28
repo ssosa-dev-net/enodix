@@ -27,6 +27,10 @@ planned. What each release added is in [CHANGELOG.md](CHANGELOG.md).
   [#140](https://github.com/ssosa-dev-net/enodix/issues/140)).
 - **Locking the vault** on idle, when the computer locks and on demand
   ([#96](https://github.com/ssosa-dev-net/enodix/issues/96)).
+- **Scripting a live session from Python**
+  ([#161](https://github.com/ssosa-dev-net/enodix/issues/161)): a script
+  outside the app sends to, waits on and reads a tab you have already logged
+  in to, once you grant it that session.
 - **An update checked end to end:** a copy of 0.6.0 updating itself to the
   next release.
 - **An independent security review.** An internal review was done in
@@ -71,7 +75,10 @@ These need hardware, devices or setups the project does not have.
     first time and some managed Windows computers refuse it. Updates are
     signed for the app's own updater already.
   - A phone or tablet app
-    ([#173](https://github.com/ssosa-dev-net/enodix/issues/173)).
+    ([#173](https://github.com/ssosa-dev-net/enodix/issues/173)). The issue
+    is closed and the idea is parked, not waiting on open work: it is out of
+    scope for now, to be opened again once the desktop app has had its full
+    release.
 
 ## Not planned
 
@@ -80,7 +87,9 @@ These need hardware, devices or setups the project does not have.
 - Telemetry, crash reporting to third parties, AI features.
 - Hosted sync, accounts or any cloud service.
 - Embedded web consoles or stored web logins.
-- An embedded Python interpreter.
+- An embedded Python interpreter: the app does not run Python inside itself.
+  A script outside the app driving a live session is planned
+  ([#161](https://github.com/ssosa-dev-net/enodix/issues/161)).
 - Encrypting session logs, job results or config backups: left to the
   disk's own encryption
   ([#154](https://github.com/ssosa-dev-net/enodix/issues/154)).

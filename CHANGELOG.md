@@ -12,6 +12,19 @@ in the project's tracker.
   inherited like the terminal type, for devices that want `^H`. Only a typed
   key changes; a paste never does [100].
 
+### Security
+
+- A serial port setting can only be a port's name: `COM3` or `\\.\COM3` on
+  Windows, a terminal device under `/dev/tty*`, `/dev/cu*`, `/dev/pts/` or
+  `/dev/serial/` on Linux and macOS. A workspace could set a network path,
+  which Windows would open (signing in to that server) when you connected,
+  or any file on Linux. Anything else is a problem of the workspace file,
+  and is refused again when a session opens, quick connect included [90].
+- Python started by the app (the interpreter check, the setup) no longer
+  runs in the system's temp folder, from which it would import a module
+  another user of the computer left there; it runs in a new folder only you
+  can write [90].
+
 ### Changed
 
 - The release process has a gate: CI, smoke and lab output on record, 48 hours
@@ -19,6 +32,11 @@ in the project's tracker.
   checks CI and the wait before building, publishes only pre-releases and no
   longer starts the PyPI and winget upload by itself; every pull request's
   review is written down in `docs/dev/releasing.md` [76].
+
+- The end-to-end smoke test now runs in CI on a Windows runner for every
+  pull request and push to `main`, clipboard steps included, and keeps its
+  log and pictures when it fails. A release needs it green
+  on the tagged commit, as part of the release gate's CI check [72].
 
 ### Fixed
 
