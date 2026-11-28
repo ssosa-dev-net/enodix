@@ -5,3 +5,5 @@
 /docs/
 package-lock.json
 /crates/core/tests/fixtures/
+# Written by scripts/measure.mjs --save
+/scripts/measure-baseline.json

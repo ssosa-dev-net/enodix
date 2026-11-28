@@ -20,6 +20,14 @@ in the project's tracker.
 
 ### Changed
 
+- `npm run measure` measures the release build under load on a generated
+  workspace: the Hosts view (start, a filter that shows every host, each
+  keystroke in the filter, scrolling, the page memory after seven filter
+  changes) and the terminal (throughput with and without highlighting,
+  twenty panes streaming at once, a scrollback of 100,000 lines). It keeps
+  the figures and fails when one is worse than the recorded baseline beyond
+  its margin [80].
+
 - The release process has a gate: CI, smoke and lab output on record, 48 hours
   after the last feature merge, a pre-release first. The release workflow now
   checks CI and the wait before building, publishes only pre-releases and no

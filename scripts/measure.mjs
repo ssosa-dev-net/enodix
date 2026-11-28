@@ -1,0 +1,1109 @@
+// Measures the release build under load (#80): the Hosts view on a
+// generated workspace of known size, and the terminal (throughput with and
+// without keyword highlighting, twenty panes streaming at once, a scrollback
+// of 100,000 lines). It drives the built app over WebView2's DevTools
+// protocol, as the smoke test does, on ports of its own.
+//
+//   npm run app:build && npm run measure
+//   npm run measure:hidden        the same on a desktop of its own (Windows)
+//
+// Every figure is the median of `--runs` launches. The figures are written
+// to target/measure/last.json and compared with the baseline
+// (scripts/measure-baseline.json): a figure worse than the baseline beyond
+// its margin fails the run (exit code 1). The baseline is only judged on the
+// machine that made it (same processor, cores, memory and window); on
+// another machine the comparison is printed but fails nothing unless
+// `--strict` is given. Make a baseline of your own on main with `--save
+// --baseline <file>`, then measure the branch with `--baseline <file>`.
+//
+// Options:
+//   --hosts <n>        hosts in the generated workspace (default 5000)
+//   --folders <n>      folders they are spread over (default 100)
+//   --runs <n>         launches per part; the median is kept (default 3)
+//   --parts <list>     hosts,terminal (default both)
+//   --save             write the figures into the baseline (merged by name)
+//   --baseline <file>  the baseline to compare with and save to
+//   --strict           judge even on a machine other than the baseline's
+//   --keep             keep the generated workspace and data folders
+//
+// Where it finds what it runs: target/release/enodix.exe (MEASURE_APP_FOLDER
+// to change), and the test SSH server it builds in release
+// (target/release/examples/test_ssh_server.exe; MEASURE_TEST_SERVER for one
+// built beforehand). Windows only, like the smoke test. Never run two at a
+// time, nor beside a smoke run of the same ports (none are shared).
+
+import { spawn, spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import os from "node:os";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+
+// Ports of its own: the smoke test's are 22722-22729 and 9333.
+const SSH_PORT = 22922;
+const DEVTOOLS_PORT = 9533;
+const USERNAME = "engineer";
+const PASSWORD = "correct horse";
+const PROMPT = "test-ssh$";
+/** Output of one terminal's throughput run: `lines <n>` of the test shell. */
+const THROUGHPUT_LINES = 200_000;
+const SCROLLBACK_LINES = 100_000;
+const PANES = 20;
+const PANE_LINES = 20_000;
+/** What the filter matches: every host's name starts with it. */
+const ALL = "perf";
+
+const APP_FOLDER = process.env.MEASURE_APP_FOLDER || join("target", "release");
+const DEFAULT_BASELINE = join("scripts", "measure-baseline.json");
+
+/**
+ * How each figure is judged, by the end of its name: whether lower or
+ * higher is better, and the margin a later run may be worse by (relative,
+ * plus an absolute slack for small figures). `null`: kept, never judged.
+ */
+const JUDGED = [
+  ["LongestFrameMs", { better: "lower", relative: 0.5, absolute: 50 }],
+  ["Ms", { better: "lower", relative: 0.25, absolute: 20 }],
+  ["Fps", { better: "higher", relative: 0.15, absolute: 3 }],
+  ["MBps", { better: "higher", relative: 0.25, absolute: 0.2 }],
+  ["MB", { better: "lower", relative: 0.25, absolute: 10 }],
+  ["Nodes", { better: "lower", relative: 0.1, absolute: 100 }],
+  ["Count", null],
+];
+
+function judgeOf(name) {
+  if (name.startsWith("display")) return null;
+  for (const [ending, judge] of JUDGED) if (name.endsWith(ending)) return judge;
+  return null;
+}
+
+function parseArguments(argv) {
+  const options = {
+    hosts: 5000,
+    folders: 100,
+    runs: 3,
+    parts: ["hosts", "terminal"],
+    save: false,
+    baseline: DEFAULT_BASELINE,
+    strict: false,
+    keep: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    const value = () => {
+      const next = argv[++i];
+      if (next === undefined) usage(`${arg} needs a value`);
+      return next;
+    };
+    if (arg === "--hosts") options.hosts = Number(value());
+    else if (arg === "--folders") options.folders = Number(value());
+    else if (arg === "--runs") options.runs = Number(value());
+    else if (arg === "--parts") options.parts = value().split(",");
+    else if (arg === "--save") options.save = true;
+    else if (arg === "--baseline") options.baseline = value();
+    else if (arg === "--strict") options.strict = true;
+    else if (arg === "--keep") options.keep = true;
+    else usage(`unknown argument ${arg}`);
+  }
+  for (const key of ["hosts", "folders", "runs"]) {
+    if (!Number.isInteger(options[key]) || options[key] < 1)
+      usage(`--${key} must be a whole number above 0`);
+  }
+  if (options.hosts > 99_999) usage("--hosts: at most 99999");
+  for (const part of options.parts) {
+    if (part !== "hosts" && part !== "terminal") usage(`unknown part ${part}`);
+  }
+  return options;
+}
+
+function usage(problem) {
+  console.error(`measure: ${problem}`);
+  console.error(
+    "usage: node scripts/measure.mjs [--hosts n] [--folders n] [--runs n] [--parts hosts,terminal] [--save] [--baseline file] [--strict] [--keep]",
+  );
+  process.exit(2);
+}
+
+function fail(message) {
+  console.error(`measure: ${message}`);
+  cleanUp();
+  process.exit(1);
+}
+
+const children = [];
+const temporary = [];
+let keepFolders = false;
+
+function cleanUp() {
+  for (const child of children) {
+    if (child.exitCode === null) child.kill();
+  }
+  if (keepFolders) {
+    for (const folder of temporary) console.log(`kept ${folder}`);
+    return;
+  }
+  for (const folder of temporary) {
+    try {
+      rmSync(folder, { recursive: true, force: true });
+    } catch {
+      // WebView2 may still hold a file for a moment; the folder is in TEMP.
+    }
+  }
+}
+
+function temporaryFolder(prefix) {
+  const folder = mkdtempSync(join(os.tmpdir(), prefix));
+  temporary.push(folder);
+  return folder;
+}
+
+// ---------------------------------------------------------------- workspace
+
+/** The name of host `i` (from 1): every name starts with `ALL`. */
+const hostName = (i) => `perf-${String(i).padStart(5, "0")}`;
+
+/**
+ * A workspace of `hosts` hosts spread evenly over `folders` folders at the
+ * root, each host a file of its own with a name and an address. The same
+ * arguments always give the same workspace.
+ */
+function generateWorkspace(hosts, folders) {
+  const root = temporaryFolder("enodix-measure-workspace-");
+  const perFolder = Math.ceil(hosts / folders);
+  for (let f = 0; f < folders; f++) {
+    const folder = `site-${String(f + 1).padStart(3, "0")}`;
+    mkdirSync(join(root, folder));
+    writeFileSync(
+      join(root, folder, "_folder.yaml"),
+      `description: Site ${f + 1}\n`,
+    );
+    for (
+      let i = f * perFolder + 1;
+      i <= Math.min(hosts, (f + 1) * perFolder);
+      i++
+    ) {
+      const address = `10.${(i >> 16) & 255}.${(i >> 8) & 255}.${i & 255}`;
+      writeFileSync(
+        join(root, folder, `${hostName(i)}.yaml`),
+        `name: ${hostName(i)}\naddress: ${address}\n`,
+      );
+    }
+  }
+  return root;
+}
+
+/** A data folder whose app opens `workspace` on launch, with these
+ * preferences. */
+function dataFolder(workspace, preferences = {}) {
+  // No update check: nothing is asked of the network.
+  preferences = { check_for_updates: false, ...preferences };
+  const folder = temporaryFolder("enodix-measure-data-");
+  // JSON is valid YAML, and quotes the Windows path safely.
+  writeFileSync(
+    join(folder, "state.yaml"),
+    JSON.stringify({ last_workspace: workspace, workspaces: [workspace] }),
+  );
+  writeFileSync(join(folder, "preferences.yaml"), JSON.stringify(preferences));
+  return folder;
+}
+
+// ------------------------------------------------------------- the programs
+
+function startServer() {
+  let program = process.env.MEASURE_TEST_SERVER;
+  if (!program) {
+    // In release: a debug server would be what limits the throughput.
+    const build = spawnSync(
+      "cargo",
+      [
+        "build",
+        "--release",
+        "-p",
+        "enodix-core",
+        "--example",
+        "test_ssh_server",
+      ],
+      { stdio: "inherit" },
+    );
+    if (build.status !== 0) fail("could not build the test SSH server");
+    program = join("target", "release", "examples", "test_ssh_server.exe");
+  }
+  const server = spawn(program, [String(SSH_PORT)], {
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  children.push(server);
+  return new Promise((resolve, reject) => {
+    server.stdout.once("data", resolve);
+    server.once("exit", () => reject(new Error("the test SSH server exited")));
+  });
+}
+
+let userData = null;
+
+/** Starts the app on `data`; resolves to the process and the time it was
+ * started (`performance.now()` of this script). */
+function startApp(data) {
+  const started = performance.now();
+  const app = spawn(join(APP_FOLDER, "enodix.exe"), [], {
+    stdio: ["ignore", "ignore", "inherit"],
+    env: {
+      ...process.env,
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${DEVTOOLS_PORT}`,
+      WEBVIEW2_USER_DATA_FOLDER: userData,
+      ENODIX_DATA_DIR: data,
+      // Nothing of the user's: no keychain, no agent, no update server,
+      // no browser.
+      ENODIX_CREDENTIAL_STORE: "memory",
+      SSH_AUTH_SOCK: String.raw`\\.\pipe\enodix-measure-no-agent`,
+      ENODIX_UPDATE_ENDPOINT: "http://127.0.0.1:1/latest.json",
+      ENODIX_WEB_LINKS_TO: join(data, "opened-links.txt"),
+    },
+  });
+  children.push(app);
+  return { app, started };
+}
+
+async function stopApp(app, client) {
+  client?.close();
+  app.kill();
+  await new Promise((resolve) =>
+    app.exitCode === null ? app.once("exit", resolve) : resolve(),
+  );
+  // WebView2's browser outlives the app for a moment; the next copy needs
+  // the user data folder.
+  await sleep(1500);
+}
+
+// ------------------------------------------------------ the DevTools client
+
+async function until(description, probe, timeout = 30_000, every = 50) {
+  const deadline = performance.now() + timeout;
+  let last;
+  while (performance.now() < deadline) {
+    try {
+      last = await probe();
+      if (last) return last;
+    } catch (error) {
+      last = error;
+    }
+    await sleep(every);
+  }
+  await pictureOfFailure();
+  fail(`timed out waiting for ${description} (last: ${String(last)})`);
+}
+
+/** The page last connected to, for a picture when a wait fails. */
+let current = null;
+
+/** Keeps a picture of the window in target/measure/failure.png. */
+async function pictureOfFailure() {
+  try {
+    const { data } = await current.send("Page.captureScreenshot");
+    mkdirSync(join("target", "measure"), { recursive: true });
+    writeFileSync(
+      join("target", "measure", "failure.png"),
+      Buffer.from(data, "base64"),
+    );
+    console.error(
+      "measure: a picture of the window is in target/measure/failure.png",
+    );
+  } catch {
+    // No page, or it is gone.
+  }
+}
+
+async function connect() {
+  const page = await until(
+    "the app's webview",
+    async () => {
+      const response = await fetch(
+        `http://127.0.0.1:${DEVTOOLS_PORT}/json/list`,
+      );
+      return (await response.json()).find((target) => target.type === "page");
+    },
+    60_000,
+    25,
+  );
+  const socket = new WebSocket(page.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    socket.addEventListener("open", resolve);
+    socket.addEventListener("error", reject);
+  });
+  let nextId = 0;
+  const pending = new Map();
+  socket.addEventListener("message", (event) => {
+    const message = JSON.parse(event.data);
+    const waiter = pending.get(message.id);
+    if (!waiter) return;
+    pending.delete(message.id);
+    if (message.error) waiter.reject(new Error(message.error.message));
+    else waiter.resolve(message.result);
+  });
+  socket.addEventListener("close", () => {
+    for (const waiter of pending.values())
+      waiter.reject(new Error("page gone"));
+    pending.clear();
+  });
+  const send = (method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const id = ++nextId;
+      pending.set(id, { resolve, reject });
+      socket.send(JSON.stringify({ id, method, params }));
+    });
+  /** The value of `expression`, a promise awaited. */
+  const evaluate = async (expression) => {
+    const { result, exceptionDetails } = await send("Runtime.evaluate", {
+      expression,
+      returnByValue: true,
+      awaitPromise: true,
+    });
+    if (exceptionDetails) {
+      const detail = exceptionDetails.exception?.description ?? "";
+      throw new Error(`page error: ${exceptionDetails.text} ${detail}`);
+    }
+    return result.value;
+  };
+  current = { send, evaluate, close: () => socket.close() };
+  return current;
+}
+
+/** The page's JavaScript heap after a full collection, in MB. */
+async function heapMB(client) {
+  await client.send("HeapProfiler.collectGarbage");
+  await sleep(200);
+  await client.send("HeapProfiler.collectGarbage");
+  const { usedSize } = await client.send("Runtime.getHeapUsage");
+  return usedSize / 1024 / 1024;
+}
+
+/**
+ * Helpers installed in the page: a frame recorder (when each frame's
+ * requestAnimationFrame callback ran, by performance.now(): the callback's
+ * own argument is when the frame began, which after a long task can be
+ * before it; a long gap is a window that could not draw, which is what a
+ * user feels as a freeze) and a wait for the next frame.
+ */
+const PAGE_HELPERS = `(() => {
+  if (window.__measure) return;
+  const stats = (times, from = -Infinity, to = Infinity) => {
+    const kept = times.filter((t) => t >= from && t <= to);
+    const gaps = [];
+    for (let i = 1; i < kept.length; i++) gaps.push(kept[i] - kept[i - 1]);
+    gaps.sort((a, b) => a - b);
+    const duration = kept.length > 1 ? kept.at(-1) - kept[0] : 0;
+    return {
+      frames: kept.length,
+      duration,
+      fps: duration > 0 ? ((kept.length - 1) * 1000) / duration : 0,
+      longest: gaps.at(-1) ?? 0,
+      p95: gaps[Math.floor(gaps.length * 0.95)] ?? 0,
+    };
+  };
+  const frames = () => {
+    const times = [];
+    let on = true;
+    const tick = () => {
+      const t = performance.now();
+      times.push(t);
+      if (on) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+    return { times, stop: () => (on = false) };
+  };
+  const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+  window.__measure = { stats, frames, frame, input: null, armed: null };
+  addEventListener("input", (event) => (window.__measure.input = event.timeStamp), true);
+})()`;
+
+/** The Hosts view's part of the page: the tree and the filter field. */
+const HOSTS_ROOT = `(() => {
+  const tree = document.querySelector("nav[aria-label=Inventory]");
+  const field = document.querySelector("input[data-host-filter]");
+  let root = tree;
+  while (root && !root.contains(field)) root = root.parentElement;
+  return root;
+})()`;
+
+/** Watches the Hosts view for changes and records frames, before a key. */
+function arm(client) {
+  return client.evaluate(`(() => {
+    const m = window.__measure;
+    const root = ${HOSTS_ROOT};
+    const armed = { last: performance.now(), recorder: m.frames() };
+    armed.observer = new MutationObserver(() => (armed.last = performance.now()));
+    armed.observer.observe(root, { subtree: true, childList: true, attributes: true, characterData: true });
+    m.input = null;
+    m.armed = armed;
+  })()`);
+}
+
+/**
+ * Waits until the Hosts view has not changed for `quiet` ms after the key
+ * armed for, and resolves to how long it took to settle (from the input to
+ * its last change drawn) and the longest frame from the input on (the
+ * window blocked).
+ */
+function settled(client, quiet, timeout) {
+  return client.evaluate(`(async () => {
+    const m = window.__measure;
+    const armed = m.armed;
+    const started = performance.now();
+    while (true) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const now = performance.now();
+      if (m.input !== null && now - Math.max(armed.last, m.input) >= ${quiet}) break;
+      if (now - started > ${timeout}) throw new Error("the Hosts view never settled");
+    }
+    armed.observer.disconnect();
+    armed.recorder.stop();
+    const input = m.input;
+    const times = armed.recorder.times;
+    // The last change, or the input itself when nothing changed (a key
+    // that shows the same hosts).
+    const changed = Math.max(armed.last, input);
+    // Drawn: the second frame after it (the first lays it out and paints).
+    const after = times.filter((t) => t > changed);
+    const drawn = after[1] ?? after[0] ?? changed;
+    // From the input on, to the end of the quiet time: the layout and
+    // painting of the last change come after it. Not before the input: no
+    // frame is drawn while DevTools delivers the key (some 30 ms), which
+    // is not the app's doing.
+    const frames = m.stats([input, ...times.filter((t) => t > input)]);
+    return { settle: drawn - input, longest: frames.longest };
+  })()`);
+}
+
+// ------------------------------------------------------------ the Hosts view
+
+async function setFilter(client, text) {
+  await client.evaluate(`(() => {
+    const field = document.querySelector("input[data-host-filter]");
+    field.focus();
+    field.select();
+  })()`);
+  if (text === "") await key(client, "Backspace");
+  else await client.send("Input.insertText", { text });
+}
+
+async function key(client, name) {
+  if (name === "Backspace") {
+    const event = {
+      key: "Backspace",
+      code: "Backspace",
+      windowsVirtualKeyCode: 8,
+    };
+    await client.send("Input.dispatchKeyEvent", {
+      type: "rawKeyDown",
+      ...event,
+    });
+    await client.send("Input.dispatchKeyEvent", { type: "keyUp", ...event });
+  } else {
+    await client.send("Input.insertText", { text: name });
+  }
+}
+
+/** The figures of the Hosts view, from a launch on `workspace`. */
+async function measureHosts(workspace, size) {
+  const data = dataFolder(workspace);
+  const { app, started } = startApp(data);
+  const client = await connect();
+  // Start to the tree: the first folder row drawn.
+  await until(
+    "the tree",
+    () =>
+      client.evaluate(
+        `!!document.querySelector('nav [data-item=folder][data-path="site-001"]')`,
+      ),
+    120_000,
+    20,
+  );
+  const startToTreeMs = performance.now() - started;
+  await client.evaluate(PAGE_HELPERS);
+  await sleep(1000);
+  const display = await client.evaluate(`(async () => {
+    const recorder = window.__measure.frames();
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    recorder.stop();
+    return window.__measure.stats(recorder.times);
+  })()`);
+  const heapStartMB = await heapMB(client);
+
+  // A filter that matches every host.
+  await arm(client);
+  await setFilter(client, ALL);
+  const all = await settled(client, 500, 180_000);
+  const first = await client.evaluate(
+    `!!document.querySelector('nav [data-host="site-001/${hostName(1)}.yaml"]')`,
+  );
+  if (!first) fail("the filter does not show the first host");
+  const filterAllDomNodes = await client.evaluate(
+    `document.getElementsByTagName("*").length`,
+  );
+
+  // Keystrokes in the filter box, each changing what it shows.
+  const keys = [
+    "-",
+    "0",
+    "0",
+    "1",
+    "Backspace",
+    "Backspace",
+    "Backspace",
+    "Backspace",
+  ];
+  const blocks = [];
+  const settles = [];
+  for (const name of keys) {
+    await sleep(300);
+    await arm(client);
+    await key(client, name);
+    const { settle, longest } = await settled(client, 400, 60_000);
+    blocks.push(longest);
+    settles.push(settle);
+  }
+  const query = await client.evaluate(
+    `document.querySelector("input[data-host-filter]").value`,
+  );
+  if (query !== ALL) fail(`the filter reads "${query}" after the keystrokes`);
+
+  // Scrolling the tree, every host shown, 100 px a frame for 3 s.
+  await sleep(500);
+  const scroll = await client.evaluate(`(async () => {
+    const m = window.__measure;
+    const scrolls = (element) => {
+      const style = getComputedStyle(element);
+      return /(auto|scroll)/.test(style.overflowY) && element.scrollHeight > element.clientHeight + 1;
+    };
+    const tree = document.querySelector("nav[aria-label=Inventory]");
+    let scroller = [tree, ...tree.querySelectorAll("*")].find(scrolls);
+    for (let up = tree.parentElement; !scroller && up; up = up.parentElement)
+      if (scrolls(up)) scroller = up;
+    if (!scroller) throw new Error("nothing in the tree scrolls");
+    scroller.scrollTop = 0;
+    await m.frame();
+    await m.frame();
+    const times = [];
+    await new Promise((resolve) => {
+      const tick = () => {
+        const t = performance.now();
+        times.push(t);
+        scroller.scrollTop += 100;
+        const bottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1;
+        if (t - times[0] < 3000 && !bottom) requestAnimationFrame(tick);
+        else resolve();
+      };
+      requestAnimationFrame(tick);
+    });
+    return m.stats(times);
+  })()`);
+
+  // Seven filter changes, then the heap after a full collection.
+  for (const text of ["", ALL, "perf-00", "", "perf-0", ALL, ""]) {
+    await sleep(300);
+    await arm(client);
+    await setFilter(client, text);
+    await settled(client, 500, 180_000);
+  }
+  const heapAfterFiltersMB = await heapMB(client);
+  const window = await client.evaluate(
+    `[innerWidth, innerHeight, devicePixelRatio]`,
+  );
+  await stopApp(app, client);
+
+  const p = `hosts.${size}.`;
+  return {
+    metrics: {
+      [`${p}startToTreeMs`]: startToTreeMs,
+      [`${p}filterAllMs`]: all.settle,
+      [`${p}filterAllLongestFrameMs`]: all.longest,
+      [`${p}filterAllDomNodes`]: filterAllDomNodes,
+      [`${p}keystrokeBlockMs`]: median(blocks),
+      [`${p}keystrokeBlockWorstMs`]: Math.max(...blocks),
+      [`${p}keystrokeSettleMs`]: median(settles),
+      [`${p}scrollFps`]: scroll.fps,
+      [`${p}scrollLongestFrameMs`]: scroll.longest,
+      [`${p}heapStartMB`]: heapStartMB,
+      [`${p}heapAfterFiltersMB`]: heapAfterFiltersMB,
+      displayFps: display.fps,
+    },
+    window,
+  };
+}
+
+// --------------------------------------------------------------- terminals
+
+/** The bytes `lines <n>` prints: `line <k>` and CR LF for each k. */
+function linesBytes(n) {
+  let bytes = 0;
+  for (let k = 1; k <= n; k++) bytes += 5 + String(k).length + 2;
+  return bytes;
+}
+
+/** The session terminal of pane `pane` (a `.slot[data-pane]`). */
+const slotOf = (pane) => `.slot[data-tab][data-pane="${pane}"]`;
+
+/** Opens a quick connection in the active pane `pane` and waits for its
+ * prompt. */
+async function quickConnect(client, pane) {
+  await until("the quick-connect form", () =>
+    client.evaluate(
+      `!!document.querySelector(".slot.connect input[name=host]")`,
+    ),
+  );
+  await client.evaluate(`(() => {
+    const form = document.querySelector(".slot.connect input[name=host]").form;
+    const fields = { host: "127.0.0.1", port: "${SSH_PORT}", username: "${USERNAME}", password: ${JSON.stringify(PASSWORD)} };
+    for (const [name, value] of Object.entries(fields)) {
+      const input = form.querySelector("[name=" + name + "]");
+      input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    form.requestSubmit();
+  })()`);
+  await until(
+    `the prompt in pane ${pane}`,
+    () =>
+      client.evaluate(`(() => {
+        // The test server's key is new each time it starts: remembered once.
+        const trust = document.querySelector("[data-host-key=first-use] [data-decision=trustAndRemember]:not(:disabled)");
+        if (trust) { trust.click(); return false; }
+        const terminal = document.querySelector(${JSON.stringify(`${slotOf(pane)} .terminal`)})?.xterm;
+        if (!terminal) return false;
+        const buffer = terminal.buffer.active;
+        for (let y = buffer.length - 1; y >= Math.max(0, buffer.length - terminal.rows); y--) {
+          if (buffer.getLine(y)?.translateToString(true).startsWith(${JSON.stringify(PROMPT)})) return true;
+        }
+        return false;
+      })()`),
+    30_000,
+  );
+}
+
+/**
+ * Types `lines <n>` in the terminals of `panes` at once and resolves to the
+ * time until every one has drawn its last line, and the frames meanwhile.
+ */
+function streamLines(client, panes, n) {
+  return client.evaluate(`(async () => {
+    const m = window.__measure;
+    const terminals = ${JSON.stringify(panes.map(slotOf))}.map(
+      (slot) => document.querySelector(slot + " .terminal").xterm,
+    );
+    const target = "line ${n}";
+    const done = (terminal) => {
+      const buffer = terminal.buffer.active;
+      for (let y = buffer.length - 1; y >= Math.max(0, buffer.length - 5); y--) {
+        if (buffer.getLine(y)?.translateToString(true).trim() === target) return true;
+      }
+      return false;
+    };
+    for (const terminal of terminals) terminal.clear();
+    await m.frame();
+    const recorder = m.frames();
+    const start = performance.now();
+    const finished = terminals.map(
+      (terminal) =>
+        new Promise((resolve) => {
+          const watch = terminal.onWriteParsed(() => {
+            if (!done(terminal)) return;
+            watch.dispose();
+            // Drawn: the frame after the last line was parsed.
+            requestAnimationFrame(() => resolve(performance.now()));
+          });
+        }),
+    );
+    for (const terminal of terminals) terminal.input("lines ${n}\\r", true);
+    const timeout = new Promise((_, reject) =>
+      setTimeout(() => reject(new Error("the output never ended")), 300000),
+    );
+    const ends = await Promise.race([Promise.all(finished), timeout]);
+    recorder.stop();
+    const end = Math.max(...ends);
+    return { ms: end - start, frames: m.stats(recorder.times, start, end) };
+  })()`);
+}
+
+const panesNow = (client) =>
+  client.evaluate(
+    `[...document.querySelectorAll(".pane[data-pane]")].map((p) => p.dataset.pane)`,
+  );
+
+/** The xterm.js terminal of pane `pane`, as an expression in the page. */
+const terminalOf = (pane) =>
+  `document.querySelector(${JSON.stringify(`${slotOf(pane)} .terminal`)}).xterm`;
+
+/**
+ * Launches the app with these preferences (written before, as the
+ * Preferences view would leave them) and opens one session filling the
+ * window's pane; resolves to the app, its page and the pane.
+ */
+async function oneTerminal(workspace, preferences) {
+  const { app } = startApp(dataFolder(workspace, preferences));
+  const client = await connect();
+  await until("the connect view", () =>
+    client.evaluate(
+      `!!document.querySelector(".slot.connect input[name=host]")`,
+    ),
+  );
+  await client.evaluate(PAGE_HELPERS);
+  const [pane] = await panesNow(client);
+  await quickConnect(client, pane);
+  await sleep(500);
+  return { app, client, pane };
+}
+
+/** Throughput with highlighting off, then on (a launch each), and a
+ * 100,000-line scrollback (a launch of its own). */
+async function measureOneTerminal(workspace) {
+  const megabytes = linesBytes(THROUGHPUT_LINES) / 1024 / 1024;
+  const throughput = async (highlighting) => {
+    const { app, client, pane } = await oneTerminal(workspace, {
+      highlighting,
+    });
+    const size = await client.evaluate(
+      `[${terminalOf(pane)}.cols, ${terminalOf(pane)}.rows]`,
+    );
+    const window = await client.evaluate(
+      `[innerWidth, innerHeight, devicePixelRatio]`,
+    );
+    const streamed = await streamLines(client, [pane], THROUGHPUT_LINES);
+    await stopApp(app, client);
+    return { ...streamed, size, window };
+  };
+  const plain = await throughput(false);
+  const highlighted = await throughput(true);
+
+  const { app, client, pane } = await oneTerminal(workspace, {
+    scrollback: SCROLLBACK_LINES,
+  });
+  const filled = await streamLines(client, [pane], SCROLLBACK_LINES);
+  const kept = await client.evaluate(
+    `${terminalOf(pane)}.buffer.active.length`,
+  );
+  if (kept < SCROLLBACK_LINES) fail(`the scrollback kept ${kept} lines`);
+  const heap = await heapMB(client);
+  // From the top to the bottom, a screen a frame, for 3 s at most.
+  const scroll = await client.evaluate(`(async () => {
+    const m = window.__measure;
+    const terminal = ${terminalOf(pane)};
+    terminal.scrollToTop();
+    await m.frame();
+    await m.frame();
+    const times = [];
+    await new Promise((resolve) => {
+      const tick = () => {
+        const t = performance.now();
+        times.push(t);
+        terminal.scrollLines(terminal.rows);
+        const buffer = terminal.buffer.active;
+        if (t - times[0] < 3000 && buffer.viewportY < buffer.baseY) requestAnimationFrame(tick);
+        else resolve();
+      };
+      requestAnimationFrame(tick);
+    });
+    return m.stats(times);
+  })()`);
+  await stopApp(app, client);
+  return {
+    "terminal.throughputMBps": megabytes / (plain.ms / 1000),
+    "terminal.throughputLongestFrameMs": plain.frames.longest,
+    "terminal.highlightThroughputMBps": megabytes / (highlighted.ms / 1000),
+    "terminal.highlightLongestFrameMs": highlighted.frames.longest,
+    "terminal.highlightFps": highlighted.frames.fps,
+    "terminal.scrollback100kFillMs": filled.ms,
+    "terminal.scrollback100kHeapMB": heap,
+    "terminal.scrollback100kScrollFps": scroll.fps,
+    "terminal.scrollback100kScrollLongestFrameMs": scroll.longest,
+    terminalSize: plain.size,
+    window: plain.window,
+  };
+}
+
+/** Twenty panes (four columns of five), a session each, streaming at once. */
+async function measureTwentyPanes(workspace) {
+  const data = dataFolder(workspace);
+  const { app } = startApp(data);
+  const client = await connect();
+  await until("the connect view", () =>
+    client.evaluate(
+      `!!document.querySelector(".slot.connect input[name=host]")`,
+    ),
+  );
+  await client.evaluate(PAGE_HELPERS);
+  const split = async (pane, direction) => {
+    const before = await panesNow(client);
+    await client.evaluate(
+      `document.querySelector('[data-tab-bar="${pane}"] [data-split=${direction}]').click()`,
+    );
+    const after = await until(`the pane split ${direction}`, async () => {
+      const now = await panesNow(client);
+      return now.length > before.length && now;
+    });
+    return after.find((id) => !before.includes(id));
+  };
+  const [first] = await panesNow(client);
+  const columns = [first];
+  for (let i = 1; i < 4; i++)
+    columns.push(await split(columns.at(-1), "right"));
+  for (const column of columns) {
+    let last = column;
+    for (let i = 1; i < PANES / 4; i++) last = await split(last, "down");
+  }
+  const panes = await panesNow(client);
+  if (panes.length !== PANES) fail(`${panes.length} panes instead of ${PANES}`);
+  for (const pane of panes) {
+    // A pane not active offers "Connect here"; the active one shows the
+    // connect view already.
+    await client.evaluate(
+      `document.querySelector('.body[data-pane="${pane}"] .empty button')?.click()`,
+    );
+    await until(`pane ${pane} active`, () =>
+      client.evaluate(
+        `!document.querySelector('.body[data-pane="${pane}"] .empty')`,
+      ),
+    );
+    await quickConnect(client, pane);
+  }
+  await sleep(1000);
+  const renderers = await client.evaluate(`(() => {
+    // xterm.js names its own element .terminal too: the session's holds it.
+    const terminals = [...document.querySelectorAll(".slot[data-tab] .terminal")].filter((t) => t.xterm);
+    // The DOM renderer draws rows as elements; the WebGL one, a canvas.
+    const dom = terminals.filter((t) => t.querySelector(".xterm-rows")).length;
+    return { webgl: terminals.length - dom, dom };
+  })()`);
+  const streamed = await streamLines(client, panes, PANE_LINES);
+  await stopApp(app, client);
+  const megabytes = (PANES * linesBytes(PANE_LINES)) / 1024 / 1024;
+  return {
+    "terminal.panes20Ms": streamed.ms,
+    "terminal.panes20MBps": megabytes / (streamed.ms / 1000),
+    "terminal.panes20Fps": streamed.frames.fps,
+    "terminal.panes20LongestFrameMs": streamed.frames.longest,
+    "terminal.panes20WebglCount": renderers.webgl,
+    "terminal.panes20DomCount": renderers.dom,
+  };
+}
+
+// ---------------------------------------------------------------- reporting
+
+function median(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2
+    ? sorted[middle]
+    : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
+const round = (value) =>
+  Math.abs(value) >= 100 ? Math.round(value) : Math.round(value * 10) / 10;
+
+function machine(display) {
+  const cpus = os.cpus();
+  return {
+    processor: cpus[0]?.model.trim() ?? "unknown",
+    cores: cpus.length,
+    memoryGB: Math.round(os.totalmem() / 1024 ** 3),
+    system: `${os.type()} ${os.release()}`,
+    window: display.window,
+    refreshFps: display.fps === null ? null : Math.round(display.fps),
+  };
+}
+
+/** Whether two machines are the same for judging: processor, cores,
+ * memory, the window's size and pixel ratio. */
+function sameMachine(a, b) {
+  return (
+    !!a &&
+    !!b &&
+    a.processor === b.processor &&
+    a.cores === b.cores &&
+    a.memoryGB === b.memoryGB &&
+    JSON.stringify(a.window) === JSON.stringify(b.window)
+  );
+}
+
+function commit() {
+  const run = (args) =>
+    spawnSync("git", args, { encoding: "utf8" }).stdout?.trim() ?? "";
+  const head = run(["rev-parse", "--short", "HEAD"]);
+  return run(["status", "--porcelain"]) ? `${head}+changes` : head;
+}
+
+/** Compares `now` with `baseline`; resolves to the regressions. */
+function compare(now, baseline) {
+  const rows = [];
+  const regressions = [];
+  for (const [name, value] of Object.entries(now)) {
+    const before = baseline?.[name];
+    const judge = judgeOf(name);
+    let verdict = "";
+    if (before === undefined) verdict = "new";
+    else if (judge) {
+      const worse =
+        judge.better === "lower"
+          ? value > before * (1 + judge.relative) + judge.absolute
+          : value < before * (1 - judge.relative) - judge.absolute;
+      const better = judge.better === "lower" ? value < before : value > before;
+      verdict = worse ? "WORSE" : better ? "better" : "same";
+      if (worse) regressions.push(name);
+    }
+    const change =
+      before === undefined || before === 0
+        ? ""
+        : `${value >= before ? "+" : ""}${Math.round(((value - before) / before) * 100)}%`;
+    rows.push([
+      name,
+      before === undefined ? "" : String(round(before)),
+      String(round(value)),
+      change,
+      verdict,
+    ]);
+  }
+  const widths = [0, 1, 2, 3].map((i) =>
+    Math.max(...rows.map((row) => row[i].length), 8),
+  );
+  console.log("");
+  console.log(
+    ["figure", "baseline", "now", "change", ""]
+      .map((cell, i) => cell.padEnd(widths[i] ?? 0))
+      .join("  "),
+  );
+  for (const row of rows) {
+    console.log(
+      row
+        .map((cell, i) =>
+          i === 0 ? cell.padEnd(widths[0]) : cell.padStart(widths[i] ?? 0),
+        )
+        .join("  "),
+    );
+  }
+  return regressions;
+}
+
+// --------------------------------------------------------------------- main
+
+async function main() {
+  const options = parseArguments(process.argv.slice(2));
+  keepFolders = options.keep;
+  if (process.platform !== "win32")
+    fail("Windows only (WebView2's DevTools port)");
+  if (!existsSync(join(APP_FOLDER, "enodix.exe"))) {
+    fail(`no ${join(APP_FOLDER, "enodix.exe")}: run npm run app:build first`);
+  }
+  userData = temporaryFolder("enodix-measure-webview-");
+  await startServer();
+  const size = `${options.hosts}x${options.folders}`;
+  const samples = {};
+  const keep = (metrics) => {
+    for (const [name, value] of Object.entries(metrics)) {
+      if (typeof value === "number") (samples[name] ??= []).push(value);
+    }
+  };
+  let display = { window: null, fps: null };
+
+  if (options.parts.includes("hosts")) {
+    const started = performance.now();
+    const workspace = generateWorkspace(options.hosts, options.folders);
+    console.log(
+      `workspace: ${options.hosts} hosts in ${options.folders} folders, made in ${Math.round(performance.now() - started)} ms`,
+    );
+    // A first launch, not counted: WebView2 makes its data folder and the
+    // system caches the files, as on any start but the very first.
+    {
+      const { app } = startApp(dataFolder(workspace));
+      const client = await connect();
+      await until(
+        "the tree",
+        () =>
+          client.evaluate(`!!document.querySelector('nav [data-item=folder]')`),
+        120_000,
+      );
+      await stopApp(app, client);
+    }
+    for (let run = 1; run <= options.runs; run++) {
+      const { metrics, window } = await measureHosts(workspace, size);
+      display.window = window;
+      keep(metrics);
+      console.log(
+        `hosts run ${run}: ${JSON.stringify(metrics, (_, v) => (typeof v === "number" ? round(v) : v))}`,
+      );
+    }
+  }
+  if (options.parts.includes("terminal")) {
+    const workspace = generateWorkspace(1, 1);
+    for (let run = 1; run <= options.runs; run++) {
+      const one = await measureOneTerminal(workspace);
+      display.window ??= one.window;
+      const many = await measureTwentyPanes(workspace);
+      const metrics = { ...one, ...many };
+      keep(metrics);
+      console.log(
+        `terminal run ${run}: ${JSON.stringify(metrics, (_, v) => (typeof v === "number" ? round(v) : v))}`,
+      );
+    }
+  }
+  const metrics = Object.fromEntries(
+    Object.entries(samples).map(([name, values]) => [
+      name,
+      round(median(values)),
+    ]),
+  );
+  display.fps = metrics.displayFps ?? null;
+  const result = {
+    commit: commit(),
+    date: new Date().toISOString().slice(0, 10),
+    runs: options.runs,
+    machine: machine(display),
+    metrics,
+  };
+  mkdirSync(join("target", "measure"), { recursive: true });
+  writeFileSync(
+    join("target", "measure", "last.json"),
+    `${JSON.stringify(result, null, 2)}\n`,
+  );
+
+  const baseline = existsSync(options.baseline)
+    ? JSON.parse(readFileSync(options.baseline, "utf8"))
+    : null;
+  const judged =
+    options.strict || sameMachine(baseline?.machine, result.machine);
+  const regressions = compare(metrics, baseline?.metrics);
+  console.log("");
+  console.log(`written to ${join("target", "measure", "last.json")}`);
+
+  if (options.save) {
+    const merged = {
+      ...result,
+      metrics: {
+        ...(sameMachine(baseline?.machine, result.machine)
+          ? baseline?.metrics
+          : {}),
+        ...metrics,
+      },
+    };
+    writeFileSync(options.baseline, `${JSON.stringify(merged, null, 2)}\n`);
+    console.log(`saved as the baseline in ${options.baseline}`);
+  }
+  cleanUp();
+  if (!baseline) {
+    console.log("no baseline to compare with");
+  } else if (!judged) {
+    console.log(
+      "the baseline was made on another machine: compared, not judged (--strict to judge)",
+    );
+  } else if (regressions.length > 0 && !options.save) {
+    console.log(
+      `worse than the baseline beyond the margin: ${regressions.join(", ")}`,
+    );
+    process.exit(1);
+  }
+}
+
+main().catch((error) => fail(error.stack ?? String(error)));
