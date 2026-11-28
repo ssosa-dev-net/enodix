@@ -543,7 +543,11 @@ own interpreter installs nothing.
   signs for the hosts its patterns name: anyone holding its private key can
   stand in for those hosts. A `@revoked` line refuses its key (a host key,
   a certificate's key or an authority) for the hosts it names, and the keys
-  the app gives to scripts leave it out too.
+  the app gives to scripts leave it out too. Entries copied from
+  `~/.ssh/known_hosts` count whether their names are plain or hashed
+  (`|1|…`, as `HashKnownHosts yes` writes them). When a device has keys of
+  several types, the app asks for the type it already trusts first, as
+  OpenSSH does, so a key type added in an upgrade is not shown as a change.
 - **TLS through a tunnel.** The app checks no TLS certificate of a device;
   a script that calls an HTTPS API through a tunnel must check it itself.
 - **A forgotten master password.** There is no recovery.

@@ -414,3 +414,225 @@ fn a_host_name_that_would_name_other_hosts_in_the_file_is_not_remembered() {
         HostKeyStatus::Trusted
     );
 }
+
+/// `name` hashed as `ssh-keygen -H` and `HashKnownHosts yes` write it:
+/// `|1|salt|hash`, the HMAC-SHA1 of the name under a random salt, both
+/// base64.
+fn hashed(name: &str) -> String {
+    use base64ct::{Base64, Encoding};
+    use hmac::{KeyInit, Mac};
+    use rand::RngExt;
+    let salt: [u8; 20] = rand::rng().random();
+    let mut mac = hmac::Hmac::<sha1::Sha1>::new_from_slice(&salt).unwrap();
+    mac.update(name.as_bytes());
+    let hash = mac.finalize().into_bytes();
+    format!(
+        "|1|{}|{}",
+        Base64::encode_string(&salt),
+        Base64::encode_string(&hash)
+    )
+}
+
+/// A file copied from `~/.ssh/known_hosts` with hashed names: the key under
+/// a hashed name is trusted, another key for that host is a change (not a
+/// first use), and remembering a new key replaces it.
+#[test]
+fn an_entry_under_a_hashed_name_counts_as_the_entry_of_its_host() {
+    let data = TempDir::new().unwrap();
+    let file = data.path().join(FILE_NAME);
+    let key = random_key();
+    let other_port = random_key();
+    std::fs::write(
+        &file,
+        format!(
+            "{} {}\n{} {}\n",
+            hashed("router1.lab"),
+            key.to_openssh().unwrap(),
+            hashed("[router1.lab]:2222"),
+            other_port.to_openssh().unwrap(),
+        ),
+    )
+    .unwrap();
+    let known_hosts = KnownHosts::in_data_folder(data.path());
+
+    assert_eq!(
+        known_hosts.check("Router1.lab", 22, &key).unwrap(),
+        HostKeyStatus::Trusted
+    );
+    assert_eq!(
+        known_hosts.check("router1.lab", 2222, &other_port).unwrap(),
+        HostKeyStatus::Trusted
+    );
+    assert_eq!(
+        known_hosts.trusted("router1.lab", 22).unwrap(),
+        vec![key.clone()]
+    );
+    let presented = random_key();
+    assert_eq!(
+        known_hosts.check("router1.lab", 22, &presented).unwrap(),
+        HostKeyStatus::Changed {
+            stored: vec![HostKey::of(&key)]
+        }
+    );
+    assert_eq!(
+        known_hosts.check("router2.lab", 22, &key).unwrap(),
+        HostKeyStatus::Unknown
+    );
+
+    known_hosts.remember("router1.lab", 22, &presented).unwrap();
+    assert_eq!(
+        known_hosts.check("router1.lab", 22, &presented).unwrap(),
+        HostKeyStatus::Trusted
+    );
+    assert_eq!(
+        known_hosts.check("router1.lab", 22, &key).unwrap(),
+        HostKeyStatus::Changed {
+            stored: vec![HostKey::of(&presented)]
+        }
+    );
+    // The other port's hashed entry is kept.
+    assert_eq!(
+        known_hosts.check("router1.lab", 2222, &other_port).unwrap(),
+        HostKeyStatus::Trusted
+    );
+}
+
+/// A damaged key under a hashed name for the host fails the check, as a
+/// damaged plain entry does.
+#[test]
+fn a_damaged_entry_under_a_hashed_name_is_an_error() {
+    let data = TempDir::new().unwrap();
+    std::fs::write(
+        data.path().join(FILE_NAME),
+        format!("{} ssh-ed25519 AAAA-truncated\n", hashed("10.0.0.2")),
+    )
+    .unwrap();
+    let known_hosts = KnownHosts::in_data_folder(data.path());
+    let key = random_key();
+    assert!(known_hosts.check("10.0.0.2", 22, &key).is_err());
+    assert_eq!(
+        known_hosts.check("10.0.0.3", 22, &key).unwrap(),
+        HostKeyStatus::Unknown
+    );
+}
+
+/// Against a server: a hashed entry for its address and port means no
+/// question; a hashed entry with another key is shown as a change.
+#[tokio::test]
+async fn a_server_under_a_hashed_name_connects_and_a_changed_key_is_a_change() {
+    let mut server = TestSshServer::start().await;
+    let data = TempDir::new().unwrap();
+    let name = format!("[127.0.0.1]:{}", server.port());
+    std::fs::write(
+        data.path().join(FILE_NAME),
+        format!(
+            "{} {}\n",
+            hashed(&name),
+            server.host_key().to_openssh().unwrap()
+        ),
+    )
+    .unwrap();
+    let manager = SessionManager::new(KnownHosts::in_data_folder(data.path()));
+    let (id, mut events) = open(&manager, &server).await;
+    connected(&mut events).await;
+    manager.close(id).unwrap();
+
+    let old_key = server.host_key().clone();
+    server.replace_with_new_host_key().await;
+    let (_id, mut events) = open(&manager, &server).await;
+    let question = next_host_key_question(&mut events).await;
+    assert!(question.changed());
+    assert_eq!(question.stored, vec![HostKey::of(&old_key)]);
+}
+
+/// Copies of the app (and of `enodix-cli`) share the file: keys remembered
+/// at the same moment from several of them are all kept.
+#[test]
+fn keys_remembered_at_once_by_several_copies_are_all_kept() {
+    const COPIES: usize = 8;
+    const HOSTS: usize = 12;
+    let data = TempDir::new().unwrap();
+    let key = random_key();
+    std::thread::scope(|scope| {
+        for copy in 0..COPIES {
+            let (folder, key) = (data.path(), &key);
+            scope.spawn(move || {
+                // Each its own store, as each copy of the app has.
+                let known_hosts = KnownHosts::in_data_folder(folder);
+                for host in 0..HOSTS {
+                    known_hosts
+                        .remember(&format!("copy{copy}-host{host}"), 22, key)
+                        .unwrap();
+                }
+            });
+        }
+    });
+    let known_hosts = KnownHosts::in_data_folder(data.path());
+    let mut lost = Vec::new();
+    for copy in 0..COPIES {
+        for host in 0..HOSTS {
+            let host = format!("copy{copy}-host{host}");
+            if known_hosts.check(&host, 22, &key).unwrap() != HostKeyStatus::Trusted {
+                lost.push(host);
+            }
+        }
+    }
+    assert!(lost.is_empty(), "lost: {lost:?}");
+}
+
+/// `[a]:2222` at port 22 would be written as the entry of `a` at port
+/// 2222: a name with brackets is refused, so the two never share a key.
+/// IPv6 addresses keep their colons.
+#[test]
+fn a_name_in_brackets_is_not_remembered_as_the_entry_of_another_port() {
+    let known_hosts = KnownHosts::in_memory();
+    let key = random_key();
+    for host in ["[a]:2222", "[a]", "a]", "[a", "[fe80::1]"] {
+        assert!(
+            known_hosts.remember(host, 22, &key).is_err(),
+            "{host:?} was remembered"
+        );
+    }
+    assert_eq!(
+        known_hosts.check("a", 2222, &key).unwrap(),
+        HostKeyStatus::Unknown
+    );
+    known_hosts.remember("fe80::1", 22, &key).unwrap();
+    known_hosts.remember("fe80::1", 2222, &key).unwrap();
+    assert_eq!(
+        known_hosts.check("FE80::1", 2222, &key).unwrap(),
+        HostKeyStatus::Trusted
+    );
+}
+
+/// A device with an RSA key the user trusts that gains an Ed25519 key (an
+/// upgrade) offers both: the session asks for the type already stored, as
+/// OpenSSH does, so the trusted key is presented and nothing is asked.
+#[tokio::test]
+async fn a_device_that_gains_a_key_type_presents_the_type_already_trusted() {
+    let rsa = russh::keys::load_secret_key(support::rsa_client_key(), None).unwrap();
+    let rsa_public = rsa.public_key().clone();
+    let server = TestSshServer::start_tuned(move |config| config.keys.push(rsa)).await;
+    let data = TempDir::new().unwrap();
+    let known_hosts = KnownHosts::in_data_folder(data.path());
+    known_hosts
+        .remember("127.0.0.1", server.port(), &rsa_public)
+        .unwrap();
+    let manager = SessionManager::new(known_hosts);
+
+    let (_id, mut events) = open(&manager, &server).await;
+    connected(&mut events).await;
+}
+
+/// With nothing stored, the same device presents its best key type.
+#[tokio::test]
+async fn a_device_with_two_key_types_first_shows_its_best_one() {
+    let rsa = russh::keys::load_secret_key(support::rsa_client_key(), None).unwrap();
+    let server = TestSshServer::start_tuned(move |config| config.keys.push(rsa)).await;
+    let data = TempDir::new().unwrap();
+    let manager = SessionManager::new(KnownHosts::in_data_folder(data.path()));
+    let (_id, mut events) = open(&manager, &server).await;
+    let question = next_host_key_question(&mut events).await;
+    assert_eq!(question.key, HostKey::of(server.host_key()));
+    assert_eq!(question.key.algorithm, "ssh-ed25519");
+}

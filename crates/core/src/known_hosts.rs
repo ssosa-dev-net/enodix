@@ -4,9 +4,11 @@
 //! format, so other tools can read it.
 //!
 //! The file is read again on every check, so keys trusted by another window
-//! (or edited by hand) count at once. Lines this module does not understand
-//! (comments, plain entries under hashed host names) are ignored and kept
-//! as they are when it writes the file. The marker lines are read but never
+//! (or edited by hand) count at once. An entry's host may be hashed
+//! (`|1|salt|hash`, as `ssh-keygen -H` and `HashKnownHosts yes` write it):
+//! it counts as the entry of the one name it hashes. Lines this module does
+//! not understand (comments, anything else) are ignored and kept as they
+//! are when it writes the file. The marker lines are read but never
 //! written by the app: `@cert-authority` lines by
 //! [`KnownHosts::certificate_authorities`] (the authorities whose host
 //! certificates are trusted) and `@revoked` lines by [`KnownHosts::revoked`]
@@ -15,10 +17,19 @@
 //! read fails the check rather than counting as no key.
 //!
 //! Any stored key differing from the presented one counts as a change, even
-//! of another key type (OpenSSH compares within a type): russh's host-key
-//! algorithm preference is fixed, so a type switch is itself suspicious.
-//! Writes are serialised within one process only; two app instances
-//! trusting keys at the same moment can lose one of them (known limit).
+//! of another key type (OpenSSH compares within a type). A session asks the
+//! device for the key types already stored for it first, as OpenSSH does,
+//! so a device that gains a type keeps presenting the trusted one.
+//!
+//! Copies of the app and of `enodix-cli` share the file. Every save holds
+//! an exclusive lock on [`LOCK_FILE_NAME`] beside it, from reading the file
+//! to putting the new one in place, so two copies remembering keys at the
+//! same moment take turns and neither loses the other's key. The lock is
+//! the system's (`File::lock`), let go of with the process's handles; the
+//! lock file stays. Readers take no lock, except one that finds no file or
+//! is refused it while a lock file is there: it waits for the writer and
+//! reads again, as Windows can leave the name missing for a moment while a
+//! file is replaced.
 
 use std::fs;
 use std::io;
@@ -30,6 +41,10 @@ use serde::Serialize;
 
 /// The known-hosts file's name inside the data folder.
 pub const FILE_NAME: &str = "known_hosts";
+
+/// The name of the lock file beside the known-hosts file (see the module's
+/// documentation).
+pub const LOCK_FILE_NAME: &str = "known_hosts.lock";
 
 /// The port at which OpenSSH writes a host by its bare name.
 const SSH_PORT: u16 = 22;
@@ -115,7 +130,7 @@ impl KnownHosts {
         let mut stored: Vec<&PublicKey> = Vec::new();
         for line in &lines {
             match line {
-                Line::Entry { patterns, key, .. } if matches_exactly(patterns, &pattern) => {
+                Line::Entry { patterns, key, .. } if names(patterns, &pattern) => {
                     // A damaged entry must not make a changed key look new.
                     let key = key.as_ref().ok_or_else(|| {
                         store.read_error(format!("the key stored for {pattern} cannot be read"))
@@ -183,7 +198,7 @@ impl KnownHosts {
         let mut stored = Vec::new();
         for line in &lines {
             if let Line::Entry { patterns, key, .. } = line {
-                if matches_exactly(patterns, &pattern) {
+                if names(patterns, &pattern) {
                     let key = key.as_ref().ok_or_else(|| {
                         store.read_error(format!("the key stored for {pattern} cannot be read"))
                     })?;
@@ -253,22 +268,28 @@ impl KnownHosts {
         // separates hosts, whitespace ends the field, a wildcard or `!`
         // matches others, a leading `#`, `@` or `|` is a comment, a marker
         // or a hashed name): trusting a key for `core1,x` would trust it
-        // for `core1` too. A shared workspace can name a host so.
+        // for `core1` too. A shared workspace can name a host so. Brackets
+        // too: `[a]:2222` at port 22 would be written as the entry of `a` at
+        // port 2222. (A colon alone is harmless, and IPv6 addresses need it.)
         if host.is_empty()
             || host
                 .chars()
-                .any(|c| c.is_control() || c.is_whitespace() || ",*?!".contains(c))
+                .any(|c| c.is_control() || c.is_whitespace() || ",*?![]".contains(c))
             || host.starts_with(['#', '@', '|'])
         {
             return Err(store.write_error(format!(
                 "{host:?} is not a host name or address that can be remembered"
             )));
         }
-        let mut lines = store.load()?;
+        // Held from reading the file to putting the new one in place.
+        let _saving = store.lock_for_saving()?;
+        let mut lines = store.load_as(Reader::Saving)?;
         let pattern = pattern(host, port);
         lines.retain_mut(|line| match line {
             Line::Entry { patterns, .. } => {
-                patterns.retain(|p| !p.eq_ignore_ascii_case(&pattern));
+                // A hashed name for the host goes too: left, its old key
+                // would make the new one look changed.
+                patterns.retain(|p| !names(std::slice::from_ref(p), &pattern));
                 !patterns.is_empty()
             }
             Line::Other(_) => true,
@@ -309,9 +330,9 @@ impl Line {
         let Some((patterns, rest)) = trimmed.split_once(char::is_whitespace) else {
             return other();
         };
-        // Comments, markers (`@revoked`, `@cert-authority`) and hashed names
-        // never match a host here.
-        if patterns.starts_with(['#', '@', '|']) {
+        // Comments and markers (`@revoked`, `@cert-authority`, read by
+        // `marker_line`) are no plain entries. Hashed names are.
+        if patterns.starts_with(['#', '@']) {
             return other();
         }
         let key_text = rest.trim();
@@ -333,21 +354,39 @@ impl Line {
 }
 
 impl Store {
+    /// The lines of the file, read by one that does not hold the save lock.
     fn load(&self) -> Result<Vec<Line>, KnownHostsError> {
+        self.load_as(Reader::Outside)
+    }
+
+    fn load_as(&self, reader: Reader) -> Result<Vec<Line>, KnownHostsError> {
         match self {
             Self::Memory(lines) => Ok(lines.clone()),
-            Self::File(file) => match fs::read_to_string(file) {
+            Self::File(file) => {
+                let text = read(file, reader).map_err(|error| self.read_error(error))?;
+                let Some(text) = text else {
+                    return Ok(Vec::new());
+                };
                 // A byte-order mark some editors put at the start of a file
                 // is no part of its first line. It is not kept on a save.
-                Ok(text) => Ok(text
+                Ok(text
                     .strip_prefix('\u{feff}')
                     .unwrap_or(&text)
                     .lines()
                     .map(Line::parse)
-                    .collect()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-                Err(error) => Err(self.read_error(error)),
-            },
+                    .collect())
+            }
+        }
+    }
+
+    /// The lock held around a save (see the module's documentation): none
+    /// for keys kept in memory, which the mutex already guards.
+    fn lock_for_saving(&self) -> Result<Option<SaveLock>, KnownHostsError> {
+        match self {
+            Self::Memory(_) => Ok(None),
+            Self::File(file) => SaveLock::take(file)
+                .map(Some)
+                .map_err(|error| self.write_error(format!("cannot lock the file: {error}"))),
         }
     }
 
@@ -386,13 +425,94 @@ impl Store {
     }
 }
 
+/// The text of `file`, `None` if there is none. Windows can leave the name
+/// missing, or the old file refusing to open, for a moment while another
+/// copy of the app replaces it: where a lock file says some copy has saved
+/// here, a reader that meets either waits for any save going on and reads
+/// again before concluding anything. One holding the save lock waits for
+/// nobody: no save but its own can be going on.
+fn read(file: &Path, reader: Reader) -> io::Result<Option<String>> {
+    let missing = |error: io::Error| match error.kind() {
+        io::ErrorKind::NotFound => Ok(None),
+        _ => Err(error),
+    };
+    match fs::read_to_string(file) {
+        Ok(text) => Ok(Some(text)),
+        Err(error)
+            if reader == Reader::Outside
+                && matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+        {
+            match SaveLock::wait_for_any(file) {
+                Some(_waited) => fs::read_to_string(file).map(Some).or_else(missing),
+                None => missing(error),
+            }
+        }
+        Err(error) => missing(error),
+    }
+}
+
+/// Who reads the file: one holding the save lock, or anyone else.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reader {
+    Saving,
+    Outside,
+}
+
+/// The exclusive lock on the lock file beside the known-hosts file, held
+/// around a save; let go of when dropped, or by the system if the process
+/// dies.
+struct SaveLock(fs::File);
+
+impl SaveLock {
+    /// Waits for the lock of `file` (holders keep it for milliseconds),
+    /// making the lock file, and its folder, if there are none.
+    fn take(file: &Path) -> io::Result<Self> {
+        if let Some(folder) = file.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_file(file))?;
+        lock.lock()?;
+        Ok(Self(lock))
+    }
+
+    /// Waits for a save of `file` going on, if any copy of the app has ever
+    /// saved it; `None` if there is no lock file (or it cannot be locked).
+    fn wait_for_any(file: &Path) -> Option<Self> {
+        let lock = fs::File::open(lock_file(file)).ok()?;
+        lock.lock_shared().ok()?;
+        Some(Self(lock))
+    }
+}
+
+impl Drop for SaveLock {
+    fn drop(&mut self) {
+        // Closing the file lets go too; Windows may take a moment for that.
+        let _ = self.0.unlock();
+    }
+}
+
+/// The lock file beside `file`: [`LOCK_FILE_NAME`] for the app's.
+fn lock_file(file: &Path) -> PathBuf {
+    let mut path = file.as_os_str().to_owned();
+    path.push(".lock");
+    PathBuf::from(path)
+}
+
 /// Writes `text` to a temporary file beside `file`, then puts it in place,
 /// so that a crash never leaves half a file. Creates the folder if needed.
 fn write_atomically(file: &Path, text: &str) -> io::Result<()> {
     if let Some(folder) = file.parent() {
         fs::create_dir_all(folder)?;
     }
-    // Named per process, so that two app instances never share it.
+    // Named per process; the save lock keeps two saves from sharing it.
     let mut temporary = file.as_os_str().to_owned();
     temporary.push(format!(".{}.tmp", std::process::id()));
     let temporary = PathBuf::from(temporary);
@@ -411,10 +531,14 @@ fn pattern(host: &str, port: u16) -> String {
     }
 }
 
-/// Whether a line's patterns name exactly `pattern`. Wildcards and
-/// negations are not interpreted: they never match.
-fn matches_exactly(patterns: &[String], pattern: &str) -> bool {
-    patterns.iter().any(|p| p.eq_ignore_ascii_case(pattern))
+/// Whether an entry's patterns name exactly `pattern`, plainly or hashed
+/// (`|1|salt|hash`). Wildcards and negations are not interpreted: they
+/// never match.
+fn names(patterns: &[String], pattern: &str) -> bool {
+    patterns.iter().any(|p| match p.strip_prefix("|1|") {
+        Some(hashed) => matches_hashed(hashed, pattern),
+        None => p.eq_ignore_ascii_case(pattern),
+    })
 }
 
 /// Whether `keys` holds `key` (the key itself, whatever its comment).
