@@ -3375,6 +3375,16 @@ async function main() {
   ) {
     fail("the logging setting does not warn that logs can contain secrets");
   }
+  // The Backspace and Delete settings are among the connection settings.
+  for (const key of ["backspace", "delete_key"]) {
+    if (
+      !(await evaluate(
+        `!!document.querySelector(${JSON.stringify(`${HOST_EDITOR} [data-setting=${key}]`)})`,
+      ))
+    ) {
+      fail(`the host editor has no ${key} setting`);
+    }
+  }
   await closeHostEditor(evaluate);
   if (!(await hostActionOffered(evaluate, "data-open-logs"))) {
     fail("the side panel has no action to open the host's log folder");

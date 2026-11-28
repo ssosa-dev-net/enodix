@@ -336,7 +336,7 @@ impl TestSession<'_> {
         self.send(text.as_bytes(), "typed");
     }
 
-    fn send(&self, bytes: &[u8], origin: &str) {
+    pub fn send(&self, bytes: &[u8], origin: &str) {
         self.app.call(
             "session_input",
             json!({ "id": self.id, "data": bytes, "origin": origin, "paste": null }),

@@ -238,3 +238,47 @@ fn log_in_by_telnet(session: &mut super::app::TestSession<'_>) {
     session.type_text(&format!("{PASSWORD}\r"));
     session.output_showing(&String::from_utf8_lossy(TELNET_PROMPT));
 }
+
+#[test]
+fn backspace_and_delete_send_what_the_host_wants_and_only_when_typed() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&[(
+        "r1.yaml",
+        format!(
+            "address: 127.0.0.1\nport: {}\ncredential_profile: lab\n\
+             backspace: control-h\ndelete_key: delete\n",
+            server.port()
+        ),
+    )]);
+    let app = TestApp::start();
+    open(&app, &root);
+    app.call(
+        "profile_save",
+        json!({
+            "previous": null,
+            "draft": {
+                "name": "lab",
+                "username": USERNAME,
+                "auth": { "kind": "password", "password": PASSWORD },
+            },
+        }),
+    );
+    let mut session = app.open_session(json!({ "kind": "host", "id": host("r1.yaml") }));
+    session.host_key_question();
+    app.call(
+        "session_decide_host_key",
+        json!({ "id": session.id, "decision": "trustOnce" }),
+    );
+    session.connected();
+    session.output_showing(&String::from_utf8_lossy(PROMPT));
+
+    // The scripted shell echoes what it receives.
+    session.send(b"a\x7f", "pasted");
+    session.output_showing("a\x7f");
+    session.send(b"\x7f", "typed");
+    session.output_showing("a\x7f\x08");
+    session.send(b"\x1b[3~", "typed");
+    session.output_showing("a\x7f\x08\x7f");
+    app.workspace_answers();
+    session.close();
+}

@@ -17,6 +17,10 @@ export type Protocol = "ssh" | "telnet" | "serial";
 export type Environment = "production" | "staging" | "lab";
 
 /** How a device's bytes stand for characters. */
+/** What the Backspace key sends (#100). */
+export type BackspaceKey = "delete" | "control-h";
+/** What the Delete key sends (#100). */
+export type DeleteKey = "vt220" | "delete" | "control-h";
 export type Encoding = "utf-8" | "iso-8859-1" | "windows-1252" | "cp437";
 
 /** The terminal type a session announces (`TERM`). */
@@ -80,6 +84,10 @@ export interface Settings {
   paste_line_delay: number | null;
   terminal_type: TerminalType | null;
   encoding: Encoding | null;
+  /** What the Backspace key sends. */
+  backspace: BackspaceKey | null;
+  /** What the Delete key sends. */
+  delete_key: DeleteKey | null;
   /** The kind of device (`eos`, `srlinux`, ...); any text. */
   platform: string | null;
   web_links: WebLink[];
@@ -130,6 +138,10 @@ export interface EffectiveSettings {
   terminal_type: Effective<TerminalType>;
   /** `utf-8` by default. */
   encoding: Effective<Encoding>;
+  /** `delete` (`0x7F`) by default. */
+  backspace: Effective<BackspaceKey>;
+  /** `vt220` (`ESC [ 3 ~`) by default. */
+  delete_key: Effective<DeleteKey>;
   platform: Effective<string> | null;
   web_links: Effective<WebLink>[];
   forwards: Effective<ForwardSetting>[];

@@ -10,6 +10,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use serde::Serialize;
 
 use super::{SessionId, Transport};
+use crate::keys::KeyMap;
 use crate::paste::PasteSafety;
 use crate::workspace::{HostId, HostMove, Role, Workspace};
 
@@ -33,6 +34,10 @@ pub struct SessionRecord {
     pub workspace: Option<PathBuf>,
     /// The host's environment and paste line delay.
     pub safety: PasteSafety,
+    /// What the host's Backspace and Delete keys send (#100); the interface
+    /// does not need it, the core rewrites the keys.
+    #[serde(skip)]
+    pub keys: KeyMap,
     /// The host's role.
     pub role: Option<Role>,
     /// Why the session is not safe, when it is not an enodix session at all:
@@ -53,6 +58,7 @@ impl SessionRecord {
             host: None,
             workspace: None,
             safety: PasteSafety::default(),
+            keys: KeyMap::default(),
             role: None,
             insecure: None,
         }
@@ -95,6 +101,7 @@ impl SessionRecord {
             host: Some(id.clone()),
             workspace: Some(workspace.root().to_path_buf()),
             safety: resolved.paste_safety(),
+            keys: KeyMap::of(&resolved.settings),
             role: workspace.host_role(id),
             insecure: None,
         })
@@ -124,6 +131,15 @@ impl SessionRecord {
         self.host_in(workspace)
             .and_then(|host| workspace.resolve_host(host))
             .map_or(self.safety, |resolved| resolved.paste_safety())
+    }
+
+    /// What the session's Backspace and Delete keys send: the host's
+    /// settings as `workspace` has them now, as [`Self::safety_in`] does,
+    /// otherwise what it opened with.
+    pub fn keys_in(&self, workspace: &Workspace) -> KeyMap {
+        self.host_in(workspace)
+            .and_then(|host| workspace.resolve_host(host))
+            .map_or(self.keys, |resolved| KeyMap::of(&resolved.settings))
     }
 }
 
@@ -168,6 +184,15 @@ impl SessionRecords {
             return PasteSafety::default();
         };
         workspace.map_or(record.safety, |workspace| record.safety_in(workspace))
+    }
+
+    /// What `session`'s Backspace and Delete keys send (#100): default for a
+    /// session without a record.
+    pub fn keys(&self, session: SessionId, workspace: Option<&Workspace>) -> KeyMap {
+        let Some(record) = self.get(session) else {
+            return KeyMap::default();
+        };
+        workspace.map_or(record.keys, |workspace| record.keys_in(workspace))
     }
 
     /// The hosts of `moves` in the workspace at `root` have new ids: the
