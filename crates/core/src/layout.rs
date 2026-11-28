@@ -119,14 +119,20 @@ pub struct Pane {
     pub active: Option<TabId>,
 }
 
-/// Two or more parts laid out one way, in equal shares. Never holds a split
+/// Two or more parts laid out one way, each with a share of the room (#103):
+/// equal at first, moved by [`Layout::set_divider`]. Never holds a split
 /// going the same way (that one's children join this one), nor fewer than
 /// two children.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SplitNode {
     pub direction: Split,
     pub children: Vec<Node>,
+    /// One share per child, each above zero, together 1.
+    pub shares: Vec<f64>,
 }
+
+/// The least a divider leaves to either of the two parts beside it.
+pub const MIN_SHARE_RATIO: f64 = 0.05;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LayoutError {
@@ -462,6 +468,25 @@ impl Layout {
         Ok(id)
     }
 
+    /// Moves the divider on the right (`Split::Right`) or lower (`Split::Down`)
+    /// edge of `pane`'s branch of the layout, so that the part before it takes
+    /// `ratio` of the room the two parts beside the divider share (kept
+    /// between [`MIN_SHARE_RATIO`] and its complement). `None` evens the two.
+    /// Returns whether `pane` has such a divider.
+    pub fn set_divider(
+        &mut self,
+        pane: PaneId,
+        direction: Split,
+        ratio: Option<f64>,
+    ) -> Result<bool, LayoutError> {
+        self.find_pane(pane)?;
+        let moved = set_divider_in(&mut self.root, pane, direction, ratio);
+        if moved {
+            self.changed();
+        }
+        Ok(moved)
+    }
+
     /// Removes `pane`, giving its tabs to the pane before it in reading order
     /// (after its own), else the one after it (before its own). That pane
     /// keeps showing its tab, unless `pane` was the active one: then it shows
@@ -629,6 +654,7 @@ fn split_at(node: &mut Node, id: PaneId, direction: Split, new: &mut Option<Pane
             *node = Node::Split(SplitNode {
                 direction,
                 children: vec![old, Node::Pane(new)],
+                shares: vec![0.5, 0.5],
             });
         }
         Node::Pane(_) => {}
@@ -640,6 +666,10 @@ fn split_at(node: &mut Node, id: PaneId, direction: Split, new: &mut Option<Pane
                 .filter(|_| split.direction == direction);
             if let Some(at) = here {
                 let new = new.take().expect("put in once");
+                // The new pane takes half of the room the old one had.
+                let half = split.shares[at] / 2.0;
+                split.shares[at] = half;
+                split.shares.insert(at + 1, half);
                 split.children.insert(at + 1, Node::Pane(new));
                 return;
             }
@@ -657,9 +687,18 @@ fn split_at(node: &mut Node, id: PaneId, direction: Split, new: &mut Option<Pane
 fn remove_pane(root: &mut Node, id: PaneId) {
     fn remove(node: &mut Node, id: PaneId) {
         if let Node::Split(split) = node {
-            split
-                .children
-                .retain(|child| !matches!(child, Node::Pane(pane) if pane.id == id));
+            let mut shares = std::mem::take(&mut split.shares).into_iter();
+            let mut kept = Vec::new();
+            split.children.retain(|child| {
+                let share = shares.next().unwrap_or(0.0);
+                let keep = !matches!(child, Node::Pane(pane) if pane.id == id);
+                if keep {
+                    kept.push(share);
+                }
+                keep
+            });
+            split.shares = kept;
+            normalize(&mut split.shares);
             for child in &mut split.children {
                 remove(child, id);
             }
@@ -678,16 +717,66 @@ fn tidy(node: &mut Node) {
     }
     let direction = split.direction;
     let children = std::mem::take(&mut split.children);
-    for child in children {
+    let shares = std::mem::take(&mut split.shares);
+    for (child, share) in children.into_iter().zip(shares) {
         match child {
             Node::Split(inner) if inner.direction == direction => {
+                // The merged children keep their size: their share of the
+                // room the inner split had, within the room it had here.
+                split
+                    .shares
+                    .extend(inner.shares.iter().map(|inner_share| inner_share * share));
                 split.children.extend(inner.children);
             }
-            other => split.children.push(other),
+            other => {
+                split.children.push(other);
+                split.shares.push(share);
+            }
         }
     }
+    normalize(&mut split.shares);
     if split.children.len() == 1 {
         let only = split.children.pop().expect("one child");
         *node = only;
     }
+}
+
+/// Scales `shares` to add up to 1.
+fn normalize(shares: &mut [f64]) {
+    let total: f64 = shares.iter().sum();
+    if total > 0.0 {
+        for share in shares {
+            *share /= total;
+        }
+    }
+}
+
+/// Moves the divider after the child holding `pane`'s branch, in the nearest
+/// split going `direction` where that branch is not the last child.
+fn set_divider_in(node: &mut Node, pane: PaneId, direction: Split, ratio: Option<f64>) -> bool {
+    let Node::Split(split) = node else {
+        return false;
+    };
+    let holding = split.children.iter().position(|child| {
+        let mut found = false;
+        each_pane(child, &mut |p| found |= p.id == pane);
+        found
+    });
+    let Some(at) = holding else { return false };
+    // A deeper split going the same way holds the divider nearer the pane.
+    if set_divider_in(&mut split.children[at], pane, direction, ratio) {
+        return true;
+    }
+    if split.direction != direction || at + 1 >= split.children.len() {
+        return false;
+    }
+    let pair = split.shares[at] + split.shares[at + 1];
+    let first = match ratio {
+        Some(ratio) => ratio.clamp(MIN_SHARE_RATIO, 1.0 - MIN_SHARE_RATIO) * pair,
+        // Even: the two take the same.
+        None => pair / 2.0,
+    };
+    split.shares[at] = first;
+    split.shares[at + 1] = pair - first;
+    true
 }

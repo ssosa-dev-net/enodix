@@ -5,6 +5,12 @@ in the project's tracker.
 
 ## Unreleased
 
+### Added
+
+- The divider between split panes can be dragged, moved with the arrow
+  keys, and evened with a double click; the sizes are kept in the layout,
+  also in session windows [103].
+
 ### Security
 
 - A serial port setting can only be a port's name: `COM3` or `\\.\COM3` on

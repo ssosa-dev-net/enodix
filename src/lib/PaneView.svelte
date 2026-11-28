@@ -8,6 +8,7 @@
   import type { Attachment } from "svelte/attachments";
   import type {
     LayoutNode,
+    SplitNode,
     PaneId,
     SplitDirection,
     TabId,
@@ -42,6 +43,14 @@
     newTab: (pane: PaneId) => void;
     split: (pane: PaneId, direction: SplitDirection) => void;
     closePane: (pane: PaneId) => void;
+    /** Moves a divider (#103): `pane` is the branch's `edgePane`;
+     * `ratio` is the part before it taking that much of the two parts'
+     * room, null evening them. */
+    divider: (
+      pane: PaneId,
+      direction: SplitDirection,
+      ratio: number | null,
+    ) => void;
     /** Adds every tab of the pane to the multi-send group. */
     joinPane: (pane: PaneId) => void;
     /** Gives the shown terminal the keys again (a menu of the bar closed). */
@@ -55,7 +64,8 @@
 
 <script lang="ts">
   import PaneView from "./PaneView.svelte";
-  import { panesOf } from "./layout";
+  import { edgePane, panesOf } from "./layout";
+  import SplitDivider from "./SplitDivider.svelte";
   import RoleIcon from "./RoleIcon.svelte";
   import { VIEWS } from "./views";
   import { ENVIRONMENT_NAMES } from "./paste";
@@ -82,6 +92,8 @@
      * window's (#85) offers neither, only split and close pane.
      */
     connects?: boolean;
+    /** The share of its split's room (#103). */
+    grow?: number;
   }
 
   let {
@@ -92,7 +104,21 @@
     top = true,
     right = true,
     connects = true,
+    grow = 1,
   }: Props = $props();
+
+  /** The divider being dragged, after the child `index`: its ratio now. */
+  let live = $state<{ index: number; ratio: number } | null>(null);
+
+  /** Child `index`'s share, with the divider being dragged applied. */
+  function shareOf(split: SplitNode, index: number): number {
+    const shares = split.shares;
+    if (live && (index === live.index || index === live.index + 1)) {
+      const pair = shares[live.index] + shares[live.index + 1];
+      return index === live.index ? pair * live.ratio : pair * (1 - live.ratio);
+    }
+    return shares[index];
+  }
 
   const STATE_TEXT = {
     connecting: "Connecting",
@@ -292,10 +318,30 @@
 </script>
 
 {#if node.kind === "split"}
-  <div class="split {node.direction}" class:corner={top && right}>
+  <div
+    class="split {node.direction}"
+    class:corner={top && right}
+    style:flex-grow={grow}
+  >
     {#each node.children as child, index (child.kind === "pane" ? `p${child.id}` : `s${panesOf(child)[0].id}`)}
       {@const last = index === node.children.length - 1}
+      {#if index > 0}
+        {@const before = node.shares[index - 1]}
+        <SplitDivider
+          direction={node.direction}
+          ratio={before / (before + node.shares[index])}
+          onlive={(ratio) =>
+            (live = ratio === null ? null : { index: index - 1, ratio })}
+          oncommit={(ratio) =>
+            handlers.divider(
+              edgePane(node.children[index - 1]),
+              node.direction,
+              ratio,
+            )}
+        />
+      {/if}
       <PaneView
+        grow={shareOf(node, index)}
         node={child}
         {activePane}
         {several}
@@ -312,6 +358,7 @@
     class="pane"
     class:active={pane.id === activePane}
     class:corner={top && right}
+    style:flex-grow={grow}
     data-pane={pane.id}
   >
     <!-- At the top, the bar's empty parts drag the window and a double
@@ -533,7 +580,6 @@
     min-width: 0;
     min-height: 0;
     flex: 1 1 0;
-    gap: 2px;
     background: var(--border);
   }
 

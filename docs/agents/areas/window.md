@@ -90,6 +90,21 @@ Down, children }` (no single-child splits, no same-direction nesting:
 pane, index)` (index among the other tabs), `split` (moves the shown tab
   into the new pane only if the pane has >1 tab), `close_pane` (tabs go
   to the neighbour in reading order). Tests: `tests/layout.rs`.
+  Split sizes (#103): `SplitNode.shares` (one per child, sum 1; equal at
+  first, a new pane halves the share of the one it split, a closed one
+  hands its room to the others in proportion, a merged split scales its
+  shares into the parent's). `Layout::set_divider(pane, direction,
+  ratio)` moves the divider after the pane's branch (the nearest split
+  going `direction` where the branch is not last): only the two parts
+  beside it change, `ratio` (clamped 5..95%) is the first one's part of
+  their sum, `None` evens them. The interface names a divider by
+  `edgePane(part before it)` (the last pane in reading order, so no deeper
+  same-direction split answers first). `SplitDivider.svelte` is a
+  focusable separator (`[data-divider=right|down]`; arrows 2%, double
+  click evens); a drag shows the ratio locally (`PaneView` `live`) and
+  commits once on release. Terminals follow through the pane bodies' resize
+  observer. Tests: `tests/layout.rs`, `PaneView.test.ts`, one smoke step
+  (keys and double click; the pointer drag is not driven there).
   One layout per window (#83, `src/layout/windows.rs`): `Windows` holds a
   `Layout` per `WindowId` (`WindowId::MAIN` always, never closed:
   `LayoutError::MainWindow`) and the app's multi-send group

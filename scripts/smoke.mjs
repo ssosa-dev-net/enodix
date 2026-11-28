@@ -15610,6 +15610,41 @@ async function tabsAndPanes({
   await screenshot("split-panes");
   step("the window split right and down, each pane showing its own session");
 
+  // The divider between panes (#103): keys move it, a double click evens
+  // the two panes, and the terminals follow their panes.
+  const firstPaneWidth = () =>
+    evaluate(
+      `document.querySelector("[data-divider=right]").previousElementSibling.getBoundingClientRect().width`,
+    );
+  const otherPaneWidth = () =>
+    evaluate(
+      `document.querySelector("[data-divider=right]").nextElementSibling.getBoundingClientRect().width`,
+    );
+  const keyDivider = (key) =>
+    evaluate(
+      `document.querySelector("[data-divider=right]").dispatchEvent(new KeyboardEvent("keydown", { key: ${json(key)}, bubbles: true }))`,
+    );
+  await until("the panes of an even split", async () => {
+    const [x, y] = [await firstPaneWidth(), await otherPaneWidth()];
+    return Math.abs(x - y) < 2;
+  });
+  const evenWidth = await firstPaneWidth();
+  for (let i = 0; i < 5; i += 1) await keyDivider("ArrowRight");
+  await until("the divider moved right by keys", async () => {
+    const [x, y] = [await firstPaneWidth(), await otherPaneWidth()];
+    return x > evenWidth + 20 && y < evenWidth - 20;
+  });
+  await evaluate(
+    `document.querySelector("[data-divider=right]").dispatchEvent(new MouseEvent("dblclick", { bubbles: true }))`,
+  );
+  await until("a double click evened the panes", async () => {
+    const [x, y] = [await firstPaneWidth(), await otherPaneWidth()];
+    return Math.abs(x - y) < 2;
+  });
+  step(
+    "the divider between panes moved by the arrow keys and was evened by a double click",
+  );
+
   // The window's buttons (#80) end the top-right pane's bar, cover no tab,
   // and only the bars at the window's top drag it.
   const frame = await evaluate(`(() => {

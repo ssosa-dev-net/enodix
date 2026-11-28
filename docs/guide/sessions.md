@@ -147,6 +147,9 @@ Every session is a tab. Several sessions fit side by side:
 - **Split right** and **Split down** (buttons at the right of a pane's tab
   bar, or in its "…" menu when the pane is narrow) cut a pane in two.
 - **Close pane** moves its tabs to the pane next to it.
+- Drag the divider between two panes to resize them, or focus it and use
+  the arrow keys; a double click evens the two. The sizes stay while the
+  window is open, whatever tab moves, and a session window has them too.
 - Drag a tab by its title to another pane, or along the bar to reorder it.
 - **New connection in this pane** (the + button) opens another session.
 - Ctrl+Tab and Ctrl+Shift+Tab (or Ctrl+PageDown and Ctrl+PageUp) switch

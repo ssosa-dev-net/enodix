@@ -532,6 +532,7 @@ fn the_layout_reaches_the_interface_as_a_tree() {
         json!({
             "root": {
                 "kind": "split",
+            "shares": [0.5, 0.5],
                 "direction": "down",
                 "children": [
                     { "kind": "pane", "id": left.0, "tabs": [a.0], "active": a.0 },
@@ -700,4 +701,153 @@ fn the_interface_sees_each_tabs_kind_and_subject() {
             history.0.to_string(): { "kind": "view", "view": "config-history", "subject": "r1.yaml" },
         })
     );
+}
+
+fn shares(layout: &Layout) -> Vec<f64> {
+    let Node::Split(split) = layout.root() else {
+        panic!("expected a split")
+    };
+    split.shares.clone()
+}
+
+fn near(left: &[f64], right: &[f64]) {
+    assert_eq!(left.len(), right.len(), "{left:?} against {right:?}");
+    for (a, b) in left.iter().zip(right) {
+        assert!((a - b).abs() < 1e-9, "{left:?} against {right:?}");
+    }
+}
+
+#[test]
+fn panes_start_in_equal_shares() {
+    let mut layout = Layout::new();
+    let first = layout.active_pane();
+    let second = layout.split(first, Split::Right).unwrap();
+    layout.split(second, Split::Right).unwrap();
+    near(&shares(&layout), &[0.5, 0.25, 0.25]);
+    // Evened, the two beside a divider are equal.
+    layout.set_divider(first, Split::Right, None).unwrap();
+    near(&shares(&layout), &[0.375, 0.375, 0.25]);
+}
+
+#[test]
+fn a_divider_moves_only_the_two_parts_beside_it() {
+    let mut layout = Layout::new();
+    let first = layout.active_pane();
+    let second = layout.split(first, Split::Right).unwrap();
+    layout.split(second, Split::Right).unwrap();
+    layout.set_divider(first, Split::Right, None).unwrap();
+    near(&shares(&layout), &[0.375, 0.375, 0.25]);
+    let before = layout.revision();
+
+    assert!(layout.set_divider(first, Split::Right, Some(0.8)).unwrap());
+
+    near(&shares(&layout), &[0.6, 0.15, 0.25]);
+    assert!(layout.revision() > before);
+}
+
+#[test]
+fn a_divider_keeps_room_for_both_parts() {
+    let mut layout = Layout::new();
+    let first = layout.active_pane();
+    layout.split(first, Split::Right).unwrap();
+
+    layout.set_divider(first, Split::Right, Some(2.0)).unwrap();
+    near(&shares(&layout), &[0.95, 0.05]);
+    layout.set_divider(first, Split::Right, Some(-1.0)).unwrap();
+    near(&shares(&layout), &[0.05, 0.95]);
+}
+
+#[test]
+fn the_last_pane_has_no_divider_after_it_and_nothing_changes() {
+    let mut layout = Layout::new();
+    let first = layout.active_pane();
+    let second = layout.split(first, Split::Right).unwrap();
+    let before = layout.revision();
+
+    assert!(!layout.set_divider(second, Split::Right, Some(0.9)).unwrap());
+    assert!(!layout.set_divider(first, Split::Down, Some(0.9)).unwrap());
+
+    near(&shares(&layout), &[0.5, 0.5]);
+    assert_eq!(layout.revision(), before);
+    assert_eq!(
+        layout.set_divider(PaneId(999), Split::Right, None),
+        Err(LayoutError::NoSuchPane(PaneId(999)))
+    );
+}
+
+#[test]
+fn a_pane_in_a_nested_split_moves_the_divider_of_its_own_direction() {
+    let mut layout = Layout::new();
+    let left = layout.active_pane();
+    let right = layout.split(left, Split::Right).unwrap();
+    let below = layout.split(right, Split::Down).unwrap();
+
+    // `right` has a divider below it, and none on its right edge's own split
+    // other than the outer one it is last in.
+    assert!(layout.set_divider(right, Split::Down, Some(0.7)).unwrap());
+    assert!(!layout.set_divider(below, Split::Down, Some(0.7)).unwrap());
+    // `below` sits in the last part of the outer split: no divider after it.
+    assert!(!layout.set_divider(below, Split::Right, Some(0.7)).unwrap());
+    // `left` has the outer divider.
+    assert!(layout.set_divider(left, Split::Right, Some(0.3)).unwrap());
+
+    let Node::Split(outer) = layout.root() else {
+        panic!("expected a split")
+    };
+    near(&outer.shares, &[0.3, 0.7]);
+    let Node::Split(inner) = &outer.children[1] else {
+        panic!("expected a split")
+    };
+    near(&inner.shares, &[0.7, 0.3]);
+}
+
+#[test]
+fn closing_a_pane_gives_its_room_to_the_others_in_proportion() {
+    let mut layout = Layout::new();
+    let first = layout.active_pane();
+    let second = layout.split(first, Split::Right).unwrap();
+    let third = layout.split(second, Split::Right).unwrap();
+    layout.set_divider(first, Split::Right, None).unwrap();
+    near(&shares(&layout), &[0.375, 0.375, 0.25]);
+
+    layout.close_pane(second).unwrap();
+
+    assert_eq!(layout.panes(), vec![first, third]);
+    near(&shares(&layout), &[0.6, 0.4]);
+}
+
+#[test]
+fn a_split_merged_into_its_parent_keeps_the_sizes_of_its_panes() {
+    let mut layout = Layout::new();
+    let a = layout.active_pane();
+    let b = layout.split(a, Split::Right).unwrap();
+    let e = layout.split(b, Split::Down).unwrap();
+    layout.split(e, Split::Right).unwrap();
+    // a | (b over (e | f)): the outer split has two parts.
+    near(&shares(&layout), &[0.5, 0.5]);
+
+    layout.close_pane(b).unwrap();
+
+    // The inner split joins the outer one: e and f keep their half, evenly.
+    assert_eq!(layout.panes().len(), 3);
+    near(&shares(&layout), &[0.5, 0.25, 0.25]);
+}
+
+#[test]
+fn a_pane_going_away_with_its_last_tab_gives_its_room_to_the_others() {
+    let mut layout = Layout::new();
+    let first = layout.active_pane();
+    let tabs = open(&mut layout, 3);
+    let second = layout.split(first, Split::Right).unwrap();
+    let third = layout.split(second, Split::Right).unwrap();
+    layout.set_divider(first, Split::Right, Some(0.6)).unwrap();
+    near(&shares(&layout), &[0.45, 0.30, 0.25]);
+
+    // Moving a tab within the panes leaves the sizes alone...
+    layout.move_tab(tabs[0], third, 0).unwrap();
+    near(&shares(&layout), &[0.45, 0.30, 0.25]);
+    // ...until its pane is left empty and goes.
+    layout.move_tab(tabs[1], third, 0).unwrap();
+    assert_eq!(layout.panes(), vec![second, third]);
+    near(&shares(&layout), &[0.30 / 0.55, 0.25 / 0.55]);
 }
