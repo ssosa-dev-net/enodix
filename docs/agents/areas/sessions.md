@@ -6,7 +6,13 @@ The core's session manager and its transports (`crates/core/src/session/`), SSH 
   bytes out, resize, close, state changes). Each transport (`ssh.rs`,
   `telnet.rs`, `serial.rs`) is a function that drives a `Link` and returns a
   `CloseReason`. `tcp.rs` has `tcp::connect` (resolve, per-address timeout
-  share, failure kinds), shared by SSH and telnet.
+  share, failure kinds, Nagle off with `set_nodelay(true)`, #110), shared by
+  SSH (a direct connection, the first leg of a jump chain, file
+  connections) and telnet; later legs are SSH channels, with no socket of
+  their own. russh's `client::Config::nodelay` is not used: it applies only
+  in `client::connect`, which opens its own socket, and the app passes its
+  socket to `client::connect_stream`. Test (in-crate, the socket read back):
+  `tcp.rs` `a_connection_sends_small_writes_at_once`.
 - `src/session/output.rs` — the output pipeline: `SessionEvents::next` batches
   output (idle flush, else 10 ms / 64 KiB), and flow control (`Flow`) counts
   unacknowledged bytes. Consumers **must** acknowledge output
