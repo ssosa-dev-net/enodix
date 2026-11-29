@@ -471,8 +471,9 @@ impl Layout {
     /// Moves the divider on the right (`Split::Right`) or lower (`Split::Down`)
     /// edge of `pane`'s branch of the layout, so that the part before it takes
     /// `ratio` of the room the two parts beside the divider share (kept
-    /// between [`MIN_SHARE_RATIO`] and its complement). `None` evens the two.
-    /// Returns whether `pane` has such a divider.
+    /// between [`MIN_SHARE_RATIO`] and its complement, infinities included;
+    /// NaN moves nothing). `None` evens the two. Returns whether the divider
+    /// moved: `pane` has such a divider, and the ratio is a number.
     pub fn set_divider(
         &mut self,
         pane: PaneId,
@@ -480,6 +481,10 @@ impl Layout {
         ratio: Option<f64>,
     ) -> Result<bool, LayoutError> {
         self.find_pane(pane)?;
+        // Not a number: there is no place to move the divider to.
+        if ratio.is_some_and(f64::is_nan) {
+            return Ok(false);
+        }
         let moved = set_divider_in(&mut self.root, pane, direction, ratio);
         if moved {
             self.changed();

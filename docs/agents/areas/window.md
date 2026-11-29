@@ -102,9 +102,18 @@ pane, index)` (index among the other tabs), `split` (moves the shown tab
   same-direction split answers first). `SplitDivider.svelte` is a
   focusable separator (`[data-divider=right|down]`; arrows 2%, double
   click evens); a drag shows the ratio locally (`PaneView` `live`) and
-  commits once on release. Terminals follow through the pane bodies' resize
-  observer. Tests: `tests/layout.rs`, `PaneView.test.ts`, one smoke step
-  (keys and double click; the pointer drag is not driven there).
+  commits once on release and stays shown until the core's layout answers.
+  Arrow keys pressed before the answers arrive add up from the last ratio
+  sent (`sent`, cleared by the answer that equals it, a drag start or a
+  double click). `set_divider` clamps any ratio (infinities too) and
+  ignores NaN. Terminals follow through the pane bodies' resize observer
+  (each column crossed in a drag is a size change to the device, as with
+  the side panel's resizer). Tests: `tests/layout.rs`, `PaneView.test.ts`
+  (pointer drag, keys with late answers), one smoke step (keys one at a
+  time, each waited for, then a real double click and a real mouse drag).
+  Known: a pane can shrink below the 5% a divider keeps (splitting a small
+  one in two, closing panes), and any new layout during a drag drops its
+  live ratio until the next pointer move.
   One layout per window (#83, `src/layout/windows.rs`): `Windows` holds a
   `Layout` per `WindowId` (`WindowId::MAIN` always, never closed:
   `LayoutError::MainWindow`) and the app's multi-send group

@@ -758,6 +758,34 @@ fn a_divider_keeps_room_for_both_parts() {
 }
 
 #[test]
+fn a_ratio_outside_the_range_is_kept_in_it_and_one_that_is_no_number_changes_nothing() {
+    let mut layout = Layout::new();
+    let first = layout.active_pane();
+    layout.split(first, Split::Right).unwrap();
+
+    for (ratio, expected) in [
+        (0.0, 0.05),
+        (1.0, 0.95),
+        (-3.0, 0.05),
+        (7.0, 0.95),
+        (f64::NEG_INFINITY, 0.05),
+        (f64::INFINITY, 0.95),
+        (0.3, 0.3),
+    ] {
+        assert!(layout
+            .set_divider(first, Split::Right, Some(ratio))
+            .unwrap());
+        near(&shares(&layout), &[expected, 1.0 - expected]);
+    }
+    let before = layout.revision();
+    assert!(!layout
+        .set_divider(first, Split::Right, Some(f64::NAN))
+        .unwrap());
+    near(&shares(&layout), &[0.3, 0.7]);
+    assert_eq!(layout.revision(), before);
+}
+
+#[test]
 fn the_last_pane_has_no_divider_after_it_and_nothing_changes() {
     let mut layout = Layout::new();
     let first = layout.active_pane();

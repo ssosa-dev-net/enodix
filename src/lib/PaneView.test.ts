@@ -5,6 +5,7 @@ import { flushSync, mount, unmount } from "svelte";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import PaneView, { type PaneHandlers } from "./PaneView.svelte";
 import type { LayoutNode } from "./layout";
+import { reactiveProps } from "../test/reactive.svelte";
 
 // The window's buttons ask Tauri for the window; there is none here.
 vi.mock("@tauri-apps/api/window", () => ({
@@ -28,6 +29,15 @@ const pane = (id: number): LayoutNode => ({
   tabs: [],
   active: null,
 });
+
+function split(first: number): LayoutNode {
+  return {
+    kind: "split",
+    direction: "right",
+    children: [pane(1), pane(2)],
+    shares: [first, 1 - first],
+  };
+}
 
 function show(node: LayoutNode) {
   const divider = vi.fn();
@@ -77,20 +87,57 @@ describe("split dividers", () => {
     expect(divider).toHaveBeenCalledTimes(1);
   });
 
-  test("keys pressed before the core answers add up", () => {
-    const divider = show({
-      kind: "split",
-      direction: "right",
-      children: [pane(1), pane(2)],
-      shares: [0.5, 0.5],
+  test("keys pressed while the core's answers arrive keep adding up", () => {
+    const divider = vi.fn();
+    const handlers = {
+      divider,
+      body: () => () => {},
+      tab: () => null,
+    } as unknown as PaneHandlers;
+    const props = reactiveProps({
+      node: split(0.5),
+      activePane: 1,
+      several: true,
+      handlers,
+      connects: false,
     });
+    component = mount(PaneView, { target: document.body, props });
+    flushSync();
     const handle = document.querySelector<HTMLElement>("[data-divider]")!;
-    for (let i = 0; i < 3; i += 1) {
+    const press = () =>
       handle.dispatchEvent(
         new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }),
       );
-    }
+
+    press();
+    press();
+    expect(divider).toHaveBeenLastCalledWith(1, "right", expect.closeTo(0.46));
+    // The answer to the first key comes after the second was sent...
+    props.node = split(0.48);
+    flushSync();
+    // ...and the third counts from the second, not from the answer.
+    press();
     expect(divider).toHaveBeenLastCalledWith(1, "right", expect.closeTo(0.44));
+    // The answer to the last one clears it: the next counts from there.
+    props.node = split(0.44);
+    flushSync();
+    press();
+    expect(divider).toHaveBeenLastCalledWith(1, "right", expect.closeTo(0.42));
+  });
+
+  test("a double click forgets the keys not answered", () => {
+    const divider = show(split(0.5));
+    const handle = document.querySelector<HTMLElement>("[data-divider]")!;
+    const press = () =>
+      handle.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }),
+      );
+    press();
+    handle.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    expect(divider).toHaveBeenLastCalledWith(1, "right", null);
+    // The core refused both; the divider is where it was shown.
+    press();
+    expect(divider).toHaveBeenLastCalledWith(1, "right", expect.closeTo(0.48));
   });
 
   test("a double click evens the two panes", () => {

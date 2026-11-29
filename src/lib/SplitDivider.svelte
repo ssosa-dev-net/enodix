@@ -48,6 +48,7 @@
     if (event.button !== 0) return;
     event.preventDefault();
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    sent = null;
     drag = { last: ratio };
   }
 
@@ -97,7 +98,10 @@
   {onpointermove}
   {onpointerup}
   onpointercancel={onpointerup}
-  ondblclick={() => oncommit(null)}
+  ondblclick={() => {
+    sent = null;
+    oncommit(null);
+  }}
   {onkeydown}
 ></div>
 
