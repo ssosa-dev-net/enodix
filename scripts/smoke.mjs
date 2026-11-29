@@ -9652,7 +9652,7 @@ async function keptLayouts({
     // The shown tab is the production host's: its closed bar names it.
     await until("the production host's closed bar", () =>
       evaluate(`(() => {
-        const button = document.querySelector("[data-closed-connect]");
+        const button = document.querySelector("${SHOWN_SESSION} [data-closed-connect]");
         return !!button && button.textContent.includes("(production)");
       })()`),
     );
