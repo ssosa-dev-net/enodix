@@ -530,27 +530,50 @@ check imports nothing before it has taken that folder off Python's path.
   only asks: a session to such a host asks you before the login whether to
   forward your SSH agent, and nothing is forwarded unless you say so on
   this computer (an "always" is kept in the app's data folder, never in the
-  workspace, and covers that workspace, host, address and port only). Its scripts are code that runs as you, and its
-  platform definitions say what is sent at login (paging off, privileged
-  mode, the show command of back up on login; each must be one line, and a
-  definition whose command holds a line break is refused). Its platforms'
-  file folders, and the host fields a file job's destination is filled
-  from, become paths on SCP's command line for a device without SFTP: a
-  path is sent bare only when it is made of `A-Z a-z 0-9 . _ : / -`, in
-  single quotes when it also holds a space or one of
+  workspace, and covers that workspace, host, address and port only). Its scripts are code that runs as you. Its
+  platform definitions say what a job and a backup on login send (paging
+  off, privileged mode, the show command) and when your enable secret is
+  typed (the privilege password pattern); each command must be one line,
+  and a definition whose command holds a line break is refused. A
+  definition the workspace adds or changes is used for neither until you
+  have read and approved it on this computer: a job's pre-flight shows it
+  and the job does not start until you approve it, and a backup on login
+  asks first; so does a file job that would put the file in the
+  definition's file folder. Its **Back up on login** setting only asks too:
+  the first backup of a host on this computer names the lines it would send
+  and sends nothing until you say so, and asks again if the host's address,
+  port or credential profile changes. What it does not gate, because you
+  see it happen: a snippet with steps waits on the definition's prompt
+  pattern in the session you are watching, after its preview, and the
+  Files tab starts in the definition's file folder (SFTP lists it; over SCP
+  it is the path the form offers you). These approvals are kept in the
+  app's data folder (`approvals.json`), never in the workspace; a
+  definition's covers it exactly as you read it, by a digest of every
+  command, pattern and name, so a changed definition asks again. A
+  command or file folder holding a character that shows as nothing or
+  turns the text around is refused, and what is shown for approval
+  writes such characters out. The app has no list of approvals yet: to
+  take them back, delete `approvals.json` or an entry in it. What a
+  workspace can still cause: the snippets you choose to run send what
+  they say, and a built-in definition's commands are sent to a host whose
+  backup on login you approved. Its platforms' file folders, approved or
+  not, and the host fields a file job's destination is filled from,
+  become paths on SCP's command line for a device without SFTP: a path is
+  sent bare only when it is made of `A-Z a-z 0-9 . _ : / -`, in single
+  quotes when it also holds a space or one of
   `` # $ ( ) * + , ; = ? @ [ ] ` { } ~ ``, and refused before connecting for
   any other character (`'`, `\`, `!`, `" & | < > ^ %`, a line break,
   anything outside ASCII, a leading `-`: see
   [Files on a device](guide/files.md#a-device-with-scp-only)). The command
   lines were run under `sh`, `dash`, `bash`, Windows PowerShell,
   PowerShell 7 and `cmd.exe` without running a second command; zsh, fish
-  and csh were checked against their documented quoting rules only. Its hosts'
-  addresses decide where your logins go. Its serial ports are only ever
-  port names (`COM3`, `\\.\COM3`, or a terminal device under `/dev/tty*`,
-  `/dev/cu*`, `/dev/pts/` or `/dev/serial/`): a network path or any other
-  file is refused, as Windows would otherwise sign in to the server a
-  network path names. Read a workspace you did not
-  write before you use it, as you would a script.
+  and csh were checked against their documented quoting rules only. Its
+  hosts' addresses decide where your logins go. Its serial ports are only
+  ever port names (`COM3`, `\\.\COM3`, or a terminal device under
+  `/dev/tty*`, `/dev/cu*`, `/dev/pts/` or `/dev/serial/`): a network path
+  or any other file is refused, as Windows would otherwise sign in to the
+  server a network path names. Read a workspace you did not write before
+  you use it, as you would a script.
 - **Files from a device.** A file is downloaded under the name the device
   gives it, so a name that could leave the folder you chose (`..\`, a
   drive, `\\server`) or that Windows cannot hold is refused: rename it on

@@ -388,6 +388,17 @@ privilege_command, privilege_prompt, show_config, ignored_lines,
 file_folder }`
   (camelCase over IPC; patterns = `prompt`, `privilege_prompt`,
   `ignored_lines`, `regex` syntax; `check()` names each bad one).
+  `check()` since #89 also refuses `platform::invisible` characters
+  (format characters, U+2028/U+2029) in the three commands, and control
+  or invisible ones in `file_folder`.
+  `PlatformDefinition::digest()` (#89): SHA-256 hex over each set field
+  as length-prefixed (key, value) pairs in a fixed order (other names one
+  pair each); an unset field adds nothing, so a new optional field leaves
+  old digests alone. What approvals key on (`src/approvals.rs`, notes in
+  `jobs.md` and `config-backups.md`): `approvals.json` in the data folder
+  `{ platforms: [{ digest, name }], loginBackups: [{ workspace, host }] }`,
+  read on every check, unreadable = nothing approved and never
+  overwritten; written through `known_hosts::write_atomically`.
   `file_folder` (#102): where files belong on the device, as it writes
   the path; not a pattern; trimmed when read and saved; built in eos `/mnt/flash`,
   junos `/var/tmp`, ios `flash:`, nxos `bootflash:`, srlinux and frr none
@@ -410,7 +421,8 @@ BuiltIn|Changed|Workspace, error }`; a bad pattern stays listed with
   (no prompt, unknown key, not a mapping) are `Problem`s, left out.
   `Workspace::platforms`, `platform(text)` (name first, then other
   name, trimmed, ignoring case; `None` if the one found has an error),
-  `host_platform(id)` (effective platform), `platform_names()` (lower
+  `host_platform(id)` (effective platform), `host_platform_listed(id)`
+  (the same with its source, #89), `platform_names()` (lower
   case name/other name → `PlatformName { definition, usable }`, for the
   interface; an other name that finds another definition is a
   `Problem`, as save refuses it),

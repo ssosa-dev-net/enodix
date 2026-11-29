@@ -37,6 +37,18 @@ stored credential profile instead, so a device that asks for a one-time code
 or a push at login will ask twice. It does not apply to telnet or serial
 hosts, nor to a host with no usable platform or no show-config command.
 
+The setting is the workspace's, and the backup sends commands where you do
+not see them, so the first time it would run for a host on this computer it
+asks first, in a bar under the terminal: which lines it would send, and
+whether your enable secret would be typed. **Back up this host at login**
+runs it and keeps your answer in the app's data folder; **Not now** sends
+nothing and asks again at the next connection. If the host's platform
+definition comes from the workspace and you have not approved it, the bar
+shows every command and pattern of it, and backing up approves it too (see
+[Approving the workspace's definitions](jobs.md#approving-the-workspaces-definitions));
+a definition changed since asks again. While the backup runs, the header
+says **Backing up**.
+
 ## Where versions are kept
 
 Versions are kept on this computer, outside the workspace, one plain text
