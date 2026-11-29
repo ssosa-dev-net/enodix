@@ -21,8 +21,11 @@
   let button: HTMLButtonElement;
   const production = $derived(environment === "production");
 
+  // Taken from the terminal's place so that the keys land here, except on a
+  // production host: one Enter must not connect it, only a press that names
+  // it.
   onMount(() => {
-    if (focused) button.focus();
+    if (focused && !production) button.focus();
   });
 </script>
 

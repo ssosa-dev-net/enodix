@@ -155,6 +155,16 @@ impl Group {
     }
 }
 
+/// What [`Windows::release_restored`] let open sessions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Released {
+    /// The tabs that may connect now.
+    pub released: Vec<TabId>,
+    /// Production tabs left closed: each connects from its own button.
+    pub left_production: usize,
+}
+
 /// What a window's interface is sent: its layout, which of its tabs are
 /// in the multi-send group (in the order they joined), and how many
 /// members the group has in every window (#87).
@@ -292,7 +302,7 @@ impl Windows {
         &mut self,
         window: WindowId,
         saved: &super::SavedLayout,
-        host: &dyn Fn(&crate::workspace::HostId) -> Option<crate::paste::PasteSafety>,
+        host: &dyn Fn(&crate::workspace::HostId) -> Option<bool>,
     ) -> Result<super::Restored, LayoutError> {
         let current = self
             .layouts
@@ -305,6 +315,60 @@ impl Windows {
         *current = restored.layout.clone();
         self.forget_window(window);
         Ok(restored)
+    }
+
+    /// Lets the restored tabs `tabs` of `window` open sessions (#104), as far
+    /// as the rule allows, and says which did. `production` says whether a
+    /// host is production **now**: the caller reads the workspace as it is,
+    /// not as it was when the layout was saved or restored. A production
+    /// tab is released only for the press of its own button: `tabs` is that
+    /// one tab and `named` is it. Every other production tab is counted in
+    /// [`Released::left_production`] and stays closed, whatever the window
+    /// sent. Tabs that are not waiting (already released, closed, never
+    /// restored) are ignored.
+    pub fn release_restored(
+        &mut self,
+        window: WindowId,
+        tabs: &[TabId],
+        named: Option<TabId>,
+        production: &dyn Fn(&crate::workspace::HostId) -> bool,
+    ) -> Result<Released, LayoutError> {
+        let layout = self
+            .layouts
+            .get_mut(&window)
+            .ok_or(LayoutError::NoSuchWindow(window))?;
+        let mut released = Vec::new();
+        let mut left_production = 0;
+        for &tab in tabs {
+            if !layout.pending.contains(&tab) {
+                continue;
+            }
+            let is_production = match layout.descriptions.get(&tab) {
+                Some(super::SavedTab::Host { host, .. }) => production(host),
+                _ => false,
+            };
+            let own_button = named == Some(tab) && tabs == [tab];
+            if is_production && !own_button {
+                left_production += 1;
+                continue;
+            }
+            layout.pending.remove(&tab);
+            released.push(tab);
+        }
+        Ok(Released {
+            released,
+            left_production,
+        })
+    }
+
+    /// Whether a session may open in `window`'s tab `tab`: not while a
+    /// restored tab waits for its release. Checked where a session opens,
+    /// so that no window can connect a tab the rule holds back.
+    pub fn check_open(&self, window: WindowId, tab: TabId) -> Result<(), LayoutError> {
+        match self.layouts.get(&window) {
+            Some(layout) if layout.pending.contains(&tab) => Err(LayoutError::NotReleased(tab)),
+            _ => Ok(()),
+        }
     }
 
     /// What `window`'s interface is sent.

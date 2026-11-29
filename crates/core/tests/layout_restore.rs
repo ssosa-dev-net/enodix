@@ -4,11 +4,12 @@
 //! itself.
 
 use enodix_core::layout::{
-    Layout, LayoutStore, Node, SavedLayout, SavedNode, SavedPane, SavedProtocol, SavedTab, Split,
-    View, WindowId, Windows,
+    Layout, LayoutError, LayoutStore, Node, SavedLayout, SavedNode, SavedPane, SavedProtocol,
+    SavedTab, Split, View, WindowId, Windows,
 };
 use enodix_core::paste::PasteSafety;
-use enodix_core::workspace::{Environment, HostId};
+use enodix_core::session::SessionId;
+use enodix_core::workspace::{Environment, HostId, Workspace};
 use tempfile::TempDir;
 
 fn host_tab(path: &str) -> SavedTab {
@@ -37,19 +38,9 @@ fn three_panes() -> Layout {
     layout
 }
 
-fn known(_: &HostId) -> Option<PasteSafety> {
-    Some(PasteSafety::default())
-}
-
-/// Every host is known; `production` is the one marked production.
-fn with_production(production: &'static str) -> impl Fn(&HostId) -> Option<PasteSafety> {
-    move |host| {
-        let environment = (host.as_str() == production).then_some(Environment::Production);
-        Some(PasteSafety {
-            environment,
-            line_delay_ms: 0,
-        })
-    }
+/// Every host is known, none is production.
+fn known(_: &HostId) -> Option<bool> {
+    Some(false)
 }
 
 fn shares(layout: &Layout) -> Vec<f64> {
@@ -120,7 +111,7 @@ fn a_host_the_workspace_no_longer_has_is_left_out() {
     let saved = three_panes().save();
 
     let restored = Layout::restore(&saved, true, &|host: &HostId| {
-        (host.as_str() != "core/r2").then(PasteSafety::default)
+        (host.as_str() != "core/r2").then_some(false)
     });
 
     assert_eq!(restored.dropped, 1);
@@ -169,42 +160,309 @@ fn sizes_that_cannot_be_right_are_made_even() {
         .contains(&restored.layout.active_pane()));
 }
 
-// Restoring never connects.
+// Restoring never connects, and never connects a production host by itself.
 
-#[test]
-fn restoring_connects_nothing_unless_the_user_chose_that() {
-    let restored = Layout::restore(&three_panes().save(), true, &known);
+/// The layout of `three_panes`, restored into a main window, with the
+/// hosts named in `production` marked production when it comes back.
+fn restored_window(
+    production: &'static [&'static str],
+) -> (Windows, Vec<enodix_core::layout::RestoredTab>) {
+    let mut windows = Windows::new();
+    let restored = windows
+        .restore(WindowId::MAIN, &three_panes().save(), &|host: &HostId| {
+            Some(production.contains(&host.as_str()))
+        })
+        .unwrap();
+    (windows, restored.tabs)
+}
 
-    assert_eq!(restored.tabs.len(), 3);
-    assert!(
-        restored.connect_now(false).is_empty(),
-        "by default, every tab waits to be connected"
-    );
-    assert_eq!(restored.connect_now(true).len(), 3);
+fn tab_of(
+    tabs: &[enodix_core::layout::RestoredTab],
+    host: &str,
+) -> enodix_core::layout::RestoredTab {
+    tabs.iter()
+        .find(|tab| tab.saved == host_tab(host))
+        .unwrap()
+        .clone()
 }
 
 #[test]
-fn a_production_host_is_never_reconnected_without_being_named() {
-    let restored = Layout::restore(&three_panes().save(), true, &with_production("core/r2"));
-    assert_eq!(restored.tabs[1].saved, host_tab("core/r2"));
-    assert!(restored.tabs[1].production);
-    let production_tab = restored.tabs[1].tab;
+fn a_restored_tab_holds_no_session_until_it_is_released() {
+    let (mut windows, tabs) = restored_window(&[]);
 
-    // Not by the action that reconnects all of them...
-    assert_eq!(restored.reconnect_all().len(), 2);
-    assert!(!restored.reconnect_all().contains(&production_tab));
-    // ...and not by the preference that connects at start either.
-    assert_eq!(restored.connect_now(true).len(), 2);
-    assert!(!restored.connect_now(true).contains(&production_tab));
-    // Nor when every host is production.
-    let all = Layout::restore(&three_panes().save(), true, &|_: &HostId| {
-        Some(PasteSafety {
-            environment: Some(Environment::Production),
-            line_delay_ms: 0,
+    for tab in &tabs {
+        assert_eq!(
+            windows.check_open(WindowId::MAIN, tab.tab),
+            Err(LayoutError::NotReleased(tab.tab)),
+            "nothing connects by itself"
+        );
+    }
+    let every: Vec<_> = tabs.iter().map(|tab| tab.tab).collect();
+    let released = windows
+        .release_restored(WindowId::MAIN, &every, None, &|_| false)
+        .unwrap();
+    assert_eq!(released.released, every);
+    for tab in &every {
+        assert_eq!(windows.check_open(WindowId::MAIN, *tab), Ok(()));
+    }
+    // A tab the layout never made is not held back.
+    let own = windows.layout_mut(WindowId::MAIN).unwrap().open_tab();
+    assert_eq!(windows.check_open(WindowId::MAIN, own), Ok(()));
+}
+
+#[test]
+fn a_production_host_is_never_released_without_being_named() {
+    let (mut windows, tabs) = restored_window(&["core/r2"]);
+    let production = tab_of(&tabs, "core/r2").tab;
+    let every: Vec<_> = tabs.iter().map(|tab| tab.tab).collect();
+    let is_production = |host: &HostId| host.as_str() == "core/r2";
+
+    // Connect all, or the preference that connects at a start: the same
+    // decision, and the production tab stays closed.
+    let released = windows
+        .release_restored(WindowId::MAIN, &every, None, &is_production)
+        .unwrap();
+    assert_eq!(released.released.len(), 2);
+    assert!(!released.released.contains(&production));
+    assert_eq!(released.left_production, 1);
+    assert_eq!(
+        windows.check_open(WindowId::MAIN, production),
+        Err(LayoutError::NotReleased(production))
+    );
+    // Naming it among others is not naming it.
+    let several = [production, every[0]];
+    let released = windows
+        .release_restored(WindowId::MAIN, &several, Some(production), &is_production)
+        .unwrap();
+    assert!(released.released.is_empty());
+    assert_eq!(released.left_production, 1);
+    // Pressing another tab's button does not name it either.
+    let released = windows
+        .release_restored(
+            WindowId::MAIN,
+            &[production],
+            Some(every[0]),
+            &is_production,
+        )
+        .unwrap();
+    assert!(released.released.is_empty());
+    assert_eq!(
+        windows.check_open(WindowId::MAIN, production),
+        Err(LayoutError::NotReleased(production))
+    );
+
+    // Its own button, alone, releases it.
+    let released = windows
+        .release_restored(
+            WindowId::MAIN,
+            &[production],
+            Some(production),
+            &is_production,
+        )
+        .unwrap();
+    assert_eq!(released.released, vec![production]);
+    assert_eq!(windows.check_open(WindowId::MAIN, production), Ok(()));
+}
+
+#[test]
+fn when_every_host_is_production_connect_all_releases_nothing() {
+    let (mut windows, tabs) = restored_window(&["core/r1", "core/r2", "edge/sw1"]);
+    let every: Vec<_> = tabs.iter().map(|tab| tab.tab).collect();
+
+    let released = windows
+        .release_restored(WindowId::MAIN, &every, None, &|_| true)
+        .unwrap();
+
+    assert!(released.released.is_empty());
+    assert_eq!(released.left_production, 3);
+}
+
+#[test]
+fn a_host_marked_production_after_the_restore_is_not_released_by_connect_all() {
+    // Restored while core/r2 was not production...
+    let (mut windows, tabs) = restored_window(&[]);
+    assert!(tabs.iter().all(|tab| !tab.production));
+    let every: Vec<_> = tabs.iter().map(|tab| tab.tab).collect();
+
+    // ...marked production before Connect all: the decision is made then.
+    let released = windows
+        .release_restored(WindowId::MAIN, &every, None, &|host| {
+            host.as_str() == "core/r2"
         })
-    });
-    assert!(all.reconnect_all().is_empty());
-    assert!(all.connect_now(true).is_empty());
+        .unwrap();
+
+    assert_eq!(released.left_production, 1);
+    assert!(!released.released.contains(&tab_of(&tabs, "core/r2").tab));
+}
+
+#[test]
+fn a_restored_layout_restores_no_multi_send_group_and_its_tabs_join_only_with_a_session() {
+    let mut windows = Windows::new();
+    let old = windows.layout_mut(WindowId::MAIN).unwrap().open_tab();
+    windows.join_group(WindowId::MAIN, old).unwrap();
+    let saved = three_panes().save();
+    let restored = windows
+        .restore(WindowId::MAIN, &saved, &|host: &HostId| {
+            Some(host.as_str() == "core/r2")
+        })
+        .unwrap();
+    assert_eq!(windows.view(WindowId::MAIN).unwrap().group_size, 0);
+    let production = tab_of(&restored.tabs, "core/r2").tab;
+    let plain = tab_of(&restored.tabs, "core/r1").tab;
+
+    // A closed tab has no session to join with.
+    assert_eq!(
+        windows.join_group_confirmed(WindowId::MAIN, plain, false, |_| PasteSafety::default()),
+        Err(LayoutError::JoinBeforeSession(plain))
+    );
+    // Once the production tab is released by its own button and a session
+    // opens in it, it still joins the group only after its question.
+    windows
+        .release_restored(WindowId::MAIN, &[production], Some(production), &|_| true)
+        .unwrap();
+    windows
+        .attach_session(WindowId::MAIN, production, SessionId(7))
+        .unwrap();
+    let marked = |_| PasteSafety {
+        environment: Some(Environment::Production),
+        line_delay_ms: 0,
+    };
+    assert_eq!(
+        windows.join_group_confirmed(WindowId::MAIN, production, false, marked),
+        Err(LayoutError::JoinNotConfirmed(vec![production]))
+    );
+    assert_eq!(windows.view(WindowId::MAIN).unwrap().group_size, 0);
+}
+
+// What the workspace says is production, as a connection sees it.
+
+#[test]
+fn a_host_is_production_by_its_own_settings_its_folders_or_a_jump_host() {
+    let folder = TempDir::new().unwrap();
+    let root = folder.path();
+    std::fs::create_dir_all(root.join("prod")).unwrap();
+    std::fs::write(
+        root.join("prod/_folder.yaml"),
+        "environment: production
+",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("prod/inherits.yaml"),
+        "address: 10.0.0.1
+",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("own.yaml"),
+        "address: 10.0.0.2
+environment: production
+",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("plain.yaml"),
+        "address: 10.0.0.3
+",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("lab.yaml"),
+        "address: 10.0.0.4
+environment: lab
+",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("behind.yaml"),
+        "address: 10.0.0.5
+jump_host: own.yaml
+",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("behind-two.yaml"),
+        "address: 10.0.0.6
+jump_host: behind.yaml
+",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("behind-plain.yaml"),
+        "address: 10.0.0.7
+jump_host: plain.yaml
+",
+    )
+    .unwrap();
+    let workspace = Workspace::open(root).unwrap();
+
+    let production: Vec<String> = workspace
+        .production_hosts()
+        .iter()
+        .map(|id| id.as_str().to_string())
+        .collect();
+
+    assert_eq!(
+        production,
+        vec![
+            "behind-two.yaml",
+            "behind.yaml",
+            "own.yaml",
+            "prod/inherits.yaml"
+        ],
+        "its own setting, its folder's, a jump host, a jump host of a jump host"
+    );
+}
+
+#[test]
+fn a_tab_behind_a_production_jump_host_waits_for_its_own_button() {
+    let folder = TempDir::new().unwrap();
+    let root = folder.path();
+    std::fs::write(
+        root.join("bastion.yaml"),
+        "address: 10.0.0.2
+environment: production
+",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("behind.yaml"),
+        "address: 10.0.0.5
+jump_host: bastion.yaml
+",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("plain.yaml"),
+        "address: 10.0.0.3
+",
+    )
+    .unwrap();
+    let workspace = Workspace::open(root).unwrap();
+    let production = workspace.production_hosts();
+    let mut layout = Layout::new();
+    for host in ["behind.yaml", "plain.yaml"] {
+        let tab = layout.open_tab();
+        layout.describe_tab(tab, Some(host_tab(host))).unwrap();
+    }
+    let mut windows = Windows::new();
+    let restored = windows
+        .restore(WindowId::MAIN, &layout.save(), &|host: &HostId| {
+            Some(production.contains(host))
+        })
+        .unwrap();
+    assert!(restored.tabs[0].production, "behind the bastion");
+    assert!(!restored.tabs[1].production);
+    let every: Vec<_> = restored.tabs.iter().map(|tab| tab.tab).collect();
+
+    let released = windows
+        .release_restored(WindowId::MAIN, &every, None, &|host| {
+            production.contains(host)
+        })
+        .unwrap();
+
+    assert_eq!(released.released, vec![restored.tabs[1].tab]);
+    assert_eq!(released.left_production, 1);
 }
 
 // The window.
@@ -348,12 +606,125 @@ fn a_layout_is_not_saved_without_a_name_or_a_tab() {
     assert!(store.names("ws-1").is_empty());
 }
 
+/// The names of the files in the folder that start with `prefix`.
+fn files_starting(folder: &std::path::Path, prefix: &str) -> Vec<String> {
+    let mut found: Vec<String> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(prefix))
+        .collect();
+    found.sort();
+    found
+}
+
 #[test]
-fn a_damaged_file_starts_afresh_and_is_kept_aside() {
+fn a_damaged_file_starts_afresh_and_every_copy_is_kept_aside() {
     let folder = TempDir::new().unwrap();
+    let store = LayoutStore::new(folder.path());
     std::fs::write(folder.path().join("layouts.json"), "{ not json").unwrap();
+    assert!(store.offer("ws-1").is_none());
+    assert_eq!(
+        files_starting(folder.path(), "layouts.json.damaged").len(),
+        1
+    );
+
+    // A second damaged file does not replace the first copy.
+    std::fs::write(folder.path().join("layouts.json"), "[1, 2").unwrap();
+    store.save_named("ws-1", "After", &three_panes()).unwrap();
+    std::fs::write(folder.path().join("layouts.json"), "nonsense").unwrap();
+    assert!(store.named("ws-1", "After").is_none());
+
+    let copies = files_starting(folder.path(), "layouts.json.damaged");
+    assert_eq!(copies.len(), 3, "{copies:?}");
+    let texts: Vec<String> = copies
+        .iter()
+        .map(|name| std::fs::read_to_string(folder.path().join(name)).unwrap())
+        .collect();
+    assert!(texts.contains(&"{ not json".to_string()));
+    assert!(texts.contains(&"[1, 2".to_string()));
+}
+
+#[test]
+fn an_entry_this_version_cannot_read_costs_no_other_layout() {
+    let folder = TempDir::new().unwrap();
+    let good = serde_json::to_value(three_panes().save()).unwrap();
+    // A newer version's file: a tab of a kind this one does not know in the
+    // last layout, a whole layout of a kind of node it does not know, a
+    // named layout it can read, and a setting of its own.
+    let mut with_unknown_tab = good.clone();
+    with_unknown_tab["root"]["children"][0]["tabs"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({ "kind": "files", "host": "core/r1" }));
+    let file = serde_json::json!({
+        "version": 7,
+        "future_setting": { "a": 1 },
+        "last": {
+            "ws-1": with_unknown_tab,
+            "ws-2": { "root": { "kind": "tabbed" }, "active_pane": 0 },
+        },
+        "named": { "ws-1": { "Core routers": good, "Newer": { "nonsense": true } } },
+    });
+    std::fs::write(folder.path().join("layouts.json"), file.to_string()).unwrap();
     let store = LayoutStore::new(folder.path());
 
-    assert!(store.offer("ws-1").is_none());
-    assert!(folder.path().join("layouts.json.damaged").is_file());
+    // What can be read is there; the unknown tab is left out of it.
+    assert_eq!(store.names("ws-1"), vec!["Core routers"]);
+    assert_eq!(store.offer("ws-1").unwrap().tabs, 3);
+    assert!(store.offer("ws-2").is_none());
+    assert!(files_starting(folder.path(), "layouts.json.damaged").is_empty());
+
+    // Writing keeps what this version did not read, and does not lower the
+    // version.
+    store.save_named("ws-1", "Mine", &three_panes()).unwrap();
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(folder.path().join("layouts.json")).unwrap())
+            .unwrap();
+    assert_eq!(written["version"], 7);
+    assert_eq!(written["future_setting"], serde_json::json!({ "a": 1 }));
+    assert_eq!(
+        written["last"]["ws-2"]["root"]["kind"], "tabbed",
+        "another workspace's layout is as it was"
+    );
+    assert_eq!(
+        written["named"]["ws-1"]["Newer"],
+        serde_json::json!({ "nonsense": true })
+    );
+    assert_eq!(store.names("ws-1"), vec!["Core routers", "Mine"]);
+}
+
+#[test]
+fn the_file_says_which_version_wrote_it_and_no_temporary_file_is_left() {
+    let folder = TempDir::new().unwrap();
+    let store = LayoutStore::new(folder.path());
+
+    store.save_named("ws-1", "One", &three_panes()).unwrap();
+
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(folder.path().join("layouts.json")).unwrap())
+            .unwrap();
+    assert_eq!(written["version"], 1);
+    assert!(files_starting(folder.path(), "layouts.json.").is_empty());
+}
+
+#[test]
+fn two_copies_writing_at_once_never_share_a_temporary_file() {
+    let folder = TempDir::new().unwrap();
+    std::thread::scope(|scope| {
+        for copy in 0..4 {
+            let path = folder.path().to_path_buf();
+            scope.spawn(move || {
+                // Each a store of its own, as two running copies are.
+                let store = LayoutStore::new(path);
+                for round in 0..10 {
+                    let _ = store.save_named("ws-1", &format!("{copy}-{round}"), &three_panes());
+                }
+            });
+        }
+    });
+
+    // Whatever survived is a file that reads, and nothing was left over.
+    let store = LayoutStore::new(folder.path());
+    assert!(!store.names("ws-1").is_empty());
+    assert!(files_starting(folder.path(), "layouts.json.").is_empty());
 }

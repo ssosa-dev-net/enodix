@@ -170,6 +170,7 @@
     type SessionState,
   } from "./lib/session";
   import {
+    connectRestored,
     deleteLayoutNamed,
     dismissLayoutOffer,
     editLayout,
@@ -791,15 +792,38 @@
       .filter(([, session]) => session.restored)
       .map(([key]) => Number(key)),
   );
-  /** The core's word on which of them "Connect all" may connect: no
-   * production host. */
-  let reconnectIds = $state<TabId[]>([]);
+  /** The closed tabs whose host is not production, as far as the page
+   * knows: what the button says. The core decides when they connect. */
   const reconnectableTabs = $derived(
-    closedTabs.filter((tab) => reconnectIds.includes(tab)),
+    closedTabs.filter((tab) => !sessions[tab]?.restored?.production),
   );
 
-  /** Connects the closed tab `tab`: its session opens as the target says. */
-  function connectRestored(tab: TabId) {
+  /**
+   * Asks the core to connect the closed tabs `tabs` (#104): `named` is the
+   * one whose own button was pressed. The core decides from the workspace as
+   * it is now and refuses a production host unless it is named alone; a tab
+   * it left closed shows as production from then on.
+   */
+  async function connectClosed(tabs: TabId[], named: TabId | null) {
+    let result;
+    try {
+      result = await connectRestored(tabs, named);
+    } catch (error) {
+      inventory.editError = `The tabs could not be connected: ${error}`;
+      return;
+    }
+    result.released.forEach(openRestored);
+    for (const tab of tabs) {
+      const session = sessions[tab];
+      if (session?.restored && !result.released.includes(tab)) {
+        session.restored.production = true;
+      }
+    }
+  }
+
+  /** Opens the session of the closed tab `tab`, which the core released:
+   * it connects as its target says. */
+  function openRestored(tab: TabId) {
     const session = sessions[tab];
     if (!session?.restored) return;
     session.restored = undefined;
@@ -903,15 +927,14 @@
       const session = closedSession(tab);
       if (session) sessions[tab.tab] = session;
     }
-    reconnectIds = restored.reconnect;
     adopt(restored.layout);
     forgetClosedTabs();
     if (restored.dropped > 0) {
       inventory.editError = `${restored.dropped} ${restored.dropped === 1 ? "tab was" : "tabs were"} left out: ${restored.dropped === 1 ? "its host is" : "their hosts are"} no longer in the workspace.`;
     }
     // Only what the user chose connects by itself, and never a production
-    // host (the core leaves those out of `connectNow`).
-    restored.connectNow.forEach(connectRestored);
+    // host (the core leaves those out of `released`).
+    restored.released.forEach(openRestored);
   }
 
   function dismissOffer() {
@@ -2252,7 +2275,7 @@
                 address={session.address}
                 environment={safetyOf(session).environment}
                 {focused}
-                onconnect={() => connectRestored(tab)}
+                onconnect={() => void connectClosed([tab], tab)}
               />
             {:else}
               <TerminalSession
@@ -2330,7 +2353,7 @@
           reconnectable={reconnectableTabs.length}
           onrestore={() => void restoreKept({ kind: "last" })}
           ondismiss={dismissOffer}
-          onconnectall={() => reconnectableTabs.forEach(connectRestored)}
+          onconnectall={() => void connectClosed(closedTabs, null)}
         />
         {#each viewTabs as item (item.tab)}
           {@const place = placement.get(item.tab)}

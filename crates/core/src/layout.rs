@@ -27,7 +27,7 @@ mod placement;
 mod saved;
 mod windows;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -43,8 +43,8 @@ pub use saved::{
     Restored, RestoredTab, SavedLayout, SavedNode, SavedPane, SavedProtocol, SavedTab, KEPT_VIEWS,
 };
 pub use windows::{
-    GroupPasteMembers, GroupPasteRefused, InputOrigin, LayoutMut, Member, Taken, Used, WindowId,
-    WindowView, Windows,
+    GroupPasteMembers, GroupPasteRefused, InputOrigin, LayoutMut, Member, Released, Taken, Used,
+    WindowId, WindowView, Windows,
 };
 
 /// A tab, unique for the life of its [`Layout`].
@@ -171,6 +171,10 @@ pub enum LayoutError {
     /// session (and so its safety) is not known yet (#123).
     #[error("the tab {0} cannot join the multi-send group before its session has opened")]
     JoinBeforeSession(TabId),
+    /// A tab a restored layout made holds no session until the core
+    /// releases it (#104): a production host only by its own tab's button.
+    #[error("the tab {0} was brought back by a layout and is not connected yet")]
+    NotReleased(TabId),
 }
 
 /// The tabs and panes of a window.
@@ -185,6 +189,10 @@ pub struct Layout {
     /// what a saved layout keeps of it.
     #[serde(skip)]
     descriptions: BTreeMap<TabId, SavedTab>,
+    /// Tabs a restore made that no session may open in yet: the core
+    /// releases them ([`Windows::release_restored`]), never the window.
+    #[serde(skip)]
+    pending: BTreeSet<TabId>,
     revision: u64,
     #[serde(skip)]
     next_id: u64,
@@ -208,6 +216,7 @@ impl Layout {
             active_pane: pane,
             kinds: BTreeMap::new(),
             descriptions: BTreeMap::new(),
+            pending: BTreeSet::new(),
             revision: 0,
             next_id: 2,
             views: true,
@@ -535,6 +544,7 @@ impl Layout {
     fn forget(&mut self, tab: TabId) {
         self.kinds.remove(&tab);
         self.descriptions.remove(&tab);
+        self.pending.remove(&tab);
     }
 
     fn step(&mut self, by: isize) {

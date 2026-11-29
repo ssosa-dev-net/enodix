@@ -103,6 +103,31 @@ describe("a closed tab", () => {
     expect(onconnect).toHaveBeenCalledTimes(1);
   });
 
+  test("the keys land on a plain tab's button, never on a production one's", () => {
+    const open = (environment: "production" | null) => {
+      component = mount(ClosedTab, {
+        target: document.body,
+        props: {
+          name: "core-1",
+          address: null,
+          environment,
+          focused: true,
+          onconnect: vi.fn(),
+        },
+      });
+      flushSync();
+      const button = document.querySelector("[data-closed-connect]");
+      const focusedNow = document.activeElement === button;
+      unmount(component);
+      component = undefined;
+      document.body.innerHTML = "";
+      return focusedNow;
+    };
+    expect(open(null)).toBe(true);
+    // One Enter or Space must not connect a production host.
+    expect(open("production")).toBe(false);
+  });
+
   test("a production host's button names it", () => {
     closed("production");
     expect(

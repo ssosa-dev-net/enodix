@@ -7,19 +7,21 @@
 //! out; the same goes for a session through the system's ssh client.
 //!
 //! **Restoring never connects.** [`Layout::restore`] makes tabs that hold
-//! nothing yet (the interface shows each as a closed bar); connecting is
-//! the user's act, tab by tab or all at once ([`Restored::reconnect_all`]).
-//! A production host is never in that list: it is reconnected only by its
-//! own tab, which names it. The same list is what a start connects by
-//! itself when the user asked for that ([`Restored::connect_now`]), so a
-//! production host is left out of it too.
+//! nothing yet (the interface shows each as a closed bar), and no session
+//! may open in one until the core releases it ([`Windows::release_restored`],
+//! checked again where a session opens, [`Windows::check_open`]). It decides
+//! at that moment, from the workspace as it is then (a host marked
+//! production since, or one that inherits it from its folder, or one reached
+//! through a production jump host, is production): a production tab is
+//! released only for the one press of its own button. "Connect all" and the
+//! preference that connects at a start go through the same decision, so
+//! they leave production tabs closed.
 
 use serde::{Deserialize, Serialize};
 
 use super::{
     empty_pane, Layout, LayoutError, Node, Pane, PaneId, Split, SplitNode, TabId, TabKind, View,
 };
-use crate::paste::PasteSafety;
 use crate::workspace::HostId;
 
 /// The views whose tab opens again from its name and subject alone. The
@@ -56,6 +58,10 @@ pub enum SavedTab {
         view: String,
         subject: Option<String>,
     },
+    /// A kind of tab a newer version kept: read, never restored, never
+    /// written back by this version (the library keeps the file own JSON).
+    #[serde(other)]
+    Unknown,
 }
 
 /// A pane of a saved layout.
@@ -133,13 +139,13 @@ impl SavedLayout {
     }
 }
 
-/// A tab made by [`Layout::restore`]: what it was, and whether its host is
-/// marked production.
+/// A tab made by [`Layout::restore`]: what it was, and whether its host was
+/// production when the layout came back (what the closed tab shows; the
+/// decision to connect is made again then, [`Windows::release_restored`]).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RestoredTab {
     pub tab: TabId,
     pub saved: SavedTab,
-    /// A production host is never reconnected but by its own tab.
     pub production: bool,
 }
 
@@ -152,27 +158,6 @@ pub struct Restored {
     pub tabs: Vec<RestoredTab>,
     /// Tabs left out: a host no longer in the workspace.
     pub dropped: usize,
-}
-
-impl Restored {
-    /// The tabs one action may reconnect: every one but a production host.
-    pub fn reconnect_all(&self) -> Vec<TabId> {
-        self.tabs
-            .iter()
-            .filter(|restored| !restored.production)
-            .map(|restored| restored.tab)
-            .collect()
-    }
-
-    /// The tabs to connect without being asked: none, unless the user chose
-    /// that (`reconnect_restored_tabs`), and then [`Self::reconnect_all`].
-    pub fn connect_now(&self, preferred: bool) -> Vec<TabId> {
-        if preferred {
-            self.reconnect_all()
-        } else {
-            Vec::new()
-        }
-    }
 }
 
 impl Layout {
@@ -246,13 +231,15 @@ impl Layout {
     }
 
     /// A layout made from `saved`, for a main window (view tabs open) or a
-    /// session window (they do not: `views`). `host` gives a host's safety,
-    /// `None` when the workspace no longer has it: that tab is left out.
+    /// session window (they do not: `views`). `host` says whether a host is
+    /// production (as [`crate::workspace::Workspace::production_hosts`]
+    /// has it), `None` when the workspace no longer has it: that tab is left
+    /// out.
     /// Nothing is connected: see the module's note.
     pub fn restore(
         saved: &SavedLayout,
         views: bool,
-        host: &dyn Fn(&HostId) -> Option<PasteSafety>,
+        host: &dyn Fn(&HostId) -> Option<bool>,
     ) -> Restored {
         let mut layout = if views {
             Layout::new()
@@ -284,7 +271,7 @@ impl Layout {
     fn restore_node(
         &mut self,
         node: &SavedNode,
-        host: &dyn Fn(&HostId) -> Option<PasteSafety>,
+        host: &dyn Fn(&HostId) -> Option<bool>,
         tabs: &mut Vec<RestoredTab>,
         dropped: &mut usize,
         panes: &mut Vec<PaneId>,
@@ -309,9 +296,13 @@ impl Layout {
                                 false,
                             )
                         }
+                        SavedTab::Unknown => {
+                            *dropped += 1;
+                            continue;
+                        }
                         SavedTab::Local { .. } => (TabKind::Session, false),
                         SavedTab::Host { host: id, .. } => match host(id) {
-                            Some(safety) => (TabKind::Session, safety.always_confirms()),
+                            Some(production) => (TabKind::Session, production),
                             None => {
                                 *dropped += 1;
                                 continue;
@@ -321,6 +312,7 @@ impl Layout {
                     let new = TabId(self.new_id());
                     if matches!(kind, TabKind::Session) {
                         self.descriptions.insert(new, tab.clone());
+                        self.pending.insert(new);
                         tabs.push(RestoredTab {
                             tab: new,
                             saved: tab.clone(),

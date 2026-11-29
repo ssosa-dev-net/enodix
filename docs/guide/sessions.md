@@ -179,11 +179,16 @@ button, and nothing connects by itself. **Connect all** connects every host
 that is not marked production; a production host is connected only from its
 own tab, whose button names it. A preference, **Connect a restored layout's
 tabs at once**, connects them as they come back, production hosts excepted.
+The app decides this when you connect, from the host as it is then: a host
+you marked production since, one that gets it from its folder, or one reached
+through a production jump host is left for its own button too.
 
 Only sessions to hosts of the workspace, shells on your computer and the host
 editor, snippets, preferences and similar tabs are kept; a quick connection
 is not (it holds a password you typed), and nor are session windows. A host
-you deleted meanwhile is left out and the app says so.
+you deleted meanwhile is left out and the app says so. A layout with no tab
+never replaces the one the last run left, so closing every tab on purpose
+does not stop the next start from offering the old one.
 
 To keep a layout for good, press Ctrl+K and choose **Save layout as…**, give it
 a name (say "Core routers"), and later choose **Open layout: Core routers**.

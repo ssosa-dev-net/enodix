@@ -35,8 +35,8 @@ use enodix_core::job::{
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::layout::{
-    InputOrigin, LayoutError, LayoutStore, Offered, PaneId, RestoredTab, SavedTab, Split, TabId,
-    View, WindowId, WindowView, Windows,
+    InputOrigin, LayoutError, LayoutStore, Offered, PaneId, Released, RestoredTab, SavedTab, Split,
+    TabId, View, WindowId, WindowView, Windows,
 };
 use enodix_core::logging::{LogFolder, SessionLog};
 use enodix_core::paste::{
@@ -2339,6 +2339,11 @@ async fn session_open(
     preferred: State<'_, UserPreferences>,
 ) -> Result<Opened, String> {
     let window = calling_window(&window)?;
+    // A tab a restored layout made opens no session until the core has
+    // released it: nothing the window sends gets round the rule (#104).
+    tabs.lock()
+        .check_open(window, tab)
+        .map_err(|error| error.to_string())?;
     let (made, options, record) = match target {
         ConnectTarget::Quick {
             host,
@@ -3120,10 +3125,10 @@ fn layout_reset(
 struct RestoredLayout {
     layout: WindowView,
     tabs: Vec<RestoredTab>,
-    /// What "Reconnect all" connects: no production host.
-    reconnect: Vec<TabId>,
-    /// What connects at once: none, unless the user chose that.
-    connect_now: Vec<TabId>,
+    /// What may connect at once: none, unless the user chose that, and
+    /// then never a production host (the core decides, as it does for
+    /// `layout_connect_restored`).
+    released: Vec<TabId>,
     /// Tabs left out, their host no longer in the workspace.
     dropped: usize,
 }
@@ -3212,11 +3217,15 @@ fn layout_restore(
     }
     let reconnect_preferred = preferred.lock().reconnect_restored_tabs;
     // The workspace is not held while the windows are locked below.
-    let held = shell
-        .workspace()
-        .as_ref()
-        .map(|w| (w.credential_scope(), w.host_paste_safety()));
-    let (key, safeties) = held.ok_or("open a workspace first: a layout names its hosts")?;
+    let held = shell.workspace().as_ref().map(|w| {
+        (
+            w.credential_scope(),
+            w.host_paste_safety().into_keys().collect::<BTreeSet<_>>(),
+            w.production_hosts(),
+        )
+    });
+    let (key, known, production) =
+        held.ok_or("open a workspace first: a layout names its hosts")?;
     let saved = match source {
         LayoutSource::Last => shell
             .layouts
@@ -3232,21 +3241,62 @@ fn layout_restore(
         let _runtime = tauri::async_runtime::handle().inner().enter();
         files.browsers.close_all();
     }
-    let (restored, layout) = {
+    let (restored, released, layout) = {
         let mut windows = tabs.lock();
         let restored = windows
-            .restore(WindowId::MAIN, &saved, &|host| safeties.get(host).cloned())
+            .restore(WindowId::MAIN, &saved, &|host| {
+                known.contains(host).then(|| production.contains(host))
+            })
             .map_err(|error| error.to_string())?;
-        (restored, window_view(&windows, WindowId::MAIN)?)
+        // Only what the user chose connects by itself, and the core leaves
+        // production hosts out of it as it does for every release.
+        let released = if reconnect_preferred {
+            let every: Vec<TabId> = restored.tabs.iter().map(|tab| tab.tab).collect();
+            windows
+                .release_restored(WindowId::MAIN, &every, None, &|host| {
+                    production.contains(host)
+                })
+                .map_err(|error| error.to_string())?
+                .released
+        } else {
+            Vec::new()
+        };
+        (restored, released, window_view(&windows, WindowId::MAIN)?)
     };
     group::tell_windows(&app, &tabs, &records);
     Ok(RestoredLayout {
         layout,
-        reconnect: restored.reconnect_all(),
-        connect_now: restored.connect_now(reconnect_preferred),
+        released,
         dropped: restored.dropped,
         tabs: restored.tabs,
     })
+}
+
+/// Lets restored tabs connect (#104). The core decides, from the workspace
+/// as it is now (a host marked production since, one that inherits it, one
+/// reached through a production jump host): a production tab is released
+/// only when `tabs` is that one tab and `named` is it, the press of its own
+/// button. The others are counted in `leftProduction` and stay closed,
+/// whatever this window sent; a session cannot open in a tab that was not
+/// released (`session_open` asks the core again).
+#[tauri::command]
+fn layout_connect_restored(
+    window: WebviewWindow,
+    shell: State<'_, Shell>,
+    tabs: State<'_, Tabs>,
+    restored: Vec<TabId>,
+    named: Option<TabId>,
+) -> Result<Released, String> {
+    let window = calling_window(&window)?;
+    // The workspace first, then the windows (as everywhere else).
+    let workspace = shell.workspace();
+    let production = workspace
+        .as_ref()
+        .map(Workspace::production_hosts)
+        .unwrap_or_default();
+    tabs.lock()
+        .release_restored(window, &restored, named, &|host| production.contains(host))
+        .map_err(|error| error.to_string())
 }
 
 /// Edits the calling window's layout, or the app's multi-send group, from
@@ -4435,6 +4485,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             layout_save_named,
             layout_delete_named,
             layout_restore,
+            layout_connect_restored,
             preferences_get,
             reserved_keys,
             preferences_save,

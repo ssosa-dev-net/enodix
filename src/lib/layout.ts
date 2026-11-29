@@ -100,19 +100,40 @@ export interface OfferedLayout {
 export interface RestoredTab {
   tab: TabId;
   saved: SavedTab;
-  /** A production host is never reconnected but by its own tab. */
+  /** Whether its host was production when the layout came back: what the
+   * closed tab shows. The core decides again when it connects. */
   production: boolean;
 }
 
 export interface RestoredLayout {
   layout: Layout;
   tabs: RestoredTab[];
-  /** What "Reconnect all" connects: no production host. */
-  reconnect: TabId[];
-  /** What connects at once: none, unless the user chose that. */
-  connectNow: TabId[];
+  /** What may connect at once: none, unless the user chose that, and then
+   * never a production host. The core decides. */
+  released: TabId[];
   /** Tabs left out, their host no longer in the workspace. */
   dropped: number;
+}
+
+/** What the core let connect (#104). */
+export interface ReleasedTabs {
+  released: TabId[];
+  /** Production tabs it left closed: each connects from its own button. */
+  leftProduction: number;
+}
+
+/**
+ * Asks the core to let restored tabs connect. It decides from the workspace
+ * as it is now: a production host (its own setting, its folder's, or a
+ * production jump host) is released only when `restored` is that one tab
+ * and `named` is it, the press of its own button. A tab not released here
+ * cannot open a session.
+ */
+export function connectRestored(
+  restored: TabId[],
+  named: TabId | null,
+): Promise<ReleasedTabs> {
+  return invoke<ReleasedTabs>("layout_connect_restored", { restored, named });
 }
 
 export type LayoutSource = { kind: "last" } | { kind: "named"; name: string };
