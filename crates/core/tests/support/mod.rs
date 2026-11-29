@@ -395,9 +395,28 @@ pub enum Misbehaviour {
     Pause(Duration),
 }
 
+/// How a shell echoes what is typed; see [`ServerQuirks::echo`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EchoStyle {
+    /// Every byte as typed.
+    #[default]
+    Normal,
+    /// Nothing at all: a device that does not echo.
+    Off,
+    /// A line break after every `n` bytes typed: a terminal width.
+    WrapAt(usize),
+    /// Blanks are echoed only when something else follows them: a line
+    /// editor that shows no trailing blanks.
+    TrimBlanks,
+    /// A pause of this long after `n` bytes, so that the echo arrives in
+    /// two reads.
+    PauseAfter(usize, Duration),
+}
+
 /// How a test server misbehaves on purpose; see [`TestSshServer::quirks`].
 #[derive(Default)]
 pub struct ServerQuirks {
+    echo: Mutex<EchoStyle>,
     misbehave: Mutex<HashMap<Stage, Misbehaviour>>,
     auth_banner: Mutex<Option<String>>,
     shell_banner: Mutex<Option<Vec<u8>>>,
@@ -406,6 +425,11 @@ pub struct ServerQuirks {
 }
 
 impl ServerQuirks {
+    /// From now on, shells echo what is typed in this style.
+    pub fn echo(&self, style: EchoStyle) {
+        *self.echo.lock().unwrap() = style;
+    }
+
     /// From now on, the server refuses to forward connections, as a jump
     /// host whose administrator does not allow it (`AllowTcpForwarding
     /// no`).
@@ -687,7 +711,10 @@ impl TestSshServer {
         }
         let config = Arc::new(config);
         let quirks = Arc::<ServerQuirks>::default();
-        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let listener = match take_closed_port(port) {
+            Some(listener) => listener,
+            None => TcpListener::bind(("127.0.0.1", port)).await.unwrap(),
+        };
         let port = listener.local_addr().unwrap().port();
         known_hosts()
             .remember("127.0.0.1", port, host_key.public_key())
@@ -1107,11 +1134,51 @@ impl Drop for HangUpServer {
     }
 }
 
-/// A loopback port nothing listens on.
+/// A loopback port nothing listens on, and that nothing else can take: a
+/// connection to it is refused for as long as the test process lives.
+///
+/// Binding port 0, reading the port and dropping the listener leaves the port
+/// free for any other test or program to bind before the connection is made,
+/// and the connection then succeeds (the flaky `jump_hosts.rs` and
+/// `update_check.rs` failures, #186). Here the socket is bound and kept, and
+/// never made to listen: the system refuses connections to it and gives its
+/// port to nobody else. Always get such a port from here.
 pub async fn closed_port() -> u16 {
-    // Bind a free port, then stop listening on it.
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    listener.local_addr().unwrap().port()
+    unlistened_port()
+}
+
+/// [`closed_port`] for a test that is not async.
+pub fn unlistened_port() -> u16 {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    socket
+        .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+        .unwrap();
+    let port = socket
+        .local_addr()
+        .unwrap()
+        .as_socket()
+        .expect("an IP address")
+        .port();
+    held_ports().lock().unwrap().insert(port, socket);
+    port
+}
+
+/// The sockets [`closed_port`] keeps, by port.
+fn held_ports() -> &'static Mutex<HashMap<u16, socket2::Socket>> {
+    static HELD: OnceLock<Mutex<HashMap<u16, socket2::Socket>>> = OnceLock::new();
+    HELD.get_or_init(Mutex::default)
+}
+
+/// The listener for a port [`closed_port`] gave, for a test in which "the
+/// device comes up on that port" later: a server started on a port
+/// (`start_on`) takes over the held socket and listens on it, so the port is
+/// never free in between. `None` for any other port.
+fn take_closed_port(port: u16) -> Option<tokio::net::TcpListener> {
+    let socket = held_ports().lock().unwrap().remove(&port)?;
+    socket.listen(1024).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    Some(tokio::net::TcpListener::from_std(std::net::TcpListener::from(socket)).unwrap())
 }
 
 /// A target that logs in as [`USERNAME`] with [`PASSWORD`] at `host:port`,
@@ -2452,7 +2519,39 @@ impl Handler for ScriptedShell {
                 session.data(channel, &b"\r\n"[..])?;
                 self.run_line(channel, session)?;
             } else {
-                session.data(channel, vec![byte])?;
+                let style = *self.quirks.echo.lock().unwrap();
+                let typed = self.channels.entry(channel).or_default().line.len();
+                let blank = byte == b' ' || byte == b'\t';
+                match style {
+                    EchoStyle::Normal => session.data(channel, vec![byte])?,
+                    EchoStyle::Off => {}
+                    EchoStyle::WrapAt(width) => {
+                        session.data(channel, vec![byte])?;
+                        if width > 0 && (typed + 1).is_multiple_of(width) {
+                            session.data(channel, &b"\r\n"[..])?;
+                        }
+                    }
+                    EchoStyle::TrimBlanks => {
+                        // Blanks wait for the byte after them.
+                        if !blank {
+                            let line = &self.channels[&channel].line;
+                            let held = line
+                                .iter()
+                                .rev()
+                                .take_while(|b| **b == b' ' || **b == b'\t')
+                                .count();
+                            let mut shown = line[line.len() - held..].to_vec();
+                            shown.push(byte);
+                            session.data(channel, shown)?;
+                        }
+                    }
+                    EchoStyle::PauseAfter(count, pause) => {
+                        if typed == count {
+                            tokio::time::sleep(pause).await;
+                        }
+                        session.data(channel, vec![byte])?;
+                    }
+                }
                 self.channels.entry(channel).or_default().line.push(byte);
             }
         }

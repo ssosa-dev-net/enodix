@@ -3397,6 +3397,16 @@ async function main() {
   ) {
     fail("the logging setting does not warn that logs can contain secrets");
   }
+  // The Backspace and Delete settings are among the connection settings.
+  for (const key of ["backspace", "delete_key"]) {
+    if (
+      !(await evaluate(
+        `!!document.querySelector(${JSON.stringify(`${HOST_EDITOR} [data-setting=${key}]`)})`,
+      ))
+    ) {
+      fail(`the host editor has no ${key} setting`);
+    }
+  }
   await closeHostEditor(evaluate);
   if (!(await hostActionOffered(evaluate, "data-open-logs"))) {
     fail("the side panel has no action to open the host's log folder");
@@ -11570,6 +11580,35 @@ async function pasteSafety({
       "a multi-line paste into production asked even with it turned off; Cancel sent nothing",
     );
 
+    // One line with its line break asks on production too (#113): it
+    // would run the moment it was pasted.
+    writeClipboard("later 0 prod-solo\n");
+    await pasteKeys();
+    const solo = await until(
+      "the one-line production paste question",
+      confirmation,
+    );
+    if (
+      json(solo) !==
+      json({
+        environment: "production",
+        lines: "1",
+        text: "later 0 prod-solo\n",
+      })
+    ) {
+      fail(`the one-line production paste question shows ${json(solo)}`);
+    }
+    await clickOn(`${SHOWN_SESSION} [data-paste=cancel]`);
+    await until("the confirmation gone", async () => !(await confirmation()));
+    await sleep(800);
+    if (await ran("prod-solo"))
+      fail("a cancelled one-line paste reached the device");
+    step(
+      "one line with its line break asked on production; Cancel sent nothing",
+    );
+
+    writeClipboard("later 0 prod-one\nlater 0 prod-two\n");
+
     // Confirmed: the lines go out one by one, the folder's 400 ms apart.
     await pasteKeys();
     await until("the production paste confirmation", confirmation);
@@ -11637,6 +11676,30 @@ async function pasteSafety({
     if (await confirmation()) fail("the lab paste asked though turned off");
     await screenshot("lab-session");
     step("a lab session is marked lab and took a multi-line paste at once");
+
+    // Control characters show as marks and ask on any host (#114).
+    writeClipboard("later 0 lab-ctl\u0008\u0008\n");
+    await pasteKeys();
+    const marked = await until("the control characters question", () =>
+      evaluate(`(() => {
+        const card = document.querySelector("${SHOWN_SESSION} [data-paste-confirm]");
+        return card && {
+          text: card.querySelector("[data-paste-text]").textContent.replace(/\\r\\n/g, "\\n"),
+          says: !!card.querySelector("[data-paste-controls]"),
+        };
+      })()`),
+    );
+    if (json(marked) !== json({ text: "later 0 lab-ctl^H^H\n", says: true })) {
+      fail(`the control characters question shows ${json(marked)}`);
+    }
+    await clickOn(`${SHOWN_SESSION} [data-paste=cancel]`);
+    await until("the confirmation gone", async () => !(await confirmation()));
+    await sleep(500);
+    if (await ran("lab-ctl"))
+      fail("a cancelled paste with control characters reached the device");
+    step(
+      "a paste with control characters showed ^H marks and asked on a lab host",
+    );
   } finally {
     writeClipboard(savedClipboard);
   }
@@ -11873,6 +11936,11 @@ async function safetyInSessionWindows({
       input.dispatchEvent(new Event("input", { bubbles: true }));
       form.requestSubmit();
     })()`);
+    // One line with its line break asks on production (#113).
+    await until("the filled snippet's question there", () =>
+      there(`!!document.querySelector("${shown} [data-paste=send]")`),
+    );
+    await mouseClick(there, `${shown} [data-paste=send]`);
     await until("the filled snippet run there", () => ranThere("win-filled"));
     step(
       "a snippet's variables were asked over the pane in the session window",
@@ -16366,6 +16434,12 @@ async function multiSend({
       { "variable-0": "quick" },
       `${SHOWN_SESSION} [data-snippet-variables] form`,
     );
+    // A line with its line break asks a group with a production member (#113).
+    await show(b);
+    await until("the group snippet's question", () =>
+      exists(`${slot(b)} [data-paste=send]`),
+    );
+    await clickOn(`${slot(b)} [data-paste=send]`);
     for (const tab of [b, a]) {
       await show(tab);
       await until(`the answer in tab ${tab}`, async () =>

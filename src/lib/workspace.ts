@@ -16,6 +16,10 @@ export interface CustomField {
 export type Protocol = "ssh" | "telnet" | "serial";
 export type Environment = "production" | "staging" | "lab";
 
+/** What the Backspace key sends (#100). */
+export type BackspaceKey = "delete" | "control-h";
+/** What the Delete key sends (#100). */
+export type DeleteKey = "vt220" | "delete" | "control-h";
 /** How a device's bytes stand for characters. */
 export type Encoding = "utf-8" | "iso-8859-1" | "windows-1252" | "cp437";
 
@@ -80,6 +84,10 @@ export interface Settings {
   paste_line_delay: number | null;
   terminal_type: TerminalType | null;
   encoding: Encoding | null;
+  /** What the Backspace key sends. */
+  backspace: BackspaceKey | null;
+  /** What the Delete key sends. */
+  delete_key: DeleteKey | null;
   /** The kind of device (`eos`, `srlinux`, ...); any text. */
   platform: string | null;
   web_links: WebLink[];
@@ -130,6 +138,10 @@ export interface EffectiveSettings {
   terminal_type: Effective<TerminalType>;
   /** `utf-8` by default. */
   encoding: Effective<Encoding>;
+  /** `delete` (`0x7F`) by default. */
+  backspace: Effective<BackspaceKey>;
+  /** `vt220` (`ESC [ 3 ~`) by default. */
+  delete_key: Effective<DeleteKey>;
   platform: Effective<string> | null;
   web_links: Effective<WebLink>[];
   forwards: Effective<ForwardSetting>[];
@@ -504,6 +516,23 @@ export interface DataNotice {
 /** The start's notices about the data folders; empty when none. */
 export function dataNotices(): Promise<DataNotice[]> {
   return invoke<DataNotice[]>("data_notices");
+}
+
+/** What the start's one-time clean-up of kept job runs did (#94). */
+export interface CleanedRuns {
+  runs: number;
+  answers: number;
+  failed: string[];
+  /** Reasons left as they were: they may quote a short answer. */
+  left: string[];
+}
+
+/**
+ * What the one-time clean-up of kept runs removed (the answers to
+ * secret-looking variables), told once; null when there is nothing to tell.
+ */
+export function runsCleaned(): Promise<CleanedRuns | null> {
+  return invoke<CleanedRuns | null>("runs_cleaned");
 }
 
 /** What kind of folder `path` is; nothing is written. */
