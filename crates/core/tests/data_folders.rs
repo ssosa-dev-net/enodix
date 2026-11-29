@@ -2371,3 +2371,19 @@ fn a_junction_in_the_cache_s_place_is_removed_itself() {
         "not ours"
     );
 }
+
+/// A half-written marker of an earlier move into a former folder (the
+/// file the marker is written to before it is renamed into place) does not
+/// keep that folder from being replaced by its note.
+#[test]
+fn a_half_written_marker_in_a_former_folder_does_not_block_its_note() {
+    let names = Names::new().with_former_data();
+    let expected = expected_after(&names);
+    // Not data: it is not moved, and goes with the folder.
+    fs::write(names.former.local.join(format!("{MARKER}.new")), "moving\n").unwrap();
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current);
+    assert!(taken.notices.is_empty(), "{:?}", taken.notices);
+    drop(taken);
+    names.check_moved(&expected);
+}

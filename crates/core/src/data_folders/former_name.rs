@@ -878,7 +878,13 @@ fn leave_note(folder: &Path, note: &str) -> io::Result<()> {
         Err(error) => return Err(error),
         Ok(meta) if !meta.is_dir() => return Ok(()),
         Ok(_) => {
-            for name in [MOVING_LOCK, RUNNING_LOCK, MARKER, AGENT_SOCKET] {
+            for name in [
+                MOVING_LOCK,
+                RUNNING_LOCK,
+                MARKER,
+                MARKER_WRITTEN,
+                AGENT_SOCKET,
+            ] {
                 match fs::remove_file(folder.join(name)) {
                     Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
                     _ => {}
