@@ -6,6 +6,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { webglRenderer } from "./renderer";
   import ForwardsMarker from "./ForwardsMarker.svelte";
+  import MultiSendWaiting from "./MultiSendWaiting.svelte";
   import { isTyping, terminalInput, type TerminalInput } from "./terminalInput";
   import { unserializedModes } from "./handover";
   import { giveKeys } from "./keys";
@@ -1704,6 +1705,8 @@
               ? 'disconnected'
               : 'connecting'}">· not receiving</span
           >
+        {:else}
+          <MultiSendWaiting sessionId={session?.id ?? null} />
         {/if}
       </span>
     {/if}

@@ -30,7 +30,9 @@ use std::sync::atomic::Ordering;
 
 use enodix_core::layout::{TabId, WindowId};
 use enodix_core::paste::{PasteSafety, PasteToken};
-use enodix_core::session::{SessionId, SessionRecords, SessionRelays, SessionState};
+use enodix_core::session::{
+    SessionId, SessionManager, SessionRecords, SessionRelays, SessionState, GROUP_LINE_PAUSE,
+};
 use enodix_core::workspace::HostId;
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, State};
@@ -238,4 +240,62 @@ pub(super) fn session_safety(
     id: u64,
 ) -> PasteSafety {
     records.paste_safety(SessionId(id), shell.workspace().as_ref())
+}
+
+/// Told to every window when the members waiting for the next multi-send
+/// line change (#118): the session ids that are connected but skipped
+/// until the line being typed is over. Their tabs say so.
+pub(crate) const MULTI_SEND_WAITING_EVENT: &str = "multi-send-waiting";
+
+/// The members last announced as waiting.
+#[derive(Default)]
+pub(crate) struct GroupWaiting(
+    std::sync::Mutex<Vec<u64>>,
+    /// Whether a look after the pause is already on its way.
+    std::sync::atomic::AtomicBool,
+);
+
+impl GroupWaiting {
+    /// Tells every window who of `targets` waits for the next line, if
+    /// that changed; and, while someone waits, looks again once the line's
+    /// pause is over (nothing typed then would ever tell the windows).
+    pub(crate) fn announce(app: &AppHandle, manager: &SessionManager, targets: &[SessionId]) {
+        if targets.len() < 2 {
+            return;
+        }
+        let waiting = Self::publish(app, manager, targets);
+        let state = tauri::Manager::state::<GroupWaiting>(app);
+        if !waiting.is_empty() && !state.1.swap(true, Ordering::SeqCst) {
+            let (app, manager, targets) = (app.clone(), manager.clone(), targets.to_vec());
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(GROUP_LINE_PAUSE + std::time::Duration::from_millis(200)).await;
+                tauri::Manager::state::<GroupWaiting>(&app)
+                    .1
+                    .store(false, Ordering::SeqCst);
+                // Keys typed meanwhile may have put the end further off.
+                Self::announce(&app, &manager, &targets);
+            });
+        }
+    }
+
+    /// Tells every window who of `targets` waits, if that changed; returns
+    /// who waits.
+    fn publish(app: &AppHandle, manager: &SessionManager, targets: &[SessionId]) -> Vec<u64> {
+        let waiting: Vec<u64> = manager
+            .waiting_for_line(targets)
+            .into_iter()
+            .map(|id| id.0)
+            .collect();
+        let state = tauri::Manager::state::<GroupWaiting>(app);
+        let changed = {
+            let mut last = state.0.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = *last != waiting;
+            last.clone_from(&waiting);
+            changed
+        };
+        if changed {
+            let _ = app.emit(MULTI_SEND_WAITING_EVENT, &waiting);
+        }
+        waiting
+    }
 }

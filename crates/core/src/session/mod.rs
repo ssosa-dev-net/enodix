@@ -851,6 +851,26 @@ struct Inner {
     agent_approvals: AgentApprovals,
     /// Every session not discarded, open or closed.
     sessions: Mutex<HashMap<SessionId, Entry>>,
+    /// Which members the multi-send line being typed has reached (#118).
+    group_line: Mutex<GroupLine>,
+    /// How long nothing typed ends a multi-send line.
+    group_line_pause: Duration,
+}
+
+/// How long nothing typed in the multi-send group ends the line being
+/// typed, so that a member that joined or connected meanwhile starts to
+/// receive (#118).
+pub const GROUP_LINE_PAUSE: Duration = Duration::from_secs(3);
+
+/// The line being typed in the multi-send group: the members it started
+/// with. Only they receive the rest of it; a member that connects or joins
+/// halfway would get a line that begins in the middle (`ip route` for
+/// `no ip route`), so it waits for the next one.
+#[derive(Default)]
+struct GroupLine {
+    /// The line in progress: the members it reached, and when the last of
+    /// it was typed. `None` between lines.
+    started: Option<(std::collections::HashSet<SessionId>, std::time::Instant)>,
 }
 
 /// A session the manager knows: what it connects to, so that it can be
@@ -951,6 +971,8 @@ impl SessionManager {
                 serial_ports,
                 agent_approvals: AgentApprovals::in_memory(),
                 sessions: Mutex::default(),
+                group_line: Mutex::default(),
+                group_line_pause: GROUP_LINE_PAUSE,
             }),
         }
     }
@@ -962,6 +984,16 @@ impl SessionManager {
         Arc::get_mut(&mut self.inner)
             .expect("agent approvals are set on a new manager")
             .agent_approvals = approvals;
+        self
+    }
+
+    /// This manager, ending a multi-send line after `pause` with nothing
+    /// typed instead of [`GROUP_LINE_PAUSE`]. Call it on a new manager,
+    /// before cloning it.
+    pub fn with_group_line_pause(mut self, pause: Duration) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("the pause is set on a new manager")
+            .group_line_pause = pause;
         self
     }
 
@@ -1461,7 +1493,30 @@ impl SessionManager {
     /// stops the others. A session that is unknown, closed or still
     /// connecting is skipped (input typed while connecting is dropped
     /// anyway), and the result says which took it.
+    ///
+    /// A member never gets a line from the middle (#118): the input goes
+    /// only to those [`Self::group_line`] lets in. The shell, which gives
+    /// some members other bytes for the same key, calls `group_line` once
+    /// for the group and [`Self::write_to_sessions`] for each route.
     pub fn write_to_each(&self, sessions: &[SessionId], bytes: &[u8]) -> Fanout {
+        let allowed = self.group_line(sessions, bytes);
+        let mut fanout = self.write_to_sessions(&allowed, bytes);
+        // Whoever was not let in was skipped, in the order given.
+        fanout.skipped = sessions
+            .iter()
+            .copied()
+            .filter(|id| !fanout.written.contains(id))
+            .collect();
+        fanout
+    }
+
+    /// Writes `bytes` to each of `sessions` as they are, with no say on
+    /// whose line it is: [`Self::write_to_each`] without the multi-send
+    /// line (#118). Input for one session alone (a terminal's replies,
+    /// mouse reports, a paste, one route of a key the hosts take
+    /// differently) is written like this, and never begins or ends the
+    /// group's line.
+    pub fn write_to_sessions(&self, sessions: &[SessionId], bytes: &[u8]) -> Fanout {
         let open = self.inner.sessions();
         let mut fanout = Fanout::default();
         for &id in sessions {
@@ -1479,6 +1534,86 @@ impl SessionManager {
             }
         }
         fanout
+    }
+
+    /// Which of `sessions`, the targets of input typed in the multi-send
+    /// group, may receive `bytes` without getting a line from the middle
+    /// (#118), and notes where the group's line is now. The line is begun
+    /// by the members connected when its first key is typed; one that
+    /// connects, or joins `sessions`, after that is left out until the
+    /// next line starts: after Enter (CR or LF) or Ctrl-C last in `bytes`,
+    /// or after [`GROUP_LINE_PAUSE`] with nothing typed. A member that was
+    /// in the line and is not connected now is out of it too: it waits
+    /// like a new one if it comes back before the line ends.
+    /// [`Self::waiting_for_line`] says who waits.
+    ///
+    /// Only input sent to the group is its line: for fewer than two
+    /// sessions every one is let in and nothing changes, so a reply, a
+    /// mouse report or a paste to one session never lets a waiting member
+    /// in. The sessions let in are the connected ones of the line; call
+    /// it once for the whole group, before splitting `bytes` among them.
+    pub fn group_line(&self, sessions: &[SessionId], bytes: &[u8]) -> Vec<SessionId> {
+        if sessions.len() < 2 {
+            return sessions.to_vec();
+        }
+        let open = self.inner.sessions();
+        let connected = |id: SessionId| {
+            open_session(&open, id).is_ok_and(|session| session.connected.load(Ordering::Acquire))
+        };
+        let mut line = self
+            .inner
+            .group_line
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let now = std::time::Instant::now();
+        let members = match line.started.take() {
+            Some((members, last)) if now - last < self.inner.group_line_pause => members,
+            // A line begins: the members connected now are its.
+            _ => sessions
+                .iter()
+                .copied()
+                .filter(|&id| connected(id))
+                .collect(),
+        };
+        let allowed: Vec<SessionId> = sessions
+            .iter()
+            .copied()
+            .filter(|id| members.contains(id) && connected(*id))
+            .collect();
+        let ends = bytes
+            .last()
+            .is_some_and(|key| matches!(key, b'\r' | b'\n' | 0x03));
+        // One that went away is not given the rest if it comes back
+        // before the line ends.
+        line.started = (!ends).then(|| (allowed.iter().copied().collect(), now));
+        allowed
+    }
+
+    /// The members of `sessions` that are connected but skipped until the
+    /// next line starts, because the line being typed in the multi-send
+    /// group began without them (#118). Empty between lines.
+    pub fn waiting_for_line(&self, sessions: &[SessionId]) -> Vec<SessionId> {
+        let open = self.inner.sessions();
+        let line = self
+            .inner
+            .group_line
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some((members, last)) = &line.started else {
+            return Vec::new();
+        };
+        if last.elapsed() >= self.inner.group_line_pause {
+            return Vec::new();
+        }
+        sessions
+            .iter()
+            .copied()
+            .filter(|id| {
+                !members.contains(id)
+                    && open_session(&open, *id)
+                        .is_ok_and(|session| session.connected.load(Ordering::Acquire))
+            })
+            .collect()
     }
 
     /// A copy of the output of the connected session `id` from now on,

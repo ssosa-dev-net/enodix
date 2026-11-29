@@ -559,7 +559,7 @@ error]`; disabled with a title per `unsaveable`) in JobTab's
   `send` returns) takes the first output after the send that is the prompt
   the line was typed at (`at`) followed by the line, compared without any
   whitespace (trailing blanks, leading blanks, tabs shown as spaces, an
-  echo wrapped over up to 12 lines); a start that matches so far is held
+  echo wrapped over any number of lines); a start that matches so far is held
   back until the next line settles it, and one the device never finished
   is kept as the line shown too (`end_echo`), as the first line's prompt
   and the shown line. So the rule cannot touch ordinary
@@ -593,8 +593,8 @@ error]`; disabled with a title per `unsaveable`) in JobTab's
   before stays in `output/`); a secret typed in a script job or in a
   snippet's own `{{...}}` text, not as an answer, is not an answer and is
   not hidden; a variable not named like a secret is kept; a device that
-  wraps an echoed line at the terminal's width is not recognised (the line
-  stays as shown); what a command prints is not rewritten; a run that
+  wraps an echoed line at the terminal's width is recognised over any
+  number of lines (it can be no longer than the line sent); what a command prints is not rewritten; a run that
   cannot be cleaned (read-only file) is retried and named in the notice at
   every start. Old reasons: the clean-up (and `read_run`, and `export` on
   its copy) hides the removed values only inside the double quotes of
