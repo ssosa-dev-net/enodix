@@ -22,10 +22,12 @@
 mod answers;
 mod closing;
 mod dead;
+mod library;
 mod placement;
+mod saved;
 mod windows;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -33,12 +35,16 @@ use serde::{Deserialize, Serialize};
 pub use answers::{Answered, PageAnswers, PAGE_ANSWER_WAIT, PAGE_ASK_EVERY};
 pub use closing::{close_workspace_sessions, live_in_session_windows, WorkspaceClosed};
 pub use dead::take_over_dead_window;
+pub use library::{LayoutStore, Offered};
 pub use placement::{
     place_session_window, Frame, PhysicalRect, Placement, SESSION_WINDOW_MIN_SIZE,
 };
+pub use saved::{
+    Restored, RestoredTab, SavedLayout, SavedNode, SavedPane, SavedProtocol, SavedTab, KEPT_VIEWS,
+};
 pub use windows::{
-    GroupPasteMembers, GroupPasteRefused, InputOrigin, LayoutMut, Member, Taken, Used, WindowId,
-    WindowView, Windows,
+    GroupPasteMembers, GroupPasteRefused, InputOrigin, LayoutMut, Member, Released, Taken, Used,
+    WindowId, WindowView, Windows,
 };
 
 /// A tab, unique for the life of its [`Layout`].
@@ -165,6 +171,10 @@ pub enum LayoutError {
     /// session (and so its safety) is not known yet (#123).
     #[error("the tab {0} cannot join the multi-send group before its session has opened")]
     JoinBeforeSession(TabId),
+    /// A tab a restored layout made holds no session until the core
+    /// releases it (#104): a production host only by its own tab's button.
+    #[error("the tab {0} was brought back by a layout and is not connected yet")]
+    NotReleased(TabId),
 }
 
 /// The tabs and panes of a window.
@@ -175,6 +185,14 @@ pub struct Layout {
     active_pane: PaneId,
     /// What each tab holds.
     kinds: BTreeMap<TabId, TabKind>,
+    /// What each session tab connects to, as the interface told ([`saved`]):
+    /// what a saved layout keeps of it.
+    #[serde(skip)]
+    descriptions: BTreeMap<TabId, SavedTab>,
+    /// Tabs a restore made that no session may open in yet: the core
+    /// releases them ([`Windows::release_restored`]), never the window.
+    #[serde(skip)]
+    pending: BTreeSet<TabId>,
     revision: u64,
     #[serde(skip)]
     next_id: u64,
@@ -197,6 +215,8 @@ impl Layout {
             root: Node::Pane(empty_pane(pane)),
             active_pane: pane,
             kinds: BTreeMap::new(),
+            descriptions: BTreeMap::new(),
+            pending: BTreeSet::new(),
             revision: 0,
             next_id: 2,
             views: true,
@@ -523,6 +543,8 @@ impl Layout {
     /// Drops what the layout knew about a tab that is gone.
     fn forget(&mut self, tab: TabId) {
         self.kinds.remove(&tab);
+        self.descriptions.remove(&tab);
+        self.pending.remove(&tab);
     }
 
     fn step(&mut self, by: isize) {

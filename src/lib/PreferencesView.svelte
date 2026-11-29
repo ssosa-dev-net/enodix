@@ -443,6 +443,24 @@
       </span>
 
       <span></span>
+      <label
+        class="check"
+        title="A production host is never reconnected by itself: its tab names it, and you connect it"
+      >
+        <input
+          type="checkbox"
+          name="preference-reconnect-restored-tabs"
+          checked={current.reconnectRestoredTabs}
+          onchange={(event) =>
+            changePreferences({
+              reconnectRestoredTabs: event.currentTarget.checked,
+            })}
+        />
+        Connect a restored layout's tabs at once (production hosts stay closed until
+        you connect them)
+      </label>
+
+      <span></span>
       <span class="check updates">
         <label
           class="check"
