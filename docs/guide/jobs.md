@@ -232,6 +232,32 @@ eos:
   disable_paging: terminal pager 0
 ```
 
+### Approving the workspace's definitions
+
+A definition decides what a job sends, and its privilege password pattern
+decides when your enable secret is typed. Whoever can change the workspace
+can change `_platforms.yaml`, so a definition the workspace adds, or a
+built-in one it changes, is not used for a job or a backup on login until
+you have approved it on this computer.
+
+Pre-flight names each host's platform, and adds "(changed by the
+workspace)" or "(the workspace's)" when the definition is not the built-in
+one. A definition you have not approved is shown above the list with every
+command and pattern it holds, and its hosts carry a warning: the job will
+refuse them. The job cannot start until you approve it: read it, then
+**Approve on this computer**; pre-flight is planned again and the warning
+goes. Or go back and plan the job without those hosts. For a built-in
+definition the workspace
+changes, each changed value shows the built-in one under it, and a value
+the workspace clears says so. A file job whose destination you left empty
+uses the definition's file folder, so it needs the same approval; a
+destination you type does not.
+
+The approval is kept in the app's data folder, never in the workspace, and
+covers the definition exactly as you read it: change any command, pattern or
+name in it and it asks again. The same definition in another workspace needs
+no second approval. Built-in definitions need none.
+
 ## Python scripts as jobs
 
 **Run script…** runs a Python script of your workspace once for all the

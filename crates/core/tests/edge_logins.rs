@@ -28,7 +28,9 @@ use enodix_core::credentials::{
     CredentialStore, KdfParams, MemoryStore, ProfileAuth, Profiles, ScopedProfile, Secrets,
     StoreContents, Vault, VaultStatus,
 };
-use enodix_core::job::{self, JobStep, JobTarget, LoginBackup, SessionLogin, SkipReason};
+use enodix_core::job::{
+    self, JobStep, JobTarget, LoginBackup, LoginBackupGate, SessionLogin, SkipReason,
+};
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::tunnel::{self, Planned};
 use enodix_core::workspace::{HostId, Workspace};
@@ -246,6 +248,7 @@ fn every_feature_says(
         &id("r1.yaml"),
         SessionLogin::Typed,
         configs.clone(),
+        &LoginBackupGate::default(),
     );
     assert!(backup.is_some(), "a typed login is still backed up");
     let backup = LoginBackup::plan(
@@ -254,6 +257,7 @@ fn every_feature_says(
         &id("r1.yaml"),
         SessionLogin::Profile,
         configs,
+        &LoginBackupGate::default(),
     );
     assert!(backup.is_some());
 

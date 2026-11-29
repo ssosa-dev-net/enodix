@@ -5,7 +5,13 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { TabId } from "./layout";
 import type { InputOrigin } from "./terminalInput";
-import type { FlowControl, Parity, PasteSafety, Role } from "./workspace";
+import type {
+  FlowControl,
+  Parity,
+  PasteSafety,
+  PlatformInUse,
+  Role,
+} from "./workspace";
 
 export interface QuickConnectTarget {
   host: string;
@@ -239,6 +245,8 @@ export interface Session {
   decideHostKey(decision: HostKeyDecision): void;
   /** Answers `onAgentForwarding`'s question. */
   decideAgentForwarding(decision: AgentForwardingDecision): void;
+  /** Answers the backup on login's question (`asking`). */
+  decideLoginBackup(decision: LoginBackupDecision): void;
   resize(size: TerminalSize): void;
   close(): void;
   /**
@@ -365,11 +373,34 @@ export interface SessionHandlers {
   onBackup: (outcome: LoginBackupOutcome) => void;
 }
 
-/** How a backup on login ended. */
+/**
+ * Where a backup on login stands, and how it ended. `asking`: not approved
+ * yet, nothing is sent until `Session.decideLoginBackup` answers (#89);
+ * `declined`: not this time; `started`: running out of sight.
+ */
 export type LoginBackupOutcome =
+  | { kind: "asking"; question: LoginBackupQuestion }
+  | { kind: "declined" }
+  | { kind: "started" }
   | { kind: "saved"; version: string }
   | { kind: "unchanged"; version: string }
   | { kind: "failed"; reason: string };
+
+/** What a backup on login asks before it first runs for a host (#89). */
+export interface LoginBackupQuestion {
+  /** The host's name. */
+  name: string;
+  /** The lines it sends, in order. */
+  commands: string[];
+  /** The profile whose enable secret is typed at the privilege prompt. */
+  enableSecretOf: string | null;
+  platform: PlatformInUse;
+  /** False: the definition comes from the workspace and is not approved. */
+  platformApproved: boolean;
+}
+
+/** The answer to a `LoginBackupQuestion`. */
+export type LoginBackupDecision = "notNow" | "always";
 
 /** Where a new session comes from. */
 export type SessionSource =
@@ -600,6 +631,8 @@ export async function openSession(
       send(id, "session_decide_host_key", { decision }),
     decideAgentForwarding: (decision) =>
       send(id, "session_decide_agent_forwarding", { decision }),
+    decideLoginBackup: (decision) =>
+      send(id, "session_decide_login_backup", { decision }),
     resize: (size) => send(id, "session_resize", { size }),
     close: () => send(id, "session_close", {}),
     async reconnect(size) {

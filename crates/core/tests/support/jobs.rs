@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use enodix_core::approvals::Approvals;
 use enodix_core::credentials::{
     CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
 };
@@ -91,6 +92,27 @@ impl Lab {
             step,
         )
         .unwrap()
+    }
+}
+
+/// Approvals of every platform definition from the workspace that drives
+/// a host of `plan`, as the user gives them in pre-flight (#89): for the
+/// tests of jobs that are not about approving definitions.
+pub fn approving(plan: &JobPlan) -> Approvals {
+    let approvals = Approvals::in_memory();
+    for platform in plan.hosts.iter().filter_map(|h| h.platform_in_use.as_ref()) {
+        if platform.source.from_workspace() {
+            approvals.approve_platform(&platform.definition).unwrap();
+        }
+    }
+    approvals
+}
+
+/// The default options, with [`approving`]'s approvals.
+pub fn approved(plan: &JobPlan) -> JobOptions {
+    JobOptions {
+        approvals: approving(plan),
+        ..JobOptions::default()
     }
 }
 

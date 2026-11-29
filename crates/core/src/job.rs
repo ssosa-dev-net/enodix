@@ -57,9 +57,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::approvals::Approvals;
 use crate::credentials::{HostLogin, ProfileError, Profiles};
 use crate::known_hosts::KnownHosts;
-use crate::platform::PlatformDefinition;
+use crate::platform::{PlatformDefinition, PlatformInUse};
 use crate::session::{SshAuth, SshTarget};
 use crate::template::{Template, Variables};
 use crate::workspace::{
@@ -69,7 +70,10 @@ use crate::workspace::{
 
 pub use kept::{KeptPlan, KeptPlans, PlanId, PlanRefused, MAX_KEPT_PLANS};
 pub use live::{LiveJob, LiveJobs, NewLiveJob};
-pub use login::{LoginBackup, LoginBackupOutcome, SessionLogin};
+pub use login::{
+    LoginBackup, LoginBackupDecision, LoginBackupGate, LoginBackupOutcome, LoginBackupQuestion,
+    NotAsking, SessionLogin,
+};
 pub use run::{
     check, output_cut, start, HostResult, HostState, Job, JobCanceller, JobEvent, JobOptions,
     JobReport, SentFile, StartError, DEFAULT_COMMAND_LIMIT, DEFAULT_COMMAND_TIMEOUT,
@@ -169,6 +173,13 @@ pub struct JobPlan {
     /// For sending a file: the file's name and size.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<PlannedFile>,
+    /// Set by [`JobPlan::check_platforms`]: each platform definition from
+    /// the workspace that drives a planned host and is not approved on
+    /// this computer, once, in the order the hosts first use it. The job
+    /// does not start until it is approved ([`Approvals::approve_platform`])
+    /// or its hosts are left out ([`StartError::NotApproved`]); the run
+    /// checks again as each host starts.
+    pub unapproved_platforms: Vec<PlatformInUse>,
     /// How many hosts run at once unless the run says otherwise:
     /// [`DEFAULT_PARALLEL`], or [`DEFAULT_FILE_PARALLEL`] for sending a
     /// file.
@@ -242,6 +253,39 @@ impl JobPlan {
         };
         for host in &mut self.hosts {
             host.host_keys = host_key_warning(&host.work.keys, known_hosts, refuses);
+        }
+    }
+
+    /// Looks up, in `approvals`, whether the platform definition that
+    /// drives each planned host may be used: one that is built in always
+    /// may, one from the workspace (its own, or a built-in one it changes)
+    /// only once the user has approved it on this computer. A host whose
+    /// definition is not approved gets a [`PlannedHost::platform_warning`],
+    /// and the definition is listed in [`Self::unapproved_platforms`]
+    /// with its commands and patterns, for the user to read and approve;
+    /// it stays planned, since it may be approved before the start, and
+    /// the run is what decides. Checking again replaces the warnings.
+    pub fn check_platforms(&mut self, approvals: &Approvals) {
+        self.unapproved_platforms.clear();
+        for host in &mut self.hosts {
+            host.platform_warning = None;
+            let Some(platform) = &host.work.platform else {
+                continue;
+            };
+            if approvals.trusts(platform) {
+                continue;
+            }
+            host.platform_warning = Some(platform_not_approved(
+                platform,
+                "the job cannot start with this host",
+            ));
+            if !self
+                .unapproved_platforms
+                .iter()
+                .any(|listed| listed.digest == platform.digest)
+            {
+                self.unapproved_platforms.push(platform.clone());
+            }
         }
     }
 
@@ -359,6 +403,17 @@ pub struct PlannedHost {
     pub environment: Option<Environment>,
     /// The name of the platform definition that drives it.
     pub platform: String,
+    /// For a job that sends the definition's commands (a snippet, a
+    /// config backup), or a file job whose destination is the definition's
+    /// file folder: that definition, where it comes from (built in,
+    /// changed by the workspace, the workspace's own) and its digest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform_in_use: Option<PlatformInUse>,
+    /// Set by [`JobPlan::check_platforms`] when that definition comes from
+    /// the workspace and is not approved on this computer: the job cannot
+    /// start with the host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform_warning: Option<String>,
     /// For sending a file: the path it gets on the host.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
@@ -479,6 +534,24 @@ struct HostWork {
     /// for a script host behind jump hosts, none for a script host the
     /// script reaches by itself.
     keys: Vec<KeyPlace>,
+    /// The platform definition whose commands and patterns drive the
+    /// host (and whose privilege prompt gets the enable secret), when the
+    /// run sends them: a job runs the host only if it is built in or
+    /// approved ([`Approvals::trusts`]).
+    platform: Option<PlatformInUse>,
+}
+
+/// Why a host driven by `platform` is not run as approvals are now:
+/// `then` says what happens to it ("the job will refuse this host").
+fn platform_not_approved(platform: &PlatformInUse, then: &str) -> String {
+    let whose = match platform.source {
+        crate::platform::PlatformSource::Changed => "is a built-in one the workspace changes",
+        _ => "comes from the workspace",
+    };
+    format!(
+        "its platform definition {} {whose} and is not approved on this computer, so {then}: read its commands and patterns in the job's pre-flight and approve it there",
+        platform.definition.name
+    )
 }
 
 /// How a config backup fetches a host's configuration.
@@ -695,6 +768,7 @@ pub fn plan(
             DEFAULT_PARALLEL
         },
         file,
+        unapproved_platforms: Vec::new(),
     };
     for id in target_hosts(workspace, target)? {
         let Some(host) = workspace.resolve_host(&id) else {
@@ -727,6 +801,8 @@ pub fn plan(
                     address: host.host.address.clone(),
                     environment,
                     platform,
+                    platform_in_use: work.platform.clone(),
+                    platform_warning: None,
                     destination: work.remote.clone(),
                     host_keys: None,
                     work,
@@ -908,11 +984,12 @@ fn runnable(
     if protocol != Protocol::Ssh {
         return Err(SkipReason::NotSsh { protocol });
     }
-    let definition = workspace
-        .host_platform(id)
+    let listed = workspace
+        .host_platform_listed(id)
         .ok_or_else(|| SkipReason::NoPlatform {
             platform: host.settings.platform.as_ref().map(|p| p.value.clone()),
         })?;
+    let definition = &listed.definition;
     let backup = match step {
         JobStep::Snippet { .. }
         | JobStep::Script { .. }
@@ -960,6 +1037,7 @@ fn runnable(
         napalm_driver: None,
         remote: None,
         definition: None,
+        platform: Some(PlatformInUse::from(listed)),
     };
     Ok((work, definition.name.clone()))
 }
@@ -1000,6 +1078,7 @@ fn script_runnable(
         napalm_driver: None,
         remote: None,
         definition: None,
+        platform: None,
     };
     let platform = host
         .settings
@@ -1062,6 +1141,7 @@ fn enrich_runnable(
         napalm_driver: Some(driver),
         remote: None,
         definition: None,
+        platform: None,
     };
     Ok((work, definition.name.clone()))
 }
@@ -1121,10 +1201,15 @@ fn file_runnable(
             jump_host: jump.name.clone(),
         });
     }
-    let definition = workspace.host_platform(id).cloned();
+    let listed = workspace.host_platform_listed(id);
+    let definition = listed.map(|listed| listed.definition.clone());
     let platform = host.settings.platform.as_ref().map(|p| p.value.clone());
+    // The definition's file folder is the workspace's choice of where the
+    // file goes (#89): a host whose destination comes from it runs only as
+    // a definition from the workspace that drives it is approved.
+    let mut from_definition = None;
     let folder = if destination.trim().is_empty() {
-        definition
+        let folder = definition
             .as_ref()
             .and_then(|definition| given(&definition.file_folder))
             .map(|folder| folder.trim().to_string())
@@ -1133,7 +1218,9 @@ fn file_runnable(
                     .as_ref()
                     .map(|definition| definition.name.clone())
                     .or_else(|| platform.clone()),
-            })?
+            })?;
+        from_definition = listed.map(PlatformInUse::from);
+        folder
     } else {
         Template::parse(destination.trim())
             .fill(&host.variables())
@@ -1157,6 +1244,7 @@ fn file_runnable(
         napalm_driver: None,
         remote: Some(crate::files::join_path(&folder, name)),
         definition,
+        platform: from_definition,
     };
     Ok((work, platform.unwrap_or_default()))
 }

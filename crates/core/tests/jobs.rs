@@ -949,6 +949,8 @@ async fn paged_output_is_captured_whole_after_paging_is_turned_off() {
 
     let options = JobOptions {
         command_timeout: std::time::Duration::from_secs(1),
+        // The test's own definition, approved as in pre-flight (#89).
+        approvals: support::jobs::approving(&planned),
         ..JobOptions::default()
     };
     let report = run_with(&support::manager(), planned, options).await;

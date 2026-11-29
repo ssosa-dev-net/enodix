@@ -4,7 +4,7 @@
 // only shows the pre-flight list and the progress.
 
 import { invoke } from "@tauri-apps/api/core";
-import type { Environment } from "./workspace";
+import type { Environment, PlatformInUse } from "./workspace";
 
 /** Which hosts a job runs on. */
 export type JobTarget =
@@ -105,6 +105,17 @@ export interface PlannedHost {
   /** For sending a file: the path it gets on the host. */
   destination?: string;
   /**
+   * For a job that sends the definition's commands (a snippet, a config
+   * backup) or a file into its file folder: the definition, and whether it
+   * is the workspace's (#89).
+   */
+  platformInUse?: PlatformInUse;
+  /**
+   * Set when that definition comes from the workspace and is not approved
+   * on this computer: the job cannot start with the host.
+   */
+  platformWarning?: string;
+  /**
    * Set when a host key its run checks is not trusted yet (#129): the run
    * will refuse it unless the key is trusted first. Advice; the run decides.
    */
@@ -140,6 +151,12 @@ export interface JobPlan {
   file?: { name: string; size: number };
   /** How many hosts run at once unless the run says otherwise. */
   defaultParallel: number;
+  /**
+   * The platform definitions from the workspace that drive a planned host
+   * and are not approved on this computer (#89), each once: the job does
+   * not start until they are approved or their hosts left out.
+   */
+  unapprovedPlatforms: PlatformInUse[];
 }
 
 export type HostState =
