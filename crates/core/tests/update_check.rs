@@ -619,3 +619,51 @@ fn an_updater_with_no_release_key_does_not_install() {
         );
     }
 }
+
+/// An updater allowed to install an older version, or with a check of the
+/// download turned off, does not install; under the plugin's kebab-case
+/// names too, which it reads as well.
+#[test]
+fn an_updater_allowing_downgrades_or_unchecked_downloads_does_not_install() {
+    for (name, error) in [
+        ("allowDowngrades", UpdaterConfigError::DowngradesAllowed),
+        ("allow-downgrades", UpdaterConfigError::DowngradesAllowed),
+        (
+            "dangerousInsecureTransportProtocol",
+            UpdaterConfigError::Dangerous("dangerousInsecureTransportProtocol"),
+        ),
+        (
+            "dangerous-accept-invalid-certs",
+            UpdaterConfigError::Dangerous("dangerousAcceptInvalidCerts"),
+        ),
+        (
+            "dangerousAcceptInvalidHostnames",
+            UpdaterConfigError::Dangerous("dangerousAcceptInvalidHostnames"),
+        ),
+    ] {
+        let config = updater_config(|config| config[name] = true.into());
+        assert_eq!(updater_config_installs(&config), Err(error), "{config}");
+        // Set to false, it changes nothing.
+        let config = updater_config(|config| config[name] = false.into());
+        assert_eq!(updater_config_installs(&config), Ok(()), "{config}");
+    }
+}
+
+/// The signed version required under the plugin's kebab-case name counts;
+/// given under both names, which the plugin refuses, it does not.
+#[test]
+fn the_signed_version_is_required_under_either_of_its_names() {
+    let kebab = updater_config(|config| {
+        config
+            .as_object_mut()
+            .unwrap()
+            .remove("requireSignedVersion");
+        config["require-signed-version"] = true.into();
+    });
+    assert_eq!(updater_config_installs(&kebab), Ok(()));
+    let both = updater_config(|config| config["require-signed-version"] = true.into());
+    assert_eq!(
+        updater_config_installs(&both),
+        Err(UpdaterConfigError::Twice("requireSignedVersion"))
+    );
+}

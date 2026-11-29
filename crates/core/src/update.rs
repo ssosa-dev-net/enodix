@@ -210,23 +210,76 @@ pub enum UpdaterConfigError {
          (`requireSignedVersion`), so an older signed release could be offered as a newer one"
     )]
     SignedVersionNotRequired,
+    #[error("it allows installing an older version (`allowDowngrades`)")]
+    DowngradesAllowed,
+    #[error("it turns off a check of the download (`{0}`)")]
+    Dangerous(&'static str),
+    #[error("it gives `{0}` twice, under both of its names")]
+    Twice(&'static str),
+}
+
+/// A setting of the updater plugin's, as the plugin reads it: under its
+/// camelCase name or its kebab-case alias. Both at once the plugin refuses,
+/// and so does this.
+fn setting<'a>(
+    config: &'a serde_json::Value,
+    name: &'static str,
+    alias: &'static str,
+) -> Result<Option<&'a serde_json::Value>, UpdaterConfigError> {
+    match (config.get(name), config.get(alias)) {
+        (Some(_), Some(_)) => Err(UpdaterConfigError::Twice(name)),
+        (one, other) => Ok(one.or(other)),
+    }
 }
 
 /// Whether the updater's part of a build's configuration (the Tauri
 /// updater plugin's, as `scripts/release.mjs` writes it) may install
-/// updates: it names the release key, and it requires the signature's
+/// updates: it names the release key; it requires the signature's
 /// trusted comment, which the release key signs, to name the version the
-/// release server announces (`requireSignedVersion`). Without that, the
-/// updater accepts a signature that names no version, so the server could
-/// pair a higher version number with an older signed installer. A build
-/// whose configuration does not pass only announces updates.
+/// release server announces (`requireSignedVersion`); it does not allow
+/// downgrades; and it turns off none of the download's checks (the
+/// plugin's `dangerous` settings: plain HTTP, any certificate, any host
+/// name). Without `requireSignedVersion` the updater accepts a signature
+/// that names no version, so the server could pair a higher version
+/// number with an older signed installer. A build whose configuration does
+/// not pass only announces updates.
 pub fn updater_config_installs(config: &serde_json::Value) -> Result<(), UpdaterConfigError> {
+    let yes = |value: Option<&serde_json::Value>| value == Some(&serde_json::Value::Bool(true));
     match config.get("pubkey").and_then(serde_json::Value::as_str) {
         Some(key) if !key.trim().is_empty() => {}
         _ => return Err(UpdaterConfigError::NoReleaseKey),
     }
-    if config.get("requireSignedVersion") != Some(&serde_json::Value::Bool(true)) {
+    if !yes(setting(
+        config,
+        "requireSignedVersion",
+        "require-signed-version",
+    )?) {
         return Err(UpdaterConfigError::SignedVersionNotRequired);
+    }
+    if setting(config, "allowDowngrades", "allow-downgrades")?
+        .is_some_and(|value| value != &serde_json::Value::Bool(false))
+    {
+        return Err(UpdaterConfigError::DowngradesAllowed);
+    }
+    for (name, alias) in [
+        (
+            "dangerousInsecureTransportProtocol",
+            "dangerous-insecure-transport-protocol",
+        ),
+        (
+            "dangerousAcceptInvalidCerts",
+            "dangerous-accept-invalid-certs",
+        ),
+        (
+            "dangerousAcceptInvalidHostnames",
+            "dangerous-accept-invalid-hostnames",
+        ),
+    ] {
+        if setting(config, name, alias)?
+            .is_some_and(|value| value != &serde_json::Value::Bool(false))
+        {
+            return Err(UpdaterConfigError::Dangerous(name));
+        }
     }
     Ok(())
 }
