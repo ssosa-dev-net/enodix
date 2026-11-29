@@ -146,10 +146,14 @@ A script the app runs as a job gets only the logins of the job's hosts:
 the app gives the job a token and checks that whoever asks with it is one
 of the job's processes. Any other program (`enodix-cli` or a Nornir script
 you start in a terminal) gets nothing until you say yes: the app asks in
-its window, naming the program's file, and **Allow until the app closes**
-lets that program have the open workspace's logins until you close the
-app. **Refuse**, no answer within a minute, a hidden window or a locked
-vault refuse it. Each request shows in a notice, and the Credentials view
+its window, naming the program's file and the program that started it.
+**Allow until it ends** lets that one running program (your script, or
+the shell you typed in) have the open workspace's logins until it ends;
+any other program is asked again. **Refuse**, no answer within a minute,
+a hidden window or a locked vault refuse it. The Credentials view lists
+the answers that still hold, and **Take back** forgets one. The question
+protects your logins only with the vault on: with it off on Windows, any
+program of yours can read Credential Manager directly. Each request shows in a notice, and the Credentials view
 lists, under **Asked by programs**, what was asked lately, by which
 program, and whether it was given. If the app is not running, `enodix-cli` reads
 Credential Manager itself, or asks for the master password on the terminal

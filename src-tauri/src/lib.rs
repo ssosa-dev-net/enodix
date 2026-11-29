@@ -12,9 +12,9 @@ use enodix_core::app_state::{resolved_path, AppState, KnownWorkspace};
 use enodix_core::approvals::Approvals;
 use enodix_core::configs::{BackedUpHost, ConfigStore, ConfigVersion};
 use enodix_core::credentials::{
-    prepare_workspace, vault_file, ActiveStore, AgentAccess, AgentEndpoint, AgentQuestion,
-    AgentRequest, AgentServer, HostLogin, KeychainStore, MemoryStore, ProfileDraft, ProfileError,
-    ProfileSummary, Profiles, Secrets, VaultError, VaultStatus,
+    prepare_workspace, vault_file, ActiveStore, AgentAccess, AgentDecision, AgentEndpoint,
+    AgentQuestion, AgentRequest, AgentServer, HostLogin, KeychainStore, MemoryStore, ProfileDraft,
+    ProfileError, ProfileSummary, Profiles, Secrets, VaultError, VaultStatus,
 };
 use enodix_core::data_folders;
 use enodix_core::diff::DiffLine;
@@ -199,6 +199,10 @@ const AGENT_REQUEST_EVENT: &str = "credential-agent-request";
 /// Sent to the main window for each question about a program outside every
 /// job (an [`AgentQuestion`]), answered by `credential_agent_answer`.
 const AGENT_QUESTION_EVENT: &str = "credential-agent-question";
+
+/// Sent to the main window with a question's id when it closed unanswered
+/// (its time passed): the window takes it away.
+const AGENT_QUESTION_CLOSED_EVENT: &str = "credential-agent-question-closed";
 
 /// Tells the agent which workspace a program outside a job is answered
 /// for: the open one's credential scope.
@@ -1064,11 +1068,23 @@ fn credential_agent_questions(agent: State<'_, AgentRequests>) -> Vec<AgentQuest
     agent.0.questions()
 }
 
-/// The user's answer to the question `id`: whether its program may have
-/// the open workspace's logins until the app ends.
+/// The user's answer to the question `id`: whether its calling program
+/// may have the open workspace's logins while it runs.
 #[tauri::command]
 fn credential_agent_answer(agent: State<'_, AgentRequests>, id: u64, allow: bool) -> bool {
     agent.0.answer_question(id, allow)
+}
+
+/// The user's answers that still hold, each for a program still running.
+#[tauri::command]
+fn credential_agent_decisions(agent: State<'_, AgentRequests>) -> Vec<AgentDecision> {
+    agent.0.decisions()
+}
+
+/// Takes back the answer `id`: its program is asked again.
+#[tauri::command]
+fn credential_agent_forget(agent: State<'_, AgentRequests>, id: u64) -> bool {
+    agent.0.forget_decision(id)
 }
 
 /// Whether the system has a keychain the app keeps credentials in while
@@ -4018,6 +4034,10 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                     .emit_to(MAIN_WINDOW, AGENT_QUESTION_EVENT, question)
                     .is_ok()
             });
+            let closing = app.handle().clone();
+            access.on_question_closed(move |id| {
+                let _ = closing.emit_to(MAIN_WINDOW, AGENT_QUESTION_CLOSED_EVENT, id);
+            });
             app.manage(AgentRequests(access.clone()));
             let agent = AgentServer::start(
                 AgentEndpoint::for_data_folder(&data_folder),
@@ -4214,6 +4234,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             credential_agent_requests,
             credential_agent_questions,
             credential_agent_answer,
+            credential_agent_decisions,
+            credential_agent_forget,
             vault_keychain,
             vault_unlock,
             vault_turn_on,

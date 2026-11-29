@@ -232,11 +232,21 @@ The app, not the script, decides what the agent gives out:
   `enodix-cli` or a Nornir script you run from a terminal, gets nothing
   until you say yes. The app asks first, in a card at the top right of
   its window: it names the program by the file the system says it runs
-  (not a name the program gives) and its process number, and says what it
-  asks for of the open workspace. **Allow until the app closes** holds for
-  that program file until you close the app (not after a restart, and not
-  for another program); **Refuse** holds as long, too. While the card
-  waits, the request waits, for at most a minute, and is then refused.
+  (not a name the program gives), with any invisible or direction-changing
+  character in it written out (`\u{202E}`), its process number, the
+  program that started it, and what it asks for of the open workspace.
+- What a yes covers: one running program, until it ends. For `enodix-cli`,
+  which the Python package starts once for each login, that is the program
+  that started it, your script's Python or the shell you typed in, found
+  by its process number and the time it started (so a later process given
+  the same number is another program). Any other program is asked again:
+  a second script, the same `enodix-cli` file started by something else,
+  and a process a job started outside its job. **Refuse** holds the same
+  way. **Take back** in the Credentials view forgets an answer at once;
+  none outlasts the app. Where the system does not say which program
+  started the asker (macOS, or a parent already gone), the answer holds
+  for that one request only. While the card waits, the request waits, for
+  at most a minute, and is then refused and the card closes.
   With nobody to ask (the window hidden or minimised, the vault locked, or
   the app not running and `enodix-cli` alone), it is refused, never
   allowed. The program is told only that it was refused, never why. Even
@@ -254,10 +264,12 @@ The app, not the script, decides what the agent gives out:
 A script can still start a process outside its job: on Windows by having
 something else start it (WMI, the task scheduler, a service, a program
 already running), on Linux and macOS with `setsid`, `setpgid`, a double
-fork or a daemon, `systemd-run --user`, `at` or cron. To the agent such a
-process is any program of yours outside a job: it gets nothing without
-your yes, and the card names it. If you did not start the program the card
-names, refuse. A job whose processes the app could not hold together (no
+fork or a daemon, `systemd-run --user`, `at` or cron. On Linux such a
+process, while the job runs, still has the job's processes among its
+ancestors, and the app refuses it without asking. Otherwise it is any
+program of yours outside a job: it gets nothing without your yes, and the
+card names it and what started it (WMI's `WmiPrvSE.exe`, say). If you did
+not start the program the card names, refuse. A job whose processes the app could not hold together (no
 job object could be made, or no process group) is the same: its token is
 refused, and its processes count as programs outside a job.
 
@@ -269,10 +281,20 @@ process whose parent has already ended (a daemon that double-forked), one
 the system started for the script (the task scheduler, a service, WMI on
 Windows), or, on macOS, one that left the group.
 
-What the agent cannot stop at all: a program running as you can read the
-system keychain itself (Credential Manager keeps no list of which program
-may read an entry). With the vault on and unlocked only in the app, the
-agent is the only way in while the app runs.
+What the question cannot stop:
+
+- A program running as you can drive the app's window: send it clicks, or
+  press its buttons through the system's accessibility interface (UI
+  Automation on Windows). It can answer its own question that way. This is
+  the same limit as a program of yours reading the app's memory.
+- With the vault off on Windows, your logins are in Credential Manager,
+  and any program running as you can read them there without the app:
+  Credential Manager keeps no list of which program may read an entry.
+  The app's own `enodix-cli` does it when it finds no app to ask, for
+  example `ENODIX_DATA_DIR=<an empty folder> enodix-cli credentials
+  <workspace> <host>`, with no question. So the question is a real barrier
+  only with the vault on, and unlocked only in the app; on Linux the vault
+  is the only store, so there it always is.
 
 A script's own connections check the device's host key against the keys
 the app trusts when the Python package sets them up: through a tunnel, and

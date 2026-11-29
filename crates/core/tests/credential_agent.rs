@@ -17,8 +17,8 @@ use enodix_core::credentials::{
     StoreContents, Vault, VaultStatus,
 };
 use enodix_core::credentials::{
-    AgentQuestion, AgentRequestKind, MAX_WAITING, RECENT_REQUESTS, REFUSALS_BEFORE_DELAY,
-    REFUSAL_DELAY, REFUSED,
+    AgentQuestion, AgentRequestKind, MAX_QUESTIONS, MAX_WAITING, RECENT_REQUESTS,
+    REFUSALS_BEFORE_DELAY, REFUSAL_DELAY, REFUSED,
 };
 use enodix_core::workspace::{HostId, Workspace};
 use tempfile::TempDir;
@@ -711,12 +711,15 @@ fn without_a_token_nothing_is_given_without_a_yes() {
 }
 
 #[test]
-fn a_question_nobody_answers_is_refused_after_its_time() {
+fn a_question_nobody_answers_is_refused_after_its_time_and_closes() {
     let temp = TempDir::new().unwrap();
     let folder = data_folder(&temp);
     let access = AgentAccess::open_to(SCOPE);
     access.set_question_timeout(Duration::from_millis(300));
     let asked = questioned(&access, None);
+    let closed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let closing = closed.clone();
+    access.on_question_closed(move |id| closing.lock().unwrap().push(id));
     let _agent = serve_with(&folder, access.clone());
     let agent = client(&folder);
     let started = std::time::Instant::now();
@@ -724,16 +727,36 @@ fn a_question_nobody_answers_is_refused_after_its_time() {
     assert!(started.elapsed() >= Duration::from_millis(300));
     assert!(error.to_string().ends_with(REFUSED), "{error}");
     assert!(last_reason(&access).contains("did not answer in time"));
-    // The question is still there for the user; one, however many asks.
-    for _ in 0..3 {
-        assert!(agent.get(SCOPE, "lab").is_err());
+    // The question closed and freed its place; the window was told.
+    let first = asked.lock().unwrap()[0].id;
+    assert!(access.questions().is_empty());
+    assert_eq!(*closed.lock().unwrap(), [first]);
+    assert!(!access.answer_question(first, true));
+    // The next request asks again.
+    assert!(agent.get(SCOPE, "lab").is_err());
+    assert_eq!(asked.lock().unwrap().len(), 2);
+}
+
+/// Timed-out questions do not keep the place of the next program's
+/// (review round 4): more programs than `MAX_QUESTIONS` each get their
+/// question once the earlier ones have timed out.
+#[test]
+fn timed_out_questions_leave_room_for_more() {
+    let temp = TempDir::new().unwrap();
+    let folder = data_folder(&temp);
+    let access = AgentAccess::open_to(SCOPE);
+    access.set_question_timeout(Duration::from_millis(100));
+    let asked = questioned(&access, None);
+    let _agent = serve_with(&folder, access.clone());
+    for _ in 0..(MAX_QUESTIONS + 2) {
+        assert!(client(&folder).get(SCOPE, "lab").is_err());
+        assert!(
+            !last_reason(&access).contains("too many questions"),
+            "{}",
+            last_reason(&access)
+        );
     }
-    assert_eq!(asked.lock().unwrap().len(), 1);
-    assert_eq!(access.questions().len(), 1);
-    // Answered late, it holds for the next request.
-    let id = access.questions()[0].id;
-    assert!(access.answer_question(id, true));
-    assert_eq!(agent.get(SCOPE, "lab").unwrap(), Some(lab_profile()));
+    assert_eq!(asked.lock().unwrap().len(), MAX_QUESTIONS + 2);
 }
 
 #[test]

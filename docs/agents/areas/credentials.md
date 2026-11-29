@@ -437,14 +437,42 @@ it out: …")`). `answer` asks `AgentAccess::check` (→ `Verdict` or the
   exists; one outside every job (no job named) tells the asker only
   `REFUSED` ("refused"), the reason staying in the record.
   The question (`ask`, `wait_for_answer`): an `AgentQuestion { id,
-program, process, scope, kind, name, at_ms }` per program file (the
-  OS's path; no path, as on macOS: refused, nobody asked), handed to
-  `on_question(fn(&AgentQuestion) -> bool)` (false: nobody could be asked,
-  refused at once); the request waits on a `Condvar` until
+program, process, caller, caller_process, scope, kind, name, at_ms }`
+  per calling program (review round 4, R4-1): the caller is the asker, or,
+  when the asker's file is `CLI_NAME` (`enodix-cli`, any folder, `.exe` or
+  not), the nearest ancestor that is not; read at connect by
+  `peer::ancestry` (Windows: a Toolhelp snapshot for parents,
+  `GetProcessTimes` for the start, `QueryFullProcessImageNameW`; Linux:
+  `/proc/<pid>/stat` field 4 and 22, `/proc/<pid>/exe`; elsewhere
+  nothing), walking up while each parent started before its child (else
+  the id was reused: the line stops, no caller), at most 16 deep, the
+  ancestors kept (Windows: opened). A caller is a `ProcessKey { pid,
+started }`; `decided` maps it to an `AgentDecision` kept while
+  `peer::still_runs(key)` (same pid, same start). No caller: the answer
+  holds only for the requests waiting on that question (`outcomes` by
+  question id). No asker path (macOS): refused, nobody asked. An asker
+  whose ancestor is one of a live grant's members (`descends_from_job`)
+  is refused with no question. The request waits on a `Condvar` until
   `answer_question(id, allow)` or `QUESTION_TIMEOUT` (60 s,
-  `set_question_timeout`), then refused (the question stays for a late
-  answer). The answer is kept per program file in memory (`decided`),
-  yes and no alike, for this run only. At most `MAX_WAITING` (8)
+  `set_question_timeout`); at the timeout the question closes and frees
+  its place (`close`, `on_question_closed(fn(u64))`, the shell emits
+  `credential-agent-question-closed`). `decisions()` /
+  `forget_decision(id)`; shell `credential_agent_decisions`,
+  `credential_agent_forget { id }`; interface `AgentDecisions.svelte` in
+  the Credentials view (`[data-agent-decisions]`,
+  `[data-agent-decision=<id>]`, `[data-agent-decision-forget]`). The card
+  writes paths and names out with `visible()` (`platform::invisible`'s
+  set) in an isolated left-to-right run, and its body scrolls under a
+  maximum height so the buttons stay (`[data-agent-question-caller]`,
+  `[data-agent-question-covers]`). Tests:
+  `tests/credential_agent_escapes.rs` (a copy of the test binary named
+  `enodix-cli`: a yes holds for the script that ran it until it ends, a
+  second script asks again; after a yes by hand the same file started for
+  a job by WMI asks again, by `setsid` is refused with no question, the
+  file replaced or not; taking an answer back), the ancestry unit tests
+  in `access.rs` (a reused id stops the line), `credential_agent.rs`
+  (timed-out questions close and leave room), the card's tests (a
+  `U+202E` path written out). At most `MAX_WAITING` (8)
   requests wait at once and `MAX_QUESTIONS` (4) questions are open;
   beyond, refused at once. `questions()` lists the open ones. The shell's
   questioner emits `credential-agent-question` to the main window only

@@ -15,6 +15,7 @@
   import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import IconButton from "./IconButton.svelte";
   import { onMount } from "svelte";
+  import AgentDecisions from "./AgentDecisions.svelte";
   import {
     agentRequests,
     askedFor,
@@ -346,6 +347,7 @@
       </ul>
 
       <h3>Asked by programs</h3>
+      <AgentDecisions />
       {#snippet asking(request: AgentRequest)}
         <li
           data-agent-request={request.name}

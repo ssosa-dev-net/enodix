@@ -131,7 +131,8 @@ gets only the logins of the job's hosts. Any other program (`enodix-cli`
 or a script with the Nornir plugin you start yourself in a terminal) gets
 only those of the workspace open in the app, and only once you say yes:
 the app asks once in its window, naming the program, and the answer holds
-for that program until you close the app. Without an answer within a
+for that run of your script (the Python that started `enodix-cli`) until
+it ends; the next run asks again. Without an answer within a
 minute, or with the window hidden or the vault locked, it is refused; a
 login of another workspace is always refused while the app runs. With the app closed, from the keychain, or from the vault after asking for
 its master password in your terminal. Without a terminal (or with a console

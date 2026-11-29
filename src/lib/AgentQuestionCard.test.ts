@@ -1,21 +1,34 @@
 // The question about a program outside every job (#95): it names the
-// program by the file the system says, what it asks for and the
-// workspace; only a click answers it, and the answer reaches the shell.
+// program by the file the system says (invisible and direction-changing
+// characters written out), the program that started it, what it asks for
+// and the workspace; it says what a yes covers; only a click answers it,
+// and the answer reaches the shell. A question whose time passed goes.
 
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test } from "vitest";
+import AgentDecisions from "./AgentDecisions.svelte";
 import AgentQuestionCard from "./AgentQuestionCard.svelte";
-import { AGENT_QUESTION_EVENT, type AgentQuestion } from "./credentials";
+import {
+  AGENT_QUESTION_CLOSED_EVENT,
+  AGENT_QUESTION_EVENT,
+  type AgentDecision,
+  type AgentQuestion,
+} from "./credentials";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
 
 let shell: FakeShell;
 let component: ReturnType<typeof mount> | null = null;
 
+const CLI = "C:\\Users\\me\\AppData\\Local\\enodix\\enodix-cli.exe";
+const PYTHON = "C:\\Python312\\python.exe";
+
 function question(changes: Partial<AgentQuestion>): AgentQuestion {
   return {
     id: 1,
-    program: "C:\\Users\\me\\AppData\\Local\\Temp\\grabber.exe",
+    program: CLI,
     process: 4242,
+    caller: PYTHON,
+    callerProcess: 4100,
     scope: "ws",
     kind: "profile",
     name: "lab",
@@ -25,6 +38,9 @@ function question(changes: Partial<AgentQuestion>): AgentQuestion {
 }
 
 const cards = () => [...document.querySelectorAll("[data-agent-question]")];
+const text = (selector: string) =>
+  document.querySelector(selector)?.textContent?.replace(/\s+/g, " ").trim() ??
+  "";
 
 async function start(waiting: AgentQuestion[] = []) {
   shell = fakeShell();
@@ -45,20 +61,41 @@ afterEach(() => {
   component = null;
 });
 
-test("a question names the program's file, its process and what it asks for", async () => {
+test("a question names the asking program, the one that started it, and what it asks for", async () => {
   await start();
   await shell.emit(AGENT_QUESTION_EVENT, question({}));
   await settle();
   flushSync();
   expect(cards()).toHaveLength(1);
-  expect(
-    document.querySelector("[data-agent-question-program]")?.textContent,
-  ).toBe("C:\\Users\\me\\AppData\\Local\\Temp\\grabber.exe");
-  const text = cards()[0].textContent?.replace(/\s+/g, " ") ?? "";
-  expect(text).toContain("Process 4242.");
-  expect(text).toContain("credential profile lab of the open workspace");
+  expect(text("[data-agent-question-program]")).toBe(`${CLI} (process 4242)`);
+  expect(text("[data-agent-question-caller]")).toBe(`${PYTHON} (process 4100)`);
+  const all = cards()[0].textContent?.replace(/\s+/g, " ") ?? "";
+  expect(all).toContain("credential profile lab of the open workspace");
+  // What a yes covers.
+  expect(text("[data-agent-question-covers]")).toContain(
+    "holds for the program that started it until it ends",
+  );
+  expect(text("[data-agent-question-allow]")).toBe("Allow until it ends");
   // Nothing in it is focused: a key press cannot answer it.
   expect(cards()[0].contains(document.activeElement)).toBe(false);
+});
+
+test("a path with direction-changing characters shows them written out", async () => {
+  // A folder named U+202E "lacoL" U+202C reads as "Local" on screen.
+  const spoofed = "C:\\Users\\me\\AppData\\\u202elacoL\u202c\\enodix-cli.exe";
+  await start([question({ program: spoofed, caller: spoofed })]);
+  const shown = text("[data-agent-question-program]");
+  expect(shown).toContain("\\u{202E}lacoL\\u{202C}");
+  expect(shown).not.toContain("\u202e");
+});
+
+test("with no calling program known, a yes holds for this request only", async () => {
+  await start([question({ caller: null, callerProcess: null })]);
+  expect(document.querySelector("[data-agent-question-caller]")).toBeNull();
+  expect(text("[data-agent-question-covers]")).toContain(
+    "holds for this request only",
+  );
+  expect(text("[data-agent-question-allow]")).toBe("Allow this once");
 });
 
 test("the questions already waiting are shown when the window opens", async () => {
@@ -69,7 +106,7 @@ test("the questions already waiting are shown when the window opens", async () =
 test("allowing and refusing reach the shell and take the card away", async () => {
   await start([
     question({ id: 1 }),
-    question({ id: 2, program: "/usr/bin/x" }),
+    question({ id: 2, program: "/usr/bin/x", caller: "/usr/bin/x" }),
   ]);
   (
     document.querySelector(
@@ -90,10 +127,51 @@ test("allowing and refusing reach the shell and take the card away", async () =>
   ]);
 });
 
+test("a question that closed unanswered goes from the screen", async () => {
+  await start([question({ id: 3 })]);
+  await shell.emit(AGENT_QUESTION_CLOSED_EVENT, 3);
+  await settle();
+  flushSync();
+  expect(cards()).toHaveLength(0);
+});
+
 test("the same question again makes no second card", async () => {
   await start([question({})]);
   await shell.emit(AGENT_QUESTION_EVENT, question({}));
   await settle();
   flushSync();
   expect(cards()).toHaveLength(1);
+});
+
+test("an answer that holds can be taken back", async () => {
+  shell = fakeShell();
+  let held: AgentDecision[] = [
+    {
+      id: 5,
+      program: PYTHON,
+      process: 4100,
+      allowed: true,
+      atMs: Date.now(),
+    },
+  ];
+  shell.answer("credential_agent_decisions", () => held);
+  shell.answer("credential_agent_forget", () => {
+    held = [];
+    return true;
+  });
+  const target = document.body.appendChild(document.createElement("div"));
+  component = mount(AgentDecisions, { target });
+  await settle();
+  flushSync();
+  expect(text("[data-agent-decision]")).toContain("python.exe");
+  expect(text("[data-agent-decision]")).toContain("allowed, process 4100");
+  (
+    document.querySelector("[data-agent-decision-forget]") as HTMLButtonElement
+  ).click();
+  await settle();
+  flushSync();
+  expect(shell.called("credential_agent_forget").map((c) => c.args)).toEqual([
+    { id: 5 },
+  ]);
+  expect(document.querySelector("[data-agent-decision]")).toBeNull();
 });

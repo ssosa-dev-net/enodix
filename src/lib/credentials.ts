@@ -163,6 +163,10 @@ export interface AgentQuestion {
   /** The program's file, as the system says (not a name it gives). */
   program: string;
   process: number | null;
+  /** The running program the answer holds for (the asker, or the script
+   * or shell that started it), or null: for this request only. */
+  caller: string | null;
+  callerProcess: number | null;
   scope: string;
   kind: "profile" | "secret";
   name: string;
@@ -171,6 +175,37 @@ export interface AgentQuestion {
 
 /** The event the shell sends for each new question. */
 export const AGENT_QUESTION_EVENT = "credential-agent-question";
+
+/** The event the shell sends with a question's id when it closed
+ * unanswered (its time passed). */
+export const AGENT_QUESTION_CLOSED_EVENT = "credential-agent-question-closed";
+
+/** Calls `closed` with the id of each question that closed unanswered. */
+export function onAgentQuestionClosed(closed: (id: number) => void) {
+  return getCurrentWebviewWindow().listen<number>(
+    AGENT_QUESTION_CLOSED_EVENT,
+    (event) => closed(event.payload),
+  );
+}
+
+/** An answer the user gave, kept for one running program until it ends. */
+export interface AgentDecision {
+  id: number;
+  program: string;
+  process: number;
+  allowed: boolean;
+  atMs: number;
+}
+
+/** The answers that still hold. */
+export function agentDecisions() {
+  return invoke<AgentDecision[]>("credential_agent_decisions");
+}
+
+/** Takes back the answer `id`: its program is asked again. */
+export function forgetAgentDecision(id: number) {
+  return invoke<boolean>("credential_agent_forget", { id });
+}
 
 /** The questions waiting for the user. */
 export function agentQuestions() {

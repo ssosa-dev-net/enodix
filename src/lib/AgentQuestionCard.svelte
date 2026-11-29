@@ -2,19 +2,23 @@
   // A program outside every job of the app asks for a login or a secret
   // of the open workspace (#95): it gets nothing before the user's yes.
   // The card names the program by the file the system says it runs (never
-  // a name the program gives), its process number, the workspace and what
-  // it asks for. One card per program, however often it asks; the answer
-  // holds for that program file until the app closes. Nothing is focused
-  // and no key answers it: only a click on one of its buttons.
+  // a name the program gives), with invisible and direction-changing
+  // characters written out, its process number, the program that started
+  // it (the answer holds for that one while it runs), the workspace and
+  // what it asks for. One card per calling program, however often it asks.
+  // Nothing is focused and no key answers it: only a click on one of its
+  // buttons. A long path scrolls inside the card; the buttons stay.
   import { onMount } from "svelte";
   import {
     agentQuestions,
     answerAgentQuestion,
     isMainWindow,
     onAgentQuestion,
+    onAgentQuestionClosed,
     type AgentQuestion,
   } from "./credentials";
   import { inventory } from "./inventory.svelte";
+  import { visible } from "./visible";
 
   let questions = $state<AgentQuestion[]>([]);
 
@@ -33,7 +37,14 @@
       if (questions.some((each) => each.id === question.id)) return;
       questions = [...questions, question];
     });
-    return () => void stop.then((unlisten) => unlisten());
+    // A question whose time passed is gone from the core: off the screen.
+    const stopClosed = onAgentQuestionClosed((id) => {
+      questions = questions.filter((each) => each.id !== id);
+    });
+    return () => {
+      void stop.then((unlisten) => unlisten());
+      void stopClosed.then((unlisten) => unlisten());
+    };
   });
 
   async function answer(question: AgentQuestion, allow: boolean) {
@@ -56,21 +67,43 @@
     <p class="title" id={`agent-question-${question.id}`}>
       A program not started by the app asks for a login
     </p>
-    <p class="program" data-agent-question-program>{question.program}</p>
-    <p class="detail">
-      {#if question.process !== null}Process {question.process}.
-      {/if}It asks for the {question.kind === "profile"
-        ? "credential profile"
-        : "secret"}
-      <strong>{question.name}</strong> of the open workspace{workspaceName
-        ? ` (${workspaceName})`
-        : ""}.
-    </p>
-    <p class="hint">
-      Allow it only if you started this program yourself, for example
-      <code>enodix-cli</code> or a Nornir script in a terminal. The answer holds for
-      this program until the app closes; it never gets another workspace's logins.
-    </p>
+    <div class="body">
+      <p class="label">Asking</p>
+      <p class="program" dir="ltr" data-agent-question-program>
+        {visible(question.program)}{#if question.process !== null}
+          <span class="pid">{` (process ${question.process})`}</span>{/if}
+      </p>
+      {#if question.caller && question.caller !== question.program}
+        <p class="label">Started by</p>
+        <p class="program" dir="ltr" data-agent-question-caller>
+          {visible(question.caller)}{#if question.callerProcess !== null}
+            <span class="pid">{` (process ${question.callerProcess})`}</span
+            >{/if}
+        </p>
+      {/if}
+      <p class="detail">
+        It asks for the {question.kind === "profile"
+          ? "credential profile"
+          : "secret"}
+        <strong>{visible(question.name)}</strong> of the open workspace{workspaceName
+          ? ` (${visible(workspaceName)})`
+          : ""}.
+      </p>
+      <p class="hint" data-agent-question-covers>
+        {#if question.caller}
+          Your answer holds for {question.caller === question.program
+            ? "this program"
+            : "the program that started it"} until it ends; any other program is asked
+          again.
+        {:else}
+          The system does not say which program started it, so your answer holds
+          for this request only.
+        {/if}
+        Allow it only if you started it yourself, for example
+        <code>enodix-cli</code> or a Nornir script in a terminal. It never gets another
+        workspace's logins.
+      </p>
+    </div>
     <div class="actions">
       <button
         type="button"
@@ -83,7 +116,7 @@
         data-agent-question-allow
         onmousedown={(event) => event.preventDefault()}
         onclick={() => answer(question, true)}
-        >Allow until the app closes</button
+        >{question.caller ? "Allow until it ends" : "Allow this once"}</button
       >
     </div>
   </div>
@@ -96,7 +129,9 @@
     top: 3rem; /* below the top bar */
     z-index: 13;
     width: min(28rem, calc(100% - 2rem));
+    max-height: calc(100% - 6rem);
     display: grid;
+    grid-template-rows: auto minmax(0, 1fr) auto;
     gap: var(--space-1-5);
     padding: var(--space-3) var(--space-3);
     background: var(--surface);
@@ -116,9 +151,27 @@
     font-weight: var(--weight-semibold);
   }
 
+  .body {
+    min-height: 0;
+    overflow: auto;
+    display: grid;
+    gap: var(--space-1);
+  }
+
+  .label {
+    color: var(--muted);
+    font-size: var(--text-xs);
+  }
+
   .program {
     font-family: var(--font-mono);
     font-size: var(--text-xs);
+    unicode-bidi: isolate;
+    direction: ltr;
+  }
+
+  .pid {
+    color: var(--muted);
   }
 
   .hint {

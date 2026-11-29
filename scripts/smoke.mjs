@@ -4201,7 +4201,7 @@ async function vault({ app, devtools, evaluate, step }) {
   const named = await again(
     `document.querySelector("[data-agent-question-program]")?.textContent ?? ""`,
   );
-  if (!named.toLowerCase().endsWith("enodix-cli.exe"))
+  if (!named.toLowerCase().includes("enodix-cli.exe"))
     fail(`the question names ${JSON.stringify(named)}`);
   await mouseClick(again, "[data-agent-question-allow]");
   const unlocked = await asking;
