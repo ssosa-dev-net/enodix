@@ -19,7 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::workspace::{EffectiveSettings, Environment};
+use crate::workspace::{EffectiveSettings, Encoding, Environment};
 
 /// The longest delay between pasted lines, in milliseconds.
 pub const MAX_PASTE_LINE_DELAY_MS: u32 = 10_000;
@@ -33,6 +33,12 @@ pub struct PasteSafety {
     pub environment: Option<Environment>,
     /// Milliseconds to wait after each pasted line before the next one.
     pub line_delay_ms: u32,
+    // A confirmation token for a paste (#116) is a digest over what will be
+    // sent, so it must be taken after this encoding step: the paste is
+    // refused before it, and what is confirmed is what goes out.
+    /// How the device takes characters: a paste with a character it cannot
+    /// hold is refused, not sent with a `?` (the help key) in its place.
+    pub encoding: Encoding,
 }
 
 impl PasteSafety {
@@ -41,6 +47,7 @@ impl PasteSafety {
         Self {
             environment: settings.environment.as_ref().map(|e| e.value),
             line_delay_ms: settings.paste_line_delay.value,
+            encoding: settings.encoding.value,
         }
     }
 
@@ -108,6 +115,12 @@ pub struct PastePlan {
     pub controls: bool,
     /// The bracketed-paste end marker was in the text and is not sent.
     pub marker_removed: bool,
+    // (See the note at `PasteSafety::encoding`: the decision is the core's, the
+    // interface only shows it.)
+    /// The characters the device's encoding cannot hold, each once, in the
+    /// order they appear. When there are any the paste is refused whole
+    /// (they would go out as `?`), whatever the user answers.
+    pub unencodable: String,
 }
 
 impl PastePlan {
@@ -134,6 +147,7 @@ pub fn plan_paste(text: &str, safety: &PasteSafety, rules: PasteRules) -> PasteP
         shown: shown(&clean),
         controls,
         marker_removed,
+        unencodable: safety.encoding.unencodable(&clean),
     };
     let line_break = plan.has_line_break();
     plan.confirm = controls

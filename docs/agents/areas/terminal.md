@@ -681,3 +681,19 @@ plan asks), environment (strictest: production > staging > lab) }`;
   `TerminalSession.svelte`: OSC 8 hyperlinks a device prints open nothing
   (xterm's default asked with a dialog, then the window refused the
   window.open).
+
+- Terminal input faults (#112). `altClickMovesCursor: false` in the
+  `Terminal` options (an Alt+click sent arrow keys to the device).
+  `PasteSafety.encoding` is the host's `encoding` setting, and
+  `PastePlan.unencodable` the characters (each once) it cannot hold
+  (`Encoding::unencodable`, what `encode` would send as `?`, the help key):
+  `sendPaste` writes "Paste not sent: ..." on the terminal and sends
+  nothing, and a group paste throws the same to the window's `failed`
+  (no member gets anything). A paste dropped because the session closed
+  (before it was planned, while asked about, or between its lines) says so
+  the same way (`dropped`). xterm.js and its addons are pinned to exact
+  versions in `package.json`; `xtermPin.test.ts` fails when the installed
+  version differs or lacks what `terminalInput.ts` and `handover.ts` read.
+  Not done, as they are features and not faults: dragging a tab between
+  windows, and a local shell of the user's own choosing (ROADMAP, Later).
+  Not covered by the smoke test: nothing on a screen changed.

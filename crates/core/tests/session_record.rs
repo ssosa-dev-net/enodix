@@ -55,6 +55,7 @@ fn a_host_sessions_record_holds_what_its_header_shows_as_the_workspace_set_it() 
         PasteSafety {
             environment: Some(Environment::Production),
             line_delay_ms: 150,
+            ..PasteSafety::default()
         }
     );
     assert_eq!(record.role.map(|role| role.id), Some("firewall".into()));

@@ -1277,6 +1277,7 @@ fn production() -> PasteSafety {
     PasteSafety {
         environment: Some(Environment::Production),
         line_delay_ms: 0,
+        ..PasteSafety::default()
     }
 }
 

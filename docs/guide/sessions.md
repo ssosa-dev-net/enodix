@@ -213,6 +213,10 @@ connection, so it reconnects by itself; one the device closes does not.
   **Copy text when it is selected** copies as soon as you select.
 - **Paste**: Ctrl+V, Ctrl+Shift+V or Shift+Insert. **Paste with a right
   click in the terminal** is a preference.
+- **A paste that is not sent says so**: a dim line on the terminal, such as
+  "Paste not sent: the session is closed", when the session ended before or
+  while the paste was asked about, or when the host's `encoding` cannot hold
+  a character of it. Alt+click does not move the device's cursor.
 - **Cisco escape**: Ctrl+Shift+6 (Ctrl-^) and Ctrl+6 both send the byte
   0x1E to the device, on any keyboard layout (the key that prints `^`, or
   the 6 key with Ctrl+Shift). It stops a ping or a traceroute, and with `x`

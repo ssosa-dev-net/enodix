@@ -24,12 +24,21 @@ import {
 const PLANS = plans as {
   text: string;
   environment: PasteSafety["environment"];
+  encoding: string;
   plan: { lines: string[]; confirm: boolean; shown: string; controls: boolean };
 }[];
 
 const ID = 7;
-const SAFE: PasteSafety = { environment: null, lineDelayMs: 0 };
-const PRODUCTION: PasteSafety = { environment: "production", lineDelayMs: 0 };
+const SAFE: PasteSafety = {
+  environment: null,
+  lineDelayMs: 0,
+  encoding: "utf-8",
+};
+const PRODUCTION: PasteSafety = {
+  environment: "production",
+  lineDelayMs: 0,
+  encoding: "utf-8",
+};
 
 let shell: FakeShell;
 let component: ReturnType<typeof mount> | null = null;
@@ -46,7 +55,10 @@ beforeEach(() => {
     const text = args.text as string;
     const safety = args.safety as PasteSafety;
     const found = PLANS.find(
-      (each) => each.text === text && each.environment === safety.environment,
+      (each) =>
+        each.text === text &&
+        each.environment === safety.environment &&
+        each.encoding === safety.encoding,
     );
     if (!found)
       throw new Error(
@@ -495,6 +507,7 @@ describe("the card shows what is sent", () => {
     shown,
     controls,
     markerRemoved: true,
+    unencodable: "",
   });
 
   for (const { name, start } of CLIPBOARD_PASTES) {
@@ -689,5 +702,94 @@ describe("Ctrl+Shift+6 sends the Ctrl-^ byte", () => {
     });
     await tab.answerOpen();
     expect(sent().map((each) => each.text)).toEqual(["a", "\x1e"]);
+  });
+});
+
+// Small faults of terminal input (#112).
+describe("terminal input faults", () => {
+  const screen = (tab: Awaited<ReturnType<typeof openTab>>) => {
+    void tab;
+    const xterm = (
+      document.querySelector(".terminal") as unknown as {
+        xterm: {
+          buffer: {
+            active: {
+              length: number;
+              getLine(i: number): { translateToString(t: boolean): string };
+            };
+          };
+        };
+      }
+    ).xterm;
+    const lines: string[] = [];
+    for (let i = 0; i < xterm.buffer.active.length; i++)
+      lines.push(xterm.buffer.active.getLine(i)!.translateToString(true));
+    return lines.join("\n");
+  };
+
+  test("Alt+click does not move the device's cursor", async () => {
+    await openTab();
+    const xterm = (
+      document.querySelector(".terminal") as unknown as {
+        xterm: { options: { altClickMovesCursor: boolean } };
+      }
+    ).xterm;
+    // xterm.js would send arrow keys to the device for an Alt+click.
+    expect(xterm.options.altClickMovesCursor).toBe(false);
+  });
+
+  const LATIN1: PasteSafety = {
+    environment: null,
+    lineDelayMs: 0,
+    encoding: "iso-8859-1",
+  };
+
+  test("a paste the host's encoding cannot hold is refused, naming the characters", async () => {
+    const tab = await openTab({ safety: LATIN1 });
+    await tab.connect();
+    clipboard = "description café € 日\n";
+    tab.press({ key: "v", code: "KeyV", ctrlKey: true });
+    await settle();
+    expect(pasted()).toEqual([]);
+    expect(question()).toBeNull();
+    const shown = screen(tab);
+    expect(shown).toContain("Paste not sent");
+    expect(shown).toContain("€ 日");
+    expect(shown).not.toContain("é");
+  });
+
+  test("a paste the encoding can hold is sent as before", async () => {
+    const tab = await openTab({ safety: LATIN1 });
+    await tab.connect();
+    clipboard = "show run\n";
+    tab.press({ key: "v", code: "KeyV", ctrlKey: true });
+    await settle();
+    expect(pasted().length).toBeGreaterThan(0);
+  });
+
+  test("a paste into a closed session says it was not sent", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await tab.events.closed();
+    await settle();
+    clipboard = "show run\n";
+    tab.press({ key: "v", code: "KeyV", ctrlKey: true });
+    await settle();
+    expect(pasted()).toEqual([]);
+    expect(screen(tab)).toContain("Paste not sent: the session is closed");
+  });
+
+  test("a paste asked about when the session closes says it was not sent", async () => {
+    const tab = await openTab({ safety: PRODUCTION });
+    await tab.connect();
+    clipboard = "reload\n";
+    tab.press({ key: "v", code: "KeyV", ctrlKey: true });
+    await settle();
+    expect(question()).not.toBeNull();
+    await tab.events.closed();
+    await settle();
+    expect(question()).toBeNull();
+    expect(pasted()).toEqual([]);
+    expect(screen(tab)).toContain("Paste not sent: the session closed");
   });
 });

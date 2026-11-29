@@ -12,23 +12,38 @@ use std::fs;
 use std::path::PathBuf;
 
 use enodix_core::paste::{plan_paste, PasteRules, PasteSafety};
-use enodix_core::workspace::Environment;
+use enodix_core::workspace::{Encoding, Environment};
 use serde_json::{json, Value};
 
-/// The texts the interface tests paste, with the host's environment.
-const CASES: &[(&str, Option<Environment>)] = &[
-    ("show version", None),
-    ("show version", Some(Environment::Production)),
-    ("show version\nshow clock\n", None),
-    ("conf t\nend\n", None),
-    ("show run\n", None),
-    ("reload\n", None),
-    ("reload\n", Some(Environment::Production)),
-    ("reload\r", Some(Environment::Production)),
-    ("show version\x1b[2K\x08\x08\x08", None),
-    ("show ver\rreload", None),
-    ("show ver\u{202e}sion", None),
-    ("ok\x1b[201~\nreload\n", Some(Environment::Production)),
+/// The texts the interface tests paste, with the host's environment and
+/// encoding.
+const CASES: &[(&str, Option<Environment>, Encoding)] = &[
+    ("show version", None, Encoding::Utf8),
+    (
+        "show version",
+        Some(Environment::Production),
+        Encoding::Utf8,
+    ),
+    ("show version\nshow clock\n", None, Encoding::Utf8),
+    ("conf t\nend\n", None, Encoding::Utf8),
+    ("show run\n", None, Encoding::Utf8),
+    ("reload\n", None, Encoding::Utf8),
+    ("reload\n", Some(Environment::Production), Encoding::Utf8),
+    ("reload\r", Some(Environment::Production), Encoding::Utf8),
+    ("show version\x1b[2K\x08\x08\x08", None, Encoding::Utf8),
+    ("show ver\rreload", None, Encoding::Utf8),
+    ("show ver\u{202e}sion", None, Encoding::Utf8),
+    (
+        "ok\x1b[201~\nreload\n",
+        Some(Environment::Production),
+        Encoding::Utf8,
+    ),
+    ("show run\n", None, Encoding::Iso8859_1),
+    (
+        "description caf\u{e9} \u{20ac} \u{65e5}\n",
+        None,
+        Encoding::Iso8859_1,
+    ),
 ];
 
 fn path() -> PathBuf {
@@ -39,14 +54,16 @@ fn planned() -> Value {
     Value::Array(
         CASES
             .iter()
-            .map(|&(text, environment)| {
+            .map(|&(text, environment, encoding)| {
                 let safety = PasteSafety {
                     environment,
                     line_delay_ms: 0,
+                    encoding,
                 };
                 json!({
                     "text": text,
                     "environment": environment,
+                    "encoding": encoding,
                     "plan": plan_paste(text, &safety, PasteRules::default()),
                 })
             })
