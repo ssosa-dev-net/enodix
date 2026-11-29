@@ -98,7 +98,7 @@ impl Setup {
         AgentServer::start(
             AgentEndpoint::for_data_folder(&self.data),
             store,
-            AgentAccess::open_to(SCOPE),
+            approving(SCOPE),
         )
         .unwrap()
     }
@@ -783,4 +783,18 @@ fn files(folder: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     }
     found.sort();
     found
+}
+
+/// What the agent answers a program outside a job (this test) once the
+/// user has said yes: here, the user always says yes at once (#95).
+fn approving(scope: &str) -> std::sync::Arc<AgentAccess> {
+    let access = AgentAccess::open_to(scope);
+    let answering = std::sync::Arc::downgrade(&access);
+    access.on_question(move |question| {
+        if let Some(access) = answering.upgrade() {
+            access.answer_question(question.id, true);
+        }
+        true
+    });
+    access
 }

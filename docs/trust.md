@@ -227,38 +227,46 @@ The app, not the script, decides what the agent gives out:
 - A job's process that asks without its token (a script can drop the
   variable) gets the same as with it, never more: the app recognises the
   job's processes by the job object or process group, not by the token.
-- A program that asks without a token from outside every job, such as a
-  script you run from a terminal, gets only the logins and secrets of the
-  workspace open in the app. The app shows each such request in a notice
-  in the corner of the window, naming the program and what it got, and
-  the Credentials view lists under **Asked by programs** what was asked
-  lately. What was handed out stays listed however many requests that got
-  nothing follow (they are kept apart, the same one counted once, and a
-  connection that keeps getting nothing is slowed down). A job's token
-  shown from outside its job is shown too.
+- A program that asks without a token from outside every job, such as
+  `enodix-cli` or a Nornir script you run from a terminal, gets nothing
+  until you say yes. The app asks first, in a card at the top right of
+  its window: it names the program by the file the system says it runs
+  (not a name the program gives) and its process number, and says what it
+  asks for of the open workspace. **Allow until the app closes** holds for
+  that program file until you close the app (not after a restart, and not
+  for another program); **Refuse** holds as long, too. While the card
+  waits, the request waits, for at most a minute, and is then refused.
+  With nobody to ask (the window hidden or minimised, the vault locked, or
+  the app not running and `enodix-cli` alone), it is refused, never
+  allowed. The program is told only that it was refused, never why. Even
+  with your yes it gets only the open workspace's logins and secrets,
+  never another workspace's. A flood of requests makes one card per
+  program (at most four at once), and only a click answers it: no key
+  does, and nothing on it has the focus.
+- Each request from outside a job is also shown in a notice, naming the
+  program and what it got, and the Credentials view lists under **Asked
+  by programs** what was asked lately. What was handed out stays listed
+  however many requests that got nothing follow (they are kept apart, the
+  same one counted once, and a connection that keeps getting nothing is
+  slowed down). A job's token shown from outside its job is shown too.
 
-What a script can still do: get the open workspace's logins by having a
-program outside its job ask. The agent recognises a job's processes by the
-job object (Windows) or the process group (Linux and macOS) the app holds
-the script in; a process the script has started outside them is, to the
-agent, just another program of yours, and gets what any program outside a
-job gets: the open workspace's logins and secrets, never another
-workspace's and never more than that. Ways a script can do this:
+A script can still start a process outside its job: on Windows by having
+something else start it (WMI, the task scheduler, a service, a program
+already running), on Linux and macOS with `setsid`, `setpgid`, a double
+fork or a daemon, `systemd-run --user`, `at` or cron. To the agent such a
+process is any program of yours outside a job: it gets nothing without
+your yes, and the card names it. If you did not start the program the card
+names, refuse. A job whose processes the app could not hold together (no
+job object could be made, or no process group) is the same: its token is
+refused, and its processes count as programs outside a job.
 
-- on Windows, by having something else start the process for it: WMI
-  (`Win32_Process.Create`), the task scheduler, a service, or a program
-  that is already running (Explorer, an Office application);
-- on Linux and macOS, with `setsid`, `setpgid`, a double fork or a daemon,
-  `systemd-run --user`, `at` or cron.
-
-The same holds for a job whose processes the app could not hold together
-(no job object could be made, or no process group): its token is refused,
-and its processes count as programs outside a job.
-
-When this happens you see it: the request is marked as from outside a
-job, the notice names the program (on macOS only its process number) and
-what it got, and the Credentials view lists it. If you did not start that
-program, close it and treat the open workspace's logins as known to it.
+Cancelling a job ends the script and every process it started that is
+still in its job object (Windows) or process group (Linux and macOS). On
+Linux it also ends the processes the script started that left the group,
+found by their parents while the script still runs. It cannot end a
+process whose parent has already ended (a daemon that double-forked), one
+the system started for the script (the task scheduler, a service, WMI on
+Windows), or, on macOS, one that left the group.
 
 What the agent cannot stop at all: a program running as you can read the
 system keychain itself (Credential Manager keeps no list of which program

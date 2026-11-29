@@ -1,18 +1,18 @@
-//! The credential agent as the app runs it (#95): a program outside a job
-//! is answered for the open workspace only, and every request is listed
-//! for the Credentials view.
+//! The credential agent as the app runs it (#95): a program outside every
+//! job is answered only for the open workspace, and only once the user has
+//! said yes in the main window; every request is listed for the
+//! Credentials view.
 
 use std::fs;
+use std::time::{Duration, Instant};
 
 use enodix_core::credentials::{AgentEndpoint, AgentStore, CredentialStore};
-use serde_json::json;
+use serde_json::{json, Value};
 use tempfile::TempDir;
 
 use super::app::TestApp;
 
-#[test]
-fn outside_a_job_the_agent_answers_for_the_open_workspace_only_and_lists_it() {
-    let temp = TempDir::new().unwrap();
+fn workspace(temp: &TempDir) -> std::path::PathBuf {
     let root = temp.path().join("workspace");
     fs::create_dir_all(&root).unwrap();
     fs::write(root.join("_workspace.yaml"), "id: shell-agent-test\n").unwrap();
@@ -21,16 +21,10 @@ fn outside_a_job_the_agent_answers_for_the_open_workspace_only_and_lists_it() {
         "address: 192.0.2.1\ncredential_profile: lab\n",
     )
     .unwrap();
-    let app = TestApp::start();
-    let endpoint = AgentEndpoint::for_data_folder(app.data_folder());
+    root
+}
 
-    // Before any workspace is open, nothing is answered.
-    let agent = AgentStore::connect_with(&endpoint, None)
-        .unwrap()
-        .expect("the app's agent listens");
-    assert!(agent.get("shell-agent-test", "lab").is_err());
-
-    app.open_workspace(&root);
+fn save_lab(app: &TestApp) {
     app.call(
         "profile_save",
         json!({
@@ -42,24 +36,103 @@ fn outside_a_job_the_agent_answers_for_the_open_workspace_only_and_lists_it() {
             },
         }),
     );
-    let profile = agent
-        .get("shell-agent-test", "lab")
-        .unwrap()
-        .expect("the open workspace's profile");
-    assert_eq!(profile.username, "admin");
-    let error = agent.get("another-workspace", "lab").unwrap_err();
-    assert!(
-        error.to_string().contains("only the workspace open"),
-        "{error}"
-    );
+}
 
-    let asked = app.call("credential_agent_requests", json!({}));
-    let asked = asked.as_array().unwrap();
-    assert_eq!(asked.len(), 3, "{asked:?}");
-    assert_eq!(asked[0]["scope"], "another-workspace");
-    assert!(asked[0]["refused"].is_string());
-    assert_eq!(asked[1]["name"], "lab");
-    assert!(asked[1]["refused"].is_null());
-    assert!(asked[1]["job"].is_null());
-    assert_eq!(asked[1]["kind"], "profile");
+/// The questions waiting, once there is one.
+fn question(app: &TestApp) -> Value {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let questions = app.call("credential_agent_questions", json!({}));
+        if let Some(first) = questions.as_array().and_then(|all| all.first()) {
+            return first.clone();
+        }
+        assert!(Instant::now() < until, "no question came");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn outside_a_job_the_app_asks_before_it_gives_the_open_workspaces_login() {
+    let temp = TempDir::new().unwrap();
+    let root = workspace(&temp);
+    let app = TestApp::start();
+    let endpoint = AgentEndpoint::for_data_folder(app.data_folder());
+
+    // Before any workspace is open, nothing is answered (and nobody asked).
+    let agent = AgentStore::connect_with(&endpoint, None)
+        .unwrap()
+        .expect("the app's agent listens");
+    assert!(agent.get("shell-agent-test", "lab").is_err());
+    assert_eq!(app.call("credential_agent_questions", json!({})), json!([]));
+
+    app.open_workspace(&root);
+    save_lab(&app);
+    let asking = {
+        let endpoint = endpoint.clone();
+        std::thread::spawn(move || {
+            let agent = AgentStore::connect_with(&endpoint, None).unwrap().unwrap();
+            agent
+                .get("shell-agent-test", "lab")
+                .map(|profile| profile.map(|profile| profile.username.clone()))
+        })
+    };
+    // The question names this test program, as the system names it.
+    let asked = question(&app);
+    let this = std::env::current_exe().unwrap();
+    let program = asked["program"].as_str().unwrap().to_owned();
+    assert_eq!(
+        std::path::Path::new(&program).file_name(),
+        this.file_name(),
+        "{program}"
+    );
+    assert_eq!(asked["scope"], "shell-agent-test");
+    assert_eq!(asked["name"], "lab");
+    assert_eq!(
+        app.call(
+            "credential_agent_answer",
+            json!({ "id": asked["id"], "allow": true })
+        ),
+        json!(true)
+    );
+    let got = asking.join().unwrap().unwrap();
+    assert_eq!(got.as_deref(), Some("admin"));
+    // Asked once: the yes holds for this program.
+    assert_eq!(
+        agent
+            .get("shell-agent-test", "lab")
+            .unwrap()
+            .map(|p| p.username.clone()),
+        Some("admin".into())
+    );
+    // Another workspace is never answered.
+    assert!(agent.get("another-workspace", "lab").is_err());
+
+    let listed = app.call("credential_agent_requests", json!({}));
+    let listed = listed.as_array().unwrap();
+    assert_eq!(listed[0]["scope"], "another-workspace");
+    assert!(listed[0]["refused"].is_string());
+    assert!(listed
+        .iter()
+        .any(|request| request["name"] == "lab" && request["found"] == true));
+}
+
+#[test]
+fn a_no_in_the_app_refuses_that_program() {
+    let temp = TempDir::new().unwrap();
+    let root = workspace(&temp);
+    let app = TestApp::start();
+    app.open_workspace(&root);
+    save_lab(&app);
+    let endpoint = AgentEndpoint::for_data_folder(app.data_folder());
+    let asking = std::thread::spawn(move || {
+        let agent = AgentStore::connect_with(&endpoint, None).unwrap().unwrap();
+        agent.get("shell-agent-test", "lab").map(|p| p.is_some())
+    });
+    let asked = question(&app);
+    app.call(
+        "credential_agent_answer",
+        json!({ "id": asked["id"], "allow": false }),
+    );
+    let error = asking.join().unwrap().unwrap_err();
+    assert!(error.to_string().ends_with("refused"), "{error}");
 }

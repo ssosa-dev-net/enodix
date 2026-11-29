@@ -60,7 +60,10 @@
 secret <ws> <name>` prints `NamedSecret`, both pretty JSON, exit 1 with
   the reason otherwise (#95: the agent asks with `ENODIX_AGENT_TOKEN`
   when the job gave one, see `credentials.md`; a refusal reads "the app
-  refused to give it out: …"). Source: the running app's agent (endpoint of the
+  refused to give it out: …", outside a job only "…: refused"; outside a
+  job the request waits for the user's answer in the app, up to
+  `QUESTION_TIMEOUT`, and the cli tests answer yes through an
+  `on_question` of their own, `approving`). Source: the running app's agent (endpoint of the
   data folder: `ENODIX_DATA_DIR`, else `%APPDATA%` / XDG data / macOS
   Application Support + the identifier; since #128 the settings folder,
   which keeps the vault, the agent's endpoint and the known hosts on

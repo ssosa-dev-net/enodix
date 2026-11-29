@@ -144,11 +144,14 @@ Python scripts never need a password written in them. The `enodix` Python
 package asks the running app for a host's login or a named secret by name.
 A script the app runs as a job gets only the logins of the job's hosts:
 the app gives the job a token and checks that whoever asks with it is one
-of the job's processes. Any other program (a script you start in a
-terminal) is answered only for the workspace open in the app; each such
-request shows in a notice, and the Credentials view lists, under **Asked
-by programs**, what was asked lately, by which program, and whether it was
-given. If the app is not running, `enodix-cli` reads
+of the job's processes. Any other program (`enodix-cli` or a Nornir script
+you start in a terminal) gets nothing until you say yes: the app asks in
+its window, naming the program's file, and **Allow until the app closes**
+lets that program have the open workspace's logins until you close the
+app. **Refuse**, no answer within a minute, a hidden window or a locked
+vault refuse it. Each request shows in a notice, and the Credentials view
+lists, under **Asked by programs**, what was asked lately, by which
+program, and whether it was given. If the app is not running, `enodix-cli` reads
 Credential Manager itself, or asks for the master password on the terminal
 when the vault is on. Nothing is written to disk. See
 [the Python guide](../../python/README.md) for how to load the inventory with

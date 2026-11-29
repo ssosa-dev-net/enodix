@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use enodix_core::credentials::{
     AgentAccess, AgentEndpoint, AgentServer, AgentStore, AgentToken, CredentialProfile,
     CredentialStore, MemoryStore, ProfileAuth, Profiles, SecretValue, AGENT_TOKEN_VARIABLE,
+    REFUSED,
 };
 use enodix_core::job::{
     self, HostState, Job, JobEvent, JobOptions, JobPlan, JobReport, JobStep, JobTarget,
@@ -403,8 +404,11 @@ async fn a_token_is_worth_nothing_once_its_job_has_ended() {
         AgentStore::connect_with(&AgentEndpoint::for_data_folder(&lab.data()), Some(token))
             .unwrap()
             .unwrap();
+    // From outside every job: told only that it was refused.
     let error = replay.get(SCOPE, "lab").unwrap_err();
-    assert!(error.to_string().contains("not known"), "{error}");
+    assert!(error.to_string().ends_with(REFUSED), "{error}");
+    let why = lab.access.recent()[0].refused.clone().unwrap();
+    assert!(why.contains("not known"), "{why}");
 
     // ...and from inside a later job of the same hosts.
     let second = lab.temp.path().join("second");
@@ -481,8 +485,14 @@ async fn a_job_started_without_the_agent_gets_no_token() {
     };
     let mut job = job::start(&support::manager(), lab.plan("Site"), options).unwrap();
     assert_done(&finish(&mut job).await);
-    // The forged token is passed on (the environment given wins), and refused.
-    refused(&answers(&out)[0], "not known");
+    // The forged token is passed on (the environment given wins), and
+    // refused, telling the asker (outside every job) nothing of why.
+    assert_eq!(
+        answers(&out)[0].trim_end(),
+        format!("refused the app refused to give it out: {REFUSED}")
+    );
+    let why = lab.access.recent()[0].refused.clone().unwrap();
+    assert!(why.contains("not known"), "{why}");
 }
 
 /// The issue's own complaint (and the review's B1): a script that drops
@@ -501,8 +511,16 @@ async fn a_jobs_process_without_its_token_gets_only_its_jobs_logins() {
         format!("secret {SCOPE} netbox-token"),
     ]
     .join(";");
+    // A job's own processes are never the user's question.
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = asked.clone();
+    lab.access.on_question(move |_| {
+        counting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        false
+    });
     let mut job = lab.start("Site", &out, &asks, &[(NO_TOKEN_VARIABLE, Path::new("1"))]);
     assert_done(&finish(&mut job).await);
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
     let got = answers(&out);
     assert_eq!(got[0], "given lab-user");
     assert_eq!(got[1], "given jump-user");

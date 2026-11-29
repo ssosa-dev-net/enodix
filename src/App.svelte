@@ -96,6 +96,7 @@
   import UpdateNotice from "./lib/UpdateNotice.svelte";
   import DataNotice from "./lib/DataNotice.svelte";
   import AgentRequestNotice from "./lib/AgentRequestNotice.svelte";
+  import AgentQuestionCard from "./lib/AgentQuestionCard.svelte";
   import { startUpdates } from "./lib/updates.svelte";
   import { vaultStatus } from "./lib/vault";
   import WorkspacesDialog from "./lib/WorkspacesDialog.svelte";
@@ -2291,6 +2292,7 @@
 <UpdateNotice live={liveSessions} />
 <DataNotice />
 <AgentRequestNotice />
+<AgentQuestionCard />
 
 {#if inventory.palette}
   <CommandPalette

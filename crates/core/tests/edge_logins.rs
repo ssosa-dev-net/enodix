@@ -345,7 +345,7 @@ fn the_credential_agent_passes_on_a_refusing_keychain_and_a_locked_vault_at_once
     let server = AgentServer::start(
         AgentEndpoint::for_data_folder(&data),
         Arc::new(refusing_keychain()),
-        AgentAccess::open_to(SCOPE),
+        approving(SCOPE),
     )
     .unwrap();
     let message = ask_agent(&data, workspace(&temp));
@@ -359,9 +359,23 @@ fn the_credential_agent_passes_on_a_refusing_keychain_and_a_locked_vault_at_once
     let _server = AgentServer::start(
         AgentEndpoint::for_data_folder(&data),
         store,
-        AgentAccess::open_to(SCOPE),
+        approving(SCOPE),
     )
     .unwrap();
     let message = ask_agent(&data, workspace(&other));
     assert!(message.contains("locked"), "{message}");
+}
+
+/// What the agent answers a program outside a job (this test) once the
+/// user has said yes: here, the user always says yes at once (#95).
+fn approving(scope: &str) -> std::sync::Arc<AgentAccess> {
+    let access = AgentAccess::open_to(scope);
+    let answering = std::sync::Arc::downgrade(&access);
+    access.on_question(move |question| {
+        if let Some(access) = answering.upgrade() {
+            access.answer_question(question.id, true);
+        }
+        true
+    });
+    access
 }

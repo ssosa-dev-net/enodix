@@ -270,8 +270,8 @@ fn serve_credentials(
     server: &support::TestSshServer,
 ) -> enodix_core::credentials::AgentServer {
     use enodix_core::credentials::{
-        AgentAccess, AgentEndpoint, AgentServer, CredentialProfile, CredentialStore, MemoryStore,
-        ProfileAuth, SecretValue,
+        AgentEndpoint, AgentServer, CredentialProfile, CredentialStore, MemoryStore, ProfileAuth,
+        SecretValue,
     };
 
     std::fs::create_dir_all(folder).unwrap_or_else(|error| {
@@ -315,8 +315,9 @@ fn serve_credentials(
     let agent = AgentServer::start(
         AgentEndpoint::for_data_folder(folder),
         std::sync::Arc::new(store),
-        // The smoke's binary asks as a program outside a job.
-        AgentAccess::open_to(scope),
+        // The smoke's binary asks as a program outside a job: this test
+        // server's "user" says yes to it at once.
+        approving(scope),
     )
     .unwrap_or_else(|error| {
         eprintln!("cannot serve credentials for {}: {error}", folder.display());
@@ -330,4 +331,18 @@ fn serve_credentials(
     });
     println!("credential agent: {described}");
     agent
+}
+
+/// What the agent answers a program outside a job (this test) once the
+/// user has said yes: here, the user always says yes at once (#95).
+fn approving(scope: &str) -> std::sync::Arc<enodix_core::credentials::AgentAccess> {
+    let access = enodix_core::credentials::AgentAccess::open_to(scope);
+    let answering = std::sync::Arc::downgrade(&access);
+    access.on_question(move |question| {
+        if let Some(access) = answering.upgrade() {
+            access.answer_question(question.id, true);
+        }
+        true
+    });
+    access
 }

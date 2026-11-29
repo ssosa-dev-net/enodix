@@ -4,6 +4,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { Protocol } from "./workspace";
 
@@ -153,4 +154,44 @@ export function programName(request: AgentRequest): string {
 /** What was asked, for the user: `the profile lab`. */
 export function askedFor(request: AgentRequest): string {
   return `the ${request.kind === "profile" ? "profile" : "secret"} ${request.name}`;
+}
+
+/** A question about a program outside every job (#95): it gets nothing
+ * of the open workspace before the user says yes. */
+export interface AgentQuestion {
+  id: number;
+  /** The program's file, as the system says (not a name it gives). */
+  program: string;
+  process: number | null;
+  scope: string;
+  kind: "profile" | "secret";
+  name: string;
+  atMs: number;
+}
+
+/** The event the shell sends for each new question. */
+export const AGENT_QUESTION_EVENT = "credential-agent-question";
+
+/** The questions waiting for the user. */
+export function agentQuestions() {
+  return invoke<AgentQuestion[]>("credential_agent_questions");
+}
+
+/** The user's answer: `allow` the program until the app closes, or not. */
+export function answerAgentQuestion(id: number, allow: boolean) {
+  return invoke<boolean>("credential_agent_answer", { id, allow });
+}
+
+/** Calls `heard` with each new question; resolves to the function that
+ * stops listening. */
+export function onAgentQuestion(heard: (question: AgentQuestion) => void) {
+  return getCurrentWebviewWindow().listen<AgentQuestion>(
+    AGENT_QUESTION_EVENT,
+    (event) => heard(event.payload),
+  );
+}
+
+/** Whether this is the main window: the one the questions are put in. */
+export function isMainWindow(): boolean {
+  return getCurrentWebviewWindow().label === "main";
 }

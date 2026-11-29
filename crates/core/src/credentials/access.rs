@@ -11,8 +11,13 @@
 //!   variable). The token is worth nothing once the job has ended or in
 //!   any other process;
 //! - any other program, without a token, only for the open workspace
-//!   ([`AgentAccess::set_open_scopes`]), and the app is told
-//!   ([`AgentAccess::on_request`]) so that it can show it.
+//!   ([`AgentAccess::set_open_scopes`]), and only once the user has said
+//!   yes: the app is asked ([`AgentAccess::on_question`]), naming the
+//!   program by the file the system says it runs, and the answer (yes or
+//!   no) is kept for that program file until the app ends. The request
+//!   waits for it at most [`QUESTION_TIMEOUT`]; with nobody to ask, no
+//!   name for the program, or no answer in time, it is refused. Such an
+//!   asker is told only that it was refused, never why.
 //!
 //! A token that is unknown, of a job that ended, or shown by a program
 //! outside its job is refused outright: never treated as no token.
@@ -27,8 +32,8 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
@@ -48,6 +53,45 @@ pub const REFUSALS_BEFORE_DELAY: u32 = 20;
 /// How long each further refusal on that connection waits before it is
 /// sent: a flood of guesses goes no faster than this.
 pub const REFUSAL_DELAY: Duration = Duration::from_millis(25);
+
+/// How long a request from outside every job waits for the user's answer
+/// before it is refused.
+pub const QUESTION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How many requests may wait for the user's answer at once, all programs
+/// together; more are refused at once (the agent's threads are not all
+/// tied up by one flood).
+pub const MAX_WAITING: usize = 8;
+
+/// How many questions may wait for the user at once; a program that would
+/// make another is refused at once (a flood cannot bury the question).
+pub const MAX_QUESTIONS: usize = 4;
+
+/// All a program outside every job is told when it gets nothing: not why
+/// (whether the user said no, was not asked or has not answered).
+pub const REFUSED: &str = "refused";
+
+/// The question the app puts to the user before a program outside every
+/// job is given anything: one per program file, however many requests it
+/// makes meanwhile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentQuestion {
+    /// What [`AgentAccess::answer_question`] answers it by.
+    pub id: u64,
+    /// The asking program's file, as the system says (never a name the
+    /// asker gives).
+    pub program: String,
+    /// The asking process's id, if the system says.
+    pub process: Option<u32>,
+    /// The workspace's credential scope it asks in.
+    pub scope: String,
+    /// What its first request asked for.
+    pub kind: AgentRequestKind,
+    pub name: String,
+    /// When it was first asked, in milliseconds since 1970.
+    pub at_ms: u64,
+}
 
 /// A job's proof that it may ask: 32 random bytes from the system, as hex,
 /// made by the app and given to the job's processes in
@@ -215,9 +259,16 @@ impl Grant {
     }
 }
 
-#[derive(Default)]
 struct State {
     open: BTreeSet<String>,
+    /// The user's answer for each program file, for this run of the app.
+    decided: HashMap<String, bool>,
+    /// The questions waiting for the user.
+    questions: Vec<AgentQuestion>,
+    next_question: u64,
+    question_timeout: Duration,
+    /// How many requests wait for an answer now.
+    waiting: usize,
     grants: HashMap<AgentToken, Grant>,
     /// Requests that handed something out, oldest first, each with the
     /// number of its turn.
@@ -228,6 +279,23 @@ struct State {
     /// The number of the next request's turn: their order, whatever the
     /// clock says.
     turn: u64,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            open: BTreeSet::new(),
+            decided: HashMap::new(),
+            questions: Vec::new(),
+            next_question: 1,
+            question_timeout: QUESTION_TIMEOUT,
+            waiting: 0,
+            grants: HashMap::new(),
+            given: VecDeque::new(),
+            nothing: VecDeque::new(),
+            turn: 0,
+        }
+    }
 }
 
 impl State {
@@ -273,6 +341,7 @@ fn same_refusal(a: &AgentRequest, b: &AgentRequest) -> bool {
 }
 
 type Listener = Box<dyn Fn(&AgentRequest) + Send + Sync>;
+type Questioner = Box<dyn Fn(&AgentQuestion) -> bool + Send + Sync>;
 
 /// What [`AgentAccess::check`] decided about a request it let through.
 #[derive(Clone)]
@@ -285,7 +354,10 @@ pub(crate) struct Verdict {
 #[derive(Default)]
 pub struct AgentAccess {
     state: Mutex<State>,
+    /// Woken when the user answers a question.
+    answers: Condvar,
     listener: Mutex<Option<Listener>>,
+    questioner: Mutex<Option<Questioner>>,
 }
 
 impl fmt::Debug for AgentAccess {
@@ -319,6 +391,44 @@ impl AgentAccess {
     /// the same (one at a time; it must not call back into the agent).
     pub fn on_request(&self, listener: impl Fn(&AgentRequest) + Send + Sync + 'static) {
         *self.listener.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(listener));
+    }
+
+    /// Calls `questioner` with each new question for the user; it returns
+    /// whether it could put it in front of the user (a window to show it
+    /// in, not locked). Without one, or when it cannot, the request is
+    /// refused. It must not call back into the agent, except
+    /// [`Self::answer_question`].
+    pub fn on_question(&self, questioner: impl Fn(&AgentQuestion) -> bool + Send + Sync + 'static) {
+        *self
+            .questioner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(questioner));
+    }
+
+    /// How long a request waits for the user's answer ([`QUESTION_TIMEOUT`]
+    /// unless set).
+    pub fn set_question_timeout(&self, timeout: Duration) {
+        self.lock().question_timeout = timeout;
+    }
+
+    /// The questions waiting for the user, oldest first.
+    pub fn questions(&self) -> Vec<AgentQuestion> {
+        self.lock().questions.clone()
+    }
+
+    /// The user's answer to the question `id`: `allow` or not, kept for its
+    /// program file until the app ends. `false` if there is no such
+    /// question (answered already).
+    pub fn answer_question(&self, id: u64, allow: bool) -> bool {
+        let mut state = self.lock();
+        let Some(index) = state.questions.iter().position(|q| q.id == id) else {
+            return false;
+        };
+        let question = state.questions.remove(index);
+        state.decided.insert(question.program, allow);
+        drop(state);
+        self.answers.notify_all();
+        true
     }
 
     /// The requests asked lately, newest first: up to [`RECENT_REQUESTS`]
@@ -376,17 +486,137 @@ impl AgentAccess {
         scope: &str,
         name: &str,
     ) -> Result<Verdict, String> {
-        let (job, outside, refused) = {
+        let (job, outside, decision) = {
             let state = self.lock();
             decide(&state, asker, token, kind, scope, name)
         };
         let verdict = Verdict { job, outside };
-        match refused {
-            Some(why) => {
-                self.record(asker, kind, scope, name, &verdict, Some(why.clone()), false);
-                Err(why)
+        let refused = match decision {
+            Decision::Allow => return Ok(verdict),
+            Decision::Refuse(why) => why,
+            Decision::Ask => match self.ask(asker, kind, scope, name) {
+                Ok(()) => return Ok(verdict),
+                Err(why) => why,
+            },
+        };
+        self.record(
+            asker,
+            kind,
+            scope,
+            name,
+            &verdict,
+            Some(refused.clone()),
+            false,
+        );
+        // A program outside every job learns nothing of why.
+        Err(if verdict.outside && verdict.job.is_none() {
+            REFUSED.to_string()
+        } else {
+            refused
+        })
+    }
+
+    /// Asks the user whether `asker`'s program may have what it asks for,
+    /// unless the user has answered for it already; waits for the answer.
+    fn ask(
+        &self,
+        asker: &Asker,
+        kind: AgentRequestKind,
+        scope: &str,
+        name: &str,
+    ) -> Result<(), String> {
+        let Some(program) = asker.program.clone() else {
+            return Err("the system does not name the asking program, so nobody was asked".into());
+        };
+        let answered = |allowed: bool| {
+            if allowed {
+                Ok(())
+            } else {
+                Err("the user said no to this program".to_string())
             }
-            None => Ok(verdict),
+        };
+        let mut state = self.lock();
+        if let Some(&allowed) = state.decided.get(&program) {
+            return answered(allowed);
+        }
+        if state.waiting >= MAX_WAITING {
+            return Err("too many requests are waiting for the user's answer".into());
+        }
+        let deadline = Instant::now() + state.question_timeout;
+        let new = if state.questions.iter().any(|q| q.program == program) {
+            None
+        } else if state.questions.len() >= MAX_QUESTIONS {
+            return Err("too many questions are waiting for the user".into());
+        } else {
+            let question = AgentQuestion {
+                id: state.next_question,
+                program: program.clone(),
+                process: asker.process,
+                scope: scope.to_string(),
+                kind,
+                name: name.to_string(),
+                at_ms: now_ms(),
+            };
+            state.next_question += 1;
+            state.questions.push(question.clone());
+            Some(question)
+        };
+        state.waiting += 1;
+        drop(state);
+        let result = self.wait_for_answer(&program, new, deadline);
+        self.lock().waiting -= 1;
+        result
+    }
+
+    /// Shows `new` (if this request made the question) and waits until the
+    /// user has answered for `program`, or `deadline`.
+    fn wait_for_answer(
+        &self,
+        program: &str,
+        new: Option<AgentQuestion>,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        let answered = |allowed: bool| {
+            if allowed {
+                Ok(())
+            } else {
+                Err("the user said no to this program".to_string())
+            }
+        };
+        if let Some(question) = new {
+            let shown = self
+                .questioner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|questioner| questioner(&question));
+            if !shown {
+                let mut state = self.lock();
+                state.questions.retain(|q| q.id != question.id);
+                if state.decided.get(program) != Some(&true) {
+                    drop(state);
+                    self.answers.notify_all();
+                    return Err("nobody could be asked (no window to ask in)".into());
+                }
+            }
+        }
+        let mut state = self.lock();
+        loop {
+            if let Some(&allowed) = state.decided.get(program) {
+                return answered(allowed);
+            }
+            if !state.questions.iter().any(|q| q.program == program) {
+                return Err("nobody could be asked (no window to ask in)".into());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("the user did not answer in time".into());
+            }
+            state = self
+                .answers
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
 
@@ -417,9 +647,7 @@ impl AgentAccess {
     ) {
         let Verdict { job, outside } = verdict.clone();
         let request = AgentRequest {
-            at_ms: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |since| since.as_millis() as u64),
+            at_ms: now_ms(),
             kind,
             scope: scope.to_string(),
             name: name.to_string(),
@@ -449,8 +677,22 @@ impl AgentAccess {
     }
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// What becomes of a request.
+enum Decision {
+    Allow,
+    Refuse(String),
+    /// Only if the user says yes.
+    Ask,
+}
+
 /// The job the request is for (if any), whether the asker is outside
-/// every job, and why it is refused (if it is).
+/// every job, and what becomes of it.
 fn decide(
     state: &State,
     asker: &Asker,
@@ -458,7 +700,7 @@ fn decide(
     kind: AgentRequestKind,
     scope: &str,
     name: &str,
-) -> (Option<String>, bool, Option<String>) {
+) -> (Option<String>, bool, Decision) {
     // The job the asker is a process of, whatever it shows: a job's
     // process gets that job's grant and nothing else, token or not.
     let own = state.grants.iter().find(|(_, grant)| grant.has(asker));
@@ -466,12 +708,12 @@ fn decide(
         (Some(token), Some((own_token, grant))) if token == own_token => (
             Some(grant.job.clone()),
             false,
-            grant.refuses(kind, scope, name),
+            refusal(grant.refuses(kind, scope, name)),
         ),
         (None, Some((_, grant))) => (
             Some(grant.job.clone()),
             false,
-            grant.refuses(kind, scope, name),
+            refusal(grant.refuses(kind, scope, name)),
         ),
         (Some(token), own) => {
             let outside = own.is_none();
@@ -479,7 +721,7 @@ fn decide(
                 None => (
                     None,
                     outside,
-                    Some("the job's token is not known (has the job ended?)".into()),
+                    Decision::Refuse("the job's token is not known (has the job ended?)".into()),
                 ),
                 Some(grant) => {
                     let why = match &grant.held {
@@ -489,19 +731,23 @@ fn decide(
                             "the asking program is not one of the job's processes".to_string()
                         }
                     };
-                    (Some(grant.job.clone()), outside, Some(why))
+                    (Some(grant.job.clone()), outside, Decision::Refuse(why))
                 }
             }
         }
-        (None, None) if state.open.contains(scope) => (None, true, None),
+        (None, None) if state.open.contains(scope) => (None, true, Decision::Ask),
         (None, None) => (
             None,
             true,
-            Some(
+            Decision::Refuse(
                 "only the workspace open in the app is answered to a program outside a job".into(),
             ),
         ),
     }
+}
+
+fn refusal(why: Option<String>) -> Decision {
+    why.map_or(Decision::Allow, Decision::Refuse)
 }
 
 fn unheld() -> &'static str {

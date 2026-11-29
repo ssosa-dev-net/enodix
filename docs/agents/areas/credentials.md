@@ -432,8 +432,30 @@ it out: …")`). `answer` asks `AgentAccess::check` (→ `Verdict` or the
   processes"), only its hosts' and their jump hosts' profiles (folded
   names) and its scope's secrets. Otherwise a token is refused (unknown or
   ended, not started, unheld, or shown from outside its job), never
-  downgraded to no token; no token: the open scopes only. Refusals never
-  say whether a profile exists. `AgentStore::connect` asks with
+  downgraded to no token; no token: the open scopes only, and only after
+  the user's yes (`Decision::Ask`). Refusals never say whether a profile
+  exists; one outside every job (no job named) tells the asker only
+  `REFUSED` ("refused"), the reason staying in the record.
+  The question (`ask`, `wait_for_answer`): an `AgentQuestion { id,
+program, process, scope, kind, name, at_ms }` per program file (the
+  OS's path; no path, as on macOS: refused, nobody asked), handed to
+  `on_question(fn(&AgentQuestion) -> bool)` (false: nobody could be asked,
+  refused at once); the request waits on a `Condvar` until
+  `answer_question(id, allow)` or `QUESTION_TIMEOUT` (60 s,
+  `set_question_timeout`), then refused (the question stays for a late
+  answer). The answer is kept per program file in memory (`decided`),
+  yes and no alike, for this run only. At most `MAX_WAITING` (8)
+  requests wait at once and `MAX_QUESTIONS` (4) questions are open;
+  beyond, refused at once. `questions()` lists the open ones. The shell's
+  questioner emits `credential-agent-question` to the main window only
+  when it is visible, not minimised and the vault is not locked;
+  `credential_agent_questions`, `credential_agent_answer { id, allow }`.
+  Interface `AgentQuestionCard.svelte` (main window only:
+  `[data-agent-question=<id>]`, `[data-agent-question-program]`,
+  `[data-agent-question-allow]`, `[data-agent-question-refuse]`; no focus,
+  no key answers it). Smoke: `vault` starts `enodix-cli credentials`
+  without waiting, waits for the card, checks it names `enodix-cli.exe`,
+  clicks Allow, then checks the login. `AgentStore::connect` asks with
   `AgentToken::from_environment()` (`AGENT_TOKEN_VARIABLE`),
   `connect_with(endpoint, token)` explicitly.
   Script jobs: `ScriptOptions.agent: Option<Arc<AgentAccess>>` (the
@@ -450,8 +472,10 @@ profiles }` (`job::script_profiles`, made when planned: a kept plan run
 given|nothing]`, `[data-agent-request=<name>]`,
   `[data-agent-request-found]`, `[data-agent-request-refused]`; reloaded
   from `credential_agent_requests` on each event).
-  Tests: `tests/credential_agent.rs` (no token: open scope only, the
-  program named; a forged token; a grant before start and after drop; a
+  Tests: `tests/credential_agent.rs` (no token: nothing without a yes,
+  nobody to ask, no answer in time, yes and no kept per program, one
+  question for a flood and few waiting, the question names the program;
+  a forged token; a grant before start and after drop; a
   flood of refusals and of names not there never pushes out what was
   handed out, folds, is slowed), `tests/credential_agent_jobs.rs` (this
   test binary as the asker inside a script job: its hosts' and jump
@@ -459,14 +483,22 @@ given|nothing]`, `[data-agent-request=<name>]`,
   refused to the test process while the job runs and marked `outside`,
   after the job ended, to another running job's process; odd tokens; a
   token in the given environment replaced), the unit test of the unheld
-  refusal, `src-tauri/src/tests/agent.rs`,
-  `src/lib/AgentRequestNotice.test.ts`.
+  refusal, `tests/credential_agent_escapes.rs` (the job's script starts
+  the asker outside its job, `setsid` on Unix and WMI on Windows: nothing
+  without a yes, the login after one; Linux: cancel ends a process that
+  left the group), `src-tauri/src/tests/agent.rs` (the app asks; yes and
+  no), `src/lib/AgentRequestNotice.test.ts`,
+  `src/lib/AgentQuestionCard.test.ts`. Cancel on Linux:
+  `process::linux::end_descendants` (stops then kills the script's
+  descendants found through `/proc/*/stat` parents, whatever their group)
+  before the group is killed.
   Known limits: a process a script has started outside its job (Windows:
   WMI, the task scheduler, a service, a program already running; Unix:
-  `setsid`, a daemon) gets the open workspace's logins as any program
-  outside a job, shown as such (`docs/trust.md` says so); the keychain
-  read directly; no "ask once per program" question (a notice only); the
-  slowing is per connection. A review's test that seemed to show a job
+  `setsid`, a daemon) is any program outside a job: it gets nothing
+  without the user's yes, and the question names its file; cancel cannot
+  end it on Windows, on macOS, or on Linux once its parent has ended
+  (`docs/trust.md`); the keychain read directly; the slowing is per
+  connection. A review's test that seemed to show a job
   that never ended had overwritten the job's own interpreter batch file
   (`asker.cmd`) while cmd.exe ran it, so the interpreter itself started
   the waiting helper; with another name the job ends at once.
@@ -474,7 +506,9 @@ given|nothing]`, `[data-agent-request=<name>]`,
   only from the data folder, so a headless runner beside a running app
   gets `InUse`; it needs an endpoint of its own given to the job, or a way
   to ask the running app for a grant, and under a schedule nobody sees
-  the notice, so it should answer tokens only (`AgentAccess::new()`).
+  the notice or the question, so it answers tokens only
+  (`AgentAccess::new()` with no `on_question`: every tokenless request is
+  refused).
   #161 (sessions offered to scripts): grants are tied to jobs
   (`JobGrant`, profiles, `AgentRequestKind` Profile|Secret); sessions need
   a kind of their own and a grant a session's script can hold, and the

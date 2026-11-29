@@ -161,7 +161,7 @@ impl ScriptWorkspace {
             AgentEndpoint::for_data_folder(&data),
             store.clone(),
             // The lab's scripts run outside a job of the app.
-            AgentAccess::open_to(&workspace.credential_scope()),
+            approving(&workspace.credential_scope()),
         )
         .map_err(|e| format!("the credential agent: {e}"))?;
         // The tunnels refuse keys the app has not trusted: trust them as a
@@ -188,4 +188,18 @@ impl ScriptWorkspace {
             _agent: agent,
         })
     }
+}
+
+/// What the agent answers a program outside a job (this test) once the
+/// user has said yes: here, the user always says yes at once (#95).
+fn approving(scope: &str) -> std::sync::Arc<AgentAccess> {
+    let access = AgentAccess::open_to(scope);
+    let answering = std::sync::Arc::downgrade(&access);
+    access.on_question(move |question| {
+        if let Some(access) = answering.upgrade() {
+            access.answer_question(question.id, true);
+        }
+        true
+    });
+    access
 }

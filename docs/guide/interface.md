@@ -30,6 +30,10 @@ it, and the terminals in tabs and split panes.
   running jobs; Credentials is marked while profiles are missing. The
   Credentials view also lists, under **Asked by programs**, what scripts
   and other programs asked the app for lately.
+- **Credential question** (top right): a program that is not a job of
+  the app asks for a login or a secret of the open workspace. It names the
+  program's file and process and what it asks for; **Allow until the app
+  closes** or **Refuse**. Nothing is given before the answer.
 - **Credential request notice** (bottom right): a program that is not a
   job of the app asked for a login or a secret; it names the program and
   what it got. **Dismiss** hides it.

@@ -517,6 +517,34 @@ function headlessCredentials(host) {
   );
 }
 
+/** The same, started without waiting (#95: outside a job, the app asks
+ * the user before it answers); resolves to what `spawnSync` gives. */
+function headlessCredentialsLater(host) {
+  return new Promise((resolve) => {
+    const child = spawn(
+      join(APP_FOLDER, "enodix-cli.exe"),
+      ["credentials", workspace, host],
+      {
+        windowsHide: true,
+        env: { ...process.env, ENODIX_DATA_DIR: appData },
+      },
+    );
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    const timer = setTimeout(() => child.kill(), 90_000);
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      resolve({ status: null, stdout, stderr, error });
+    });
+    child.on("close", (status) => {
+      clearTimeout(timer);
+      resolve({ status, stdout, stderr });
+    });
+  });
+}
+
 /** OpenSSH's SHA-256 fingerprint of a public key line. */
 function fingerprint(keyLine) {
   const blob = Buffer.from(keyLine.split(/\s+/)[1], "base64");
@@ -4103,7 +4131,21 @@ async function vault({ app, devtools, evaluate, step }) {
   if (await shown("input[name=password]")) fail("a password was asked for");
   step("unlocked, the workspace opened and the vault's profile logged in");
 
-  const unlocked = headlessCredentials("vault-r1.yaml");
+  // Outside a job the binary gets nothing before the user's yes (#95):
+  // the question names it by its file, and only a click answers it.
+  const asking = headlessCredentialsLater("vault-r1.yaml");
+  await until("the question about enodix-cli", () =>
+    shown("[data-agent-question]"),
+  );
+  const named = await again(
+    `document.querySelector("[data-agent-question-program]")?.textContent ?? ""`,
+  );
+  if (!named.toLowerCase().endsWith("enodix-cli.exe"))
+    fail(`the question names ${JSON.stringify(named)}`);
+  await mouseClick(again, "[data-agent-question-allow]");
+  const unlocked = await asking;
+  if (await shown("[data-agent-question]"))
+    fail("the question stayed after it was answered");
   if (unlocked.status !== 0) {
     fail(
       `enodix-cli with the vault unlocked: ${unlocked.status} ${unlocked.stderr}`,
@@ -4114,7 +4156,7 @@ async function vault({ app, devtools, evaluate, step }) {
     fail(`enodix-cli got ${login.username} / ${login.auth.kind}`);
   }
   step(
-    "the headless binary was refused while the vault was locked, and got the login from the unlocked app",
+    "the headless binary was refused while the vault was locked, and got the login from the unlocked app once the user allowed it",
   );
 
   return vaultUpkeep({ current: next, vaultFile, hostRow, step });

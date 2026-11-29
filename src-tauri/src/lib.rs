@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use enodix_core::app_state::{resolved_path, AppState, KnownWorkspace};
 use enodix_core::configs::{BackedUpHost, ConfigStore, ConfigVersion};
 use enodix_core::credentials::{
-    prepare_workspace, vault_file, ActiveStore, AgentAccess, AgentEndpoint, AgentRequest,
-    AgentServer, HostLogin, KeychainStore, MemoryStore, ProfileDraft, ProfileError, ProfileSummary,
-    Profiles, Secrets, VaultError, VaultStatus,
+    prepare_workspace, vault_file, ActiveStore, AgentAccess, AgentEndpoint, AgentQuestion,
+    AgentRequest, AgentServer, HostLogin, KeychainStore, MemoryStore, ProfileDraft, ProfileError,
+    ProfileSummary, Profiles, Secrets, VaultError, VaultStatus,
 };
 use enodix_core::data_folders;
 use enodix_core::diff::DiffLine;
@@ -193,6 +193,10 @@ struct AgentRequests(Arc<AgentAccess>);
 /// Sent to every window for each request the credential agent was asked
 /// (an [`AgentRequest`]): one from outside a job is shown as a notice.
 const AGENT_REQUEST_EVENT: &str = "credential-agent-request";
+
+/// Sent to the main window for each question about a program outside every
+/// job (an [`AgentQuestion`]), answered by `credential_agent_answer`.
+const AGENT_QUESTION_EVENT: &str = "credential-agent-question";
 
 /// Tells the agent which workspace a program outside a job is answered
 /// for: the open one's credential scope.
@@ -1047,6 +1051,19 @@ fn vault_status(shell: State<'_, Shell>) -> VaultStatus {
 #[tauri::command]
 fn credential_agent_requests(agent: State<'_, AgentRequests>) -> Vec<AgentRequest> {
     agent.0.recent()
+}
+
+/// The questions about programs outside every job waiting for the user.
+#[tauri::command]
+fn credential_agent_questions(agent: State<'_, AgentRequests>) -> Vec<AgentQuestion> {
+    agent.0.questions()
+}
+
+/// The user's answer to the question `id`: whether its program may have
+/// the open workspace's logins until the app ends.
+#[tauri::command]
+fn credential_agent_answer(agent: State<'_, AgentRequests>, id: u64, allow: bool) -> bool {
+    agent.0.answer_question(id, allow)
 }
 
 /// Whether the system has a keychain the app keeps credentials in while
@@ -3920,6 +3937,24 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                     eprintln!("cannot report a credential request: {error}");
                 }
             });
+            // A program outside every job gets nothing before the user's
+            // yes (#95): the question goes to the main window, if it is
+            // there to be seen (shown, not minimised, the vault not
+            // locked); else the core refuses at once.
+            let asking = app.handle().clone();
+            access.on_question(move |question| {
+                let Some(main) = asking.get_webview_window(MAIN_WINDOW) else {
+                    return false;
+                };
+                let seen = main.is_visible().unwrap_or(false)
+                    && !main.is_minimized().unwrap_or(true)
+                    && asking
+                        .try_state::<Shell>()
+                        .is_some_and(|shell| shell.credentials.status() != VaultStatus::Locked);
+                seen && asking
+                    .emit_to(MAIN_WINDOW, AGENT_QUESTION_EVENT, question)
+                    .is_ok()
+            });
             app.manage(AgentRequests(access.clone()));
             let agent = AgentServer::start(
                 AgentEndpoint::for_data_folder(&data_folder),
@@ -4102,6 +4137,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app_quit,
             vault_status,
             credential_agent_requests,
+            credential_agent_questions,
+            credential_agent_answer,
             vault_keychain,
             vault_unlock,
             vault_turn_on,
