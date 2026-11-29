@@ -506,6 +506,95 @@ describe("every paste goes through the paste path", () => {
   });
 });
 
+describe("the backup on login's question (#89)", () => {
+  const question = {
+    name: "edge-1",
+    commands: ["enable", "terminal length 0", "show running-config"],
+    enableSecretOf: "lab",
+    platform: {
+      definition: {
+        name: "mine",
+        otherNames: [],
+        prompt: "[>#]",
+        disablePaging: "terminal length 0",
+        privilegeCommand: "enable",
+        privilegePrompt: "(?i)password:\\s*$",
+        showConfig: "show running-config",
+        ignoredLines: null,
+        fileFolder: null,
+      },
+      source: "workspace",
+      digest: "ab".repeat(32),
+    },
+    platformApproved: false,
+  };
+  const marker = () =>
+    document.querySelector<HTMLElement>("[data-login-backup]");
+  const bar = () => document.querySelector("[data-login-backup-question]");
+
+  test("it names what it would send and the definition, and the answer goes to the shell", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    tab.events.backup({ kind: "asking", question });
+    await settle();
+
+    expect(marker()?.dataset.loginBackup).toBe("asking");
+    expect(marker()?.textContent?.trim()).toBe("Back up?");
+    const commands = [
+      ...document.querySelectorAll("[data-login-backup-command]"),
+    ].map((command) => command.textContent);
+    expect(commands).toEqual(question.commands);
+    expect(bar()?.textContent).toContain("enable secret of lab");
+    // Not approved: the whole definition is shown.
+    expect(document.querySelector("[data-login-backup-unapproved]")).not.toBe(
+      null,
+    );
+    expect(
+      document
+        .querySelector("[data-platform-review=mine] [data-platform-source]")
+        ?.getAttribute("data-platform-source"),
+    ).toBe("workspace");
+    expect(bar()?.textContent).toContain("(?i)password:\\s*$");
+    expect(shell.called("session_decide_login_backup")).toEqual([]);
+
+    document
+      .querySelector<HTMLButtonElement>("[data-login-backup-decision=always]")!
+      .click();
+    await settle();
+    expect(
+      shell.called("session_decide_login_backup").map((call) => call.args),
+    ).toEqual([{ id: ID, decision: "always" }]);
+
+    tab.events.backup({ kind: "started" });
+    await settle();
+    expect(bar()).toBe(null);
+    expect(marker()?.textContent?.trim()).toBe("Backing up");
+  });
+
+  test("Not now is sent as such and the header says it was not backed up", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    tab.events.backup({
+      kind: "asking",
+      question: { ...question, platformApproved: true, enableSecretOf: null },
+    });
+    await settle();
+    expect(document.querySelector("[data-login-backup-unapproved]")).toBe(null);
+    expect(bar()?.textContent).not.toContain("enable secret");
+    document
+      .querySelector<HTMLButtonElement>("[data-login-backup-decision=notNow]")!
+      .click();
+    await settle();
+    expect(
+      shell.called("session_decide_login_backup").map((call) => call.args),
+    ).toEqual([{ id: ID, decision: "notNow" }]);
+    tab.events.backup({ kind: "declined" });
+    await settle();
+    expect(bar()).toBe(null);
+    expect(marker()?.textContent?.trim()).toBe("Not backed up");
+  });
+});
+
 // Attacks found by the review of the paste question: what the card shows
 // is what is sent, whatever the text holds.
 describe("the card shows what is sent", () => {
@@ -661,5 +750,96 @@ describe("text the system enters into the terminal (#187)", () => {
     enter("café");
     await settle();
     expect(shell.called("paste_plan")).toEqual([]);
+  });
+});
+
+// Ctrl+Shift+6 is Cisco's escape (Ctrl-^): xterm.js sends nothing for it
+// (#99), so the terminal sends the byte itself, as typed input.
+describe("Ctrl+Shift+6 sends the Ctrl-^ byte", () => {
+  const presses: { name: string; init: KeyboardEventInit }[] = [
+    {
+      name: "Ctrl+6",
+      init: { key: "6", code: "Digit6", ctrlKey: true, keyCode: 54 },
+    },
+    {
+      name: "Ctrl+Shift+6 (a layout that prints ^)",
+      init: {
+        key: "^",
+        code: "Digit6",
+        ctrlKey: true,
+        shiftKey: true,
+        keyCode: 54,
+      },
+    },
+    {
+      name: "Ctrl+Shift+6 (a layout that prints another character)",
+      init: {
+        key: "&",
+        code: "Digit6",
+        ctrlKey: true,
+        shiftKey: true,
+        keyCode: 54,
+      },
+    },
+    {
+      name: "Ctrl and the key that prints ^ (not the 6 key)",
+      init: { key: "^", code: "Backquote", ctrlKey: true, keyCode: 220 },
+    },
+  ];
+  for (const { name, init } of presses) {
+    test(`${name}: one byte, as typed`, async () => {
+      const tab = await openTab();
+      await tab.connect();
+      tab.press(init);
+      expect(sent()).toEqual([{ id: ID, text: "\x1e", origin: "typed" }]);
+    });
+  }
+
+  test("a held key sends one byte", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    const init = {
+      key: "^",
+      code: "Digit6",
+      ctrlKey: true,
+      shiftKey: true,
+    };
+    tab.press(init);
+    tab.press({ ...init, repeat: true });
+    tab.press({ ...init, repeat: true });
+    expect(sent().map((each) => each.text)).toEqual(["\x1e"]);
+  });
+
+  test("Alt or the Windows key with it is not this key", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    tab.press({
+      key: "^",
+      code: "Digit6",
+      ctrlKey: true,
+      shiftKey: true,
+      altKey: true,
+    });
+    tab.press({
+      key: "^",
+      code: "Digit6",
+      ctrlKey: true,
+      shiftKey: true,
+      metaKey: true,
+    });
+    expect(sent().map((each) => each.text)).not.toContain("\x1e");
+  });
+
+  test("before the session is open the byte waits and goes in order", async () => {
+    const tab = await openTab();
+    tab.press({ key: "a", code: "KeyA", keyCode: 65 });
+    tab.press({
+      key: "^",
+      code: "Digit6",
+      ctrlKey: true,
+      shiftKey: true,
+    });
+    await tab.answerOpen();
+    expect(sent().map((each) => each.text)).toEqual(["a", "\x1e"]);
   });
 });

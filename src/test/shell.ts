@@ -100,6 +100,10 @@ export function sessionEvents(channels: SessionChannels) {
     connected() {
       channels.onState.onmessage({ state: "connected" });
     },
+    /** Where the backup on login stands (`LoginBackupOutcome`). */
+    backup(outcome: unknown) {
+      channels.onBackup.onmessage(outcome);
+    },
     closed(reason = "the connection closed") {
       channels.onState.onmessage({
         state: "closed",

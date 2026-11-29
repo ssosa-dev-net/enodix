@@ -12,6 +12,7 @@
   import { typedLetter } from "./keyBindings";
   import { highlighting, highlightTerminal } from "./highlight.svelte";
   import AgentForwardingCheck from "./AgentForwardingCheck.svelte";
+  import LoginBackupCheck from "./LoginBackupCheck.svelte";
   import HostKeyCheck from "./HostKeyCheck.svelte";
   import LoginQuestions from "./LoginQuestions.svelte";
   import RoleIcon from "./RoleIcon.svelte";
@@ -517,6 +518,24 @@
     session?.decideHostKey(decision);
     hostKey = null;
     xterm?.focus();
+  }
+
+  /** The header marker's title for where the backup on login stands. */
+  function backupTitle(outcome: LoginBackupOutcome): string {
+    switch (outcome.kind) {
+      case "asking":
+        return "The workspace asks to back up this host at login: nothing is sent until you answer";
+      case "declined":
+        return "Not backed up at this login: you said not now";
+      case "started":
+        return "Backing up on login, on a second channel you do not see";
+      case "saved":
+        return `Backed up on login: the configuration was saved as ${outcome.version}`;
+      case "unchanged":
+        return `Backed up on login: the configuration is unchanged since ${outcome.version}`;
+      case "failed":
+        return `The backup on login failed: ${outcome.reason}`;
+    }
   }
 
   function decideAgentForwarding(decision: AgentForwardingDecision) {
@@ -1236,6 +1255,16 @@
       if (ctrl && letter("v")) return () => void paste();
       if (!ctrl && shift && event.key === "Insert") return () => void paste();
       if (ctrl && shift && letter("f")) return openSearch;
+      // Ctrl-^ (Cisco's escape): xterm.js sends nothing for Ctrl+Shift+6,
+      // so the byte is sent here, as typed input (it reaches the group and
+      // stops a snippet's steps like any key). The key that prints ^ with
+      // Ctrl held, or the physical 6 key with Ctrl+Shift, on any layout;
+      // Ctrl+6 alone is xterm.js's. One press, one byte.
+      if (ctrl && (event.key === "^" || (shift && event.code === "Digit6"))) {
+        return () => {
+          if (!event.repeat) terminal.input("\x1e", true);
+        };
+      }
       return null;
     };
     /** The key whose press was taken, so that its keypress and keyup are. */
@@ -1658,14 +1687,18 @@
       <span
         class="marker backup {backup.kind}"
         data-login-backup={backup.kind}
-        data-version={backup.kind === "failed" ? undefined : backup.version}
-        title={backup.kind === "saved"
-          ? `Backed up on login: the configuration was saved as ${backup.version}`
-          : backup.kind === "unchanged"
-            ? `Backed up on login: the configuration is unchanged since ${backup.version}`
-            : `The backup on login failed: ${backup.reason}`}
+        data-version={backup.kind === "saved" || backup.kind === "unchanged"
+          ? backup.version
+          : undefined}
+        title={backupTitle(backup)}
       >
-        {backup.kind === "failed" ? "Not backed up" : "Backed up"}
+        {backup.kind === "saved" || backup.kind === "unchanged"
+          ? "Backed up"
+          : backup.kind === "started"
+            ? "Backing up"
+            : backup.kind === "asking"
+              ? "Back up?"
+              : "Not backed up"}
       </span>
     {/if}
     <ForwardsMarker sessionId={session?.id ?? null} />
@@ -1859,6 +1892,15 @@
           Dismiss
         </button>
       </div>
+    {/if}
+    {#if backup?.kind === "asking"}
+      <LoginBackupCheck
+        question={backup.question}
+        ondecide={(decision) => {
+          session?.decideLoginBackup(decision);
+          xterm?.focus();
+        }}
+      />
     {/if}
     {#if backup?.kind === "failed" && !backupNoticeDismissed}
       <div class="backup-failed" role="status" data-login-backup-failed>
@@ -2188,6 +2230,7 @@
 
   .legacy,
   .log-off,
+  .backup.asking,
   .backup.failed {
     color: var(--warning);
   }
