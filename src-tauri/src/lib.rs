@@ -247,8 +247,9 @@ impl Shell {
         }
         let app = app.clone();
         let watched = root.clone();
-        let watcher = WorkspaceWatcher::start(&root, WatchOptions::default(), move |_| {
-            app.state::<Shell>().reload_from_disk(&app, &watched);
+        let watcher = WorkspaceWatcher::start(&root, WatchOptions::default(), move |changes| {
+            app.state::<Shell>()
+                .reload_from_disk(&app, &watched, &changes.files);
         });
         let watcher = watcher
             .inspect_err(|error| eprintln!("changes from outside will not show: {error}"))
@@ -329,17 +330,19 @@ impl Shell {
     /// Reloads the workspace at `root`, if it is still the open one, and
     /// sends it to the interface if anything differs (or it can no longer
     /// be reached, or is another workspace now). The app's own edits are
-    /// already loaded, so they send nothing.
+    /// already loaded, so they send nothing; a batch of `changed` files that
+    /// is only a host the app just saved, as it is loaded, is not even read
+    /// again in full (`Workspace::agrees_with_disk`, #146).
     ///
     /// The folder is loaded without holding the workspace (20 000 hosts
     /// take seconds, during which every workspace command would wait);
     /// only taking it is done holding it, and a load that an edit's own
     /// reload overtook meanwhile is dropped.
-    fn reload_from_disk(&self, app: &AppHandle, root: &std::path::Path) {
+    fn reload_from_disk(&self, app: &AppHandle, root: &std::path::Path, changed: &[String]) {
         let Some(revision) = self
             .workspace()
             .as_ref()
-            .filter(|w| w.root() == root)
+            .filter(|w| w.root() == root && !w.agrees_with_disk(changed))
             .map(Workspace::revision)
         else {
             return;

@@ -150,7 +150,12 @@ The core's integration tests and their support, the interface tests, the contain
   `keyBindings.test.ts` (`typedLetter`, `chordsOf`, `bindingOf` on QWERTY,
   AZERTY, Dvorak and Russian), `groupPaste.test.ts` (the group changing
   while asked, before asking, or unseen by the window sends nothing; lines
-  from other windows). Not covered here: App's own snippet routing (view,
+  from other windows), `HostTree.test.ts` (#146: a tree of 5,100 rows
+  puts a screenful in the page and the scrolled-to rows when scrolled, a
+  host selected far below is scrolled to, a small tree keeps every row,
+  the filter asks the core once typing pauses, clearing it puts the
+  folders back; `src/test/HostTreeHost.svelte` gives the scroller the
+  height and scroll position jsdom lacks). Not covered here: App's own snippet routing (view,
   palette and bound key all call the tab's `sendText`; App is not
   mounted), mouse reports, real layout and the WebGL renderer (the smoke
   test has those).
@@ -805,6 +810,33 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   and nothing fails. Not established: whether the 13.8 MB/s is the app's
   limit or the test server's (one connection, the in-process russh
   server).
+  **#146, judged against main** (2026-11-29, `--against` main's build of
+  422282c, 20,000 hosts in 200 folders, 5 runs each, both builds in turns
+  on a machine 78-96% busy with other builds, calibrations within 10%:
+  judged; `saveHostMs` added to the script in the same pull request):
+
+  | 20,000 hosts / 200 folders     | main (422282c) | #146    |
+  | ------------------------------ | -------------- | ------- |
+  | Filter showing every host      | 4,089 ms       | 208 ms  |
+  | its longest frame              | 4,067 ms       | 63 ms   |
+  | DOM nodes then                 | 202,571        | 512     |
+  | Keystroke: longest frame       | 212 ms         | 18 ms   |
+  | Keystroke: worst of eight      | 1,964 ms       | 33 ms   |
+  | Keystroke: to drawn            | 264 ms         | 152 ms  |
+  | Scrolling every host           | 36 fps         | 160 fps |
+  | Heap after 7 filter changes    | 393 MB         | 32 MB   |
+  | Saving one host (`host_save`)  | 6,727 ms       | 292 ms  |
+  | Start to the tree              | 14.0 s         | 13.4 s  |
+
+  All "better" beyond margin and spread except the start (the core
+  reading 20,000 files, not changed: "same") and the scroll's longest
+  frame. The display ran at 160-180 frames a second under that load; an
+  earlier run at 78-83% load gave 234 fps scrolling (display 240) and the
+  same other figures. "To drawn" includes the filter's 120 ms pause.
+  `saveHostMs` is still 292 ms: the save itself reads one file, and the
+  rest is the whole `WorkspaceView` sent back and the page taking it
+  (#146 left that as it was). The baseline file was not remade (the
+  machine was never quiet).
 - Windows Sandbox (#139, `scripts/sandbox.mjs`, `scripts/sandbox-inside.ps1`,
   `scripts/sandbox-installer.ps1`). `npm run smoke:sandbox [-- --no-network]
   [-- --vgpu]` and `npm run test:installer:sandbox -- --old <setup.exe>

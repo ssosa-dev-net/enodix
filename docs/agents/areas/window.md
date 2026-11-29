@@ -76,7 +76,30 @@ changed]`, buttons `[data-decision=…]`; Cancel has focus on a changed key)
   that must take focus from the terminal need an explicit `.focus()`;
   `autofocus` alone did not. The tree's saved-filter view is
   `inventory.activeFilter`/`filterView` (`trackFilterView` refetches after
-  edits); the selected item always stays visible. The save-filter dialog
+  edits; typed words wait for a `FILTER_PAUSE_MS` (120 ms) pause, a saved
+  filter or a workspace change is matched at once; the folders open
+  before a filter are kept (`expandedBeforeFilter`, rebased by `moved`,
+  dropped by `setWorkspace`) and put back when it is cleared, with the
+  selected item's folders opened, #146); the selected item always stays
+  visible. The tree is `HostTree.svelte` (#146, was the recursive
+  `TreeFolder.svelte`): `treeRows` (`src/lib/treeRows.ts`, pure) flattens
+  it into the rows shown (folders first, each followed by its open rows,
+  then hosts; `folderShown`/`hostShown`), drawn as one flat `ul`
+  (`[data-tree-rows=<n>]`) of `li` rows with the same buttons and markers
+  as before (`data-item`, `data-path`, `data-drop`, `data-label`,
+  `data-host`, `aria-expanded`, `aria-pressed`, `[data-row-details]`).
+  From `VIRTUAL_FROM` (400) rows on (`[data-tree-virtual]`) only those on
+  screen plus `OVERSCAN` (12) each side are in the page (`rowWindow`),
+  every row given the height measured from those drawn, the rest stood in
+  for by the list's top and bottom padding; the scroller is the Hosts
+  view's `nav.tree` (passed as `scroller`; scroll events and a
+  ResizeObserver). A selected item off screen is scrolled to
+  (`scrollToRow`, nearest), so the details sheet's `scrollIntoView` finds
+  its row. Below 400 rows every row is in the page, as before (the smoke
+  test's workspaces are). `isHostSelected` looks up a set made once per
+  `inventory.several` (it is only ever replaced). Tests:
+  `src/lib/HostTree.test.ts` (with `src/test/HostTreeHost.svelte`, which
+  gives the scroller a height and scroll position jsdom lacks). The save-filter dialog
   makes one-condition filters; more need `_filters.yaml`.
 - Tabs and split panes (#18, `src/layout.rs`). `Layout` = a tree of
   `Node::Pane { id, tabs, active }` / `Node::Split { direction: Right |
@@ -458,7 +481,7 @@ send-break]`, Escape/outside click closes) from the header's button and
   view's foot and the menu already give). Change the selection only
   through `select(item)` (one item or null; ends several; App's `prompt`
   and every former `inventory.selected =` use it), `clickHost(id,
-  { toggle, range })` (TreeFolder's host rows: Ctrl/Cmd toggles, Shift
+  { toggle, range })` (HostTree's host rows: Ctrl/Cmd toggles, Shift
   takes the range from the last host clicked without Shift, over
   `hostsInTreeOrder(tree, shown)`: folders first then hosts, open folders,
   `hostShown`) and `clearSelection()`. Two left → several, one → that host

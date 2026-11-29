@@ -335,7 +335,7 @@ See [sessions.md](sessions.md) and [multi-send.md](multi-send.md) for how this p
 
 ## Find hosts
 
-**Filter box.** The **Filter hosts** box at the top of the **Hosts** view narrows the tree as you type. Every word you type must be found in some field of the host: its name, address, tags (inherited ones included), vendor, model, platform, role, site, any other detail or a custom field value. Press **Escape** to clear it.
+**Filter box.** The **Filter hosts** box at the top of the **Hosts** view narrows the tree as you type. Every word you type must be found in some field of the host: its name, address, tags (inherited ones included), vendor, model, platform, role, site, any other detail or a custom field value. Press **Escape** to clear it: the folders go back to how they were open before you typed (the host you selected meanwhile stays in view). The tree waits for a short pause in your typing before it changes, and stays quick with tens of thousands of hosts.
 
 **Saved filters.** The chips under the box show the filters of `_filters.yaml`. Click one to show only its hosts (click again to show everything). While a filter is applied you can run a snippet or script, send a file or back up configs on exactly the hosts it shows, or delete the filter.
 

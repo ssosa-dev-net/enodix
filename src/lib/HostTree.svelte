@@ -1,0 +1,385 @@
+<script lang="ts">
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import PanelBottomOpen from "@lucide/svelte/icons/panel-bottom-open";
+  import { untrack } from "svelte";
+  import RoleIcon from "./RoleIcon.svelte";
+  import {
+    clickHost,
+    folderShown,
+    hostRole,
+    hostSafety,
+    hostShown,
+    inventory,
+    isHostSelected,
+    select,
+    type Item,
+  } from "./inventory.svelte";
+  import {
+    rowPath,
+    rowWindow,
+    scrollToRow,
+    treeRows,
+    VIRTUAL_FROM,
+  } from "./treeRows";
+  import type { Folder, Host } from "./workspace";
+
+  interface Props {
+    tree: Folder;
+    /** The element the tree scrolls in (the Hosts view's `nav`). */
+    scroller: HTMLElement | undefined;
+    onconnect: (host: Host) => void;
+    /** Opens the details sheet on an item (the row's details control). */
+    ondetails: (item: Item) => void;
+  }
+
+  let { tree, scroller, onconnect, ondetails }: Props = $props();
+
+  // Every row the tree shows, in order; with many of them only those on
+  // screen are drawn (#146), the rest stand in as space above and below.
+  const rows = $derived(
+    treeRows(tree, inventory.expanded, folderShown, hostShown),
+  );
+  const virtual = $derived(rows.length >= VIRTUAL_FROM);
+
+  let list = $state<HTMLUListElement>();
+  let scrollTop = $state(0);
+  let viewHeight = $state(0);
+  /** Where the list starts in the scroller's content. */
+  let listTop = $state(0);
+  /** A row's height, measured from the rows drawn (the font and zoom set
+   * it); every row is given it while only some are drawn. */
+  let rowHeight = $state(28);
+
+  const shown = $derived(
+    virtual
+      ? rowWindow(rows.length, scrollTop - listTop, viewHeight, rowHeight)
+      : { start: 0, end: rows.length },
+  );
+
+  function measure() {
+    if (!scroller || !list) return;
+    scrollTop = scroller.scrollTop;
+    viewHeight = scroller.clientHeight;
+    listTop =
+      list.getBoundingClientRect().top -
+      scroller.getBoundingClientRect().top +
+      scroller.scrollTop;
+  }
+
+  $effect(() => {
+    const element = scroller;
+    if (!element) return;
+    const onscroll = () => (scrollTop = element.scrollTop);
+    element.addEventListener("scroll", onscroll, { passive: true });
+    const resized = new ResizeObserver(measure);
+    resized.observe(element);
+    measure();
+    return () => {
+      element.removeEventListener("scroll", onscroll);
+      resized.disconnect();
+    };
+  });
+
+  // The rows drawn tell the height every row is given.
+  $effect(() => {
+    void shown;
+    if (!virtual || !list) return;
+    let tallest = 0;
+    for (const button of list.querySelectorAll<HTMLElement>(
+      ":scope > li > button:first-child",
+    )) {
+      tallest = Math.max(tallest, button.offsetHeight);
+    }
+    untrack(() => {
+      if (tallest > 0 && Math.abs(tallest - rowHeight) > 0.5) {
+        rowHeight = tallest;
+      }
+    });
+  });
+
+  // The selected item stays in sight: with only some rows drawn, its row
+  // is not in the page to be scrolled to until the tree is scrolled there.
+  $effect(() => {
+    const selected = inventory.selected;
+    if (!selected || !scroller) return;
+    untrack(() => {
+      if (!virtual) return;
+      const path = selected.kind === "host" ? selected.id : selected.path;
+      const index = rows.findIndex((row) => rowPath(row) === path);
+      if (index < 0) return;
+      const to = scrollToRow(
+        index,
+        rowHeight,
+        listTop,
+        scroller.scrollTop,
+        scroller.clientHeight,
+      );
+      if (to !== null) {
+        scroller.scrollTop = to;
+        scrollTop = scroller.scrollTop;
+      }
+    });
+  });
+
+  const indent = (depth: number) => `${0.6 + depth * 0.9}rem`;
+
+  function folderSelected(path: string) {
+    const selected = inventory.selected;
+    return selected?.kind === "folder" && selected.path === path;
+  }
+
+  /** Ctrl or Shift on a folder does what a plain click does (#110). */
+  function clickFolder(child: Folder) {
+    select({ kind: "folder", path: child.path });
+    inventory.expanded[child.path] = !inventory.expanded[child.path];
+  }
+
+  function onkeydown(event: KeyboardEvent, host: Host) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      onconnect(host);
+    }
+  }
+</script>
+
+{#snippet detailsControl(item: Item, path: string, name: string)}
+  <!-- Beside the row rather than in it (a button cannot hold a button);
+       shown while the row is hovered, focused or selected. -->
+  <button
+    class="row-details"
+    data-row-details={path}
+    aria-label="Details of {name}"
+    title="Details (Ctrl+Shift+D)"
+    tabindex="-1"
+    onclick={() => ondetails(item)}
+    ><PanelBottomOpen size={14} aria-hidden="true" /></button
+  >
+{/snippet}
+
+<!-- Rows carry data-item (what is dragged or acted on) and data-drop (the
+     folder something dropped on them goes into); HostsView handles
+     dragging and the context menu for the whole tree. Under a filter, only
+     its hosts and the folders holding them show. -->
+<ul
+  bind:this={list}
+  data-tree-rows={rows.length}
+  data-tree-virtual={virtual || undefined}
+  style:padding-top={virtual ? `${shown.start * rowHeight}px` : undefined}
+  style:padding-bottom={virtual
+    ? `${(rows.length - shown.end) * rowHeight}px`
+    : undefined}
+>
+  {#each rows.slice(shown.start, shown.end) as row (rowPath(row))}
+    {#if row.kind === "folder"}
+      {@const child = row.folder}
+      <li style:height={virtual ? `${rowHeight}px` : undefined}>
+        <button
+          class="folder"
+          class:selected={folderSelected(child.path)}
+          class:drop-target={inventory.dropTarget === child.path}
+          aria-expanded={row.open}
+          style:padding-left={indent(row.depth)}
+          title={child.description ?? child.path}
+          data-item="folder"
+          data-path={child.path}
+          data-drop={child.path}
+          data-label={child.name}
+          onclick={() => clickFolder(child)}
+        >
+          <span class="twisty" aria-hidden="true"
+            >{#if row.open}<ChevronDown size={14} />{:else}<ChevronRight
+                size={14}
+              />{/if}</span
+          >
+          <span class="label">{child.name}</span>
+        </button>
+        {@render detailsControl(
+          { kind: "folder", path: child.path },
+          child.path,
+          child.name,
+        )}
+      </li>
+    {:else}
+      {@const host = row.host}
+      {@const role = hostRole(host.id)}
+      {@const environment = hostSafety(host.id)?.environment ?? null}
+      {@const selected = isHostSelected(host.id)}
+      <li style:height={virtual ? `${rowHeight}px` : undefined}>
+        <button
+          class="host"
+          aria-pressed={selected}
+          class:selected
+          style:padding-left={indent(row.depth)}
+          data-host={host.id}
+          data-item="host"
+          data-path={host.id}
+          data-drop={row.parent}
+          data-label={host.name}
+          data-environment={environment ?? undefined}
+          title={[host.address, role?.name, environment]
+            .filter(Boolean)
+            .join(" · ")}
+          onclick={(event) =>
+            clickHost(host.id, {
+              toggle: event.ctrlKey || event.metaKey,
+              range: event.shiftKey,
+            })}
+          ondblclick={() => onconnect(host)}
+          onkeydown={(event) => onkeydown(event, host)}
+        >
+          <span class="twisty"></span>
+          {#if role}
+            <RoleIcon {role} />
+          {/if}
+          <span class="label">{host.name}</span>
+          {#if environment === "production"}
+            <span class="env production" data-host-environment="production"
+              >PROD</span
+            >
+          {:else if environment}
+            <span
+              class="env {environment}"
+              data-host-environment={environment}
+              aria-hidden="true"
+            ></span>
+          {/if}
+          <span class="address">{host.address}</span>
+        </button>
+        {@render detailsControl(
+          { kind: "host", id: host.id },
+          host.id,
+          host.name,
+        )}
+      </li>
+    {/if}
+  {/each}
+</ul>
+
+<style>
+  ul {
+    list-style: none;
+    margin: 0;
+    padding: 0 var(--space-1-5);
+  }
+
+  li {
+    position: relative;
+  }
+
+  /* Over the row's right end (its address) while it is hovered. */
+  .row-details {
+    position: absolute;
+    top: 2px;
+    right: var(--space-1);
+    width: 24px;
+    height: 24px;
+    min-height: 0;
+    padding: 0;
+    justify-content: center;
+    background: var(--surface-raised);
+    color: var(--muted);
+    opacity: 0;
+  }
+
+  li:hover > .row-details,
+  li:focus-within > .row-details {
+    opacity: 1;
+  }
+
+  .row-details:hover:not(:disabled) {
+    color: var(--text);
+    background: var(--selected);
+  }
+
+  button {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1-5);
+    width: 100%;
+    min-height: 28px;
+    justify-content: normal;
+    border: 0;
+    border-radius: var(--radius-md);
+    background: none;
+    padding: var(--space-0-5) var(--space-2);
+    text-align: left;
+    white-space: nowrap;
+    user-select: none;
+  }
+
+  button:hover:not(:disabled) {
+    background: var(--surface-raised);
+  }
+
+  button:focus-visible {
+    outline-offset: -2px;
+  }
+
+  .selected,
+  .selected:hover:not(:disabled) {
+    background: var(--selected);
+    box-shadow: inset 2px 0 var(--accent);
+  }
+
+  .drop-target,
+  .drop-target:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 25%, transparent);
+  }
+
+  .twisty {
+    width: 14px;
+    flex: none;
+    display: inline-flex;
+    color: var(--muted);
+  }
+
+  .label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .folder .label {
+    font-weight: var(--weight-medium);
+    color: var(--muted);
+  }
+
+  /* The host's environment, told apart by shape as well as colour: a
+     production label, a staging dot, a lab ring. */
+  .env {
+    flex: none;
+  }
+
+  .env.production {
+    padding: 0 var(--space-1);
+    border-radius: var(--radius-sm);
+    background: var(--env-production);
+    color: var(--on-env-production);
+    font-size: var(--text-2xs);
+    font-weight: var(--weight-semibold);
+    line-height: 1.4;
+  }
+
+  .env.staging,
+  .env.lab {
+    width: 0.5rem;
+    height: 0.5rem;
+    border-radius: 50%;
+  }
+
+  .env.staging {
+    background: var(--env-staging);
+  }
+
+  .env.lab {
+    border: 2px solid var(--env-lab);
+  }
+
+  .address {
+    margin-left: auto;
+    padding-left: var(--space-2);
+    color: var(--muted);
+    font-family: var(--font-mono);
+    font-size: var(--text-2xs);
+  }
+</style>

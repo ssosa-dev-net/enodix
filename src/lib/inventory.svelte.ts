@@ -3,6 +3,7 @@
 // edits. Every edit is made by the core, which writes the files and returns
 // the reloaded workspace.
 
+import { untrack } from "svelte";
 import {
   planSavedJob,
   type JobStep,
@@ -311,6 +312,7 @@ export function setWorkspace(workspace: WorkspaceView | null) {
   inventory.workspace = workspace;
   select(null);
   inventory.expanded = {};
+  expandedBeforeFilter = null;
   inventory.editError = null;
   inventory.moveReport = null;
   inventory.activeFilter = null;
@@ -376,11 +378,21 @@ export function selectedHostIds(): string[] {
   return inventory.several;
 }
 
+/** `inventory.several` as a set, made again when it is replaced (it is
+ * never changed in place): asked for every row of the tree, a search of
+ * the list each time made a large selection slow (#146). */
+let severalSet = { of: null as string[] | null, ids: new Set<string>() };
+
 /** Whether the host `id` is selected, alone or among several. */
 export function isHostSelected(id: string): boolean {
   const selected = inventory.selected;
   if (selected) return selected.kind === "host" && selected.id === id;
-  return inventory.several.includes(id);
+  const several = inventory.several;
+  if (several.length === 0) return false;
+  if (severalSet.of !== several) {
+    severalSet = { of: several, ids: new Set(several) };
+  }
+  return severalSet.ids.has(id);
 }
 
 /**
@@ -521,14 +533,26 @@ export function viewThrough(name: string | null) {
   if (name === null && !inventory.query.trim()) inventory.filterView = null;
 }
 
+/** How long typing in the filter must pause before the words are matched:
+ * each match is a request to the core and a new tree, which on a large
+ * workspace should not come for every key of a word (#146). */
+export const FILTER_PAUSE_MS = 120;
+
+/** The folders that were open before a filter opened those it shows: put
+ * back as they were when the filter is cleared (#146). */
+let expandedBeforeFilter: Record<string, boolean> | null = null;
+
 /**
  * Keeps the view of the active filter and the typed words up to date as the
  * workspace changes (the core matches both: the words as a `text`
- * condition), and expands the folders they show when they change. Call
- * during component setup.
+ * condition), and expands the folders they show when they change; changed
+ * words are matched once typing pauses (`FILTER_PAUSE_MS`). Clearing the
+ * filter puts the folders back as they were before it, the selected item
+ * kept in view. Call during component setup.
  */
 export function trackFilterView() {
   let expandedFor: string | null = null;
+  let lastWords = "";
   $effect(() => {
     const name = inventory.activeFilter;
     const words = inventory.query.trim();
@@ -541,33 +565,56 @@ export function trackFilterView() {
       ...(filter ? $state.snapshot(filter.conditions) : []),
       ...(words ? [{ field: "text", value: words }] : []),
     ];
+    const typed = words !== lastWords;
+    lastWords = words;
     if (conditions.length === 0) {
       inventory.filterView = null;
       expandedFor = null;
+      untrack(restoreExpanded);
       return;
     }
+    untrack(() => {
+      expandedBeforeFilter ??= { ...inventory.expanded };
+    });
     const shown = `${filter?.name ?? ""}|${words}`;
     let stale = false;
-    api
-      .applyFilter({ name: filter?.name ?? "", conditions })
-      .then((view: FilterView) => {
-        if (stale) return;
-        inventory.filterView = {
-          hosts: new Set(view.hosts),
-          folders: new Set(view.folders),
-        };
-        if (expandedFor !== shown) {
-          expandedFor = shown;
-          for (const path of view.folders) inventory.expanded[path] = true;
-        }
-      })
-      .catch((error) => {
-        if (!stale) inventory.editError = String(error);
-      });
+    const match = () =>
+      api
+        .applyFilter({ name: filter?.name ?? "", conditions })
+        .then((view: FilterView) => {
+          if (stale) return;
+          inventory.filterView = {
+            hosts: new Set(view.hosts),
+            folders: new Set(view.folders),
+          };
+          if (expandedFor !== shown) {
+            expandedFor = shown;
+            for (const path of view.folders) inventory.expanded[path] = true;
+          }
+        })
+        .catch((error) => {
+          if (!stale) inventory.editError = String(error);
+        });
+    // Words being typed wait for a pause; a saved filter applied, or the
+    // workspace changed under the same words, is matched at once.
+    const pause = typed && words ? setTimeout(match, FILTER_PAUSE_MS) : null;
+    if (pause === null) void match();
     return () => {
       stale = true;
+      if (pause !== null) clearTimeout(pause);
     };
   });
+}
+
+/** Puts back the folders open before the filter, with the selected item's
+ * folders opened so that it stays in view. */
+function restoreExpanded() {
+  if (!expandedBeforeFilter) return;
+  inventory.expanded = expandedBeforeFilter;
+  expandedBeforeFilter = null;
+  const selected = inventory.selected;
+  if (selected) reveal(itemPath(selected));
+  for (const id of inventory.several) reveal(id);
 }
 
 /** How a search or filter field is called on screen. */
@@ -823,6 +870,13 @@ function moved(from: string, to: string) {
     expanded[rebase(path) ?? path] = open;
   }
   inventory.expanded = expanded;
+  if (expandedBeforeFilter) {
+    const before: Record<string, boolean> = {};
+    for (const [path, open] of Object.entries(expandedBeforeFilter)) {
+      before[rebase(path) ?? path] = open;
+    }
+    expandedBeforeFilter = before;
+  }
   reveal(to);
 }
 

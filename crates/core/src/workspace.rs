@@ -1636,6 +1636,12 @@ impl Workspace {
     ///
     /// A file changed, broken or removed outside the app since it was loaded
     /// is not written over ([`EditError::ChangedOutside`]).
+    ///
+    /// Only that host is taken in again, as its file now reads (#146): the
+    /// rest of the workspace is not read again, so a save costs the same
+    /// with 20 000 hosts as with ten. Where that cannot be done in place (the
+    /// file no longer reads as a host, or its name and so its place in the
+    /// tree changed) the whole workspace is read again, as before.
     pub fn write_host(&mut self, host: &Host) -> Result<(), EditError> {
         let current = self.existing_host(&host.id)?;
         let document = updated_document(current, host)?;
@@ -1644,7 +1650,59 @@ impl Workspace {
         }
         self.unchanged_on_disk(current)?;
         write_mapping(&self.root, host.id.as_str(), &document)?;
-        self.reload()
+        if self.take_in_written_host(&host.id) {
+            Ok(())
+        } else {
+            self.reload()
+        }
+    }
+
+    /// Takes in the host file `id` as it reads on disk now, just after the
+    /// app wrote it, in place of the host loaded from it, as a reload would
+    /// (the same parsing, its index entry rebuilt, a new revision). The file
+    /// is read back rather than the document written trusted, so that what
+    /// is in memory is what is on disk. Returns false, changing nothing,
+    /// where a reload is needed instead: the file does not read as a host,
+    /// or the host's name changed (its place among its folder's hosts, and
+    /// which of two names in two Unicode forms counts as the first, depend
+    /// on it).
+    fn take_in_written_host(&mut self, id: &HostId) -> bool {
+        let (folder_path, file_name) = id.split();
+        let Some(stem) = yaml_stem(file_name) else {
+            return false;
+        };
+        let Ok(document) = read_mapping(&self.root.join(id.as_str())) else {
+            return false;
+        };
+        let Ok(fresh) = host_from_document(id.clone(), stem, document) else {
+            return false;
+        };
+        let Some(&index) = self.places.hosts.get(id) else {
+            return false;
+        };
+        let Some(way) = self.places.folders.get(folder_path) else {
+            return false;
+        };
+        let Some(folder) = way.iter().try_fold(&mut self.tree, |folder, &index| {
+            folder.folders.get_mut(index)
+        }) else {
+            return false;
+        };
+        match folder.hosts.get_mut(index) {
+            Some(slot) if slot.id == *id && slot.name == fresh.name => *slot = fresh,
+            _ => return false,
+        }
+        let roles = &self.roles;
+        let indexed = self.index.replace(&self.tree, id, |role| {
+            roles::find(roles, role).map(|found| found.name.clone())
+        });
+        if !indexed {
+            // Cannot happen with the index built from this tree; read
+            // everything again rather than keep an index that disagrees.
+            return false;
+        }
+        self.revision += 1;
+        true
     }
 
     /// Fails if `host`'s file no longer holds what was loaded from it.
@@ -1662,6 +1720,25 @@ impl Workspace {
             Ok(_) => Err(changed("was changed")),
             Err(_) => Err(changed("was changed and cannot be read now")),
         }
+    }
+
+    /// Whether the files `changed` (a batch the [`WorkspaceWatcher`]
+    /// reported) hold on disk exactly what is loaded from them: each is a
+    /// loaded host's file, and reads as that host's document. Then a
+    /// [`Self::refresh`] would find nothing new, and the owner can skip
+    /// reading the whole workspace again: the batch was the app's own save
+    /// (#146). Anything else gives false, so the workspace is read again:
+    /// an empty batch (the system lost track), a folder, a file that is not
+    /// a loaded host's (new, settings, roles, ...), or one removed, changed
+    /// or unreadable. Only the files named are read.
+    pub fn agrees_with_disk(&self, changed: &[String]) -> bool {
+        !changed.is_empty()
+            && changed.iter().all(|file| {
+                self.host(&HostId::new(file.as_str())).is_some_and(|host| {
+                    read_mapping(&self.root.join(file))
+                        .is_ok_and(|document| document == host.document)
+                })
+            })
     }
 
     /// Loads the workspace again from its files, after changes made outside
