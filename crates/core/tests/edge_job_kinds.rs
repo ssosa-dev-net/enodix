@@ -135,6 +135,8 @@ async fn a_backup_cut_while_the_configuration_is_shown_keeps_nothing() {
                 if text.contains("interface Ethernet3\n") && !cut {
                     cut = true;
                     if closing {
+                        // Issued here, not in a thread that may start late (#221).
+                        ending.end_all(APP_CLOSED, Duration::ZERO);
                         let ending = ending.clone();
                         std::thread::spawn(move || ending.end_all(APP_CLOSED, APP_CLOSE_WAIT));
                     } else {
@@ -535,6 +537,8 @@ async fn cancelling_a_file_sent_to_a_device_that_stopped_answering_ends_it_at_on
                 if *done > 0 && cancelled_at.is_none() {
                     cancelled_at = Some(std::time::Instant::now());
                     if closing {
+                        // Issued here, not in a thread that may start late (#221).
+                        ending.end_all(APP_CLOSED, Duration::ZERO);
                         let ending = ending.clone();
                         closing_thread = Some(std::thread::spawn(move || {
                             ending.end_all(APP_CLOSED, APP_CLOSE_WAIT)
