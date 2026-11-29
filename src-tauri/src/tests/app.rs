@@ -169,6 +169,11 @@ impl TestApp {
         (json!(format!("{CHANNEL_PREFIX}{id}")), receiver)
     }
 
+    /// The app's data folder (where its credential agent listens).
+    pub fn data_folder(&self) -> &Path {
+        self._data.path()
+    }
+
     /// Runs `action` while the workspace is locked, as an import or a save
     /// holds it. What `action` calls must not wait for the workspace (it
     /// would never get it: the deadlock check of [`Self::invoke`] fails it).

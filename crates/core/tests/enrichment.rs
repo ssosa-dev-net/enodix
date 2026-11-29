@@ -584,6 +584,7 @@ fn options(interpreter: &Path, facts: &Path) -> JobOptions {
             interpreter: interpreter.to_path_buf(),
             cli: None,
             environment: vec![("ENODIX_TEST_FACTS".into(), facts.into())],
+            agent: None,
         }),
         ..JobOptions::default()
     }

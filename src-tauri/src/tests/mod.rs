@@ -12,6 +12,7 @@
 #[path = "../../../crates/core/tests/support/mod.rs"]
 mod support;
 
+mod agent;
 mod app;
 mod layouts;
 mod sessions;

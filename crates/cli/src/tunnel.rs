@@ -22,7 +22,7 @@ use enodix_core::known_hosts::KnownHosts;
 use enodix_core::tunnel::{self, TunnelOptions, TunnelPlan, Tunnels};
 use enodix_core::workspace::HostId;
 
-use crate::credentials::{data_folder, open_store};
+use crate::credentials::{approval_to_print, data_folder, open_store};
 use crate::{option_and_value, print, scoped_export, Failure, END_OF_OPTIONS, NAME};
 
 /// The version of the JSON line's format.
@@ -36,17 +36,18 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
     let known_hosts = KnownHosts::in_data_folder(&data_folder()?);
     // No store is opened (no master password asked) when nothing is behind
     // a jump host.
-    let plan = if behind.is_empty() {
-        TunnelPlan::default()
+    let (plan, approval) = if behind.is_empty() {
+        (TunnelPlan::default(), None)
     } else {
         let store = open_store()?;
-        tunnel::plan(
+        let plan = tunnel::plan(
             &workspace,
-            &Profiles::new(store.as_ref(), &workspace),
+            &Profiles::new(store.store(), &workspace),
             &known_hosts,
             &behind,
             &ports,
-        )
+        );
+        (plan, approval_to_print(&store))
     };
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -62,7 +63,10 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
             |event| eprintln!("{NAME}: tunnel: {event}"),
         ))
         .map_err(|error| Failure::Error(format!("cannot listen on 127.0.0.1: {error}")))?;
-    let line = serde_json::json!({ "format": FORMAT, "tunnels": tunnels.status() });
+    let mut line = serde_json::json!({ "format": FORMAT, "tunnels": tunnels.status() });
+    if let Some(approval) = approval {
+        line["approval"] = approval.as_str().into();
+    }
     print(&format!("{line}\n"))?;
 
     // Until whoever started it lets go of stdin.

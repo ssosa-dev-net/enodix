@@ -142,9 +142,24 @@ profile and secret in it, after asking. Your workspaces are not touched.
 
 Python scripts never need a password written in them. The `enodix` Python
 package asks the running app for a host's login or a named secret by name.
-The app answers for the workspace the script names, not only the open one.
-A job limits `enodix-cli` to the job's hosts, but that is a guard against
-mistakes, not a sandbox. If the app is not running, `enodix-cli` reads
+A script the app runs as a job gets only the logins of the job's hosts:
+the app gives the job a token and checks that whoever asks with it is one
+of the job's processes. Any other program (`enodix-cli` or a Nornir script
+you start in a terminal) gets nothing until you say yes: the app asks in
+its window, naming the program's file and, for your information, the
+program the system says started it. **Allow** hands the program a key that
+answers its later requests for the open workspace's logins with no
+question, until you take it back, the app closes, or 8 hours pass. A
+script that uses the `enodix` Python package keeps that key in memory while
+it runs, so it is asked once; `enodix-cli` run by hand asks each time. Any
+other program is asked again. **Refuse**, no answer within a minute, a
+hidden window or a locked vault refuse that request; the next one is asked
+again. The Credentials view lists the yeses that still hold, and **Take
+back** makes one worth nothing. The question
+protects your logins only with the vault on: with it off on Windows, any
+program of yours can read Credential Manager directly. Each request shows in a notice, and the Credentials view
+lists, under **Asked by programs**, what was asked lately, by which
+program, and whether it was given. If the app is not running, `enodix-cli` reads
 Credential Manager itself, or asks for the master password on the terminal
 when the vault is on. Nothing is written to disk. See
 [the Python guide](../../python/README.md) for how to load the inventory with
@@ -156,8 +171,9 @@ can ask for it.
 [trust.md](../trust.md) is the full story: the names of the Credential
 Manager entries, how the vault is encrypted, which files are plain text, and
 what the app does not protect against. In short: only the vault is encrypted
-by the app; anything running as you can still ask for a login while the app
-is open.
+by the app; anything running as you can still ask for the open workspace's
+logins while the app is open (and is shown doing so), and can read the
+system keychain itself.
 
 ## Limits
 
