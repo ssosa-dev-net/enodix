@@ -274,6 +274,14 @@ the `v`. Each half can be left out. Running it again is safe: PyPI skips a
 version it already has, and Komac stops if a pull request for the version
 is open.
 
+Until the package is in winget (its first version accepted, see below) the
+winget job looks for `manifests/s/ssosa-dev-net/enodix/` in
+`microsoft/winget-pkgs`, finds nothing and ends green with a notice (and the
+same text in the run's summary), without Komac. Any other answer from GitHub
+fails it. Once the first version is accepted, run Distribute again for each
+version that was missed (winget only). Nothing the user reads (README,
+`docs/guide/install.md`) may tell people to install with winget before that.
+
 PyPI refuses a wheel whose metadata it does not accept, most often a
 classifier not on <https://pypi.org/classifiers/> (`scripts/build-wheel.mjs`
 lists them). The wheel of 0.7.0 and earlier has one, so those versions are
