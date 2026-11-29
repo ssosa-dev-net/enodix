@@ -211,7 +211,10 @@ impl From<&Status> for TransferState {
             },
             Status::Finished(Outcome::Failed { error, partial }) => Self::Failed {
                 reason: error.to_string(),
-                in_place_only: matches!(error, TransferError::OnlyInPlace { .. }),
+                in_place_only: matches!(
+                    error,
+                    TransferError::OnlyInPlace { .. } | TransferError::NoRoomForCopy { .. }
+                ),
                 hint: match error {
                     TransferError::Scp(error) => error.hint().map(str::to_owned),
                     _ => None,
@@ -578,7 +581,9 @@ impl FileBrowsers {
             .map_err(|_| bad_name("a path on the device, ending in the file's name, is needed"))?
             .to_owned();
         local_name(&local)?;
-        let upload = Transfer::upload(local, remote).in_place(in_place);
+        let upload = Transfer::upload(local, remote)
+            .in_place(in_place)
+            .write_in_place(in_place);
         let mut added = self.add(id, vec![(name, upload)])?;
         Ok(added.pop().expect("one added"))
     }

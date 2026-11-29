@@ -1109,6 +1109,88 @@ async fn a_device_that_cannot_rename_overwrites_in_place_when_allowed_or_for_a_n
     assert_eq!(leftovers(&remote), 0);
 }
 
+#[tokio::test]
+async fn a_probe_file_that_cannot_be_removed_is_named_in_the_outcome() {
+    // A device that neither renames nor lets this login delete.
+    let (server, remote) = sftp_server().await;
+    server.sftp_quirks().refuse_rename();
+    server.sftp_quirks().refuse_remove();
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "image.bin", &content(300_000));
+    let transfers = engine(&server).await;
+
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/new.bin"));
+    let finished = done(outcome(watch).await);
+    let Placed::InPlaceLeaving { name } = &finished.placed else {
+        panic!("{:?}", finished.placed)
+    };
+    assert!(name.starts_with("/.new.bin.part-"), "{name}");
+    assert!(finished.placed.note().unwrap().contains(name.as_str()));
+    assert!(remote.path().join(name.trim_start_matches('/')).exists());
+
+    fs::write(remote.path().join("old.bin"), b"the old file").unwrap();
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/old.bin"));
+    let Outcome::Failed { error, partial } = outcome(watch).await else {
+        panic!("not failed")
+    };
+    assert!(
+        matches!(error, TransferError::OnlyInPlace { .. }),
+        "{error:?}"
+    );
+    let Partial::RemainsOnDevice { reason } = partial else {
+        panic!("{partial:?}")
+    };
+    assert!(reason.contains("/.old.bin.part-"), "{reason}");
+    assert_eq!(
+        fs::read(remote.path().join("old.bin")).unwrap(),
+        b"the old file"
+    );
+}
+
+#[tokio::test]
+async fn a_full_device_says_it_may_have_no_room_for_a_second_copy_and_the_old_file_stays() {
+    let (server, remote) = sftp_server().await;
+    fs::write(remote.path().join("image.bin"), b"the old image").unwrap();
+    server.sftp_quirks().full_after(100_000);
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "image.bin", &content(300_000));
+    let transfers = engine(&server).await;
+
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/image.bin"));
+    let Outcome::Failed { error, partial } = outcome(watch).await else {
+        panic!("not failed")
+    };
+    assert!(
+        matches!(error, TransferError::NoRoomForCopy { .. }),
+        "{error:?}"
+    );
+    let text = error.to_string();
+    assert!(text.contains("no room for a second copy"), "{text}");
+    assert!(text.contains("overwrite it in place"), "{text}");
+    assert_eq!(partial, Partial::RemovedFromDevice);
+    assert_eq!(
+        fs::read(remote.path().join("image.bin")).unwrap(),
+        b"the old image"
+    );
+    assert_eq!(leftovers(&remote), 0);
+
+    // The user's choice: written over the file in place, whatever the
+    // device can do, with nothing beside it.
+    let (server, remote) = sftp_server().await;
+    fs::write(remote.path().join("image.bin"), b"the old image").unwrap();
+    let transfers = engine(&server).await;
+    let (_, watch) = transfers.add(
+        HOST,
+        Transfer::upload(&path, "/image.bin").write_in_place(true),
+    );
+    assert_eq!(done(outcome(watch).await).placed, Placed::InPlace);
+    assert_eq!(
+        fs::read(remote.path().join("image.bin")).unwrap(),
+        content(300_000)
+    );
+    assert_eq!(leftovers(&remote), 0);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_replaced_file_keeps_the_permissions_it_had() {

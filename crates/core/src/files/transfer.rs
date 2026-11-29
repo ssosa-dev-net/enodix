@@ -100,6 +100,9 @@ pub struct Transfer {
     /// one's place). Without it such an upload to an existing file is
     /// refused before it sends a byte.
     pub in_place: bool,
+    /// The user chose to write over the file in place, whatever the device
+    /// can do (the answer to a device with no room for a second copy).
+    pub write_in_place: bool,
 }
 
 impl Transfer {
@@ -110,7 +113,16 @@ impl Transfer {
             local: local.into(),
             remote: remote.into(),
             in_place: false,
+            write_in_place: false,
         }
+    }
+
+    /// Writes the upload over the file in place, even on a device that
+    /// renames: a failure part-way leaves a partial file in the old one's
+    /// place.
+    pub fn write_in_place(mut self, chosen: bool) -> Self {
+        self.write_in_place = chosen;
+        self
     }
 
     /// Lets an upload overwrite in place a file on a device that cannot
@@ -128,6 +140,7 @@ impl Transfer {
             local: local.into(),
             remote: remote.into(),
             in_place: false,
+            write_in_place: false,
         }
     }
 }
@@ -182,6 +195,9 @@ pub enum Placed {
     /// devices cannot either. A failure may leave a partial file where the
     /// old one was.
     InPlace,
+    /// As `InPlace`, and the rename probe's empty file could not be
+    /// removed: it is kept under this name.
+    InPlaceLeaving { name: String },
     /// It is in place, but the old file could not be deleted afterwards:
     /// it is kept under this name.
     OldKept { name: String },
@@ -196,6 +212,9 @@ impl Placed {
                 "this device cannot rename files: the file was written to its own name, so a failure would have left a partial file in the old one's place"
                     .into(),
             ),
+            Self::InPlaceLeaving { name } => Some(format!(
+                "this device cannot rename files: the file was written to its own name, so a failure would have left a partial file in the old one's place; an empty file {name} left by the check for that could not be removed"
+            )),
             Self::OldKept { name } => Some(format!(
                 "the new file is in place, but the old one could not be deleted: it is kept as {name}"
             )),
@@ -283,6 +302,11 @@ pub enum TransferError {
     /// ([`Transfer::in_place`]). Nothing was sent or changed.
     #[error("this device cannot rename files, so {path} could only be overwritten in place: a failure part-way would leave a partial file in the old one's place. Nothing was sent and the old file is as it was")]
     OnlyInPlace { path: String },
+    /// The copy beside the old file could not be written, with a file at
+    /// the name: the device may have no room for a second copy. The old
+    /// file is untouched.
+    #[error("{reason}. The old file {path} is untouched. If the device has no room for a second copy, delete the old file first, or overwrite it in place")]
+    NoRoomForCopy { path: String, reason: String },
     /// Connecting for an SCP transfer failed.
     #[error("could not connect for the transfer: {0}")]
     Connect(String),
@@ -751,7 +775,15 @@ async fn run(
     let remote = transfer.remote.as_str();
     match (&link.inner, transfer.direction) {
         (LinkInner::Sftp { sftp, .. }, Direction::Upload) => {
-            sftp_upload(sftp, local, remote, transfer.in_place, &progress, cancel).await
+            sftp_upload(
+                sftp,
+                local,
+                remote,
+                (transfer.in_place, transfer.write_in_place),
+                &progress,
+                cancel,
+            )
+            .await
         }
         (LinkInner::Sftp { sftp, .. }, Direction::Download) => {
             sftp_download(sftp, remote, local, &progress, cancel).await
@@ -885,9 +917,16 @@ async fn remove_remote(sftp: &Sftp, remote: &str) -> Partial {
     match while_connected(sftp, removing).await {
         Ok(()) => Partial::RemovedFromDevice,
         Err(TransferError::Device(FileError::NotFound { .. })) => Partial::Nothing,
-        Err(error) => Partial::RemainsOnDevice {
-            reason: format!("{error}; it is {remote}"),
-        },
+        Err(error) => {
+            let text = error.to_string();
+            Partial::RemainsOnDevice {
+                reason: if text.contains(remote) {
+                    text
+                } else {
+                    format!("{text}; it is {remote}")
+                },
+            }
+        }
     }
 }
 
@@ -953,26 +992,32 @@ async fn free_remote_temp(sftp: &Sftp, remote: &str) -> String {
 
 /// Whether the device renames files: an empty file is made at `first` and
 /// renamed to `temp`, which is where the upload then goes. Asked before a
-/// byte of it is sent. `Ok(false)` when the device refused the rename (and
-/// `first` is removed); a lost connection or a stall is an error.
-async fn device_renames(sftp: &Sftp, first: &str, temp: &str) -> Result<bool, TransferError> {
+/// byte of it is sent. `Ok(false)` when the device refused the rename; the
+/// name of the empty file is given when it could not be removed (and a
+/// lost connection or a stall is an error).
+async fn device_renames(
+    sftp: &Sftp,
+    first: &str,
+    temp: &str,
+) -> Result<(bool, Option<String>), Box<(TransferError, Partial)>> {
     if sftp.renames_known() {
-        return Ok(true);
+        return Ok((true, None));
     }
-    device_step(sftp, async { sftp.create(first).await?.finish().await }).await?;
+    let left = |partial: Partial| match partial {
+        Partial::RemainsOnDevice { .. } => Some(first.to_owned()),
+        _ => None,
+    };
+    if let Err(error) = device_step(sftp, async { sftp.create(first).await?.finish().await }).await
+    {
+        return Err(Box::new((error, remove_remote(sftp, first).await)));
+    }
     match device_step(sftp, sftp.rename(first, temp)).await {
         Ok(()) => {
             sftp.note_renames();
-            Ok(true)
+            Ok((true, None))
         }
-        Err(TransferError::Device(_)) => {
-            let _ = remove_remote(sftp, first).await;
-            Ok(false)
-        }
-        Err(error) => {
-            let _ = remove_remote(sftp, first).await;
-            Err(error)
-        }
+        Err(TransferError::Device(_)) => Ok((false, left(remove_remote(sftp, first).await))),
+        Err(error) => Err(Box::new((error, remove_remote(sftp, first).await))),
     }
 }
 
@@ -1041,11 +1086,32 @@ async fn device_step<T>(
     .await
 }
 
+/// What a stop before the first byte leaves: the file the probe made at
+/// the temporary name (nothing, in place).
+async fn before_bytes(sftp: &Sftp, in_place: bool, temp: &str) -> Partial {
+    if in_place {
+        Partial::Nothing
+    } else {
+        remove_remote(sftp, temp).await
+    }
+}
+
+/// What the device keeps when the rename probe's empty file could not be
+/// removed.
+fn left_partial(name: Option<String>) -> Partial {
+    match name {
+        Some(name) => Partial::RemainsOnDevice {
+            reason: format!("the empty file {name}, made to check that the device renames, could not be removed"),
+        },
+        None => Partial::Nothing,
+    }
+}
+
 async fn sftp_upload(
     sftp: &Sftp,
     local: &Path,
     remote: &str,
-    allow_in_place: bool,
+    (allow_in_place, always_in_place): (bool, bool),
     progress: &Progress<'_>,
     cancel: watch::Receiver<bool>,
 ) -> Outcome {
@@ -1071,33 +1137,64 @@ async fn sftp_upload(
         Err(error) => return failed(error),
     };
     let mut in_place = false;
-    let first = free_remote_temp(sftp, remote).await;
-    match device_renames(sftp, &first, &temp).await {
-        Ok(true) => {}
-        Ok(false) if old_mode.is_some() && !allow_in_place => {
-            return failed(TransferError::OnlyInPlace {
-                path: remote.to_owned(),
-            })
+    let mut probe_left: Option<String> = None;
+    if always_in_place && old_mode.is_some() {
+        in_place = true;
+        temp = remote.to_owned();
+    } else {
+        // The copy needs room beside the old file: asked where the device
+        // can tell.
+        if let (Some(_), Some(size)) = (&old_mode, total) {
+            let folder = match remote.rfind('/') {
+                Some(0) => "/",
+                Some(at) => &remote[..at],
+                None => ".",
+            };
+            if let Ok(Some(free)) = device_step(sftp, sftp.free_bytes(folder)).await {
+                if free < size {
+                    return failed(TransferError::NoRoomForCopy {
+                        path: remote.to_owned(),
+                        reason: format!(
+                            "the device has {free} bytes free beside {remote} and the file is {size} bytes"
+                        ),
+                    });
+                }
+            }
         }
-        Ok(false) => {
-            in_place = true;
-            temp = remote.to_owned();
-        }
-        Err(error) => {
-            return Outcome::Failed {
-                error,
-                partial: Partial::Nothing,
+        let first = free_remote_temp(sftp, remote).await;
+        match device_renames(sftp, &first, &temp).await {
+            Ok((true, _)) => {}
+            Ok((false, left)) if old_mode.is_some() && !allow_in_place => {
+                return Outcome::Failed {
+                    error: TransferError::OnlyInPlace {
+                        path: remote.to_owned(),
+                    },
+                    partial: left_partial(left),
+                }
+            }
+            Ok((false, left)) => {
+                in_place = true;
+                temp = remote.to_owned();
+                probe_left = left;
+            }
+            Err(failure) => {
+                let (error, partial) = *failure;
+                return Outcome::Failed { error, partial };
             }
         }
     }
     let writer = tokio::select! {
         biased;
-        () = cancelled(cancel.clone()) => return Outcome::Cancelled { partial: Partial::Nothing },
+        () = cancelled(cancel.clone()) => {
+            return Outcome::Cancelled { partial: before_bytes(sftp, in_place, &temp).await };
+        }
         created = while_connected(sftp, within(limit, async {
             sftp.create(&temp).await.map_err(|error| device_error(sftp, error))
         })) => match created {
             Ok(writer) => writer,
-            Err(error) => return failed(error),
+            Err(error) => {
+                return Outcome::Failed { error, partial: before_bytes(sftp, in_place, &temp).await };
+            }
         },
     };
     let mut hasher = Hasher::new();
@@ -1141,10 +1238,21 @@ async fn sftp_upload(
     let sent = match copied {
         None => return cancelled_upload(sftp, &temp).await,
         Some(Err(error)) => {
+            // A write that fails on the copy beside a file that is there:
+            // the device may have no room for the second copy.
+            let error = match error {
+                TransferError::Device(_) if old_mode.is_some() && !in_place => {
+                    TransferError::NoRoomForCopy {
+                        path: remote.to_owned(),
+                        reason: error.to_string(),
+                    }
+                }
+                other => other,
+            };
             return Outcome::Failed {
                 error,
                 partial: remove_remote(sftp, &temp).await,
-            }
+            };
         }
         Some(Ok(sent)) => sent,
     };
@@ -1177,7 +1285,10 @@ async fn sftp_upload(
             // Not cancellable from here: the file is whole. It keeps the
             // permissions of the file it replaces (not its owner).
             let placed = if in_place {
-                Ok(Placed::InPlace)
+                Ok(match probe_left {
+                    Some(name) => Placed::InPlaceLeaving { name },
+                    None => Placed::InPlace,
+                })
             } else {
                 if let Some(Some(mode)) = old_mode {
                     let _ = device_step(sftp, sftp.set_mode(&temp, mode)).await;

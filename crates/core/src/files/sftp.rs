@@ -426,6 +426,16 @@ impl Sftp {
         Ok(metadata.permissions.map(|mode| mode & 0o7777))
     }
 
+    /// The bytes free to this login in the file system of `path`, where the
+    /// device says (the OpenSSH statvfs extension).
+    pub(crate) async fn free_bytes(&self, path: &str) -> Result<Option<u64>, FileError> {
+        let shared = &self.shared;
+        let info = shared.session.fs_info(path).await.map_err(|error| {
+            shared.failed(error, path, || format!("ask the free space of {path}"))
+        })?;
+        Ok(info.map(|info| info.blocks_avail.saturating_mul(info.fragment_size)))
+    }
+
     /// Sets the permission bits of `path`.
     pub(crate) async fn set_mode(&self, path: &str, mode: u32) -> Result<(), FileError> {
         let shared = &self.shared;

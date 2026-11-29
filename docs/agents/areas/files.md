@@ -405,7 +405,14 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
     `files_send_in_place` / `Browser::send_in_place`; a file job passes its
     `overwrite` box). The target's permissions are read first and set on the
     temporary file (`Sftp::mode` / `set_mode`); downloads copy the old
-    file's mode on Unix. Not kept: the owner, a link at the target (it is
+    file's mode on Unix. The copy's room is checked with `Sftp::free_bytes` (statvfs, where
+    offered; not covered by a test: the test server has no statvfs) and a
+    refused write beside an existing file becomes
+    `TransferError::NoRoomForCopy` (browser `in_place_only` true: the
+    button then sends with `Transfer::write_in_place`, which skips the
+    temporary file). The probe's empty file is removed on every path; one
+    that cannot be removed is named (`Placed::InPlaceLeaving`, or the
+    `Partial` of the refusal). Not kept: the owner, a link at the target (it is
     replaced). Not built: `posix-rename@openssh.com` (russh-sftp hides the
     raw session, and the aside sequence closes the window without it); no
     cleanup of a temp file a lost connection left (it is named in the

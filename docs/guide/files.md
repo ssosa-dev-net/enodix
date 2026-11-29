@@ -168,10 +168,14 @@ direction, name, progress and speed.
   file needs no choice: nothing is there to lose. Over SCP, which cannot
   rename either, an upload always writes to the file's own name, and says
   so; a download over SCP uses a `.part` file like the others.
-- The hidden copy needs room beside the old file. A device with space for
-  only one copy of an image (common on network devices) fails the upload
-  with "could not write": the old file is untouched. Delete the old file
-  first if you want it replaced, or free some space.
+- The hidden copy needs room beside the old file. Where the device says how
+  much is free (OpenSSH's servers do), the upload is refused before a byte
+  is sent if the file would not fit twice; otherwise it fails when the
+  device refuses a write. Either way the transfer says the old file is
+  untouched and that the device may have no room for a second copy, and the
+  Files tab offers **Overwrite in place** (which writes over the old file,
+  with the risk that a failure leaves a partial file there). Or delete the
+  old file first, or free some space.
 - A hidden `.part-<digits>` file left by a lost connection stays on the
   device; the transfer names it. Delete it by hand.
 - A cancelled or failed SFTP upload removes its partial file and says so;
