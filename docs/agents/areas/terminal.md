@@ -388,8 +388,10 @@ cancel]`; hiding or closing its tab drops it, and shortcuts stay on
   confirmation rule; runs over SSH device-mode, telnet login as steps,
   serial with the test as the device: prompt waits, answers, stops, the
   echo, own pattern, timeout, user stop, input stop, session end). Not
-  covered: the smoke test (no step for it yet), the shell commands and the
-  interface (svelte-check only). Known limits: no paging handling (a
+  covered: the shell commands and the interface's own tests (the smoke test's
+  `snippetSteps` drives it, #73: the question with the core's preview and
+  Cancel, Run to the bar's "Done", Stop, typing, a snippet changed after the
+  preview refused). Known limits: no paging handling (a
   `--More--` waits to the timeout), no editing of steps in the app, no
   loops or conditions.
 - A paste stops a run whole (`StepRuns::user_input_of(targets, origin,
