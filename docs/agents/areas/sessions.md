@@ -618,8 +618,13 @@ parameters }`, `serial_ports`, `session_break`, `Opened.transport`.
   a sentence naming what a port looks like, `fits_any(name)`). Windows: a
   bare device name with no `\`, `/`, `:`, wildcard, blank or control
   character and not all dots (`COM3`, `CNCA0`), optionally after `\\.\`.
-  Unix: `/dev/tty*`, `/dev/cu*`, `/dev/pts/<x>`, `/dev/serial/<x>`, no
-  `..` component. `SystemSerialPorts::open` checks this system's rule
+  Unix: `/dev/tty<name>`, `/dev/cu<name>`, `/dev/pts/<digits>`, `/dev/serial/<x>`,
+  no `..` component; since #202 not `/dev/tty` or `/dev/cu` alone, not
+  `/dev/tty` followed only by digits (the Linux virtual consoles, any number),
+  not `/dev/pts/ptmx` (opens a pty master), nothing below a device
+  (`/dev/tty/x`, `/dev/pts/3/x`; `/dev/serial/` keeps its folders). Both rules
+  and `fits_any` refuse a name over `MAX_PORT_NAME_LEN` (256 bytes) with its
+  own sentence (no mention of COM3). `SystemSerialPorts::open` checks this system's rule
   after the parameters (InvalidInput, so the mark parity test keeps its
   reason) and before the driver; on Unix it opens with `open_native` and
   refuses a descriptor that is not `isatty` (`must_be_a_terminal`, unit

@@ -135,7 +135,7 @@ Without a `serial.port` anywhere, a serial connection asks which port to open. T
 `serial.port` must be a port's name, and nothing else is opened:
 
 - On Windows, a device name such as `COM3`, `COM10` or a com0com pair's `CNCA0`, or that name after `\\.\` (`\\.\COM10`). A network path (`\\server\share`), a drive path or a name with a `:` is refused.
-- On Linux and macOS, a device under `/dev/tty*`, `/dev/cu*`, `/dev/pts/` or `/dev/serial/` (`/dev/ttyUSB0`, `/dev/cu.usbserial-A10K`, `/dev/serial/by-id/...`), with no `..` in the path. Once open it must be a terminal device, or it is closed again and the session refused.
+- On Linux and macOS, a device under `/dev/tty*`, `/dev/cu*`, `/dev/pts/` or `/dev/serial/` (`/dev/ttyUSB0`, `/dev/cu.usbserial-A10K`, `/dev/serial/by-id/...`), with no `..` in the path and at most 256 bytes. `/dev/tty` (the terminal the app was started from), a virtual console such as `/dev/tty1` and `/dev/pts/ptmx` are terminals but not serial ports, and are refused. Once open it must be a terminal device, or it is closed again and the session refused.
 
 A workspace file may hold either form, as one workspace can serve Windows and Linux computers; each is refused when opened on the other system. Anything else is reported as a problem of the file. The check is on the name only: a port whose adapter is unplugged is still a valid setting.
 
