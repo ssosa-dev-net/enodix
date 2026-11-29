@@ -3,7 +3,7 @@
 // back; a tab not shown that printed something or rang is marked; a pane
 // with several tabs lists them all.
 
-import { flushSync, mount, unmount } from "svelte";
+import { flushSync, mount, tick, unmount } from "svelte";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import PaneView, { type PaneHandlers, type TabInfo } from "./PaneView.svelte";
 import type { LayoutNode } from "./layout";
@@ -132,7 +132,7 @@ describe("renaming a tab", () => {
     expect(calls.rename).toHaveBeenCalledWith(1, null);
   });
 
-  test("an empty name is sent as empty: the default comes back", () => {
+  test("an empty name is sent as empty: the default comes back", async () => {
     const { calls } = show(
       pane([1]),
       { 1: info("edge-1", { renamed: true }) },
@@ -141,6 +141,9 @@ describe("renaming a tab", () => {
     const field =
       document.querySelector<HTMLInputElement>("[data-tab-rename]")!;
     expect(field.value).toBe("edge-1");
+    // The whole name is selected, so that typing (or Backspace) replaces it.
+    await tick();
+    expect([field.selectionStart, field.selectionEnd]).toEqual([0, 6]);
     field.value = "";
     field.dispatchEvent(new Event("input", { bubbles: true }));
     field.dispatchEvent(

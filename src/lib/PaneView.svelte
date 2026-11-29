@@ -78,7 +78,7 @@
 </script>
 
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import PaneView from "./PaneView.svelte";
   import { edgePane, panesOf } from "./layout";
   import SplitDivider from "./SplitDivider.svelte";
@@ -346,7 +346,8 @@
   function focusName(element: HTMLInputElement) {
     renameEnded = false;
     element.focus();
-    element.select();
+    // After the field has taken its text: setting a value drops a selection.
+    void tick().then(() => element.select());
   }
 
   function endRename(tab: TabId, name: string | null) {
