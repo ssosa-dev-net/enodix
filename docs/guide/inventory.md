@@ -410,7 +410,7 @@ As with CSV, you see a preview first, and existing hosts are replaced only if yo
 
 As with the other imports, you see a preview first, and existing hosts are replaced only if you tick them.
 
-Every import finishes with a report of what was created, replaced, skipped and what failed.
+Every import finishes with a report of what was created, replaced, skipped and what failed. A host whose file was changed or removed in another program after the preview is not replaced: it is listed as failed, and your edit stays.
 
 ## Limits
 
