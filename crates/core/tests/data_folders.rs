@@ -1491,6 +1491,10 @@ fn a_marker_naming_no_former_folder_moves_nothing() {
     let kinds: Vec<_> = taken.notices.iter().map(|n| (n.what, n.kind)).collect();
     assert_eq!(kinds, [(FOLDERS, NoticeKind::NotMoved)]);
     assert!(taken.notices[0].message.contains("elsewhere"));
+    // It names where the data may be: here the former folders.
+    assert!(taken.notices[0]
+        .message
+        .contains(&names.former.settings.display().to_string()));
     drop(taken);
     assert_eq!(names.trees(), before);
 }
@@ -2133,6 +2137,26 @@ fn a_cache_left_under_the_former_name_after_the_commit_is_deleted() {
     let cache = names.former.local.join(WEBVIEW_FOLDER).join("Default");
     fs::create_dir_all(&cache).unwrap();
     fs::write(cache.join("Cache"), "made again").unwrap();
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current);
+    assert!(taken.notices.is_empty(), "{:?}", taken.notices);
+    drop(taken);
+    names.check_moved(&expected);
+}
+
+/// A marker that names the former folder with its letters in another case
+/// (a profile folder renamed only in case, Windows) is that folder's: the
+/// move goes on and finishes.
+#[cfg(windows)]
+#[test]
+fn a_marker_naming_the_folder_in_other_letters_goes_on() {
+    let names = Names::new().with_former_data();
+    let expected = expected_after(&names);
+    names.cut_at("moved settings known_hosts");
+    let marker = names.current.local.join(MARKER);
+    let text = fs::read_to_string(&marker).unwrap();
+    let (phase, folder) = text.split_once('\n').unwrap();
+    fs::write(&marker, format!("{phase}\n{}", folder.to_uppercase())).unwrap();
     let taken = names.take_over();
     assert_eq!(taken.in_use, NameInUse::Current);
     assert!(taken.notices.is_empty(), "{:?}", taken.notices);

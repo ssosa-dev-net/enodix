@@ -294,8 +294,19 @@ pub fn take_over(options: Takeover<'_>) -> TakenOver {
                 message: format!(
                     "{} says a move of the data is under way ({named:?}), but not in words this \
                      version of the app wrote; nothing was moved or deleted, and the app uses \
-                     the data where it is",
-                    marker.display()
+                     {}. If a move was cut short, part of the data may be in the other places \
+                     it is kept: {}. Close the app and look in each before you remove anything",
+                    marker.display(),
+                    match in_use {
+                        NameInUse::Current => shown(&current),
+                        NameInUse::Former(index) => shown(&former_folders[index]),
+                    },
+                    std::iter::once(&current)
+                        .chain(&former_folders)
+                        .filter(|folders| folders.holds_data())
+                        .map(shown)
+                        .collect::<Vec<_>>()
+                        .join("; ")
                 ),
             });
             return held_if_former(in_use, false, notices, moving);
@@ -1112,10 +1123,20 @@ fn marked(marker: &Path, formers: &[NameFolders]) -> Marked {
     };
     formers
         .iter()
-        .position(|former| marker_folder(former) == named)
+        .position(|former| same_folder(&marker_folder(former), named))
         .map_or(Marked::Unknown(text.clone()), |index| {
             Marked::At(phase, index)
         })
+}
+
+/// Whether the marker's folder is this one: on Windows whatever the case of
+/// its letters (a profile folder renamed only in case is the same folder).
+fn same_folder(written: &str, named: &str) -> bool {
+    if cfg!(windows) {
+        written.to_lowercase() == named.to_lowercase()
+    } else {
+        written == named
+    }
 }
 
 /// How the marker names a former name: its local folder.
