@@ -759,6 +759,12 @@
     refocus: () => requestKeys(),
     split: (pane, direction) => void edit({ kind: "split", pane, direction }),
     closePane: (pane) => void edit({ kind: "closePane", pane }),
+    divider: (pane, direction, ratio) =>
+      void edit(
+        { kind: "setDivider", pane, direction, ratio },
+        undefined,
+        false,
+      ),
     joinPane,
     menu: (tab, x, y) => {
       const actions = sessions[tab] ? (terminals[tab]?.actions() ?? []) : [];
@@ -1713,9 +1719,12 @@
     }
     if (expansion.kind === "steps") {
       // Run on this session alone, the device waited for (#23).
-      const refused =
-        (await terminals[tab]?.runSteps(name, answers)) ??
-        "the session is no longer connected";
+      // A run that started gives null: only a missing pane is a refusal
+      // (`??` took the null for one, and every run said it could not start).
+      const terminal = terminals[tab];
+      const refused = terminal
+        ? await terminal.runSteps(name, answers)
+        : "the session is no longer connected";
       if (refused) inventory.editError = `Cannot run ${name}: ${refused}.`;
       return;
     }

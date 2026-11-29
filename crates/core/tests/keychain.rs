@@ -488,14 +488,16 @@ fn a_test_entry_is_named_after_its_prefix_and_nothing_else_is_one() {
         prefix_of("enodix-test-0a1bx:ws:core"),
         Some("enodix-test-0a1bx")
     );
-    for other in [
-        "dev.enodix.app:ws:core",
-        "dev.enodix.app.secret:ws:token",
+    let app_names = enodix_core::data_folders::FORMER_IDENTIFIERS
+        .iter()
+        .flat_map(|name| [format!("{name}:ws:core"), format!("{name}.secret:ws:token")])
+        .collect::<Vec<_>>();
+    for other in app_names.iter().map(String::as_str).chain([
         "ENODIX-TEST-0a1b:ws:core",
         "enodix-test-:ws:core",
         "enodix-test-no-colon",
         "x-enodix-test-0a1b:ws:core",
-    ] {
+    ]) {
         assert_eq!(prefix_of(other), None, "{other}");
     }
 }
@@ -741,4 +743,212 @@ fn several_processes_using_the_keychain_at_once_each_read_back_what_they_wrote_u
         "{} problems: {problems:#?}",
         problems.len()
     );
+}
+
+// The app's identifier renamed (#185): the entries under the former name
+// move to the current one. Both names are test prefixes, the former one
+// the current one with `.app` after it, as the app's are.
+
+/// The current name's folders, in a temporary folder (the app's current
+/// identifier is the shell's; the core never needs to know it).
+const CURRENT_NAME: &str = "enodix-current";
+
+/// A test keychain under a fresh prefix, and one under the same prefix
+/// with `.app` after it (as the app's former name is its current one with
+/// `.app`).
+fn renamed_keychains() -> (TestKeychain, TestKeychain) {
+    let current = TestKeychain::new();
+    let former = TestKeychain::with_prefix(format!("{}.app", current.prefix));
+    (former, current)
+}
+
+fn put_logins(store: &KeychainStore) {
+    store
+        .put(SCOPE_A, &password_profile("Core", "pw-a"))
+        .unwrap();
+    store
+        .put(SCOPE_B, &password_profile("edge", "pw-b"))
+        .unwrap();
+    store
+        .put_secret(SCOPE_A, "NetBox-Token", &SecretValue::new("t0ken"))
+        .unwrap();
+}
+
+fn logins_of(store: &KeychainStore) -> StoreContents {
+    let mut contents = store.contents().unwrap();
+    contents
+        .profiles
+        .sort_by(|a, b| (&a.scope, &a.profile.name).cmp(&(&b.scope, &b.profile.name)));
+    contents
+}
+
+#[test]
+fn a_former_prefix_and_the_current_one_never_share_an_entry() {
+    let (former, current) = renamed_keychains();
+    put_logins(&former.store);
+    assert_eq!(
+        current.store.count_all().unwrap(),
+        RemovedEntries::default()
+    );
+    assert!(current.store.list(SCOPE_A).unwrap().is_empty());
+    current
+        .store
+        .put(SCOPE_A, &password_profile("core", "new"))
+        .unwrap();
+    assert_eq!(
+        former.store.count_all().unwrap(),
+        RemovedEntries {
+            profiles: 2,
+            secrets: 1
+        }
+    );
+}
+
+/// Each entry is written under the current name and read back; the former
+/// ones stay until the copies are there, then go; nothing is changed on
+/// the way (the profile, its user name, the secret, the name as written).
+#[test]
+fn the_entries_are_copied_read_back_then_removed_under_the_former_name() {
+    let (former, current) = renamed_keychains();
+    put_logins(&former.store);
+    let before = logins_of(&former.store);
+
+    let copied = current.store.copy_entries_from(&former.store).unwrap();
+    assert_eq!(copied.copied, 3);
+    assert!(copied.kept.is_empty() && copied.unreadable.is_empty());
+    assert_eq!(logins_of(&current.store), before);
+    assert_eq!(logins_of(&former.store), before);
+    assert_eq!(
+        current.store.get_secret(SCOPE_A, "netbox-token").unwrap(),
+        Some(SecretValue::new("t0ken"))
+    );
+    assert_eq!(
+        current.store.secret_names(SCOPE_A).unwrap(),
+        ["NetBox-Token"]
+    );
+
+    // Again (a move cut short): nothing more is written.
+    let again = current.store.copy_entries_from(&former.store).unwrap();
+    assert_eq!((again.copied, again.already), (0, 3));
+
+    assert_eq!(current.store.remove_copied_from(&former.store).unwrap(), 3);
+    assert_eq!(former.store.count_all().unwrap(), RemovedEntries::default());
+    assert_eq!(logins_of(&current.store), before);
+}
+
+/// An entry under the current name that holds something else is kept, and
+/// the former one is neither copied over it nor removed.
+#[test]
+fn an_entry_already_under_the_current_name_is_kept() {
+    let (former, current) = renamed_keychains();
+    put_logins(&former.store);
+    current
+        .store
+        .put(SCOPE_A, &password_profile("core", "newer"))
+        .unwrap();
+    let copied = current.store.copy_entries_from(&former.store).unwrap();
+    assert_eq!(copied.copied, 2);
+    assert_eq!(copied.kept.len(), 1, "{:?}", copied.kept);
+    assert_eq!(current.store.remove_copied_from(&former.store).unwrap(), 2);
+    assert_eq!(
+        current.store.get(SCOPE_A, "core").unwrap(),
+        Some(password_profile("core", "newer"))
+    );
+    assert_eq!(
+        former.store.get(SCOPE_A, "core").unwrap(),
+        Some(password_profile("Core", "pw-a"))
+    );
+}
+
+/// A move given up removes the copies it made, and only those: the former
+/// entries stay as they were, an entry of the current name's own stays.
+#[test]
+fn a_move_given_up_removes_only_its_copies() {
+    let (former, current) = renamed_keychains();
+    put_logins(&former.store);
+    let before = logins_of(&former.store);
+    current.store.copy_entries_from(&former.store).unwrap();
+    current
+        .store
+        .put(SCOPE_B, &password_profile("other", "own"))
+        .unwrap();
+    assert_eq!(current.store.remove_copies_of(&former.store).unwrap(), 3);
+    assert_eq!(logins_of(&former.store), before);
+    assert_eq!(
+        current.store.count_all().unwrap(),
+        RemovedEntries {
+            profiles: 1,
+            secrets: 0
+        }
+    );
+}
+
+/// At the app's start, the move of the name takes the saved logins along
+/// with the folders: after it, every login is under the current name only.
+#[test]
+fn the_move_of_the_name_takes_the_saved_logins_along() {
+    use enodix_core::data_folders::{
+        take_over, Former, NameFolders, NameInUse, Takeover, FORMER_IDENTIFIERS,
+    };
+    let (former, current) = renamed_keychains();
+    put_logins(&former.store);
+    let before = logins_of(&former.store);
+    let temp = tempfile::TempDir::new().unwrap();
+    let (roaming, local) = (temp.path().join("Roaming"), temp.path().join("Local"));
+    let names = |identifier| NameFolders::named(&roaming, &local, identifier);
+    std::fs::create_dir_all(names(FORMER_IDENTIFIERS[0]).settings).unwrap();
+    std::fs::write(
+        names(FORMER_IDENTIFIERS[0]).settings.join("known_hosts"),
+        "k\n",
+    )
+    .unwrap();
+
+    let taken = take_over(Takeover {
+        formers: vec![Former {
+            folders: names(FORMER_IDENTIFIERS[0]),
+            keychain: Some(former.store.clone()),
+        }],
+        current: names(CURRENT_NAME),
+        keychain: Some(current.store.clone()),
+        product: "enodix",
+        version: "0.9.0",
+        watch: &mut |_| {},
+    });
+    assert_eq!(taken.in_use, NameInUse::Current);
+    assert!(taken.notices.is_empty(), "{:?}", taken.notices);
+    assert_eq!(logins_of(&current.store), before);
+    assert_eq!(former.store.count_all().unwrap(), RemovedEntries::default());
+    assert_eq!(
+        std::fs::read_to_string(names(CURRENT_NAME).settings.join("known_hosts")).unwrap(),
+        "k\n"
+    );
+}
+
+/// Saved logins alone (no folder: a user who never changed a setting)
+/// move too.
+#[test]
+fn saved_logins_alone_move_too() {
+    use enodix_core::data_folders::{
+        take_over, Former, NameFolders, NameInUse, Takeover, FORMER_IDENTIFIERS,
+    };
+    let (former, current) = renamed_keychains();
+    put_logins(&former.store);
+    let before = logins_of(&former.store);
+    let temp = tempfile::TempDir::new().unwrap();
+    let names = |identifier| NameFolders::named(temp.path(), temp.path(), identifier);
+    let taken = take_over(Takeover {
+        formers: vec![Former {
+            folders: names(FORMER_IDENTIFIERS[0]),
+            keychain: Some(former.store.clone()),
+        }],
+        current: names(CURRENT_NAME),
+        keychain: Some(current.store.clone()),
+        product: "enodix",
+        version: "0.9.0",
+        watch: &mut |_| {},
+    });
+    assert_eq!(taken.in_use, NameInUse::Current);
+    assert!(taken.notices.is_empty(), "{:?}", taken.notices);
+    assert_eq!(logins_of(&current.store), before);
+    assert_eq!(former.store.count_all().unwrap(), RemovedEntries::default());
 }

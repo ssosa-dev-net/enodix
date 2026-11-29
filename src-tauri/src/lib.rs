@@ -1701,6 +1701,13 @@ struct Configs(ConfigStore, LoginBackupGate);
 /// (#128); holds the running copy's lock on the data folders.
 struct DataMove(data_folders::Settled);
 
+/// The folder named `name` beside `folder` (in the same parent).
+fn beside(folder: &Path, name: &str) -> PathBuf {
+    folder
+        .parent()
+        .map_or_else(|| PathBuf::from(name), |parent| parent.join(name))
+}
+
 /// What the start found about where the data is that the user should be
 /// told (a move that failed or waits, data in both folders); empty when
 /// nothing.
@@ -3039,6 +3046,13 @@ enum LayoutEdit {
     ClosePane {
         pane: PaneId,
     },
+    /// Moves the divider on the `direction` edge of the pane's branch (#103);
+    /// no `ratio` evens the two parts beside it.
+    SetDivider {
+        pane: PaneId,
+        direction: Split,
+        ratio: Option<f64>,
+    },
     /// `confirmed`: the user answered the join question (#123); a
     /// production session joins only then.
     JoinGroup {
@@ -3190,6 +3204,11 @@ fn apply_layout_edit(
         }
         LayoutEdit::Split { pane, direction } => Some(layout.split(pane, direction)?.0),
         LayoutEdit::ClosePane { pane } => layout.close_pane(pane).map(|()| None)?,
+        LayoutEdit::SetDivider {
+            pane,
+            direction,
+            ratio,
+        } => layout.set_divider(pane, direction, ratio).map(|_| None)?,
         LayoutEdit::JoinGroup { .. }
         | LayoutEdit::JoinPane { .. }
         | LayoutEdit::LeaveGroup { .. }
@@ -4011,28 +4030,91 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
     } = start;
     builder
         .setup(move |app| {
-            let (data_folder, local_folder, log_folder) = match data_folder {
-                Some(folder) => {
-                    let logs = folder.join("logs");
-                    (folder.clone(), folder, logs)
-                }
-                // Logs, config backups, job results and the Python
-                // environment stay on this computer (#128): on Windows
-                // the local app data, not the roaming one. Elsewhere
-                // the app has one data folder.
-                None => (
-                    app.path().app_data_dir()?,
-                    if cfg!(windows) {
-                        app.path().app_local_data_dir()?
-                    } else {
-                        app.path().app_data_dir()?
-                    },
-                    app.path().app_log_dir()?,
-                ),
-            };
+            // The app's identifier, defined once (`tauri.conf.json`): its
+            // data folders and its keychain entries are named after it.
+            let identifier = app.config().identifier.clone();
+            let keychain_wanted = credential_store.is_none() && KeychainStore::is_supported();
+            let (data_folder, local_folder, log_folder, keychain_prefix, renamed) =
+                match data_folder {
+                    Some(folder) => {
+                        let logs = folder.join("logs");
+                        (folder.clone(), folder, logs, identifier, None)
+                    }
+                    // Logs, config backups, job results and the Python
+                    // environment stay on this computer (#128): on Windows
+                    // the local app data, not the roaming one. Elsewhere
+                    // the app has one data folder.
+                    None => {
+                        let settings = app.path().app_data_dir()?;
+                        let current = data_folders::NameFolders {
+                            local: if cfg!(windows) {
+                                app.path().app_local_data_dir()?
+                            } else {
+                                settings.clone()
+                            },
+                            settings,
+                        };
+                        let formers: Vec<data_folders::NameFolders> =
+                            data_folders::FORMER_IDENTIFIERS
+                                .iter()
+                                .map(|name| data_folders::NameFolders {
+                                    settings: beside(&current.settings, name),
+                                    local: beside(&current.local, name),
+                                })
+                                .collect();
+                        // Before anything reads it, and before the window
+                        // (WebView2's folder is in the local one): what is
+                        // under a former identifier moves (#185).
+                        let product = app.package_info().name.clone();
+                        let version = app.package_info().version.to_string();
+                        let taken = data_folders::take_over(data_folders::Takeover {
+                            formers: formers
+                                .iter()
+                                .zip(data_folders::FORMER_IDENTIFIERS)
+                                .map(|(folders, name)| data_folders::Former {
+                                    folders: folders.clone(),
+                                    keychain: keychain_wanted.then(|| KeychainStore::new(*name)),
+                                })
+                                .collect(),
+                            current: current.clone(),
+                            keychain: keychain_wanted
+                                .then(|| KeychainStore::new(identifier.clone())),
+                            product: &product,
+                            version: &version,
+                            watch: &mut |_| {},
+                        });
+                        if taken.moved {
+                            eprintln!("moved the data under a former name to {identifier}");
+                        }
+                        match taken.in_use {
+                            data_folders::NameInUse::Current => (
+                                current.settings,
+                                current.local,
+                                app.path().app_log_dir()?,
+                                identifier,
+                                Some(taken),
+                            ),
+                            data_folders::NameInUse::Former(index) => {
+                                let former = formers[index].clone();
+                                (
+                                    former.settings,
+                                    former.local.clone(),
+                                    former.local.join("logs"),
+                                    data_folders::FORMER_IDENTIFIERS[index].to_owned(),
+                                    Some(taken),
+                                )
+                            }
+                        }
+                    }
+                };
             // Before anything reads them: what an older version kept in
             // the roaming folder moves to the local one, once (#128).
-            let settled = data_folders::settle(&data_folder, &local_folder);
+            let mut settled = data_folders::settle(&data_folder, &local_folder);
+            // The move of the name is over, or it is waiting: its lock
+            // goes now that this copy holds the folders in use.
+            if let Some(taken) = renamed {
+                settled.notices.splice(0..0, taken.notices);
+            }
             for what in &settled.moved {
                 eprintln!("moved {what} to {}", local_folder.display());
             }
@@ -4048,12 +4130,12 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             let credentials = Arc::new(match credential_store.as_deref() {
                 Some("memory") => ActiveStore::new(Box::new(MemoryStore::new()), vault),
                 Some("none") => ActiveStore::without_keychain(vault),
-                // Entries are named after the app's identifier, which
-                // stays put if the product is renamed.
-                _ if KeychainStore::is_supported() => ActiveStore::new(
-                    Box::new(KeychainStore::new(app.config().identifier.clone())),
-                    vault,
-                ),
+                // Entries are named after the app's identifier (the former
+                // one while the data is still under it), which stays put if
+                // the product is renamed.
+                _ if KeychainStore::is_supported() => {
+                    ActiveStore::new(Box::new(KeychainStore::new(keychain_prefix)), vault)
+                }
                 _ => ActiveStore::without_keychain(vault),
             });
             // Scripts get credentials from the running app over a pipe only

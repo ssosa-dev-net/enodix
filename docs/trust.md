@@ -8,9 +8,12 @@ app can make and why, and what the app does not protect you from.
 
 Everything here was checked against the source code of the version it
 ships with. The paths are those of Windows unless a Linux path is given.
-`<data folder>` is `%APPDATA%\dev.enodix.app` and `<local folder>` is
-`%LOCALAPPDATA%\dev.enodix.app`; on Linux both are
-`~/.local/share/dev.enodix.app`.
+`<identifier>` is the app's identifier, `dev.enodix.enodix`; `<data folder>` is
+`%APPDATA%\<identifier>` and `<local folder>` is
+`%LOCALAPPDATA%\<identifier>`; on Linux both are
+`~/.local/share/<identifier>`. Up to 0.8.1 they were named
+`dev.enodix.app`; see [The move from the former
+name](#the-move-from-the-former-name).
 
 ## In short
 
@@ -59,8 +62,8 @@ copy of the key.
 ### Windows Credential Manager (the default)
 
 Each profile is one generic credential named
-`dev.enodix.app:<workspace id>:<profile name in lower case>`, and each
-named secret one named `dev.enodix.app.secret:<workspace id>:<secret name in
+`<identifier>:<workspace id>:<profile name in lower case>`, and each
+named secret one named `<identifier>.secret:<workspace id>:<secret name in
 lower case>`. The credential's secret is the profile (or the secret) as
 JSON, passwords included. You can see the entries under **Control Panel,
 Credential Manager, Windows Credentials**.
@@ -79,9 +82,63 @@ reported saved. Another program writing Credential Manager at the same
 moment can still undo a change a moment later, and the app cannot see
 or prevent that.
 
-`enodix-cli clear-keychain` removes every entry named `dev.enodix.app:*` or
-`dev.enodix.app.secret:*`; the uninstaller runs it when you tick its data
-box.
+`enodix-cli clear-keychain` removes every entry named `<identifier>:*`
+or `<identifier>.secret:*`, and those of the former names, `dev.enodix.app`
+(up to 0.8.1) and the `dev.enodix` of test builds that were never
+released, named the same way; the uninstaller runs it when you tick its
+data box.
+
+### The move from the former name
+
+Up to 0.8.1 the app's identifier was `dev.enodix.app`, and its data
+folders and Credential Manager entries were named after it. The first
+start of a later version moves them to `<identifier>`, before anything
+reads them and before the window opens (and the same from `dev.enodix`, a
+name only test builds of that change used):
+
+1. Each saved login is written under the new name and read back; the old
+   entries stay for now.
+2. Each file and folder of the two data folders (the vault, known host
+   keys, preferences, the workspace list, logs, job results, config
+   backups, the Python environment) is renamed into the new folder beside
+   it. A rename is done whole or not at all; nothing is copied, so the
+   vault and keys never exist twice on disk.
+3. Once the old folders hold nothing, the old Credential Manager entries
+   whose copy reads the same are deleted, and each old folder is replaced
+   by a short text file of the same name that says where the data went.
+   An older version started afterwards cannot make its folder there, so
+   it does not begin again with no logins and no trusted host keys.
+
+A marker file in the new local folder says how far a move has got: a
+start that is cut short (a crash, a power cut) is taken up by the next one
+from there. A move that fails before step 3 (a file held open by another
+program) is put back, the app uses the old name for that start and says
+so, and the next start tries again. Once every file has moved, a start only
+goes forward: it never puts anything back and never goes back to the old
+name, so the saved logins and the data stay together.
+
+Nothing is ever written over. Every rename fails rather than replace a
+file or folder that is there; a name found under both names (an older
+version run on the old folders during the move) is kept in both, the app
+says so, and which one to keep is yours. If both names hold data before a
+move starts, the oldest released name's data is moved and the other is
+left as it is and reported, never merged.
+
+A data folder that is itself a link (a junction or a symbolic link: data
+kept on another drive) is not moved: the app goes on using it where it
+is, and says how to move it by hand. A link inside a data folder is moved
+as a link; what it points to is never touched.
+
+While an older version runs, nothing moves: on Windows it holds a lock in
+its folder, on Linux its credential agent answers on the socket in its
+folder. The old folders' locks are held until the notes are in place, so
+an older version started during the move waits, then meets the note. A
+login under the old name that the app cannot read as its own, or whose new
+name already holds something else, is left where it is and named in a
+notice. On Linux the folder's permissions (0700) and the vault's (0600)
+are kept: a rename does not change them. `enodix-cli` never moves
+anything: until the app has moved the data, it reads it under the old
+name.
 
 ### The vault (if you turn it on)
 
@@ -136,7 +193,7 @@ or off.
 The app has no Linux keychain support yet: the vault is the only store, so
 it must be turned on before any profile can be saved. The vault and its
 lock file are made readable by you alone (mode 0600) and the data folder
-`~/.local/share/dev.enodix.app` yours alone (0700); a vault made by an
+`~/.local/share/<identifier>` yours alone (0700); a vault made by an
 earlier version is tightened so when it is unlocked. Linux is a supported
 platform; see `docs/guide/linux.md` for what that rests on.
 
@@ -223,8 +280,14 @@ the app trusts when the Python package sets them up: through a tunnel, and
 for a host reached directly too (Netmiko, scrapli, NAPALM's
 Netmiko-based drivers). **Fill in from devices** sends no login to a host
 whose key the app has not trusted yet. The Nornir plugin still connects to
-such a host with its library's own check (Netmiko's accepts any key) and
-names it in a warning; connect to each host once in the app, and trust and
+such a host only when you ask for it by name (`allow_unchecked_host_keys`):
+by default it gets no username, password, key or enable secret, and a
+warning names it. Even a host with a trusted key gives its login only to
+the plugins that check the key against the app's: Netmiko, scrapli and
+NAPALM's `ios` and `nxos_ssh` drivers. `nornir_paramiko` (which accepts any
+new key), NAPALM's `junos`, `iosxr_netconf`, `eos` and `nxos`, and
+`nornir_netconf` (your own `~/.ssh/known_hosts`) get none unless you name
+them for that host, with a warning each time it loads. Connect to each host once in the app, and trust and
 remember its key, before a script logs in to it.
 
 ## The paste question
@@ -570,13 +633,24 @@ check imports nothing before it has taken that folder off Python's path.
   take them back, delete `approvals.json` or an entry in it. What a
   workspace can still cause: the snippets you choose to run send what
   they say, and a built-in definition's commands are sent to a host whose
-  backup on login you approved. Its hosts' addresses decide where your
-  logins go. Its serial ports are only ever port names (`COM3`,
-  `\\.\COM3`, or a terminal device under `/dev/tty*`, `/dev/cu*`,
-  `/dev/pts/` or `/dev/serial/`): a network path or any other file is
-  refused, as Windows would otherwise sign in to the server a network path
-  names. Read a workspace you did not write before you use it, as you
-  would a script.
+  backup on login you approved. Its platforms' file folders, approved or
+  not, and the host fields a file job's destination is filled from,
+  become paths on SCP's command line for a device without SFTP: a path is
+  sent bare only when it is made of `A-Z a-z 0-9 . _ : / -`, in single
+  quotes when it also holds a space or one of
+  `` # $ ( ) * + , ; = ? @ [ ] ` { } ~ ``, and refused before connecting for
+  any other character (`'`, `\`, `!`, `" & | < > ^ %`, a line break,
+  anything outside ASCII, a leading `-`: see
+  [Files on a device](guide/files.md#a-device-with-scp-only)). The command
+  lines were run under `sh`, `dash`, `bash`, Windows PowerShell,
+  PowerShell 7 and `cmd.exe` without running a second command; zsh, fish
+  and csh were checked against their documented quoting rules only. Its
+  hosts' addresses decide where your logins go. Its serial ports are only
+  ever port names (`COM3`, `\\.\COM3`, or a terminal device under
+  `/dev/tty*`, `/dev/cu*`, `/dev/pts/` or `/dev/serial/`): a network path
+  or any other file is refused, as Windows would otherwise sign in to the
+  server a network path names. Read a workspace you did not write before
+  you use it, as you would a script.
 - **Files from a device.** A file is downloaded under the name the device
   gives it, so a name that could leave the folder you chose (`..\`, a
   drive, `\\server`) or that Windows cannot hold is refused: rename it on

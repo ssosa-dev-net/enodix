@@ -21,7 +21,46 @@ from its credential profile; ``False`` reads no store); ``tunnels``
 (default: as ``credentials``; open loopback tunnels to the hosts behind
 jump hosts, logging in to the jump hosts with their stored profiles);
 ``tunnel_ports`` (other device ports the tunnels carry, such as
-``[830, 443]``; default none).
+``[830, 443]``; default none); ``allow_unchecked_host_keys`` (default
+``False``; see below).
+
+Who gets a login. An SSH login (username, password, key, enable secret) is
+put in the **connection options** of the connection plugins that check the
+host's key against the keys the app trusts, and nowhere else: not on the
+host (``host.username`` and ``host.password`` are ``None``), where every
+plugin would read it. The plugins that check, and make the library refuse an
+unknown or changed key:
+
+- ``netmiko`` (``nornir_netmiko``): ``ssh_strict``, ``alt_host_keys``;
+- ``scrapli`` (``nornir_scrapli``, ``scrapli`` up to 2026.2.20):
+  ``auth_strict_key``, ``ssh_known_hosts_file``;
+- ``napalm`` (``nornir_napalm``) on the drivers that go through Netmiko,
+  ``ios`` and ``nxos_ssh``, with the Netmiko options in ``optional_args``.
+
+The others cannot be made to check the app's keys, so they are given
+**no login** unless you name them: ``nornir_paramiko`` (it always accepts
+an unknown key), NAPALM's ``junos`` (PyEZ turns checking off),
+``iosxr_netconf``, ``eos`` and ``nxos`` (HTTPS, whose certificate is not
+checked), and ``nornir_netconf`` (it checks only your own ``~/.ssh/known_hosts``).
+An SSH host with no host key the app trusts (never connected to in the app;
+trusted only through a certificate authority, which cannot be given to a
+library; behind jump hosts and not tunnelled; or an ``enodix-cli`` older than
+0.7.0, which reports no keys) gets no login at all
+(``enodix.login_withheld`` says why, and a warning names the host): connect to
+it once in the app and trust and remember its key. Telnet and serial hosts
+have no host key and keep their login on the host as before.
+
+To give a login to a plugin that does not check, or to a host with no
+trusted key, on purpose, name it in ``allow_unchecked_host_keys``: ``True``
+or a list of host ids (those hosts, for ``netmiko``, ``scrapli`` and ``napalm``
+on a Netmiko driver, with the library's own check, which accepts any key
+for Netmiko), or a mapping of host id (or ``"*"``) to connection plugin
+names, such as ``{"Madrid/lab-r1.yaml": ["paramiko"]}``. Such a plugin is given
+the username and password (a key or agent login: the username only; the plugin
+finds its key itself). Every host and plugin that gets a login this way is
+named in a warning that says whoever answers at its address, a man in the
+middle included, receives the password; ``enodix.unchecked_plugins`` lists
+them. A host id that is not in the inventory is reported too.
 
 The mapping:
 
@@ -47,19 +86,20 @@ The mapping:
   ``tunnel_ports``, where to connect: ``address`` and ``port``, or the
   ``error`` :func:`enodix.endpoint` gives), ``withheld``
   (secret-named custom fields left out) and ``custom``.
-- Logins: a password profile sets ``username`` and ``password``; a key
-  profile ``username`` and, in the ``netmiko``, ``scrapli`` and ``napalm``
-  connection options, the key file and its passphrase; an agent profile
+- Logins (in the connection options of the plugins above, see "Who gets a
+  login"): a password profile sets ``username`` and ``password``; a key
+  profile ``username`` and the key file and its passphrase; an agent profile
   only ``username`` (the libraries use the SSH agent themselves). An
   enable secret goes to those options too (``secret``,
-  ``auth_secondary``).
+  ``auth_secondary``). ``enodix.login_plugins`` lists the plugins given a
+  login, ``enodix.unchecked_plugins`` those given one unchecked.
 
 Hosts reached through jump hosts are marked (``enodix.behind_jump_host``)
 and reached through loopback tunnels (:func:`enodix.tunnels`, opened by
 ``load`` and kept until the process ends): their ``hostname`` is
 ``127.0.0.1`` and their ``port`` the tunnel's, and the ``netmiko``,
 ``scrapli`` and ``napalm`` connection options make the library check the
-device's host key against the keys the app trusts. A host that cannot be
+device's host key against the keys the app trusts (the plugins above). A host that cannot be
 tunnelled keeps its own address and gets ``enodix.tunnel_error``, and a
 warning names it: a telnet host with a jump host too (only SSH is
 tunnelled), even when no tunnel is opened.
@@ -113,6 +153,18 @@ BUILT_IN_FIELDS = (
 #: The libraries whose connection options get the tunnel's host-key
 #: checks (they connect to the host's hostname and port).
 SSH_PORT_LIBRARIES = ("netmiko", "scrapli", "napalm")
+#: The connection plugins the package fills in a login for.
+LOGIN_LIBRARIES = SSH_PORT_LIBRARIES
+#: NAPALM drivers that go through Netmiko, to which ``optional_args``
+#: reach (``netmiko_helpers.netmiko_args``): the only ones that check the
+#: key against the app's. Every other driver (``junos`` through PyEZ, which
+#: accepts any key; ``iosxr_netconf``; ``eos`` and ``nxos`` over HTTPS...)
+#: gets no login unless named.
+NAPALM_CHECKED_DRIVERS = ("ios", "nxos_ssh")
+#: What ``True`` and a list of host ids stand for in ``allow_unchecked_host_keys``:
+#: the plugins that can check a key (see ``_host``). Other plugins, and NAPALM on
+#: another driver, are named in a mapping.
+DEFAULT_PLUGINS = frozenset({"@checkable"})
 #: Host data keys of the package's own, which no field replaces.
 RESERVED = ("tags", "enodix")
 
@@ -131,6 +183,7 @@ class EnodixInventory:
         credentials: bool = True,
         tunnels: Optional[bool] = None,
         tunnel_ports: Optional[Iterable[int]] = None,
+        allow_unchecked_host_keys: Union[bool, Iterable[str], Mapping[str, Iterable[str]]] = False,
     ) -> None:
         self.workspace = workspace
         self.folder = folder
@@ -141,6 +194,9 @@ class EnodixInventory:
         #: Other device ports the tunnels carry (checked here, before
         #: anything is read).
         self.tunnel_ports = ports_of(tunnel_ports)
+        #: Which connection plugins of which hosts get their login
+        #: unchecked (checked here, before anything is read).
+        self.allow_unchecked_host_keys = _allowed(allow_unchecked_host_keys)
         #: The tunnels :meth:`load` opened, if any.
         self.opened: Optional[Tunnels] = None
 
@@ -153,7 +209,14 @@ class EnodixInventory:
         )
         logins = _logins(exported) if self.credentials else {}
         tunnelled, failure = self._tunnel(exported)
-        return build_inventory(exported, logins, tunnelled, failure, self.tunnel_ports)
+        return build_inventory(
+            exported,
+            logins,
+            tunnelled,
+            failure,
+            self.tunnel_ports,
+            self.allow_unchecked_host_keys,
+        )
 
     def _tunnel(
         self, exported: Mapping[str, Any]
@@ -174,6 +237,44 @@ class EnodixInventory:
         except EnodixError as error:
             return {}, f"the tunnels could not be opened: {error}"
         return self.opened.hosts, None
+
+
+def _allowed(value: Any) -> Dict[str, frozenset]:
+    """``allow_unchecked_host_keys`` as given, as ``{host id or "*": the
+    connection plugins that get the login unchecked}``. ``True``: every
+    host, the plugins that can check a key (Netmiko, scrapli, and NAPALM on
+    a driver of :data:`NAPALM_CHECKED_DRIVERS`); a list of host ids: those
+    hosts, the same plugins; a mapping of host id (or
+    ``"*"``) to a list of connection plugin names (``paramiko``,
+    ``netconf``, ...). Anything else (a bare string, a number, a string for
+    plugin names) is refused: a typo must not turn the check off."""
+    if value is None or value is False:
+        return {}
+    if value is True:
+        return {"*": DEFAULT_PLUGINS}
+    if isinstance(value, Mapping):
+        allowed: Dict[str, frozenset] = {}
+        for host, plugins in value.items():
+            if (
+                not isinstance(host, str)
+                or isinstance(plugins, (str, bytes, int))
+                or not all(isinstance(plugin, str) for plugin in plugins)
+            ):
+                raise ValueError(
+                    "allow_unchecked_host_keys maps a host id to a list of connection plugin "
+                    f"names, not {host!r}: {plugins!r}"
+                )
+            allowed[host] = frozenset(plugins)
+        return allowed
+    if isinstance(value, (str, bytes, int)):
+        raise ValueError(
+            "allow_unchecked_host_keys is False, True, a list of host ids or a mapping of host "
+            f"ids to plugin names, not {value!r}"
+        )
+    ids = list(value)
+    if not all(isinstance(item, str) for item in ids):
+        raise ValueError("allow_unchecked_host_keys holds host ids (strings)")
+    return {item: DEFAULT_PLUGINS for item in ids}
 
 
 def _logins(exported: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
@@ -205,13 +306,18 @@ def build_inventory(
     tunnelled: Optional[Mapping[str, Mapping[str, Any]]] = None,
     tunnel_failure: Optional[str] = None,
     tunnel_ports: Sequence[int] = (),
+    allow_unchecked_host_keys: Any = False,
 ) -> Inventory:
     """The Nornir inventory of an export (:func:`enodix.inventory`) with
     the given logins (:func:`enodix.credentials`, by host id) and tunnels
     (:attr:`enodix.Tunnels.hosts`); ``tunnel_failure`` says why a host
     behind jump hosts that has no tunnel entry is not tunnelled;
     ``tunnel_ports`` are the extra device ports the tunnels were opened
-    with, answered for every host in ``enodix.ports``."""
+    with, answered for every host in ``enodix.ports``. An SSH host whose key
+    is not checked (``enodix.host_key_checked`` False), or a plugin that does
+    not check the key, is given no login unless ``allow_unchecked_host_keys``
+    names it (see the module documentation)."""
+    allow = _allowed(allow_unchecked_host_keys)
     logins = logins or {}
     tunnelled = tunnelled or {}
     defaults = Defaults()
@@ -229,6 +335,13 @@ def build_inventory(
     hosts = Hosts()
     refused: List[str] = []
     unchecked: List[str] = []
+    allowed: List[str] = []
+    for named in sorted(set(allow) - {"*"} - {host["id"] for host in exported["hosts"]}):
+        LOG.warning(
+            "allow_unchecked_host_keys names %s, which is not a host of this inventory "
+            "(a mistyped id?): it opens nothing",
+            named,
+        )
     for exported_host in exported["hosts"]:
         tunnel = dict(tunnelled.get(exported_host["id"]) or {})
         # Why a host behind jump hosts with no tunnel entry has none.
@@ -236,22 +349,42 @@ def build_inventory(
         if _behind_any(exported_host) and not tunnel:
             tunnel = {"error": missing}
         ports = _ports(exported_host, tunnel_ports, tunnelled.get(exported_host["id"]), missing)
-        host = _host(exported_host, logins.get(exported_host["id"]), tunnel, ports, groups, defaults)
+        host = _host(
+            exported_host,
+            logins.get(exported_host["id"]),
+            tunnel,
+            ports,
+            groups,
+            defaults,
+            allow.get("*", frozenset()) | allow.get(exported_host["id"], frozenset()),
+        )
         hosts[host.name] = host
         error = host.data["enodix"]["tunnel_error"]
         if error:
             refused.append(f"{host.name} ({error})")
-        elif not host.data["enodix"]["host_key_checked"] and exported_host["settings"].get("protocol") == "ssh":
+        if host.data["enodix"]["login_withheld"]:
             unchecked.append(host.name)
+        if host.data["enodix"]["unchecked_plugins"]:
+            allowed.append(f"{host.name} ({', '.join(host.data['enodix']['unchecked_plugins'])})")
     for problem in exported.get("problems", []):
         LOG.warning("workspace problem: %s: %s", problem["file"], problem["message"])
     if unchecked:
         LOG.warning(
-            "%d host(s) have no host key the app trusts yet, so their key is checked only as the "
-            "connection library does by itself (Netmiko accepts any): connect to each once in the "
-            "app and trust and remember its key (enodix.host_key_checked is False): %s",
+            "%d host(s) have no host key the app trusts, so they were given NO login (no "
+            "username, password, key or enable secret; enodix.login_withheld): connect to each "
+            "once in the app and trust and remember its key, or name it in "
+            "allow_unchecked_host_keys to send the login unchecked: %s",
             len(unchecked),
             ", ".join(unchecked),
+        )
+    if allowed:
+        LOG.warning(
+            "allow_unchecked_host_keys: %d host(s) give their login to a connection plugin "
+            "that does not check the host key against the app's (no key is trusted for the "
+            "host, or the plugin cannot check it), so whoever answers at their address (a "
+            "man in the middle included) receives the password: %s",
+            len(allowed),
+            ", ".join(allowed),
         )
     if refused:
         LOG.warning(
@@ -296,6 +429,7 @@ def _host(
     ports: Dict[int, Dict[str, Any]],
     groups: Groups,
     defaults: Defaults,
+    allowed: frozenset = frozenset(),
 ) -> Host:
     settings = exported["settings"]
     custom = dict(exported["custom"])
@@ -324,34 +458,98 @@ def _host(
         "withheld": list(exported["withheld"]),
         "custom": custom,
     }
-    username, password, extras = _login(login)
     # Whose keys the libraries check: a tunnelled host's from its tunnel, a
-    # host reached directly over SSH from the keys the app trusts for it
-    # (none trusted: the libraries' own checks, warned about by the loader).
+    # host reached directly over SSH from the keys the app trusts for it.
+    ssh = settings.get("protocol") == "ssh"
     checked: Optional[Mapping[str, Any]] = None
     if listening:
         checked = tunnel
-    elif not _behind_any(exported) and settings.get("protocol") == "ssh":
+    elif not _behind_any(exported) and ssh:
         checked = direct_host_keys(exported)
     data["enodix"]["host_key_checked"] = checked is not None
-    if checked is not None:
-        # Only the libraries that talk to the SSH port: no connection
-        # plugin is set up for the extra ports.
-        for library, options in host_key_options(dict(checked)).items():
-            if library in SSH_PORT_LIBRARIES:
-                extras.setdefault(library, {}).update(options)
+    username, password, extras = _login(login)
+    options: Dict[str, ConnectionOptions] = {}
+    granted: List[str] = []
+    unchecked: List[str] = []
+    host_username: Optional[str] = None
+    host_password: Optional[str] = None
+    if login is None:
+        pass
+    elif not ssh:
+        # Telnet and serial have no host key to check: the login stays on
+        # the host, as it always was.
+        host_username, host_password = username, password
+        options = _connection_options(extras)
+    else:
+        # An SSH login goes into the connection options of the plugins that
+        # check the host key against the app's (or that the user named), and
+        # nowhere else: not on the host, where every plugin would read it.
+        key_options = host_key_options(dict(checked)) if checked is not None else {}
+        napalm_checks = settings.get("platform") in NAPALM_CHECKED_DRIVERS
+        if "@checkable" in allowed:
+            allowed = (allowed - {"@checkable"}) | {"netmiko", "scrapli"}
+            if napalm_checks:
+                allowed |= {"napalm"}
+        for plugin in [*LOGIN_LIBRARIES, *sorted(allowed - set(LOGIN_LIBRARIES))]:
+            checks = (
+                checked is not None
+                and plugin in LOGIN_LIBRARIES
+                and (plugin != "napalm" or napalm_checks)
+            )
+            if not checks and plugin not in allowed:
+                continue
+            values = dict(extras.get(plugin, {}))
+            if checks:
+                values.update(key_options[plugin])
+            else:
+                unchecked.append(plugin)
+            options[plugin] = _plugin_options(plugin, username, password, values)
+            granted.append(plugin)
+    data["enodix"]["login_plugins"] = granted
+    data["enodix"]["unchecked_plugins"] = unchecked
+    data["enodix"]["login_withheld"] = (
+        _withheld_reason("host_keys" in exported)
+        if login is not None and ssh and not granted
+        else None
+    )
     folder = exported["folder"]
     return Host(
         name=exported["id"],
         hostname=tunnel["address"] if listening else exported["address"],
-        username=username,
-        password=password,
+        username=host_username,
+        password=host_password,
         port=tunnel["port"] if listening else settings["port"],
         platform=settings["platform"],
         groups=ParentGroups([groups[folder]] if folder in groups else []),
         data=data,
-        connection_options=_connection_options(extras),
+        connection_options=options,
         defaults=defaults,
+    )
+
+
+def _withheld_reason(reports_keys: bool) -> str:
+    """Why an SSH host with a login got none."""
+    if not reports_keys:
+        return (
+            "this enodix-cli does not report host keys (it is older than 0.7.0): install the "
+            "version that matches the package, then connect to the host once in the app"
+        )
+    return (
+        "the app trusts no host key for it (a key trusted only through a certificate "
+        "authority does not count): connect to it once in the app and trust and remember its "
+        "key, or name it in allow_unchecked_host_keys"
+    )
+
+
+def _plugin_options(
+    plugin: str, username: Optional[str], password: Optional[str], extras: Mapping[str, Any]
+) -> ConnectionOptions:
+    """The connection options of one plugin with the login in them
+    (``napalm``'s extras go into its ``optional_args``)."""
+    return ConnectionOptions(
+        username=username,
+        password=password,
+        extras={"optional_args": dict(extras)} if plugin == "napalm" else dict(extras),
     )
 
 

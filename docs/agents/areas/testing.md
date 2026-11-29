@@ -771,7 +771,22 @@ isolate` taken out, the run fails on the host-key question's Trust once
   `--unsupported-device` stand-in's card, **Open with the system ssh
   (insecure)** and the **Insecure** tab. It leaves nothing behind (hosts,
   snippets file, preferences reset). The serial file transfer is not in
-  it: the smoke test has no serial port. With it (2026-11-27,
+  it: the smoke test has no serial port (a virtual one needs a driver
+  the runner cannot install, or a test seam in the core: #73 is open for
+  it). Nor is a login through the system ssh: the card is the one way in,
+  and only for a device whose algorithms the app lacks, which the test
+  server cannot speak either.
+  `snippetSteps` (#73, in `snippets`, on its session) drives a snippet with
+  steps on the test server's shell: the question (`[data-steps-confirm]`,
+  the core's two numbered lines), Cancel sending nothing, Run to
+  `[data-steps-ended=finished]`, Stop and a typed key (`calledOff`, the key
+  not sent, no further step), and a snippet rewritten after the question
+  refused (`[data-snippet-error]`). It found two defects of the interface:
+  every run started from the main window also said "Cannot run …: the
+  session is no longer connected" (`??` on the null a started run gives),
+  and an error in sending or running a snippet from the Snippets view was
+  drawn only by the Hosts view, so it was never on screen (the view now
+  shows it; `SnippetsView.test.ts`). With it (2026-11-27,
   `npm run smoke:hidden`) the run is 341 checks (11 of them this part's)
   and 412 s, app built. Its first runs found two defects of 0.8.0,
   fixed with it: the system ssh deadlock (`sessions.md`) and a local
