@@ -760,3 +760,11 @@ plan asks), environment (strictest: production > staging > lab) }`;
   `queued input and what would end its connection`. Not done: a timeout on
   the chain, and `session_break` and `session_resize` are still outside the
   order.
+
+  How long a move waits: until the queue is answered, one shell round trip
+  per queued call (milliseconds each; a 2,000-line paste with no line delay
+  is 2,000 of them, a line delay above 0 keeps the queue at one call).
+  While it waits nothing is shown: the session stays in this window and
+  keeps working. If the shell never answers a call the wait never ends and
+  the move or dock never happens, with no message, and the same call holds
+  back all later input of the session (no timeout on the chain, known).
