@@ -6,7 +6,13 @@ The core's session manager and its transports (`crates/core/src/session/`), SSH 
   bytes out, resize, close, state changes). Each transport (`ssh.rs`,
   `telnet.rs`, `serial.rs`) is a function that drives a `Link` and returns a
   `CloseReason`. `tcp.rs` has `tcp::connect` (resolve, per-address timeout
-  share, failure kinds), shared by SSH and telnet.
+  share, failure kinds, Nagle off with `set_nodelay(true)`, #110), shared by
+  SSH (a direct connection, the first leg of a jump chain, file
+  connections) and telnet; later legs are SSH channels, with no socket of
+  their own. russh's `client::Config::nodelay` is not used: it applies only
+  in `client::connect`, which opens its own socket, and the app passes its
+  socket to `client::connect_stream`. Test (in-crate, the socket read back):
+  `tcp.rs` `a_connection_sends_small_writes_at_once`.
 - `src/session/output.rs` — the output pipeline: `SessionEvents::next` batches
   output (idle flush, else 10 ms / 64 KiB), and flow control (`Flow`) counts
   unacknowledged bytes. Consumers **must** acknowledge output
@@ -164,7 +170,7 @@ KeysRefused|Failed)`; `CloseReason::offers_password_login()` is true for
   `write_certificate_beside`, `TestAgent::start_with_certificate`: a small
   agent of its own, as russh's agent server holds no certificates); then keyboard-interactive only if
   offered and (partial success, or password method not offered, or a key
-  file refused). After a key or agent key accepted as a first step
+  file refused, or the password refused: #123). After a key or agent key accepted as a first step
   (partial success) with `password` offered next and keyboard-interactive
   not logging in, "Password: " (hidden) is asked (`ask_password`) and sent
   with the password method; a further partial success goes on to
@@ -172,9 +178,40 @@ KeysRefused|Failed)`; `CloseReason::offers_password_login()` is true for
   `KEY_THEN_PASSWORD_USERNAME`; tests in `ssh_login.rs`
   (`a_server_that_wants_a_password_after_the_key_asks_for_it` and the
   three after it). A key profile cannot hold that password: it is asked
-  every time. A refused password or agent is reported, not turned into
-  a question. A lone hidden "password" question gets the stored password
-  when the password method was not offered. Questions reach the owner as
+  every time. A refused agent is reported, not turned into a question.
+  A refused password goes on to keyboard-interactive once (each method is
+  tried once per connection); one lone hidden question for the login's own
+  password there gets the stored password (also when the password method
+  was not offered, but not after an accepted password: a second password
+  question is the user's). `is_password_question` matches the whole
+  question (trimmed, lower case, trailing `:` or `：` dropped): a word of
+  `PASSWORD_WORDS` (password in common languages), `enter password`,
+  `enter your password`, `<user>'s password`, `<user>@<host>'s password`,
+  `password for <user>` or `password for <user>@<host>`, with the login's
+  own username; a substring match sent the password into "One-time
+  password:", "New password:", "Enable password:" and "Password for
+  jump01:" (#214's review). Anything else is asked, and a round that asked
+  the user nothing leaves `AuthenticationFailed`, as does a hang-up during
+  that try (russh's server allows `max_auth_attempts` counting `none`;
+  OpenSSH's sshd does not count the first `none`: `edge_ssh.rs`
+  `a_device_that_refuses_the_login_and_hangs_up_says_the_login_failed`),
+  even a hang-up while the user answers a card (its login grace time): the
+  password was refused already. Test server users
+  `ASKED_USERNAME` (kbd-int asks the one question `ServerQuirks::ask_first`
+  sets; `interactive_answers` keeps the answers; tests
+  `the_stored_password_answers_a_question_for_the_logins_own_password`,
+  `any_other_question_goes_to_the_user_and_gets_no_stored_password`),
+  `INTERACTIVE_ONLY_USERNAME` (password method always refuses; kbd-int asks
+  password then code) and `EXPIRED_USERNAME` (kbd-int asks password then
+  `NEW_PASSWORD_QUESTION`); `ServerQuirks::password_attempts` /
+  `interactive_attempts` count tries; tests in `ssh_login.rs`
+  (`a_refused_password_goes_on_to_keyboard_interactive` and the two after
+  it). Known limit: russh 0.65.1 has no handling of
+  `SSH_MSG_USERAUTH_PASSWD_CHANGEREQ` (message 60 during a password
+  request falls through to its public-key branch), so a server that asks
+  for a change that way is not answered and the login waits for its
+  timeout; an expired password asked about over keyboard-interactive (PAM,
+  OpenSSH's sshd) works. Questions reach the owner as
   `SessionEvent::Prompt(LoginPrompt)` (while `Connecting`); answer with
   `SessionManager::answer(id, answers)`, refuse by closing.
 - `src/known_hosts.rs` — trusted SSH host keys, per host and port
