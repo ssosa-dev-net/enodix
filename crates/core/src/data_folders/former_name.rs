@@ -133,7 +133,9 @@ impl NameFolders {
     }
 
     fn holds_data(&self) -> bool {
-        self.each().iter().any(|(_, folder)| holds_data(folder))
+        self.each()
+            .iter()
+            .any(|(label, folder)| holds_data(label, folder))
     }
 
     /// A folder of the two that is a link (a junction or a symlink).
@@ -608,7 +610,7 @@ impl Run<'_, '_> {
         }
         let note = stub_text(self.product, self.version, current);
         for (label, from) in former.each() {
-            if holds_data(from) {
+            if holds_data(label, from) {
                 // What is under both names, reported above.
                 continue;
             }
@@ -744,13 +746,13 @@ fn move_entries(
             let entry =
                 entry.map_err(|error| format!("{} cannot be read ({error})", from.display()))?;
             let name = entry.file_name();
-            if !is_data(&name) && name != WEBVIEW_FOLDER {
+            if !is_data(&name) {
                 // The locks, a marker of a move into this former name, an
                 // agent's socket: not data, they go with the folder.
                 continue;
             }
             let target = to.join(&name);
-            if name == WEBVIEW_FOLDER && present(&target) {
+            if is_cache(label, &name) && present(&target) {
                 if strict == Strict::No {
                     // Two caches after the commit: the current one is the
                     // one in use; the former one (WebView2's cache, which
@@ -834,11 +836,11 @@ fn put_back(
         };
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if !is_data(&name) && name != WEBVIEW_FOLDER {
+            if !is_data(&name) {
                 continue;
             }
             let back = from.join(&name);
-            if name == WEBVIEW_FOLDER && present(&back) {
+            if is_cache(label, &name) && present(&back) {
                 // Two caches: the current one stays.
                 continue;
             }
@@ -1054,25 +1056,36 @@ fn entries_of(keychain: &KeychainStore) -> Result<usize, crate::credentials::Sto
         .map(|found| found.profiles + found.secrets)
 }
 
-/// Whether an entry of a data folder is the user's data: anything but the
-/// two locks, the marker (and its copy being written), an agent's socket
-/// and WebView2's cache.
+/// Whether an entry of a data folder moves with the data: anything but the
+/// two locks, the marker (and its copy being written) and an agent's
+/// socket, which belong to the folder.
 fn is_data(name: &std::ffi::OsStr) -> bool {
     name != MOVING_LOCK
         && name != RUNNING_LOCK
         && name != MARKER
         && name != MARKER_WRITTEN
         && name != AGENT_SOCKET
-        && name != WEBVIEW_FOLDER
 }
 
-/// Whether `folder` holds the user's data. A link is followed: a former
-/// folder that is a link to data holds data (and is not moved).
-fn holds_data(folder: &Path) -> bool {
+/// Whether an entry is WebView2's cache: [`WEBVIEW_FOLDER`] in the local
+/// folder, where WebView2 keeps it (Windows). Of that name anywhere else
+/// (the settings folder) it is data like any other: moved or kept, never
+/// deleted.
+fn is_cache(label: &str, name: &std::ffi::OsStr) -> bool {
+    label == "local" && name == WEBVIEW_FOLDER
+}
+
+/// Whether the folder labelled `label` holds the user's data: anything that
+/// moves but WebView2's cache. A link is followed: a former folder that is
+/// a link to data holds data (and is not moved).
+fn holds_data(label: &str, folder: &Path) -> bool {
     let Ok(entries) = fs::read_dir(folder) else {
         return false;
     };
-    entries.flatten().any(|entry| is_data(&entry.file_name()))
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        is_data(&name) && !is_cache(label, &name)
+    })
 }
 
 /// A rename refused because the two places are on different drives.

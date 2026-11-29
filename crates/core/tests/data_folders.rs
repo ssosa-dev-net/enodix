@@ -2306,3 +2306,44 @@ fn the_notes_cut_short_between_the_folders_are_finished() {
     drop(taken);
     names.check_moved(&expected);
 }
+
+// The review of #226: a folder named like the cache outside the local
+// folder, a link in the cache's place, a half-written marker in a former
+// folder, a put back that cannot be recorded.
+
+/// A folder named like WebView2's cache in the settings folder is the
+/// user's data, not a cache (WebView2 keeps it in the local folder only):
+/// it moves like any other entry and, found under both names after the
+/// commit, is kept in both and reported, never deleted.
+#[test]
+fn a_folder_named_like_the_cache_in_the_settings_folder_is_data() {
+    let names = Names::new().with_former_data();
+    let theirs = names.former.settings.join(WEBVIEW_FOLDER);
+    fs::create_dir_all(&theirs).unwrap();
+    fs::write(theirs.join("mine.txt"), "not a cache").unwrap();
+    let expected = expected_after(&names);
+    let taken = names.take_over();
+    assert!(taken.notices.is_empty(), "{:?}", taken.notices);
+    drop(taken);
+    names.check_moved(&expected);
+    assert_eq!(
+        fs::read_to_string(names.current.settings.join(WEBVIEW_FOLDER).join("mine.txt")).unwrap(),
+        "not a cache"
+    );
+
+    // After the commit, one under each name: both kept.
+    let names = Names::new().with_former_data();
+    names.cut_at("committed");
+    let again = names.former.settings.join(WEBVIEW_FOLDER);
+    let current = names.current.settings.join(WEBVIEW_FOLDER);
+    for (folder, text) in [(&again, "old"), (&current, "new")] {
+        fs::create_dir_all(folder).unwrap();
+        fs::write(folder.join("mine.txt"), text).unwrap();
+    }
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current);
+    assert_eq!(kinds(&taken), [(FOLDERS, NoticeKind::LeftBehind)]);
+    drop(taken);
+    assert_eq!(fs::read_to_string(again.join("mine.txt")).unwrap(), "old");
+    assert_eq!(fs::read_to_string(current.join("mine.txt")).unwrap(), "new");
+}
