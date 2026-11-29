@@ -11,6 +11,12 @@ use super::{ConnectStage, OpenError};
 /// the name resolves to in turn, each for its share of `timeout` (so an
 /// address that never answers, often an IPv6 one, leaves time for the
 /// next); a failure says which kind it was (from the last address tried).
+///
+/// The connection sends small writes at once, with Nagle's algorithm off,
+/// as OpenSSH does for interactive sessions: a key typed while an earlier
+/// one waits for its acknowledgement goes out without waiting too, which
+/// is felt as lag on a slow link (#110). russh's own `nodelay` setting
+/// applies only to sockets it opens itself, and the app opens them here.
 pub(super) async fn connect(
     host: &str,
     port: u16,
@@ -29,7 +35,12 @@ pub(super) async fn connect(
     let mut last = None;
     for address in addresses {
         match tokio::time::timeout(share, TcpStream::connect(address)).await {
-            Ok(Ok(socket)) => return Ok(socket),
+            Ok(Ok(socket)) => {
+                // Only a matter of speed: a system that refuses it still
+                // connects.
+                let _ = socket.set_nodelay(true);
+                return Ok(socket);
+            }
             Ok(Err(error)) => last = Some(error),
             Err(_) => last = Some(io::ErrorKind::TimedOut.into()),
         }
@@ -102,10 +113,11 @@ pub(super) fn keep_alive(socket: &TcpStream, every: Duration) -> io::Result<()> 
     Ok(())
 }
 
-/// The one test inside the core: what [`keep_alive`] sets is invisible
-/// through the public API (the far end's program never sees a keepalive),
-/// and a link that drops packets cannot be played on the loopback address,
-/// so the options are read back from the socket.
+/// The one test inside the core: what [`keep_alive`] and [`connect`] set
+/// is invisible through the public API (the far end's program never sees a
+/// keepalive, nor when a small write left), and a link that drops packets
+/// or is slow cannot be played on the loopback address, so the options are
+/// read back from the socket.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +148,21 @@ mod tests {
             options.tcp_user_timeout().unwrap(),
             Some(Duration::from_secs(9))
         );
+    }
+
+    /// Every connection made here, the SSH ones included (a direct one,
+    /// the first leg of a jump chain, a file connection), sends small
+    /// writes at once, as OpenSSH does for interactive sessions (#110).
+    #[tokio::test]
+    async fn a_connection_sends_small_writes_at_once() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let socket = connect("127.0.0.1", port, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(socket.nodelay().unwrap(), "Nagle's algorithm is on");
     }
 
     #[tokio::test]
