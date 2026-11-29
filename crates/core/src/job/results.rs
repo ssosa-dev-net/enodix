@@ -131,6 +131,26 @@ pub struct RunSkipped {
     pub reason: String,
 }
 
+/// The file in the store's root that says the runs were cleaned of secret
+/// answers (see [`RunStore::clean_secret_answers_once`]).
+const CLEANED_MARKER: &str = ".secret-answers-cleaned";
+
+/// What [`RunStore::clean_secret_answers`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CleanedRuns {
+    /// How many runs had answers removed.
+    pub runs: usize,
+    /// How many answers were removed in all.
+    pub answers: usize,
+    /// The descriptions that could not be cleaned, with why (left as they
+    /// were).
+    pub failed: Vec<String>,
+    /// The reasons left as they were though they may quote a removed
+    /// answer, because it is too short, or inside a longer word, to tell
+    /// from ordinary text: "<workspace>/<run>: the failure reason of <host>".
+    pub left: Vec<String>,
+}
+
 /// A workspace's kept runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RunList {
@@ -352,7 +372,8 @@ impl RunStore {
             id,
             workspace: workspace.to_string(),
             target: target.clone(),
-            step: plan.step.clone(),
+            // The answers to secret-looking variables are never kept (#94).
+            step: crate::workspace::without_secret_answers(&plan.step),
             started: now(),
             ended: None,
             hosts: with_files_of_their_own(hosts),
@@ -544,6 +565,11 @@ impl RunStore {
         }
         let (_, copy) = create_unused(to, run).map_err(io_error(to))?;
         copy_folder(&folder, &copy)?;
+        // A run not cleaned yet is not handed out with its secrets.
+        if let Err(error) = clean_run_file(&copy.join(RUN_FILE)) {
+            let _ = fs::remove_dir_all(&copy);
+            return Err(io_error(&copy)(error));
+        }
         Ok(copy)
     }
 
@@ -566,6 +592,73 @@ impl RunStore {
             return Err(ResultsError::Running(run.to_string()));
         }
         Ok(())
+    }
+
+    /// Takes the answers to secret-looking variables out of every kept run
+    /// of every workspace (#94): the one-time clean-up of runs kept before
+    /// they were left out. Only `run.yaml` changes, and only the entries
+    /// of `step.answers` whose names look like secrets (by
+    /// [`crate::import::is_secret_name`]); the output files, every other
+    /// field and the order of the file are as they were. A file is
+    /// replaced whole (written beside it, then renamed over it), so an
+    /// interruption leaves the old file or the new one, and a second call
+    /// finds nothing more to do. A run still recording is left alone.
+    pub fn clean_secret_answers(&self) -> CleanedRuns {
+        let mut cleaned = CleanedRuns::default();
+        let Ok(workspaces) = fs::read_dir(&self.root) else {
+            return cleaned;
+        };
+        for workspace in workspaces.flatten() {
+            let id = workspace.file_name().to_string_lossy().into_owned();
+            if id.starts_with('.') || !workspace.path().is_dir() {
+                continue;
+            }
+            let Ok(runs) = fs::read_dir(workspace.path()) else {
+                continue;
+            };
+            for run in runs.flatten() {
+                let name = run.file_name().to_string_lossy().into_owned();
+                let file = run.path().join(RUN_FILE);
+                if name.starts_with('.')
+                    || !file.is_file()
+                    || held(&self.active).contains(&(id.clone(), name.clone()))
+                {
+                    continue;
+                }
+                match clean_run_file(&file) {
+                    Ok((0, _)) => {}
+                    Ok((answers, left)) => {
+                        cleaned.runs += 1;
+                        cleaned.answers += answers;
+                        cleaned
+                            .left
+                            .extend(left.into_iter().map(|what| format!("{id}/{name}: {what}")));
+                    }
+                    Err(error) => cleaned.failed.push(format!("{}: {error}", file.display())),
+                }
+            }
+        }
+        cleaned
+    }
+
+    /// [`Self::clean_secret_answers`], the first time only: `None` when
+    /// this store was cleaned before (a marker file in its root says so;
+    /// it is written only when no run failed, so the next start tries
+    /// again).
+    pub fn clean_secret_answers_once(&self) -> Option<CleanedRuns> {
+        let marker = self.root.join(CLEANED_MARKER);
+        if marker.exists() {
+            return None;
+        }
+        let cleaned = self.clean_secret_answers();
+        if cleaned.failed.is_empty() && fs::create_dir_all(&self.root).is_ok() {
+            let _ = fs::write(
+                &marker,
+                "answers to secret-looking variables removed (#94)
+",
+            );
+        }
+        Some(cleaned)
     }
 
     /// The folder of `workspace`'s runs.
@@ -920,6 +1013,177 @@ fn description_error(path: &Path, id: &str, error: io::Error) -> ResultsError {
     }
 }
 
+/// The answers shorter than this are not looked for in the text of a
+/// failure reason: a one-character answer would match half the text, and a
+/// run is a record to read (#94).
+const SAFE_ANSWER_LENGTH: usize = 4;
+
+/// `reason` with the `values` hidden where a failure reason quotes the line
+/// that got no answer: inside its double quotes, as a whole word. Never
+/// anywhere else, so the rest of the text is as it was. The second result
+/// says that some value occurs inside the quotes and was left (a short
+/// one, or one inside a longer word): the text cannot be told from
+/// ordinary text.
+fn hide_in_reason(reason: &str, values: &[String]) -> (String, bool) {
+    let mut out = String::with_capacity(reason.len());
+    let mut left = false;
+    let mut chars = reason.char_indices().peekable();
+    let mut plain_from = 0;
+    while let Some((start, c)) = chars.next() {
+        if c != '"' {
+            continue;
+        }
+        // The quoted text ends at the next quote that is not escaped.
+        let mut end = None;
+        let mut escaped = false;
+        for (at, d) in chars.by_ref() {
+            match d {
+                '\\' if !escaped => escaped = true,
+                '"' if !escaped => {
+                    end = Some(at);
+                    break;
+                }
+                _ => escaped = false,
+            }
+        }
+        let Some(end) = end else {
+            // Never closed: not the app's own text, so nothing is sure.
+            left |= values.iter().any(|value| {
+                let debug = format!("{value:?}");
+                !value.is_empty()
+                    && (reason[start..].contains(value.as_str())
+                        || reason[start..].contains(&debug[1..debug.len() - 1]))
+            });
+            break;
+        };
+        out.push_str(&reason[plain_from..=start]);
+        let (hidden, kept) = hide_in_quoted(&reason[start + 1..end], values);
+        left |= kept;
+        out.push_str(&hidden);
+        plain_from = end;
+    }
+    out.push_str(&reason[plain_from..]);
+    (out, left)
+}
+
+/// `quoted` (Debug-quoted text) with each of `values`, plain or escaped
+/// the way Debug does, hidden as a whole word; and whether one was found
+/// and left.
+fn hide_in_quoted(quoted: &str, values: &[String]) -> (String, bool) {
+    let mut texts: Vec<(String, bool)> = Vec::new();
+    for value in values.iter().filter(|v| !v.is_empty()) {
+        let debug = format!("{value:?}");
+        for text in [value.clone(), debug[1..debug.len() - 1].to_string()] {
+            if !texts.iter().any(|(seen, _)| *seen == text) {
+                texts.push((text, value.chars().count() >= SAFE_ANSWER_LENGTH));
+            }
+        }
+    }
+    // The longest first, so one that holds another is hidden whole.
+    texts.sort_by_key(|(text, _)| std::cmp::Reverse(text.len()));
+    let mut text = quoted.to_string();
+    let mut left = false;
+    for (needle, long_enough) in texts {
+        let mut hidden = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find(&needle) {
+            let before = rest[..at].chars().next_back();
+            let after = rest[at + needle.len()..].chars().next();
+            let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let edge_is_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let inside = (edge_is_word(needle.chars().next()) && word(before))
+                || (edge_is_word(needle.chars().next_back()) && word(after));
+            hidden.push_str(&rest[..at]);
+            if long_enough && !inside {
+                hidden.push_str(super::run::HIDDEN_SECRET);
+            } else {
+                hidden.push_str(&needle);
+                left = true;
+            }
+            rest = &rest[at + needle.len()..];
+        }
+        hidden.push_str(rest);
+        text = hidden;
+    }
+    (text, left)
+}
+
+/// Removes the secret-looking answers from the step in the description
+/// `file`, and hides their values in the failure reasons and the
+/// cancellation reason of the same file where they are quoted (see
+/// [`hide_in_reason`]); returns how many answers it removed and where it
+/// left a reason that may still quote one. A file with none removed is not
+/// touched; one with some is replaced whole.
+fn clean_run_file(file: &Path) -> io::Result<(usize, Vec<String>)> {
+    let text = fs::read_to_string(file)?;
+    // Edited as a value, so every other field stays as it is.
+    let mut document: serde_norway::Value = serde_norway::from_str(&text)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let Some(answers) = document
+        .get_mut("step")
+        .filter(|step| step.get("kind").and_then(|kind| kind.as_str()) == Some("snippet"))
+        .and_then(|step| step.get_mut("answers"))
+        .and_then(|answers| answers.as_mapping_mut())
+    else {
+        return Ok((0, Vec::new()));
+    };
+    let secret: Vec<serde_norway::Value> = answers
+        .keys()
+        .filter(|name| name.as_str().is_some_and(crate::import::is_secret_name))
+        .cloned()
+        .collect();
+    if secret.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+    let mut values = Vec::new();
+    for name in &secret {
+        if let Some(value) = answers.remove(name) {
+            if let Some(value) = value.as_str().filter(|v| !v.trim().is_empty()) {
+                values.push(value.to_string());
+            }
+        }
+    }
+    let mut left = Vec::new();
+    let mut hide = |reason: &mut serde_norway::Value, what: String| {
+        if let Some(text) = reason.as_str() {
+            let (hidden, kept) = hide_in_reason(text, &values);
+            if hidden != text {
+                *reason = hidden.into();
+            }
+            if kept {
+                left.push(what);
+            }
+        }
+    };
+    if let Some(reason) = document.get_mut("cancel_reason") {
+        hide(reason, "the reason it was cancelled".to_string());
+    }
+    if let Some(hosts) = document.get_mut("hosts").and_then(|h| h.as_sequence_mut()) {
+        for host in hosts {
+            let name = host
+                .get("id")
+                .and_then(|id| id.as_str())
+                .unwrap_or("a host")
+                .to_string();
+            if let Some(reason) = host.get_mut("state").and_then(|s| s.get_mut("reason")) {
+                hide(reason, format!("the failure reason of {name}"));
+            }
+        }
+    }
+    let cleaned = serde_norway::to_string(&document)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let beside = file.with_extension("yaml.cleaning");
+    {
+        let mut out = fs::File::create(&beside)?;
+        out.write_all(cleaned.as_bytes())?;
+        out.sync_all()?;
+    }
+    fs::rename(&beside, file).inspect_err(|_| {
+        let _ = fs::remove_file(&beside);
+    })?;
+    Ok((secret.len(), left))
+}
+
 /// The run described in `folder`, called `id`.
 fn read_run(folder: &Path, id: &str) -> Result<StoredRun, ResultsError> {
     let path = folder.join(RUN_FILE);
@@ -930,6 +1194,22 @@ fn read_run(folder: &Path, id: &str) -> Result<StoredRun, ResultsError> {
             reason: error.to_string(),
         })?;
     run.id = id.to_string();
+    // A run kept before #94 and not cleaned yet: its secrets stay unread,
+    // in the step and in the reasons that quoted them (where that is sure).
+    let values = crate::workspace::secret_answer_values(&run.step);
+    if !values.is_empty() {
+        for host in &mut run.hosts {
+            if let HostState::Failed { reason } = &host.state {
+                host.state = HostState::Failed {
+                    reason: hide_in_reason(reason, &values).0,
+                };
+            }
+        }
+        run.cancel_reason = run
+            .cancel_reason
+            .map(|reason| hide_in_reason(&reason, &values).0);
+    }
+    run.step = crate::workspace::without_secret_answers(&run.step);
     Ok(run)
 }
 
