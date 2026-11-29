@@ -1816,6 +1816,7 @@ async fn connect_and_log_in(
         // timeouts).
         keepalive_interval: Some(hop.keepalive_interval.unwrap_or(hop.connect_timeout)),
         keepalive_max: KEEPALIVES_UNANSWERED,
+        gex: algorithms::group_exchange(hop.legacy_crypto),
         ..client::Config::default()
     });
     let negotiated = Arc::default();
@@ -1876,6 +1877,12 @@ async fn connect_and_log_in(
             Err(ClientError::Ssh(russh::Error::NoCommonAlgo { kind, theirs, .. })) => Err(
                 negotiation_failure(kind, theirs, &first_bytes.take(), hop.legacy_crypto),
             ),
+            // A group exchange whose group was refused, or another fault.
+            Err(ClientError::Ssh(russh::Error::KexInit)) => Err(algorithms::refused_group(
+                &first_bytes.take(),
+                hop.legacy_crypto,
+            )
+            .map_or_else(|| protocol(russh::Error::KexInit), OpenError::Negotiation)),
             Err(ClientError::Ssh(error)) => Err(protocol(error)),
         }
     }

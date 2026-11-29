@@ -571,6 +571,11 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   `legacy_crypto.rs`: it sends its KEXINIT and nothing more, so the app's
   failure card is `unsupported` and offers the system's ssh client, which
   hangs in its key exchange (the smoke's 22728, in `screensOf080`).
+  `--small-group-device <port>` runs a server with the same logins that
+  does only the group exchange (`diffie-hellman-group-exchange-sha256`
+  and `-sha1`) and sends a 1024-bit group (`ServerQuirks::send_group`,
+  #83): the app refuses it even with legacy crypto on (the smoke's 22730,
+  in `screensOf080`).
 - `scripts/linux-desktop-check.mjs` (`npm run test:linux-desktop`, #114) —
   drives the installed Linux app (or an AppImage) over WebDriver
   (`tauri-driver` + `WebKitWebDriver`) through docs/linux.md's desktop
@@ -971,7 +976,10 @@ isolate` taken out, the run fails on the host-key question's Trust once
   moved shortcut, a refused key, a snippet key sending once) and the
   Dracula colour scheme read from the xterm theme; and the
   `--unsupported-device` stand-in's card, **Open with the system ssh
-  (insecure)** and the **Insecure** tab. It leaves nothing behind (hosts,
+  (insecure)** and the **Insecure** tab; and the `--small-group-device`
+  card for a refused 1024-bit key-exchange group, with its system ssh
+  offer (#83; written without being run, the smoke is not run locally).
+  It leaves nothing behind (hosts,
   snippets file, preferences reset). The serial file transfer is not in
   it: the smoke test has no serial port (a virtual one needs a driver
   the runner cannot install, or a test seam in the core: #73 is open for

@@ -126,6 +126,8 @@ use enodix_core::session::{
     HostKeyQuestion, LoginPrompt, NegotiatedAlgorithms, OutputOptions, SessionEvent, SessionEvents,
     SessionManager, SessionState, SshAuth, SshTarget, TerminalType, DEFAULT_CONNECT_TIMEOUT,
 };
+use russh::client::GexParams;
+use russh::kex::dh::groups::{DhGroup, DH_GROUP14, DH_GROUP16};
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use russh::server::{
     Auth, ChannelOpenHandle, Handler, Msg, Response, Server, Session, VerifiedPublicKey,
@@ -450,6 +452,19 @@ pub struct ServerQuirks {
     /// [`ASKED_USERNAME`]'s question, and every answer given to it.
     first_question: Mutex<Option<(String, bool)>>,
     interactive_answers: Mutex<Vec<String>>,
+    /// The group-exchange group sent whatever the client asks (none:
+    /// russh's own choice), and the sizes the last client asked for.
+    group: Mutex<Option<DhGroup>>,
+    asked_group_sizes: Mutex<Option<GroupSizes>>,
+}
+
+/// The group sizes a client asks for in a Diffie-Hellman group exchange,
+/// in bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupSizes {
+    pub min: usize,
+    pub preferred: usize,
+    pub max: usize,
 }
 
 impl ServerQuirks {
@@ -472,6 +487,19 @@ impl ServerQuirks {
     /// The answers [`ASKED_USERNAME`]'s question got, oldest first; taken.
     pub fn interactive_answers(&self) -> Vec<String> {
         std::mem::take(&mut *self.interactive_answers.lock().unwrap())
+    }
+
+    /// From now on, a group exchange gets `group`, whatever size the
+    /// client asked for: a device whose moduli are all of that size (only
+    /// 2048 bits, or 1024 on old equipment).
+    pub fn send_group(&self, group: DhGroup) {
+        *self.group.lock().unwrap() = Some(group);
+    }
+
+    /// The group sizes the last client to start a group exchange asked
+    /// for.
+    pub fn asked_group_sizes(&self) -> Option<GroupSizes> {
+        *self.asked_group_sizes.lock().unwrap()
     }
 
     /// From now on, shells echo what is typed in this style.
@@ -2184,6 +2212,31 @@ impl Handler for ScriptedShell {
     async fn auth_succeeded(&mut self, _session: &mut Session) -> Result<(), Self::Error> {
         self.logins.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    async fn lookup_dh_gex_group(
+        &mut self,
+        asked: &GexParams,
+    ) -> Result<Option<DhGroup>, Self::Error> {
+        let sizes = GroupSizes {
+            min: asked.min_group_size(),
+            preferred: asked.preferred_group_size(),
+            max: asked.max_group_size(),
+        };
+        *self.quirks.asked_group_sizes.lock().unwrap() = Some(sizes);
+        if let Some(group) = self.quirks.group.lock().unwrap().clone() {
+            return Ok(Some(group));
+        }
+        // russh's own choice: the first built-in group above the preferred
+        // size, else the first in range, else the 2048-bit one.
+        let builtin = [&DH_GROUP14, &DH_GROUP16];
+        let above = builtin
+            .iter()
+            .find(|group| group.bit_size() > sizes.preferred);
+        let in_range = builtin
+            .iter()
+            .find(|group| (sizes.min..=sizes.max).contains(&group.bit_size()));
+        Ok(Some((*above.or(in_range).unwrap_or(&&DH_GROUP14)).clone()))
     }
 
     async fn authentication_banner(&mut self) -> Result<Option<String>, Self::Error> {
