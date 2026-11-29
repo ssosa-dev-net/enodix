@@ -19,7 +19,7 @@ use enodix_core::job::{
     APP_CLOSE_WAIT,
 };
 use enodix_core::workspace::HostId;
-use support::jobs::{folder, follow, host, run, Lab};
+use support::jobs::{approved, folder, follow, host, run, Lab};
 use support::{TestSshServer, WAIT};
 
 fn backup_options(configs: &ConfigStore) -> JobOptions {
@@ -231,7 +231,8 @@ async fn a_full_disk_and_a_refused_folder_fail_only_their_hosts() {
     fs::write(&local, bytes(300 * 1024)).unwrap();
 
     let plan = lab.plan(&folder(""), &send(&local, ""));
-    let ran = run(&support::manager(), plan, JobOptions::default(), WAIT * 3).await;
+    let options = approved(&plan);
+    let ran = run(&support::manager(), plan, options, WAIT * 3).await;
     let reason = ran.failure("full.yaml");
     assert!(!reason.is_empty(), "{reason}");
     assert_eq!(*ran.state("fine.yaml"), HostState::Done);
@@ -256,7 +257,8 @@ async fn a_full_disk_and_a_refused_folder_fail_only_their_hosts() {
         &folder(""),
         &send(&local, &format!("/{}", support::sftp::SFTP_LOCKED)),
     );
-    let ran = run(&support::manager(), plan, JobOptions::default(), WAIT * 3).await;
+    let options = approved(&plan);
+    let ran = run(&support::manager(), plan, options, WAIT * 3).await;
     let reason = ran.failure("locked.yaml");
     assert!(reason.to_lowercase().contains("permission"), "{reason}");
 }
@@ -275,7 +277,8 @@ async fn a_local_file_gone_before_the_run_fails_every_host() {
     fs::write(&local, bytes(10 * 1024)).unwrap();
     let plan = lab.plan(&folder(""), &send(&local, ""));
     fs::remove_file(&local).unwrap();
-    let ran = run(&support::manager(), plan, JobOptions::default(), WAIT * 3).await;
+    let options = approved(&plan);
+    let ran = run(&support::manager(), plan, options, WAIT * 3).await;
     for id in ["a.yaml", "b.yaml"] {
         let reason = ran.failure(id);
         assert!(reason.contains("image.bin"), "{id}: {reason}");
@@ -329,15 +332,11 @@ async fn a_local_file_changed_during_the_run_is_not_sent_as_the_planned_one() {
         let planned = bytes(100 * 1024);
         fs::write(&local, &planned).unwrap();
         let plan = lab.plan(&folder(""), &send(&local, ""));
-        let job = job::start(
-            &support::manager(),
-            plan,
-            JobOptions {
-                parallel: 1,
-                ..JobOptions::default()
-            },
-        )
-        .unwrap();
+        let options = JobOptions {
+            parallel: 1,
+            ..approved(&plan)
+        };
+        let job = job::start(&support::manager(), plan, options).unwrap();
         let changing = local.clone();
         let ran = follow(job, WAIT * 3, move |_, event| {
             if let JobEvent::State { host, state } = event {
@@ -395,7 +394,8 @@ async fn a_local_file_changed_while_it_is_sent_fails_the_host() {
     let planned = bytes(size);
     fs::write(&local, &planned).unwrap();
     let plan = lab.plan(&folder(""), &send(&local, ""));
-    let job = job::start(&support::manager(), plan, JobOptions::default()).unwrap();
+    let options = approved(&plan);
+    let job = job::start(&support::manager(), plan, options).unwrap();
     let changing = local.clone();
     let mut changed = false;
     let ran = follow(job, WAIT * 3, |_, event| {
@@ -446,7 +446,8 @@ async fn closing_the_app_while_a_file_is_sent_ends_it_and_says_what_was_left() {
         let recorder = runs.begin(&ws, &folder(""), &plan).unwrap();
         let run_id = recorder.id().to_string();
         let jobs = RunningJobs::new();
-        let job = job::start(&support::manager(), plan, JobOptions::default()).unwrap();
+        let options = approved(&plan);
+        let job = job::start(&support::manager(), plan, options).unwrap();
         let mut followed = jobs.follow(job.canceller(), recorder);
         let ending = jobs.clone();
         let mut closing = None;
@@ -515,7 +516,8 @@ async fn cancelling_a_file_sent_to_a_device_that_stopped_answering_ends_it_at_on
         let recorder = runs.begin(&ws, &folder(""), &plan).unwrap();
         let run_id = recorder.id().to_string();
         let jobs = RunningJobs::new();
-        let job = job::start(&support::manager(), plan, JobOptions::default()).unwrap();
+        let options = approved(&plan);
+        let job = job::start(&support::manager(), plan, options).unwrap();
         let mut followed = jobs.follow(job.canceller(), recorder);
         let id = followed.id();
         let ending = jobs.clone();
@@ -577,7 +579,8 @@ async fn a_run_again_after_its_folder_was_removed_is_refused() {
     let plan = lab.plan(&folder("Site"), &support::jobs::snippet("Show"));
     let mut recorder = runs.begin(&ws, &folder("Site"), &plan).unwrap();
     let id = recorder.id().to_string();
-    let job = job::start(&support::manager(), plan, JobOptions::default()).unwrap();
+    let options = approved(&plan);
+    let job = job::start(&support::manager(), plan, options).unwrap();
     fs::remove_dir_all(lab.root().join("Site")).unwrap();
     lab.reload();
     let ran = follow(job, WAIT * 3, |_, event| recorder.record(event).unwrap()).await;

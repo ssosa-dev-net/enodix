@@ -62,7 +62,21 @@ the key changed (a replaced device, a new key).
 
 Remembered keys are kept per host and port in a `known_hosts` file in the
 app's data folder, in OpenSSH's format. Every jump host on the way is checked
-the same way.
+the same way. Entries copied from `~/.ssh/known_hosts` count whether their
+names are plain or hashed (`|1|…`, as `ssh-keygen -H` and
+`HashKnownHosts yes` write them), so another key under a hashed name is
+shown as a change, not as a first connection.
+
+When a device has keys of several types, the app asks it first for the type
+already stored for it, as OpenSSH does: a device that gains an Ed25519 key in
+an upgrade keeps showing the RSA key you trusted rather than looking changed.
+
+Several copies of the app can remember keys at the same moment: each save
+takes a lock file (`known_hosts.lock`) beside the file, so none loses
+another's key. If another copy hangs while saving, a save gives up after 30
+seconds and the session says it could not get the lock. A host name with
+`[` or `]` is not remembered, since OpenSSH writes a host on another port as
+`[host]:port`.
 
 ### Host certificates
 
@@ -213,6 +227,11 @@ connection, so it reconnects by itself; one the device closes does not.
   **Copy text when it is selected** copies as soon as you select.
 - **Paste**: Ctrl+V, Ctrl+Shift+V or Shift+Insert. **Paste with a right
   click in the terminal** is a preference.
+- **Cisco escape**: Ctrl+Shift+6 (Ctrl-^) and Ctrl+6 both send the byte
+  0x1E to the device, on any keyboard layout (the key that prints `^`, or
+  the 6 key with Ctrl+Shift). It stops a ping or a traceroute, and with `x`
+  suspends a session. It is typed input: it reaches the multi-send group
+  and stops a snippet's steps. A key binding you set on Ctrl+Shift+6 wins.
 - **Font size**: Ctrl+= and Ctrl+- (or Ctrl+scroll) step the size; Ctrl+0
   resets it. The size, the **Terminal font** and the number of **Scrollback
   lines** are set in Preferences and apply to every terminal.

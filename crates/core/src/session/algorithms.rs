@@ -15,7 +15,7 @@
 
 use std::fmt;
 
-use russh::keys::{Algorithm, EcdsaCurve, HashAlg};
+use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PublicKey};
 use russh::{cipher, kex, mac, Preferred};
 
 /// One side's algorithms, per kind, as named on the wire.
@@ -205,6 +205,31 @@ pub(super) fn preferred(legacy_crypto: bool) -> Preferred {
         mac: list(MODERN_MACS, LEGACY_MACS, legacy_crypto).into(),
         ..Preferred::default()
     }
+}
+
+/// Puts the host-key algorithms of the types in `stored` (the keys trusted
+/// for the device) ahead of the others, each group in its own order, as
+/// OpenSSH does: a device that gains a key type (an Ed25519 key added in an
+/// upgrade) then presents the trusted key, not the new one, which would
+/// show as changed. Nothing is added: a stored type the session does not
+/// offer stays unoffered.
+pub(super) fn prefer_stored_key_types(preferred: &mut Preferred, stored: &[PublicKey]) {
+    // RSA keys are of one type whatever the signature hash.
+    fn same_type(offered: &Algorithm, stored: &Algorithm) -> bool {
+        match (offered, stored) {
+            (Algorithm::Rsa { .. }, Algorithm::Rsa { .. }) => true,
+            _ => offered == stored,
+        }
+    }
+    let is_stored = |algorithm: &Algorithm| {
+        stored
+            .iter()
+            .any(|key| same_type(algorithm, &key.algorithm()))
+    };
+    let (mut first, rest): (Vec<Algorithm>, Vec<Algorithm>) =
+        preferred.key.iter().cloned().partition(is_stored);
+    first.extend(rest);
+    preferred.key = first.into();
 }
 
 /// The algorithms a session offers to the device, in order of preference:

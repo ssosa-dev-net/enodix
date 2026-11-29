@@ -13,7 +13,7 @@
 # JSON line for each endpoint of a watched process not printed before:
 #
 #   {"kind":"tcp","pid":..,"name":..,"state":..,"local":..,"remote":..,
-#    "remotePid":..,"remoteName":..,"remoteWatched":..,"remoteTest":..}
+#    "localPort":..,"remotePid":..,"remoteName":..,"remoteWatched":..,"remoteTest":..}
 #   {"kind":"udp","pid":..,"name":..,"local":..}
 #   {"kind":"process","pid":..,"parent":..,"name":..}
 #
@@ -350,7 +350,7 @@ public static class ConnectionWatcher
                 output.WriteLine("{\"kind\":\"tcp\",\"pid\":" + r.Pid + ",\"name\":" + Quote(owner.Name)
                     + ",\"state\":" + Quote(r.State) + ",\"local\":" + Quote(r.Local) + ",\"remote\":" + Quote(r.Remote)
                     + ",\"remoteAddress\":" + Quote(r.RemoteAddress) + ",\"remotePort\":" + r.RemotePort
-                    + ",\"localAddress\":" + Quote(r.LocalAddress)
+                    + ",\"localAddress\":" + Quote(r.LocalAddress) + ",\"localPort\":" + r.LocalPort
                     + ",\"remotePid\":" + remotePid + ",\"remoteName\":" + Quote(remoteName)
                     + ",\"remoteWatched\":" + (remotePid != 0 && watched.ContainsKey(remotePid) ? "true" : "false")
                     + ",\"remoteTest\":" + (remotePid != 0 && test.Contains(remotePid) ? "true" : "false") + "}");

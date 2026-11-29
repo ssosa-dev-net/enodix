@@ -5,5 +5,6 @@
 /docs/
 package-lock.json
 /crates/core/tests/fixtures/
+/src/test/paste-plans.json
 # Written by scripts/measure.mjs --save
 /scripts/measure-baseline.json

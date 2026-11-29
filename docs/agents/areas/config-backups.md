@@ -169,6 +169,46 @@ failed][data-version]` ("Backed up" / "Not backed up", reason in the
   (russh quirk) stalls the backup too; a host key trusted once only does
   not let a fallback connection in; whether real platforms accept a
   second channel is #47's to find out.
+- Backup on login approval (#89, `job/login.rs`, `src/approvals.rs`). The
+  setting and perhaps the definition are the workspace's, so a backup
+  runs without asking only when `Approvals::login_backup_approved(
+  LoginBackupKey { workspace id, host id, address, port, profile })` (all
+  the workspace's to change, so all kept, as agent forwarding keeps
+  address and port; built once at `plan`, `LoginBackup::key()`) and
+  `trusts(platform)`.
+  Otherwise, in the spawned task, before anything is sent:
+  `report_backup(LoginBackupOutcome::Asking { question:
+  LoginBackupQuestion { name, commands (privilege, paging, show config, in
+  sending order), enable_secret_of (the profile, when a secret, a
+  privilege command and a privilege prompt are all there), platform:
+  PlatformInUse, platform_approved } })` and wait on a oneshot kept in
+  `LoginBackupGate.waiting` by session id; `LoginBackupGate::decide(id,
+  LoginBackupDecision::NotNow | Always)` (shell command
+  `session_decide_login_backup`, `Configs.1` is the gate) answers;
+  `NotAsking` when nothing waits. `NotNow` → `Declined`, nothing sent;
+  `Always` → `approve_platform` (only if from the workspace) and
+  `approve_login_backup` (a failed write still runs this once). Every run
+  then reports `Started` before sending anything. The wait checks
+  `SessionManager::is_connected` every 250 ms: a closed session ends it
+  sending nothing; a reconnect's question replaces the old one. No "this
+  time only" answer: the secret is typed only for a built-in or approved
+  definition. No tab memory: a reconnect after Not now asks again. The
+  shell emits `config-saved` only for the three ends. `LoginBackup::plan`
+  takes `&LoginBackupGate` (tests: `LoginBackupGate::default()` = in
+  memory, nothing approved). Interface: `LoginBackupCheck.svelte`
+  (`[data-login-backup-question]`, `[data-login-backup-command]`,
+  `[data-login-backup-unapproved]` with `PlatformReview`,
+  `[data-login-backup-decision=notNow|always]`), a bar under the terminal
+  (the terminal stays usable); header marker kinds `asking` ("Back up?",
+  warning colour), `started` ("Backing up"), `declined` ("Not backed up").
+  The relay keeps the last event, so a window taking the session later
+  sees the question. Tests: `tests/login_backup.rs` (asks and sends
+  nothing, no second shell, until Always; kept across a new manager; Not
+  now and closing send nothing and ask again; a changed definition asks
+  on an approved host and again once changed more); the other tests use
+  `Site::new`, which approves r1. Smoke `jobs`: the question, its
+  commands, Always, `approvals.json` written, then the old checks. Known
+  limit: one question per host (a folder of 500 hosts asks 500 times).
 - Config history in a real window (#78, redesign spec #61). The history
   tab's `[data-config-action=detach]` "Open in window" →
   `window_detach_configs { host }` opens (or focuses) the window

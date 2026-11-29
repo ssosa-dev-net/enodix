@@ -1709,6 +1709,10 @@ async fn connect_and_log_in(
         .revoked(hop.host, hop.port)
         .map_err(unreadable)?;
     let mut preferred = algorithms::preferred(hop.legacy_crypto);
+    // The key types already trusted first. Only a preference: the check of
+    // the key presented still decides, and reports a damaged entry.
+    let stored = known_hosts.trusted(hop.host, hop.port).unwrap_or_default();
+    algorithms::prefer_stored_key_types(&mut preferred, &stored);
     if !authorities.is_empty() {
         // Asked for only when an authority could vouch for the host: a
         // certificate nothing trusts would only fall back to its key.
