@@ -96,6 +96,8 @@
   import UpdateNotice from "./lib/UpdateNotice.svelte";
   import DataNotice from "./lib/DataNotice.svelte";
   import VaultNotice from "./lib/VaultNotice.svelte";
+  import BottomNotices from "./lib/BottomNotices.svelte";
+  import JobNotice from "./lib/JobNotice.svelte";
   import AgentRequestNotice from "./lib/AgentRequestNotice.svelte";
   import AgentQuestionCard from "./lib/AgentQuestionCard.svelte";
   import { startUpdates } from "./lib/updates.svelte";
@@ -2355,14 +2357,6 @@
             {/if}
           </div>
         {/each}
-        <RestoreBar
-          offer={noTabsOpen ? layoutOffered : null}
-          closed={closedTabs.length}
-          reconnectable={reconnectableTabs.length}
-          onrestore={() => void restoreKept({ kind: "last" })}
-          ondismiss={dismissOffer}
-          onconnectall={() => void connectClosed(closedTabs, null)}
-        />
         {#each viewTabs as item (item.tab)}
           {@const place = placement.get(item.tab)}
           {@const rect = place ? rects[place.pane] : undefined}
@@ -2612,16 +2606,7 @@
   />
 {/if}
 
-<UpdateNotice live={liveSessions} />
 <DataNotice />
-<VaultNotice
-  unlocks={vaultUnlocks}
-  onlocked={() => {
-    reopenAfterUnlock = false;
-    vaultLocked = true;
-  }}
-/>
-<AgentRequestNotice />
 <AgentQuestionCard />
 
 {#if savingLayout}
@@ -2646,65 +2631,86 @@
   />
 {/if}
 
-{#if jobNotice}
-  {@const notice = jobNotice}
-  <div class="job-notice" role="status" data-job-still-running={notice.run}>
-    <span>{notice.text} Find it in Jobs.</span>
-    <button
-      type="button"
-      class="compact"
-      data-job-notice="show"
-      onclick={() => {
-        jobNotice = null;
-        void changePreferences({ sideView: "jobs", leftPanelHidden: false });
-      }}>Show in Jobs</button
-    >
-    <button
-      type="button"
-      class="compact dismiss"
-      data-job-notice="dismiss"
-      aria-label="Dismiss"
-      onclick={() => (jobNotice = null)}
-      ><X size={14} aria-hidden="true" /></button
-    >
-  </div>
-{/if}
+<BottomNotices>
+  {#if jobNotice}
+    {@const notice = jobNotice}
+    <JobNotice role="status" data-job-still-running={notice.run}>
+      <span>{notice.text} Find it in Jobs.</span>
+      <button
+        type="button"
+        class="compact"
+        data-job-notice="show"
+        onclick={() => {
+          jobNotice = null;
+          void changePreferences({ sideView: "jobs", leftPanelHidden: false });
+        }}>Show in Jobs</button
+      >
+      <button
+        type="button"
+        class="compact dismiss"
+        data-job-notice="dismiss"
+        aria-label="Dismiss"
+        onclick={() => (jobNotice = null)}
+        ><X size={14} aria-hidden="true" /></button
+      >
+    </JobNotice>
+  {/if}
 
-{#each hungWindows as hung (hung.window)}
-  <div class="job-notice hung" role="alert" data-not-answering={hung.window}>
-    <span
-      >The window of {hung.names.join(", ")} is not answering. Its sessions stay open:
-      bring them here (without their earlier output), or wait for it.</span
-    >
-    <button
-      type="button"
-      class="compact"
-      data-not-answering-action="take-back"
-      onclick={() => void takeBack(hung.window)}>Bring them here</button
-    >
-    <button
-      type="button"
-      class="compact"
-      data-not-answering-action="wait"
-      onclick={() =>
-        (notAnswering = notAnswering.filter(
-          (each) => each.window !== hung.window,
-        ))}>Wait</button
-    >
-  </div>
-{/each}
-{#if takeBackError}
-  <div class="job-notice" role="alert" data-take-back-error>
-    <span>The sessions could not be brought here: {takeBackError}</span>
-    <button
-      type="button"
-      class="compact dismiss"
-      aria-label="Dismiss"
-      onclick={() => (takeBackError = null)}
-      ><X size={14} aria-hidden="true" /></button
-    >
-  </div>
-{/if}
+  {#each hungWindows as hung (hung.window)}
+    <JobNotice hung role="alert" data-not-answering={hung.window}>
+      <span
+        >The window of {hung.names.join(", ")} is not answering. Its sessions stay
+        open: bring them here (without their earlier output), or wait for it.</span
+      >
+      <button
+        type="button"
+        class="compact"
+        data-not-answering-action="take-back"
+        onclick={() => void takeBack(hung.window)}>Bring them here</button
+      >
+      <button
+        type="button"
+        class="compact"
+        data-not-answering-action="wait"
+        onclick={() =>
+          (notAnswering = notAnswering.filter(
+            (each) => each.window !== hung.window,
+          ))}>Wait</button
+      >
+    </JobNotice>
+  {/each}
+  {#if takeBackError}
+    <JobNotice role="alert" data-take-back-error>
+      <span>The sessions could not be brought here: {takeBackError}</span>
+      <button
+        type="button"
+        class="compact dismiss"
+        aria-label="Dismiss"
+        onclick={() => (takeBackError = null)}
+        ><X size={14} aria-hidden="true" /></button
+      >
+    </JobNotice>
+  {/if}
+  <UpdateNotice live={liveSessions} />
+  <AgentRequestNotice />
+  <VaultNotice
+    unlocks={vaultUnlocks}
+    onlocked={() => {
+      reopenAfterUnlock = false;
+      vaultLocked = true;
+    }}
+  />
+  {#if layout}
+    <RestoreBar
+      offer={noTabsOpen ? layoutOffered : null}
+      closed={closedTabs.length}
+      reconnectable={reconnectableTabs.length}
+      onrestore={() => void restoreKept({ kind: "last" })}
+      ondismiss={dismissOffer}
+      onconnectall={() => void connectClosed(closedTabs, null)}
+    />
+  {/if}
+</BottomNotices>
 
 {#if switcher}
   <WorkspacesDialog
@@ -2864,39 +2870,6 @@
     min-width: 0;
     min-height: 0;
     overflow: hidden;
-  }
-
-  .job-notice {
-    position: fixed;
-    left: 50%;
-    bottom: calc(var(--space-4) + 1.75rem);
-    transform: translateX(-50%);
-    z-index: 30;
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    max-width: min(36rem, calc(100vw - 2 * var(--space-4)));
-    padding: var(--space-1-5) var(--space-2) var(--space-1-5) var(--space-3);
-    background: var(--dialog);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-md);
-    box-shadow: var(--shadow);
-    font-size: var(--text-sm);
-  }
-
-  /* Above a job's notice, which sits where this would. */
-  .job-notice.hung {
-    bottom: calc(var(--space-8) + 4.5rem);
-    border-color: var(--warning);
-  }
-
-  .job-notice .dismiss {
-    border-color: transparent;
-    background: none;
-    width: var(--control-height-small);
-    height: var(--control-height-small);
-    padding: 0;
-    color: var(--muted);
   }
 
   .slot.view {

@@ -129,18 +129,7 @@
 
 <style>
   .notice {
-    position: fixed;
-    /* Bottom centre, above the status line: the data card is at the top
-       right, the restore bar (#219) at the bottom right. */
-    left: 50%;
-    transform: translateX(-50%);
-    bottom: 2.5rem;
-    /* Above the restore bar's cards (#219, z-index 20), which a narrow
-       window brings under it: this card is the one to answer first. */
-    z-index: 25;
-    width: min(26rem, calc(100% - 2rem));
-    max-height: calc(100% - 6rem);
-    overflow: auto;
+    /* In the bottom notices (BottomNotices.svelte), which place it. */
     display: grid;
     gap: var(--space-1-5);
     padding: var(--space-3) var(--space-3);

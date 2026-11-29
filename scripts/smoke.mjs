@@ -1338,6 +1338,89 @@ async function sidePanels({
   await devtools.send("Browser.setWindowBounds", { windowId, bounds });
 }
 
+/**
+ * The bottom notices (#98) at each of `widths`: the window is set that
+ * wide, and then no two notices in their column overlap, and a mouse at
+ * every button of theirs reaches that button (nothing drawn over it). The
+ * window gets its size back. `need`: the notices that must be up (their
+ * selectors). Resolves to what was up, by marker.
+ */
+async function bottomNoticesClear(evaluate, where, need, widths) {
+  const devtools = evaluate.devtools;
+  const { windowId, bounds } = await devtools.send(
+    "Browser.getWindowForTarget",
+  );
+  const up = new Set();
+  try {
+    for (const width of widths) {
+      await devtools.send("Browser.setWindowBounds", {
+        windowId,
+        bounds: { width, height: bounds.height },
+      });
+      await until(
+        `${where} at ${width} px`,
+        async () =>
+          Math.abs((await evaluate("window.innerWidth")) - width) <= 1,
+      );
+      await sleep(300);
+      const seen = await evaluate(`(() => {
+        const column = document.querySelector("[data-bottom-notices]");
+        if (!column) return null;
+        const notices = [...column.children].filter(
+          (each) => each.getBoundingClientRect().height > 0,
+        );
+        const marker = (each) =>
+          [...each.attributes].find((a) => a.name.startsWith("data-"))?.name ??
+          each.tagName;
+        const overlaps = [];
+        notices.forEach((one, i) =>
+          notices.slice(i + 1).forEach((other) => {
+            const a = one.getBoundingClientRect();
+            const b = other.getBoundingClientRect();
+            if (a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom)
+              overlaps.push(marker(one) + " and " + marker(other));
+          }),
+        );
+        return {
+          markers: notices.map(marker),
+          overlaps,
+          buttons: column.querySelectorAll("button").length,
+        };
+      })()`);
+      if (!seen) fail(`${where}: no bottom notices at ${width} px`);
+      for (const selector of need) {
+        if (
+          !(await evaluate(
+            `!!document.querySelector("[data-bottom-notices] " + ${JSON.stringify(selector)})`,
+          ))
+        )
+          fail(`${where}: ${selector} is not among the bottom notices`);
+      }
+      if (seen.overlaps.length)
+        fail(`${where} at ${width} px: ${seen.overlaps.join(", ")} overlap`);
+      for (let index = 0; index < seen.buttons; index++) {
+        await reachableElement(
+          evaluate,
+          `document.querySelectorAll("[data-bottom-notices] button")[${index}]`,
+          `button ${index + 1} of the bottom notices at ${width} px`,
+        );
+      }
+      seen.markers.forEach((marker) => up.add(marker));
+    }
+  } finally {
+    await devtools.send("Browser.setWindowBounds", {
+      windowId,
+      bounds: { width: bounds.width, height: bounds.height },
+    });
+  }
+  await until(
+    `${where} as wide as before`,
+    async () =>
+      Math.abs((await evaluate("window.innerWidth")) - bounds.width) <= 1,
+  );
+  return [...up];
+}
+
 async function until(description, probe, timeout = TIMEOUT_MS) {
   const deadline = Date.now() + timeout;
   let last;
@@ -4387,6 +4470,18 @@ async function vaultUpkeep({ current, vaultFile, hostRow, step }) {
     shown("[data-vault-notice=older]"),
   );
   await checkContrast(ev, "older vault file");
+  // The vault card with the other bottom notices up (the restore bar's
+  // card, when the last layout is on offer): laid out one above the other
+  // at a narrow, a middle and a wide window, none covering another.
+  const upTogether = await bottomNoticesClear(
+    ev,
+    "the vault card",
+    ["[data-vault-notice=older]"],
+    [600, 1000, 1400],
+  );
+  step(
+    `the bottom notices (${upTogether.join(", ")}) did not cover each other at 600, 1000 and 1400 px`,
+  );
   await clickOn("button[data-vault-notice=accept]");
   await until(
     "the older file accepted",

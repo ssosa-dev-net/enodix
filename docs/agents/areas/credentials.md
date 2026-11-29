@@ -194,7 +194,7 @@ vault-repeat`, `[data-vault-differ]`, `[data-vault-warning]`,
   (its `local_folder()`, or `ENODIX_DATA_DIR`); an app answering
   `VaultStatus::Missing` is refused the same way. Shell: `vault_older_file`,
   `vault_accept_file`, `vault_forget_missing`, `VaultFailure` kind
-  `missing`. Interface: `VaultNotice.svelte` (bottom centre, clear of the restore bar of #219; never blocks:
+  `missing`. Interface: `VaultNotice.svelte` (in the bottom notices, `window.md`; never blocks:
   `[data-vault-notice=missing|older]`, buttons `look-again`, `turn-off`,
   `accept`, `dismiss`; "look again" finding the file back locks the vault
   and the unlock screen shows without reopening the workspace), the status
@@ -207,8 +207,17 @@ vault-repeat`, `[data-vault-differ]`, `[data-vault-warning]`,
   `a_vault_file_gone_while_the_vault_is_on_is_refused_with_the_reason`,
   `src/lib/VaultNotice.test.ts`; smoke `vaultUpkeep` (an older file put
   back and accepted; the file removed, the window open with the card, put
-  back, looked for again, unlocked). Known limit: on Linux the vault and
-  the record share one folder (written in `docs/trust.md`).
+  back, looked for again, unlocked). Known limits (written in
+  `docs/trust.md`): on Linux the vault and the record share one folder; a
+  vault file written before the record (0.8.1 and before: no id in its
+  body) reads as another vault, so a backup made before the upgrade put
+  back is not noticed. Treating "no id, record has one" as older was
+  rejected: an older version on another computer sharing the roaming
+  folder writes such files, and every save there would warn here. The
+  generation counts saves on every computer (it is in the sealed body);
+  the record holds the last one this computer saw. Turning the vault off
+  on another computer deletes the roaming file, so this one shows
+  `missing` until **Turn the vault off** here.
 - Edge testing (#117, `tests/edge_vault.rs`, `tests/edge_logins.rs`). What
   was tried and holds: a vault file cut at every length, 600 random byte
   flips, another vault's body under the right header (checksum made right

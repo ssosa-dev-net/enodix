@@ -157,8 +157,10 @@ holds 2,560 bytes per entry, is named before anything is moved).
 The app keeps a small record of the vault, `<local folder>\vault-record`,
 apart from the vault, which roams with your settings. It holds whether the
 vault is on, the vault's id (random, made when it was turned on, and kept
-inside the sealed file too) and how many times it was saved on this
-computer. Nothing else: no password, nothing derived from one, nothing of
+inside the sealed file too) and how many times it has been saved. That
+count is kept inside the sealed file and goes up at every save, on any
+computer the vault roams to; the record keeps the count this computer last
+saw. Nothing else: no password, nothing derived from one, nothing of
 what the vault holds. With it the app notices two things a file alone
 could not tell:
 
@@ -167,7 +169,10 @@ could not tell:
   missing, and offers to look again once it is back, or to turn the vault
   off (logins are saved in Credential Manager from then on). The rest of
   the app works meanwhile. `enodix-cli` refuses then too, with the reason.
-- **The vault file is older** than the one last saved on this computer (a
+  Turning the vault off on another computer that shares your roaming
+  settings deletes the file too, so this computer then says it is missing:
+  if that is what happened, **Turn the vault off** here as well.
+- **The vault file is older** than the one this computer last saw (a
   backup put back, a sync that rolled it back). It opens as it is, as
   restoring a backup is yours to do, and the app says so after the unlock:
   changes saved here since are not in it. **Use this file as it is**, or
@@ -176,9 +181,19 @@ could not tell:
 A file saved on another computer since (a roaming profile) is newer, not
 older, and says nothing; so does a missing record (another computer, the
 first start after an upgrade), an unreadable one or one of another vault.
-The record catches a vault file put back, deleted or replaced on its own;
-not someone who can write both folders (your own programs can), nor a
-record removed too. **On Linux** the vault and its record are in the same
+
+**Only vault files written by this version or a later one are noticed when
+put back older.** A vault file written by an earlier version (0.8.1 and
+before) has no id inside, so it reads as another vault: put back, it opens
+without a word, and its next save starts a new record. Every backup made
+before you upgraded is of that kind; backups made from this version on are
+covered. The app cannot tell such a file from one written meanwhile by an
+older version on another computer that shares your roaming settings, so it
+does not warn about either.
+
+The record catches a vault file of this version put back, and any vault
+file deleted while the vault is on; not someone who can write both folders
+(your own programs can), nor a record removed too. **On Linux** the vault and its record are in the same
 folder, so restoring the whole folder from a backup restores both, and an
 older vault is not noticed.
 

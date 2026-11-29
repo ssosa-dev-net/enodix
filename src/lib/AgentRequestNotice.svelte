@@ -102,13 +102,7 @@
 
 <style>
   .notice {
-    position: fixed;
-    right: 1rem;
-    bottom: 2.5rem; /* above the status line */
-    z-index: 12;
-    width: min(26rem, calc(100% - 2rem));
-    max-height: calc(100% - 6rem);
-    overflow: auto;
+    /* In the bottom notices (BottomNotices.svelte), which place it. */
     display: grid;
     gap: var(--space-1-5);
     padding: var(--space-3) var(--space-3);
