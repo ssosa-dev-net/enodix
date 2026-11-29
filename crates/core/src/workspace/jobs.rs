@@ -85,6 +85,32 @@ pub fn secret_answers(step: &JobStep) -> Vec<String> {
     }
 }
 
+/// `step` as a record may keep it: a snippet's answers to secret-looking
+/// variables left out (see [`secret_answers`]); any other step as it is.
+pub fn without_secret_answers(step: &JobStep) -> JobStep {
+    match step {
+        JobStep::Snippet { name, answers } => JobStep::Snippet {
+            name: name.clone(),
+            answers: kept_answers(answers),
+        },
+        other => other.clone(),
+    }
+}
+
+/// The answers of `step` to secret-looking variables (see
+/// [`secret_answers`]): the texts a device might echo back. Empty answers
+/// are left out.
+pub fn secret_answer_values(step: &JobStep) -> Vec<String> {
+    match step {
+        JobStep::Snippet { answers, .. } => answers
+            .iter()
+            .filter(|(name, value)| crate::import::is_secret_name(name) && !value.trim().is_empty())
+            .map(|(_, value)| value.clone())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// `answers` without those whose names look like secrets.
 fn kept_answers(answers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     answers
