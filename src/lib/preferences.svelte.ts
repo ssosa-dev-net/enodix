@@ -34,6 +34,9 @@ export interface Preferences {
   confirmMultiLinePaste: boolean;
   /** A single line that ends with its line break asks first too. */
   confirmLineBreakPaste: boolean;
+  /** A restored layout connects its tabs at once, production hosts
+   * excepted (#104). Off: each tab waits, closed. */
+  reconnectRestoredTabs: boolean;
   /** Look for a newer version at start (off: no connection on its own). */
   checkForUpdates: boolean;
   /** The side view the rail selected; `leftPanelWidth` is its width and
@@ -92,6 +95,7 @@ export const preferences = $state({
     highlighting: true,
     confirmMultiLinePaste: true,
     confirmLineBreakPaste: false,
+    reconnectRestoredTabs: false,
     checkForUpdates: true,
     sideView: "hosts",
     leftPanelWidth: PANEL_WIDTHS.left,
