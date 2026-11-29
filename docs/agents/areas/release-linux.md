@@ -38,9 +38,15 @@ NothingOffered | NotifyOnly | NoUpdater`; `UpdateOffer::is_version`
   `portableUpdateCheck` (after the restart); it writes an empty
   `target/release/uninstall.exe` for the first launch, `portable.txt` for
   the restart, and removes both. Release: NSIS only (no
-  WiX), `currentUser`, `createUpdaterArtifacts`, `requireSignedVersion`;
+  WiX), `currentUser`, `createUpdaterArtifacts`, `requireSignedVersion`
+  (the plugin then refuses a signature whose trusted comment, which the
+  release key signs, names no version or another one than the manifest's;
+  the shell registers the updater only when
+  `update::updater_config_installs` finds the release key and
+  `requireSignedVersion: true`, else the build only announces updates and
+  says why on stderr, #98; every release since 0.6.0 names its version);
   the script verifies the `.sig` against the public key (minisign in
-  node crypto), zips with Windows' `System32\tar.exe` (Git's tar cannot
+  node crypto) and fails one that does not name the version, zips with Windows' `System32\tar.exe` (Git's tar cannot
   zip), writes `SHA256SUMS.txt`, uploads nothing. The release build
   overwrites `target/release/enodix.exe`: rerun `app:build` before the
   smoke. No real key exists yet (`src-tauri/updater-key.pub` is the

@@ -3881,7 +3881,19 @@ pub fn run() {
     // installs updates (`InstallKind::detect`): elsewhere the address is
     // used for the check alone, and the plugin is left out.
     let updater_config = context.config().plugins.0.get("updater").cloned();
-    let updater_plugin = cfg!(windows) && updater_config.is_some();
+    // The updater only with a configuration that requires the signature to
+    // name the version (#98); a build without it only announces updates.
+    let updater_plugin = cfg!(windows)
+        && match &updater_config {
+            None => false,
+            Some(config) => match enodix_core::update::updater_config_installs(config) {
+                Ok(()) => true,
+                Err(error) => {
+                    eprintln!("the updater is off: its configuration {error}");
+                    false
+                }
+            },
+        };
     let mut builder = tauri::Builder::<Runtime>::new()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init());

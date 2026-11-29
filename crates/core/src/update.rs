@@ -200,6 +200,37 @@ pub enum InstallRefused {
     NoUpdater,
 }
 
+/// Why a build's updater configuration may not install updates.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum UpdaterConfigError {
+    #[error("it names no release key (`pubkey`)")]
+    NoReleaseKey,
+    #[error(
+        "it does not require the signature to name the version it was signed for \
+         (`requireSignedVersion`), so an older signed release could be offered as a newer one"
+    )]
+    SignedVersionNotRequired,
+}
+
+/// Whether the updater's part of a build's configuration (the Tauri
+/// updater plugin's, as `scripts/release.mjs` writes it) may install
+/// updates: it names the release key, and it requires the signature's
+/// trusted comment, which the release key signs, to name the version the
+/// release server announces (`requireSignedVersion`). Without that, the
+/// updater accepts a signature that names no version, so the server could
+/// pair a higher version number with an older signed installer. A build
+/// whose configuration does not pass only announces updates.
+pub fn updater_config_installs(config: &serde_json::Value) -> Result<(), UpdaterConfigError> {
+    match config.get("pubkey").and_then(serde_json::Value::as_str) {
+        Some(key) if !key.trim().is_empty() => {}
+        _ => return Err(UpdaterConfigError::NoReleaseKey),
+    }
+    if config.get("requireSignedVersion") != Some(&serde_json::Value::Bool(true)) {
+        return Err(UpdaterConfigError::SignedVersionNotRequired);
+    }
+    Ok(())
+}
+
 /// The outcome of a check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
