@@ -38,7 +38,13 @@
   } from "./modem";
   import { sizeText } from "./files";
   import { startSteps, stepsPreview, stopSteps } from "./steps";
-  import { ENVIRONMENT_NAMES, planPaste, type PastePlan } from "./paste";
+  import {
+    ENVIRONMENT_NAMES,
+    approvePaste,
+    forgetPaste,
+    planPaste,
+    type PastePlan,
+  } from "./paste";
   import {
     fontStack,
     isDark,
@@ -743,6 +749,7 @@
   let sendLines: (
     lines: string[],
     lineDelayMs: number,
+    token: string,
   ) => Promise<void> = async () => {};
 
   /**
@@ -750,13 +757,15 @@
    * one member's part of a multi-send group paste that was already planned
    * and confirmed: `lineDelayMs` apart, stopping if the session ends or
    * its tab leaves the group (#123; the shell refuses such a line too).
-   * Resolves once the last line is sent (or it stopped).
+   * Resolves once the last line is sent (or it stopped). `token`: the
+   * group plan's, which every line goes out with (#116).
    */
   export function pasteLines(
     lines: string[],
     lineDelayMs: number,
+    token: string,
   ): Promise<void> {
-    return sendLines(lines, lineDelayMs);
+    return sendLines(lines, lineDelayMs, token);
   }
 
   /** The core's id for the session, once it has opened. */
@@ -1124,14 +1133,25 @@
       // A session that ended takes nothing (and asks nothing).
       if (ended()) return;
       const rules = untrack(() => safety);
-      // A paste the core cannot plan is not sent (it may need asking).
-      const plan = await planPaste(text, rules);
-      if (ended()) return;
+      // Planned by the core for this session (its own record of the host),
+      // with the token every line goes out with (#116). A paste the core
+      // cannot plan is not sent (it may need asking).
+      const id = session?.id;
+      if (id === undefined) return;
+      const plan = await planPaste(text, rules, id);
+      if (ended()) {
+        void forgetPaste(plan.token);
+        return;
+      }
       if (plan.confirm) {
         const send = await ask(plan, rules);
-        if (!send || ended()) return;
+        if (!send || ended()) {
+          void forgetPaste(plan.token);
+          return;
+        }
+        await approvePaste(plan.token);
       }
-      await pasteEach(plan.lines, plan.lineDelayMs, false);
+      await pasteEach(plan.lines, plan.lineDelayMs, false, plan.token);
     };
     /**
      * Sends the lines to this session (never fanned out, #123); `group`:
@@ -1142,6 +1162,7 @@
       lines: string[],
       lineDelayMs: number,
       group: boolean,
+      token: string,
     ) => {
       // One id for the paste: the core refuses all of it or none.
       const id = newPasteId();
@@ -1154,11 +1175,13 @@
         if (group && untrack(() => groupSize) === null) return;
         pastingGroup = group;
         pasteId = id;
+        pasteToken = token;
         try {
           input?.paste(line);
         } finally {
           pastingGroup = false;
           pasteId = undefined;
+          pasteToken = undefined;
         }
       }
     };
@@ -1184,8 +1207,8 @@
       }
       void queuePaste(() => sendPaste(text));
     };
-    sendLines = (lines, lineDelayMs) =>
-      queuePaste(() => pasteEach(lines, lineDelayMs, true));
+    sendLines = (lines, lineDelayMs, token) =>
+      queuePaste(() => pasteEach(lines, lineDelayMs, true, token));
     const paste = async () => {
       try {
         pasteText(await navigator.clipboard.readText());
@@ -1237,6 +1260,19 @@
       event.stopPropagation();
       pasteText(event.clipboardData?.getData("text/plain") ?? "");
     };
+    // Text the system enters into the terminal's text box (an input
+    // method, dictation, clipboard history, a tool that types for the user:
+    // an `input` event, #187) is a paste when it holds a line break: planned
+    // and asked about as one, never sent as typed (the core refuses several
+    // lines marked typed). A composed character or word goes on as typed.
+    const oninput = (event: Event) => {
+      const data = (event as InputEvent).data;
+      if (!data || !/[\r\n]/.test(data)) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (event.target instanceof HTMLTextAreaElement) event.target.value = "";
+      pasteText(data);
+    };
     // Copy-on-select copies what the mouse selects (not a search match),
     // when the button is released, wherever the drag ends. (Copying later,
     // outside the click, is refused by the webview.)
@@ -1271,6 +1307,7 @@
       wheel = 0;
     };
     container.addEventListener("paste", onpaste, { capture: true });
+    container.addEventListener("input", oninput, { capture: true });
     container.addEventListener("mousedown", onmousedown, { capture: true });
     container.addEventListener("contextmenu", oncontextmenu);
     container.addEventListener("wheel", onwheel, {
@@ -1282,6 +1319,8 @@
     /** Set while one of this member's lines of a group paste goes out. */
     let pastingGroup = false;
     let pasteId: number | undefined;
+    /** The plan's token the pasted line going out now carries (#116). */
+    let pasteToken: string | undefined;
     const encoder = new TextEncoder();
     const size = () => ({ cols: terminal.cols, rows: terminal.rows });
     currentSize = size;
@@ -1312,16 +1351,18 @@
         : encoder.encode(data);
       const group = origin === "pasted" && pastingGroup;
       const paste = pasteId;
+      const token = origin === "pasted" ? pasteToken : undefined;
       const send = () => {
         // Only a connected session shares (input while connecting is
         // dropped by the core anyway, and must not reach the other members).
         if (status.state !== "connected") session?.write(bytes);
-        else if (group) session?.input(bytes, "group-paste", paste);
+        else if (group) session?.input(bytes, "group-paste", paste, token);
         else
           session?.input(
             bytes,
             origin,
             origin === "pasted" ? paste : undefined,
+            token,
           );
       };
       if (session) send();
@@ -1453,6 +1494,7 @@
       disposed = true;
       pasteQuestion?.answer(false);
       container.removeEventListener("paste", onpaste, { capture: true });
+      container.removeEventListener("input", oninput, { capture: true });
       container.removeEventListener("mousedown", onmousedown, {
         capture: true,
       });

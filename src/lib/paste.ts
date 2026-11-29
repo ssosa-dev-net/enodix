@@ -19,6 +19,9 @@ export interface PastePlan {
   controls: boolean;
   /** The bracketed-paste end marker was in it and is not sent. */
   markerRemoved: boolean;
+  /** What every line goes out with: the core sends no pasted line without
+   * its plan's token, nor before the yes when the plan asks (#116). */
+  token: string;
 }
 
 /** For sessions without an inventory host (quick connect). */
@@ -33,18 +36,36 @@ export const ENVIRONMENT_NAMES: Record<Environment, string> = {
 /** How one paste goes out to the multi-send group's members. */
 export interface GroupPastePlan {
   /** Each member's own plan, in the order the members were given. */
-  members: PastePlan[];
+  members: Omit<PastePlan, "token">[];
   /** Whether the user confirms it once, before any member gets a line. */
   confirm: boolean;
   /** The strictest member environment, for how the question looks. */
   environment: Environment | null;
+  /** What every member's lines go out with (#116). */
+  token: string;
 }
 
-/** How a paste goes out to the group: each member's text and safety. */
+/** How a paste goes out to the group, read at the group's `revision`:
+ * each member's session and text (the core takes each session's safety
+ * from its own record; `safety` is what the window shows). */
 export function planGroupPaste(
-  members: { text: string; safety: PasteSafety }[],
+  members: { session: number; text: string; safety: PasteSafety }[],
+  revision: number,
 ): Promise<GroupPastePlan> {
-  return invoke<GroupPastePlan>("paste_plan_group", { members });
+  return invoke<GroupPastePlan>("paste_plan_group", {
+    revision,
+    members: members.map(({ session, text }) => ({ session, text })),
+  });
+}
+
+/** The user said yes to the paste of `token`: its lines may go out. */
+export function approvePaste(token: string) {
+  return invoke<boolean>("paste_approve", { token });
+}
+
+/** The paste of `token` is not sent (cancelled). */
+export function forgetPaste(token: string) {
+  return invoke<void>("paste_forget", { token });
 }
 
 /**
@@ -57,10 +78,12 @@ export function joinConfirmations(
   return invoke<TabId[]>("group_join_check", { joining });
 }
 
-/** How `text` is pasted into a session with `safety`. */
+/** How `text` is pasted into the session `id` (the core takes its safety
+ * from its own record of the host; `safety` is what the window shows). */
 export function planPaste(
   text: string,
   safety: PasteSafety,
+  id: number,
 ): Promise<PastePlan> {
-  return invoke<PastePlan>("paste_plan", { text, safety });
+  return invoke<PastePlan>("paste_plan", { id, text, safety });
 }

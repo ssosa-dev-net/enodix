@@ -278,6 +278,12 @@ Lines go out one at a time. For a device that drops fast input, set the
 host's **Paste line delay (ms)**; the card shows it. Snippets are sent the
 same way, so they get the same question (see [Snippets](snippets.md)).
 
+Text of more than one line that the system enters for you (an input method,
+dictation, clipboard history, a tool that types) is a paste too, with the
+same question. The app checks every pasted line against what it planned and
+you said yes to, whatever the window sends: a line it did not plan, or one
+sent before your yes, never reaches the device.
+
 ## Session logs
 
 Every session is saved as a plain text file on your computer, outside the

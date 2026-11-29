@@ -283,10 +283,31 @@ cancel]`; hiding or closing its tab drops it, and shortcuts stay on
   rules)`: any member's own plan asks, or, with more than one member,
   `confirm_multi_line` and a line break in any member's plan (most
   imported hosts are not marked). `PasteConfirm` shows
-  `[data-paste-controls]` when `controls`. Shell `paste_plan { text,
-  safety }` (reads the preferences). Known limit: the shell does not
-  enforce the paste question (the interface asks; `session_input` takes
-  what it is sent), as before. Interface: `pasteText` in `TerminalSession`
+  `[data-paste-controls]` when `controls`. Since #116 the core enforces
+  it (`src/paste/gate.rs`): shell `paste_plan { id, text }` (the window's
+  `safety` is sent but not read) plans with
+  `SessionRecords::paste_safety(id, workspace)` through
+  `PasteGate::plan` → `GatedPastePlan` (the plan + `token`, 64 hex);
+  `paste_plan_group { revision, members: [{ session, text }] }` →
+  `GatedGroupPastePlan` (one token for every member, the group's
+  `revision` kept); `paste_approve { token }` after the user's yes (a plan
+  that does not ask is approved at once), `paste_forget { token }` on
+  Cancel; `group_paste_send` carries the token to each member's window
+  (`GroupPasteLines.token`). `session_input { .., token }`: origin
+  `pasted` / `group-paste` goes out only if `PasteGate::pasted(token,
+  session, data, group revision now)` takes it: the token known
+  (`PASTE_TOKEN_LIFETIME` 30 min; spent once every line went out),
+  approved, for that session, the same kind (alone or group), the group
+  revision unchanged, and `data` the session's next planned line as
+  xterm.js pastes it (`sent_as_pasted`: `\r\n` and `\n` as `\r`, bare or
+  inside `ESC[200~` … `ESC[201~`); else nothing of it is sent
+  (`PasteRefused`, logged). Every other origin, and `session_write`,
+  must pass `is_typing` (#187): a line break only alone (`\r`, `\n`,
+  `\r\n`) or after Escape; several lines marked typed are refused. Tests:
+  `tests/paste_gate.rs`, `src-tauri/src/tests/paste.rs` (no token, a
+  made-up one, a spent one; production asks whatever the window claims;
+  Cancel; typed, reply and `session_write` lines). The shell harness's
+  `type_text` now sends a key at a time. Interface: `pasteText` in `TerminalSession`
   queues pastes, plans, shows `PasteConfirm.svelte`
   (`[data-paste-confirm=production|staging|lab|none]`, `[data-paste-lines=n]`,
   `[data-paste-text]`, `[data-paste=cancel|send]`; Cancel focused on
@@ -305,9 +326,9 @@ cancel]`; hiding or closing its tab drops it, and shortcuts stay on
   `session_duplicate` return it, `session_record { id }` reads it. A
   session window and a session arriving in the main window show the
   record (the main window then prefers the live host's safety and role,
-  as before, while the host is in the open workspace). Known limit: the
-  interface still sends the safety it shows to `paste_plan`, though the
-  shell now knows each session's host. Smoke: `pasteSafety`. Since #86
+  as before, while the host is in the open workspace). Since #116 the core
+  plans with its own record of the session's host (`paste_safety`), not
+  the safety the window sends. Smoke: `pasteSafety`. Since #86
   snippets from the main window go to the terminal used last, whichever
   window it is in, and a session window fills and asks for them itself
   (`window.md`).
@@ -420,6 +441,13 @@ cancel]`; hiding or closing its tab drops it, and shortcuts stay on
   (wheel arrows in full-screen programs and alt-click cursor moves count
   as `mouse` too); `onBinary` is always mouse. `input.paste(text)` (used
   by `pasteText`, so every paste and snippet with text) marks its data `pasted`.
+  Text the system enters into xterm.js's text box as an `input` event
+  (`insertText` from an input method, dictation, clipboard history, a
+  typing tool) that holds a line break is taken by `TerminalSession`'s
+  capturing `oninput` and goes to `pasteText` instead (#187); without a
+  line break it types as before. Which platform features take that route
+  with several lines was not tried (#187 asked for it); the core refuses
+  several lines marked typed whatever the route.
   If the internal hook is missing (xterm upgrade), `terminalInput` throws
   (since #71; before, all but our pastes were `reply`, so typing never
   reached the group nor stopped steps, with only a warning logged): the

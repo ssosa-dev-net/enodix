@@ -21,6 +21,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::workspace::{EffectiveSettings, Environment};
 
+mod gate;
+
+pub use gate::{
+    is_typing, sent_as_pasted, GatedGroupPastePlan, GatedPastePlan, PasteGate, PasteRefused,
+    PasteToken, PASTE_TOKEN_LIFETIME,
+};
+
 /// The longest delay between pasted lines, in milliseconds.
 pub const MAX_PASTE_LINE_DELAY_MS: u32 = 10_000;
 

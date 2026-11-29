@@ -33,6 +33,8 @@ const PRODUCTION: PasteSafety = { environment: "production", lineDelayMs: 0 };
 
 let shell: FakeShell;
 let component: ReturnType<typeof mount> | null = null;
+/** How many pastes the fake core planned: each gets its own token. */
+let planned = 0;
 /** What the clipboard holds, as the webview reads it. */
 let clipboard: string;
 
@@ -52,7 +54,12 @@ beforeEach(() => {
       throw new Error(
         `no planned paste for ${JSON.stringify(text)} on ${safety.environment}: add it to paste_plan_fixtures.rs`,
       );
-    return { ...found.plan, lineDelayMs: safety.lineDelayMs };
+    planned += 1;
+    return {
+      ...found.plan,
+      lineDelayMs: safety.lineDelayMs,
+      token: `token-${planned}`,
+    };
   });
   clipboard = "";
   Object.defineProperty(navigator, "clipboard", {
@@ -314,7 +321,7 @@ describe("every paste goes through the paste path", () => {
       start(tab);
       await settle();
       expect(shell.called("paste_plan").map((call) => call.args)).toEqual([
-        { text: TWO_LINES, safety: SAFE },
+        { id: ID, text: TWO_LINES, safety: SAFE },
       ]);
       expect(question()).not.toBeNull();
       expect(pasted()).toEqual([]);
@@ -329,6 +336,17 @@ describe("every paste goes through the paste path", () => {
       const ids = shell.called("session_input").map((call) => call.args.paste);
       expect(new Set(ids).size).toBe(1);
       expect(ids[0]).not.toBeNull();
+      // Every line with the plan's token, approved by the yes (#116).
+      const token = shell.called("session_input")[0].args.token;
+      expect(token).toMatch(/^token-/);
+      expect(
+        shell
+          .called("session_input")
+          .every((call) => call.args.token === token),
+      ).toBe(true);
+      expect(shell.called("paste_approve").map((call) => call.args)).toEqual([
+        { token },
+      ]);
     });
   }
 
@@ -340,12 +358,15 @@ describe("every paste goes through the paste path", () => {
       start(tab);
       await settle();
       expect(shell.called("paste_plan").map((call) => call.args)).toEqual([
-        { text: RELOAD, safety: PRODUCTION },
+        { id: ID, text: RELOAD, safety: PRODUCTION },
       ]);
       expect(question()?.getAttribute("data-paste-confirm")).toBe("production");
       expect(pasted()).toEqual([]);
       await answerQuestion("cancel");
       expect(pasted()).toEqual([]);
+      // The core forgets the plan: its token is good for nothing (#116).
+      expect(shell.called("paste_forget")).toHaveLength(1);
+      expect(shell.called("paste_approve")).toEqual([]);
     });
 
     test(`${name}: control characters are shown as marks, and asked about`, async () => {
@@ -598,5 +619,47 @@ describe("the card shows what is sent", () => {
     expect(groupPastes).toEqual(["reload\n"]);
     expect(shell.called("paste_plan")).toEqual([]);
     expect(pasted()).toEqual([]);
+  });
+});
+
+describe("text the system enters into the terminal (#187)", () => {
+  /** As an input method, dictation or clipboard history delivers it. */
+  const enter = (data: string) =>
+    document.querySelector("textarea")?.dispatchEvent(
+      new InputEvent("input", {
+        bubbles: true,
+        cancelable: true,
+        data,
+        inputType: "insertText",
+      }),
+    );
+
+  test("several lines are a paste: planned, asked about, never sent as typed", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    enter("show version\nshow clock\n");
+    await settle();
+    expect(shell.called("paste_plan").map((call) => call.args)).toEqual([
+      { id: ID, text: "show version\nshow clock\n", safety: SAFE },
+    ]);
+    expect(question()).not.toBeNull();
+    expect(
+      shell
+        .called("session_input")
+        .filter((call) => call.args.origin === "typed"),
+    ).toEqual([]);
+    await answerQuestion("send");
+    expect(pasted().map((each) => each.text)).toEqual([
+      "show version\r",
+      "show clock\r",
+    ]);
+  });
+
+  test("a composed word with no line break types as before", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    enter("café");
+    await settle();
+    expect(shell.called("paste_plan")).toEqual([]);
   });
 });

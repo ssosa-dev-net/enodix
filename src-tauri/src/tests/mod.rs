@@ -13,5 +13,6 @@
 mod support;
 
 mod app;
+mod paste;
 mod sessions;
 mod workspace_lock;

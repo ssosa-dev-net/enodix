@@ -29,7 +29,7 @@
 use std::sync::atomic::Ordering;
 
 use enodix_core::layout::{TabId, WindowId};
-use enodix_core::paste::PasteSafety;
+use enodix_core::paste::{PasteSafety, PasteToken};
 use enodix_core::session::{SessionId, SessionRecords, SessionRelays, SessionState};
 use enodix_core::workspace::HostId;
 use serde::{Deserialize, Serialize};
@@ -156,6 +156,8 @@ pub(super) struct GroupPasteLines {
     session: u64,
     lines: Vec<String>,
     line_delay_ms: u32,
+    /// The plan's token, which the member's lines go out with (#116).
+    token: PasteToken,
 }
 
 /// One member's part of a group paste, as the pasting window planned it.
@@ -180,6 +182,7 @@ pub(super) fn group_paste_send(
     tab: TabId,
     revision: u64,
     members: Vec<MemberLines>,
+    token: PasteToken,
 ) -> Result<(), String> {
     let window = calling_window(&window)?;
     let sessions: Vec<SessionId> = members
@@ -199,6 +202,7 @@ pub(super) fn group_paste_send(
                 session: member.session,
                 lines: member.lines,
                 line_delay_ms: member.line_delay_ms,
+                token: token.clone(),
             },
         )
         .map_err(|error| error.to_string())?;
