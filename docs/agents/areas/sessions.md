@@ -174,14 +174,27 @@ KeysRefused|Failed)`; `CloseReason::offers_password_login()` is true for
   three after it). A key profile cannot hold that password: it is asked
   every time. A refused agent is reported, not turned into a question.
   A refused password goes on to keyboard-interactive once (each method is
-  tried once per connection); a lone hidden "password" question there gets
-  the stored password (also when the password method was not offered, but
-  not after an accepted password: a second password question is the
-  user's), anything else is asked, and a round that asked the user nothing
-  leaves `AuthenticationFailed`, as does a hang-up during that try (a
-  device that allows two attempts, `none` counting as one: `edge_ssh.rs`
-  `a_device_that_refuses_the_login_and_hangs_up_says_the_login_failed`).
-  Test server users
+  tried once per connection); one lone hidden question for the login's own
+  password there gets the stored password (also when the password method
+  was not offered, but not after an accepted password: a second password
+  question is the user's). `is_password_question` matches the whole
+  question (trimmed, lower case, trailing `:` or `：` dropped): a word of
+  `PASSWORD_WORDS` (password in common languages), `enter password`,
+  `enter your password`, `<user>'s password`, `<user>@<host>'s password`,
+  `password for <user>` or `password for <user>@<host>`, with the login's
+  own username; a substring match sent the password into "One-time
+  password:", "New password:", "Enable password:" and "Password for
+  jump01:" (#214's review). Anything else is asked, and a round that asked
+  the user nothing leaves `AuthenticationFailed`, as does a hang-up during
+  that try (russh's server allows `max_auth_attempts` counting `none`;
+  OpenSSH's sshd does not count the first `none`: `edge_ssh.rs`
+  `a_device_that_refuses_the_login_and_hangs_up_says_the_login_failed`),
+  even a hang-up while the user answers a card (its login grace time): the
+  password was refused already. Test server users
+  `ASKED_USERNAME` (kbd-int asks the one question `ServerQuirks::ask_first`
+  sets; `interactive_answers` keeps the answers; tests
+  `the_stored_password_answers_a_question_for_the_logins_own_password`,
+  `any_other_question_goes_to_the_user_and_gets_no_stored_password`),
   `INTERACTIVE_ONLY_USERNAME` (password method always refuses; kbd-int asks
   password then code) and `EXPIRED_USERNAME` (kbd-int asks password then
   `NEW_PASSWORD_QUESTION`); `ServerQuirks::password_attempts` /

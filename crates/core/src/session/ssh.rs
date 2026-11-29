@@ -1198,7 +1198,7 @@ async fn keyboard_interactive(
                 Vec::new()
             }
             KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. }
-                if password.is_some() && asks_only_for_password(&prompts) =>
+                if password.is_some() && asks_only_for_password(&prompts, username) =>
             {
                 vec![password.take().unwrap_or_default().to_owned()]
             }
@@ -1232,10 +1232,77 @@ async fn keyboard_interactive(
     }
 }
 
-/// Whether a keyboard-interactive round is one hidden question about a
-/// password, as servers that only offer keyboard-interactive ask it.
-fn asks_only_for_password(prompts: &[russh::client::Prompt]) -> bool {
-    matches!(prompts, [prompt] if !prompt.echo && prompt.prompt.to_lowercase().contains("password"))
+/// Whether a keyboard-interactive round is one hidden question for the
+/// login's own password, which the stored password may answer.
+fn asks_only_for_password(prompts: &[russh::client::Prompt], username: &str) -> bool {
+    matches!(prompts, [prompt] if !prompt.echo && is_password_question(&prompt.prompt, username))
+}
+
+/// The bare word for a password in common languages, lower case.
+const PASSWORD_WORDS: &[&str] = &[
+    "password",
+    "passwort",
+    "kennwort",
+    "mot de passe",
+    "contraseña",
+    "senha",
+    "wachtwoord",
+    "пароль",
+    "hasło",
+    "lösenord",
+    "adgangskode",
+    "passord",
+    "salasana",
+    "parola",
+    "heslo",
+    "jelszó",
+    "şifre",
+    "パスワード",
+    "密码",
+    "密碼",
+    "비밀번호",
+];
+
+/// Whether `text` asks for `username`'s own password and nothing else. The
+/// whole question must be one of a few shapes (the trailing colon, spaces
+/// and case aside): the bare word, "enter (your) password",
+/// "`<user>`'s password", "`<user>`@`<host>`'s password" or
+/// "password for `<user>`" (or `<user>@<host>`), with the login's own user.
+/// A question with anything more ("One-time password", "New password",
+/// "Enable password", "Password for jump01") is not the stored password's
+/// to answer: when in doubt, the user is asked.
+fn is_password_question(text: &str, username: &str) -> bool {
+    let text = text.trim();
+    let text = text
+        .strip_suffix(':')
+        .or_else(|| text.strip_suffix('：'))
+        .unwrap_or(text)
+        .trim()
+        .to_lowercase();
+    let user = username.to_lowercase();
+    let a_host = |host: &str| {
+        !host.is_empty() && !host.contains(|c: char| c.is_whitespace() || c == '\'' || c == '@')
+    };
+    let is_user = |name: &str| {
+        name == user
+            || name
+                .strip_prefix(user.as_str())
+                .and_then(|rest| rest.strip_prefix('@'))
+                .is_some_and(a_host)
+    };
+    if PASSWORD_WORDS.contains(&text.as_str()) {
+        return true;
+    }
+    if let Some(rest) = text.strip_prefix("enter ") {
+        return matches!(rest, "password" | "your password");
+    }
+    if let Some(name) = text.strip_suffix("'s password") {
+        return !user.is_empty() && is_user(name);
+    }
+    if let Some(name) = text.strip_prefix("password for ") {
+        return !user.is_empty() && is_user(name);
+    }
+    false
 }
 
 /// The agent `target` forwards, if it forwards one: the agent it logs in

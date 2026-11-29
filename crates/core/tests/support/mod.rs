@@ -175,6 +175,11 @@ pub const NEW_PASSWORD_QUESTION: &str = "New password: ";
 pub const EXPIRED_NAME: &str = "Password expired";
 pub const EXPIRED_INSTRUCTIONS: &str = "Your password has expired. Choose a new one.";
 pub const NEW_PASSWORD: &str = "battery staple";
+/// A user whose password method always refuses, while keyboard-interactive
+/// asks one question that [`ServerQuirks::ask_first`] sets (by default a
+/// hidden [`PASSWORD_QUESTION`]) and logs in on [`PASSWORD`];
+/// [`ServerQuirks::interactive_answers`] keeps what was answered.
+pub const ASKED_USERNAME: &str = "engineer-asked";
 pub const THREE_QUESTIONS: [&str; 3] = ["Site: ", "Password: ", "Token: "];
 pub const THREE_ANSWERS: [&str; 3] = ["madrid", PASSWORD, ONE_TIME_CODE];
 pub const ONE_TIME_CODE: &str = "424242";
@@ -440,6 +445,9 @@ pub struct ServerQuirks {
     /// logins started, over all connections.
     password_attempts: AtomicUsize,
     interactive_attempts: AtomicUsize,
+    /// [`ASKED_USERNAME`]'s question, and every answer given to it.
+    first_question: Mutex<Option<(String, bool)>>,
+    interactive_answers: Mutex<Vec<String>>,
 }
 
 impl ServerQuirks {
@@ -451,6 +459,17 @@ impl ServerQuirks {
     /// How many keyboard-interactive logins clients started.
     pub fn interactive_attempts(&self) -> usize {
         self.interactive_attempts.load(Ordering::SeqCst)
+    }
+
+    /// From now on, [`ASKED_USERNAME`]'s keyboard-interactive login asks
+    /// `question` alone, hidden unless `echo`.
+    pub fn ask_first(&self, question: &str, echo: bool) {
+        *self.first_question.lock().unwrap() = Some((question.to_owned(), echo));
+    }
+
+    /// The answers [`ASKED_USERNAME`]'s question got, oldest first; taken.
+    pub fn interactive_answers(&self) -> Vec<String> {
+        std::mem::take(&mut *self.interactive_answers.lock().unwrap())
     }
 
     /// From now on, shells echo what is typed in this style.
@@ -2190,6 +2209,32 @@ impl Handler for ScriptedShell {
         }
         if user == THREE_QUESTIONS_USERNAME {
             return Ok(self.three_questions(response));
+        }
+        if user == ASKED_USERNAME {
+            let Some(answers) = response else {
+                let (question, echo) = self
+                    .quirks
+                    .first_question
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or((PASSWORD_QUESTION.into(), false));
+                return Ok(Auth::Partial {
+                    name: String::new().into(),
+                    instructions: String::new().into(),
+                    prompts: vec![(question.into(), echo)].into(),
+                });
+            };
+            let answers: Vec<String> = answers
+                .map(|answer| String::from_utf8_lossy(&answer).into_owned())
+                .collect();
+            let right = answers == [PASSWORD];
+            self.quirks
+                .interactive_answers
+                .lock()
+                .unwrap()
+                .extend(answers);
+            return Ok(if right { Auth::Accept } else { Auth::reject() });
         }
         if ![OTP_USERNAME, INTERACTIVE_ONLY_USERNAME, EXPIRED_USERNAME].contains(&user) {
             return Ok(Auth::reject());

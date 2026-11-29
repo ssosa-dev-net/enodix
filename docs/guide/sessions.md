@@ -141,18 +141,27 @@ What happens at connect depends on the host:
 - **A refused password.** If the device refuses the password but also
   offers keyboard-interactive login (a RADIUS or PAM server that sends a
   challenge, or a password that has expired), the app tries that once. The
-  stored password answers a single hidden password question; anything else,
-  such as a code or a new password, is asked in the pane. If that login
-  asks only for the password again and refuses it, the connection fails as
-  a wrong password, without a card.
+  password (stored, or the one you typed) answers only one hidden question
+  that asks for exactly your password: "Password:", "Enter your password:",
+  "`<you>`'s password:", "Password for `<you>`:" or the same word in another
+  common language. Any other question goes to a card in the pane, even one
+  that has "password" in it: a one-time password, a new or the current
+  password, an enable password, another user's or host's password. If that
+  login asks only for the password again and refuses it, the connection
+  fails as a wrong password, without a card.
 
   How many attempts a connection makes, for an account that locks after
-  failures: at most one try of the password method and one
-  keyboard-interactive login, never more. With a wrong stored password the
-  device sees it twice: once by each method, so two failures on its count.
-  A device that offers only one of the two sees it once. (OpenSSH servers also count
-  the first request, which only asks which methods the device takes, toward
-  their `MaxAuthTries`.)
+  failures: the app itself sends at most one try of the password method and
+  one keyboard-interactive login. A wrong password, stored or typed, is
+  therefore seen twice by a device that offers both methods: two failures
+  on its count, where it used to be one. A device that offers only one of
+  the two sees it once. If you answer a card yourself, that answer is one
+  more attempt, of your choosing. So a device that locks an account after
+  three failures is locked during your second connection with a wrong
+  password (its third failure), where it used to take the third connection. A job that logs in to
+  many devices with one wrong password costs the account two failures per
+  device, which matters when they all check one RADIUS or TACACS+ account.
+  The app never reconnects by itself after a refused login.
 - **A password after a key.** A server that wants both (OpenSSH's
   `AuthenticationMethods publickey,password`) accepts the profile's key or
   agent key first; the pane then asks for the password the same way.
