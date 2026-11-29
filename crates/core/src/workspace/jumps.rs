@@ -119,7 +119,7 @@ impl Workspace {
 
     /// The id of the one host whose name is `name` (ignoring case and
     /// Unicode form); `None` when no host or several have it.
-    fn host_named(&self, name: &str) -> Option<HostId> {
+    pub(crate) fn host_named(&self, name: &str) -> Option<HostId> {
         fn collect(folder: &Folder, folded: &str, found: &mut Vec<HostId>) {
             found.extend(
                 folder

@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 use enodix_core::preferences::Preferences;
 use enodix_core::update::{
-    InstallKind, InstallRefused, UpdateAction, UpdateChecker, UpdateSource, UpdateSourceError,
-    UpdateStatus, INSTALLED_MARKER, PACKAGE_MARKER, PORTABLE_MARKER,
+    updater_config_installs, InstallKind, InstallRefused, UpdateAction, UpdateChecker,
+    UpdateSource, UpdateSourceError, UpdateStatus, UpdaterConfigError, INSTALLED_MARKER,
+    PACKAGE_MARKER, PORTABLE_MARKER,
 };
 use support::http::{Reply, TestHttpServer};
 use tempfile::TempDir;
@@ -553,5 +554,116 @@ fn the_interface_sees_tagged_camel_case_statuses() {
     assert_eq!(
         serde_json::to_value(InstallKind::Portable).unwrap(),
         "portable"
+    );
+}
+
+// The updater's configuration (#98): a release build installs only when
+// the signature must name the version it was signed for, so that a release
+// server cannot pass an older signed installer off under a higher number.
+
+/// The updater's part of the configuration as `scripts/release.mjs` writes
+/// it, with `change` applied.
+fn updater_config(change: impl FnOnce(&mut serde_json::Value)) -> serde_json::Value {
+    let mut config = serde_json::json!({
+        "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk=",
+        "endpoints": ["https://example.test/latest.json"],
+        "requireSignedVersion": true,
+        "windows": { "installMode": "passive" }
+    });
+    change(&mut config);
+    config
+}
+
+#[test]
+fn the_release_scripts_updater_configuration_installs() {
+    assert_eq!(updater_config_installs(&updater_config(|_| {})), Ok(()));
+}
+
+/// Without `requireSignedVersion` the updater would accept a signature
+/// that names no version: an older release signed before versions were
+/// named, offered as a newer one. Such a build only announces updates.
+#[test]
+fn an_updater_that_does_not_require_the_signed_version_does_not_install() {
+    for change in [
+        |config: &mut serde_json::Value| {
+            config
+                .as_object_mut()
+                .unwrap()
+                .remove("requireSignedVersion");
+        },
+        |config: &mut serde_json::Value| config["requireSignedVersion"] = false.into(),
+        |config: &mut serde_json::Value| config["requireSignedVersion"] = "true".into(),
+    ] {
+        let config = updater_config(change);
+        assert_eq!(
+            updater_config_installs(&config),
+            Err(UpdaterConfigError::SignedVersionNotRequired),
+            "{config}"
+        );
+    }
+}
+
+#[test]
+fn an_updater_with_no_release_key_does_not_install() {
+    for change in [
+        |config: &mut serde_json::Value| {
+            config.as_object_mut().unwrap().remove("pubkey");
+        },
+        |config: &mut serde_json::Value| config["pubkey"] = "".into(),
+    ] {
+        let config = updater_config(change);
+        assert_eq!(
+            updater_config_installs(&config),
+            Err(UpdaterConfigError::NoReleaseKey),
+            "{config}"
+        );
+    }
+}
+
+/// An updater allowed to install an older version, or with a check of the
+/// download turned off, does not install; under the plugin's kebab-case
+/// names too, which it reads as well.
+#[test]
+fn an_updater_allowing_downgrades_or_unchecked_downloads_does_not_install() {
+    for (name, error) in [
+        ("allowDowngrades", UpdaterConfigError::DowngradesAllowed),
+        ("allow-downgrades", UpdaterConfigError::DowngradesAllowed),
+        (
+            "dangerousInsecureTransportProtocol",
+            UpdaterConfigError::Dangerous("dangerousInsecureTransportProtocol"),
+        ),
+        (
+            "dangerous-accept-invalid-certs",
+            UpdaterConfigError::Dangerous("dangerousAcceptInvalidCerts"),
+        ),
+        (
+            "dangerousAcceptInvalidHostnames",
+            UpdaterConfigError::Dangerous("dangerousAcceptInvalidHostnames"),
+        ),
+    ] {
+        let config = updater_config(|config| config[name] = true.into());
+        assert_eq!(updater_config_installs(&config), Err(error), "{config}");
+        // Set to false, it changes nothing.
+        let config = updater_config(|config| config[name] = false.into());
+        assert_eq!(updater_config_installs(&config), Ok(()), "{config}");
+    }
+}
+
+/// The signed version required under the plugin's kebab-case name counts;
+/// given under both names, which the plugin refuses, it does not.
+#[test]
+fn the_signed_version_is_required_under_either_of_its_names() {
+    let kebab = updater_config(|config| {
+        config
+            .as_object_mut()
+            .unwrap()
+            .remove("requireSignedVersion");
+        config["require-signed-version"] = true.into();
+    });
+    assert_eq!(updater_config_installs(&kebab), Ok(()));
+    let both = updater_config(|config| config["require-signed-version"] = true.into());
+    assert_eq!(
+        updater_config_installs(&both),
+        Err(UpdaterConfigError::Twice("requireSignedVersion"))
     );
 }

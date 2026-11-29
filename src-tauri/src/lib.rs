@@ -22,7 +22,8 @@ use enodix_core::enrich::{self, EnrichPreview, EnrichReport};
 use enodix_core::highlight::{HighlightRule, Highlighter, ListedRule, Span};
 use enodix_core::history::{self, LeftHistory};
 use enodix_core::import::csv::{
-    suggest_mapping, ColumnTarget, CsvImport, CsvTable, ImportPreview, Separator,
+    suggest_mapping, ColumnTarget, CsvImport, CsvTable, ExistingProfile, ImportPreview,
+    ProfileChoice, Separator,
 };
 use enodix_core::import::nornir::{NornirImport, NornirInventory, NornirPreview};
 use enodix_core::import::ssh_config::{SshConfig, SshConfigImport, SshConfigPreview};
@@ -1521,12 +1522,14 @@ fn csv_import(
     file: &CsvFile,
     mapping: Vec<ColumnTarget>,
     target: String,
+    split_port: bool,
+    profiles: Vec<ProfileChoice>,
 ) -> Result<CsvImport, String> {
     let table = file.lock().clone().ok_or("no CSV file has been read")?;
     Ok(CsvImport {
-        table,
-        mapping,
-        target,
+        split_port,
+        profiles,
+        ..CsvImport::new(table, mapping, target)
     })
 }
 
@@ -1537,9 +1540,34 @@ fn csv_import_preview(
     file: State<'_, CsvFile>,
     mapping: Vec<ColumnTarget>,
     target: String,
+    split_port: bool,
+    profiles: Vec<ProfileChoice>,
 ) -> Result<ImportPreview, String> {
-    let import = csv_import(&file, mapping, target)?;
-    read(&shell, |workspace| import.preview(workspace))?.map_err(|error| error.to_string())
+    let mut import = csv_import(&file, mapping, target, split_port, profiles)?;
+    read(&shell, |workspace| {
+        import.existing_profiles = existing_profiles(&shell, workspace);
+        import.preview(workspace)
+    })?
+    .map_err(|error| error.to_string())
+}
+
+/// The profiles of the open workspace's store, as names and usernames: what
+/// the CSV import checks a chosen profile name against. A store that cannot
+/// be listed (a locked vault) gives none, and the import goes on without the
+/// check.
+fn existing_profiles(shell: &Shell, workspace: &Workspace) -> Vec<ExistingProfile> {
+    Profiles::new(&*shell.credentials, workspace)
+        .list()
+        .map(|profiles| {
+            profiles
+                .into_iter()
+                .map(|profile| ExistingProfile {
+                    name: profile.name,
+                    username: profile.username,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Imports the CSV file read last. Existing hosts are only written if
@@ -1550,11 +1578,14 @@ fn csv_import_run(
     file: State<'_, CsvFile>,
     mapping: Vec<ColumnTarget>,
     target: String,
+    split_port: bool,
+    profiles: Vec<ProfileChoice>,
     replace: Vec<HostId>,
 ) -> Result<Edited<ImportReport>, String> {
-    let import = csv_import(&file, mapping, target)?;
+    let mut import = csv_import(&file, mapping, target, split_port, profiles)?;
     let mut guard = shell.workspace();
     let workspace = guard.as_mut().ok_or("no workspace is open")?;
+    import.existing_profiles = existing_profiles(&shell, workspace);
     let report = import
         .run(workspace, &replace)
         .map_err(|error| error.to_string())?;
@@ -4124,12 +4155,17 @@ pub fn run() {
     // installs updates (`InstallKind::detect`): elsewhere the address is
     // used for the check alone, and the plugin is left out.
     let updater_config = context.config().plugins.0.get("updater").cloned();
-    let updater_plugin = cfg!(windows) && updater_config.is_some();
+    let updater = if cfg!(windows) {
+        updater_plugin(updater_config.as_ref())
+    } else {
+        None
+    };
+    let updater_plugin = updater.is_some();
     let mut builder = tauri::Builder::<Runtime>::new()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init());
-    if updater_plugin {
-        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    if let Some(updater) = updater {
+        builder = builder.plugin(updater);
     }
     let start = Start {
         data_folder: std::env::var_os(DATA_DIR_VARIABLE).map(PathBuf::from),
@@ -4146,6 +4182,26 @@ pub fn run() {
                 end_with_the_app(app);
             }
         });
+}
+
+/// The updater plugin for a build whose updater configuration is `config`
+/// (#98): only when the core finds that it may install
+/// (`update::updater_config_installs`: the release key, the signature made
+/// to name the version, no downgrade and no `dangerous` setting). With
+/// that, the plugin refuses an installer whose signature names another
+/// version than the release server announces, or none. Without a
+/// configuration, or with one that may not install, there is no plugin
+/// and the build only announces updates.
+fn updater_plugin<R: tauri::Runtime>(
+    config: Option<&serde_json::Value>,
+) -> Option<tauri::plugin::TauriPlugin<R, tauri_plugin_updater::Config>> {
+    match enodix_core::update::updater_config_installs(config?) {
+        Ok(()) => Some(tauri_plugin_updater::Builder::new().build()),
+        Err(error) => {
+            eprintln!("the updater is off: its configuration {error}");
+            None
+        }
+    }
 }
 
 /// What `run` reads from the environment and the app's configuration
