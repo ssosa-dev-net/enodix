@@ -26,6 +26,8 @@ use enodix_core::import::csv::{
     ProfileChoice, Separator,
 };
 use enodix_core::import::nornir::{NornirImport, NornirInventory, NornirPreview};
+use enodix_core::import::securecrt::SecureCrt;
+use enodix_core::import::sessions::{Session, SessionImport, SessionPreview};
 use enodix_core::import::ssh_config::{SshConfig, SshConfigImport, SshConfigPreview};
 use enodix_core::import::ImportReport;
 use enodix_core::job::results::{OutputRef, RunList, RunStore, SearchHit, StoredRun};
@@ -1622,6 +1624,96 @@ fn ssh_config_import_run(
         .ok_or("no SSH config file has been previewed")?;
     let mut guard = shell.workspace();
     let workspace = guard.as_mut().ok_or("no workspace is open")?;
+    let report = import
+        .run(workspace, &replace)
+        .map_err(|error| error.to_string())?;
+    Ok(Edited {
+        workspace: WorkspaceView::from(&*workspace),
+        result: report,
+    })
+}
+
+/// The sessions of another terminal's files last read (SecureCRT, #138): the
+/// preview and the import use them, so a profile name typed in between does
+/// not read the files again.
+struct SessionFiles(Mutex<Option<Vec<Session>>>);
+
+impl SessionFiles {
+    fn lock(&self) -> MutexGuard<'_, Option<Vec<Session>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Reads the sessions of another tool's files (`tool` names it: `securecrt`;
+/// `path` is its export or its sessions folder) and keeps them; returns how
+/// many there are. Writes nothing.
+#[tauri::command]
+fn session_import_read(
+    files: State<'_, SessionFiles>,
+    tool: String,
+    path: PathBuf,
+) -> Result<usize, String> {
+    let sessions = match tool.as_str() {
+        "securecrt" => {
+            SecureCrt::read(&path)
+                .map_err(|error| error.to_string())?
+                .sessions
+        }
+        other => return Err(format!("{other} files cannot be imported")),
+    };
+    let count = sessions.len();
+    *files.lock() = Some(sessions);
+    Ok(count)
+}
+
+fn session_import(
+    files: &SessionFiles,
+    target: String,
+    profiles: Vec<ProfileChoice>,
+) -> Result<SessionImport, String> {
+    let sessions = files
+        .lock()
+        .clone()
+        .ok_or("no session file has been read")?;
+    Ok(SessionImport {
+        sessions,
+        target,
+        profiles,
+        existing_profiles: Vec::new(),
+    })
+}
+
+/// What importing the sessions read last into `target` would do; writes
+/// nothing.
+#[tauri::command]
+fn session_import_preview(
+    shell: State<'_, Shell>,
+    files: State<'_, SessionFiles>,
+    target: String,
+    profiles: Vec<ProfileChoice>,
+) -> Result<SessionPreview, String> {
+    let mut import = session_import(&files, target, profiles)?;
+    read(&shell, |workspace| {
+        import.existing_profiles = existing_profiles(&shell, workspace);
+        import.preview(workspace)
+    })?
+    .map_err(|error| error.to_string())
+}
+
+/// Imports the sessions read last. Existing hosts are only written if
+/// listed in `replace` (the user confirmed them).
+#[tauri::command]
+fn session_import_run(
+    shell: State<'_, Shell>,
+    files: State<'_, SessionFiles>,
+    target: String,
+    profiles: Vec<ProfileChoice>,
+    replace: Vec<HostId>,
+) -> Result<Edited<ImportReport>, String> {
+    let mut import = session_import(&files, target, profiles)?;
+    let mut guard = shell.workspace();
+    let workspace = guard.as_mut().ok_or("no workspace is open")?;
+    import.existing_profiles = existing_profiles(&shell, workspace);
     let report = import
         .run(workspace, &replace)
         .map_err(|error| error.to_string())?;
@@ -4331,6 +4423,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(CsvFile(Mutex::new(None)));
             app.manage(NornirFiles(Mutex::new(None)));
             app.manage(SshConfigFiles(Mutex::new(None)));
+            app.manage(SessionFiles(Mutex::new(None)));
             app.manage(JobPlans::default());
             app.manage(EnrichPreviews(Mutex::new(None)));
             // Job runs are per user, in the local data folder, keyed by
@@ -4555,6 +4648,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             ssh_config_default_path,
             ssh_config_import_preview,
             ssh_config_import_run,
+            session_import_read,
+            session_import_preview,
+            session_import_run,
             profiles_list,
             profile_save,
             profile_delete,

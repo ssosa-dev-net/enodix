@@ -431,6 +431,19 @@ As with CSV, you see a preview first, and existing hosts are replaced only if yo
 
 As with the other imports, you see a preview first, and existing hosts are replaced only if you tick them.
 
+### From SecureCRT
+
+**Import from SecureCRT…** reads SecureCRT's XML export (**Tools, Export Settings**) or its `Sessions` folder of `.ini` files, so that someone with hundreds of saved sessions does not retype them.
+
+- Folders become folders, below the folder you import into. A session becomes a host named after it.
+- The host name is the address and the port the port (`[SSH2] Port`, or `Port` for Telnet). The protocol is SSH2, Telnet or Serial, with its line settings (port, baud rate, data bits, parity, stop bits, flow control). SSH1 and every other protocol are listed as not supported.
+- The emulation becomes the terminal type when there is an equivalent (Xterm, VT100, ANSI, Linux); the others are listed. An algorithm list that holds an old key exchange, cipher, MAC or host key turns on **Legacy crypto**. The description becomes the host's description.
+- A firewall of the kind `Session:<path>` that names another session of the file becomes the **jump host**. Any other firewall is listed as left out.
+- The **username** of each session proposes a credential profile, one per username, as in the CSV import: you name them on the preview, and a name that is taken by another username, or is a profile for another username, is refused.
+- **A stored password or passphrase is never read.** Its obfuscated value is dropped as the file is read, never decoded and never written, shown or logged; the preview says, for each session that had one, that the stored login was left behind. The report lists the credential profiles to set up in **Credentials**.
+
+As with the other imports, you see a preview first, and existing hosts are replaced only if you tick them.
+
 Every import finishes with a report of what was created, replaced, skipped and what failed. A host whose file was changed or removed in another program after the preview is not replaced: it is listed as failed, and your edit stays.
 
 ## Limits

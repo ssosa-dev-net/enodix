@@ -75,7 +75,7 @@ it, and the terminals in tabs and split panes.
   connect it, and a card with **Connect all** that leaves production hosts to
   their own tabs.
 - **View tabs**: job (pre-flight, running, result), past run, config
-  history (one per host), Preferences, CSV import, Nornir import, SSH config import, platform
+  history (one per host), Preferences, CSV import, Nornir import, SSH config import, SecureCRT import, platform
   definitions, highlight rules, fill-in review, Python setup and Files
   (one per host). They have an icon and no connection dot, move, split
   and close like session tabs, and never join multi-send. Several job

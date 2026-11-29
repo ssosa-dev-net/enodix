@@ -101,6 +101,7 @@
   import Welcome from "./lib/Welcome.svelte";
   import CsvImport from "./lib/CsvImport.svelte";
   import NornirImport from "./lib/NornirImport.svelte";
+  import SessionImport from "./lib/SessionImport.svelte";
   import SshConfigImport from "./lib/SshConfigImport.svelte";
   import JobTab from "./lib/JobTab.svelte";
   import JobsSideView from "./lib/JobsSideView.svelte";
@@ -130,6 +131,7 @@
     openDetails,
     openFiles,
     openNornirImport,
+    openSessionImport,
     openSshConfigImport,
     select,
     selectedFolder,
@@ -1175,6 +1177,7 @@
             item.view === "csv-import" ||
             item.view === "nornir-import" ||
             item.view === "ssh-config-import" ||
+            item.view === "securecrt-import" ||
             item.view === "enrich"
           )
             void edit({ kind: "closeTab", tab: item.tab }, undefined, false);
@@ -1343,6 +1346,14 @@
       detail: "Open in a tab",
       icon: VIEWS["ssh-config-import"].icon,
       run: () => openSshConfigImport(targetFolder()),
+    },
+    {
+      id: "securecrt-import",
+      label: "Import from SecureCRT",
+      words: "hosts sessions export ini add",
+      detail: "Open in a tab",
+      icon: VIEWS["securecrt-import"].icon,
+      run: () => openSessionImport("securecrt", targetFolder()),
     },
     {
       id: "edit-host",
@@ -2415,6 +2426,12 @@
             {:else if item.view === "ssh-config-import" && inventory.workspace}
               <SshConfigImport
                 folder={inventory.sshConfigImport ?? ""}
+                onclose={() => closeViewTab(item.tab, true)}
+              />
+            {:else if item.view === "securecrt-import" && inventory.workspace}
+              <SessionImport
+                tool="securecrt"
+                folder={inventory.sessionImport ?? ""}
                 onclose={() => closeViewTab(item.tab, true)}
               />
             {:else if item.view === "platforms" && inventory.workspace}

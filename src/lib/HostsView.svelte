@@ -36,6 +36,7 @@
     openScript,
     openSendFile,
     openNornirImport,
+    openSessionImport,
     openSshConfigImport,
     openConfigHistory,
     openFiles,
@@ -116,6 +117,11 @@
       "ssh-config",
       "Import from SSH config…",
       () => openSshConfigImport(targetFolder()),
+    ],
+    [
+      "securecrt",
+      "Import from SecureCRT…",
+      () => openSessionImport("securecrt", targetFolder()),
     ],
   ];
 
@@ -428,6 +434,11 @@
         id: "import-ssh-config",
         label: "Import SSH config…",
         action: () => openSshConfigImport(item.path),
+      },
+      {
+        id: "import-securecrt",
+        label: "Import SecureCRT sessions…",
+        action: () => openSessionImport("securecrt", item.path),
       },
       {
         id: "run-snippet",
@@ -825,6 +836,7 @@
         data-open-csv-import={kind === "csv" || undefined}
         data-open-nornir-import={kind === "nornir" || undefined}
         data-open-ssh-config-import={kind === "ssh-config" || undefined}
+        data-open-securecrt-import={kind === "securecrt" || undefined}
         onclick={() => {
           adding = null;
           action();

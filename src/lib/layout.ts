@@ -45,6 +45,7 @@ export type ViewName =
   | "csv-import"
   | "nornir-import"
   | "ssh-config-import"
+  | "securecrt-import"
   | "platforms"
   | "highlights"
   | "enrich"

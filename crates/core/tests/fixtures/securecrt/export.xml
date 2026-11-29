@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<VanDyke version="3.0">
+  <key name="Global Options">
+    <string name="Default Session Folder">C:\Users\someone\Sessions</string>
+  </key>
+  <key name="Sessions">
+    <key name="Lab">
+      <key name="core1">
+        <string name="Protocol Name">SSH2</string>
+        <string name="Hostname">192.0.2.11</string>
+        <dword name="[SSH2] Port">00000016</dword>
+        <string name="Username">netops</string>
+        <string name="Password V2">02:MADE-UP-STORED-SECRET</string>
+        <string name="Emulation">Xterm</string>
+        <string name="Firewall Name">Session:Bastion</string>
+        <string name="Cipher List">aes256-ctr,aes128-cbc</string>
+        <array name="Description">
+          <string>Core router &amp; lab uplink</string>
+          <string>second line</string>
+        </array>
+      </key>
+      <key name="sw-telnet">
+        <string name="Protocol Name">Telnet</string>
+        <string name="Hostname">192.0.2.12</string>
+        <dword name="Port">00000913</dword>
+        <string name="Username">admin</string>
+        <string name="Emulation">VT220</string>
+        <string name="Firewall Name">None</string>
+      </key>
+      <key name="console">
+        <string name="Protocol Name">Serial</string>
+        <string name="Com Port">COM3</string>
+        <dword name="Baud Rate">0001c200</dword>
+        <dword name="Data Bits">00000008</dword>
+        <dword name="Parity">00000002</dword>
+        <dword name="Stop Bits">00000000</dword>
+        <dword name="RTS Flow Control">00000001</dword>
+      </key>
+    </key>
+    <key name="Bastion">
+      <string name="Protocol Name">SSH2</string>
+      <string name="Hostname">bastion.example.net</string>
+      <string name="Username">netops</string>
+      <string name="Passphrase">MADE-UP-STORED-PASSPHRASE</string>
+      <string name="Firewall Name">None</string>
+    </key>
+    <key name="Old">
+      <string name="Protocol Name">SSH1</string>
+      <string name="Hostname">192.0.2.50</string>
+    </key>
+    <key name="Fancy">
+      <string name="Protocol Name">RLogin</string>
+      <string name="Hostname">192.0.2.51</string>
+    </key>
+    <key name="Proxied">
+      <string name="Protocol Name">SSH2</string>
+      <string name="Hostname">192.0.2.60</string>
+      <string name="Firewall Name">Session:Nowhere/Missing</string>
+    </key>
+    <key name="Socks">
+      <string name="Protocol Name">SSH2</string>
+      <string name="Hostname">192.0.2.61</string>
+      <string name="Firewall Name">Corporate SOCKS</string>
+    </key>
+  </key>
+</VanDyke>

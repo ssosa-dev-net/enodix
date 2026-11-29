@@ -27,6 +27,7 @@
     openScript,
     openSendFile,
     openNornirImport,
+    openSessionImport,
     openSshConfigImport,
     remove,
     renameTo,
@@ -100,6 +101,13 @@
         data-folder-ssh-config-import
         title="Import hosts from an OpenSSH config file (~/.ssh/config) into this folder"
         onclick={() => openSshConfigImport(folder.path)}
+      />
+      <IconButton
+        icon={FileInput}
+        label="Import SecureCRT…"
+        data-folder-securecrt-import
+        title="Import sessions from a SecureCRT export or Sessions folder into this folder"
+        onclick={() => openSessionImport("securecrt", folder.path)}
       />
       <IconButton
         icon={Play}

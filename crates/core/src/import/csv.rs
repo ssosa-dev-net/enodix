@@ -24,9 +24,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    cap_reason, check_profile_name, existing_hosts, is_secret_name, plan_profiles,
-    settle_jump_hosts, write_planned, ImportReport, JumpEntry, Planned, ProfileToSetUp,
-    ReportEntry, PASSWORDS_SKIPPED,
+    cap_reason, check_profile_name, existing_hosts, is_secret_name, profiles_to_set_up,
+    settle_entries, write_planned, ImportReport, JumpEntry, Planned, ReportEntry, SettleEntry,
+    PASSWORDS_SKIPPED,
 };
 pub use super::{
     ExistingProfile, FieldValue, ImportedHost, PreviewOutcome, ProfileChoice, ProposedProfile,
@@ -663,6 +663,27 @@ pub struct PreviewRow {
 
 const EMPTY_ROW: &str = "the row has nothing to import";
 
+impl SettleEntry for PreviewRow {
+    fn username(&self) -> Option<&str> {
+        self.username.as_deref()
+    }
+
+    fn imported(&self) -> bool {
+        self.host.is_some()
+    }
+
+    fn set_profile(&mut self, name: &str) {
+        if let Some(host) = &mut self.host {
+            host.settings.credential_profile = Some(name.to_string());
+        }
+    }
+
+    fn fail_profile(&mut self, reason: String) {
+        self.outcome = PreviewOutcome::Fail { reason };
+        self.host = None;
+    }
+}
+
 impl JumpEntry for PreviewRow {
     fn name(&self) -> &str {
         &self.name
@@ -731,58 +752,21 @@ impl CsvImport {
             })
             .collect();
         write_planned(workspace, &planned, replace, &mut report);
-        report.profiles = profiles_to_set_up(&preview, &report);
+        report.profiles = profiles_to_set_up(
+            preview.rows.iter().map(|row| {
+                (
+                    Some(row.line),
+                    row.username.as_deref(),
+                    row.host
+                        .as_ref()
+                        .and_then(|host| host.settings.credential_profile.as_deref()),
+                )
+            }),
+            &preview.proposed_profiles,
+            &report,
+        );
         Ok(report)
     }
-}
-
-/// The credential profiles the written hosts name, with the username each
-/// was proposed for.
-fn profiles_to_set_up(preview: &ImportPreview, report: &ImportReport) -> Vec<ProfileToSetUp> {
-    use std::collections::HashSet;
-    let written: HashSet<usize> = report
-        .created
-        .iter()
-        .chain(&report.updated)
-        .filter_map(|entry| entry.line)
-        .collect();
-    // The usernames whose chosen name is a profile that exists already.
-    let existing: HashSet<&str> = preview
-        .proposed_profiles
-        .iter()
-        .filter(|proposed| proposed.exists)
-        .map(|proposed| proposed.username.as_str())
-        .collect();
-    let mut profiles: Vec<ProfileToSetUp> = Vec::new();
-    let mut index_of: HashMap<(String, String), usize> = HashMap::new();
-    for row in preview
-        .rows
-        .iter()
-        .filter(|row| written.contains(&row.line))
-    {
-        let (Some(username), Some(name)) = (
-            row.username
-                .as_ref()
-                .filter(|username| !existing.contains(username.trim())),
-            row.host
-                .as_ref()
-                .and_then(|host| host.settings.credential_profile.as_ref()),
-        ) else {
-            continue;
-        };
-        match index_of.get(&(names::folded(name), username.clone())) {
-            Some(index) => profiles[*index].hosts += 1,
-            None => {
-                index_of.insert((names::folded(name), username.clone()), profiles.len());
-                profiles.push(ProfileToSetUp {
-                    name: name.clone(),
-                    username: username.clone(),
-                    hosts: 1,
-                });
-            }
-        }
-    }
-    profiles
 }
 
 /// The file keys of a setting as the path into a host file.
@@ -957,61 +941,21 @@ impl<'a> Planner<'a> {
         })
     }
 
-    /// Settles what depends on other rows: jump hosts and the profiles of
-    /// usernames, until no row fails any more (a row that fails takes with
-    /// it the rows that name it as their jump host). Returns the profiles
-    /// proposed.
+    /// Settles what depends on other rows (see [`settle_entries`]); returns
+    /// the profiles proposed.
     fn settle(&self, rows: &mut [PreviewRow]) -> Vec<ProposedProfile> {
         let written: Vec<Option<String>> = self
             .wants
             .iter()
             .map(|wants| wants.jump_host.clone())
             .collect();
-        // Rows that fail for their profile keep taking part in the plan, so
-        // that the proposal shows the problem that failed them.
-        let mut by_profile = vec![false; rows.len()];
-        loop {
-            settle_jump_hosts(self.workspace, rows, &written);
-            let plan = plan_profiles(
-                rows.iter()
-                    .enumerate()
-                    .filter(|(index, row)| row.host.is_some() || by_profile[*index])
-                    .filter_map(|(_, row)| row.username.as_deref()),
-                &self.import.profiles,
-                &self.import.existing_profiles,
-            );
-            let mut failed_now = false;
-            for (index, row) in rows.iter_mut().enumerate() {
-                let Some(username) = row.username.clone() else {
-                    continue;
-                };
-                if row.host.is_none() && !by_profile[index] {
-                    continue;
-                }
-                match plan.problem_for(&username) {
-                    Some(problem) if !by_profile[index] => {
-                        by_profile[index] = true;
-                        failed_now = true;
-                        row.outcome = PreviewOutcome::Fail {
-                            reason: cap_reason(&format!(
-                                "the profile for user {username}: {problem}"
-                            )),
-                        };
-                        row.host = None;
-                    }
-                    Some(_) => {}
-                    None => {
-                        if let (Some(host), Some(name)) = (&mut row.host, plan.name_for(&username))
-                        {
-                            host.settings.credential_profile = Some(name.to_string());
-                        }
-                    }
-                }
-            }
-            if !failed_now {
-                return plan.proposed;
-            }
-        }
+        settle_entries(
+            self.workspace,
+            rows,
+            &written,
+            &self.import.profiles,
+            &self.import.existing_profiles,
+        )
     }
 
     fn plan_row(&mut self, row: &CsvRow) -> PreviewRow {

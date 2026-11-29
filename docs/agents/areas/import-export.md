@@ -176,6 +176,68 @@ cancel]`, rows `[data-preview-host][data-outcome]`, `[data-replace]`,
   while `odd.yaml` is ticked, then Cancel), `nornirImport` (`spaced`
   fails with the space's words, not written; the re-import's button
   disabled, then Cancel).
+- SecureCRT import (#138, `import/securecrt.rs` and the planner every
+  session-list importer shares, `import/sessions.rs`; MobaXterm #140 and
+  PuTTY #139 only add a reader that gives `Session`s). `Session { source,
+  line, folders, name, address, fields, settings, username, key, jump,
+  left_out, unsupported }` is what a reader produces; `SessionImport
+  { sessions, target, profiles, existing_profiles }`: `preview(&ws)` →
+  `SessionPreview { hosts: [SessionPreviewHost { line, source, name,
+  outcome, host, username }], skipped, new_folders, proposed_profiles }`,
+  `run(&mut ws, replace)` (via `write_planned`; `report.profiles` as in the
+  CSV import). The planner checks the address and the name as New host
+  does, maps the folders (matched ignoring case, new ones created, only
+  those a written host needs listed), finds existing hosts, and settles
+  jump hosts and profiles with the shared `settle_entries` (the CSV import
+  uses it too, since #138). A session's `jump` is the lower-case `key` (its
+  folders and name joined by `/`) of another session; a session that is not
+  in the file fails the row like any jump host that is not found. `left_out`
+  entries become `skipped` entries of the sessions that are imported;
+  `unsupported` becomes a `Skip` row. `SecureCrt::read(path)` (a file is the
+  XML export, a folder the `Sessions` folder; `parse_xml` / `read_folder`;
+  `SecureCrtError`): the XML is read by a small reader of this one shape
+  (the five predefined entities and numeric references; a document type or
+  entity declaration is refused; depth limited to 64 keys, files to
+  256 MiB, `.ini` files to 4 MiB and 200000 of them; links are not
+  followed) and the `.ini` lines are `S:` text, `D:` hexadecimal numbers,
+  `Z:` multi-line text and `B:` binary (skipped); `__FolderData__.ini` and
+  `Default.ini` are not sessions. Mapping: `Protocol Name` SSH2 / Telnet /
+  Serial (SSH1 and the rest `unsupported`), `Hostname`, `[SSH2] Port` /
+  `Port`, `Username`, `Firewall Name` (`Session:<path>` the jump host, else
+  left out), `Emulation` (Xterm, VT100, ANSI, Linux; others left out),
+  `Cipher List` / `MAC List` / `Key Exchange Algorithms` / host key lists
+  holding group1, `-cbc`, 3DES, arcfour, blowfish, hmac-md5 or ssh-dss
+  (`legacy_crypto`), `Description`, and for Serial `Com Port`, `Baud Rate`,
+  `Data Bits`, `Parity` (0 to 4), `Stop Bits` (0 is one, 2 is two, 1.5 left
+  out) and the RTS/DTR (hardware) or XON/XOFF (software) flow control; every
+  value goes through `settings_from_text`. **Stored logins**: a key that is
+  `is_secret_name` or holds "password" or "passphrase" is dropped by
+  `Raw::put` when it is read (only that it was there is kept), so the value
+  is never in a `Session`, the preview, the report or a file; the session
+  says "a stored password or passphrase was left behind". Shell:
+  `session_import_read { tool, path }` (keeps the sessions in
+  `SessionFiles`; returns how many), `session_import_preview { target,
+  profiles }`, `session_import_run { target, profiles, replace }` (the
+  shell fills `existing_profiles` from the store). Interface:
+  `SessionImport.svelte` (props `tool`, `folder`; the SecureCRT tab is view
+  `securecrt-import`, one tab; `[data-view=securecrt-import][data-step=file|
+  preview|report]`, input `session-file`, select `session-target`,
+  `[data-session-import=preview|import|close|cancel]`, rows
+  `[data-preview-host=<name>][data-outcome]`, `[data-proposed-profile]`
+  with inputs `session-profile-<i>`, `[data-report-profiles]`), opened by
+  `openSessionImport("securecrt", folder)` from the add menu
+  (`[data-add=securecrt][data-open-securecrt-import]`), the folder context
+  menu (`import-securecrt`), FolderDetails (`[data-folder-securecrt-import]`)
+  and the palette (`securecrt-import`). Tests: `securecrt_import.rs` (made-up
+  fixtures in `tests/fixtures/securecrt`: the export, a `Sessions` folder;
+  stored logins never shown; hostile files; 20000 sessions). Smoke:
+  `secureCrtImport` (not run when written: CI). Not verified: a real
+  SecureCRT export (the fixtures follow the format as documented by its
+  files; key names that differ in another version fall to "left out" or
+  "not a session"). Limits: SecureCRT's own firewalls and SSH1 are not
+  imported; `Include`-like session templates (`Default.ini`) are not
+  applied; a session's saved scripts, port forwards and logon actions are
+  not read.
 - Inventory export (#48, `src/inventory.rs`). `inventory::export(&ws, &Limit)`
   gives an `InventoryExport` with `format` (`FORMAT`, 1), `workspace`
   (root, name, id), `hosts`, `folders` and `problems`. Limits:
