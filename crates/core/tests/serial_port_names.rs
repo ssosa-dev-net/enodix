@@ -14,6 +14,7 @@ use std::fs;
 use enodix_core::session::{
     CloseReason, OpenError, PortNameRule, SerialParameters, SerialPorts, SerialTarget,
     SessionEvents, SessionManager, SessionState, SessionTarget, SystemSerialPorts, TerminalSize,
+    MAX_PORT_NAME_LEN,
 };
 use enodix_core::workspace::{EditError, Settings, Workspace};
 use support::workspaces::{fixture_copy, read};
@@ -62,7 +63,11 @@ const NOT_WINDOWS_PORTS: &[&str] = &[
 const UNIX_PORTS: &[&str] = &[
     "/dev/ttyUSB0",
     "/dev/ttyACM0",
+    "/dev/ttyAMA0",
     "/dev/ttyS0",
+    "/dev/ttyS63",
+    "/dev/cu.usbserial-1410",
+    "/dev/cu.Bluetooth-Incoming-Port",
     "/dev/tty.usbserial-A10K",
     "/dev/cu.usbserial-A10K",
     "/dev/cuaU0",
@@ -88,6 +93,23 @@ const NOT_UNIX_PORTS: &[&str] = &[
     "/dev/pts/../shm/x",
     "/dev/pts/",
     "/dev/serial/",
+    // Terminals that are no serial ports (#202): the controlling terminal
+    // of the app itself, the Linux virtual consoles, a new pty master.
+    "/dev/tty",
+    "/dev/cu",
+    "/dev/tty0",
+    "/dev/tty1",
+    "/dev/tty7",
+    "/dev/tty12",
+    "/dev/tty63",
+    "/dev/tty64",
+    "/dev/tty0123456789",
+    "/dev/pts/ptmx",
+    // Not devices: something below a device, or below a terminal's folder.
+    "/dev/ttyUSB0/x",
+    "/dev/tty/x",
+    "/dev/cu/x",
+    "/dev/pts/3/x",
     "/etc/passwd",
     "/tmp/tty",
     "//dev/ttyUSB0",
@@ -128,6 +150,38 @@ fn anything_else_is_refused_by_the_unix_rule_saying_what_a_port_looks_like() {
             .unwrap_or_else(|| panic!("{name:?} was accepted"));
         assert!(problem.contains("/dev/ttyUSB0"), "{name:?}: {problem}");
     }
+}
+
+#[test]
+fn a_refused_terminal_says_what_a_port_is_not() {
+    for name in ["/dev/tty", "/dev/cu", "/dev/tty1", "/dev/pts/ptmx"] {
+        let problem = PortNameRule::Unix.problem(name).unwrap();
+        assert!(problem.contains("virtual console"), "{name:?}: {problem}");
+    }
+}
+
+#[test]
+fn a_name_is_at_most_a_few_hundred_characters_under_both_rules() {
+    assert_eq!(MAX_PORT_NAME_LEN, 256);
+    let unix = |length: usize| format!("/dev/tty{}", "A".repeat(length - "/dev/tty".len()));
+    assert_eq!(PortNameRule::Unix.problem(&unix(MAX_PORT_NAME_LEN)), None);
+    let problem = PortNameRule::Unix
+        .problem(&unix(MAX_PORT_NAME_LEN + 1))
+        .expect("one byte too long");
+    assert!(problem.contains("at most 256 characters"), "{problem}");
+    let windows = |length: usize| "C".repeat(length);
+    assert_eq!(
+        PortNameRule::Windows.problem(&windows(MAX_PORT_NAME_LEN)),
+        None
+    );
+    let problem = PortNameRule::Windows
+        .problem(&windows(MAX_PORT_NAME_LEN + 1))
+        .expect("one byte too long");
+    assert!(problem.contains("at most 256 characters"), "{problem}");
+    // A workspace cannot hold one either, whatever the system.
+    assert!(PortNameRule::fits_any(&unix(MAX_PORT_NAME_LEN)));
+    assert!(!PortNameRule::fits_any(&unix(MAX_PORT_NAME_LEN + 1)));
+    assert!(!PortNameRule::fits_any(&windows(MAX_PORT_NAME_LEN + 1)));
 }
 
 #[test]
@@ -179,6 +233,16 @@ fn a_workspace_port_that_is_no_port_name_is_a_problem_of_its_file() {
         "linux.yaml",
         "address: 1.1.1.6\nserial:\n  port: /dev/ttyUSB0\n",
     );
+    // Terminals that are no serial ports.
+    write("tty.yaml", "address: 1.1.1.8\nserial:\n  port: /dev/tty\n");
+    write(
+        "console.yaml",
+        "address: 1.1.1.9\nserial:\n  port: /dev/tty3\n",
+    );
+    write(
+        "ptmx.yaml",
+        "address: 1.1.1.10\nserial:\n  port: /dev/pts/ptmx\n",
+    );
     write(
         "by-id.yaml",
         "address: 1.1.1.7\nserial:\n  port: /dev/serial/by-id/usb-FTDI-if00\n",
@@ -196,7 +260,10 @@ fn a_workspace_port_that_is_no_port_name_is_a_problem_of_its_file() {
     assert_eq!(
         problems,
         [
+            expected("console.yaml"),
+            expected("ptmx.yaml"),
             expected("share.yaml"),
+            expected("tty.yaml"),
             expected("up.yaml"),
             expected("zero.yaml")
         ]
@@ -216,7 +283,14 @@ fn setting_a_port_that_is_no_port_name_is_refused_and_the_file_is_untouched() {
         assert!(error.to_string().contains("COM3"), "{error}");
     }
     assert_eq!(read(&root, "_folder.yaml"), before);
-    for name in ["COM10", "/dev/ttyUSB0"] {
+    for name in ["/dev/tty", "/dev/tty5", "/dev/pts/ptmx"] {
+        let mut settings = Settings::default();
+        settings.serial.port = Some(name.into());
+        let error = workspace.write_folder_settings("", &settings).unwrap_err();
+        assert!(matches!(error, EditError::Invalid(_)), "{name:?}: {error}");
+    }
+    assert_eq!(read(&root, "_folder.yaml"), before);
+    for name in ["COM10", "/dev/ttyUSB0", "/dev/ttyS0", "/dev/pts/3"] {
         let mut settings = Settings::default();
         settings.serial.port = Some(name.into());
         workspace
@@ -258,6 +332,7 @@ fn refused_names() -> &'static [&'static str] {
             r"\\127.0.0.1\enodix-test-share\COM3",
             r"\\?\UNC\127.0.0.1\enodix-test-share\COM3",
             r"\\.\pipe\enodix-test",
+            "/dev/tty",
             "/dev/ttyUSB0",
         ]
     } else {
@@ -267,6 +342,12 @@ fn refused_names() -> &'static [&'static str] {
             "/dev/shm/enodix-test",
             "/dev/tty/../shm/enodix-test",
             "/dev/ptmx",
+            // Terminals that are no serial ports (#202), refused before
+            // the driver could open the machine's own terminal.
+            "/dev/tty",
+            "/dev/tty0",
+            "/dev/tty63",
+            "/dev/pts/ptmx",
             "COM3",
         ]
     }

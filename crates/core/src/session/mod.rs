@@ -70,7 +70,7 @@ pub use relay::{Attached, Consumer, ConsumerGone, ConsumerKey, HandoverError, Re
 pub use relays::SessionRelays;
 pub use serial::{
     PortNameRule, SerialLine, SerialParameters, SerialPortInfo, SerialPortKind, SerialPorts,
-    SerialTarget, SystemSerialPorts, BREAK_DURATION, SERIAL_POLL,
+    SerialTarget, SystemSerialPorts, BREAK_DURATION, MAX_PORT_NAME_LEN, SERIAL_POLL,
 };
 pub(crate) use ssh::JumpConnections;
 pub use system_ssh::{
