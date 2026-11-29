@@ -10,6 +10,27 @@ import type { IDisposable, Terminal } from "@xterm/xterm";
  */
 export type InputOrigin = "typed" | "pasted" | "reply" | "mouse";
 
+/** The longest single write that counts as typing, in bytes (the core's
+ * `MAX_TYPED_BYTES`): more than a key or an input method's commit sends. */
+export const MAX_TYPED_BYTES = 1024;
+
+const encoder = new TextEncoder();
+
+/**
+ * Whether `data`, typed, is what keys and input methods send, as the core
+ * holds typing to (`paste::is_typing`): at most `MAX_TYPED_BYTES`, and a
+ * line break (CR, LF, keypad Enter `ESC O M`, NEL) only alone or after
+ * Escape. Anything else is a paste (#187): an input method's commit or
+ * the system entering text that holds several lines, which the core would
+ * refuse as typing.
+ */
+export function isTyping(data: string): boolean {
+  if (encoder.encode(data).length > MAX_TYPED_BYTES) return false;
+  if (["\r", "\n", "\r\n", "\x1b\r", "\x1b\n", "\x1bOM"].includes(data))
+    return true;
+  return !/[\r\n\u0085]|\x1bOM/.test(data);
+}
+
 /** One piece of input, as xterm.js produced it. */
 export interface Input {
   data: string;

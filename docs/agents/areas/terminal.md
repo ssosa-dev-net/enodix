@@ -288,10 +288,69 @@ cancel]`; hiding or closing its tab drops it, and shortcuts stay on
   rules)`: any member's own plan asks, or, with more than one member,
   `confirm_multi_line` and a line break in any member's plan (most
   imported hosts are not marked). `PasteConfirm` shows
-  `[data-paste-controls]` when `controls`. Shell `paste_plan { text,
-  safety }` (reads the preferences). Known limit: the shell does not
-  enforce the paste question (the interface asks; `session_input` takes
-  what it is sent), as before. Interface: `pasteText` in `TerminalSession`
+  `[data-paste-controls]` when `controls`. Since #116 the core enforces
+  it (`src/paste/gate.rs`): shell `paste_plan { id, text }` (the window's
+  `safety` is sent but not read) plans with a `SessionNow { safety:
+SessionRecords::paste_safety(id, workspace), connection:
+SessionManager::connection(id) }` (a number each open and reconnect
+  gets) through `PasteGate::plan` → `GatedPastePlan` (the plan + `token`,
+  64 hex); `paste_plan_group { tab, members: [{ session, text }] }` plans
+  for the group's members and revision as the core has them
+  (`Windows::group_paste_members` for the calling window's tab), each
+  with the text the window gives it; a member it gives none gets nothing
+  but still counts for the question (with the others' text) →
+  `GatedGroupPastePlan`; `paste_approve { token }` after the user's yes
+  (a plan that does not ask is approved at once; `false` for a token the
+  core no longer has: the terminal says it was not sent),
+  `paste_forget { token }` on Cancel; `group_paste_send` carries the
+  token to each member's window (`GroupPasteLines.token`).
+  `session_input { .., token }`: origin `pasted` / `group-paste` goes out
+  only if `PasteGate::pasted(token, session, data, group revision now,
+  SessionNow now)` takes it: the token known (`PASTE_TOKEN_LIFETIME` 30
+  min; spent once every line went out), approved, for that session, the
+  same kind (alone or group), the group revision unchanged, the session's
+  safety and connection what they were at the plan (else
+  `SessionChanged` and the token is gone), and `data` the session's next
+  planned line as xterm.js pastes it (`sent_as_pasted`: `\r\n` and `\n` as
+  `\r`, bare or inside `ESC[200~` … `ESC[201~`), compared once both are
+  in the session's encoding (`sent_as_pasted_in`, the bytes that go
+  out). That encoding is the open session's, not the host's in the
+  workspace now: `SessionNow::of(manager, records, session, workspace)`
+  takes the environment and line delay from `SessionRecords::paste_safety`
+  and the encoding from `SessionManager::encoding` (what the latest
+  connection writes in: its options' encoding, UTF-8 for a local session,
+  the system's ssh client included, and for a second channel), so a host
+  edited while its session is open plans in the encoding the device still
+  gets (second review of #215). A plan with `unencodable` characters (any member's, for a group)
+  is never approved (`approve` answers `false`), so none of its lines
+  goes out whatever the window does; a character that becomes a C1
+  control byte once encoded (`›` is 0x9B in windows-1252) sets
+  `controls` and asks (#112 with #116); else nothing of it is
+  sent, and the shell emits `paste-refused { id, reason }`, which the
+  session's terminal shows as a dim "not sent" line. Every other origin,
+  and `session_write`, must pass `is_typing` (#187): at most
+  `MAX_TYPED_BYTES` (1024), and a line break (CR, LF, keypad Enter
+  `ESC O M`, NEL `U+0085`) only alone or after Escape. A mouse report
+  (origin `mouse`, and `session_write`) may instead be old-style X10
+  reports (`is_mouse_report`: `ESC [ M` and three bytes from `0x20`),
+  whose column and row bytes can read as NEL (column 162, row 101 is
+  `0xC2 0x85`). Known limit, what
+  typing is assumed to be: the core cannot tell typing from a paste a
+  window types a line and Enter at a time, and the yes is the window's
+  `paste_approve`, so the gate holds against a faulty window, not a
+  compromised one (`docs/trust.md`). Tests: `tests/paste_session_encoding.rs`
+  (`SessionNow::of` with real sessions: a host edited while open, the
+  digest, a second channel, a local session), `tests/paste_gate.rs` (with
+  the review's attacks: replay, threads, other text, a host turned
+  production, a reconnect, a member left out), `src-tauri/src/tests/
+paste.rs` (no token, a made-up one, a spent one; production asks
+  whatever the window claims; Cancel; a host turned production; a
+  reconnect; another session's token; a host's encoding edited while its
+  session is open, and a digest in the session's encoding (the second
+  review); a local session to a windows-1252 host plans in UTF-8; an X10
+  mouse report that reads as NEL is sent; typed, mouse, long typed, reply and
+  `session_write` lines). The shell harness's `type_text` sends a key at
+  a time. Interface: `pasteText` in `TerminalSession`
   queues pastes, plans, shows `PasteConfirm.svelte`
   (`[data-paste-confirm=production|staging|lab|none]`, `[data-paste-lines=n]`,
   `[data-paste-text]`, `[data-paste=cancel|send]`; Cancel focused on
@@ -310,9 +369,9 @@ cancel]`; hiding or closing its tab drops it, and shortcuts stay on
   `session_duplicate` return it, `session_record { id }` reads it. A
   session window and a session arriving in the main window show the
   record (the main window then prefers the live host's safety and role,
-  as before, while the host is in the open workspace). Known limit: the
-  interface still sends the safety it shows to `paste_plan`, though the
-  shell now knows each session's host. Smoke: `pasteSafety`. Since #86
+  as before, while the host is in the open workspace). Since #116 the core
+  plans with its own record of the session's host (`paste_safety`), not
+  the safety the window sends. Smoke: `pasteSafety`. Since #86
   snippets from the main window go to the terminal used last, whichever
   window it is in, and a session window fills and asks for them itself
   (`window.md`).
@@ -427,6 +486,21 @@ cancel]`; hiding or closing its tab drops it, and shortcuts stay on
   (wheel arrows in full-screen programs and alt-click cursor moves count
   as `mouse` too); `onBinary` is always mouse. `input.paste(text)` (used
   by `pasteText`, so every paste and snippet with text) marks its data `pasted`.
+  Text the system enters into xterm.js's text box as an `input` event
+  (`insertText` from an input method, dictation, clipboard history, a
+  typing tool) that holds a line break is taken by `TerminalSession`'s
+  capturing `oninput` and goes to `pasteText` instead (#187); without a
+  line break it types as before. Any typed input that is not
+  `isTyping` (`terminalInput.ts`, the core's rule mirrored: an IME commit of
+  several lines through `compositionend`, a commit longer than
+  `MAX_TYPED_BYTES`) also goes to `pasteText` from the input callback. Such
+  a commit is then a paste in every way: it is sent inside the
+  bracketed-paste markers when the device's application has turned them
+  on, and in the multi-send group it goes out as a group paste, not as
+  typing. The routes were simulated in the interface tests (`insertText`, composition
+  events), not tried with the platform's features: which of Win+V, Win+H,
+  the emoji panel, IMEs, IBus and Fcitx deliver several lines this way is
+  #218.
   If the internal hook is missing (xterm upgrade), `terminalInput` throws
   (since #71; before, all but our pastes were `reply`, so typing never
   reached the group nor stopped steps, with only a warning logged): the
@@ -774,3 +848,13 @@ plan asks), environment (strictest: production > staging > lab) }`;
   never answers still holds back the session's later input (no timeout on
   the chain itself, known). Tests: `queued input and what would end its
   connection`.
+
+  With #215's paste token (#220 merged with it): a pasted line queued in
+  `sendInOrder` carries its `token` as given when the call was made, so it
+  reaches the shell behind earlier typed input unchanged; the core's
+  refusal (`paste-refused`) is an event from the shell, so it still shows
+  as the "not sent" line for a queued line. A reconnect drops the lines
+  still queued for the old connection (never sent to the new one) and says
+  so in its note ("N pasted lines were not sent: the connection they were
+  for ended"). Tests: `a pasted line queued behind typed input keeps its
+  token and its place` and the reconnect one above.

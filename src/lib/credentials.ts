@@ -3,7 +3,10 @@
 // sees what a profile is, not what it holds.
 
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { open } from "@tauri-apps/plugin-dialog";
+import { visible } from "./visible";
 import type { Protocol } from "./workspace";
 
 /** A stored profile, without its secrets. */
@@ -89,4 +92,151 @@ export function hostLogin(id: string, protocol: Protocol | null = null) {
 export async function pickKeyFile(): Promise<string | null> {
   const file = await open({ title: "Choose a private key file" });
   return typeof file === "string" ? file : null;
+}
+
+/** One request the credential agent was asked (#95), newest first. */
+export interface AgentRequest {
+  /** When, in milliseconds since 1970. */
+  atMs: number;
+  kind: "profile" | "secret";
+  /** The workspace's credential scope it was asked in. */
+  scope: string;
+  name: string;
+  /** The asking program's file, if the system says. */
+  program: string | null;
+  process: number | null;
+  /** The job it was answered for, or whose token it showed (its script). */
+  job: string | null;
+  /** The asker was outside every job (or showed a job's token from
+   * outside that job): what the app shows at once. */
+  outside: boolean;
+  /** Why it was refused, or null: it was answered. */
+  refused: string | null;
+  /** Whether something was handed out (an answer of nothing is not: a
+   * name that is not there). */
+  found: boolean;
+  /** How many times: the same requests that handed nothing out are kept
+   * as one. */
+  count: number;
+}
+
+/** What the request got, for the user. */
+export function outcome(request: AgentRequest): string {
+  if (request.refused !== null) return `refused: ${request.refused}`;
+  return request.found ? "given" : "nothing there";
+}
+
+/** The event the shell sends for each request the agent is asked. */
+export const AGENT_REQUEST_EVENT = "credential-agent-request";
+
+/** What the credential agent was asked lately, newest first. */
+export function agentRequests() {
+  return invoke<AgentRequest[]>("credential_agent_requests");
+}
+
+/** Calls `heard` with each request the credential agent is asked from now
+ * on; resolves to the function that stops listening. */
+export function onAgentRequest(heard: (request: AgentRequest) => void) {
+  return listen<AgentRequest>(AGENT_REQUEST_EVENT, (event) =>
+    heard(event.payload),
+  );
+}
+
+/** The program's file name, without its folder. */
+export function programName(request: AgentRequest): string {
+  if (!request.program) {
+    return request.process === null
+      ? "A program"
+      : `Process ${request.process}`;
+  }
+  // Invisible and direction-changing characters written out, as on the
+  // question card.
+  return visible(request.program.split(/[\\/]/).pop() || request.program);
+}
+
+/** What was asked, for the user: `the profile lab`. */
+export function askedFor(request: AgentRequest): string {
+  return `the ${request.kind === "profile" ? "profile" : "secret"} ${visible(request.name)}`;
+}
+
+/** A question about a program outside every job (#95): it gets nothing
+ * of the open workspace before the user says yes. */
+export interface AgentQuestion {
+  id: number;
+  /** The program's file, as the system says (not a name it gives). */
+  program: string;
+  process: number | null;
+  /** The program that started the asker (or the asker itself) as the
+   * system reports it, or null: shown to the user, never trusted (a
+   * program can name another as its parent). */
+  caller: string | null;
+  callerProcess: number | null;
+  scope: string;
+  kind: "profile" | "secret";
+  name: string;
+  atMs: number;
+}
+
+/** The event the shell sends for each new question. */
+export const AGENT_QUESTION_EVENT = "credential-agent-question";
+
+/** The event the shell sends with a question's id when it closed
+ * unanswered (its time passed). */
+export const AGENT_QUESTION_CLOSED_EVENT = "credential-agent-question-closed";
+
+/** Calls `closed` with the id of each question that closed unanswered. */
+export function onAgentQuestionClosed(closed: (id: number) => void) {
+  return getCurrentWebviewWindow().listen<number>(
+    AGENT_QUESTION_CLOSED_EVENT,
+    (event) => closed(event.payload),
+  );
+}
+
+/** A yes the user gave that still holds: the program it was handed to
+ * keeps a key (an approval) that answers it with no question, in that
+ * workspace, until it is taken back, the app closes or `untilMs`. */
+export interface AgentDecision {
+  id: number;
+  program: string;
+  process: number | null;
+  /** What started it, as the system reported it (information only). */
+  caller: string | null;
+  scope: string;
+  atMs: number;
+  untilMs: number;
+}
+
+/** The yeses that still hold. */
+export function agentDecisions() {
+  return invoke<AgentDecision[]>("credential_agent_decisions");
+}
+
+/** Takes back the yes `id`: its key is worth nothing from now on, and the
+ * program is asked again. */
+export function forgetAgentDecision(id: number) {
+  return invoke<boolean>("credential_agent_forget", { id });
+}
+
+/** The questions waiting for the user. */
+export function agentQuestions() {
+  return invoke<AgentQuestion[]>("credential_agent_questions");
+}
+
+/** The user's answer: `allow` the program until the app closes, or not. */
+export function answerAgentQuestion(id: number, allow: boolean) {
+  return invoke<boolean>("credential_agent_answer", { id, allow });
+}
+
+/** Calls `heard` with each new question; resolves to the function that
+ * stops listening. */
+export function onAgentQuestion(heard: (question: AgentQuestion) => void) {
+  return getCurrentWebviewWindow().listen<AgentQuestion>(
+    AGENT_QUESTION_EVENT,
+    (event) => heard(event.payload),
+  );
+}
+
+/** Whether this is the main window: the one the questions are put in. */
+export function isMainWindow(): boolean {
+  return getCurrentWebviewWindow().label === "main";
 }

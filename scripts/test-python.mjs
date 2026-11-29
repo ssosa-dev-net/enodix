@@ -29,6 +29,9 @@ const LIBRARIES = [
   "ncclient>=0.6,<1",
   "scrapli>=2023,<2026.2.21",
 ];
+// Their exact versions, and those of everything they need (#98): the
+// file the app's own Python setup installs with (`npm run python:pins`).
+const CONSTRAINTS = join(ROOT, "python", "constraints.txt");
 
 function fail(message) {
   console.error(`test:python: ${message}`);
@@ -96,12 +99,19 @@ const VENV = join(WORK, `venv-${found.version}`);
 const venvPython = join(VENV, WINDOWS ? "Scripts" : "bin", `python${EXE}`);
 if (!existsSync(venvPython)) run(python, ["-m", "venv", VENV]);
 const pip = [venvPython, "-m", "pip", "--disable-pip-version-check"];
-const imports = spawnSync(venvPython, [
-  "-c",
-  "import nornir, nornir_netmiko, ncclient, scrapli",
+// Always, so that an environment kept from an earlier run gets the pinned
+// versions too (nothing is fetched when it has them). Wheels only: a
+// release without wheels for this Python fails here at once, instead of
+// being compiled.
+run(pip[0], [
+  ...pip.slice(1),
+  "install",
+  "--quiet",
+  "--constraint",
+  CONSTRAINTS,
+  "--only-binary=:all:",
+  ...LIBRARIES,
 ]);
-if (imports.status !== 0)
-  run(pip[0], [...pip.slice(1), "install", "--quiet", ...LIBRARIES]);
 run(pip[0], [
   ...pip.slice(1),
   "install",

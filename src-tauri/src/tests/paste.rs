@@ -1,0 +1,353 @@
+//! The paste question enforced by the shell's commands (#116): a pasted
+//! line reaches the device only with its plan's token, approved when the
+//! plan asks; the plan takes the host's safety from the core, never from
+//! the window; and several lines marked typed are not sent (#187).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+use tauri::async_runtime::block_on;
+use tempfile::TempDir;
+
+use super::app::{TestApp, TestSession};
+use super::support::{TestSshServer, PASSWORD, PROMPT, USERNAME};
+
+fn workspace(server: &TestSshServer, environment: &str) -> (TempDir, PathBuf) {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("r1.yaml"),
+        format!(
+            "address: 127.0.0.1\nport: {}\ncredential_profile: lab\n{environment}",
+            server.port()
+        ),
+    )
+    .unwrap();
+    (temp, root)
+}
+
+fn connect<'a>(app: &'a TestApp, root: &Path) -> TestSession<'a> {
+    app.open_workspace(root);
+    app.call(
+        "profile_save",
+        json!({
+            "previous": null,
+            "draft": {
+                "name": "lab",
+                "username": USERNAME,
+                "auth": { "kind": "password", "password": PASSWORD },
+            },
+        }),
+    );
+    let mut session = app.open_session(json!({ "kind": "host", "id": "r1.yaml" }));
+    session.host_key_question();
+    app.call(
+        "session_decide_host_key",
+        json!({ "id": session.id, "decision": "trustOnce" }),
+    );
+    session.connected();
+    session.output_showing(&String::from_utf8_lossy(PROMPT));
+    session
+}
+
+/// Types `marker` and Enter, and returns all the output once it shows:
+/// whatever was sent before it has had its echo.
+fn after_marker(session: &mut TestSession<'_>, marker: &str) -> String {
+    session.type_text(marker);
+    session.type_text("\r");
+    session.output_showing(marker)
+}
+
+fn plan(app: &TestApp, id: u64, text: &str, claimed: Value) -> Value {
+    app.call(
+        "paste_plan",
+        json!({ "id": id, "text": text, "safety": claimed }),
+    )
+}
+
+#[test]
+fn a_pasted_line_without_its_plans_token_never_reaches_the_device() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+
+    session.send(b"no-token-line\r", "pasted");
+    session.send_with(b"made-up-token\r", "pasted", json!("not-a-token"));
+    let shown = after_marker(&mut session, "marker-one");
+    assert!(!shown.contains("no-token-line"), "{shown}");
+    assert!(!shown.contains("made-up-token"), "{shown}");
+
+    // With its plan's token, as the terminal pastes it: sent.
+    let planned = plan(&app, session.id, "planned-line\n", Value::Null);
+    assert_eq!(planned["confirm"], false);
+    session.send_with(b"planned-line\r", "pasted", planned["token"].clone());
+    session.output_showing("planned-line");
+    // The same token again, or another line with it: not sent.
+    session.send_with(b"planned-line\r", "pasted", planned["token"].clone());
+    session.send_with(b"other-line\r", "pasted", planned["token"].clone());
+    let shown = after_marker(&mut session, "marker-two");
+    assert_eq!(shown.matches("planned-line").count(), 1, "{shown}");
+    assert!(!shown.contains("other-line"), "{shown}");
+    session.close();
+}
+
+#[test]
+fn a_production_hosts_paste_asks_whatever_the_window_claims_and_waits_for_the_yes() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "environment: production\n");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+
+    // The window says it is a lab host with no environment: the core
+    // knows better.
+    let claimed = json!({ "environment": null, "lineDelayMs": 0 });
+    let planned = plan(&app, session.id, "prod-line\n", claimed);
+    assert_eq!(planned["confirm"], true, "{planned}");
+    let token = planned["token"].clone();
+    session.send_with(b"prod-line\r", "pasted", token.clone());
+    let shown = after_marker(&mut session, "marker-one");
+    assert!(!shown.contains("prod-line"), "{shown}");
+
+    assert_eq!(
+        app.call("paste_approve", json!({ "token": token })),
+        json!(true)
+    );
+    session.send_with(b"\x1b[200~prod-line\r\x1b[201~", "pasted", token);
+    session.output_showing("prod-line");
+    session.close();
+}
+
+#[test]
+fn a_cancelled_paste_sends_nothing() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+    let planned = plan(&app, session.id, "first\nsecond\n", Value::Null);
+    assert_eq!(planned["confirm"], true);
+    app.call("paste_forget", json!({ "token": planned["token"] }));
+    assert_eq!(
+        app.call("paste_approve", json!({ "token": planned["token"] })),
+        json!(false)
+    );
+    session.send_with(b"first\r", "pasted", planned["token"].clone());
+    let shown = after_marker(&mut session, "marker-one");
+    assert!(!shown.contains("first"), "{shown}");
+    session.close();
+}
+
+#[test]
+fn several_lines_marked_typed_or_sent_as_a_reply_are_not_sent() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+    // As an input method's "insertText" reaches the terminal (#187).
+    session.send(b"typed-one\ntyped-two\n", "typed");
+    session.send(b"reply-one\r", "reply");
+    let written = app.invoke(
+        "session_write",
+        json!({ "id": session.id, "data": b"written-one\rwritten-two\r" }),
+    );
+    assert!(written.is_err(), "{written:?}");
+    let shown = after_marker(&mut session, "marker-one");
+    for refused in ["typed-one", "typed-two", "reply-one", "written-one"] {
+        assert!(!shown.contains(refused), "{refused}: {shown}");
+    }
+    session.close();
+}
+
+// --- The review's cases (#215) ---
+
+fn host_file(server: &TestSshServer, environment: &str) -> String {
+    format!(
+        "address: 127.0.0.1\nport: {}\ncredential_profile: lab\n{environment}",
+        server.port()
+    )
+}
+
+/// A lab plan (approved at once) kept, then the host is marked production
+/// and the workspace reloaded: the old token no longer sends.
+#[test]
+fn a_plan_made_before_the_host_became_production_is_not_sent() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+    let planned = plan(&app, session.id, "became-prod\n", Value::Null);
+    assert_eq!(planned["confirm"], false);
+    fs::write(
+        root.join("r1.yaml"),
+        host_file(&server, "environment: production\n"),
+    )
+    .unwrap();
+    app.open_workspace(&root);
+    assert_eq!(
+        plan(&app, session.id, "fresh\n", Value::Null)["confirm"],
+        true
+    );
+    session.send_with(b"became-prod\r", "pasted", planned["token"].clone());
+    let shown = after_marker(&mut session, "marker-prod");
+    assert!(!shown.contains("became-prod"), "{shown}");
+    session.close();
+}
+
+/// A token planned before the session ended is not good after it
+/// reconnects.
+#[test]
+fn a_plan_made_before_a_reconnect_is_not_sent_after_it() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+    let planned = plan(&app, session.id, "after-reconnect\n", Value::Null);
+    session.type_text("exit\r");
+    session.closed();
+    session.reconnect().expect("reconnects");
+    session.host_key_question();
+    app.call(
+        "session_decide_host_key",
+        json!({ "id": session.id, "decision": "trustOnce" }),
+    );
+    session.connected();
+    session.output_showing(&String::from_utf8_lossy(PROMPT));
+    session.send_with(b"after-reconnect\r", "pasted", planned["token"].clone());
+    let shown = after_marker(&mut session, "marker-again");
+    assert!(!shown.contains("after-reconnect"), "{shown}");
+    session.close();
+}
+
+/// Another session's token, a never-answered one, a single paste's token
+/// as a group paste, and lines as typed or mouse input: none sent.
+#[test]
+fn other_kinds_of_wrong_paste_send_nothing() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "environment: production\n");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+    let other = plan(&app, session.id + 1000, "other-session\n", Value::Null);
+    session.send_with(b"other-session\r", "pasted", other["token"].clone());
+    let unanswered = plan(&app, session.id, "unanswered\n", Value::Null);
+    session.send_with(b"unanswered\r", "pasted", unanswered["token"].clone());
+    let single = plan(&app, session.id, "wrong-kind\n", Value::Null);
+    app.call("paste_approve", json!({ "token": single["token"] }));
+    session.send_with(b"wrong-kind\r", "group-paste", single["token"].clone());
+    session.send(b"typed-trailing\r", "typed");
+    session.send(b"mouse-one\rmouse-two\r", "mouse");
+    // Longer than typing, as one write: a paste, and it has no plan.
+    let long = format!("echo {}", "y".repeat(8000));
+    session.send(long.as_bytes(), "typed");
+    let shown = after_marker(&mut session, "marker-wrong");
+    for refused in [
+        "other-session",
+        "unanswered",
+        "wrong-kind",
+        "typed-trailing",
+        "mouse-one",
+        "yyyyyyyyyy",
+    ] {
+        assert!(!shown.contains(refused), "{refused}: {shown}");
+    }
+    session.close();
+}
+
+// --- The second review's cases (#215) ---
+
+/// The reviewer's `s3`: the host is windows-1252 when the session opens,
+/// then edited to utf-8 and the workspace reloaded with the session still
+/// open. The session still writes windows-1252, where `›` is 0x9B (CSI):
+/// the paste still asks, and nothing is sent before the yes.
+#[test]
+fn a_paste_after_the_hosts_encoding_is_edited_is_planned_in_the_sessions() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "encoding: windows-1252\n");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+    let before = plan(&app, session.id, "c1mark \u{203a}\n", Value::Null);
+    assert_eq!(before["controls"], true, "{before}");
+    assert_eq!(before["confirm"], true, "{before}");
+    app.call("paste_forget", json!({ "token": before["token"] }));
+
+    fs::write(
+        root.join("r1.yaml"),
+        host_file(&server, "encoding: utf-8\n"),
+    )
+    .unwrap();
+    app.open_workspace(&root);
+    let after = plan(&app, session.id, "c1mark \u{203a}\n", Value::Null);
+    assert_eq!(after["controls"], true, "{after}");
+    assert_eq!(after["confirm"], true, "{after}");
+    session.send_with(
+        "c1mark \u{203a}\r".as_bytes(),
+        "pasted",
+        after["token"].clone(),
+    );
+    let shown = after_marker(&mut session, "marker-s3");
+    assert!(!shown.contains("c1mark"), "{shown}");
+    session.close();
+}
+
+/// The reviewer's `b7`, through the shell: the host is edited to
+/// ISO-8859-1 while its session writes UTF-8. A plan for `show ?` is not
+/// good for `show 漢`, though both are `show ?` in ISO-8859-1.
+#[test]
+fn a_planned_line_is_checked_in_the_encoding_the_session_writes() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+    fs::write(
+        root.join("r1.yaml"),
+        host_file(&server, "encoding: iso-8859-1\n"),
+    )
+    .unwrap();
+    app.open_workspace(&root);
+    let planned = plan(&app, session.id, "digest-mark ?\n", Value::Null);
+    assert_eq!(planned["confirm"], false, "{planned}");
+    session.send_with(
+        "digest-mark \u{6f22}\r".as_bytes(),
+        "pasted",
+        planned["token"].clone(),
+    );
+    let shown = after_marker(&mut session, "marker-b7");
+    assert!(!shown.contains("digest-mark"), "{shown}");
+    session.close();
+}
+
+/// The system's ssh client to a windows-1252 host is a local session with
+/// that host's record: it writes UTF-8, so `›` is no control there.
+#[test]
+fn a_local_session_to_a_host_pastes_in_utf_8() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "encoding: windows-1252\n");
+    let app = TestApp::start();
+    app.open_workspace(&root);
+    let session = app.open_session(json!({ "kind": "systemSsh", "id": "r1.yaml" }));
+    assert_eq!(session.opened["transport"], "local");
+    let planned = plan(&app, session.id, "c1mark \u{203a}\n", Value::Null);
+    assert_eq!(planned["controls"], false, "{planned}");
+    assert_eq!(planned["unencodable"], "", "{planned}");
+    app.workspace_answers();
+    session.close();
+}
+
+/// The second review's note: an old-style (X10) mouse report at column
+/// 162, row 101 holds the two bytes of NEL. It is mouse input, not a line:
+/// sent, through either command.
+#[test]
+fn an_x10_mouse_report_that_reads_as_nel_is_sent() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+    let report: &[u8] = b"\x1b[M\x20\xc2\x85";
+    session.send(report, "mouse");
+    let written = app.invoke("session_write", json!({ "id": session.id, "data": report }));
+    assert!(written.is_ok(), "{written:?}");
+    let shown = after_marker(&mut session, "marker-mouse");
+    assert_eq!(shown.matches('\u{85}').count(), 2, "{shown:?}");
+    session.close();
+}

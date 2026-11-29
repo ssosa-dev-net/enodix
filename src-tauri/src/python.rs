@@ -95,6 +95,8 @@ impl PythonSetup {
                 crate::DATA_DIR_VARIABLE.into(),
                 self.data_folder.clone().into(),
             )],
+            // Given by `job_start`.
+            agent: None,
         })
     }
 

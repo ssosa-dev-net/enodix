@@ -331,6 +331,94 @@ fn a_vault_from_a_newer_version_says_so_and_is_never_written_over() {
     assert!(is_damaged(&error), "{error:?}");
 }
 
+/// A header asking the key derivation for more than the app ever writes
+/// (the default is 64 MiB, 3 passes, 4 lanes) is refused before any work
+/// (#98): a file someone altered must not make an unlock take a gigabyte
+/// or run for minutes. Up to 1 GiB, 10 passes and 8 lanes is taken; one
+/// more of any is not.
+#[test]
+fn a_header_asking_more_work_than_the_app_ever_writes_is_refused_at_once() {
+    let data = DataFolder::new();
+    let good = data.with_vault();
+    for (field, value) in [
+        ("memory_kib", 1024 * 1024 + 1),
+        ("iterations", 11),
+        ("parallelism", 9),
+    ] {
+        let costly = rewritten(&good, |file| file["kdf"][field] = value.into());
+        fs::write(data.vault(), &costly).unwrap();
+        // `check` refuses it too, so `enodix-cli` says so before it asks
+        // for a password that could not help.
+        let error = Vault::check(&data.vault()).unwrap_err();
+        assert!(is_damaged(&error), "check, {field} {value}: {error:?}");
+        let started = Instant::now();
+        let error = Vault::unlock(&data.vault(), MASTER).unwrap_err();
+        assert!(is_damaged(&error), "{field} {value}: {error:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{field} {value}: refused only after {:?}",
+            started.elapsed()
+        );
+    }
+    // The app writes no vault that it would refuse; the file does not
+    // exist yet, so it is not called damaged.
+    let refused = Vault::create_with(
+        &data.path("other.vault"),
+        MASTER,
+        KdfParams {
+            memory_kib: 8 * 1024,
+            iterations: 11,
+            parallelism: 1,
+        },
+        Default::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(refused, VaultError::Invalid(_)), "{refused:?}");
+    assert!(!data.path("other.vault").exists());
+}
+
+/// A vault file larger than any vault (32 MiB) is refused as damaged before
+/// it is read, by `check` and `unlock` alike, at once (#98): a file put in
+/// its place must not make unlocking read and parse hundreds of megabytes.
+/// The file is made long with `set_len`, nothing written to it.
+#[test]
+fn a_vault_file_larger_than_any_vault_is_refused_before_it_is_read() {
+    let data = DataFolder::new();
+    let good = data.with_vault();
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(data.vault())
+        .unwrap();
+    file.set_len(256 * 1024 * 1024).unwrap();
+    drop(file);
+    for (what, error) in [
+        ("check", Vault::check(&data.vault()).map(drop)),
+        ("unlock", Vault::unlock(&data.vault(), MASTER).map(drop)),
+    ] {
+        let started = Instant::now();
+        let error = error.unwrap_err();
+        assert!(is_damaged(&error), "{what}: {error:?}");
+        assert!(
+            error.to_string().contains("larger than any vault"),
+            "{error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1), "{what}");
+    }
+    // At 32 MiB it is read (and here, its end being zeros, is no JSON).
+    fs::write(data.vault(), &good).unwrap();
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(data.vault())
+        .unwrap();
+    file.set_len(32 * 1024 * 1024).unwrap();
+    drop(file);
+    let error = Vault::check(&data.vault()).unwrap_err();
+    assert!(
+        is_damaged(&error) && !error.to_string().contains("larger than any vault"),
+        "{error}"
+    );
+}
+
 #[test]
 fn a_vault_file_that_is_a_folder_or_cannot_be_read_is_not_taken_for_no_vault() {
     let data = DataFolder::new();
@@ -947,4 +1035,80 @@ fn a_process_killed_while_writing_blocks_nobody_and_loses_nothing_it_saved() {
         "{} saved changes lost: {lost:?}",
         lost.len()
     );
+}
+
+/// The bound on a vault file's size, read or written (#98).
+const MAX_FILE: u64 = 32 * 1024 * 1024;
+
+/// One secret of `bytes` bytes, in a vault's contents.
+fn one_secret(bytes: usize) -> StoreContents {
+    StoreContents {
+        profiles: Vec::new(),
+        secrets: vec![ScopedSecret {
+            scope: "ws".into(),
+            name: "big".into(),
+            value: SecretValue::new("a".repeat(bytes)),
+        }],
+    }
+}
+
+/// The app never writes a vault it would refuse to read (#98): a vault at
+/// the bound is written and unlocks; one byte of hex over it is refused
+/// before anything is written, saying how large it would be and which
+/// secret is the largest.
+#[test]
+fn a_vault_is_written_up_to_the_size_it_may_be_read_and_not_beyond() {
+    let data = DataFolder::new();
+    // How large a file of one small secret is; each byte more is two of hex.
+    let probe = data.path("probe.vault");
+    drop(Vault::create_with(&probe, MASTER, cheap(), one_secret(1)).unwrap());
+    let base = fs::metadata(&probe).unwrap().len();
+    let at_bound = 1 + ((MAX_FILE - base) / 2) as usize;
+
+    let fits = data.path("fits.vault");
+    drop(Vault::create_with(&fits, MASTER, cheap(), one_secret(at_bound)).unwrap());
+    let size = fs::metadata(&fits).unwrap().len();
+    assert!(size <= MAX_FILE && size > MAX_FILE - 4, "{size}");
+    Vault::unlock(&fits, MASTER).unwrap();
+
+    let over = data.path("over.vault");
+    let error = Vault::create_with(&over, MASTER, cheap(), one_secret(at_bound + 1)).unwrap_err();
+    assert!(matches!(error, VaultError::Invalid(_)), "{error:?}");
+    let message = error.to_string();
+    assert!(
+        message.contains("32 MiB") && message.contains("\"big\""),
+        "{message}"
+    );
+    assert!(!over.exists(), "nothing is written");
+}
+
+/// A vault that grows over the bound, one large secret at a time, is
+/// refused the save that would cross it: the file is as it was, and it
+/// unlocks with every earlier secret.
+#[test]
+fn a_vault_growing_over_the_bound_keeps_its_last_file() {
+    let data = DataFolder::new();
+    let store = ActiveStore::new(
+        Box::new(enodix_core::credentials::MemoryStore::new()),
+        data.vault(),
+    );
+    store.turn_on(MASTER, MASTER).unwrap();
+    let chunk = SecretValue::new("s".repeat(3 * 1024 * 1024));
+    let mut saved = 0;
+    let refused = loop {
+        let before = fs::read(data.vault()).unwrap();
+        match store.put_secret("ws", &format!("part-{saved}"), &chunk) {
+            Ok(()) => saved += 1,
+            Err(error) => break (error, before),
+        }
+        assert!(saved < 20, "never refused");
+    };
+    let (error, before) = refused;
+    assert!(error.to_string().contains("was not saved"), "{error}");
+    assert_eq!(fs::read(data.vault()).unwrap(), before, "the file changed");
+    assert!(fs::metadata(data.vault()).unwrap().len() <= MAX_FILE);
+    let reopened = Vault::unlock(&data.vault(), MASTER).unwrap();
+    assert_eq!(reopened.secret_names("ws").unwrap().len(), saved);
+    // Each saved secret is 6 MiB of hex: five fit, the sixth does not.
+    assert_eq!(saved, 5);
 }

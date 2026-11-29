@@ -83,6 +83,9 @@ const BANNER_PORT = 22727;
 // A stand-in device offering only algorithms the app lacks (MD5 MACs), whose
 // failure card offers the system's ssh client.
 const UNSUPPORTED_PORT = 22728;
+// A device whose group exchange sends a 1024-bit group (#83), refused even
+// with legacy crypto on.
+const SMALL_GROUP_PORT = 22730;
 // Where a workspace host's local port forward listens (the test's own).
 const FORWARD_PORT = 22729;
 const DEVTOOLS_PORT = 9333;
@@ -515,6 +518,34 @@ function headlessCredentials(host) {
       timeout: 30_000,
     },
   );
+}
+
+/** The same, started without waiting (#95: outside a job, the app asks
+ * the user before it answers); resolves to what `spawnSync` gives. */
+function headlessCredentialsLater(host) {
+  return new Promise((resolve) => {
+    const child = spawn(
+      join(APP_FOLDER, "enodix-cli.exe"),
+      ["credentials", workspace, host],
+      {
+        windowsHide: true,
+        env: { ...process.env, ENODIX_DATA_DIR: appData },
+      },
+    );
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    const timer = setTimeout(() => child.kill(), 90_000);
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      resolve({ status: null, stdout, stderr, error });
+    });
+    child.on("close", (status) => {
+      clearTimeout(timer);
+      resolve({ status, stdout, stderr });
+    });
+  });
 }
 
 /** OpenSSH's SHA-256 fingerprint of a public key line. */
@@ -1671,6 +1702,8 @@ function startServer() {
       String(BANNER_PORT),
       "--unsupported-device",
       String(UNSUPPORTED_PORT),
+      "--small-group-device",
+      String(SMALL_GROUP_PORT),
     ],
     { stdio: ["ignore", "pipe", "inherit"] },
   );
@@ -2625,6 +2658,7 @@ async function main() {
       SCP_PORT,
       BANNER_PORT,
       UNSUPPORTED_PORT,
+      SMALL_GROUP_PORT,
       FORWARD_PORT,
       DEVTOOLS_PORT,
       CLOSED_PORT,
@@ -4185,7 +4219,21 @@ async function vault({ app, devtools, evaluate, step }) {
   if (await shown("input[name=password]")) fail("a password was asked for");
   step("unlocked, the workspace opened and the vault's profile logged in");
 
-  const unlocked = headlessCredentials("vault-r1.yaml");
+  // Outside a job the binary gets nothing before the user's yes (#95):
+  // the question names it by its file, and only a click answers it.
+  const asking = headlessCredentialsLater("vault-r1.yaml");
+  await until("the question about enodix-cli", () =>
+    shown("[data-agent-question]"),
+  );
+  const named = await again(
+    `document.querySelector("[data-agent-question-program]")?.textContent ?? ""`,
+  );
+  if (!named.toLowerCase().includes("enodix-cli.exe"))
+    fail(`the question names ${JSON.stringify(named)}`);
+  await mouseClick(again, "[data-agent-question-allow]");
+  const unlocked = await asking;
+  if (await shown("[data-agent-question]"))
+    fail("the question stayed after it was answered");
   if (unlocked.status !== 0) {
     fail(
       `enodix-cli with the vault unlocked: ${unlocked.status} ${unlocked.stderr}`,
@@ -4196,7 +4244,7 @@ async function vault({ app, devtools, evaluate, step }) {
     fail(`enodix-cli got ${login.username} / ${login.auth.kind}`);
   }
   step(
-    "the headless binary was refused while the vault was locked, and got the login from the unlocked app",
+    "the headless binary was refused while the vault was locked, and got the login from the unlocked app once the user allowed it",
   );
 
   return vaultUpkeep({ current: next, vaultFile, hostRow, step });
@@ -15081,6 +15129,45 @@ async function screensOf080({
   await until(
     "ancient-sw gone from the tree",
     async () => !(await exists(ancientRow)),
+  );
+
+  // ---- A group exchange whose group is too small (#83): the card names
+  // the size the device sent, and offers the system's ssh client.
+  const smallGroup = join(workspace, "Lab", "small-group-sw.yaml");
+  writeFileSync(
+    smallGroup,
+    `name: small-group-sw\naddress: 127.0.0.1\nport: ${SMALL_GROUP_PORT}\nlegacy_crypto: true\ncredential_profile: agent-login\n`,
+  );
+  const smallGroupRow = 'nav [data-host="Lab/small-group-sw.yaml"]';
+  await until("small-group-sw in the tree", () => exists(smallGroupRow));
+  await doubleClick(smallGroupRow);
+  const groupCard = shown("[data-negotiation-failure=unsupported]");
+  await until("the refused group", () =>
+    exists(`${groupCard} [data-refused-group="1024"]`),
+  );
+  const groupText = await text(groupCard);
+  for (const expected of [
+    "The device sent a 1024-bit key-exchange group",
+    "Even with legacy crypto on, groups smaller than 2048 bits are refused",
+  ]) {
+    if (!groupText.includes(expected)) {
+      fail(`the refused-group card does not say "${expected}": ${groupText}`);
+    }
+  }
+  if (!(await exists(`${groupCard} [data-system-ssh]`))) {
+    fail("the refused-group card does not offer the system ssh");
+  }
+  await screenshot("refused-group");
+  step(
+    "a 1024-bit key-exchange group was refused, named on the card with the system ssh offered",
+  );
+  // The session is closed already: the card's own New connection.
+  await clickButton(evaluate, "New connection", groupCard);
+  await until("the connect view", () => exists(".slot.connect"));
+  rmSync(smallGroup);
+  await until(
+    "small-group-sw gone from the tree",
+    async () => !(await exists(smallGroupRow)),
   );
 }
 

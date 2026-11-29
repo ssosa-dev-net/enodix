@@ -144,6 +144,9 @@ export interface NegotiationFailure {
   legacyCryptoWouldHelp: boolean;
   /** The kind nothing is supported for even with the switch on. */
   unsupported: AlgorithmKind | null;
+  /** The size in bits of the group-exchange group the device sent and the
+   * session refused (#83); null for a failure of another kind. */
+  refusedGroupSize: number | null;
 }
 
 /** The algorithms one connection of a session agreed on. */
@@ -234,7 +237,12 @@ export interface Session {
    * and only while its tab is a member; anything else to this session
    * only.
    */
-  input(data: Uint8Array, origin: SessionInputOrigin, paste?: number): void;
+  input(
+    data: Uint8Array,
+    origin: SessionInputOrigin,
+    paste?: number,
+    token?: string,
+  ): void;
   /** Input for this session alone (the terminal's replies, mouse reports). */
   write(data: Uint8Array): void;
   /** Sends a break on the line (serial sessions only). */
@@ -560,6 +568,9 @@ const writing = new Map<number, Promise<void>>();
  */
 const connections = new Map<number, number>();
 
+/** Pasted lines dropped for a connection that ended, by session id. */
+const droppedPasted = new Map<number, number>();
+
 /**
  * Sends input to the session `id` (`session_input`, `session_write`) one
  * call at a time: the next goes only when the shell has answered the one
@@ -579,7 +590,12 @@ function sendInOrder(
     // Queued for a connection that has ended: never sent to the next.
     (connections.get(id) ?? 0) === connection
       ? invoke(command, { id, ...args })
-      : Promise.resolve();
+      : dropped();
+  const dropped = () => {
+    if (args.origin === "pasted" || args.origin === "group-paste")
+      droppedPasted.set(id, (droppedPasted.get(id) ?? 0) + 1);
+    return Promise.resolve();
+  };
   // Nothing in flight: the call goes at once.
   const previous = writing.get(id);
   const call = (previous ? previous.then(start) : start())
@@ -688,11 +704,14 @@ export async function openSession(
       for (let queued = writing.get(id); queued; queued = writing.get(id))
         await queued;
     },
-    input: (data, origin, paste) =>
+    input: (data, origin, paste, token) =>
       sendInOrder(id, "session_input", {
         data: Array.from(data),
         origin,
         paste: paste ?? null,
+        // A pasted line's plan token (#116): without one the core sends
+        // no pasted line.
+        token: token ?? null,
       }),
     write: (data) =>
       sendInOrder(id, "session_write", { data: Array.from(data) }),
@@ -711,6 +730,8 @@ export async function openSession(
       // has been answered before the new one starts (#220).
       connections.set(id, (connections.get(id) ?? 0) + 1);
       await writing.get(id);
+      const lost = droppedPasted.get(id) ?? 0;
+      droppedPasted.delete(id);
       // New channels: the old ones ended with the old connection.
       current = channels(handlers);
       const reconnected = await invoke<{
@@ -722,7 +743,12 @@ export async function openSession(
         ...eventsOf(current),
       });
       current.ready(id, reconnected.consumer);
-      return reconnected.note;
+      // Queued lines of a paste are not sent to the new connection: said.
+      const lostNote =
+        lost > 0
+          ? `${lost} pasted ${lost === 1 ? "line was" : "lines were"} not sent: the connection they were for ended.`
+          : null;
+      return [lostNote, reconnected.note].filter(Boolean).join(" ") || null;
     },
     discard: () => sendAfterInput(id, "session_discard", {}),
   };

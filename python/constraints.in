@@ -1,0 +1,23 @@
+# Every library the app's Python environment setup can install and the
+# Python bridge's tests install, for `constraints.txt` (#98): resolved with
+# `npm run python:pins`, which pins them and everything they need to exact
+# versions that have wheels for every platform and Python the app supports.
+# The ranges here are the app's; the versions are chosen by the resolver.
+
+# What the setup offers (crates/core/src/python.rs, Library::requirement
+# and its Nornir plugins).
+nornir>=3.3,<4
+netmiko
+scrapli
+napalm
+nornir-netmiko>=1,<2
+nornir-scrapli
+nornir-napalm
+
+# What the tests install too (scripts/test-python.mjs).
+ncclient>=0.6,<1
+scrapli>=2023,<2026.2.21
+
+# lxml 6.2.1 has no Linux wheels; 6.2.0 has wheels for CPython 3.10 to 3.15
+# on Windows and Linux.
+lxml!=6.2.1

@@ -19,7 +19,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { Layout, TabId } from "./layout";
-import { planGroupPaste } from "./paste";
+import { approvePaste, forgetPaste, planGroupPaste } from "./paste";
 import type { PasteMember } from "./PasteConfirm.svelte";
 import type { Environment, PasteSafety } from "./workspace";
 import { expandSnippetForGroup } from "./workspace";
@@ -64,6 +64,8 @@ export interface GroupPasteLines {
   session: number;
   lines: string[];
   lineDelayMs: number;
+  /** The group plan's token, which the lines go out with (#116). */
+  token: string;
 }
 
 /** Calls `handler` with each member's lines another window sends to one of
@@ -101,7 +103,11 @@ export interface GroupPasteQuestion {
 /** A window's terminal, as a member's lines go through it. */
 export interface MemberTerminal {
   sessionId(): number | null;
-  pasteLines(lines: string[], lineDelayMs: number): Promise<void>;
+  pasteLines(
+    lines: string[],
+    lineDelayMs: number,
+    token: string,
+  ): Promise<void>;
 }
 
 /** What a window lends the group's pastes. */
@@ -145,7 +151,7 @@ export class GroupPaste {
   }
 
   /** A member's lines of a paste confirmed in any window (this one too). */
-  #receive({ tab, session, lines, lineDelayMs }: GroupPasteLines) {
+  #receive({ tab, session, lines, lineDelayMs, token }: GroupPasteLines) {
     const terminal = this.#terminal(tab, session);
     if (!terminal) {
       this.hooks.failed(
@@ -153,7 +159,7 @@ export class GroupPaste {
       );
       return;
     }
-    terminal.pasteLines(lines, lineDelayMs).catch(this.hooks.failed);
+    terminal.pasteLines(lines, lineDelayMs, token).catch(this.hooks.failed);
   }
 
   /** The group's revision in this window's newest layout. */
@@ -221,9 +227,10 @@ export class GroupPaste {
     const members = receiving.filter((member) => textOf(member) !== undefined);
     if (members.length === 0) return;
     const plan = await planGroupPaste(
+      from,
       members.map((member) => ({
+        session: member.session,
         text: textOf(member) ?? "",
-        safety: member.safety,
       })),
     );
     // A member whose device cannot hold a character would get `?` (the
@@ -263,12 +270,18 @@ export class GroupPaste {
         this.#asking = null;
       }
       if (asking.changed) {
+        void forgetPaste(plan.token);
         // The members it showed are not the group's any more: called off,
         // and why (the shell's words).
         await invoke<void>("group_paste_check", { tab: from, revision });
         throw "the multi-send group changed while the paste was asked about, so nothing was pasted";
       }
-      if (!send) return;
+      if (!send) {
+        void forgetPaste(plan.token);
+        return;
+      }
+      if (!(await approvePaste(plan.token)))
+        throw "the paste was not sent: it waited too long; paste again";
     }
     // To the members as they are now: refused whole (nothing sent, the
     // reason said) if the group changed since they were read.
@@ -280,6 +293,7 @@ export class GroupPaste {
         lines: plan.members[index].lines,
         lineDelayMs: plan.members[index].lineDelayMs,
       })),
+      token: plan.token,
     });
   }
 }

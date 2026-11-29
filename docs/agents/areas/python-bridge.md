@@ -114,7 +114,9 @@ test:python` (`scripts/test-python.mjs`, NOT in `npm run check`: it
   `ENODIX_TEST_PYTHON` / `py -3` / `python3` / `python`, else "SKIPPED"
   and exit 0; builds `enodix-cli` + the `test_ssh_server` example
   (debug), the wheel, a venv `target/python-test/venv-<x.y>` (nornir,
-  nornir-netmiko, ncclient (#93) from the index if missing; wheel force-reinstalled), then
+  nornir-netmiko, ncclient (#93) from the index, at the versions of
+  `python/constraints.txt` and from wheels only, at every run (nothing is
+  fetched when they are there); wheel force-reinstalled), then
   `unittest discover python/tests` from `target/python-test` (imports the
   installed wheel) with `ENODIX_CLI`, `ENODIX_TEST_SSH_SERVER`.
   `tests/support.py`: each test copies `tests/fixtures/workspace` (id
@@ -126,7 +128,21 @@ test:python` (`scripts/test-python.mjs`, NOT in `npm run check`: it
   `lab` (password + enable secret), `keys` (the device server's client key
   written to `<data>/client_key`, passphrase), `agent`, secret
   `netbox-token` from a `MemoryStore` via `AgentServer`, printed as
-  `credential agent: <json>`. The test shell now takes LF and CR LF as
+  `credential agent: <json>`; its "user" says yes to every question and
+  writes a line per question into `<data>/agent-questions.txt`. The
+  approval (#95, R5-1, `_cli.py`): outside a job (`ENODIX_AGENT_TOKEN`
+  unset) every run is `enodix-cli --approval-from-stdin <command>` with
+  the held approval (or an empty line) as `input`, and `keep_approval`
+  pops `"approval"` from the answer into `_APPROVAL` (memory only; the
+  tunnel writes the line to its stdin, then keeps it open). While none is
+  held and no `credentials` / `secret` / `tunnel` run has come back with
+  none (`_SETTLED`: no app, or nothing asked), those runs hold `_ASKING`,
+  one at a time, so Nornir's threads make one question. In a job the
+  option is never passed. `support.BridgeTest.setUp` clears `_APPROVAL`
+  and `_SETTLED` (each test's agent is new). Tests: `test_inventory.py`
+  `Approvals` (four threads, one question; the approval in no answer,
+  environment or command line, only in `input`; a new script and a wrong
+  approval asked again; a job sends none). The test shell now takes LF and CR LF as
   Enter too (Netmiko sends LF). `test_end_to_end.py`: `netmiko_send_command
 show hostname` on `r-pass` (password) and `r-key` (key) through
   `InitNornir`. #127 tests: `test_find_cli.py` (`python_version`, a
@@ -140,3 +156,26 @@ show hostname` on `r-pass` (password) and `r-key` (key) through
   agent). Not verified: Linux/macOS (no default location there: `PATH`),
   scrapli and NAPALM with these options, installing from the installed
   app's folder.
+
+- Pinned Python libraries (#98). `python/constraints.txt` gives the exact
+  version of every library the app's environment setup and
+  `npm run test:python` install, and of everything they need, for every
+  platform and Python from 3.10 (environment markers where a version
+  differs). Both install with `--constraint python/constraints.txt
+  --only-binary=:all:`: a library released without wheels for the Python
+  in use fails at once instead of being compiled (lxml 6.2.1, released on
+  2026-11-29 without Linux wheels, broke CI that way). The one exception
+  is the app's `--no-binary=pyeapi`: NAPALM's pyeapi has only ever been a
+  source package (pure Python; it needs no compiler). The core embeds the
+  file (`python::CONSTRAINTS`, `include_str!`) and writes it into the
+  setup step's private run folder. lxml is 6.2.0, the last version with
+  wheels for CPython 3.10 to 3.15 on Windows and Linux. Refreshing: edit
+  `python/constraints.in` (the libraries and their ranges, which match
+  `Library::requirement`, its Nornir plugins and `scripts/test-python.mjs`)
+  if one changes, then `npm run python:pins` (needs `uv`; `uv pip compile
+  --universal`, wheels only but pyeapi) and commit both files; whoever
+  bumps a library, or a lane that finds a pinned version with an
+  advisory, runs it, in a pull request of its own whose CI proves the
+  pins on both runners. Not done: hashes. pip takes no hashes in a
+  constraints file, and a hashed requirements file would install every
+  library whatever the user ticked.

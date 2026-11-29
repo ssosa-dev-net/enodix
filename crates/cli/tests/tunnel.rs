@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 use std::net::{TcpListener, TcpStream};
 
 use enodix_core::credentials::{
-    vault_file, AgentEndpoint, AgentServer, CredentialProfile, CredentialStore, KdfParams,
-    MemoryStore, ProfileAuth, StoreContents, Vault,
+    vault_file, AgentAccess, AgentEndpoint, AgentServer, CredentialProfile, CredentialStore,
+    KdfParams, MemoryStore, ProfileAuth, StoreContents, Vault,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -90,7 +90,12 @@ impl Setup {
                 },
             )
             .unwrap();
-        AgentServer::start(AgentEndpoint::for_data_folder(&self.data), Arc::new(store)).unwrap()
+        AgentServer::start(
+            AgentEndpoint::for_data_folder(&self.data),
+            Arc::new(store),
+            approving(SCOPE),
+        )
+        .unwrap()
     }
 
     /// Trusts [`DEVICE_KEY`] for 127.0.0.1 at `port`, as the app would.
@@ -668,4 +673,18 @@ fn a_command_line_it_does_not_understand() {
     let help = String::from_utf8_lossy(&help.stdout);
     assert!(help.contains("tunnel <workspace folder>"));
     assert!(help.contains("[--port <number>...]"), "{help}");
+}
+
+/// What the agent answers a program outside a job (this test) once the
+/// user has said yes: here, the user always says yes at once (#95).
+fn approving(scope: &str) -> std::sync::Arc<AgentAccess> {
+    let access = AgentAccess::open_to(scope);
+    let answering = std::sync::Arc::downgrade(&access);
+    access.on_question(move |question| {
+        if let Some(access) = answering.upgrade() {
+            access.answer_question(question.id, true);
+        }
+        true
+    });
+    access
 }
