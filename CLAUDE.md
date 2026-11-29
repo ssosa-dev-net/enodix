@@ -31,7 +31,8 @@ interface, xterm.js. What it does is in `README.md` and `docs/`; what comes next
   beside what they test; `src/test/` is their harness, a stand-in shell
   on the other side of the IPC (`testing.md`).
 - `scripts/` — `smoke.mjs` (the end-to-end smoke test that drives the built
-  app) and the release, wheel and Linux scripts.
+  app), `measure.mjs` (the figures under load, `testing.md`) and the
+  release, wheel and Linux scripts.
 - `docs/` — the spec, the user docs (`interface.md` is the user's map of the
   window: keep it in step when moving a feature; `files.md` is the page for
   files on a device, with its known limits) and `docs/agents/`.
@@ -112,6 +113,7 @@ Run from the repo root (Git Bash on Windows).
 | End-to-end smoke test (CI too) | `npm run app:build && npm run smoke`                      |
 | The same, out of sight         | `npm run smoke:hidden` (a desktop of its own, Windows)    |
 | The same, in Windows Sandbox   | `npm run smoke:sandbox` (setup: `testing.md`)             |
+| Figures under load (#80)       | `npm run measure:hidden` (release build; `testing.md`)    |
 | Installer check, clean Windows | `npm run test:installer:sandbox -- --old <setup.exe>`     |
 | Containerlab device suite      | `npm run test:lab` (needs a lab: `docs/containerlab.md`)  |
 | Changelog fragments            | `npm run changelog:check` (tests, validate, print)        |

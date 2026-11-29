@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::{plan_group_paste, plan_paste, GroupPastePlan, PastePlan, PasteRules, PasteSafety};
+use crate::session::Encoding;
 use crate::session::SessionId;
 
 /// How long a plan's token lives: a paste whose question is left open, or
@@ -150,6 +151,9 @@ struct Grant {
     /// For a group paste: the group's revision it was planned at.
     group_revision: Option<u64>,
     approved: bool,
+    /// A plan whose text the device's encoding cannot hold (#112): never
+    /// approved, so none of its lines goes out, whatever the window says.
+    refused: bool,
     made: Instant,
 }
 
@@ -181,11 +185,14 @@ impl PasteGate {
         now: SessionNow,
         rules: PasteRules,
     ) -> GatedPastePlan {
-        let plan = plan_paste(text, &now.safety, rules);
+        let mut plan = plan_paste(text, &now.safety, rules);
+        controls_once_encoded(&mut plan, &now.safety);
+        let refused = !plan.unencodable.is_empty();
         let token = self.keep(
             [(session, (plan.lines.clone(), now))].into_iter().collect(),
             None,
             !plan.confirm,
+            refused,
         );
         GatedPastePlan { plan, token }
     }
@@ -218,23 +225,32 @@ impl PasteGate {
             .map(|(_, text, now)| (text.unwrap_or(""), now.safety))
             .collect();
         let mut plan = plan_group_paste(&texts, rules);
-        plan.confirm = plan.confirm || asked.confirm;
+        for (member, (_, _, now)) in plan.members.iter_mut().zip(&sending) {
+            controls_once_encoded(member, &now.safety);
+        }
+        plan.confirm =
+            plan.confirm || asked.confirm || plan.members.iter().any(|member| member.confirm);
         plan.environment = asked.environment;
+        let refused = plan
+            .members
+            .iter()
+            .any(|member| !member.unencodable.is_empty());
         let sessions = sending
             .iter()
             .zip(&plan.members)
             .map(|((session, _, now), member)| (*session, (member.lines.clone(), *now)))
             .collect();
-        let token = self.keep(sessions, Some(revision), !plan.confirm);
+        let token = self.keep(sessions, Some(revision), !plan.confirm, refused);
         GatedGroupPastePlan { plan, token }
     }
 
     /// The user said yes to the plan of `token`: its lines may go out.
-    /// `false` if the token is not known.
+    /// `false` if the token is not known, or its plan is one that is never
+    /// sent (characters the device's encoding cannot hold).
     pub fn approve(&self, token: &PasteToken) -> bool {
         self.lock().get_mut(token).is_some_and(|grant| {
-            grant.approved = true;
-            true
+            grant.approved = !grant.refused;
+            !grant.refused
         })
     }
 
@@ -282,7 +298,9 @@ impl PasteGate {
             .lines
             .get(lines.sent)
             .ok_or(PasteRefused::NotThePlannedLine)?;
-        if !sent_as_pasted(next, data) {
+        // Compared as the device gets them: the window's line and the
+        // planned one, each in the session's encoding.
+        if !sent_as_pasted_in(next, data, now.safety.encoding) {
             return Err(PasteRefused::NotThePlannedLine);
         }
         lines.sent += 1;
@@ -301,6 +319,7 @@ impl PasteGate {
         sessions: HashMap<SessionId, (Vec<String>, SessionNow)>,
         group_revision: Option<u64>,
         approved: bool,
+        refused: bool,
     ) -> PasteToken {
         let token = PasteToken::new();
         let mut grants = self.lock();
@@ -322,7 +341,8 @@ impl PasteGate {
                     })
                     .collect(),
                 group_revision,
-                approved,
+                approved: approved && !refused,
+                refused,
                 made: Instant::now(),
             },
         );
@@ -331,6 +351,42 @@ impl PasteGate {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<PasteToken, Grant>> {
         self.grants.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Whether `data` is `line` as the device gets it in `encoding`: both
+/// encoded, then compared as [`sent_as_pasted`] does. What is checked is
+/// the bytes that go out.
+pub fn sent_as_pasted_in(line: &str, data: &[u8], encoding: Encoding) -> bool {
+    let normal = line.replace("\r\n", "\r").replace('\n', "\r");
+    let normal = encoding.encode(normal.as_bytes());
+    let data = encoding.encode(data);
+    if data == normal {
+        return true;
+    }
+    data.strip_prefix(BRACKET_START)
+        .and_then(|inner| inner.strip_suffix(BRACKET_END))
+        .is_some_and(|inner| inner == normal.as_slice())
+}
+
+/// A single-byte encoding can turn a printable character into a C1 control
+/// byte (0x80 to 0x9F: `›` is 0x9B, CSI, in windows-1252), which a device
+/// may take as a control sequence. Such a paste holds controls once
+/// encoded: it asks, and says so.
+fn controls_once_encoded(plan: &mut PastePlan, safety: &PasteSafety) {
+    if safety.encoding == Encoding::Utf8 {
+        return;
+    }
+    let c1 = plan.lines.iter().any(|line| {
+        safety
+            .encoding
+            .encode(line.as_bytes())
+            .iter()
+            .any(|byte| (0x80..=0x9f).contains(byte))
+    });
+    if c1 {
+        plan.controls = true;
+        plan.confirm = true;
     }
 }
 

@@ -71,13 +71,22 @@ pub enum PortNameRule {
     /// A bare device name with no `\`, `/` or `:` (`COM3`, a com0com
     /// pair's `CNCA0`), or that name after the `\\.\` prefix.
     Windows,
-    /// `/dev/tty*`, `/dev/cu*`, `/dev/pts/*` or `/dev/serial/*`, with no
-    /// `..` in the path. Once open it must also be a terminal.
+    /// `/dev/tty<name>`, `/dev/cu<name>`, `/dev/pts/<number>` or
+    /// `/dev/serial/*`, with no `..` in the path. Not `/dev/tty`, a
+    /// `/dev/tty` with digits only (the virtual consoles) or `/dev/pts/ptmx`,
+    /// which are terminals but no serial ports, and at most
+    /// [`MAX_PORT_NAME_LEN`] bytes long. Once open it must also be a
+    /// terminal.
     Unix,
 }
 
 /// The Unix places a serial port's device is found.
 const UNIX_PORT_PLACES: [&str; 4] = ["/dev/tty", "/dev/cu", "/dev/pts/", "/dev/serial/"];
+
+/// The longest a port's name may be, in bytes: far more than any real one
+/// (`/dev/serial/by-path/…` names run to about 90), far less than a path's
+/// limit, so that a name is never a problem for what reads it.
+pub const MAX_PORT_NAME_LEN: usize = 256;
 
 impl PortNameRule {
     /// The rule of the system the app runs on.
@@ -92,6 +101,12 @@ impl PortNameRule {
     /// What is wrong with `name` as a port's name under this rule, if
     /// anything: a sentence that says what a port name looks like.
     pub fn problem(self, name: &str) -> Option<String> {
+        if name.len() > MAX_PORT_NAME_LEN {
+            return Some(format!(
+                "a serial port's name is at most {MAX_PORT_NAME_LEN} bytes long, this one has {}",
+                name.len()
+            ));
+        }
         let fits = match self {
             Self::Windows => windows_port_name(name),
             Self::Unix => unix_port_name(name),
@@ -102,7 +117,7 @@ impl PortNameRule {
                 name.escape_debug()
             ),
             Self::Unix => format!(
-                "`{}` is not the name of a serial port: a port is a device such as /dev/ttyUSB0, /dev/cu.usbserial or /dev/serial/by-id/…",
+                "`{}` is not the name of a serial port: a port is a device such as /dev/ttyUSB0, /dev/cu.usbserial or /dev/serial/by-id/… (not /dev/tty, a virtual console such as /dev/tty1, or /dev/pts/ptmx)",
                 name.escape_debug()
             ),
         })
@@ -111,7 +126,7 @@ impl PortNameRule {
     /// Whether `name` is a port's name on some system: what a workspace
     /// may hold.
     pub fn fits_any(name: &str) -> bool {
-        windows_port_name(name) || unix_port_name(name)
+        name.len() <= MAX_PORT_NAME_LEN && (windows_port_name(name) || unix_port_name(name))
     }
 }
 
@@ -134,10 +149,24 @@ fn unix_port_name(name: &str) -> bool {
     let Some(place) = place else {
         return false;
     };
-    // `/dev/pts/` and `/dev/serial/` are folders: a device is under them.
-    (!place.ends_with('/') || name.len() > place.len())
-        && !name.split('/').any(|part| part == "..")
-        && !name.chars().any(char::is_control)
+    let rest = &name[place.len()..];
+    let device_ok = match *place {
+        // `/dev/tty` is the controlling terminal of the app itself, and
+        // `/dev/tty0` to `/dev/tty63` are the Linux virtual consoles
+        // (digits only: refused whatever the number). A serial device has
+        // a name after it, such as `ttyUSB0` or `tty.usbserial-A10K`, and is
+        // not a folder.
+        "/dev/tty" => {
+            !rest.is_empty() && !rest.bytes().all(|b| b.is_ascii_digit()) && !rest.contains('/')
+        }
+        // `/dev/cu` alone is no device.
+        "/dev/cu" => !rest.is_empty() && !rest.contains('/'),
+        // A pty slave is a number; `/dev/pts/ptmx` opens a new pty master.
+        "/dev/pts/" => !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()),
+        // `/dev/serial/` is a folder: a device is under it.
+        _ => !rest.is_empty(),
+    };
+    device_ok && !name.split('/').any(|part| part == "..") && !name.chars().any(char::is_control)
 }
 
 /// Serial line parameters. The default is 9600 8N1 without flow control.

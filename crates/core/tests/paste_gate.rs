@@ -12,16 +12,18 @@ use enodix_core::paste::{
     MAX_TYPED_BYTES,
 };
 use enodix_core::session::SessionId;
-use enodix_core::workspace::Environment;
+use enodix_core::workspace::{Encoding, Environment};
 
 const LAB: PasteSafety = PasteSafety {
     environment: None,
     line_delay_ms: 0,
+    encoding: Encoding::Utf8,
 };
 
 const PRODUCTION: PasteSafety = PasteSafety {
     environment: Some(Environment::Production),
     line_delay_ms: 0,
+    encoding: Encoding::Utf8,
 };
 
 const R1: SessionId = SessionId(1);
@@ -360,4 +362,87 @@ fn several_lines_or_more_than_typing_are_not_typing() {
     }
     // Longer than any key or commit: a paste.
     assert!(!is_typing(&vec![b'x'; MAX_TYPED_BYTES + 1]));
+}
+
+// --- The device's encoding (#112 with #116) ---
+
+fn in_encoding(encoding: Encoding) -> SessionNow {
+    on(PasteSafety { encoding, ..LAB })
+}
+
+#[test]
+fn a_paste_the_devices_encoding_cannot_hold_is_never_sent() {
+    let gate = PasteGate::new();
+    // `€` has no place in ISO-8859-1: it would go out as `?`.
+    let latin = in_encoding(Encoding::Iso8859_1);
+    let planned = gate.plan(R1, "price 5€\n", latin, PasteRules::OFF);
+    assert_eq!(planned.plan.unencodable, "€");
+    // The window cannot say yes to it, and no line goes out.
+    assert!(!gate.approve(&planned.token));
+    assert_eq!(
+        gate.pasted(
+            Some(&planned.token),
+            R1,
+            "price 5€\r".as_bytes(),
+            None,
+            latin
+        ),
+        Err(PasteRefused::NotApproved)
+    );
+    assert_eq!(
+        gate.pasted(Some(&planned.token), R1, b"price 5?\r", None, latin),
+        Err(PasteRefused::NotApproved)
+    );
+}
+
+#[test]
+fn a_group_paste_one_members_encoding_cannot_hold_is_never_sent() {
+    let gate = PasteGate::new();
+    let planned = gate.plan_group(
+        &[
+            (R1, Some("price 5€\n"), lab()),
+            (R2, Some("price 5€\n"), in_encoding(Encoding::Iso8859_1)),
+        ],
+        PasteRules::OFF,
+        3,
+    );
+    assert!(!gate.approve(&planned.token));
+    assert_eq!(
+        gate.pasted(
+            Some(&planned.token),
+            R1,
+            "price 5€\r".as_bytes(),
+            Some(3),
+            lab()
+        ),
+        Err(PasteRefused::NotApproved)
+    );
+}
+
+#[test]
+fn a_planned_line_is_checked_as_the_bytes_that_go_out() {
+    let gate = PasteGate::new();
+    let latin = in_encoding(Encoding::Iso8859_1);
+    let planned = gate.plan(R1, "café\n", latin, PasteRules::OFF);
+    assert!(planned.plan.unencodable.is_empty());
+    // The window sends UTF-8; what reaches the device is one byte for é.
+    gate.pasted(Some(&planned.token), R1, "café\r".as_bytes(), None, latin)
+        .unwrap();
+}
+
+#[test]
+fn a_character_that_becomes_a_c1_control_once_encoded_asks() {
+    // `›` is 0x9B in windows-1252: CSI to a device that reads C1 controls.
+    let gate = PasteGate::new();
+    let planned = gate.plan(
+        R1,
+        "show run › file",
+        in_encoding(Encoding::Windows1252),
+        PasteRules::OFF,
+    );
+    assert!(planned.plan.controls);
+    assert!(planned.plan.confirm);
+    // In UTF-8 it is only a character.
+    let planned = gate.plan(R1, "show run › file", lab(), PasteRules::OFF);
+    assert!(!planned.plan.confirm);
 }

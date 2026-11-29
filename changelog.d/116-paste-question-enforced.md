@@ -6,7 +6,9 @@ Security
   session reconnects or its host is marked production. The core plans with
   its own record of the host's environment and, for a multi-send group, of
   the group's members, whatever the window says; a group paste's lines stop
-  when the group changes. A refused paste is said in the terminal. This
+  when the group changes. A paste the host's encoding cannot hold is
+  refused by the core too, and one with a character that becomes a control
+  byte in that encoding asks. A refused paste is said in the terminal. This
   guards against a fault in the window, not against a window that has been
   taken over, which shows the question itself and could type a paste a
   line at a time [116].

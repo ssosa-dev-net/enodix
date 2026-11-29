@@ -305,10 +305,12 @@ fn steps_are_confirmed_as_a_paste_and_always_on_production() {
     let lab = PasteSafety {
         environment: Some(Environment::Lab),
         line_delay_ms: 0,
+        ..PasteSafety::default()
     };
     let production = PasteSafety {
         environment: Some(Environment::Production),
         line_delay_ms: 0,
+        ..PasteSafety::default()
     };
     assert!(confirms_steps(&lab, true));
     assert!(!confirms_steps(&lab, false));
@@ -889,10 +891,12 @@ async fn a_run_starts_only_as_its_safety_allows() {
     let lab = PasteSafety {
         environment: Some(Environment::Lab),
         line_delay_ms: 0,
+        ..PasteSafety::default()
     };
     let production = PasteSafety {
         environment: Some(Environment::Production),
         line_delay_ms: 0,
+        ..PasteSafety::default()
     };
     let refused = Steps::new(vec![Step::send("echo refused")]);
     let try_start = |safety: &PasteSafety, confirm_multi_line, confirmed, in_group| {

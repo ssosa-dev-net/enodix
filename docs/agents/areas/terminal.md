@@ -312,7 +312,13 @@ SessionManager::connection(id) }` (a number each open and reconnect
   safety and connection what they were at the plan (else
   `SessionChanged` and the token is gone), and `data` the session's next
   planned line as xterm.js pastes it (`sent_as_pasted`: `\r\n` and `\n` as
-  `\r`, bare or inside `ESC[200~` … `ESC[201~`); else nothing of it is
+  `\r`, bare or inside `ESC[200~` … `ESC[201~`), compared once both are
+  in the session's encoding (`sent_as_pasted_in`, the bytes that go
+  out). A plan with `unencodable` characters (any member's, for a group)
+  is never approved (`approve` answers `false`), so none of its lines
+  goes out whatever the window does; a character that becomes a C1
+  control byte once encoded (`›` is 0x9B in windows-1252) sets
+  `controls` and asks (#112 with #116); else nothing of it is
   sent, and the shell emits `paste-refused { id, reason }`, which the
   session's terminal shows as a dim "not sent" line. Every other origin,
   and `session_write`, must pass `is_typing` (#187): at most
@@ -761,3 +767,24 @@ plan asks), environment (strictest: production > staging > lab) }`;
   `TerminalSession.svelte`: OSC 8 hyperlinks a device prints open nothing
   (xterm's default asked with a dialog, then the window refused the
   window.open).
+
+- Terminal input faults (#112). `altClickMovesCursor: false` in the
+  `Terminal` options (an Alt+click sent arrow keys to the device).
+  `PasteSafety.encoding` is the host's `encoding` setting, and
+  `PastePlan.unencodable` the characters (each once) it cannot hold
+  (`Encoding::unencodable`, what `encode` would send as `?`, the help key),
+  `unencodableShown` the same by code (`U+200B`, `日 (U+65E5)`): never
+  drawn, as an invisible or bidi character is outside every single-byte
+  encoding. A snippet's steps do not go through it (#224); typed input is
+  not checked (the guide says so). The note starts with CR LF, like the
+  other terminal notes.
+  `sendPaste` writes "Paste not sent: ..." on the terminal and sends
+  nothing, and a group paste throws the same to the window's `failed`
+  (no member gets anything). A paste dropped because the session closed
+  (before it was planned, while asked about, or between its lines) says so
+  the same way (`dropped`). xterm.js and its addons are pinned to exact
+  versions in `package.json`; `xtermPin.test.ts` fails when the installed
+  version differs or lacks what `terminalInput.ts` and `handover.ts` read.
+  Not done, as they are features and not faults: dragging a tab between
+  windows, and a local shell of the user's own choosing (ROADMAP, Later).
+  Not covered by the smoke test: nothing on a screen changed.

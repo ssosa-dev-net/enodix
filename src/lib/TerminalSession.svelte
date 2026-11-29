@@ -1005,6 +1005,9 @@
       // xterm asks with a dialog and then calls window.open, which the
       // window refuses, so the question would only mislead.
       linkHandler: { activate: () => {} },
+      // Alt+click would send arrow keys to the device to move its cursor:
+      // on a router's command line that edits what is being typed (#112).
+      altClickMovesCursor: false,
     });
     xterm = terminal;
     const fit = new FitAddon();
@@ -1150,33 +1153,49 @@
       });
     // Read afresh after each wait (the session may end meanwhile).
     const ended = () => disposed || status.state === "closed";
+    /** Says on the terminal why a paste was not sent (#112): a paste that
+     * goes nowhere without a word looks as if it worked. */
+    const dropped = (why: string) => {
+      if (!disposed)
+        terminal.write(`\r\n\x1b[2mPaste not sent: ${why}\x1b[0m\r\n`);
+    };
+    const closed = "the session is closed (Enter opens it again).";
     const sendPaste = async (text: string) => {
       // A session that ended takes nothing (and asks nothing).
-      if (ended()) return;
+      if (ended()) return dropped(closed);
       const rules = untrack(() => safety);
       // Planned by the core for this session (its own record of the host),
       // with the token every line goes out with (#116). A paste the core
       // cannot plan is not sent (it may need asking).
       const id = session?.id;
-      if (id === undefined) return;
+      if (id === undefined) return dropped(closed);
       const plan = await planPaste(text, rules, id);
       if (ended()) {
         void forgetPaste(plan.token);
-        return;
+        return dropped(closed);
+      }
+      // The device's encoding would turn each of these into `?`, which is
+      // the help key on most network command lines. The core refuses the
+      // plan's lines too (its token can never be approved).
+      if (plan.unencodable !== "") {
+        void forgetPaste(plan.token);
+        return dropped(
+          `the host's encoding cannot hold ${plan.unencodableShown}; each would be sent as ? (the help key).`,
+        );
       }
       if (plan.confirm) {
         const send = await ask(plan, rules);
-        if (!send || ended()) {
+        if (!send) {
           void forgetPaste(plan.token);
           return;
         }
-        // A plan left open too long is gone from the core: say so.
-        if (!(await approvePaste(plan.token))) {
-          noteReconnect(
-            "--- the paste was not sent: it waited too long; paste again ---",
-          );
-          return;
+        if (ended()) {
+          void forgetPaste(plan.token);
+          return dropped(closed);
         }
+        // A plan left open too long is gone from the core: say so.
+        if (!(await approvePaste(plan.token)))
+          return dropped("it waited too long; paste again.");
       }
       await pasteEach(plan.lines, plan.lineDelayMs, false, plan.token);
     };
@@ -1196,7 +1215,8 @@
       for (const [index, line] of lines.entries()) {
         if (index > 0 && lineDelayMs > 0) await wait(lineDelayMs);
         // A session that ended (or a terminal gone) takes no more lines.
-        if (ended()) return;
+        if (ended())
+          return dropped(`${closed} Lines from ${index + 1} on were not sent.`);
         // A paste belongs to the group it began in: a member that left
         // gets no more of it.
         if (group && untrack(() => groupSize) === null) return;
@@ -1481,6 +1501,7 @@
           if (state.state === "closed" && pasteQuestion) {
             pasteQuestion.answer(false);
             pasteQuestion = null;
+            dropped("the session closed while it was asked about.");
           }
           // Nor are a snippet's steps run on it.
           if (state.state === "closed" && stepsQuestion) {
