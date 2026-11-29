@@ -54,6 +54,16 @@ in the project's tracker.
   log and pictures when it fails. A release needs it green
   on the tagged commit, as part of the release gate's CI check [72].
 
+### Security
+
+- A kept job run no longer holds the answers to secret-named variables
+  (password, secret, key, token, community...) in its `run.yaml`, and where a
+  device echoes the line that held one, or an error message quotes it ("no
+  prompt after ..."), it is kept as `********`; nothing else in the output is
+  searched or rewritten. Run again asks for them. The first start of this version removes such answers from the runs
+  already kept (those lines of `run.yaml`, and the answer where its failure reasons quote
+  it, when that is certain; output files are not rewritten) and says how many [94].
+
 ### Fixed
 
 - Two tests that failed at random on a loaded machine no longer do: the
