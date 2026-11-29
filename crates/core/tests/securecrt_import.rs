@@ -74,6 +74,7 @@ fn the_export_gives_its_sessions_with_their_folders_and_settings() {
             "Old",
             "Fancy",
             "Proxied",
+            "Old-device",
             "Socks"
         ]
     );
@@ -84,7 +85,13 @@ fn the_export_gives_its_sessions_with_their_folders_and_settings() {
     assert_eq!(core.settings.port, Some(22));
     assert_eq!(core.username.as_deref(), Some("netops"));
     assert_eq!(core.jump.as_deref(), Some("bastion"));
-    assert_eq!(core.settings.legacy_crypto, Some(true));
+    // SecureCRT's default lists hold old algorithms next to modern ones:
+    // that is not a reason to weaken the host.
+    assert_eq!(core.settings.legacy_crypto, None);
+    assert!(core
+        .left_out
+        .iter()
+        .all(|reason| !reason.contains("algorithms")));
     assert_eq!(
         core.settings.terminal_type.map(|t| t.as_str()),
         Some("xterm")
@@ -115,10 +122,14 @@ fn the_export_gives_its_sessions_with_their_folders_and_settings() {
         Some("even")
     );
     assert_eq!(console.settings.serial.stop_bits, Some(1));
-    assert_eq!(
-        console.settings.serial.flow_control.map(|f| f.as_str()),
-        Some("hardware")
-    );
+    // A default serial session has DTR and RTS on: that is not hardware flow
+    // control, and the keys are not confirmed, so none is guessed and it is
+    // said.
+    assert_eq!(console.settings.serial.flow_control, None);
+    assert!(console
+        .left_out
+        .iter()
+        .any(|reason| reason.contains("flow control is not imported")));
 
     assert!(session(&crt, "Old")
         .unsupported
@@ -199,7 +210,7 @@ fn the_preview_and_the_files_follow_the_rules_of_every_import() {
     assert_eq!(proposed, [("netops", 2), ("admin", 1)]);
 
     let report = job.run(&mut workspace, &[]).unwrap();
-    assert_eq!(report.created.len(), 5);
+    assert_eq!(report.created.len(), 6);
     assert_eq!(
         read(&root, "Empty/Lab/core1.yaml"),
         "address: 192.0.2.11\n\
@@ -207,7 +218,6 @@ fn the_preview_and_the_files_follow_the_rules_of_every_import() {
          port: 22\n\
          credential_profile: lab-netops\n\
          jump_host: Empty/Bastion.yaml\n\
-         legacy_crypto: true\n\
          terminal_type: xterm\n\
          description: Core router & lab uplink second line\n"
     );
@@ -218,7 +228,7 @@ fn the_preview_and_the_files_follow_the_rules_of_every_import() {
     assert_eq!(
         read(&root, "Empty/Lab/console.yaml"),
         "address: COM3\nprotocol: serial\nserial:\n  port: COM3\n  baud_rate: 115200\n  \
-         data_bits: 8\n  parity: even\n  stop_bits: 1\n  flow_control: hardware\n"
+         data_bits: 8\n  parity: even\n  stop_bits: 1\n"
     );
     // The jump host that is not in the file fails its row; the unsupported
     // protocols are skipped and said.
@@ -421,4 +431,175 @@ fn entities_in_names_and_values_are_read_and_nothing_else_expands() {
     .unwrap();
     assert_eq!(crt.sessions[0].name, "a & b A B &bogus;");
     assert_eq!(crt.sessions[0].address, "h<1>");
+}
+
+// --- The shapes of a real export (the review of #243) ---------------------------
+
+/// Numbers in the XML export are decimal; only the `.ini` files write
+/// hexadecimal.
+#[test]
+fn xml_numbers_are_decimal_and_ini_numbers_hexadecimal() {
+    let xml = SecureCrt::parse_xml(
+        "<VanDyke><key name=\"Sessions\"><key name=\"a\">\
+         <string name=\"Hostname\">h</string>\
+         <dword name=\"[SSH2] Port\">2222</dword></key></key></VanDyke>",
+    )
+    .unwrap();
+    assert_eq!(xml.sessions[0].settings.port, Some(2222));
+
+    let dir = TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("a.ini"),
+        "S:\"Hostname\"=h\nD:\"[SSH2] Port\"=000008ae\n",
+    )
+    .unwrap();
+    let ini = SecureCrt::read(dir.path()).unwrap();
+    assert_eq!(ini.sessions[0].settings.port, Some(2222));
+}
+
+fn utf16(text: &str, little: bool) -> Vec<u8> {
+    let mut bytes = if little {
+        vec![0xFF, 0xFE]
+    } else {
+        vec![0xFE, 0xFF]
+    };
+    for unit in text.encode_utf16() {
+        bytes.extend(if little {
+            unit.to_le_bytes()
+        } else {
+            unit.to_be_bytes()
+        });
+    }
+    bytes
+}
+
+/// SecureCRT writes its files with a byte order mark, often in UTF-16: the
+/// first key must not be lost and nothing may read as an empty session.
+#[test]
+fn files_with_a_byte_order_mark_or_in_utf16_are_read() {
+    let ini = "S:\"Username\"=netops\r\nS:\"Hostname\"=192.0.2.9\r\nD:\"[SSH2] Port\"=00000016\r\n\
+               Z:\"Description\"=00000001\r\n\tcaf\u{e9} router\r\n";
+    let xml = std::fs::read_to_string(fixtures().join("export.xml")).unwrap();
+    let dir = TempDir::new().unwrap();
+    for (name, bytes) in [
+        ("plain", ini.as_bytes().to_vec()),
+        (
+            "utf8-bom",
+            [&[0xEF, 0xBB, 0xBF][..], ini.as_bytes()].concat(),
+        ),
+        ("utf16-le", utf16(ini, true)),
+        ("utf16-be", utf16(ini, false)),
+    ] {
+        std::fs::write(dir.path().join(format!("{name}.ini")), bytes).unwrap();
+    }
+    let crt = SecureCrt::read(dir.path()).unwrap();
+    assert_eq!(crt.sessions.len(), 4);
+    for session in &crt.sessions {
+        assert_eq!(session.address, "192.0.2.9", "{}", session.source);
+        assert_eq!(
+            session.username.as_deref(),
+            Some("netops"),
+            "{}",
+            session.source
+        );
+        assert_eq!(session.settings.port, Some(22), "{}", session.source);
+        assert_eq!(
+            session.fields[0].value, "caf\u{e9} router",
+            "{}",
+            session.source
+        );
+        assert_eq!(session.unsupported, None);
+    }
+
+    // The XML export in UTF-16 and with a UTF-8 mark.
+    let file = dir.path().join("export-le.xml");
+    std::fs::write(&file, utf16(&xml, true)).unwrap();
+    assert_eq!(SecureCrt::read(&file).unwrap().sessions.len(), 9);
+    std::fs::write(&file, [&[0xEF, 0xBB, 0xBF][..], xml.as_bytes()].concat()).unwrap();
+    assert_eq!(SecureCrt::read(&file).unwrap().sessions.len(), 9);
+
+    // Neither: said plainly, not read as an empty session.
+    std::fs::write(&file, b"<\0V\0a\0n\0").unwrap();
+    assert_eq!(
+        SecureCrt::read(&file).unwrap_err().to_string(),
+        "the file is not UTF-8 or UTF-16 text: save it as UTF-8 and read it again"
+    );
+    let folder = TempDir::new().unwrap();
+    std::fs::write(folder.path().join("bad.ini"), b"S\0:\0").unwrap();
+    let crt = SecureCrt::read(folder.path()).unwrap();
+    assert!(crt.sessions[0]
+        .unsupported
+        .as_deref()
+        .unwrap()
+        .contains("not UTF-8 or UTF-16"));
+}
+
+/// Only the session SecureCRT's others start from, at the top, is not a
+/// session: one called Default in a folder is.
+#[test]
+fn the_default_session_is_skipped_only_at_the_top() {
+    let crt = SecureCrt::parse_xml(
+        "<VanDyke><key name=\"Sessions\">\
+         <key name=\"Default\"><string name=\"Hostname\">d</string></key>\
+         <key name=\"Lab\"><key name=\"Default\"><string name=\"Hostname\">kept</string></key></key>\
+         </key></VanDyke>",
+    )
+    .unwrap();
+    let sources: Vec<&str> = crt.sessions.iter().map(|s| s.source.as_str()).collect();
+    assert_eq!(sources, ["Lab/Default"]);
+
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("Lab")).unwrap();
+    std::fs::write(dir.path().join("Default.ini"), "S:\"Hostname\"=d\n").unwrap();
+    std::fs::write(dir.path().join("Lab/Default.ini"), "S:\"Hostname\"=kept\n").unwrap();
+    let crt = SecureCrt::read(dir.path()).unwrap();
+    let sources: Vec<&str> = crt.sessions.iter().map(|s| s.source.as_str()).collect();
+    assert_eq!(sources, ["Lab/Default"]);
+}
+
+/// Algorithm lists are not imported. Legacy crypto is never turned on from
+/// them; a list that holds only old algorithms is said so the user chooses,
+/// and SecureCRT's default lists (old next to modern) say nothing. Logon
+/// scripts are listed as left out without being read.
+#[test]
+fn old_algorithms_are_said_not_turned_on_and_scripts_are_listed_not_read() {
+    let crt = export();
+    let old = session(&crt, "Old-device");
+    assert_eq!(old.settings.legacy_crypto, None);
+    let notes = old.left_out.join(" | ");
+    assert!(
+        notes.contains("key exchange list holds only old algorithms"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("cipher list holds only old algorithms"),
+        "{notes}"
+    );
+    assert!(!notes.contains("MAC list"), "{notes}");
+    assert!(notes.contains("Legacy crypto is not turned on"), "{notes}");
+    assert!(
+        notes.contains("logon script and send strings are not imported"),
+        "{notes}"
+    );
+    assert!(!notes.contains("MADE-UP-SCRIPT-BODY"));
+    // The defaults of SecureCRT: nothing said.
+    assert!(session(&crt, "Lab/core1")
+        .left_out
+        .iter()
+        .all(|note| !note.contains("algorithms")));
+
+    let (_temp, _root, workspace) = workspace();
+    let preview = import(crt.sessions.clone(), "Empty")
+        .preview(&workspace)
+        .unwrap();
+    assert!(preview
+        .skipped
+        .iter()
+        .any(|entry| entry.name == "Old-device"
+            && entry
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("old algorithms"))));
+    let shown = serde_json::to_string(&preview).unwrap();
+    assert!(!shown.contains("MADE-UP-SCRIPT-BODY"));
 }

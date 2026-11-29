@@ -8,15 +8,18 @@
 //! - the folders above it are folders; its name names the host;
 //! - `Hostname` is the address, `[SSH2] Port` (`Port` for Telnet) the port;
 //! - the protocol is `SSH2`, `Telnet` or `Serial` (with `Com Port`, `Baud
-//!   Rate`, `Data Bits`, `Parity`, `Stop Bits` and the flow control);
+//!   Rate`, `Data Bits`, `Parity` and `Stop Bits`; the flow control is not
+//!   imported);
 //!   `SSH1` and every other protocol are listed as not supported;
 //! - `Username` is the session's username: a credential profile is proposed
 //!   for each one;
 //! - `Firewall Name` of the form `Session:<path>` names another session of
 //!   the file, the jump host; another firewall is left out;
 //! - `Emulation` is the terminal type when there is an equivalent;
-//! - an algorithm list that holds an old key exchange, cipher, MAC or host
-//!   key sets `legacy_crypto`;
+//! - a list of algorithms that holds only old ones (nothing modern for its
+//!   kind) is said in the preview, and **Legacy crypto is not turned on**:
+//!   SecureCRT's default lists carry old algorithms next to modern ones, so
+//!   turning it on from them would weaken every imported host;
 //! - `Description` is the description.
 //!
 //! **A stored password or passphrase is never read.** Its value is dropped
@@ -28,7 +31,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use super::sessions::{description, Session};
-use super::{cap_reason, is_secret_name, read_reason};
+use super::{cap_reason, read_reason};
 use crate::names;
 use crate::workspace::import::{settings_from_text, TextKind};
 use crate::workspace::Settings;
@@ -52,6 +55,12 @@ pub enum SecureCrtError {
     NoSessions,
     #[error("the Sessions folder holds no session files")]
     Empty,
+    #[error("the file is not UTF-8 or UTF-16 text: save it as UTF-8 and read it again")]
+    NotText,
+    #[error(
+        "the Sessions folder holds more than {MAX_FILES} session files: import a smaller folder"
+    )]
+    TooMany,
 }
 
 /// The sessions of a SecureCRT export or `Sessions` folder.
@@ -75,7 +84,7 @@ impl SecureCrt {
                 )));
             }
             let bytes = std::fs::read(path).map_err(|e| SecureCrtError::Io(read_reason(&e)))?;
-            Self::parse_xml(&String::from_utf8_lossy(&bytes))
+            Self::parse_xml(&decode(&bytes).ok_or(SecureCrtError::NotText)?)
         }
     }
 
@@ -104,6 +113,34 @@ impl SecureCrt {
         }
         Ok(Self { sessions: out })
     }
+}
+
+/// The text of a file: UTF-16 or UTF-8 by its byte order mark (SecureCRT
+/// writes its files with one, and often in UTF-16), else UTF-8, else the
+/// bytes as Latin-1. `None` when it is not text (it holds NUL characters
+/// without a UTF-16 mark).
+fn decode(bytes: &[u8]) -> Option<String> {
+    let utf16 = |bytes: &[u8], from: fn([u8; 2]) -> u16| {
+        if !bytes.len().is_multiple_of(2) {
+            return None;
+        }
+        let units = bytes.chunks(2).map(|pair| from([pair[0], pair[1]]));
+        char::decode_utf16(units)
+            .collect::<Result<String, _>>()
+            .ok()
+    };
+    let text = if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        utf16(rest, u16::from_le_bytes)?
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        utf16(rest, u16::from_be_bytes)?
+    } else {
+        let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        match std::str::from_utf8(bytes) {
+            Ok(text) => text.to_string(),
+            Err(_) => bytes.iter().map(|&byte| char::from(byte)).collect(),
+        }
+    };
+    (!text.contains('\0')).then_some(text)
 }
 
 fn read_dir(
@@ -142,12 +179,12 @@ fn read_dir(
             continue;
         };
         // SecureCRT's own files, not sessions.
-        if matches!(stem, "__FolderData__" | "Default") {
+        if stem == "__FolderData__" || (stem == "Default" && folders.is_empty()) {
             continue;
         }
         *files += 1;
         if *files > MAX_FILES {
-            break;
+            return Err(SecureCrtError::TooMany);
         }
         let source = join_source(folders, stem);
         let mut session = match std::fs::metadata(entry.path()) {
@@ -161,10 +198,18 @@ fn read_dir(
                 ),
             ),
             _ => match std::fs::read(entry.path()) {
-                Ok(bytes) => {
-                    let raw = parse_ini(&String::from_utf8_lossy(&bytes));
-                    map_session(&raw, folders.clone(), stem.to_string(), None)
-                }
+                Ok(bytes) => match decode(&bytes) {
+                    Some(text) => {
+                        let raw = parse_ini(&text);
+                        map_session(&raw, folders.clone(), stem.to_string(), None)
+                    }
+                    None => unreadable(
+                        folders,
+                        stem,
+                        &source,
+                        "the file is not UTF-8 or UTF-16 text".into(),
+                    ),
+                },
                 Err(error) => unreadable(folders, stem, &source, read_reason(&error)),
             },
         };
@@ -211,6 +256,9 @@ struct Raw {
     values: HashMap<String, Value>,
     /// The file had a stored password or passphrase (its value was dropped).
     stored_login: bool,
+    /// The session has a logon script or send strings (never read: they may
+    /// hold a password).
+    scripts: bool,
 }
 
 impl Raw {
@@ -250,14 +298,33 @@ impl Raw {
             }
             return;
         }
+        if key
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| word == "script")
+        {
+            let empty = match &value {
+                Value::Text(text) => text.trim().is_empty(),
+                Value::Number(number) => *number == 0,
+                Value::Lines(lines) => lines.iter().all(|line| line.trim().is_empty()),
+            };
+            if !empty {
+                self.scripts = true;
+            }
+            return;
+        }
         self.values.insert(key.to_string(), value);
     }
 }
 
-/// Whether the key holds a password, a passphrase or another secret.
+/// Whether the key holds a password, a passphrase or another secret. Not
+/// `is_secret_name`: that one takes any "key" for a secret, and `Key Exchange
+/// Algorithms` is in every session.
 fn is_stored_login(key: &str) -> bool {
     let lower = key.to_lowercase();
-    is_secret_name(key) || lower.contains("password") || lower.contains("passphrase")
+    ["password", "passphrase", "passwd", "secret", "token"]
+        .iter()
+        .any(|word| lower.contains(word))
 }
 
 // --- The .ini files ----------------------------------------------------------
@@ -487,7 +554,8 @@ fn close(stack: &mut Vec<Frame>, roots: &mut Vec<Key>) -> Result<(), String> {
                 .find(|frame| matches!(frame, Frame::Key(_)))
             {
                 let value = match kind.as_str() {
-                    "dword" => u32::from_str_radix(text.trim(), 16).ok().map(Value::Number),
+                    // Decimal in the XML (the `.ini` files write hexadecimal).
+                    "dword" => text.trim().parse::<u32>().ok().map(Value::Number),
                     "array" => Some(Value::Lines(items)),
                     "string" => Some(Value::Text(text)),
                     _ => None,
@@ -560,6 +628,10 @@ fn is_session(key: &Key) -> bool {
 
 fn walk(folder: &Key, path: &mut Vec<String>, out: &mut Vec<Session>) {
     for key in &folder.keys {
+        // The session SecureCRT's others start from, at the top.
+        if path.is_empty() && key.name.eq_ignore_ascii_case("Default") {
+            continue;
+        }
         if is_session(key) {
             let mut session = map_session(&key.raw, path.clone(), key.name.clone(), None);
             session.source = join_source(path, &key.name);
@@ -638,8 +710,8 @@ fn map_session(raw: &Raw, folders: Vec<String>, name: String, line: Option<usize
                 )
                 .and_then(|parsed| parsed.port);
             }
-            if ssh && has_legacy_algorithm(raw) {
-                settings.legacy_crypto = Some(true);
+            if ssh {
+                left_out.extend(old_only_algorithms(raw));
             }
         }
         "serial" => {
@@ -713,11 +785,17 @@ fn map_session(raw: &Raw, folders: Vec<String>, name: String, line: Option<usize
                     _ => left_out.push("1.5 stop bits have no equivalent".into()),
                 }
             }
-            let on = |key: &str| raw.number(key).is_some_and(|value| value != 0);
-            if on("RTS Flow Control") || on("DTR Flow Control") {
-                serial.flow_control = Some(crate::workspace::FlowControl::Hardware);
-            } else if on("XON/XOFF Flow Control") {
-                serial.flow_control = Some(crate::workspace::FlowControl::Software);
+            // The keys of the line's flow control are not confirmed against a
+            // real file (DTR and RTS are on in a default session), so none is
+            // guessed: the host keeps its default.
+            if raw
+                .values
+                .keys()
+                .any(|key| key.to_lowercase().contains("flow"))
+            {
+                left_out.push(
+                    "the flow control is not imported: set it in the host's serial settings".into(),
+                );
             }
             settings.serial = serial;
         }
@@ -774,6 +852,9 @@ fn map_session(raw: &Raw, folders: Vec<String>, name: String, line: Option<usize
     if let Some(field) = description(&lines.join(" ")) {
         session.fields.push(field);
     }
+    if raw.scripts {
+        left_out.push("its logon script and send strings are not imported".into());
+    }
     if raw.stored_login {
         left_out.push(
             "a stored password or passphrase was left behind: it is never read or imported; \
@@ -789,9 +870,11 @@ fn map_session(raw: &Raw, folders: Vec<String>, name: String, line: Option<usize
     session
 }
 
-/// Whether an algorithm list of the session holds something old.
-fn has_legacy_algorithm(raw: &Raw) -> bool {
-    const OLD: [&str; 9] = [
+/// The notes for the algorithm lists of a session that hold only old
+/// algorithms (nothing modern for their kind). A list that holds old ones
+/// next to modern ones is SecureCRT's default and says nothing.
+fn old_only_algorithms(raw: &Raw) -> Vec<String> {
+    const OLD: [&str; 8] = [
         "group1-sha1",
         "group-exchange-sha1",
         "-cbc",
@@ -800,22 +883,37 @@ fn has_legacy_algorithm(raw: &Raw) -> bool {
         "blowfish",
         "hmac-md5",
         "ssh-dss",
-        "ssh-rsa-sha1",
     ];
-    raw.values.iter().any(|(key, value)| {
-        let key = key.to_lowercase();
-        let listed = key.contains("cipher list")
-            || key.contains("mac list")
-            || key.contains("key exchange")
-            || key.contains("host key algorithm")
-            || key.contains("public key algorithm");
-        listed
-            && match value {
-                Value::Text(text) => text.split(',').any(|name| {
-                    OLD.iter()
-                        .any(|old| name.trim().to_lowercase().contains(old))
-                }),
-                _ => false,
+    const KINDS: [(&str, &str); 4] = [
+        ("key exchange", "key exchange"),
+        ("cipher list", "cipher"),
+        ("mac list", "MAC"),
+        ("host key algorithm", "host key"),
+    ];
+    let mut notes = Vec::new();
+    for (word, kind) in KINDS {
+        for (key, value) in &raw.values {
+            if !key.to_lowercase().contains(word) {
+                continue;
             }
-    })
+            let Value::Text(text) = value else { continue };
+            // The GSS entries are neither old nor modern.
+            let names: Vec<&str> = text
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty() && !name.to_lowercase().starts_with("gss"))
+                .collect();
+            let old = |name: &&str| OLD.iter().any(|old| name.to_lowercase().contains(old));
+            if !names.is_empty() && names.iter().all(old) {
+                notes.push(format!(
+                    "its {kind} list holds only old algorithms ({}): Legacy crypto is not \
+                     turned on for you; turn it on in the host's settings if the device \
+                     needs it",
+                    names.join(", ")
+                ));
+            }
+        }
+    }
+    notes.sort();
+    notes
 }

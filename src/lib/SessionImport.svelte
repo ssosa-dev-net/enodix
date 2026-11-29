@@ -32,7 +32,7 @@
   const TOOLS = {
     securecrt: {
       name: "SecureCRT",
-      help: "Choose the XML export (Tools, Export Settings) or the Sessions folder of .ini files. Folders become folders. Each session gives its host name, port, protocol (SSH2, Telnet or Serial with its line), emulation, legacy algorithms and description; a firewall of the kind Session: becomes the jump host. A stored password or passphrase is never read: it is left behind, and the username proposes a credential profile.",
+      help: "Choose the XML export (Tools, Export Settings) or the Sessions folder of .ini files. Folders become folders. Each session gives its host name, port, protocol (SSH2, Telnet or Serial with its line), emulation and description (Legacy crypto is never turned on for you; an old-only algorithm list is said); a firewall of the kind Session: becomes the jump host. A stored password or passphrase is never read: it is left behind, and the username proposes a credential profile.",
     },
   } as const;
   const info = $derived(TOOLS[tool]);

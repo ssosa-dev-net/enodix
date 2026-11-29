@@ -199,20 +199,32 @@ cancel]`, rows `[data-preview-host][data-outcome]`, `[data-replace]`,
   (the five predefined entities and numeric references; a document type or
   entity declaration is refused; depth limited to 64 keys, files to
   256 MiB, `.ini` files to 4 MiB and 200000 of them; links are not
-  followed) and the `.ini` lines are `S:` text, `D:` hexadecimal numbers,
+  followed; files are UTF-8 or UTF-16 by their byte order mark, else UTF-8 or
+  Latin-1, and a file with NULs and no UTF-16 mark is `NotText`; more than
+  200000 files is `TooMany`) and the `.ini` lines are `S:` text, `D:`
+  hexadecimal numbers (XML `dword`s are **decimal**),
   `Z:` multi-line text and `B:` binary (skipped); `__FolderData__.ini` and
   `Default.ini` are not sessions. Mapping: `Protocol Name` SSH2 / Telnet /
   Serial (SSH1 and the rest `unsupported`), `Hostname`, `[SSH2] Port` /
   `Port`, `Username`, `Firewall Name` (`Session:<path>` the jump host, else
   left out), `Emulation` (Xterm, VT100, ANSI, Linux; others left out),
   `Cipher List` / `MAC List` / `Key Exchange Algorithms` / host key lists
-  holding group1, `-cbc`, 3DES, arcfour, blowfish, hmac-md5 or ssh-dss
-  (`legacy_crypto`), `Description`, and for Serial `Com Port`, `Baud Rate`,
+  are not imported and **`legacy_crypto` is never set from them** (SecureCRT's
+  default lists carry old algorithms next to modern ones): a list of which
+  every entry is old (group1, `-cbc`, 3DES, arcfour, blowfish, hmac-md5,
+  ssh-dss; `gss-` entries ignored) is a `left_out` note saying to turn it on
+  by hand; `Logon Script`-like keys (a word `script`) are dropped on reading
+  and listed as left out; `Description`, and for Serial `Com Port`, `Baud Rate`,
   `Data Bits`, `Parity` (0 to 4), `Stop Bits` (0 is one, 2 is two, 1.5 left
-  out) and the RTS/DTR (hardware) or XON/XOFF (software) flow control; every
+  out); flow control is not imported (a default session has DTR and RTS on,
+  and the handshake keys are not confirmed): a `left_out` note when a key
+  with "flow" is there; the top-level `Default` session (key or `Default.ini`)
+  is not a session, one in a folder is; every
   value goes through `settings_from_text`. **Stored logins**: a key that is
   `is_secret_name` or holds "password" or "passphrase" is dropped by
-  `Raw::put` when it is read (only that it was there is kept), so the value
+  `Raw::put` when it is read (only that it was there is kept; the names are
+  those with password, passphrase, passwd, secret or token: not
+  `is_secret_name`, which takes `Key Exchange Algorithms` for a secret), so the value
   is never in a `Session`, the preview, the report or a file; the session
   says "a stored password or passphrase was left behind". Shell:
   `session_import_read { tool, path }` (keeps the sessions in
@@ -233,8 +245,10 @@ cancel]`, rows `[data-preview-host][data-outcome]`, `[data-replace]`,
   stored logins never shown; hostile files; 20000 sessions). Smoke:
   `secureCrtImport` (not run when written: CI). Not verified: a real
   SecureCRT export (the fixtures follow the format as documented by its
-  files; key names that differ in another version fall to "left out" or
-  "not a session"). Limits: SecureCRT's own firewalls and SSH1 are not
+  files; the review of #243 listed what a real file is most likely to break
+  on: decimal XML numbers, byte order marks and UTF-16, the flow control keys
+  and the default algorithm lists, all handled now, but only against made-up
+  files). The user guide says so. Limits: SecureCRT's own firewalls and SSH1 are not
   imported; `Include`-like session templates (`Default.ini`) are not
   applied; a session's saved scripts, port forwards and logon actions are
   not read.
