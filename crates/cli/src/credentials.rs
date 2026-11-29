@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 
 use enodix_core::app_state::resolved_path;
 use enodix_core::credentials::{
-    vault_file, AgentEndpoint, AgentStore, CredentialStore, HostCredentials, KeychainStore,
-    NamedSecret, Profiles, RemovedEntries, Secrets, StoreError, Vault, VaultError, VaultStatus,
+    vault_file, vault_missing, vault_record_file, AgentEndpoint, AgentStore, CredentialStore,
+    HostCredentials, KeychainStore, NamedSecret, Profiles, RemovedEntries, Secrets, StoreError,
+    Vault, VaultError, VaultStatus,
 };
 use enodix_core::data_folders::{name_in_use, NameFolders, NameInUse, FORMER_IDENTIFIERS};
 use enodix_core::job::script::ScriptTargets;
@@ -171,7 +172,7 @@ fn keychains() -> Vec<KeychainStore> {
 /// former one until the app has moved them (`enodix-cli` never moves).
 fn keychain() -> KeychainStore {
     let (current, mut formers) = prefixes();
-    match names().map(|(in_use, _)| in_use) {
+    match names().map(|(in_use, _, _)| in_use) {
         Some(NameInUse::Former(index)) if index < formers.len() => {
             KeychainStore::new(formers.swap_remove(index))
         }
@@ -223,13 +224,24 @@ pub(crate) fn data_folder() -> Result<PathBuf, Failure> {
         return Ok(PathBuf::from(folder));
     }
     names()
-        .map(|(_, folder)| folder)
+        .map(|(_, folder, _)| folder)
         .ok_or_else(|| Failure::Error("cannot tell where this user's data folder is".into()))
 }
 
-/// Which name the data is under, and its settings folder; `None` with
-/// `ENODIX_DATA_DIR` or when the system's folders are unknown.
-fn names() -> Option<(NameInUse, PathBuf)> {
+/// The app's local data folder (where the vault's record is): as the app
+/// finds it, or `ENODIX_DATA_DIR`, which holds both.
+fn local_folder() -> Result<PathBuf, Failure> {
+    if let Some(folder) = std::env::var_os(DATA_DIR_VARIABLE) {
+        return Ok(PathBuf::from(folder));
+    }
+    names()
+        .map(|(_, _, folder)| folder)
+        .ok_or_else(|| Failure::Error("cannot tell where this user's data folder is".into()))
+}
+
+/// Which name the data is under, its settings folder and its local one;
+/// `None` with `ENODIX_DATA_DIR` or when the system's folders are unknown.
+fn names() -> Option<(NameInUse, PathBuf, PathBuf)> {
     if std::env::var_os(DATA_DIR_VARIABLE).is_some() {
         return None;
     }
@@ -241,8 +253,12 @@ fn names() -> Option<(NameInUse, PathBuf)> {
         .map(|name| NameFolders::named(&settings, &local, name))
         .collect();
     Some(match name_in_use(&formers, &current) {
-        NameInUse::Former(index) => (NameInUse::Former(index), formers[index].settings.clone()),
-        NameInUse::Current => (NameInUse::Current, current.settings),
+        NameInUse::Former(index) => (
+            NameInUse::Former(index),
+            formers[index].settings.clone(),
+            formers[index].local.clone(),
+        ),
+        NameInUse::Current => (NameInUse::Current, current.settings, current.local),
     })
 }
 
@@ -289,11 +305,17 @@ pub(crate) fn open_store() -> Result<Box<dyn CredentialStore>, Failure> {
         {
             VaultStatus::Locked => app_locked = true,
             VaultStatus::Off | VaultStatus::Unlocked => return Ok(Box::new(agent)),
+            VaultStatus::Missing => return Err(vault_is_missing(&vault_file(&data))),
         }
     }
     let vault = vault_file(&data);
     if Vault::exists(&vault) {
         return Ok(Box::new(unlock(&vault, app_locked)?));
+    }
+    // The vault was on and its file is gone (#98): the keychain is not
+    // read in its place.
+    if vault_missing(&vault, &vault_record_file(&local_folder()?)) {
+        return Err(vault_is_missing(&vault));
     }
     if !KeychainStore::is_supported() {
         return Err(Failure::Error(format!(
@@ -301,6 +323,14 @@ pub(crate) fn open_store() -> Result<Box<dyn CredentialStore>, Failure> {
         )));
     }
     Ok(Box::new(keychain()))
+}
+
+/// Why nothing is read while the vault's file is missing.
+fn vault_is_missing(vault: &Path) -> Failure {
+    Failure::Error(format!(
+        "{}; {PRODUCT} says the same, and turning the vault off is done there",
+        VaultError::Missing(vault.display().to_string())
+    ))
 }
 
 /// Opens the vault with the master password, asked on the terminal (up to

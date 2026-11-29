@@ -2426,3 +2426,23 @@ fn a_put_back_that_cannot_be_recorded_says_where_the_cli_looks() {
         NameInUse::Former(0)
     );
 }
+
+/// The vault's record (#98), a file in the local folder, moves with the
+/// data like any of its files: the vault's next unlock under the new name
+/// finds it, so nothing is called missing or older after the move.
+#[test]
+fn the_vault_s_record_moves_with_the_local_folder() {
+    use enodix_core::credentials::VAULT_RECORD_FILE;
+    let names = Names::new().with_former_data();
+    let record = r#"{"generation":7,"vault":"0123456789abcdef0123456789abcdef"}"#;
+    fs::write(names.former.local.join(VAULT_RECORD_FILE), record).unwrap();
+    let expected = expected_after(&names);
+    let taken = names.take_over();
+    assert!(taken.notices.is_empty(), "{:?}", taken.notices);
+    drop(taken);
+    names.check_moved(&expected);
+    assert_eq!(
+        fs::read_to_string(names.current.local.join(VAULT_RECORD_FILE)).unwrap(),
+        record
+    );
+}

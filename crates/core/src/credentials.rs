@@ -45,7 +45,8 @@ pub use agent::{
 pub use keychain::{CopiedEntries, KeychainStore, RemovedEntries};
 pub use secrets::{SecretError, SecretValue, Secrets, MAX_SECRET_NAME};
 pub use vault::{
-    vault_file, ActiveStore, KdfParams, Vault, VaultError, VaultStatus, VAULT_FILE, VAULT_LOCK_FILE,
+    vault_file, vault_missing, vault_record_file, ActiveStore, KdfParams, OlderVaultFile, Vault,
+    VaultError, VaultStatus, VAULT_FILE, VAULT_LOCK_FILE, VAULT_RECORD_FILE,
 };
 
 /// The longest profile name accepted, in characters.
