@@ -6434,7 +6434,7 @@ async function secureCrtImport({ evaluate, fillForm, text, screenshot, step }) {
       '<key name="Lab"><key name="crt-core">',
       '<string name="Protocol Name">SSH2</string>',
       '<string name="Hostname">192.0.2.71</string>',
-      '<dword name="[SSH2] Port">00000016</dword>',
+      '<dword name="[SSH2] Port">22</dword>',
       '<string name="Username">crtops</string>',
       `<string name="Password V2">02:${secret}</string>`,
       '<string name="Firewall Name">Session:crt-bastion</string>',
