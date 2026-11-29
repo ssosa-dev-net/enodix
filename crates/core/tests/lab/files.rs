@@ -258,6 +258,41 @@ async fn over_sftp(
         ));
     }
     round.down_and_compare(&transfers, &file).await?;
+
+    // Other bytes over the file now there (#168): replaced whole, the
+    // folder lists as many entries as before (no temporary or old copy
+    // left), and it comes back as the new bytes.
+    let newer = content(SIZE + 1000);
+    let other = round.source.with_file_name("newer.bin");
+    fs::write(&other, &newer).map_err(|error| error.to_string())?;
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&other, &file));
+    match round.ended(watch.outcome()).await {
+        Ended::Done(done) if done.bytes == newer.len() as u64 => {}
+        other => return Err(format!("replacing {file} ended {}", ending(&other))),
+    }
+    let replaced = listing(sftp, &folder, wait, "after the replace").await?;
+    if replaced.len() != after.len() {
+        return Err(format!(
+            "{folder} lists {} entries after replacing {NAME}, {} before",
+            replaced.len(),
+            after.len()
+        ));
+    }
+    let (_, watch) = transfers.add(HOST, Transfer::download(&file, round.back));
+    match round.ended(watch.outcome()).await {
+        Ended::Done(_) => {}
+        other => {
+            return Err(format!(
+                "fetching the replaced {file} ended {}",
+                ending(&other)
+            ))
+        }
+    }
+    if fs::read(round.back).map_err(|error| error.to_string())? != newer {
+        return Err(format!(
+            "{file} did not come back as the bytes that replaced it"
+        ));
+    }
     transfers.close(HOST);
 
     within(wait, "the rename", sftp.rename(&file, &renamed))

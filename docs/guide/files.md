@@ -145,6 +145,39 @@ direction, name, progress and speed.
   button, to compare with the device's own check: `verify /md5 flash:x`
   on IOS, `bash md5sum /mnt/flash/x` on EOS, `file checksum md5 /var/tmp/x`
   on Junos. The app does not run that command for you.
+- A failed or cancelled transfer keeps the file that was there. An SFTP
+  upload is written under a hidden name in the same folder
+  (`.<name>.part-<digits>`) and put in place when it is whole; a download is
+  written to `.<name>.part` beside the destination and renamed over it.
+  The old file is never deleted before the new one is at its name. Most
+  devices cannot rename over an existing file (SFTP version 3), so the
+  old file is first renamed aside (`.<name>.old-<digits>`), the new one
+  renamed in, and only then the old one deleted. If the new one cannot be
+  put in place, the old file is renamed back; in the rare case that fails
+  too, the transfer says where both files are. If the old file cannot be
+  deleted afterwards, the transfer says it is kept under its other name.
+- The replacing file keeps the old file's permissions (a script stays
+  executable, a private file stays private), but not its owner: a login
+  that is not root cannot give a file away. A symbolic link at the name is
+  replaced by the file, not written through.
+- A device that cannot rename at all (rare) can only overwrite a file in
+  place, and a failure part-way then leaves a partial file where the old
+  one was. The app finds this out before it sends a byte: the transfer
+  fails at once saying so, and the Files tab offers **Overwrite in place**.
+  A file job overwrites in place when its **overwrite** box is ticked. A new
+  file needs no choice: nothing is there to lose. Over SCP, which cannot
+  rename either, an upload always writes to the file's own name, and says
+  so; a download over SCP uses a `.part` file like the others.
+- The hidden copy needs room beside the old file. Where the device says how
+  much is free (OpenSSH's servers do), the upload is refused before a byte
+  is sent if the file would not fit twice; otherwise it fails when the
+  device refuses a write. Either way the transfer says the old file is
+  untouched and that the device may have no room for a second copy, and the
+  Files tab offers **Overwrite in place** (which writes over the old file,
+  with the risk that a failure leaves a partial file there). Or delete the
+  old file first, or free some space.
+- A hidden `.part-<digits>` file left by a lost connection stays on the
+  device; the transfer names it. Delete it by hand.
 - A cancelled or failed SFTP upload removes its partial file and says so;
   where it cannot (the connection is gone, the login may not delete) it
   says the partial file remains. Over SCP nothing can be removed: the
