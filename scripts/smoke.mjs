@@ -9621,8 +9621,8 @@ async function keptLayouts({
     // Saved from the palette, under a name.
     await runPalette("layout-save", "layout");
     await until("the name asked", () => exists("[data-save-layout]"));
-    await fillForm({ "layout-name": name }, "[data-save-layout]");
-    await clickOn("[data-save-layout-save]");
+    // Filling the form submits it.
+    await fillForm({ "layout-name": name }, "[data-save-layout] form");
     await until(
       "the name dialog closed",
       async () => !(await exists("[data-save-layout]")),
