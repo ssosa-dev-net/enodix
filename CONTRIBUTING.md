@@ -49,9 +49,12 @@ screenshots in the documentation come from.
 3. Tests check what a user would see, through `enodix-core`'s public API;
    extend the test harness in `crates/core/tests/support` rather than
    mocking internals.
-4. Keep each pull request to one change, and say in its description what
+4. Add a changelog fragment: one small file in `changelog.d/` named
+   `<issue number>-<short-slug>.md` (format in its README), and leave
+   `CHANGELOG.md` alone. `npm run changelog:check` validates it.
+5. Keep each pull request to one change, and say in its description what
    it changes and how you checked it.
-5. Agree to the Contributor Licence Agreement below, by ticking its box in
+6. Agree to the Contributor Licence Agreement below, by ticking its box in
    the pull request (once per pull request).
 
 ## Contributor Licence Agreement
