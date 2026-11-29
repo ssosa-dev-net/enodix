@@ -40,6 +40,7 @@
 //! | moving | moving, current used | everything moved, but the `committed` marker cannot be written ([`NoticeKind::LeftBehind`]); the next start, finding the former folders empty, commits |
 //! | moving | idle, former used | a step failed and everything was put back: the copies of the logins removed, every moved entry renamed back ([`NoticeKind::NotMoved`]) |
 //! | moving | stuck, former used | a step failed and not everything could be put back: what could not stays where it is, both kept when a name is in both folders ([`NoticeKind::NotMoved`]) |
+//! | moving | moving, former used | not everything could be put back, and the `stuck` marker cannot be written either: as stuck, but [`name_in_use`] (which takes `moving` for a move about to finish) names the current name until a start records it, and the notice says so |
 //! | stuck | as moving | the next start tries the move again (forward, then put back) |
 //! | committed | idle | what an older copy left under the former name since moved too where its name is free (a WebView2 cache under both names: the former one deleted), the logins copied again, the former logins whose copy reads the same removed ([`NameStep::RemovedEntries`]), the Python choice pointed at the moved environment, each former folder replaced by its note ([`NameStep::LeftNote`]), the marker removed |
 //! | committed | committed | an older copy runs on the former folders: nothing more happens, the current name used ([`NoticeKind::OtherCopyRunning`]) |
@@ -519,7 +520,20 @@ impl Run<'_, '_> {
                     Outcome::InUse
                 }
                 Err(stays) => {
-                    let _ = write_marker(self.marker, Phase::Stuck, former);
+                    // Not recorded as stuck (the marker cannot be written
+                    // either): it still says moving, so `enodix-cli`, which
+                    // takes that for a move about to finish, looks under the
+                    // current name until a start records it.
+                    let unrecorded = match write_marker(self.marker, Phase::Stuck, former) {
+                        Ok(()) => String::new(),
+                        Err(error) => format!(
+                            " This could not be recorded in {} ({error}): until it can, \
+                             enodix-cli and scripts look for the data in {}, not where the app \
+                             uses it.",
+                            self.marker.display(),
+                            shown(current)
+                        ),
+                    };
                     self.notices.push(Notice {
                         what: FOLDERS,
                         kind: NoticeKind::NotMoved,
@@ -527,7 +541,7 @@ impl Run<'_, '_> {
                             "the move of the data from {} to {} stopped ({reason}), and not \
                              everything could be put back ({stays}); nothing was deleted or \
                              written over. The app uses {} and tries again at its next start; \
-                             if something you expect is missing, it is in {}",
+                             if something you expect is missing, it is in {}.{unrecorded}",
                             shown(former),
                             shown(current),
                             shown(former),

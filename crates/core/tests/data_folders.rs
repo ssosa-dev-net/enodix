@@ -2387,3 +2387,42 @@ fn a_half_written_marker_in_a_former_folder_does_not_block_its_note() {
     drop(taken);
     names.check_moved(&expected);
 }
+
+/// Moving → moving, former used: not everything could be put back, and
+/// the `stuck` marker cannot be written either. The app uses the former
+/// name; `name_in_use` still names the current one (it takes `moving` for a
+/// move about to finish), and the notice says so plainly. Once the marker
+/// can be written, the next start records it and the two agree.
+#[test]
+fn a_put_back_that_cannot_be_recorded_says_where_the_cli_looks() {
+    let names = Names::new().with_former_data();
+    names.cut_at("moved settings known_hosts");
+    fs::write(
+        names.former.settings.join("known_hosts"),
+        "192.0.2.9 ssh-ed25519 BBBB\n",
+    )
+    .unwrap();
+    let blocker = names.current.local.join(format!("{MARKER}.new"));
+    fs::create_dir_all(&blocker).unwrap();
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Former(0));
+    assert_eq!(kinds(&taken), [(FOLDERS, NoticeKind::NotMoved)]);
+    let message = &taken.notices[0].message;
+    assert!(message.contains("could not be recorded"), "{message}");
+    assert!(message.contains("enodix-cli"), "{message}");
+    drop(taken);
+    assert_eq!(
+        name_in_use(&names.formers(), &names.current),
+        NameInUse::Current
+    );
+
+    fs::remove_dir(&blocker).unwrap();
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Former(0));
+    assert!(!taken.notices[0].message.contains("could not be recorded"));
+    drop(taken);
+    assert_eq!(
+        name_in_use(&names.formers(), &names.current),
+        NameInUse::Former(0)
+    );
+}
