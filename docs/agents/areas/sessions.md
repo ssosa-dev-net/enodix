@@ -619,7 +619,7 @@ SessionLogin, note }` (through `profile_target` / `prompted_target` /
   (`SessionError::BreakUnsupported` for SSH). Telnet (#24): `Command::Break`
   sends `IAC BRK` (RFC 854) through the same writer queue, after the input
   before it; a terminal server turns it into a break on its console line.
-  SSH cannot yet: `russh` 0.65.1 has no `break` request (RFC 4335) and no raw
+  SSH cannot yet: `russh` 0.65.4 (as 0.65.1) has no `break` request (RFC 4335) and no raw
   channel request, so it needs a deliberate `russh` bump or a patch (known
   limit). Tests: `tests/telnet_session.rs` (`breaks` counter in
   `support/telnet.rs`), `an_ssh_session_cannot_send_a_break`;
@@ -1065,7 +1065,7 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
 
   A paused SSH session (not done, pinned by
   `a_link_that_goes_silent_while_output_is_paused_is_noticed_once_reading_resumes`).
-  Why keepalives stop, in russh 0.65.1: the connection's loop
+  Why keepalives stop, in russh 0.65.1 and still in 0.65.4: the connection's loop
   (`client::Session::run`) decodes a `CHANNEL_DATA` packet and, inside the
   same `select!` arm, `chan.send(ChannelMsg::Data).await`s on the
   channel's bounded queue (`channel_buffer_size`, 100 messages,
