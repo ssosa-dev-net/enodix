@@ -128,11 +128,39 @@ jobs:
     # The environment holding WINGET_TOKEN; only main and v* tags may use it.
     environment: winget
     steps:
+      # Komac can only update a package that is already in winget. Until the
+      # first version has been accepted (a pull request by hand, "Once,
+      # before the first distribution" in docs/dev/releasing.md) the job says
+      # so and ends green, instead of failing on every release; run it again
+      # for the missed versions once the package is there.
+      - name: Is the package in winget?
+        id: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          path="manifests/$(echo "${WINGET_ID:0:1}" | tr A-Z a-z)/${WINGET_ID%%.*}/${WINGET_ID#*.}"
+          code=$(curl -s -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/microsoft/winget-pkgs/contents/$path")
+          case "$code" in
+            200) echo "exists=true" >> "$GITHUB_OUTPUT" ;;
+            404)
+              echo "exists=false" >> "$GITHUB_OUTPUT"
+              message="$WINGET_ID is not in winget yet (nothing at $path in microsoft/winget-pkgs): no pull request for $VERSION. Run this workflow again for it once the first version has been accepted."
+              echo "::notice title=winget skipped::$message"
+              echo "$message" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            *) echo "winget-pkgs answered $code for $path"; exit 1 ;;
+          esac
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.package.outputs.exists == 'true'
         with:
           name: sums
           path: release
       - name: Komac ${{ env.KOMAC_VERSION }}
+        if: steps.package.outputs.exists == 'true'
         run: |
           curl -fsSL -o komac.tar.gz \
             "https://github.com/russellbanks/Komac/releases/download/v$KOMAC_VERSION/komac-$KOMAC_VERSION-x86_64-unknown-linux-gnu.tar.gz"
@@ -144,6 +172,7 @@ jobs:
           chmod +x "$bin"
           echo "KOMAC=$GITHUB_WORKSPACE/$bin" >> "$GITHUB_ENV"
       - name: Write the manifest from the previous version's
+        if: steps.package.outputs.exists == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
           REPO: ${{ github.repository }}
@@ -155,6 +184,7 @@ jobs:
             --release-notes-url "https://github.com/$REPO/releases/tag/v$VERSION" \
             --output manifests --exit
       - name: Check that the manifest names the published installer
+        if: steps.package.outputs.exists == 'true'
         env:
           VERSION: ${{ inputs.version }}
         run: |
@@ -167,6 +197,7 @@ jobs:
           test "$found" = "$expected" ||
             { echo "the manifest names $found, the release publishes $expected"; exit 1; }
       - name: Open the pull request
+        if: steps.package.outputs.exists == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
         run: '"$KOMAC" submit "$MANIFESTS" --yes'
