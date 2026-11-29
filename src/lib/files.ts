@@ -138,8 +138,18 @@ export type TransferState =
       hashes: { md5: string; sha256: string } | null;
       size: string;
       checked: boolean;
+      /** How it came to be at its name, when that is worth saying (#168). */
+      placed: string | null;
     }
-  | { kind: "failed"; reason: string; hint: string | null; partial: string }
+  | {
+      kind: "failed";
+      reason: string;
+      hint: string | null;
+      partial: string;
+      /** The device cannot rename, so the file could only be overwritten
+       * in place, which was not allowed: `sendFileInPlace` allows it (#168). */
+      inPlaceOnly: boolean;
+    }
   | { kind: "cancelled"; partial: string };
 
 export interface TransferUpdate {
@@ -188,6 +198,21 @@ export const sendFile = (
   onupdate: (update: TransferUpdate) => void,
 ) =>
   invoke<Added>("files_send", {
+    id,
+    local,
+    remote,
+    onUpdate: updates(onupdate),
+  });
+
+/** As `sendFile`, overwriting the file in place on a device that cannot
+ * rename (the answer to a failed upload that says so). */
+export const sendFileInPlace = (
+  id: number,
+  local: string,
+  remote: string,
+  onupdate: (update: TransferUpdate) => void,
+) =>
+  invoke<Added>("files_send_in_place", {
     id,
     local,
     remote,

@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
@@ -59,6 +59,16 @@ pub struct SftpQuirks {
     keep_at_most: Mutex<Option<u64>>,
     /// Removing a file is refused as permission denied.
     refuse_remove: AtomicBool,
+    /// Renames from this one on (counted from 1) fail, as a plain failure
+    /// as OpenSSH answers; 0 is never.
+    fail_renames_from: AtomicUsize,
+    /// Only this rename (counted from 1) fails.
+    fail_rename_at: AtomicUsize,
+    /// How many renames were asked of the server.
+    renames: AtomicUsize,
+    /// A rename over an existing file replaces it (a device with the
+    /// posix-rename extension), instead of failing as SFTP v3's does.
+    rename_replaces: AtomicBool,
     /// Writes past this many bytes of a file fail, as on a full disk
     /// (SFTP v3 has no code for it: OpenSSH answers a plain failure).
     full_after: Mutex<Option<u64>>,
@@ -70,6 +80,10 @@ impl Default for SftpQuirks {
             hold: watch::Sender::new(None),
             keep_at_most: Mutex::new(None),
             refuse_remove: AtomicBool::new(false),
+            fail_renames_from: AtomicUsize::new(0),
+            fail_rename_at: AtomicUsize::new(0),
+            renames: AtomicUsize::new(0),
+            rename_replaces: AtomicBool::new(false),
             full_after: Mutex::new(None),
         }
     }
@@ -93,6 +107,29 @@ impl SftpQuirks {
 
     pub fn refuse_remove(&self) {
         self.refuse_remove.store(true, Ordering::SeqCst);
+    }
+
+    /// Every rename fails: a device that cannot rename.
+    pub fn refuse_rename(&self) {
+        self.fail_renames_from(1);
+    }
+
+    /// Only the `n`th rename asked of the server from now on fails (the
+    /// first is 1).
+    pub fn fail_rename_at(&self, n: usize) {
+        let asked = self.renames.load(Ordering::SeqCst);
+        self.fail_rename_at.store(asked + n, Ordering::SeqCst);
+    }
+
+    /// The `n`th rename asked of the server from now on, and every one
+    /// after it, fails (the first is 1).
+    pub fn fail_renames_from(&self, n: usize) {
+        let asked = self.renames.load(Ordering::SeqCst);
+        self.fail_renames_from.store(asked + n, Ordering::SeqCst);
+    }
+
+    pub fn rename_replaces(&self) {
+        self.rename_replaces.store(true, Ordering::SeqCst);
     }
 
     /// From now on, a write that would take a file past `bytes` fails: the
@@ -359,10 +396,35 @@ impl russh_sftp::server::Handler for FolderServer {
         if fs::symlink_metadata(&from).is_err() {
             return Err(StatusCode::NoSuchFile.into());
         }
-        if fs::symlink_metadata(&to).is_ok() {
+        let asked = self.quirks.renames.fetch_add(1, Ordering::SeqCst) + 1;
+        let from_here = self.quirks.fail_renames_from.load(Ordering::SeqCst);
+        if (from_here != 0 && asked >= from_here)
+            || asked == self.quirks.fail_rename_at.load(Ordering::SeqCst)
+        {
+            return Err(StatusCode::Failure.into());
+        }
+        if fs::symlink_metadata(&to).is_ok() && !self.quirks.rename_replaces.load(Ordering::SeqCst)
+        {
             return Err(StatusCode::Failure.into());
         }
         fs::rename(from, to).map_err(|e| refusal(&e))?;
+        Ok(ok(id))
+    }
+
+    async fn setstat(
+        &mut self,
+        id: u32,
+        path: String,
+        attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        let file = self.local(&path)?;
+        #[cfg(unix)]
+        if let Some(mode) = attrs.permissions {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file, fs::Permissions::from_mode(mode & 0o7777))
+                .map_err(|e| refusal(&e))?;
+        }
+        let _ = (file, attrs);
         Ok(ok(id))
     }
 

@@ -4696,6 +4696,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             files::files_upload,
             files::files_download,
             files::files_send,
+            files::files_send_in_place,
             files::files_fetch,
             files::files_present,
             files::files_existing_locally,

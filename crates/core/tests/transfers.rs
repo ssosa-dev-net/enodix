@@ -10,12 +10,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use enodix_core::files::{
-    Done, FileConnection, Files, Hashes, Link, Lost, Outcome, Partial, Presence, SizeCheck, Status,
-    Transfer, TransferError, TransferWatch, Transfers,
+    Done, FileConnection, Files, Hashes, Link, Lost, Outcome, Partial, Placed, Presence, SizeCheck,
+    Status, Transfer, TransferError, TransferWatch, Transfers,
 };
 use enodix_core::session::SshTarget;
 use sha2::Digest;
 use support::scp::ScpQuirk;
+use support::sftp::SftpQuirks;
 use support::{known_hosts, TestSshServer, WAIT};
 use tempfile::TempDir;
 
@@ -137,6 +138,22 @@ fn hashes_of(bytes: &[u8]) -> Hashes {
 
 fn exists(folder: &TempDir, name: &str) -> bool {
     folder.path().join(name).exists()
+}
+
+/// How many entries of `folder` are hidden files (the temporary names an
+/// upload is written under).
+fn leftovers(folder: &TempDir) -> usize {
+    fs::read_dir(folder.path())
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with('.')
+        })
+        .count()
 }
 
 #[tokio::test]
@@ -344,13 +361,15 @@ async fn cancelling_the_running_sftp_upload_removes_its_remote_file() {
 
     let (id, mut watch) = transfers.add(HOST, Transfer::upload(&path, "/image.bin"));
     moving(&mut watch).await;
-    assert!(exists(&remote, "image.bin"), "written to its final name");
+    assert!(!exists(&remote, "image.bin"), "not at its name until whole");
+    assert_eq!(leftovers(&remote), 1, "written under a temporary name");
     assert!(transfers.cancel(id));
     server.sftp_quirks().release();
 
     let partial = Partial::RemovedFromDevice;
     assert_eq!(outcome(watch).await, Outcome::Cancelled { partial });
     assert!(!exists(&remote, "image.bin"));
+    assert_eq!(leftovers(&remote), 0);
 }
 
 #[tokio::test]
@@ -374,12 +393,17 @@ async fn when_the_device_refuses_the_remove_the_outcome_says_the_file_remains() 
         matches!(partial, Partial::RemainsOnDevice { .. }),
         "{partial:?}"
     );
-    assert_eq!(
-        partial.to_string(),
-        "a partial file remains on the device; it could not be removed \
-         (permission denied: /image.bin)"
+    // It names the temporary file that remains, not the target.
+    let text = partial.to_string();
+    assert!(
+        text.starts_with(
+            "a partial file remains on the device; it could not be removed \
+             (permission denied: /.image.bin.part-"
+        ),
+        "{text}"
     );
-    assert!(exists(&remote, "image.bin"));
+    assert!(!exists(&remote, "image.bin"));
+    assert_eq!(leftovers(&remote), 1);
 }
 
 #[tokio::test]
@@ -421,12 +445,14 @@ async fn a_cancelled_sftp_download_leaves_no_local_file() {
 
     let (id, mut watch) = transfers.add(HOST, Transfer::download("/image.bin", &target));
     moving(&mut watch).await;
-    assert!(target.exists());
+    assert!(!target.exists(), "not at its name until whole");
+    assert!(local.path().join(".image.bin.part").exists());
     transfers.cancel(id);
 
     let partial = Partial::RemovedLocally;
     assert_eq!(outcome(watch).await, Outcome::Cancelled { partial });
     assert!(!target.exists());
+    assert!(!local.path().join(".image.bin.part").exists());
     server.sftp_quirks().release();
 }
 
@@ -854,4 +880,493 @@ async fn a_failed_scp_connection_fails_the_transfer_and_the_rest_wait() {
     transfers.connect(HOST, Link::from(files_at(server.target()).await));
     done(outcome(second_watch).await);
     assert!(exists(&remote, "b.txt"));
+}
+
+// --- A failed overwrite keeps the file that was there (#168) ----------------
+
+#[tokio::test]
+async fn a_cancelled_sftp_upload_over_a_file_leaves_that_file_as_it_was() {
+    let (server, remote) = sftp_server().await;
+    fs::write(remote.path().join("image.bin"), b"the old image").unwrap();
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "image.bin", &content(8 * MIB));
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(MIB as u64);
+
+    let (id, mut watch) = transfers.add(HOST, Transfer::upload(&path, "/image.bin"));
+    moving(&mut watch).await;
+    assert_eq!(
+        fs::read(remote.path().join("image.bin")).unwrap(),
+        b"the old image"
+    );
+    transfers.cancel(id);
+    server.sftp_quirks().release();
+
+    let partial = Partial::RemovedFromDevice;
+    assert_eq!(outcome(watch).await, Outcome::Cancelled { partial });
+    assert_eq!(
+        fs::read(remote.path().join("image.bin")).unwrap(),
+        b"the old image"
+    );
+    assert_eq!(leftovers(&remote), 0);
+}
+
+#[tokio::test]
+async fn a_failed_sftp_upload_over_a_file_leaves_that_file_as_it_was() {
+    let (server, remote) = sftp_server().await;
+    fs::write(remote.path().join("image.bin"), b"the old image").unwrap();
+    server.sftp_quirks().keep_at_most(100_000);
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "image.bin", &content(300_000));
+    let transfers = engine(&server).await;
+
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/image.bin"));
+    let Outcome::Failed { error, partial } = outcome(watch).await else {
+        panic!("not failed")
+    };
+    assert!(
+        matches!(error, TransferError::SizeOnDevice { .. }),
+        "{error:?}"
+    );
+    assert_eq!(partial, Partial::RemovedFromDevice);
+    assert_eq!(
+        fs::read(remote.path().join("image.bin")).unwrap(),
+        b"the old image"
+    );
+    assert_eq!(leftovers(&remote), 0);
+}
+
+#[tokio::test]
+async fn an_sftp_upload_over_a_file_replaces_it_and_leaves_nothing_behind() {
+    let (server, remote) = sftp_server().await;
+    let local = TempDir::new().unwrap();
+    let transfers = engine(&server).await;
+
+    // Nothing there; a file there (the device does not rename over it, so
+    // the old file is moved aside, never deleted first); a device that
+    // renames over a file.
+    for (round, replaces) in [(0, false), (1, false), (2, true)] {
+        if replaces {
+            server.sftp_quirks().rename_replaces();
+        }
+        let new = content(300_000 + round);
+        let path = local_file(&local, "image.bin", &new);
+        let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/image.bin"));
+        let finished = done(outcome(watch).await);
+        assert_eq!(finished.placed, Placed::Renamed, "round {round}");
+        assert_eq!(finished.placed.note(), None);
+        assert_eq!(fs::read(remote.path().join("image.bin")).unwrap(), new);
+        assert_eq!(leftovers(&remote), 0, "round {round}");
+    }
+}
+
+/// What is on the device after an upload over "the old image", with the
+/// server failing renames as `quirk` says: the outcome, and every file in
+/// the folder with its bytes.
+async fn overwrite_with(quirk: impl FnOnce(&SftpQuirks)) -> (Outcome, Vec<(String, Vec<u8>)>) {
+    let (server, remote) = sftp_server().await;
+    fs::write(remote.path().join("image.bin"), b"the old image").unwrap();
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "image.bin", &content(300_000));
+    let transfers = engine(&server).await;
+    quirk(server.sftp_quirks());
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/image.bin"));
+    let result = outcome(watch).await;
+    let mut files: Vec<(String, Vec<u8>)> = fs::read_dir(remote.path())
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                fs::read(entry.path()).unwrap(),
+            )
+        })
+        .collect();
+    files.sort();
+    (result, files)
+}
+
+fn the_old_image_alone() -> Vec<(String, Vec<u8>)> {
+    vec![("image.bin".to_owned(), b"the old image".to_vec())]
+}
+
+// With the old file there and a device that does not rename over a file, the
+// renames asked are: 1 the probe, 2 the new file over the old (refused, as
+// the old is there), 3 the old file aside, 4 the new file in, 5 the old file
+// back after a failed 4.
+
+#[tokio::test]
+async fn a_device_that_cannot_rename_is_asked_about_before_a_byte_is_sent() {
+    let (result, files) = overwrite_with(|quirks| quirks.refuse_rename()).await;
+    let Outcome::Failed { error, partial } = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(
+        error,
+        TransferError::OnlyInPlace {
+            path: "/image.bin".into()
+        }
+    );
+    assert_eq!(partial, Partial::Nothing);
+    assert_eq!(files, the_old_image_alone());
+}
+
+#[tokio::test]
+async fn the_old_file_is_whole_when_moving_it_aside_fails() {
+    let (result, files) = overwrite_with(|quirks| quirks.fail_rename_at(3)).await;
+    let Outcome::Failed { partial, .. } = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(partial, Partial::RemovedFromDevice);
+    assert_eq!(files, the_old_image_alone());
+}
+
+#[tokio::test]
+async fn the_old_file_is_put_back_when_the_new_one_cannot_be_renamed_in() {
+    let (result, files) = overwrite_with(|quirks| quirks.fail_rename_at(4)).await;
+    let Outcome::Failed { partial, .. } = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(partial, Partial::RemovedFromDevice);
+    assert_eq!(files, the_old_image_alone());
+}
+
+#[tokio::test]
+async fn both_files_are_named_when_the_old_one_cannot_be_put_back() {
+    let (result, files) = overwrite_with(|quirks| quirks.fail_renames_from(4)).await;
+    let Outcome::Failed { partial, .. } = result else {
+        panic!("{result:?}")
+    };
+    let Partial::BothKept { old, new } = partial else {
+        panic!("{partial:?}")
+    };
+    assert!(old.starts_with("/.image.bin.old-"), "{old}");
+    assert!(new.starts_with("/.image.bin.part-"), "{new}");
+    let bytes = |name: &str| {
+        files
+            .iter()
+            .find(|(each, _)| each == name.trim_start_matches('/'))
+            .map(|(_, bytes)| bytes.clone())
+    };
+    assert_eq!(bytes(&old), Some(b"the old image".to_vec()));
+    assert_eq!(bytes(&new), Some(content(300_000)));
+    assert_eq!(files.len(), 2);
+}
+
+#[tokio::test]
+async fn an_old_file_that_cannot_be_deleted_afterwards_is_named() {
+    let (result, files) = overwrite_with(|quirks| quirks.refuse_remove()).await;
+    let Outcome::Done(finished) = result else {
+        panic!("{result:?}")
+    };
+    let Placed::OldKept { name } = &finished.placed else {
+        panic!("{:?}", finished.placed)
+    };
+    assert!(name.starts_with("/.image.bin.old-"), "{name}");
+    assert!(finished.placed.note().unwrap().contains("kept as"));
+    let bytes = |wanted: &str| {
+        files
+            .iter()
+            .find(|(each, _)| each == wanted.trim_start_matches('/'))
+            .map(|(_, bytes)| bytes.clone())
+    };
+    assert_eq!(bytes("/image.bin"), Some(content(300_000)));
+    assert_eq!(bytes(name), Some(b"the old image".to_vec()));
+}
+
+#[tokio::test]
+async fn a_device_that_cannot_rename_overwrites_in_place_when_allowed_or_for_a_new_file() {
+    let (server, remote) = sftp_server().await;
+    server.sftp_quirks().refuse_rename();
+    let local = TempDir::new().unwrap();
+    let new = content(300_000);
+    let path = local_file(&local, "image.bin", &new);
+    let transfers = engine(&server).await;
+
+    // A new file: nothing to lose, written in place as before.
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/image.bin"));
+    let finished = done(outcome(watch).await);
+    assert_eq!(finished.placed, Placed::InPlace);
+    assert!(finished.placed.note().unwrap().contains("cannot rename"));
+    assert_eq!(fs::read(remote.path().join("image.bin")).unwrap(), new);
+    assert_eq!(leftovers(&remote), 0);
+
+    // An existing file: refused until the transfer allows it.
+    let newer = content(310_000);
+    let path = local_file(&local, "image.bin", &newer);
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/image.bin"));
+    assert!(matches!(
+        outcome(watch).await,
+        Outcome::Failed {
+            error: TransferError::OnlyInPlace { .. },
+            ..
+        }
+    ));
+    assert_eq!(fs::read(remote.path().join("image.bin")).unwrap(), new);
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/image.bin").in_place(true));
+    assert_eq!(done(outcome(watch).await).placed, Placed::InPlace);
+    assert_eq!(fs::read(remote.path().join("image.bin")).unwrap(), newer);
+    assert_eq!(leftovers(&remote), 0);
+}
+
+#[tokio::test]
+async fn a_probe_file_that_cannot_be_removed_is_named_in_the_outcome() {
+    // A device that neither renames nor lets this login delete.
+    let (server, remote) = sftp_server().await;
+    server.sftp_quirks().refuse_rename();
+    server.sftp_quirks().refuse_remove();
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "image.bin", &content(300_000));
+    let transfers = engine(&server).await;
+
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/new.bin"));
+    let finished = done(outcome(watch).await);
+    let Placed::InPlaceLeaving { name } = &finished.placed else {
+        panic!("{:?}", finished.placed)
+    };
+    assert!(name.starts_with("/.new.bin.part-"), "{name}");
+    assert!(finished.placed.note().unwrap().contains(name.as_str()));
+    assert!(remote.path().join(name.trim_start_matches('/')).exists());
+
+    fs::write(remote.path().join("old.bin"), b"the old file").unwrap();
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/old.bin"));
+    let Outcome::Failed { error, partial } = outcome(watch).await else {
+        panic!("not failed")
+    };
+    assert!(
+        matches!(error, TransferError::OnlyInPlace { .. }),
+        "{error:?}"
+    );
+    let Partial::RemainsOnDevice { reason } = partial else {
+        panic!("{partial:?}")
+    };
+    assert!(reason.contains("/.old.bin.part-"), "{reason}");
+    assert_eq!(
+        fs::read(remote.path().join("old.bin")).unwrap(),
+        b"the old file"
+    );
+}
+
+#[tokio::test]
+async fn a_full_device_says_it_may_have_no_room_for_a_second_copy_and_the_old_file_stays() {
+    let (server, remote) = sftp_server().await;
+    fs::write(remote.path().join("image.bin"), b"the old image").unwrap();
+    server.sftp_quirks().full_after(100_000);
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "image.bin", &content(300_000));
+    let transfers = engine(&server).await;
+
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/image.bin"));
+    let Outcome::Failed { error, partial } = outcome(watch).await else {
+        panic!("not failed")
+    };
+    assert!(
+        matches!(error, TransferError::NoRoomForCopy { .. }),
+        "{error:?}"
+    );
+    let text = error.to_string();
+    assert!(text.contains("no room for a second copy"), "{text}");
+    assert!(text.contains("overwrite it in place"), "{text}");
+    assert_eq!(partial, Partial::RemovedFromDevice);
+    assert_eq!(
+        fs::read(remote.path().join("image.bin")).unwrap(),
+        b"the old image"
+    );
+    assert_eq!(leftovers(&remote), 0);
+
+    // The user's choice: written over the file in place, whatever the
+    // device can do, with nothing beside it.
+    let (server, remote) = sftp_server().await;
+    fs::write(remote.path().join("image.bin"), b"the old image").unwrap();
+    let transfers = engine(&server).await;
+    let (_, watch) = transfers.add(
+        HOST,
+        Transfer::upload(&path, "/image.bin").write_in_place(true),
+    );
+    assert_eq!(done(outcome(watch).await).placed, Placed::InPlace);
+    assert_eq!(
+        fs::read(remote.path().join("image.bin")).unwrap(),
+        content(300_000)
+    );
+    assert_eq!(leftovers(&remote), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_replaced_file_keeps_the_permissions_it_had() {
+    use std::os::unix::fs::PermissionsExt;
+    let (server, remote) = sftp_server().await;
+    let old = remote.path().join("run.sh");
+    fs::write(&old, b"old").unwrap();
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o750)).unwrap();
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "run.sh", b"new");
+    let transfers = engine(&server).await;
+
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/run.sh"));
+    done(outcome(watch).await);
+    assert_eq!(fs::read(&old).unwrap(), b"new");
+    let mode = fs::metadata(&old).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o750);
+}
+
+#[tokio::test]
+async fn the_temporary_name_stays_in_the_folder_whatever_the_name_is() {
+    let (server, remote) = sftp_server().await;
+    fs::create_dir(remote.path().join("sub dir")).unwrap();
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "any", &content(8 * MIB));
+    let long = format!("{}.bin", "n".repeat(240));
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(MIB as u64);
+
+    for name in ["it's a file.bin", "-rf ;`x`.bin", long.as_str()] {
+        let target = format!("/sub dir/{name}");
+        let (id, mut watch) = transfers.add(HOST, Transfer::upload(&path, target.clone()));
+        moving(&mut watch).await;
+        // Hidden, beside the target, with its name whole or cut short, and
+        // nothing outside the folder.
+        let folder = fs::read_dir(remote.path().join("sub dir")).unwrap();
+        let names: Vec<String> = folder
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(
+            names[0].starts_with('.') && names[0].contains(".part-"),
+            "{names:?}"
+        );
+        assert!(names[0].len() <= 255, "{}", names[0].len());
+        assert_eq!(
+            fs::read_dir(remote.path()).unwrap().count(),
+            1,
+            "only the folder is at the top"
+        );
+        transfers.cancel(id);
+        server.sftp_quirks().release();
+        outcome(watch).await;
+        server.sftp_quirks().hold_from(MIB as u64);
+    }
+    server.sftp_quirks().release();
+}
+
+#[tokio::test]
+async fn a_cancelled_or_failed_download_leaves_the_file_that_was_there() {
+    let (server, remote) = sftp_server().await;
+    fs::write(remote.path().join("image.bin"), content(8 * MIB)).unwrap();
+    let local = TempDir::new().unwrap();
+    let target = local_file(&local, "image.bin", b"the old copy");
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(MIB as u64);
+
+    let (id, mut watch) = transfers.add(HOST, Transfer::download("/image.bin", &target));
+    moving(&mut watch).await;
+    assert_eq!(fs::read(&target).unwrap(), b"the old copy");
+    assert!(local.path().join(".image.bin.part").exists());
+    transfers.cancel(id);
+    server.sftp_quirks().release();
+    assert_eq!(
+        outcome(watch).await,
+        Outcome::Cancelled {
+            partial: Partial::RemovedLocally
+        }
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"the old copy");
+    assert!(!local.path().join(".image.bin.part").exists());
+
+    // A download that fails at once: the old copy stays too.
+    let (server, _remote) = sftp_server().await;
+    let transfers = engine(&server).await;
+    let (_, watch) = transfers.add(HOST, Transfer::download("/missing.bin", &target));
+    assert!(matches!(outcome(watch).await, Outcome::Failed { .. }));
+    assert_eq!(fs::read(&target).unwrap(), b"the old copy");
+    assert_eq!(leftovers_local(&local), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_download_over_a_file_keeps_the_permissions_it_had() {
+    use std::os::unix::fs::PermissionsExt;
+    let (server, remote) = sftp_server().await;
+    fs::write(remote.path().join("run.sh"), b"new").unwrap();
+    let local = TempDir::new().unwrap();
+    let target = local_file(&local, "run.sh", b"old");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    let transfers = engine(&server).await;
+
+    let (_, watch) = transfers.add(HOST, Transfer::download("/run.sh", &target));
+    done(outcome(watch).await);
+    assert_eq!(fs::read(&target).unwrap(), b"new");
+    let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o600);
+}
+
+/// Hidden entries of a local folder.
+fn leftovers_local(folder: &TempDir) -> usize {
+    leftovers(folder)
+}
+
+#[tokio::test]
+async fn a_finished_download_replaces_the_file_and_leaves_no_part_file() {
+    for scp in [false, true] {
+        let (server, remote) = if scp {
+            scp_server().await
+        } else {
+            sftp_server().await
+        };
+        let new = content(300_000);
+        fs::write(remote.path().join("image.bin"), &new).unwrap();
+        let local = TempDir::new().unwrap();
+        let target = local_file(&local, "image.bin", b"the old copy");
+        // A file that is called like the part file is not touched either.
+        fs::write(local.path().join(".image.bin.part"), b"not ours").unwrap();
+        let transfers = engine(&server).await;
+        let remote_path = if scp { "flash:image.bin" } else { "/image.bin" };
+
+        let (_, watch) = transfers.add(HOST, Transfer::download(remote_path, &target));
+        let finished = done(outcome(watch).await);
+        assert_eq!(finished.placed, Placed::Renamed);
+        assert_eq!(fs::read(&target).unwrap(), new, "scp: {scp}");
+        assert_eq!(
+            fs::read(local.path().join(".image.bin.part")).unwrap(),
+            b"not ours"
+        );
+        assert_eq!(leftovers_local(&local), 1, "only the file that was there");
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_scp_download_leaves_the_file_that_was_there() {
+    let (server, remote) = scp_server().await;
+    server.scp_quirk(ScpQuirk::StallMidway);
+    fs::write(remote.path().join("image.bin"), content(4 * MIB)).unwrap();
+    let local = TempDir::new().unwrap();
+    let target = local_file(&local, "image.bin", b"the old copy");
+    let transfers = engine(&server).await;
+
+    let (id, mut watch) = transfers.add(HOST, Transfer::download("flash:image.bin", &target));
+    moving(&mut watch).await;
+    assert_eq!(fs::read(&target).unwrap(), b"the old copy");
+    transfers.cancel(id);
+
+    let partial = Partial::RemovedLocally;
+    assert_eq!(outcome(watch).await, Outcome::Cancelled { partial });
+    assert_eq!(fs::read(&target).unwrap(), b"the old copy");
+    assert_eq!(leftovers_local(&local), 0);
+}
+
+#[tokio::test]
+async fn an_scp_upload_cannot_rename_and_says_it_was_written_in_place() {
+    let (server, remote) = scp_server().await;
+    let local = TempDir::new().unwrap();
+    let new = content(100_000);
+    let path = local_file(&local, "image.bin", &new);
+    let transfers = engine(&server).await;
+
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "flash:image.bin"));
+    let finished = done(outcome(watch).await);
+    assert_eq!(finished.placed, Placed::InPlace);
+    assert!(finished.placed.note().unwrap().contains("cannot rename"));
+    assert_eq!(fs::read(remote.path().join("image.bin")).unwrap(), new);
+    // No temporary name was made on a device that cannot rename.
+    assert_eq!(leftovers(&remote), 0);
 }
