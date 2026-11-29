@@ -154,6 +154,7 @@ readable by anyone who can read your files:
 | Config backups and their history          | `<local folder>\configs`                              | No                                      |
 | The workspace (hosts, folders, snippets, web links, jobs) | the folder you chose                  | No                                      |
 | Trusted host keys                         | `<data folder>\known_hosts`                           | No (public keys)                        |
+| The lock that saves of trusted keys take  | `<data folder>\known_hosts.lock`                      | No (it holds nothing)                   |
 | Preferences, the list of workspaces       | `<data folder>\preferences.yaml`, `state.yaml`        | No                                      |
 | The Python environment and its choice     | `<local folder>\python`, `<data folder>\python.yaml`  | No                                      |
 | Files you download from devices           | where you save them                                   | No                                      |
@@ -553,7 +554,11 @@ check imports nothing before it has taken that folder off Python's path.
   signs for the hosts its patterns name: anyone holding its private key can
   stand in for those hosts. A `@revoked` line refuses its key (a host key,
   a certificate's key or an authority) for the hosts it names, and the keys
-  the app gives to scripts leave it out too.
+  the app gives to scripts leave it out too. Entries copied from
+  `~/.ssh/known_hosts` count whether their names are plain or hashed
+  (`|1|…`, as `HashKnownHosts yes` writes them). When a device has keys of
+  several types, the app asks for the type it already trusts first, as
+  OpenSSH does, so a key type added in an upgrade is not shown as a change.
 - **TLS through a tunnel.** The app checks no TLS certificate of a device;
   a script that calls an HTTPS API through a tunnel must check it itself.
 - **A forgotten master password.** There is no recovery.
