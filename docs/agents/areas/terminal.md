@@ -454,7 +454,25 @@ GroupPaste|Reply|Mouse`, kebab-case over IPC): typed = every member's
   across windows" below.
   `write_to_each(&[id], bytes)` → `Fanout { written, skipped }`: skips
   unknown, closed and still-connecting sessions (a `connected` flag the
-  `Link` sets), never stops on one. Shell: `session_input { id, data,
+  `Link` sets), never stops on one. Never half a line (#118): for two
+  sessions or more, the line being typed (`GroupLine` in the manager's
+  `Inner`) is begun by the members connected at its first key; one that
+  connects or joins the list afterwards is skipped until the line ends
+  (Enter, LF, Ctrl-C last in a write, or `GROUP_LINE_PAUSE` = 3 s with
+  nothing typed; `with_group_line_pause` for tests). One that goes away
+  mid-line is not given the rest if it returns. `waiting_for_line(&[id])`
+  → the connected ones being skipped. A single target is not a group's
+  line (pastes, replies and mouse go to one session) and ends none. Shell:
+  `group::GroupWaiting::announce` (after a typed `session_input` fan-out)
+  emits `multi-send-waiting` (session ids, only on change, and once more
+  after the pause); interface `multiSend.svelte.ts` +
+  `MultiSendWaiting.svelte` in the session's multi-send marker
+  `[data-waiting-for-line]` "· waiting for the next line". Known limit: the
+  tab strip does not show it (the App has no session id per tab), only the
+  header does. Tests (`tests/multi_send.rs`):
+  `a_member_that_connects_in_the_middle_of_a_line_waits_for_the_next_one`,
+  `a_member_that_joins_in_the_middle_of_a_line_waits_for_the_next_one`,
+  `a_pause_with_nothing_typed_or_a_ctrl_c_starts_a_new_line`. Shell: `session_input { id, data,
   origin }` (routed through `input_targets`), `session_write` stays
   for this session only (input while not connected);
   `LayoutEdit::JoinGroup|LeaveGroup|EndGroup`.

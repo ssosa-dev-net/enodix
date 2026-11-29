@@ -25,6 +25,13 @@ under its header and a **Multi-send** marker with the size of the group.
 While a member is connecting or disconnected the marker says **not
 receiving**.
 
+A member never gets half a line. If it connects (an automatic reconnect, a
+slow login) or joins while a line is being typed, it receives nothing until
+the next line starts: after Enter or Ctrl-C, or after a pause of three
+seconds with nothing typed. Until then its header says **waiting for the
+next line**. Without this, `no ip route ...` could reach it as
+`ip route ...`.
+
 New connections and duplicated sessions start outside the group. A member
 that moves to a window of its own stays a member; the group spans windows.
 
@@ -91,5 +98,6 @@ its card is open.
 - Members are not synchronised. Each device answers at its own pace, and a
   command that behaves differently on two platforms behaves differently.
 - A member that is connecting or disconnected receives nothing, and what it
-  missed is not replayed.
+  missed is not replayed. One that connects mid-line waits for the next line.
+  A group of one member never waits: its input is one session's alone.
 - View tabs (Jobs, Files, Preferences and the like) never join.

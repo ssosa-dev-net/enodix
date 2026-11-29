@@ -3237,6 +3237,7 @@ fn session_decide_host_key(
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn session_input(
+    app: AppHandle,
     manager: State<'_, SessionManager>,
     tabs: State<'_, Tabs>,
     runs: State<'_, StepRuns>,
@@ -3253,6 +3254,10 @@ fn session_input(
     // Backspace and Delete send what each target's host wants (#100).
     for (targets, data) in records.route_input(&targets, origin, &data) {
         manager.write_to_each(&targets, &data);
+        // Who waits for the next line of the group's typing (#118).
+        if origin == InputOrigin::Typed {
+            group::GroupWaiting::announce(&app, &manager, &targets);
+        }
     }
 }
 
@@ -3926,6 +3931,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 known_hosts,
             });
             app.manage(Tabs::new());
+            app.manage(group::GroupWaiting::default());
             app.manage(SessionRelays::new());
             app.manage(SessionRecords::new());
             app.manage(AutoReconnects::new());

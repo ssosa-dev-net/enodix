@@ -66,6 +66,11 @@ in the project's tracker.
 
 ### Fixed
 
+- Multi-send: a member that connects or joins while a line is being typed
+  (an automatic reconnect, a slow login) no longer receives the rest of it
+  (`ip route ...` for `no ip route ...`). It waits for the next line, after
+  Enter or Ctrl-C or a three second pause, and its header says so [118].
+
 - Two tests that failed at random on a loaded machine no longer do: the
   unreachable update server one (its "closed" port could be taken by another
   test) and the burst of file changes one. Every test's closed port now comes
