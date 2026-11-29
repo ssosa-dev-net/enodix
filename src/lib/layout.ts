@@ -21,6 +21,8 @@ export interface SplitNode {
   kind: "split";
   direction: SplitDirection;
   children: LayoutNode[];
+  /** One share of the room per child, together 1 (#103). */
+  shares: number[];
 }
 
 export type LayoutNode = PaneNode | SplitNode;
@@ -93,6 +95,15 @@ export type LayoutEdit =
   | { kind: "moveTab"; tab: TabId; pane: PaneId; index: number }
   | { kind: "split"; pane: PaneId; direction: SplitDirection }
   | { kind: "closePane"; pane: PaneId }
+  /** Moves the divider on the `direction` edge of the pane's branch (use
+   * `edgePane`): `ratio` is what the part before it takes of the room the
+   * two parts beside it share; null evens them. */
+  | {
+      kind: "setDivider";
+      pane: PaneId;
+      direction: SplitDirection;
+      ratio: number | null;
+    }
   /** `confirmed`: the user answered the join question; a production
    * session joins only then (the shell refuses it otherwise, #123). */
   | { kind: "joinGroup"; tab: TabId; confirmed: boolean }
@@ -149,4 +160,15 @@ export function viewOf(layout: Layout, tab: TabId): ViewRef | null {
 /** Every pane, in reading order. */
 export function panesOf(node: LayoutNode): PaneNode[] {
   return node.kind === "pane" ? [node] : node.children.flatMap(panesOf);
+}
+
+/**
+ * The pane that names the divider after `node` in a split going the other
+ * way round than its own parts: the last one in reading order, which has no
+ * divider of its own in any deeper split (#103).
+ */
+export function edgePane(node: LayoutNode): PaneId {
+  return node.kind === "pane"
+    ? node.id
+    : edgePane(node.children[node.children.length - 1]);
 }

@@ -388,8 +388,10 @@ cancel]`; hiding or closing its tab drops it, and shortcuts stay on
   confirmation rule; runs over SSH device-mode, telnet login as steps,
   serial with the test as the device: prompt waits, answers, stops, the
   echo, own pattern, timeout, user stop, input stop, session end). Not
-  covered: the smoke test (no step for it yet), the shell commands and the
-  interface (svelte-check only). Known limits: no paging handling (a
+  covered: the shell commands and the interface's own tests (the smoke test's
+  `snippetSteps` drives it, #73: the question with the core's preview and
+  Cancel, Run to the bar's "Done", Stop, typing, a snippet changed after the
+  preview refused). Known limits: no paging handling (a
   `--More--` waits to the timeout), no editing of steps in the app, no
   loops or conditions.
 - A paste stops a run whole (`StepRuns::user_input_of(targets, origin,
@@ -459,7 +461,36 @@ GroupPaste|Reply|Mouse`, kebab-case over IPC): typed = every member's
   across windows" below.
   `write_to_each(&[id], bytes)` → `Fanout { written, skipped }`: skips
   unknown, closed and still-connecting sessions (a `connected` flag the
-  `Link` sets), never stops on one. Shell: `session_input { id, data,
+  `Link` sets), never stops on one. Never half a line (#118): `group_line(&targets, bytes)`
+  decides, once for the whole group, which targets may receive typed
+  input: the line being typed (`GroupLine` in the manager's `Inner`) is
+  begun by the members connected at its first key; one that connects or
+  joins the list afterwards, or that was in the line, dropped and came
+  back, is left out until the line ends (Enter, LF or Ctrl-C last in the
+  bytes, or `GROUP_LINE_PAUSE` = 3 s with nothing typed;
+  `with_group_line_pause` for tests). `write_to_each` = `group_line` +
+  `write_to_sessions` (no line rule: one route of a split key, a reply, a
+  mouse report, a paste's line). Fewer than two targets never begin, end
+  or change the line, so input to one session cannot let a waiting member
+  in. The shell's `session_input` calls `group_line` for typed input
+  before `route_input` splits Backspace and Delete (#100) and writes each
+  route with `write_to_sessions`. `waiting_for_line(&[id])` → the
+  connected ones being skipped. Shell: `group::GroupWaiting::announce`
+  (after a typed `session_input`, one look after the pause pending at a
+  time) emits `multi-send-waiting` (session ids, only on change, and once more
+  after the pause); interface `multiSend.svelte.ts` +
+  `MultiSendWaiting.svelte` in the session's multi-send marker
+  `[data-waiting-for-line]` "· waiting for the next line"; vitest
+  `MultiSendWaiting.test.ts`, smoke step in `multiSend`. Known limits: the pause
+  lets the tail through (`no ip`, 3 s, `route`); a tab that is itself the
+  new member does not get its own keys until the line ends; the
+  tab strip does not show it (the App has no session id per tab), only the
+  header does. Tests (`tests/multi_send.rs`):
+  `a_member_that_connects_in_the_middle_of_a_line_waits_for_the_next_one`,
+  `a_member_that_joins_in_the_middle_of_a_line_waits_for_the_next_one`,
+  `a_pause_with_nothing_typed_or_a_ctrl_c_starts_a_new_line`,
+  `a_member_that_drops_in_the_middle_of_a_line_and_reconnects_waits_like_a_new_one`,
+  `input_to_one_session_never_lets_a_waiting_member_in`. Shell: `session_input { id, data,
   origin }` (routed through `input_targets`), `session_write` stays
   for this session only (input while not connected);
   `LayoutEdit::JoinGroup|LeaveGroup|EndGroup`.

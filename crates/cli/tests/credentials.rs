@@ -779,3 +779,218 @@ fn files(folder: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     found.sort();
     found
 }
+
+/// `clear-keychain` removes the entries under the app's identifier and
+/// under each former one (#185; here this test's own prefixes, the former
+/// ones the current with a part after it), and nothing under another
+/// prefix.
+#[cfg(windows)]
+#[test]
+fn clear_keychain_removes_the_saved_logins_under_every_name() {
+    use enodix_core::credentials::KeychainStore;
+
+    struct Cleanup(KeychainStore);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = self.0.remove_all();
+        }
+    }
+
+    keychain_support::sweep_leftovers();
+    let setup = Setup::new();
+    let former_prefixes = [
+        format!("{}.app", setup.keychain_prefix),
+        format!("{}.first", setup.keychain_prefix),
+    ];
+    let current = Cleanup(KeychainStore::new(setup.keychain_prefix.clone()));
+    let formers = former_prefixes
+        .iter()
+        .map(|prefix| Cleanup(KeychainStore::new(prefix.clone())))
+        .collect::<Vec<_>>();
+    let other = Cleanup(KeychainStore::new(format!("{}x", setup.keychain_prefix)));
+    fill(&current.0);
+    for former in &formers {
+        fill(&former.0);
+    }
+    fill(&other.0);
+    let run = |args: &[&str]| {
+        let mut command = setup.command(args);
+        command.env("ENODIX_FORMER_KEYCHAIN_PREFIXES", former_prefixes.join(","));
+        without_terminal(&mut command);
+        command.output().expect("the binary starts")
+    };
+
+    refused(
+        &run(&["clear-keychain"]),
+        "this would remove 9 credential profiles and 3 named secrets from the keychain",
+    );
+    for former in &formers {
+        assert_eq!(former.0.contents().unwrap().sorted(), contents().sorted());
+    }
+
+    let output = run(&["clear-keychain", "--yes"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "removed 9 credential profiles and 3 named secrets from the keychain\n"
+    );
+    assert!(current.0.contents().unwrap().is_empty());
+    for former in &formers {
+        assert!(former.0.contents().unwrap().is_empty());
+    }
+    assert_eq!(other.0.contents().unwrap().sorted(), contents().sorted());
+}
+
+/// Without `ENODIX_DATA_DIR` the binary finds the data as the app does,
+/// under the system's per-user folders (here a temporary folder given as
+/// them): under a former identifier (#185, each in turn) while the app has
+/// not moved it yet, under the current one once it has. Seen through the
+/// vault each holds: found, it is refused for want of a terminal; not
+/// found, the binary looks elsewhere.
+#[test]
+fn the_data_is_found_under_a_former_name_until_it_moves() {
+    use enodix_core::data_folders::{take_over, Former, NameFolders, Takeover, FORMER_IDENTIFIERS};
+
+    let setup = Setup::new();
+    let identifier = identifier();
+    for (index, name) in FORMER_IDENTIFIERS.iter().enumerate() {
+        let system = setup.data.parent().unwrap().join(format!("system-{index}"));
+        let (roaming, local) = (system.join("Roaming"), system.join("Local"));
+        // On one folder per name (Linux), the local folder is the settings
+        // one.
+        let local = if cfg!(windows) {
+            local
+        } else {
+            roaming.clone()
+        };
+        let formers: Vec<NameFolders> = FORMER_IDENTIFIERS
+            .iter()
+            .map(|former| NameFolders::named(&roaming, &local, former))
+            .collect();
+        let current = NameFolders::named(&roaming, &local, &identifier);
+        let run = || {
+            let mut command = Command::new(BINARY);
+            command
+                .args(["credentials", setup.ws(), "site/r1.yaml"])
+                .env_remove("ENODIX_DATA_DIR")
+                .env("ENODIX_KEYCHAIN_PREFIX", &setup.keychain_prefix)
+                .env("APPDATA", &roaming)
+                .env("LOCALAPPDATA", system.join("Local"))
+                .env("XDG_DATA_HOME", &roaming);
+            without_terminal(&mut command);
+            command.output().expect("the binary starts")
+        };
+        let former = &formers[index];
+        fs::create_dir_all(&former.settings).unwrap();
+        drop(
+            Vault::create_with(&vault_file(&former.settings), PASSWORD, cheap(), contents())
+                .unwrap(),
+        );
+        refused(&run(), "no terminal to ask for its master password on");
+
+        let taken = take_over(Takeover {
+            formers: formers
+                .iter()
+                .map(|folders| Former {
+                    folders: folders.clone(),
+                    keychain: None,
+                })
+                .collect(),
+            current: current.clone(),
+            keychain: None,
+            product: "enodix",
+            version: "test",
+            watch: &mut |_| {},
+        });
+        assert!(taken.moved, "{name}: {:?}", taken.notices);
+        drop(taken);
+        assert!(Vault::exists(&vault_file(&current.settings)), "{name}");
+        refused(&run(), "no terminal to ask for its master password on");
+
+        fs::remove_file(vault_file(&current.settings)).unwrap();
+        let output = run();
+        assert!(
+            !stderr(&output).contains("master password"),
+            "{name}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+/// The identifier is none of the former ones, and no name's entries can be
+/// taken for another's (`<name>.secret:` is the named secrets' prefix).
+#[test]
+fn the_identifier_is_none_of_the_former_ones() {
+    use enodix_core::data_folders::FORMER_IDENTIFIERS;
+
+    let identifier = identifier();
+    assert!(
+        !FORMER_IDENTIFIERS.contains(&identifier.as_str()),
+        "{identifier} is still among the former identifiers {FORMER_IDENTIFIERS:?}"
+    );
+    let names: Vec<&str> = std::iter::once(identifier.as_str())
+        .chain(FORMER_IDENTIFIERS.iter().copied())
+        .collect();
+    for name in &names {
+        for other in &names {
+            assert_ne!(
+                name.to_lowercase(),
+                format!("{other}.secret").to_lowercase(),
+                "{name}'s entries would be {other}'s named secrets"
+            );
+        }
+    }
+}
+
+/// The pages that say where the data is name the identifier the app has,
+/// and no page gives a data folder's path under any other name of the app
+/// than it and the one released before it (`dev.enodix.app`): a path still
+/// under a name only test builds had is a page not updated.
+#[test]
+fn the_docs_name_the_identifier() {
+    use enodix_core::data_folders::FORMER_IDENTIFIERS;
+
+    let identifier = identifier();
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+    for page in ["trust.md", "guide/install.md", "guide/linux.md"] {
+        let text = fs::read_to_string(docs.join(page)).unwrap();
+        assert!(
+            text.contains(&identifier),
+            "docs/{page} does not name the identifier `{identifier}`"
+        );
+    }
+    let allowed = [identifier.as_str(), FORMER_IDENTIFIERS[0]];
+    let mut wrong = Vec::new();
+    let mut pages = vec![docs];
+    while let Some(path) = pages.pop() {
+        if path.is_dir() {
+            pages.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            continue;
+        }
+        if path.extension().is_none_or(|extension| extension != "md") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        for parent in [r"%APPDATA%\", r"%LOCALAPPDATA%\", ".local/share/"] {
+            for (at, _) in text.match_indices(parent) {
+                let rest = &text[at + parent.len()..];
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                    .collect();
+                let name = name.trim_end_matches('.');
+                if name.starts_with("dev.enodix") && !allowed.contains(&name) {
+                    wrong.push(format!("{}: {parent}{name}", path.display()));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "paths under another name: {wrong:#?}");
+}
+
+/// The app's identifier, as the binary's build reads it.
+fn identifier() -> String {
+    let config: Value = serde_json::from_str(include_str!("../../../src-tauri/tauri.conf.json"))
+        .expect("tauri.conf.json is JSON");
+    config["identifier"].as_str().unwrap().to_owned()
+}

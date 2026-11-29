@@ -25,7 +25,7 @@ NoPython | TooOld`. `SetupOffer::find(candidates, data, wheel_folder,
 app_version)` (Python looked for first, then the wheel `enodix-<v>-py3-none-any.whl` must exist:
   `OfferError::NoWheel`; since #128 its second argument is the
   environment's folder itself, `DataFolders::python_environment`: on
-  Windows `%LOCALAPPDATA%\dev.enodix.app\python`, while `python.yaml`
+  Windows `%LOCALAPPDATA%\<identifier>\python`, while `python.yaml`
   stays in the settings folder; the move, and an environment left on
   another drive, in `release-linux.md` "The data folders"; `existing`) →
   `plan(&[Library])` (`Nornir` = `nornir>=3.3,<4`, `Netmiko`, `Scrapli`,
@@ -377,6 +377,6 @@ cancel|close]`, `[data-enrich-report=filled|unchanged|skipped|failed]
   Netmiko drivers either way; pre-flight (`job.rs`, Enrich) now records the
   device's own key place for a direct host ("Fill in from devices will
   refuse this host"). The Nornir plugin applies them to direct SSH hosts
-  too, sets `enodix.host_key_checked`, and warns naming the unchecked ones
-  (it does not refuse them: a decision left open). The cli tests give
+  too, sets `enodix.host_key_checked`, and since #92 gives an unchecked SSH host
+  no login (see `python-bridge.md`). The cli tests give
   `ENODIX_DATA_DIR` an empty folder (`run`, `run_with_data`).

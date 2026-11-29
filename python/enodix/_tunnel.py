@@ -319,8 +319,17 @@ def direct_host_keys(host: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
         folder: Path = _DIRECT["folder"]
         _DIRECT["count"] += 1
         known_hosts = folder / f"known_hosts_{_DIRECT['count']}"
-    name = address.lower()
-    lines = [f"{name} {key}\n" if port == 22 else f"[{name}]:{port} {key}\n" for key in keys]
+    # The address as written and in lower case (the app matches without
+    # regard to case, the libraries look it up as written), each as a bare
+    # name (scrapli looks up the bare address whatever the port) and, off
+    # port 22, as ``[name]:port`` (paramiko). One file per host, so a bare
+    # name says nothing about another port of another host.
+    lines = []
+    for name in dict.fromkeys([address, address.lower()]):
+        for key in keys:
+            lines.append(f"{name} {key}\n")
+            if port != 22:
+                lines.append(f"[{name}]:{port} {key}\n")
     known_hosts.write_text("".join(lines), encoding="utf-8")
     ssh_config_for(str(known_hosts)).write_text(
         f'Host *\n  UserKnownHostsFile "{known_hosts}"\n', encoding="utf-8"

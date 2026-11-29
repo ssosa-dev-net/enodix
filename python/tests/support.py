@@ -237,3 +237,9 @@ class BridgeTest(unittest.TestCase):
             "devices/_folder.yaml",
             f"credential_profile: lab\nplatform: cisco_ios\nport: {self.server.device_port}\n",
         )
+
+    def trust_device(self) -> None:
+        """As if the app had trusted the device server's key (the hosts of
+        ``devices/`` then get their login and have their key checked)."""
+        with open(self.workspace.data / "known_hosts", "a", encoding="utf-8") as known:
+            known.write(f"[127.0.0.1]:{self.server.device_port} {self.server.device_key}\n")

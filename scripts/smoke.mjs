@@ -1996,7 +1996,18 @@ async function captureFailure(folder) {
           text: shorten(element),
         }));
         const middle = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+        const tabs = [...document.querySelectorAll("[role=tab]")].map((tab) => ({
+          id: tab.dataset.tab,
+          name: tab.querySelector("[data-tab-name]")?.textContent?.trim() ?? shorten(tab),
+          state: tab.dataset.tabState ?? null,
+          selected: tab.getAttribute("aria-selected"),
+        }));
+        const statuses = [...document.querySelectorAll("[role=status], [role=alert]")].map(
+          (element) => ({ role: element.getAttribute("role"), text: shorten(element) }),
+        );
         return {
+          tabs,
+          statuses,
           label,
           title: document.title,
           size: [innerWidth, innerHeight],
@@ -3649,6 +3660,7 @@ async function main() {
     text,
     status,
     screen,
+    type,
     screenshot,
     step,
   });
@@ -5688,6 +5700,7 @@ async function snippets({
   text,
   status,
   screen,
+  type,
   screenshot,
   step,
 }) {
@@ -5947,6 +5960,12 @@ async function snippets({
   await until("the renamed snippet in the workspace", () =>
     fileText().startsWith("Smoke renamed:\n  group: Smoke\n"),
   );
+  // The panel lists the new name once the workspace's reload reached it,
+  // which is after the file was written (main failed here once: "is not
+  // on screen").
+  await until("the renamed snippet in the panel", () =>
+    exists('[data-snippet-delete="Smoke renamed"]'),
+  );
   await clickOn('[data-snippet-delete="Smoke renamed"]');
   await until("the delete confirmation", () =>
     evaluate(
@@ -5975,8 +5994,241 @@ async function snippets({
     async () => !(await exists("[data-snippet]")),
   );
   step("a snippet written on disk showed in the panel");
+  // Steps, on the session the parts above left open (its host file is
+  // still there, and the test server's shell).
+  await snippetSteps({ evaluate, text, screen, type, screenshot, step });
   rmSync(hostFile);
   await showSideView(evaluate, "hosts");
+}
+
+/**
+ * Snippet steps (#73): a snippet with steps, run on the open session of the
+ * test server's shell (prompt `test-ssh$`; `later <s> <text>` prompts at
+ * once and prints the text <s> seconds later, which keeps a step waiting):
+ * Run asks first with the core's preview, Cancel sends nothing, the run
+ * ends with its bar's final state; a snippet changed after the preview is
+ * refused and nothing is sent; Stop and typing in the terminal end a run,
+ * and the key typed is not sent. Each ending is also checked for the bar
+ * saying so and for no error shown beside it.
+ */
+async function snippetSteps({
+  evaluate,
+  text,
+  screen,
+  type,
+  screenshot,
+  step,
+}) {
+  const json = (value) => JSON.stringify(value);
+  const file = join(workspace, "_snippets.yaml");
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const clickOn = (selector) => mouseClick(evaluate, selector);
+  const snippet = (name) => `[data-snippet=${json(name)}]`;
+  const written = (name, steps) =>
+    writeFileSync(
+      file,
+      `${name}:\n  steps:\n${steps.map((line) => `    - ${line}`).join("\n")}\n`,
+    );
+  const rows = () =>
+    evaluate(
+      `[...document.querySelectorAll("[data-steps-preview] li")].map((li) => li.textContent.trim())`,
+    );
+  const noError = async (what) => {
+    if (await exists("[data-snippet-error]"))
+      fail(`${what}: an error is shown: ${await text("[data-snippet-error]")}`);
+  };
+  const ended = async (kind, name) => {
+    await until(`the bar of ${name} ending as ${kind}`, () =>
+      exists(`[data-steps-ended=${kind}]`),
+    );
+    return text("[data-steps-ended]");
+  };
+  const dismiss = async () => {
+    await clickOn("[data-steps-dismiss]");
+    await until(
+      "the bar dismissed",
+      async () => !(await exists("[data-steps-ended]")),
+    );
+  };
+  // Opens the Run question of a snippet, the session's pane under it.
+  const asked = async (name) => {
+    await showSideView(evaluate, "snippets");
+    await clickOn(snippet(name));
+    await until(`the question to run ${name}`, () =>
+      exists("[data-steps-confirm]"),
+    );
+  };
+
+  // The session's tab on screen: the editor tab of the part before is
+  // shown, and snippets go to the session shown (the picture of the first
+  // CI failure of this part showed "Open a session to send snippets to
+  // it").
+  const sessionTab = await evaluate(`(() => {
+    const tab = [...document.querySelectorAll("[role=tab]")].find(
+      (candidate) =>
+        candidate.querySelector("[data-tab-name]")?.textContent.trim() === "snip-r1",
+    );
+    return tab?.dataset.tab ?? null;
+  })()`);
+  if (sessionTab === null) fail("the session's tab (snip-r1) is not there");
+  await clickOn(`[data-tab-bar] [data-tab="${sessionTab}"]`);
+  await until("the session's tab shown", () =>
+    exists(`.slot[data-tab="${sessionTab}"][data-active]`),
+  );
+
+  // The preview, Cancel, then Run to the bar's end.
+  written("Smoke steps", [
+    '{send: "lines 3", wait: "line 3"}',
+    '{send: "size", wait: "x"}',
+  ]);
+  await showSideView(evaluate, "snippets");
+  await until("the stepped snippet in the panel", () =>
+    exists(`${snippet("Smoke steps")} [data-snippet-steps]`),
+  );
+  await asked("Smoke steps");
+  const count = await evaluate(
+    `document.querySelector("[data-steps-confirm]").dataset.stepsCount`,
+  );
+  const shown = await rows();
+  const expected = [
+    "1. Send “lines 3”, wait for “line 3” (up to 30 s)",
+    "2. Send “size”, wait for “x” (up to 30 s)",
+  ];
+  if (count !== "2" || json(shown) !== json(expected))
+    fail(`the steps' question shows ${count} steps: ${json(shown)}`);
+  if ((await screen()).includes("$ lines 3"))
+    fail("a step was sent before Run was clicked");
+  await clickOn("[data-steps=cancel]");
+  await until(
+    "the question closed by Cancel",
+    async () => !(await exists("[data-steps-confirm]")),
+  );
+  if (
+    (await screen()).includes("$ lines 3") ||
+    (await exists("[data-steps-run]")) ||
+    (await exists("[data-steps-ended]"))
+  )
+    fail("Cancel sent a step or started a run");
+  step("a snippet with steps showed its steps first; Cancel sent nothing");
+
+  await asked("Smoke steps");
+  await clickOn("[data-steps=run]");
+  const done = await ended("finished", "Smoke steps");
+  if (!done.includes("Done: every step ran."))
+    fail(`the finished bar says ${json(done)}`);
+  const shownScreen = await screen();
+  if (
+    !shownScreen.includes("line 3") ||
+    !/\d+x\d+/.test(shownScreen.split("$ size").at(-1) ?? "")
+  )
+    fail(
+      `the steps' output is not on screen: ${json(shownScreen.slice(-200))}`,
+    );
+  await noError("after a run that finished");
+  await screenshot("snippet-steps-done");
+  await dismiss();
+  step(
+    "Run sent each step after the device answered the one before; the bar said it was done, with no error beside it",
+  );
+
+  // Stop, and typing: the run ends, nothing more is sent, the key typed
+  // is not.
+  const longRun = (name, word) =>
+    written(name, [
+      `{send: "later 8 ${word}", wait: "${word}", timeout: 60}`,
+      '"term"',
+    ]);
+  longRun("Smoke stop", "stay-a");
+  await until("the snippet to stop in the panel", () =>
+    exists(snippet("Smoke stop")),
+  );
+  await asked("Smoke stop");
+  await clickOn("[data-steps=run]");
+  await until("the run's bar", () =>
+    exists('[data-steps-run="Smoke stop"][data-steps-step="1"]'),
+  );
+  await until("the first step sent", async () =>
+    (await screen()).includes("$ later 8 stay-a"),
+  );
+  await clickOn("[data-steps-stop]");
+  const stopped = await ended("calledOff", "Smoke stop");
+  if (!stopped.includes("Stopped by you"))
+    fail(`Stop ended it with ${json(stopped)}`);
+  if ((await screen()).includes("$ term")) fail("a step was sent after Stop");
+  await noError("after Stop");
+  await dismiss();
+  step("Stop ended a run at its step, and nothing more was sent");
+
+  longRun("Smoke typing", "stay-b");
+  await until("the snippet to interrupt in the panel", () =>
+    exists(snippet("Smoke typing")),
+  );
+  await asked("Smoke typing");
+  await clickOn("[data-steps=run]");
+  await until("the first step sent", async () =>
+    (await screen()).includes("$ later 8 stay-b"),
+  );
+  await type("x");
+  const typed = await ended("calledOff", "Smoke typing");
+  if (!typed.includes("as you typed in the session (that key was not sent)"))
+    fail(`typing ended it with ${json(typed)}`);
+  const afterTyping = await screen();
+  if (afterTyping.includes("$ x") || afterTyping.includes("$ term"))
+    fail(
+      `a key or a step was sent after typing: ${json(afterTyping.slice(-200))}`,
+    );
+  await noError("after typing");
+  await dismiss();
+  step(
+    "typing in the terminal ended a run; the key typed was not sent, nor any further step",
+  );
+
+  // The snippet changed after the preview: Run is refused, nothing sent.
+  written("Smoke steps", [
+    '{send: "lines 3", wait: "line 3"}',
+    '{send: "size", wait: "x"}',
+  ]);
+  await until("the stepped snippet back in the panel", () =>
+    exists(snippet("Smoke steps")),
+  );
+  await asked("Smoke steps");
+  written("Smoke steps", [
+    '{send: "lines 4", wait: "line 4"}',
+    '{send: "size", wait: "x"}',
+  ]);
+  await until("the changed first line in the panel", async () =>
+    (await text(`${snippet("Smoke steps")} [data-snippet-preview]`)).includes(
+      "lines 4",
+    ),
+  );
+  await clickOn("[data-steps=run]");
+  await until("the refusal shown beside the snippets", () =>
+    exists("[data-snippet-error]"),
+  );
+  const refusal = await text("[data-snippet-error]");
+  if (!refusal.includes("changed since you checked it"))
+    fail(`a changed snippet was refused with ${json(refusal)}`);
+  if (
+    (await screen()).includes("$ lines 4") ||
+    (await exists("[data-steps-run]")) ||
+    (await exists("[data-steps-ended]"))
+  )
+    fail("a step ran although the snippet had changed since the preview");
+  await clickOn("[data-snippet-error] button");
+  await until(
+    "the refusal dismissed",
+    async () => !(await exists("[data-snippet-error]")),
+  );
+  step(
+    "a snippet changed after its steps were shown was refused, shown beside the snippets, and nothing was sent",
+  );
+
+  rmSync(file);
+  await until(
+    "the stepped snippets gone from the panel",
+    async () => !(await exists("[data-snippet]")),
+  );
 }
 
 /**
@@ -15831,6 +16083,55 @@ async function tabsAndPanes({
   await screenshot("split-panes");
   step("the window split right and down, each pane showing its own session");
 
+  // The divider between panes (#103): keys, the mouse and a double click
+  // move it, and the panes follow. The top-right pane has a least width, so
+  // the split is not asked to be even: only that the panes change.
+  const divider = "[data-divider=right]";
+  const firstPaneWidth = () =>
+    evaluate(
+      `document.querySelector("${divider}").previousElementSibling.getBoundingClientRect().width`,
+    );
+  const dividerRatio = () =>
+    evaluate(
+      `Number(document.querySelector("${divider}").getAttribute("aria-valuenow"))`,
+    );
+  const keyDivider = (key) =>
+    evaluate(
+      `document.querySelector("${divider}").dispatchEvent(new KeyboardEvent("keydown", { key: ${json(key)}, bubbles: true }))`,
+    );
+  const evenWidth = await firstPaneWidth();
+  if ((await dividerRatio()) !== 50) fail("the split did not start even");
+  // One key at a time, each answered by the core before the next.
+  for (let i = 1; i <= 5; i += 1) {
+    await keyDivider("ArrowLeft");
+    await until(`key ${i} moved the divider to ${50 - 2 * i}%`, async () => {
+      return (await dividerRatio()) === 50 - 2 * i;
+    });
+  }
+  await until("the first pane got narrower", async () => {
+    return (await firstPaneWidth()) < evenWidth - 20;
+  });
+  const afterKeys = await firstPaneWidth();
+  await mouseClick(evaluate, divider, { double: true });
+  await until("a double click evened the panes", async () => {
+    return (
+      (await dividerRatio()) === 50 && (await firstPaneWidth()) > afterKeys + 20
+    );
+  });
+  // A drag with the mouse: the first pane follows the pointer, and the core
+  // keeps the ratio.
+  await drag(divider, divider, -120);
+  await until("the divider followed the mouse", async () => {
+    const width = await firstPaneWidth();
+    return width < evenWidth - 80 && (await dividerRatio()) < 45;
+  });
+  const dragged = await dividerRatio();
+  await mouseClick(evaluate, divider, { double: true });
+  await until("evened again", async () => (await dividerRatio()) === 50);
+  step(
+    `the divider between panes moved by the arrow keys and by the mouse (to ${dragged}%), and a double click evened the panes`,
+  );
+
   // The window's buttons (#80) end the top-right pane's bar, cover no tab,
   // and only the bars at the window's top drag it.
   const frame = await evaluate(`(() => {
@@ -16264,6 +16565,55 @@ async function multiSend({
   await until("that typing in the other member", () => ran(b, "multisend3"));
   step(
     "a disconnected member was marked and skipped, and received again after reconnecting",
+  );
+
+  // A member that reconnects while a line is being typed waits for the next
+  // line, and its header says so (#118): it never gets the tail of a
+  // command (`ip route` for `no ip route`).
+  await show(a);
+  await sessionAction(evaluate, "disconnect", slot(a));
+  await until(
+    "the member disconnected before the line",
+    async () => (await tabOf(a)).member === "not-receiving",
+  );
+  await show(b);
+  await type("multisend4");
+  await show(a);
+  await type("\r");
+  await until(
+    "the member reconnected in the middle of the line",
+    async () => (await tabOf(a)).member === "receiving",
+  );
+  await show(b);
+  await type("Z");
+  await show(a);
+  await until("the waiting-for-the-next-line note", () =>
+    exists(`${slot(a)} [data-waiting-for-line]`),
+  );
+  await screenshot("multi-send-waiting-for-line");
+  await show(b);
+  await type("\r");
+  await until("the line run in the member that began it", () =>
+    ran(b, "multisend4Z"),
+  );
+  await show(a);
+  await sleep(500);
+  if (await ran(a, "multisend4Z")) fail("the member got the tail of a line");
+  await until(
+    "the note gone once the line is over",
+    async () => !(await exists(`${slot(a)} [data-waiting-for-line]`)),
+  );
+  await until("the reconnected member's prompt", async () =>
+    /test-ssh\$ *$/.test((await screenOfTab(a)).trimEnd()),
+  );
+  await type("multisend5\r");
+  await until("the next line in the member that waited", () =>
+    ran(a, "multisend5"),
+  );
+  await show(b);
+  await until("the next line in the other member", () => ran(b, "multisend5"));
+  step(
+    "a member that reconnected mid-line said it waited for the next line, got none of the tail, and received the next line",
   );
 
   // A production session asks before it joins, with Cancel focused; so
@@ -17072,6 +17422,15 @@ async function sessionWindows({ evaluate, devtools, screenshot, step }) {
   await show(back.id);
   if (!(await ranAnywhere(evaluate, slot(back.id), "winmoved")))
     fail("Dock back lost the scrollback");
+  // The shortcut below moves the session only when the pane says it may
+  // (`moveRefusal`: not while it is connecting, a question is open, ...);
+  // a refused one gives no sign, which is how "the window session-2" once
+  // never came (#205, no picture). So wait for the state the app asks for.
+  await until(
+    "the docked session connected",
+    async () =>
+      (await tabs()).find((tab) => tab.id === back.id)?.state === "connected",
+  );
   step("Dock back returned it to a tab here, with its scrollback");
 
   // By the shortcut, while a listing arrives: unbroken in the window.
