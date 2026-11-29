@@ -504,3 +504,34 @@ async fn sftp_takes_every_path_scp_refuses() {
     }
     assert_eq!(server.exec_commands(), Vec::<Vec<u8>>::new());
 }
+
+#[test]
+fn every_character_the_shared_invisible_list_names_is_refused() {
+    // The characters #196's follow-up adds to `platform::invisible`, and
+    // whatever else that list holds: SCP refuses every character outside
+    // ASCII, so each of them, now and later, is refused here too.
+    let newer = [
+        '\u{034F}',
+        '\u{115F}',
+        '\u{3164}',
+        '\u{FFA0}',
+        '\u{2800}',
+        '\u{FE0F}',
+        '\u{E0100}',
+    ];
+    let shared = (0..=0x10FFFF_u32)
+        .filter_map(char::from_u32)
+        .filter(|&c| enodix_core::platform::invisible(c));
+    for character in newer.into_iter().chain(shared) {
+        let path = format!("flash:a{character}b");
+        assert_eq!(
+            scp_path(&path),
+            Err(UnsafePath::Character {
+                character,
+                position: 8
+            }),
+            "U+{:04X}",
+            character as u32
+        );
+    }
+}
