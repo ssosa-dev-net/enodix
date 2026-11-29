@@ -138,6 +138,21 @@ What happens at connect depends on the host:
 - **A login with questions** (a one-time code, a push approval) shows each
   question as a card at the bottom of the terminal. Answers that should not
   show are hidden as you type.
+- **A refused password.** If the device refuses the password but also
+  offers keyboard-interactive login (a RADIUS or PAM server that sends a
+  challenge, or a password that has expired), the app tries that once. The
+  stored password answers a single hidden password question; anything else,
+  such as a code or a new password, is asked in the pane. If that login
+  asks only for the password again and refuses it, the connection fails as
+  a wrong password, without a card.
+
+  How many attempts a connection makes, for an account that locks after
+  failures: at most one try of the password method and one
+  keyboard-interactive login, never more. With a wrong stored password the
+  device sees it twice: once by each method, so two failures on its count.
+  A device that offers only one of the two sees it once. (OpenSSH servers also count
+  the first request, which only asks which methods the device takes, toward
+  their `MaxAuthTries`.)
 - **A password after a key.** A server that wants both (OpenSSH's
   `AuthenticationMethods publickey,password`) accepts the profile's key or
   agent key first; the pane then asks for the password the same way.

@@ -14,8 +14,10 @@ use russh::MethodKind;
 use support::agent::TestAgent;
 use support::{
     next_prompt, next_state, output_ending_with, rsa_client_key, TestSshServer, CERT_USERNAME,
-    CODE_INSTRUCTIONS, CODE_NAME, CODE_QUESTION, KEY_THEN_PASSWORD_USERNAME, ONE_TIME_CODE,
-    OTP_USERNAME, PASSWORD, PASSWORD_QUESTION, PROMPT, USERNAME,
+    CODE_INSTRUCTIONS, CODE_NAME, CODE_QUESTION, EXPIRED_INSTRUCTIONS, EXPIRED_NAME,
+    EXPIRED_USERNAME, INTERACTIVE_ONLY_USERNAME, KEY_THEN_PASSWORD_USERNAME, NEW_PASSWORD,
+    NEW_PASSWORD_QUESTION, ONE_TIME_CODE, OTP_USERNAME, PASSWORD, PASSWORD_QUESTION, PROMPT,
+    USERNAME,
 };
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
@@ -187,6 +189,9 @@ async fn a_refused_agent_is_reported_even_where_the_server_could_ask_questions()
 
 #[tokio::test]
 async fn a_wrong_password_fails_without_turning_into_a_question() {
+    // Keyboard-interactive is tried after the refusal, but its only
+    // question is the password again: the stored one answers it, the user
+    // is asked nothing, and each method is tried once.
     let server = TestSshServer::start().await;
 
     let state =
@@ -196,6 +201,87 @@ async fn a_wrong_password_fails_without_turning_into_a_question() {
         state,
         SessionState::Closed(CloseReason::Failed(OpenError::AuthenticationFailed))
     );
+    assert_eq!(server.quirks().password_attempts(), 1);
+    assert!(server.quirks().interactive_attempts() <= 1);
+}
+
+#[tokio::test]
+async fn a_refused_password_goes_on_to_keyboard_interactive() {
+    // The password method always refuses this user; keyboard-interactive
+    // asks for the password, which the stored one answers, and then a
+    // code, which only the user can give.
+    let server = TestSshServer::start().await;
+    let manager = support::manager();
+    let (id, mut events) = open(
+        &manager,
+        &server,
+        INTERACTIVE_ONLY_USERNAME,
+        SshAuth::Password(PASSWORD.into()),
+    );
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+
+    assert_eq!(next_prompt(&mut events).await, code_prompt());
+    manager.answer(id, vec![ONE_TIME_CODE.into()]).unwrap();
+
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    output_ending_with(&mut events, PROMPT).await;
+    assert_eq!(server.quirks().password_attempts(), 1);
+    assert_eq!(server.quirks().interactive_attempts(), 1);
+}
+
+#[tokio::test]
+async fn a_wrong_password_is_tried_once_by_each_method() {
+    // Refused by both: one attempt each, never a second password one, and
+    // no question for the user, since only the password was asked.
+    let server = TestSshServer::start().await;
+
+    let state = state_after_connecting(
+        &server,
+        INTERACTIVE_ONLY_USERNAME,
+        SshAuth::Password("wrong".into()),
+    )
+    .await;
+
+    assert_eq!(
+        state,
+        SessionState::Closed(CloseReason::Failed(OpenError::AuthenticationFailed))
+    );
+    assert_eq!(server.quirks().password_attempts(), 1);
+    assert_eq!(server.quirks().interactive_attempts(), 1);
+}
+
+#[tokio::test]
+async fn an_expired_password_is_shown_as_that_and_a_new_one_answers() {
+    // The password method refuses an expired password; over
+    // keyboard-interactive the server says so and asks for a new one,
+    // which the stored password cannot answer: the user is asked.
+    let server = TestSshServer::start().await;
+    let manager = support::manager();
+    let (id, mut events) = open(
+        &manager,
+        &server,
+        EXPIRED_USERNAME,
+        SshAuth::Password(PASSWORD.into()),
+    );
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+
+    assert_eq!(
+        next_prompt(&mut events).await,
+        LoginPrompt {
+            name: EXPIRED_NAME.into(),
+            instructions: EXPIRED_INSTRUCTIONS.into(),
+            questions: vec![LoginQuestion {
+                text: NEW_PASSWORD_QUESTION.into(),
+                echo: false,
+            }],
+        }
+    );
+    manager.answer(id, vec![NEW_PASSWORD.into()]).unwrap();
+
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    output_ending_with(&mut events, PROMPT).await;
+    assert_eq!(server.quirks().password_attempts(), 1);
+    assert_eq!(server.quirks().interactive_attempts(), 1);
 }
 
 #[tokio::test]

@@ -890,12 +890,15 @@ fn certificate_beside(key_file: &std::path::Path, key: &PrivateKey) -> Option<Ce
 
 /// Logs in with `login`, then with keyboard-interactive if the server offers
 /// it and asks for more (a one-time code after the password), takes no
-/// password method (devices that ask for the password that way), or
-/// refused the private key (as OpenSSH's client does). A refused password
-/// or agent is reported as such instead: the user retries knowing why.
+/// password method (devices that ask for the password that way), refused
+/// the password (an authentication server that answers only over
+/// keyboard-interactive: a challenge, an expired password) or refused the
+/// private key (as OpenSSH's client does). Each method is tried once. A
+/// refused agent is reported as such instead: the user retries knowing why.
 /// Keyboard-interactive questions go to the user through `prompter`,
-/// except a lone password question when the password method was not
-/// offered: that one gets the target's password.
+/// except one lone hidden password question, which gets the target's
+/// password; a round of keyboard-interactive that asked the user nothing
+/// leaves the first refusal as the news.
 async fn authenticate(
     connection: &mut Handle<Client>,
     username: &str,
@@ -930,11 +933,19 @@ async fn authenticate(
     let mut agent_error = None;
     // Whether a refusal leads on to keyboard-interactive.
     let mut ask_after_refusal = false;
+    // Whether the password method was tried.
+    let mut password_tried = false;
     let result = match login {
-        Login::Password(password) if offered.contains(&MethodKind::Password) => connection
-            .authenticate_password(username, password)
-            .await
-            .map_err(protocol)?,
+        Login::Password(password) if offered.contains(&MethodKind::Password) => {
+            // Refused, keyboard-interactive may still take it (#123).
+            password_for_prompt = Some(password);
+            ask_after_refusal = true;
+            password_tried = true;
+            connection
+                .authenticate_password(username, password)
+                .await
+                .map_err(protocol)?
+        }
         Login::Password(password) => {
             password_for_prompt = Some(password);
             ask_after_refusal = true;
@@ -999,7 +1010,20 @@ async fn authenticate(
     if (partial_success || ask_after_refusal)
         && remaining.contains(&MethodKind::KeyboardInteractive)
     {
-        match keyboard_interactive(connection, username, password_for_prompt, prompter).await? {
+        // An accepted password is not offered again: a password question
+        // after it is a second factor's, for the user.
+        let password_for_prompt = password_for_prompt.filter(|_| !partial_success);
+        let interactive =
+            keyboard_interactive(connection, username, password_for_prompt, prompter).await;
+        let interactive = match interactive {
+            // A device that allows few attempts hangs up on the second
+            // method: the refused password is still the news.
+            Err(_) if password_tried && !partial_success && connection.is_closed() => {
+                return Err(OpenError::AuthenticationFailed)
+            }
+            interactive => interactive?,
+        };
+        match interactive {
             Interactive::LoggedIn => return Ok(()),
             Interactive::Refused { asked_user: true } => {
                 return Err(OpenError::AuthenticationFailed)
