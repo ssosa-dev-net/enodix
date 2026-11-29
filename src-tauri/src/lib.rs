@@ -3038,6 +3038,13 @@ enum LayoutEdit {
     ClosePane {
         pane: PaneId,
     },
+    /// Moves the divider on the `direction` edge of the pane's branch (#103);
+    /// no `ratio` evens the two parts beside it.
+    SetDivider {
+        pane: PaneId,
+        direction: Split,
+        ratio: Option<f64>,
+    },
     /// `confirmed`: the user answered the join question (#123); a
     /// production session joins only then.
     JoinGroup {
@@ -3189,6 +3196,11 @@ fn apply_layout_edit(
         }
         LayoutEdit::Split { pane, direction } => Some(layout.split(pane, direction)?.0),
         LayoutEdit::ClosePane { pane } => layout.close_pane(pane).map(|()| None)?,
+        LayoutEdit::SetDivider {
+            pane,
+            direction,
+            ratio,
+        } => layout.set_divider(pane, direction, ratio).map(|_| None)?,
         LayoutEdit::JoinGroup { .. }
         | LayoutEdit::JoinPane { .. }
         | LayoutEdit::LeaveGroup { .. }

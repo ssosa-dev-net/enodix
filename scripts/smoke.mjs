@@ -16066,6 +16066,55 @@ async function tabsAndPanes({
   await screenshot("split-panes");
   step("the window split right and down, each pane showing its own session");
 
+  // The divider between panes (#103): keys, the mouse and a double click
+  // move it, and the panes follow. The top-right pane has a least width, so
+  // the split is not asked to be even: only that the panes change.
+  const divider = "[data-divider=right]";
+  const firstPaneWidth = () =>
+    evaluate(
+      `document.querySelector("${divider}").previousElementSibling.getBoundingClientRect().width`,
+    );
+  const dividerRatio = () =>
+    evaluate(
+      `Number(document.querySelector("${divider}").getAttribute("aria-valuenow"))`,
+    );
+  const keyDivider = (key) =>
+    evaluate(
+      `document.querySelector("${divider}").dispatchEvent(new KeyboardEvent("keydown", { key: ${json(key)}, bubbles: true }))`,
+    );
+  const evenWidth = await firstPaneWidth();
+  if ((await dividerRatio()) !== 50) fail("the split did not start even");
+  // One key at a time, each answered by the core before the next.
+  for (let i = 1; i <= 5; i += 1) {
+    await keyDivider("ArrowLeft");
+    await until(`key ${i} moved the divider to ${50 - 2 * i}%`, async () => {
+      return (await dividerRatio()) === 50 - 2 * i;
+    });
+  }
+  await until("the first pane got narrower", async () => {
+    return (await firstPaneWidth()) < evenWidth - 20;
+  });
+  const afterKeys = await firstPaneWidth();
+  await mouseClick(evaluate, divider, { double: true });
+  await until("a double click evened the panes", async () => {
+    return (
+      (await dividerRatio()) === 50 && (await firstPaneWidth()) > afterKeys + 20
+    );
+  });
+  // A drag with the mouse: the first pane follows the pointer, and the core
+  // keeps the ratio.
+  await drag(divider, divider, -120);
+  await until("the divider followed the mouse", async () => {
+    const width = await firstPaneWidth();
+    return width < evenWidth - 80 && (await dividerRatio()) < 45;
+  });
+  const dragged = await dividerRatio();
+  await mouseClick(evaluate, divider, { double: true });
+  await until("evened again", async () => (await dividerRatio()) === 50);
+  step(
+    `the divider between panes moved by the arrow keys and by the mouse (to ${dragged}%), and a double click evened the panes`,
+  );
+
   // The window's buttons (#80) end the top-right pane's bar, cover no tab,
   // and only the bars at the window's top drag it.
   const frame = await evaluate(`(() => {

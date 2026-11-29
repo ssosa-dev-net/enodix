@@ -759,6 +759,12 @@
     refocus: () => requestKeys(),
     split: (pane, direction) => void edit({ kind: "split", pane, direction }),
     closePane: (pane) => void edit({ kind: "closePane", pane }),
+    divider: (pane, direction, ratio) =>
+      void edit(
+        { kind: "setDivider", pane, direction, ratio },
+        undefined,
+        false,
+      ),
     joinPane,
     menu: (tab, x, y) => {
       const actions = sessions[tab] ? (terminals[tab]?.actions() ?? []) : [];
