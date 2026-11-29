@@ -80,7 +80,8 @@ it, and the terminals in tabs and split panes.
   connect (SSH, serial or a local shell on your own computer; so the **+**
   button of a pane reaches a local shell too). In a narrow pane at the window's top-right, the pane's
   buttons (new connection, multi-send, split right and down, close pane)
-  fold into a "…" button that lists them.
+  fold into a "…" button that lists them. The divider between two panes
+  drags, moves with the arrow keys, and a double click evens the two.
 - **View tabs**: job (pre-flight, running, result), past run, config
   history (one per host), Preferences, CSV import, Nornir import, SSH config import, platform
   definitions, highlight rules, fill-in review, Python setup and Files
