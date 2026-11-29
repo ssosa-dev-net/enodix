@@ -121,6 +121,11 @@ pub struct PastePlan {
     /// order they appear. When there are any the paste is refused whole
     /// (they would go out as `?`), whatever the user answers.
     pub unencodable: String,
+    /// The same characters as the user can read them: a letter, a digit or
+    /// a currency sign with its code (`€ (U+20AC)`), anything else by its
+    /// code alone (`U+200B`), so an invisible, right-to-left or control
+    /// character is named, never drawn or written to a terminal.
+    pub unencodable_shown: String,
 }
 
 impl PastePlan {
@@ -148,7 +153,9 @@ pub fn plan_paste(text: &str, safety: &PasteSafety, rules: PasteRules) -> PasteP
         controls,
         marker_removed,
         unencodable: safety.encoding.unencodable(&clean),
+        unencodable_shown: String::new(),
     };
+    plan.unencodable_shown = shown_characters(&plan.unencodable);
     let line_break = plan.has_line_break();
     plan.confirm = controls
         || (line_break && (safety.always_confirms() || rules.confirm_line_break))
@@ -203,6 +210,23 @@ fn without_paste_end(text: &str) -> (String, bool) {
         }
         removed = true;
     }
+}
+
+/// `characters` named for a message: each as `c (U+XXXX)` when it is a
+/// letter, a digit or a currency sign, else as `U+XXXX` alone, separated by
+/// spaces.
+fn shown_characters(characters: &str) -> String {
+    characters
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || ('\u{20a0}'..='\u{20cf}').contains(&c) {
+                format!("{c} (U+{:04X})", c as u32)
+            } else {
+                format!("U+{:04X}", c as u32)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `text` for the question: each control character as `^` and the

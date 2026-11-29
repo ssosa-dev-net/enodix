@@ -231,7 +231,7 @@ export class GroupPaste {
     for (const [index, member] of members.entries()) {
       const lacking = plan.members[index].unencodable;
       if (lacking !== "") {
-        throw `${member.name}'s encoding cannot hold ${[...lacking].join(" ")}, so nothing was pasted`;
+        throw `${member.name}'s encoding cannot hold ${plan.members[index].unencodableShown}, so nothing was pasted`;
       }
     }
     if (plan.confirm) {

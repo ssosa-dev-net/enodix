@@ -597,6 +597,7 @@ describe("the card shows what is sent", () => {
     controls,
     markerRemoved: true,
     unencodable: "",
+    unencodableShown: "",
   });
 
   for (const { name, start } of CLIPBOARD_PASTES) {
@@ -843,8 +844,30 @@ describe("terminal input faults", () => {
     expect(question()).toBeNull();
     const shown = screen(tab);
     expect(shown).toContain("Paste not sent");
-    expect(shown).toContain("€ 日");
+    expect(shown).toContain("€ (U+20AC) 日 (U+65E5)");
     expect(shown).not.toContain("é");
+  });
+
+  test("the refused characters are named by code, and the note starts a line", async () => {
+    const CP437: PasteSafety = { ...LATIN1, encoding: "cp437" };
+    const tab = await openTab({ safety: CP437 });
+    await tab.connect();
+    await tab.output("router# ");
+    // A zero-width space, a right-to-left override and a C1 control that
+    // xterm.js would take as OSC: none may be drawn or written.
+    clipboard = "x​‮\u009dy\n";
+    tab.press({ key: "v", code: "KeyV", ctrlKey: true });
+    await settle();
+    expect(pasted()).toEqual([]);
+    const text = screen(tab);
+    const note = text.split("\n").find((line) => line.includes("Paste not"));
+    // On a line of its own, from the left edge (the screen is 80 columns,
+    // so the end of the note wraps).
+    expect(note).toMatch(
+      /^Paste not sent: the host's encoding cannot hold U\+200B U\+202E U\+009D;/,
+    );
+    expect(text).toContain("router#");
+    expect(text).not.toMatch(/[​‮\u009d]/);
   });
 
   test("a paste the encoding can hold is sent as before", async () => {

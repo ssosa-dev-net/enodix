@@ -39,6 +39,7 @@ const CASES: &[(&str, Option<Environment>, Encoding)] = &[
         Encoding::Utf8,
     ),
     ("show run\n", None, Encoding::Iso8859_1),
+    ("x\u{200b}\u{202e}\u{9d}y\n", None, Encoding::Cp437),
     (
         "description caf\u{e9} \u{20ac} \u{65e5}\n",
         None,

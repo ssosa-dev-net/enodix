@@ -54,6 +54,7 @@ beforeEach(() => {
         controls: false,
         markerRemoved: false,
         unencodable: "",
+        unencodableShown: "",
       })),
       confirm: true,
       environment: "production",
@@ -215,6 +216,7 @@ describe("a group paste", () => {
         controls: false,
         markerRemoved: false,
         unencodable: "",
+        unencodableShown: "",
       })),
       confirm: true,
       environment: "production",
@@ -252,6 +254,7 @@ describe("a group paste", () => {
           controls: true,
           markerRemoved: false,
           unencodable: "",
+          unencodableShown: "",
         })),
         confirm: true,
         environment: "production",
@@ -281,7 +284,8 @@ describe("a group paste", () => {
           shown: text,
           controls: false,
           markerRemoved: false,
-          unencodable: index === 1 ? "\u20ac\u65e5" : "",
+          unencodable: index === 1 ? "200b" : "",
+          unencodableShown: index === 1 ? "U+200B" : "",
         })),
         confirm: false,
         environment: null,
@@ -294,7 +298,8 @@ describe("a group paste", () => {
     expect(shell.called("group_paste_send")).toEqual([]);
     expect(failures).toHaveLength(1);
     expect(String(failures[0])).toContain("core-1");
-    expect(String(failures[0])).toContain("€ 日");
+    expect(String(failures[0])).toContain("U+200B");
+    expect(String(failures[0])).not.toContain("​");
   });
 
   test("pastes go one at a time, in order", async () => {

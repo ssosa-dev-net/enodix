@@ -603,3 +603,32 @@ encoding: iso-8859-1
     );
     assert_eq!(safety[&HostId::new("new.yaml")].encoding, Encoding::Utf8);
 }
+
+#[test]
+fn the_refused_characters_are_named_by_code_never_drawn() {
+    use enodix_core::workspace::Encoding;
+    let safety = PasteSafety {
+        encoding: Encoding::Cp437,
+        ..PasteSafety::default()
+    };
+    // A zero-width space, a right-to-left override and a C1 control (OSC to
+    // a terminal) are outside the encoding, and each of them is invisible
+    // or would act on a terminal that showed it.
+    let plan = plan_paste(
+        "a\u{200b}\u{202e}\u{9d}\u{65e5}b\n",
+        &safety,
+        PasteRules::OFF,
+    );
+    assert_eq!(plan.unencodable, "\u{200b}\u{202e}\u{9d}\u{65e5}");
+    assert_eq!(
+        plan.unencodable_shown,
+        "U+200B U+202E U+009D \u{65e5} (U+65E5)"
+    );
+    assert!(!plan
+        .unencodable_shown
+        .chars()
+        .any(|c| matches!(c, '\u{200b}' | '\u{202e}' | '\u{9d}')));
+    // Nothing to name, nothing said.
+    let plan = plan_paste("show run\n", &safety, PasteRules::OFF);
+    assert_eq!(plan.unencodable_shown, "");
+}

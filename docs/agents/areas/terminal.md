@@ -717,7 +717,12 @@ plan asks), environment (strictest: production > staging > lab) }`;
   `Terminal` options (an Alt+click sent arrow keys to the device).
   `PasteSafety.encoding` is the host's `encoding` setting, and
   `PastePlan.unencodable` the characters (each once) it cannot hold
-  (`Encoding::unencodable`, what `encode` would send as `?`, the help key):
+  (`Encoding::unencodable`, what `encode` would send as `?`, the help key),
+  `unencodableShown` the same by code (`U+200B`, `日 (U+65E5)`): never
+  drawn, as an invisible or bidi character is outside every single-byte
+  encoding. A snippet's steps do not go through it (#224); typed input is
+  not checked (the guide says so). The note starts with CR LF, like the
+  other terminal notes.
   `sendPaste` writes "Paste not sent: ..." on the terminal and sends
   nothing, and a group paste throws the same to the window's `failed`
   (no member gets anything). A paste dropped because the session closed

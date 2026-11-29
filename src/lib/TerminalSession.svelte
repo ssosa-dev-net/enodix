@@ -1147,9 +1147,7 @@
      * goes nowhere without a word looks as if it worked. */
     const dropped = (why: string) => {
       if (!disposed)
-        terminal.write(`
-[2mPaste not sent: ${why}[0m
-`);
+        terminal.write(`\r\n\x1b[2mPaste not sent: ${why}\x1b[0m\r\n`);
     };
     const closed = "the session is closed (Enter opens it again).";
     const sendPaste = async (text: string) => {
@@ -1163,7 +1161,7 @@
       // the help key on most network command lines.
       if (plan.unencodable !== "") {
         return dropped(
-          `the host's encoding cannot hold ${[...plan.unencodable].join(" ")}; each would be sent as ? (the help key).`,
+          `the host's encoding cannot hold ${plan.unencodableShown}; each would be sent as ? (the help key).`,
         );
       }
       if (plan.confirm) {
