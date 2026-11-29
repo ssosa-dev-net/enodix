@@ -290,29 +290,45 @@ cancel]`; hiding or closing its tab drops it, and shortcuts stay on
   imported hosts are not marked). `PasteConfirm` shows
   `[data-paste-controls]` when `controls`. Since #116 the core enforces
   it (`src/paste/gate.rs`): shell `paste_plan { id, text }` (the window's
-  `safety` is sent but not read) plans with
-  `SessionRecords::paste_safety(id, workspace)` through
-  `PasteGate::plan` → `GatedPastePlan` (the plan + `token`, 64 hex);
-  `paste_plan_group { revision, members: [{ session, text }] }` →
-  `GatedGroupPastePlan` (one token for every member, the group's
-  `revision` kept); `paste_approve { token }` after the user's yes (a plan
-  that does not ask is approved at once), `paste_forget { token }` on
-  Cancel; `group_paste_send` carries the token to each member's window
-  (`GroupPasteLines.token`). `session_input { .., token }`: origin
-  `pasted` / `group-paste` goes out only if `PasteGate::pasted(token,
-  session, data, group revision now)` takes it: the token known
-  (`PASTE_TOKEN_LIFETIME` 30 min; spent once every line went out),
-  approved, for that session, the same kind (alone or group), the group
-  revision unchanged, and `data` the session's next planned line as
-  xterm.js pastes it (`sent_as_pasted`: `\r\n` and `\n` as `\r`, bare or
-  inside `ESC[200~` … `ESC[201~`); else nothing of it is sent
-  (`PasteRefused`, logged). Every other origin, and `session_write`,
-  must pass `is_typing` (#187): a line break only alone (`\r`, `\n`,
-  `\r\n`) or after Escape; several lines marked typed are refused. Tests:
-  `tests/paste_gate.rs`, `src-tauri/src/tests/paste.rs` (no token, a
-  made-up one, a spent one; production asks whatever the window claims;
-  Cancel; typed, reply and `session_write` lines). The shell harness's
-  `type_text` now sends a key at a time. Interface: `pasteText` in `TerminalSession`
+  `safety` is sent but not read) plans with a `SessionNow { safety:
+SessionRecords::paste_safety(id, workspace), connection:
+SessionManager::connection(id) }` (a number each open and reconnect
+  gets) through `PasteGate::plan` → `GatedPastePlan` (the plan + `token`,
+  64 hex); `paste_plan_group { tab, members: [{ session, text }] }` plans
+  for the group's members and revision as the core has them
+  (`Windows::group_paste_members` for the calling window's tab), each
+  with the text the window gives it; a member it gives none gets nothing
+  but still counts for the question (with the others' text) →
+  `GatedGroupPastePlan`; `paste_approve { token }` after the user's yes
+  (a plan that does not ask is approved at once; `false` for a token the
+  core no longer has: the terminal says it was not sent),
+  `paste_forget { token }` on Cancel; `group_paste_send` carries the
+  token to each member's window (`GroupPasteLines.token`).
+  `session_input { .., token }`: origin `pasted` / `group-paste` goes out
+  only if `PasteGate::pasted(token, session, data, group revision now,
+  SessionNow now)` takes it: the token known (`PASTE_TOKEN_LIFETIME` 30
+  min; spent once every line went out), approved, for that session, the
+  same kind (alone or group), the group revision unchanged, the session's
+  safety and connection what they were at the plan (else
+  `SessionChanged` and the token is gone), and `data` the session's next
+  planned line as xterm.js pastes it (`sent_as_pasted`: `\r\n` and `\n` as
+  `\r`, bare or inside `ESC[200~` … `ESC[201~`); else nothing of it is
+  sent, and the shell emits `paste-refused { id, reason }`, which the
+  session's terminal shows as a dim "not sent" line. Every other origin,
+  and `session_write`, must pass `is_typing` (#187): at most
+  `MAX_TYPED_BYTES` (1024), and a line break (CR, LF, keypad Enter
+  `ESC O M`, NEL `U+0085`) only alone or after Escape. Known limit, what
+  typing is assumed to be: the core cannot tell typing from a paste a
+  window types a line and Enter at a time, and the yes is the window's
+  `paste_approve`, so the gate holds against a faulty window, not a
+  compromised one (`docs/trust.md`). Tests: `tests/paste_gate.rs` (with
+  the review's attacks: replay, threads, other text, a host turned
+  production, a reconnect, a member left out), `src-tauri/src/tests/
+paste.rs` (no token, a made-up one, a spent one; production asks
+  whatever the window claims; Cancel; a host turned production; a
+  reconnect; another session's token; typed, mouse, long typed, reply and
+  `session_write` lines). The shell harness's `type_text` sends a key at
+  a time. Interface: `pasteText` in `TerminalSession`
   queues pastes, plans, shows `PasteConfirm.svelte`
   (`[data-paste-confirm=production|staging|lab|none]`, `[data-paste-lines=n]`,
   `[data-paste-text]`, `[data-paste=cancel|send]`; Cancel focused on
@@ -450,9 +466,14 @@ cancel]`; hiding or closing its tab drops it, and shortcuts stay on
   (`insertText` from an input method, dictation, clipboard history, a
   typing tool) that holds a line break is taken by `TerminalSession`'s
   capturing `oninput` and goes to `pasteText` instead (#187); without a
-  line break it types as before. Which platform features take that route
-  with several lines was not tried (#187 asked for it); the core refuses
-  several lines marked typed whatever the route.
+  line break it types as before. Any typed input that is not
+  `isTyping` (`terminalInput.ts`, the core's rule mirrored: an IME commit of
+  several lines through `compositionend`, a commit longer than
+  `MAX_TYPED_BYTES`) also goes to `pasteText` from the input callback. The
+  routes were simulated in the interface tests (`insertText`, composition
+  events), not tried with the platform's features: which of Win+V, Win+H,
+  the emoji panel, IMEs, IBus and Fcitx deliver several lines this way is
+  #218.
   If the internal hook is missing (xterm upgrade), `terminalInput` throws
   (since #71; before, all but our pastes were `reply`, so typing never
   reached the group nor stopped steps, with only a warning logged): the

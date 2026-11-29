@@ -227,12 +227,11 @@ export class GroupPaste {
     const members = receiving.filter((member) => textOf(member) !== undefined);
     if (members.length === 0) return;
     const plan = await planGroupPaste(
+      from,
       members.map((member) => ({
         session: member.session,
         text: textOf(member) ?? "",
-        safety: member.safety,
       })),
-      revision,
     );
     if (plan.confirm) {
       // The text pasted in; a member filled differently shows its own.
@@ -273,7 +272,8 @@ export class GroupPaste {
         void forgetPaste(plan.token);
         return;
       }
-      await approvePaste(plan.token);
+      if (!(await approvePaste(plan.token)))
+        throw "the paste was not sent: it waited too long; paste again";
     }
     // To the members as they are now: refused whole (nothing sent, the
     // reason said) if the group changed since they were read.

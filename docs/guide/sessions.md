@@ -299,9 +299,14 @@ same way, so they get the same question (see [Snippets](snippets.md)).
 
 Text of more than one line that the system enters for you (an input method,
 dictation, clipboard history, a tool that types) is a paste too, with the
-same question. The app checks every pasted line against what it planned and
-you said yes to, whatever the window sends: a line it did not plan, or one
-sent before your yes, never reaches the device.
+same question. Behind the window, the app's core checks every pasted line
+against the paste it planned and that you said yes to: a pasted line it did
+not plan, one sent before your yes, one for another session, or one after
+the session reconnected or its host was marked production, never reaches
+the device, and the terminal says it was not sent. This guards against a
+fault in the window. It is not a guard against a program that has taken
+over the window: the window is what shows the question and passes on your
+yes, and a paste typed into it a line at a time looks like typing.
 
 ## Session logs
 

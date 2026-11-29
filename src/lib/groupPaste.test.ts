@@ -35,6 +35,8 @@ let revision: number;
 
 beforeEach(() => {
   shell = fakeShell();
+  // The core takes the yes for a plan it still has (#116).
+  shell.answer("paste_approve", () => true);
   revision = 4;
   shell.answer("group_members", () => ({ revision, members: MEMBERS }));
   // As the core plans it: a line per line, asked first (a production
@@ -56,7 +58,8 @@ beforeEach(() => {
       })),
       confirm: true,
       environment: "production",
-      token: `token-${args.revision}`,
+      // The core plans at the group's revision as it has it.
+      token: `token-${revision}`,
     };
   });
   shell.answer("group_paste_check", (args) => {
@@ -137,10 +140,10 @@ describe("a group paste", () => {
         token: "token-4",
       },
     ]);
-    // Planned for the members' sessions at the revision read; the yes
+    // Planned for the members' sessions in the tab pasted in; the yes
     // approves the plan's token before anything is sent (#116).
     expect(shell.called("paste_plan_group")[0].args).toEqual({
-      revision: 4,
+      tab: 1,
       members: [
         { session: 11, text: "conf t\nend\n" },
         { session: 12, text: "conf t\nend\n" },

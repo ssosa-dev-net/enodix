@@ -6,7 +6,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { webglRenderer } from "./renderer";
   import ForwardsMarker from "./ForwardsMarker.svelte";
-  import { terminalInput, type TerminalInput } from "./terminalInput";
+  import { isTyping, terminalInput, type TerminalInput } from "./terminalInput";
   import { unserializedModes } from "./handover";
   import { giveKeys } from "./keys";
   import { typedLetter } from "./keyBindings";
@@ -43,6 +43,7 @@
     ENVIRONMENT_NAMES,
     approvePaste,
     forgetPaste,
+    onInputRefused,
     planPaste,
     type PastePlan,
   } from "./paste";
@@ -1168,7 +1169,13 @@
           void forgetPaste(plan.token);
           return;
         }
-        await approvePaste(plan.token);
+        // A plan left open too long is gone from the core: say so.
+        if (!(await approvePaste(plan.token))) {
+          noteReconnect(
+            "--- the paste was not sent: it waited too long; paste again ---",
+          );
+          return;
+        }
       }
       await pasteEach(plan.lines, plan.lineDelayMs, false, plan.token);
     };
@@ -1350,12 +1357,21 @@
     let pasteId: number | undefined;
     /** The plan's token the pasted line going out now carries (#116). */
     let pasteToken: string | undefined;
+    /** Stops listening for input the core did not send. */
+    let disposeRefused = () => {};
     const encoder = new TextEncoder();
     const size = () => ({ cols: terminal.cols, rows: terminal.rows });
     currentSize = size;
     markReconnect = () =>
       terminal.write("\r\n\x1b[2m--- reconnecting ---\x1b[0m\r\n");
     noteReconnect = (note) => terminal.write(`\x1b[2m${note}\x1b[0m\r\n`);
+    // Input the core did not send (a paste whose plan is gone or whose
+    // session changed, text that is no typing) is said here (#116).
+    const stopRefused = onInputRefused((refused) => {
+      if (refused.id === session?.id)
+        noteReconnect(`--- not sent: ${refused.reason} ---`);
+    });
+    disposeRefused = () => void stopRefused.then((unlisten) => unlisten());
 
     // Every input goes to the shell with its origin (#34, #123), which
     // routes it: only typed keys fan out to the multi-send group. A paste
@@ -1363,6 +1379,13 @@
     // its own terminal); the terminal's replies and mouse reports depend on
     // this terminal's screen and go to this session only.
     input = terminalInput(terminal, ({ data, binary, origin }) => {
+      // Text marked typed that is no typing (an input method's commit of
+      // several lines, a long one) is a paste (#187): planned and asked
+      // about, never sent as typed (the core would refuse it).
+      if (origin === "typed" && !binary && !isTyping(data)) {
+        pasteText(data);
+        return;
+      }
       // A closed session keeps its scrollback; Enter reconnects it.
       if (status.state === "closed") {
         // Any key stops the automatic tries; Enter reconnects at once.
@@ -1524,6 +1547,7 @@
       pasteQuestion?.answer(false);
       container.removeEventListener("paste", onpaste, { capture: true });
       container.removeEventListener("input", oninput, { capture: true });
+      disposeRefused();
       container.removeEventListener("mousedown", onmousedown, {
         capture: true,
       });

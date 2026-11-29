@@ -159,3 +159,97 @@ fn several_lines_marked_typed_or_sent_as_a_reply_are_not_sent() {
     }
     session.close();
 }
+
+// --- The review's cases (#215) ---
+
+fn host_file(server: &TestSshServer, environment: &str) -> String {
+    format!(
+        "address: 127.0.0.1\nport: {}\ncredential_profile: lab\n{environment}",
+        server.port()
+    )
+}
+
+/// A lab plan (approved at once) kept, then the host is marked production
+/// and the workspace reloaded: the old token no longer sends.
+#[test]
+fn a_plan_made_before_the_host_became_production_is_not_sent() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+    let planned = plan(&app, session.id, "became-prod\n", Value::Null);
+    assert_eq!(planned["confirm"], false);
+    fs::write(
+        root.join("r1.yaml"),
+        host_file(&server, "environment: production\n"),
+    )
+    .unwrap();
+    app.open_workspace(&root);
+    assert_eq!(
+        plan(&app, session.id, "fresh\n", Value::Null)["confirm"],
+        true
+    );
+    session.send_with(b"became-prod\r", "pasted", planned["token"].clone());
+    let shown = after_marker(&mut session, "marker-prod");
+    assert!(!shown.contains("became-prod"), "{shown}");
+    session.close();
+}
+
+/// A token planned before the session ended is not good after it
+/// reconnects.
+#[test]
+fn a_plan_made_before_a_reconnect_is_not_sent_after_it() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+    let planned = plan(&app, session.id, "after-reconnect\n", Value::Null);
+    session.type_text("exit\r");
+    session.closed();
+    session.reconnect().expect("reconnects");
+    session.host_key_question();
+    app.call(
+        "session_decide_host_key",
+        json!({ "id": session.id, "decision": "trustOnce" }),
+    );
+    session.connected();
+    session.output_showing(&String::from_utf8_lossy(PROMPT));
+    session.send_with(b"after-reconnect\r", "pasted", planned["token"].clone());
+    let shown = after_marker(&mut session, "marker-again");
+    assert!(!shown.contains("after-reconnect"), "{shown}");
+    session.close();
+}
+
+/// Another session's token, a never-answered one, a single paste's token
+/// as a group paste, and lines as typed or mouse input: none sent.
+#[test]
+fn other_kinds_of_wrong_paste_send_nothing() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "environment: production\n");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+    let other = plan(&app, session.id + 1000, "other-session\n", Value::Null);
+    session.send_with(b"other-session\r", "pasted", other["token"].clone());
+    let unanswered = plan(&app, session.id, "unanswered\n", Value::Null);
+    session.send_with(b"unanswered\r", "pasted", unanswered["token"].clone());
+    let single = plan(&app, session.id, "wrong-kind\n", Value::Null);
+    app.call("paste_approve", json!({ "token": single["token"] }));
+    session.send_with(b"wrong-kind\r", "group-paste", single["token"].clone());
+    session.send(b"typed-trailing\r", "typed");
+    session.send(b"mouse-one\rmouse-two\r", "mouse");
+    // Longer than typing, as one write: a paste, and it has no plan.
+    let long = format!("echo {}", "y".repeat(8000));
+    session.send(long.as_bytes(), "typed");
+    let shown = after_marker(&mut session, "marker-wrong");
+    for refused in [
+        "other-session",
+        "unanswered",
+        "wrong-kind",
+        "typed-trailing",
+        "mouse-one",
+        "yyyyyyyyyy",
+    ] {
+        assert!(!shown.contains(refused), "{refused}: {shown}");
+    }
+    session.close();
+}

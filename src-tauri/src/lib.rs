@@ -39,8 +39,8 @@ use enodix_core::layout::{
 };
 use enodix_core::logging::{LogFolder, SessionLog};
 use enodix_core::paste::{
-    confirm_joining, is_typing, GatedGroupPastePlan, GatedPastePlan, PasteGate, PasteSafety,
-    PasteToken,
+    confirm_joining, is_typing, GatedGroupPastePlan, GatedPastePlan, PasteGate, PasteRefused,
+    PasteSafety, PasteToken, SessionNow,
 };
 use enodix_core::platform::{ListedPlatform, PlatformDefinition, PlatformName};
 use enodix_core::preferences::{FontZoom, Preferences, Theme};
@@ -3287,6 +3287,8 @@ fn session_decide_host_key(
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn session_input(
+    app: AppHandle,
+    shell: State<'_, Shell>,
     manager: State<'_, SessionManager>,
     tabs: State<'_, Tabs>,
     runs: State<'_, StepRuns>,
@@ -3298,19 +3300,37 @@ fn session_input(
     paste: Option<u64>,
     token: Option<PasteToken>,
 ) {
-    // A paste goes out only as the core planned it, with its token (#116);
-    // text marked typed that holds several lines is no typing (#187).
+    // A paste goes out only as the core planned it, with its token, while
+    // the session is as it was planned (#116); text marked typed that
+    // holds several lines, or is longer than typing, is no typing (#187).
+    let now = |id: u64| SessionNow {
+        safety: records.paste_safety(SessionId(id), shell.workspace().as_ref()),
+        connection: manager.connection(SessionId(id)),
+    };
     let admitted = match origin {
-        InputOrigin::Pasted => gate.pasted(token.as_ref(), SessionId(id), &data, None),
+        InputOrigin::Pasted => gate.pasted(token.as_ref(), SessionId(id), &data, None, now(id)),
         InputOrigin::GroupPaste => {
             let revision = tabs.lock().group_revision();
-            gate.pasted(token.as_ref(), SessionId(id), &data, Some(revision))
+            gate.pasted(
+                token.as_ref(),
+                SessionId(id),
+                &data,
+                Some(revision),
+                now(id),
+            )
         }
         _ if is_typing(&data) => Ok(()),
-        _ => Err(enodix_core::paste::PasteRefused::NoToken),
+        _ => Err(PasteRefused::NotTyping),
     };
     if let Err(refused) = admitted {
-        eprintln!("input for session {id} not sent: {refused}");
+        // Said to the user in the session's terminal, not only logged.
+        let _ = app.emit(
+            PASTE_REFUSED_EVENT,
+            PasteNotSent {
+                id,
+                reason: refused.to_string(),
+            },
+        );
         return;
     }
     let targets = tabs.lock().input_targets(SessionId(id), origin);
@@ -3321,6 +3341,17 @@ fn session_input(
     for (targets, data) in records.route_input(&targets, origin, &data) {
         manager.write_to_each(&targets, &data);
     }
+}
+
+/// Sent to every window when input for a session was not sent (#116): a
+/// paste that was not planned or approved, whose session changed, or text
+/// that is no typing. The session's terminal says so.
+const PASTE_REFUSED_EVENT: &str = "paste-refused";
+
+#[derive(Clone, Serialize)]
+struct PasteNotSent {
+    id: u64,
+    reason: String,
 }
 
 /// Input for the session `id` alone: the terminal's own replies to the
@@ -3550,49 +3581,76 @@ fn paste_plan(
     shell: State<'_, Shell>,
     preferred: State<'_, UserPreferences>,
     records: State<'_, SessionRecords>,
+    manager: State<'_, SessionManager>,
     gate: State<'_, PasteGate>,
     id: u64,
     text: String,
 ) -> GatedPastePlan {
     let rules = preferred.lock().paste_rules();
-    let safety = records.paste_safety(SessionId(id), shell.workspace().as_ref());
-    gate.plan(SessionId(id), &text, &safety, rules)
+    let now = SessionNow {
+        safety: records.paste_safety(SessionId(id), shell.workspace().as_ref()),
+        connection: manager.connection(SessionId(id)),
+    };
+    gate.plan(SessionId(id), &text, now, rules)
 }
 
-/// One member of the multi-send group a paste goes to: its session and the
-/// text it is to receive.
+/// One member's text of a paste to the multi-send group: its session and
+/// the text it is to receive.
 #[derive(Deserialize)]
 struct GroupPasteMember {
     session: u64,
     text: String,
 }
 
-/// How a paste goes out to the multi-send group's members (#36), read at
-/// the group's `revision`: one confirmation for all, each member its own
-/// lines and delay, one token for all their lines (#116).
+/// How a paste in the calling window's tab `tab` goes out to the
+/// multi-send group (#36): to the group's members and at its revision as
+/// the core has them now (#116), each the text the window gives it (a
+/// member it gives none still counts for the question); one confirmation
+/// for all, one token for all their lines. Refused if the tab is no
+/// longer a member.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn paste_plan_group(
+    window: WebviewWindow,
     shell: State<'_, Shell>,
     preferred: State<'_, UserPreferences>,
     records: State<'_, SessionRecords>,
+    manager: State<'_, SessionManager>,
+    tabs: State<'_, Tabs>,
     gate: State<'_, PasteGate>,
-    revision: u64,
+    tab: TabId,
     members: Vec<GroupPasteMember>,
-) -> GatedGroupPastePlan {
+) -> Result<GatedGroupPastePlan, String> {
     let rules = preferred.lock().paste_rules();
-    let safeties: Vec<PasteSafety> = {
+    let calling = calling_window(&window)?;
+    let group = tabs
+        .lock()
+        .group_paste_members(calling, tab)
+        .map_err(|refused| refused.to_string())?;
+    let nows: Vec<SessionNow> = {
         let workspace = shell.workspace();
-        members
+        group
+            .members
             .iter()
-            .map(|member| records.paste_safety(SessionId(member.session), workspace.as_ref()))
+            .map(|(_, session)| SessionNow {
+                safety: records.paste_safety(*session, workspace.as_ref()),
+                connection: manager.connection(*session),
+            })
             .collect()
     };
-    let members: Vec<(SessionId, &str, PasteSafety)> = members
+    let planned: Vec<(SessionId, Option<&str>, SessionNow)> = group
+        .members
         .iter()
-        .zip(safeties)
-        .map(|(member, safety)| (SessionId(member.session), member.text.as_str(), safety))
+        .zip(nows)
+        .map(|((_, session), now)| {
+            let text = members
+                .iter()
+                .find(|member| SessionId(member.session) == *session)
+                .map(|member| member.text.as_str());
+            (*session, text, now)
+        })
         .collect();
-    gate.plan_group(&members, rules, revision)
+    Ok(gate.plan_group(&planned, rules, group.revision))
 }
 
 /// The user said yes to the paste of `token` (#116): its lines may go out.

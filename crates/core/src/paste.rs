@@ -25,7 +25,7 @@ mod gate;
 
 pub use gate::{
     is_typing, sent_as_pasted, GatedGroupPastePlan, GatedPastePlan, PasteGate, PasteRefused,
-    PasteToken, PASTE_TOKEN_LIFETIME,
+    PasteToken, SessionNow, MAX_TYPED_BYTES, PASTE_TOKEN_LIFETIME,
 };
 
 /// The longest delay between pasted lines, in milliseconds.

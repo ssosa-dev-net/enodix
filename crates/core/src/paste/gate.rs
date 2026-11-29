@@ -2,12 +2,23 @@
 //! the core planned it, with the token the core gave for that plan.
 //!
 //! Planning a paste ([`PasteGate::plan`], [`PasteGate::plan_group`]) uses
-//! the core's own record of each session's safety (the caller passes what
+//! the core's own record of each session ([`SessionNow`]: the safety
 //! [`crate::session::SessionRecords::paste_safety`] gives, never what the
-//! window shows) and hands back a [`PasteToken`] with the plan. The token
-//! names the exact lines each session is to receive, the sessions, and for
-//! a group paste the group's revision. A plan that asks is not good for
-//! anything until the user's yes ([`PasteGate::approve`]).
+//! window shows, and the session's connection) and hands back a
+//! [`PasteToken`] with the plan. The token names the exact lines each
+//! session is to receive, the sessions as they were, and for a group paste
+//! the group's revision and its members as the core has them. A plan that
+//! asks is not good for anything until the user's yes
+//! ([`PasteGate::approve`]).
+//!
+//! What this protects against: a fault in the window, which can no longer
+//! send a pasted line the core did not plan, or one before the yes, or to
+//! a session it was not planned for. Not against a window that has been
+//! taken over: the window is what shows the question and sends the yes,
+//! and typing cannot be told from a paste typed a line at a time. A single
+//! write marked typed is held to what keys and input methods send
+//! ([`is_typing`]): no line break with other text, at most
+//! [`MAX_TYPED_BYTES`].
 //!
 //! Each pasted write is then checked ([`PasteGate::pasted`]): it must
 //! carry a token, the token must be approved, be for that session, and the
@@ -33,6 +44,10 @@ use crate::session::SessionId;
 /// How long a plan's token lives: a paste whose question is left open, or
 /// that is cut short, is forgotten after this.
 pub const PASTE_TOKEN_LIFETIME: Duration = Duration::from_secs(30 * 60);
+
+/// The longest single write that counts as typing: far more than a key or
+/// an input method's commit sends. A longer one is a paste.
+pub const MAX_TYPED_BYTES: usize = 1024;
 
 /// What starts and ends a bracketed paste, as the terminal sends it.
 const BRACKET_START: &[u8] = b"\x1b[200~";
@@ -66,6 +81,15 @@ impl fmt::Debug for PasteToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("PasteToken(…)")
     }
+}
+
+/// A session as the core knows it now: its host's safety and its
+/// connection. A plan keeps it; a line goes out only while it is the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionNow {
+    pub safety: PasteSafety,
+    /// [`crate::session::SessionManager::connection`].
+    pub connection: Option<u64>,
 }
 
 /// A paste's plan and its token.
@@ -103,12 +127,22 @@ pub enum PasteRefused {
     GroupChanged,
     #[error("a group paste's line came as a paste of this session alone, or the other way round")]
     WrongKind,
+    #[error(
+        "the session reconnected, or its host's settings changed, since the paste was planned"
+    )]
+    SessionChanged,
+    #[error(
+        "text marked typed holds a line break with other text, or is longer than typing: it is a paste"
+    )]
+    NotTyping,
 }
 
 /// One session's lines of a plan, and how many have gone out.
 struct Lines {
     lines: Vec<String>,
     sent: usize,
+    /// The session as the plan saw it.
+    now: SessionNow,
 }
 
 struct Grant {
@@ -144,36 +178,52 @@ impl PasteGate {
         &self,
         session: SessionId,
         text: &str,
-        safety: &PasteSafety,
+        now: SessionNow,
         rules: PasteRules,
     ) -> GatedPastePlan {
-        let plan = plan_paste(text, safety, rules);
+        let plan = plan_paste(text, &now.safety, rules);
         let token = self.keep(
-            [(session, plan.lines.clone())].into_iter().collect(),
+            [(session, (plan.lines.clone(), now))].into_iter().collect(),
             None,
             !plan.confirm,
         );
         GatedPastePlan { plan, token }
     }
 
-    /// Plans a group paste for `members` (each session, the text it is to
-    /// receive and its safety), at the group's `revision`, and gives the
-    /// plan one token for all of them.
+    /// Plans a group paste for the group's `members` as the core has them
+    /// at its `revision`: each session, the text it is to receive (`None`:
+    /// the window left it out) and the session now. One token for all.
+    /// A member left out gets nothing, but still counts for the question:
+    /// the paste asks if it would ask that member with the others' text
+    /// (leaving the production member out does not skip the question).
+    /// The plan's members are those with a text, in order.
     pub fn plan_group(
         &self,
-        members: &[(SessionId, &str, PasteSafety)],
+        members: &[(SessionId, Option<&str>, SessionNow)],
         rules: PasteRules,
         revision: u64,
     ) -> GatedGroupPastePlan {
-        let texts: Vec<(&str, PasteSafety)> = members
+        let common = members.iter().find_map(|(_, text, _)| *text).unwrap_or("");
+        let all: Vec<(&str, PasteSafety)> = members
             .iter()
-            .map(|(_, text, safety)| (*text, *safety))
+            .map(|(_, text, now)| (text.unwrap_or(common), now.safety))
             .collect();
-        let plan = plan_group_paste(&texts, rules);
-        let sessions = members
+        let asked = plan_group_paste(&all, rules);
+        let sending: Vec<&(SessionId, Option<&str>, SessionNow)> = members
+            .iter()
+            .filter(|(_, text, _)| text.is_some())
+            .collect();
+        let texts: Vec<(&str, PasteSafety)> = sending
+            .iter()
+            .map(|(_, text, now)| (text.unwrap_or(""), now.safety))
+            .collect();
+        let mut plan = plan_group_paste(&texts, rules);
+        plan.confirm = plan.confirm || asked.confirm;
+        plan.environment = asked.environment;
+        let sessions = sending
             .iter()
             .zip(&plan.members)
-            .map(|((session, _, _), member)| (*session, member.lines.clone()))
+            .map(|((session, _, now), member)| (*session, (member.lines.clone(), *now)))
             .collect();
         let token = self.keep(sessions, Some(revision), !plan.confirm);
         GatedGroupPastePlan { plan, token }
@@ -196,13 +246,15 @@ impl PasteGate {
     /// Whether a pasted write of `data` to `session`, with `token`, may go
     /// out; it then counts as that session's next line. `group` is the
     /// multi-send group's revision now, for a line of a group paste, and
-    /// `None` for a paste into this session alone.
+    /// `None` for a paste into this session alone; `now` is the session as
+    /// the core knows it now.
     pub fn pasted(
         &self,
         token: Option<&PasteToken>,
         session: SessionId,
         data: &[u8],
         group: Option<u64>,
+        now: SessionNow,
     ) -> Result<(), PasteRefused> {
         let token = token.ok_or(PasteRefused::NoToken)?;
         let mut grants = self.lock();
@@ -222,6 +274,10 @@ impl PasteGate {
             .sessions
             .get_mut(&session)
             .ok_or(PasteRefused::NotForSession)?;
+        if lines.now != now {
+            grants.remove(token);
+            return Err(PasteRefused::SessionChanged);
+        }
         let next = lines
             .lines
             .get(lines.sent)
@@ -242,7 +298,7 @@ impl PasteGate {
 
     fn keep(
         &self,
-        sessions: HashMap<SessionId, Vec<String>>,
+        sessions: HashMap<SessionId, (Vec<String>, SessionNow)>,
         group_revision: Option<u64>,
         approved: bool,
     ) -> PasteToken {
@@ -254,7 +310,16 @@ impl PasteGate {
             Grant {
                 sessions: sessions
                     .into_iter()
-                    .map(|(session, lines)| (session, Lines { lines, sent: 0 }))
+                    .map(|(session, (lines, now))| {
+                        (
+                            session,
+                            Lines {
+                                lines,
+                                sent: 0,
+                                now,
+                            },
+                        )
+                    })
                     .collect(),
                 group_revision,
                 approved,
@@ -284,13 +349,26 @@ pub fn sent_as_pasted(line: &str, data: &[u8]) -> bool {
 }
 
 /// Whether `data`, marked as typed (or the terminal's own replies), is
-/// what keys send: a line break only alone (Enter: `\r`, `\n`, `\r\n`) or
-/// after Escape (Alt+Enter). Text that holds a line break with anything
-/// else came another way (an input method, the system entering text) and
-/// is a paste, which needs its plan (#187).
+/// what keys and input methods send: at most [`MAX_TYPED_BYTES`], and a
+/// line break only alone (Enter: `\r`, `\n`, `\r\n`; keypad Enter in
+/// application mode, `ESC O M`) or after Escape (Alt+Enter). A line break
+/// here is CR, LF, keypad Enter or NEL (`U+0085`). Text that holds one with
+/// anything else came another way (an input method's commit, the system
+/// entering text) and is a paste, which needs its plan (#187).
+///
+/// This is what typing is assumed to be. A window that sends a line and
+/// then Enter as two writes cannot be told from the user typing them.
 pub fn is_typing(data: &[u8]) -> bool {
-    if !data.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
+    if data.len() > MAX_TYPED_BYTES {
+        return false;
+    }
+    if matches!(
+        data,
+        b"\r" | b"\n" | b"\r\n" | b"\x1b\r" | b"\x1b\n" | b"\x1bOM"
+    ) {
         return true;
     }
-    matches!(data, b"\r" | b"\n" | b"\r\n" | b"\x1b\r" | b"\x1b\n")
+    let nel = data.windows(2).any(|pair| pair == [0xc2, 0x85]);
+    let keypad_enter = data.windows(3).any(|three| three == b"\x1bOM");
+    !(nel || keypad_enter || data.iter().any(|byte| matches!(byte, b'\r' | b'\n')))
 }

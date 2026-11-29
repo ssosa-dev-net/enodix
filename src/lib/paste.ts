@@ -3,6 +3,7 @@
 // and the delay between its lines.
 
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type { TabId } from "./layout";
 import type { Environment, PasteSafety } from "./workspace";
 
@@ -45,17 +46,29 @@ export interface GroupPastePlan {
   token: string;
 }
 
-/** How a paste goes out to the group, read at the group's `revision`:
- * each member's session and text (the core takes each session's safety
- * from its own record; `safety` is what the window shows). */
+/** How a paste in this window's tab `tab` goes out to the group: each
+ * member's session and text. The core plans for the group's members and
+ * revision as it has them (a member left out still counts for the
+ * question) and takes each session's safety from its own record. */
 export function planGroupPaste(
-  members: { session: number; text: string; safety: PasteSafety }[],
-  revision: number,
+  tab: number,
+  members: { session: number; text: string }[],
 ): Promise<GroupPastePlan> {
-  return invoke<GroupPastePlan>("paste_plan_group", {
-    revision,
-    members: members.map(({ session, text }) => ({ session, text })),
-  });
+  return invoke<GroupPastePlan>("paste_plan_group", { tab, members });
+}
+
+/** Input the core did not send to a session (#116), and why. */
+export interface InputRefused {
+  id: number;
+  reason: string;
+}
+
+/** Calls `refused` with each input the core did not send; resolves to
+ * the function that stops listening. */
+export function onInputRefused(refused: (input: InputRefused) => void) {
+  return listen<InputRefused>("paste-refused", (event) =>
+    refused(event.payload),
+  );
 }
 
 /** The user said yes to the paste of `token`: its lines may go out. */

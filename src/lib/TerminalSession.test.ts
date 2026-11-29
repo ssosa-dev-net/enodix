@@ -40,6 +40,8 @@ let clipboard: string;
 
 beforeEach(() => {
   shell = fakeShell();
+  // The core takes the yes for a plan it still has (#116).
+  shell.answer("paste_approve", () => true);
   // The core's plan, from `src/test/paste-plans.json`: the Rust test
   // `paste_plan_fixtures` fails when that file is not what the core plans,
   // so this fake cannot drift from the rule. A text it does not have is an
@@ -750,6 +752,89 @@ describe("text the system enters into the terminal (#187)", () => {
     enter("café");
     await settle();
     expect(shell.called("paste_plan")).toEqual([]);
+    // And it was sent, as typed.
+    expect(
+      sent()
+        .filter((each) => each.origin === "typed")
+        .map((each) => each.text),
+    ).toEqual(["café"]);
+  });
+});
+
+// The review of #215: entered text through every route the browser has.
+describe("entered text, as the review tried it (#187)", () => {
+  const area = () => document.querySelector("textarea")!;
+  const enter = (data: string, inputType = "insertText") =>
+    area().dispatchEvent(
+      new InputEvent("input", {
+        bubbles: true,
+        cancelable: true,
+        data,
+        inputType,
+      }),
+    );
+  const typed = () =>
+    sent()
+      .filter((each) => each.origin === "typed")
+      .map((each) => each.text);
+  const compose = async (update: string, end: string) => {
+    const box = area();
+    box.dispatchEvent(new CompositionEvent("compositionstart", { data: "" }));
+    box.value = update;
+    box.dispatchEvent(
+      new CompositionEvent("compositionupdate", { data: update }),
+    );
+    box.value = end;
+    box.dispatchEvent(new CompositionEvent("compositionend", { data: end }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await settle();
+  };
+
+  test("a word, an emoji and an accented letter are typed with no plan", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    enter("café");
+    enter("😀");
+    enter("é");
+    await settle();
+    expect(shell.called("paste_plan")).toEqual([]);
+    expect(typed()).toEqual(["café", "😀", "é"]);
+  });
+
+  test("an IME composition commits as typed with no plan", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await compose("にほんご", "日本語");
+    expect(shell.called("paste_plan")).toEqual([]);
+    expect(typed()).toEqual(["日本語"]);
+  });
+
+  test("a dead key sequence is typed", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await compose("´", "é");
+    expect(shell.called("paste_plan")).toEqual([]);
+    expect(typed()).toEqual(["é"]);
+  });
+
+  test("a composition that commits several lines is a paste, asked about", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await compose("x", "show version\nshow clock\n");
+    expect(shell.called("paste_plan").map((call) => call.args.text)).toEqual([
+      "show version\nshow clock\n",
+    ]);
+    expect(question()).not.toBeNull();
+    expect(typed()).toEqual([]);
+  });
+
+  test("a line break only at the very end is a paste, not typed", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    enter("show run\n");
+    await settle();
+    expect(shell.called("paste_plan")).toHaveLength(1);
+    expect(typed()).toEqual([]);
   });
 });
 
