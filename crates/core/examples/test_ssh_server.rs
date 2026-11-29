@@ -28,7 +28,10 @@
 //! a passphrase; without `--device`, the first server's) and `agent`, and
 //! the secret `netbox-token`. It prints them, secrets included, as one
 //! JSON line after `credential agent: `, for the Python bridge's tests
-//! (`python/tests`). It also prints each server's host key (`host key: `,
+//! (`python/tests`). Its "user" says yes to every question the agent asks,
+//! and writes a line for each into `agent-questions.txt` in the data folder,
+//! so that a test can tell how often the user was asked. It also prints
+//! each server's host key (`host key: `,
 //! `device host key: `), for tests that trust them as the app would. With
 //! `--sftp`, the first server and the `--device` server serve the folder
 //! (created if missing) over SFTP, as `/` (`tests/support/sftp.rs`); without
@@ -317,7 +320,7 @@ fn serve_credentials(
         std::sync::Arc::new(store),
         // The smoke's binary asks as a program outside a job: this test
         // server's "user" says yes to it at once.
-        approving(scope),
+        approving(scope, folder),
     )
     .unwrap_or_else(|error| {
         eprintln!("cannot serve credentials for {}: {error}", folder.display());
@@ -335,10 +338,25 @@ fn serve_credentials(
 
 /// What the agent answers a program outside a job (this test) once the
 /// user has said yes: here, the user always says yes at once (#95).
-fn approving(scope: &str) -> std::sync::Arc<enodix_core::credentials::AgentAccess> {
+/// Each question is written as a line of `agent-questions.txt` in
+/// `folder`.
+fn approving(
+    scope: &str,
+    folder: &std::path::Path,
+) -> std::sync::Arc<enodix_core::credentials::AgentAccess> {
+    use std::io::Write;
+
     let access = enodix_core::credentials::AgentAccess::open_to(scope);
     let answering = std::sync::Arc::downgrade(&access);
+    let log = folder.join("agent-questions.txt");
     access.on_question(move |question| {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+        {
+            let _ = writeln!(file, "{} {}", question.id, question.name);
+        }
         if let Some(access) = answering.upgrade() {
             access.answer_question(question.id, true);
         }

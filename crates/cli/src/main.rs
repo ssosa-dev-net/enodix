@@ -34,6 +34,7 @@ Usage:
   {NAME} tunnel <workspace folder> [--folder <path> | --filter <name> | --host <id>...]
                 [--port <number>...]
   {NAME} clear-keychain --yes
+  {NAME} --approval-from-stdin <command> <arguments>
   {NAME} --help | --version
 
 inventory   prints the workspace's hosts as JSON, each with the settings that
@@ -82,7 +83,14 @@ the job's hosts, and credentials are given only for them (the workspace's
 named secrets stay readable). {PRODUCT} itself enforces this for what
 it gives out: a job's processes ask with the job's token ({AGENT_TOKEN_VARIABLE})
 and get only its hosts' logins; any other program is answered only for the
-workspace open in {PRODUCT}.
+workspace open in {PRODUCT}, and only after the user says yes there: run by
+hand, every run asks. --approval-from-stdin, before the command, is for a
+program that runs {NAME} many times (the Python package does): the first
+line of standard input is the approval an earlier yes handed out (an empty
+line: none), and when {PRODUCT} hands out one the JSON has \"approval\". A
+valid approval is answered with no question; keep it in memory only and
+give it to the next run the same way, never in an argument, a variable or
+a file.
 "
     )
 }
@@ -114,6 +122,11 @@ fn run(args: &[String]) -> Result<(), Failure> {
     match args.first().map(String::as_str) {
         None => Err(Failure::Usage("no command given".into())),
         Some("--help" | "-h" | "help") => print(&usage()),
+        // Only before the command (see `credentials`).
+        Some(credentials::APPROVAL_OPTION) => {
+            credentials::read_approval()?;
+            run(&args[1..])
+        }
         Some("--version" | "-V") => print(&format!("{NAME} {}\n", env!("CARGO_PKG_VERSION"))),
         Some("inventory") => inventory(&args[1..]),
         Some("credentials") => credentials::host(&args[1..]),

@@ -121,7 +121,21 @@ test:python` (`scripts/test-python.mjs`, NOT in `npm run check`: it
   `lab` (password + enable secret), `keys` (the device server's client key
   written to `<data>/client_key`, passphrase), `agent`, secret
   `netbox-token` from a `MemoryStore` via `AgentServer`, printed as
-  `credential agent: <json>`. The test shell now takes LF and CR LF as
+  `credential agent: <json>`; its "user" says yes to every question and
+  writes a line per question into `<data>/agent-questions.txt`. The
+  approval (#95, R5-1, `_cli.py`): outside a job (`ENODIX_AGENT_TOKEN`
+  unset) every run is `enodix-cli --approval-from-stdin <command>` with
+  the held approval (or an empty line) as `input`, and `keep_approval`
+  pops `"approval"` from the answer into `_APPROVAL` (memory only; the
+  tunnel writes the line to its stdin, then keeps it open). While none is
+  held and no `credentials` / `secret` / `tunnel` run has come back with
+  none (`_SETTLED`: no app, or nothing asked), those runs hold `_ASKING`,
+  one at a time, so Nornir's threads make one question. In a job the
+  option is never passed. `support.BridgeTest.setUp` clears `_APPROVAL`
+  and `_SETTLED` (each test's agent is new). Tests: `test_inventory.py`
+  `Approvals` (four threads, one question; the approval in no answer,
+  environment or command line, only in `input`; a new script and a wrong
+  approval asked again; a job sends none). The test shell now takes LF and CR LF as
   Enter too (Netmiko sends LF). `test_end_to_end.py`: `netmiko_send_command
 show hostname` on `r-pass` (password) and `r-key` (key) through
   `InitNornir`. #127 tests: `test_find_cli.py` (`python_version`, a

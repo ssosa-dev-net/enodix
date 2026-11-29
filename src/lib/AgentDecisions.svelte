@@ -1,7 +1,9 @@
 <script lang="ts">
-  // The answers the user gave to programs outside every job that still
-  // hold (#95): each for one running program, until it ends. **Take back**
-  // forgets one, and that program is asked again. In the Credentials view.
+  // The yeses the user gave to programs outside every job that still hold
+  // (#95): each handed its program a key that answers it with no question,
+  // in its workspace, until taken back, the app closes, or its time is up.
+  // **Take back** makes that key worth nothing: the program is asked again.
+  // In the Credentials view.
   import { onMount } from "svelte";
   import {
     agentDecisions,
@@ -12,6 +14,14 @@
   import { visible } from "./visible";
 
   let decisions = $state<AgentDecision[]>([]);
+
+  /** When the yes stops holding, as the user's clock says. */
+  function until(decision: AgentDecision): string {
+    return new Date(decision.untilMs).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  }
 
   function reload() {
     agentDecisions().then(
@@ -38,7 +48,10 @@
 </script>
 
 {#if decisions.length > 0}
-  <p class="note">Your answers that hold, each until its program ends:</p>
+  <p class="note">
+    Programs you allowed, each until you take it back, the app closes, or the
+    time shown:
+  </p>
   <ul data-agent-decisions>
     {#each decisions as decision (decision.id)}
       <li data-agent-decision={decision.id}>
@@ -49,7 +62,12 @@
             )}</strong
           >
           <small
-            >{decision.allowed ? "allowed" : "refused"}, process {decision.process}</small
+            >{decision.process === null
+              ? "allowed"
+              : `allowed, process ${decision.process}`}{decision.caller &&
+            decision.caller !== decision.program
+              ? `, started by ${visible(decision.caller.split(/[\\/]/).pop() || decision.caller)}`
+              : ""}, until {until(decision)}</small
           >
         </span>
         <button

@@ -13,11 +13,23 @@
 //! - any other program, without a token, only for the open workspace
 //!   ([`AgentAccess::set_open_scopes`]), and only once the user has said
 //!   yes: the app is asked ([`AgentAccess::on_question`]), naming the
-//!   program by the file the system says it runs, and the answer (yes or
-//!   no) is kept for that program file until the app ends. The request
-//!   waits for it at most [`QUESTION_TIMEOUT`]; with nobody to ask, no
-//!   name for the program, or no answer in time, it is refused. Such an
-//!   asker is told only that it was refused, never why.
+//!   program by the file the system says it runs. The request waits for
+//!   the answer at most [`QUESTION_TIMEOUT`]; with nobody to ask, no name
+//!   for the program, or no answer in time, it is refused. Such an asker
+//!   is told only that it was refused, never why.
+//!
+//! A yes is proven by a secret, never by who started the asker (#95,
+//! R5-1: on Windows a program names its own parent when it starts a
+//! child, so ancestry proves nothing). The answer that carries the yes
+//! hands the asker an [`AgentApproval`]; whoever shows it later is
+//! answered as after a yes, with no question: in the same workspace while
+//! it is open, until the app ends, the user takes it back
+//! ([`AgentAccess::forget_decision`]) or [`APPROVAL_LIFETIME`] has
+//! passed. It gives no more than a yes does. A job's processes never get
+//! one, and one they show is not looked at: their job's grant decides. A
+//! no is not kept: the next request is asked again. The program that
+//! started the asker is still shown on the question, as the system
+//! reports it, for the user's information only.
 //!
 //! A token that is unknown, of a job that ended, or shown by a program
 //! outside its job is refused outright: never treated as no token.
@@ -71,12 +83,16 @@ pub const MAX_QUESTIONS: usize = 4;
 /// (whether the user said no, was not asked or has not answered).
 pub const REFUSED: &str = "refused";
 
-/// The headless binary's name: a yes is not kept for it, which is started
-/// once per request, but for the program that started it (#95, R4-1).
+/// The headless binary's name: when it asks, the question also names the
+/// program that started it (a script's interpreter, a shell).
 pub const CLI_NAME: &str = "enodix-cli";
 
+/// How long an [`AgentApproval`] holds after the yes that gave it: a
+/// working day.
+pub const APPROVAL_LIFETIME: Duration = Duration::from_secs(8 * 60 * 60);
+
 /// The question the app puts to the user before a program outside every
-/// job is given anything: one per calling program, however many requests
+/// job is given anything: one per asking process, however many requests
 /// it makes meanwhile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,10 +104,10 @@ pub struct AgentQuestion {
     pub program: String,
     /// The asking process's id, if the system says.
     pub process: Option<u32>,
-    /// The running program the answer holds for: the asker itself, or,
-    /// when the asker is the headless binary, the nearest program that
-    /// started it (a script's interpreter, a shell). `None`: the system
-    /// does not say, and the answer holds for this request only.
+    /// For the user's information only, never proof: the program that
+    /// started the asker as the system reports it (a program can name
+    /// another as its parent), when the asker is the headless binary; else
+    /// the asker itself. `None`: the system does not say.
     pub caller: Option<String>,
     /// That program's process id.
     pub caller_process: Option<u32>,
@@ -104,19 +120,59 @@ pub struct AgentQuestion {
     pub at_ms: u64,
 }
 
-/// An answer the user gave, kept for one running program until it ends,
-/// or the user takes it back ([`AgentAccess::forget_decision`]).
+/// A yes the user gave that still holds: the [`AgentApproval`] it handed
+/// out, as the Credentials view lists it (never the secret itself).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentDecision {
     /// What [`AgentAccess::forget_decision`] takes it back by.
     pub id: u64,
-    /// The program it holds for, as the system names it, and its process.
+    /// The program that asked, as the system names it, and its process.
     pub program: String,
-    pub process: u32,
-    pub allowed: bool,
-    /// When it was given, in milliseconds since 1970.
+    pub process: Option<u32>,
+    /// The program that started it, as the system reports it
+    /// ([`AgentQuestion::caller`]).
+    pub caller: Option<String>,
+    /// The workspace's credential scope it holds in.
+    pub scope: String,
+    /// When it was given, and when it stops holding, in milliseconds
+    /// since 1970.
     pub at_ms: u64,
+    pub until_ms: u64,
+}
+
+/// What proves the user's yes (see the module): 32 random bytes from the
+/// system, as hex, handed to the program that asked in the answer that
+/// carried the yes. Never printed in a log or shown in the window.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct AgentApproval(String);
+
+impl AgentApproval {
+    fn new() -> Self {
+        Self(random_hex())
+    }
+
+    /// The approval as written.
+    pub fn from_text(text: impl Into<String>) -> Self {
+        Self(text.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for AgentApproval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AgentApproval(…)")
+    }
+}
+
+/// 32 random bytes from the system, as hex.
+fn random_hex() -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("the system gives random bytes");
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// A job's proof that it may ask: 32 random bytes from the system, as hex,
@@ -127,9 +183,7 @@ pub struct AgentToken(String);
 
 impl AgentToken {
     fn new() -> Self {
-        let mut bytes = [0u8; 32];
-        getrandom::fill(&mut bytes).expect("the system gives random bytes");
-        Self(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+        Self(random_hex())
     }
 
     /// The token as written.
@@ -219,7 +273,8 @@ pub(crate) struct ProcessKey {
     pub(crate) started: u64,
 }
 
-/// The program a yes holds for ([`AgentQuestion::caller`]).
+/// The program that started the asker, as the system reports it
+/// ([`AgentQuestion::caller`]): shown, never trusted.
 pub(crate) struct Caller {
     pub(crate) key: ProcessKey,
     pub(crate) program: String,
@@ -243,7 +298,8 @@ pub(crate) struct Asker {
     /// to name another one meanwhile).
     #[cfg(windows)]
     pub(crate) handle: Option<std::os::windows::io::OwnedHandle>,
-    /// Who an answer to it holds for (`None`: the system does not say).
+    /// What started it, as the system reports it (`None`: it does not
+    /// say). Shown on the question only.
     pub(crate) caller: Option<Caller>,
     /// Its parent, grandparent and so on, nearest first, as far as the
     /// system says.
@@ -328,16 +384,18 @@ impl Grant {
 
 struct State {
     open: BTreeSet<String>,
-    /// The user's answers, each for one running program, until it ends.
-    decided: HashMap<ProcessKey, AgentDecision>,
-    /// The questions waiting for the user, each with the program its
-    /// answer will hold for.
-    questions: Vec<(Option<ProcessKey>, AgentQuestion)>,
+    /// The approvals the user's yeses handed out that may still hold,
+    /// each with when it stops.
+    approvals: HashMap<AgentApproval, (AgentDecision, Instant)>,
+    /// The questions waiting for the user, each with the asking process.
+    questions: Vec<(Option<u32>, AgentQuestion)>,
     /// The answer to each question lately answered, by its id, for the
-    /// requests waiting on it.
-    outcomes: HashMap<u64, bool>,
+    /// requests waiting on it: the approval a yes handed out, `None` for
+    /// a no.
+    outcomes: HashMap<u64, Option<AgentApproval>>,
     next_question: u64,
     question_timeout: Duration,
+    approval_lifetime: Duration,
     /// How many requests wait for an answer now.
     waiting: usize,
     grants: HashMap<AgentToken, Grant>,
@@ -356,11 +414,12 @@ impl Default for State {
     fn default() -> Self {
         Self {
             open: BTreeSet::new(),
-            decided: HashMap::new(),
+            approvals: HashMap::new(),
             questions: Vec::new(),
             outcomes: HashMap::new(),
             next_question: 1,
             question_timeout: QUESTION_TIMEOUT,
+            approval_lifetime: APPROVAL_LIFETIME,
             waiting: 0,
             grants: HashMap::new(),
             given: VecDeque::new(),
@@ -421,6 +480,9 @@ type Closer = Box<dyn Fn(u64) + Send + Sync>;
 pub(crate) struct Verdict {
     job: Option<String>,
     outside: bool,
+    /// The approval the user's yes to this request handed out, for the
+    /// answer to carry to the asker.
+    pub(crate) approval: Option<AgentApproval>,
 }
 
 /// Who the credential agent answers: see the module.
@@ -485,6 +547,12 @@ impl AgentAccess {
         self.lock().question_timeout = timeout;
     }
 
+    /// How long an approval holds after its yes ([`APPROVAL_LIFETIME`]
+    /// unless set).
+    pub fn set_approval_lifetime(&self, lifetime: Duration) {
+        self.lock().approval_lifetime = lifetime;
+    }
+
     /// Calls `closer` with the id of each question that closed unanswered
     /// (its time passed, or nobody could be asked), for the window to take
     /// it away.
@@ -501,57 +569,68 @@ impl AgentAccess {
             .collect()
     }
 
-    /// The user's answer to the question `id`: `allow` or not. It holds
-    /// for the question's calling program while that program runs (and
-    /// until the app ends, or the user takes it back); with no calling
-    /// program known, for the requests waiting on it only. `false` if there
-    /// is no such question (answered already, or closed).
+    /// The user's answer to the question `id`: `allow` or not. A yes
+    /// answers the requests waiting on it and hands the asker an
+    /// [`AgentApproval`] (see the module); a no answers them only, and is
+    /// not kept. `false` if there is no such question (answered already,
+    /// or closed).
     pub fn answer_question(&self, id: u64, allow: bool) -> bool {
         let mut state = self.lock();
         let Some(index) = state.questions.iter().position(|(_, q)| q.id == id) else {
             return false;
         };
-        let (key, question) = state.questions.remove(index);
+        let (_, question) = state.questions.remove(index);
         if state.outcomes.len() >= 256 {
             let oldest = state.outcomes.keys().min().copied();
             if let Some(oldest) = oldest {
                 state.outcomes.remove(&oldest);
             }
         }
-        state.outcomes.insert(id, allow);
-        if let (Some(key), Some(program)) = (key, question.caller.clone()) {
-            state.decided.insert(
-                key,
-                AgentDecision {
-                    id,
-                    program,
-                    process: key.pid,
-                    allowed: allow,
-                    at_ms: now_ms(),
-                },
-            );
-        }
+        let lifetime = state.approval_lifetime;
+        let approval = allow.then(|| {
+            let approval = AgentApproval::new();
+            let at_ms = now_ms();
+            let decision = AgentDecision {
+                id,
+                program: question.program.clone(),
+                process: question.process,
+                caller: question.caller.clone(),
+                scope: question.scope.clone(),
+                at_ms,
+                until_ms: at_ms.saturating_add(lifetime.as_millis() as u64),
+            };
+            state
+                .approvals
+                .insert(approval.clone(), (decision, Instant::now() + lifetime));
+            approval
+        });
+        state.outcomes.insert(id, approval);
         drop(state);
         self.answers.notify_all();
         true
     }
 
-    /// The answers the user gave that still hold: each for a program that
-    /// still runs, oldest first.
+    /// The user's yeses that still hold, oldest first.
     pub fn decisions(&self) -> Vec<AgentDecision> {
         let mut state = self.lock();
-        state.decided.retain(|key, _| peer::still_runs(*key));
-        let mut all: Vec<AgentDecision> = state.decided.values().cloned().collect();
+        let now = Instant::now();
+        state.approvals.retain(|_, (_, until)| *until > now);
+        let mut all: Vec<AgentDecision> = state
+            .approvals
+            .values()
+            .map(|(decision, _)| decision.clone())
+            .collect();
         all.sort_by_key(|decision| decision.id);
         all
     }
 
-    /// Takes back the answer `id`: that program is asked again.
+    /// Takes back the yes `id`: its approval is worth nothing from now on,
+    /// and the program that holds it is asked again.
     pub fn forget_decision(&self, id: u64) -> bool {
         let mut state = self.lock();
-        let before = state.decided.len();
-        state.decided.retain(|_, decision| decision.id != id);
-        state.decided.len() != before
+        let before = state.approvals.len();
+        state.approvals.retain(|_, (decision, _)| decision.id != id);
+        state.approvals.len() != before
     }
 
     /// The requests asked lately, newest first: up to [`RECENT_REQUESTS`]
@@ -597,28 +676,37 @@ impl AgentAccess {
         }
     }
 
-    /// Whether `asker`, showing `token`, may have the `kind` called `name`
-    /// in `scope`: `None` if so, else why not. The request is kept and
-    /// reported either way: refused at once, else once the store has
+    /// Whether `asker`, showing `token` and `approval`, may have the
+    /// `kind` called `name` in `scope`: `Ok` if so (with the approval a
+    /// yes just handed out, if one did), else why not. The request is kept
+    /// and reported either way: refused at once, else once the store has
     /// answered ([`Self::answered`]).
     pub(crate) fn check(
         &self,
         asker: &Asker,
         token: Option<&AgentToken>,
+        approval: Option<&AgentApproval>,
         kind: AgentRequestKind,
         scope: &str,
         name: &str,
     ) -> Result<Verdict, String> {
         let (job, outside, decision) = {
             let state = self.lock();
-            decide(&state, asker, token, kind, scope, name)
+            decide(&state, asker, token, approval, kind, scope, name)
         };
-        let verdict = Verdict { job, outside };
+        let mut verdict = Verdict {
+            job,
+            outside,
+            approval: None,
+        };
         let refused = match decision {
             Decision::Allow => return Ok(verdict),
             Decision::Refuse(why) => why,
             Decision::Ask => match self.ask(asker, kind, scope, name) {
-                Ok(()) => return Ok(verdict),
+                Ok(given) => {
+                    verdict.approval = Some(given);
+                    return Ok(verdict);
+                }
                 Err(why) => why,
             },
         };
@@ -639,93 +727,65 @@ impl AgentAccess {
         })
     }
 
-    /// Asks the user whether `asker` may have what it asks for, unless the
-    /// user has answered for its calling program already; waits for the
-    /// answer.
+    /// Asks the user whether `asker` may have what it asks for, and waits
+    /// for the answer: the approval a yes handed out.
     fn ask(
         &self,
         asker: &Asker,
         kind: AgentRequestKind,
         scope: &str,
         name: &str,
-    ) -> Result<(), String> {
+    ) -> Result<AgentApproval, String> {
         let Some(program) = asker.program.clone() else {
             return Err("the system does not name the asking program, so nobody was asked".into());
         };
-        let key = asker.caller.as_ref().map(|caller| caller.key);
         let mut state = self.lock();
-        if let Some(key) = key {
-            if let Some(decision) = state.decided.get(&key) {
-                if peer::still_runs(key) {
-                    return answered(decision.allowed);
-                }
-                state.decided.remove(&key);
-            }
-        }
         if state.waiting >= MAX_WAITING {
             return Err("too many requests are waiting for the user's answer".into());
         }
-        let deadline = Instant::now() + state.question_timeout;
-        let open = key.and_then(|key| {
-            state
-                .questions
-                .iter()
-                .find(|(asked, _)| *asked == Some(key))
-                .map(|(_, question)| question.id)
-        });
-        let (id, new) = match open {
-            Some(id) => (id, None),
-            None if state.questions.len() >= MAX_QUESTIONS => {
-                return Err("too many questions are waiting for the user".into());
-            }
-            None => {
-                let question = AgentQuestion {
-                    id: state.next_question,
-                    program,
-                    process: asker.process,
-                    caller: asker.caller.as_ref().map(|caller| caller.program.clone()),
-                    caller_process: key.map(|key| key.pid),
-                    scope: scope.to_string(),
-                    kind,
-                    name: name.to_string(),
-                    at_ms: now_ms(),
-                };
-                state.next_question += 1;
-                state.questions.push((key, question.clone()));
-                (question.id, Some(question))
-            }
+        // One question per request: a yes is never shared with another
+        // request that happens to wait meanwhile.
+        if state.questions.len() >= MAX_QUESTIONS {
+            return Err("too many questions are waiting for the user".into());
+        }
+        let question = AgentQuestion {
+            id: state.next_question,
+            program,
+            process: asker.process,
+            caller: asker.caller.as_ref().map(|caller| caller.program.clone()),
+            caller_process: asker.caller.as_ref().map(|caller| caller.key.pid),
+            scope: scope.to_string(),
+            kind,
+            name: name.to_string(),
+            at_ms: now_ms(),
         };
+        state.next_question += 1;
+        state.questions.push((asker.process, question.clone()));
         state.waiting += 1;
         drop(state);
-        let result = self.wait_for_answer(id, new, deadline);
+        let result = self.wait_for_answer(question);
         self.lock().waiting -= 1;
         result
     }
 
-    /// Shows `new` (if this request made the question) and waits until the
-    /// user has answered the question `id`, or `deadline`: then the
-    /// question closes, and frees its place.
-    fn wait_for_answer(
-        &self,
-        id: u64,
-        new: Option<AgentQuestion>,
-        deadline: Instant,
-    ) -> Result<(), String> {
-        if let Some(question) = new {
-            let shown = self
-                .questioner
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-                .is_some_and(|questioner| questioner(&question));
-            if !shown && self.close(id) {
-                return Err("nobody could be asked (no window to ask in)".into());
-            }
+    /// Shows `question` and waits until the user has answered it, or its
+    /// time is up: then it closes, and frees its place.
+    fn wait_for_answer(&self, question: AgentQuestion) -> Result<AgentApproval, String> {
+        let id = question.id;
+        let deadline = Instant::now() + self.lock().question_timeout;
+        let shown = self
+            .questioner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|questioner| questioner(&question));
+        if !shown && self.close(id) {
+            return Err("nobody could be asked (no window to ask in)".into());
         }
         let mut state = self.lock();
         loop {
-            if let Some(&allowed) = state.outcomes.get(&id) {
-                return answered(allowed);
+            if let Some(outcome) = state.outcomes.remove(&id) {
+                return outcome.ok_or_else(|| "the user said no".to_string());
             }
             if !state.questions.iter().any(|(_, q)| q.id == id) {
                 return Err("the question closed unanswered".into());
@@ -792,7 +852,7 @@ impl AgentAccess {
         refused: Option<String>,
         found: bool,
     ) {
-        let Verdict { job, outside } = verdict.clone();
+        let Verdict { job, outside, .. } = verdict.clone();
         let request = AgentRequest {
             at_ms: now_ms(),
             kind,
@@ -844,6 +904,7 @@ fn decide(
     state: &State,
     asker: &Asker,
     token: Option<&AgentToken>,
+    approval: Option<&AgentApproval>,
     kind: AgentRequestKind,
     scope: &str,
     name: &str,
@@ -889,6 +950,11 @@ fn decide(
             true,
             Decision::Refuse("a process a job started outside its job".into()),
         ),
+        // The user's yes, proven by the approval it handed out: what a yes
+        // gives, no more (the open workspace it was given in).
+        (None, None) if state.open.contains(scope) && approved(state, approval, scope) => {
+            (None, true, Decision::Allow)
+        }
         (None, None) if state.open.contains(scope) => (None, true, Decision::Ask),
         (None, None) => (
             None,
@@ -907,12 +973,13 @@ fn descends_from_job(state: &State, asker: &Asker) -> bool {
     })
 }
 
-fn answered(allowed: bool) -> Result<(), String> {
-    if allowed {
-        Ok(())
-    } else {
-        Err("the user said no to this program".to_string())
-    }
+/// Whether `approval` is one a yes handed out that still holds, in
+/// `scope` (one whose time has passed is worth nothing, and goes at the
+/// next [`AgentAccess::decisions`]).
+fn approved(state: &State, approval: Option<&AgentApproval>, scope: &str) -> bool {
+    approval
+        .and_then(|approval| state.approvals.get(approval))
+        .is_some_and(|(decision, until)| *until > Instant::now() && decision.scope == scope)
 }
 
 fn refusal(why: Option<String>) -> Decision {
@@ -1048,12 +1115,6 @@ pub(crate) mod peer {
         (caller, ancestors)
     }
 
-    /// Whether the process `key` names still runs (the same id, started at
-    /// the same time).
-    pub(crate) fn still_runs(key: ProcessKey) -> bool {
-        info(key.pid).is_some_and(|found| found.started == key.started)
-    }
-
     #[cfg(windows)]
     pub(crate) fn of_pipe(pipe: windows_sys::Win32::Foundation::HANDLE) -> Asker {
         use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
@@ -1101,11 +1162,6 @@ pub(crate) mod peer {
         let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         // SAFETY: just opened, owned here.
         (!raw.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(raw) })
-    }
-
-    #[cfg(windows)]
-    fn info(pid: u32) -> Option<Info> {
-        windows::info(pid, &windows::parents())
     }
 
     #[cfg(windows)]
@@ -1347,6 +1403,7 @@ mod tests {
             .check(
                 &somebody(),
                 Some(grant.token()),
+                None,
                 AgentRequestKind::Profile,
                 "s",
                 "lab",
@@ -1358,6 +1415,7 @@ mod tests {
             .check(
                 &somebody(),
                 Some(grant.token()),
+                None,
                 AgentRequestKind::Profile,
                 "s",
                 "lab",

@@ -61,7 +61,7 @@ afterEach(() => {
   component = null;
 });
 
-test("a question names the asking program, the one that started it, and what it asks for", async () => {
+test("a question names the asking program, what the system says started it, and what it asks for", async () => {
   await start();
   await shell.emit(AGENT_QUESTION_EVENT, question({}));
   await settle();
@@ -71,11 +71,14 @@ test("a question names the asking program, the one that started it, and what it 
   expect(text("[data-agent-question-caller]")).toBe(`${PYTHON} (process 4100)`);
   const all = cards()[0].textContent?.replace(/\s+/g, " ") ?? "";
   expect(all).toContain("credential profile lab of the open workspace");
-  // What a yes covers.
-  expect(text("[data-agent-question-covers]")).toContain(
-    "holds for the program that started it until it ends",
-  );
-  expect(text("[data-agent-question-allow]")).toBe("Allow until it ends");
+  // Shown as what the system reports, not trusted.
+  expect(all).toContain("Started by, as the system reports it");
+  // What a yes covers: a key, kept by a script, never by a run by hand.
+  const covers = text("[data-agent-question-covers]").replace(/\s+/g, " ");
+  expect(covers).toContain("hands it a key that answers its later requests");
+  expect(covers).toContain("run by hand asks each time");
+  expect(covers).toContain("the app closes, or 8 hours pass");
+  expect(text("[data-agent-question-allow]")).toBe("Allow");
   // Nothing in it is focused: a key press cannot answer it.
   expect(cards()[0].contains(document.activeElement)).toBe(false);
 });
@@ -89,13 +92,10 @@ test("a path with direction-changing characters shows them written out", async (
   expect(shown).not.toContain("\u202e");
 });
 
-test("with no calling program known, a yes holds for this request only", async () => {
+test("with no starting program known, none is named", async () => {
   await start([question({ caller: null, callerProcess: null })]);
   expect(document.querySelector("[data-agent-question-caller]")).toBeNull();
-  expect(text("[data-agent-question-covers]")).toContain(
-    "holds for this request only",
-  );
-  expect(text("[data-agent-question-allow]")).toBe("Allow this once");
+  expect(text("[data-agent-question-allow]")).toBe("Allow");
 });
 
 test("the questions already waiting are shown when the window opens", async () => {
@@ -143,15 +143,17 @@ test("the same question again makes no second card", async () => {
   expect(cards()).toHaveLength(1);
 });
 
-test("an answer that holds can be taken back", async () => {
+test("a yes that holds can be taken back", async () => {
   shell = fakeShell();
   let held: AgentDecision[] = [
     {
       id: 5,
-      program: PYTHON,
-      process: 4100,
-      allowed: true,
+      program: CLI,
+      process: 4242,
+      caller: PYTHON,
+      scope: "lab-ws",
       atMs: Date.now(),
+      untilMs: Date.now() + 8 * 3600 * 1000,
     },
   ];
   shell.answer("credential_agent_decisions", () => held);
@@ -163,8 +165,10 @@ test("an answer that holds can be taken back", async () => {
   component = mount(AgentDecisions, { target });
   await settle();
   flushSync();
-  expect(text("[data-agent-decision]")).toContain("python.exe");
-  expect(text("[data-agent-decision]")).toContain("allowed, process 4100");
+  expect(text("[data-agent-decision]")).toContain("enodix-cli.exe");
+  expect(text("[data-agent-decision]")).toContain(
+    "allowed, process 4242, started by python.exe, until",
+  );
   (
     document.querySelector("[data-agent-decision-forget]") as HTMLButtonElement
   ).click();

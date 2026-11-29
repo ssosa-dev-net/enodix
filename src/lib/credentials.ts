@@ -6,6 +6,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { open } from "@tauri-apps/plugin-dialog";
+import { visible } from "./visible";
 import type { Protocol } from "./workspace";
 
 /** A stored profile, without its secrets. */
@@ -148,12 +149,14 @@ export function programName(request: AgentRequest): string {
       ? "A program"
       : `Process ${request.process}`;
   }
-  return request.program.split(/[\\/]/).pop() || request.program;
+  // Invisible and direction-changing characters written out, as on the
+  // question card.
+  return visible(request.program.split(/[\\/]/).pop() || request.program);
 }
 
 /** What was asked, for the user: `the profile lab`. */
 export function askedFor(request: AgentRequest): string {
-  return `the ${request.kind === "profile" ? "profile" : "secret"} ${request.name}`;
+  return `the ${request.kind === "profile" ? "profile" : "secret"} ${visible(request.name)}`;
 }
 
 /** A question about a program outside every job (#95): it gets nothing
@@ -163,8 +166,9 @@ export interface AgentQuestion {
   /** The program's file, as the system says (not a name it gives). */
   program: string;
   process: number | null;
-  /** The running program the answer holds for (the asker, or the script
-   * or shell that started it), or null: for this request only. */
+  /** The program that started the asker (or the asker itself) as the
+   * system reports it, or null: shown to the user, never trusted (a
+   * program can name another as its parent). */
   caller: string | null;
   callerProcess: number | null;
   scope: string;
@@ -188,21 +192,27 @@ export function onAgentQuestionClosed(closed: (id: number) => void) {
   );
 }
 
-/** An answer the user gave, kept for one running program until it ends. */
+/** A yes the user gave that still holds: the program it was handed to
+ * keeps a key (an approval) that answers it with no question, in that
+ * workspace, until it is taken back, the app closes or `untilMs`. */
 export interface AgentDecision {
   id: number;
   program: string;
-  process: number;
-  allowed: boolean;
+  process: number | null;
+  /** What started it, as the system reported it (information only). */
+  caller: string | null;
+  scope: string;
   atMs: number;
+  untilMs: number;
 }
 
-/** The answers that still hold. */
+/** The yeses that still hold. */
 export function agentDecisions() {
   return invoke<AgentDecision[]>("credential_agent_decisions");
 }
 
-/** Takes back the answer `id`: its program is asked again. */
+/** Takes back the yes `id`: its key is worth nothing from now on, and the
+ * program is asked again. */
 export function forgetAgentDecision(id: number) {
   return invoke<boolean>("credential_agent_forget", { id });
 }

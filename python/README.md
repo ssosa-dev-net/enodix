@@ -130,9 +130,14 @@ While the app runs it decides what it gives: a script it runs as a job
 gets only the logins of the job's hosts. Any other program (`enodix-cli`
 or a script with the Nornir plugin you start yourself in a terminal) gets
 only those of the workspace open in the app, and only once you say yes:
-the app asks once in its window, naming the program, and the answer holds
-for that run of your script (the Python that started `enodix-cli`) until
-it ends; the next run asks again. Without an answer within a
+the app asks in its window, naming the program, and hands your script a
+key with the yes. The package keeps that key in memory for as long as
+your script runs and gives it to each `enodix-cli` it starts on its
+standard input (never in the environment, an argument or a file), so your
+script is asked once; Nornir's threads wait for that one answer rather
+than each asking. The next run of your script asks again, and so does
+`enodix-cli` run by hand, each time. The key holds until you take it back
+in the app's Credentials view, the app closes, or 8 hours pass. Without an answer within a
 minute, or with the window hidden or the vault locked, it is refused; a
 login of another workspace is always refused while the app runs. With the app closed, from the keychain, or from the vault after asking for
 its master password in your terminal. Without a terminal (or with a console

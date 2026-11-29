@@ -444,19 +444,30 @@ it out: …")`). `answer` asks `AgentAccess::check` (→ `Verdict` or the
   `REFUSED` ("refused"), the reason staying in the record.
   The question (`ask`, `wait_for_answer`): an `AgentQuestion { id,
 program, process, caller, caller_process, scope, kind, name, at_ms }`
-  per calling program (review round 4, R4-1): the caller is the asker, or,
-  when the asker's file is `CLI_NAME` (`enodix-cli`, any folder, `.exe` or
-  not), the nearest ancestor that is not; read at connect by
+  per request (no joining of waiting requests). `caller` is shown only,
+  never trusted (review round 5, R5-1: on Windows a starter names any
+  process of the user as the parent, `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`):
+  the asker, or, when its file is `CLI_NAME` (`enodix-cli`, any folder,
+  `.exe` or not), the nearest ancestor that is not; read at connect by
   `peer::ancestry` (Windows: a Toolhelp snapshot for parents,
   `GetProcessTimes` for the start, `QueryFullProcessImageNameW`; Linux:
   `/proc/<pid>/stat` field 4 and 22, `/proc/<pid>/exe`; elsewhere
-  nothing), walking up while each parent started before its child (else
-  the id was reused: the line stops, no caller), at most 16 deep, the
-  ancestors kept (Windows: opened). A caller is a `ProcessKey { pid,
-started }`; `decided` maps it to an `AgentDecision` kept while
-  `peer::still_runs(key)` (same pid, same start). No caller: the answer
-  holds only for the requests waiting on that question (`outcomes` by
-  question id). No asker path (macOS): refused, nobody asked. An asker
+  nothing), walking up while each parent started before its child, at
+  most 16 deep, the ancestors kept (Windows: opened) for
+  `descends_from_job`. A yes is proven by an `AgentApproval` (32 random
+  bytes, hex; `Debug` hides it): `answer_question(id, true)` makes one,
+  keeps it in `approvals` with an `AgentDecision { id, program, process,
+caller, scope, at_ms, until_ms }` and `APPROVAL_LIFETIME` (8 h,
+  `set_approval_lifetime`), and the requests waiting on the question get
+  it in `Verdict.approval`; the agent's answer carries it
+  (`Answer::Profile/Secret/Locked { approval }`). A request shows one in
+  `Request::{Profile, Secret}.approval`; `decide` allows a tokenless asker
+  outside every job with a live one for its open scope (`approved`), else
+  asks. A job's member is decided by its grant first: an approval is
+  never looked at and never handed out there. A no is not kept. Client:
+  `AgentStore::with_approval`, `received_approval()` (the one handed to
+  this connection, which it then shows on its later requests). No asker
+  path (macOS): refused, nobody asked. An asker
   whose ancestor is one of a live grant's members (`descends_from_job`)
   is refused with no question. The request waits on a `Condvar` until
   `answer_question(id, allow)` or `QUESTION_TIMEOUT` (60 s,
@@ -472,12 +483,17 @@ started }`; `decided` maps it to an `AgentDecision` kept while
   maximum height so the buttons stay (`[data-agent-question-caller]`,
   `[data-agent-question-covers]`). Tests:
   `tests/credential_agent_escapes.rs` (a copy of the test binary named
-  `enodix-cli`: a yes holds for the script that ran it until it ends, a
-  second script asks again; after a yes by hand the same file started for
-  a job by WMI asks again, by `setsid` is refused with no question, the
-  file replaced or not; taking an answer back), the ancestry unit tests
-  in `access.rs` (a reused id stops the line), `credential_agent.rs`
-  (timed-out questions close and leave room), the card's tests (a
+  `enodix-cli`: a script that hands its approval to its next run on stdin
+  is asked once, a second script asks again with its own; after a yes by
+  hand the same file started for a job by WMI asks again, by `setsid` is
+  refused with no question; the reviewer's case, a binary a WMI-started
+  process starts naming the approved script as its parent, asks again; a
+  no is not kept; a job's process showing a valid approval gets only its
+  job's profiles and none handed out), the ancestry unit tests in
+  `access.rs`, `credential_agent.rs` (a wrong, made-up, token-shaped,
+  taken-back or expired approval asks again; it holds only in its own
+  open workspace; it is in no record, question, decision list or `Debug`;
+  timed-out questions close and leave room), the card's tests (a
   `U+202E` path written out). At most `MAX_WAITING` (8)
   requests wait at once and `MAX_QUESTIONS` (4) questions are open;
   beyond, refused at once. `questions()` lists the open ones. The shell's

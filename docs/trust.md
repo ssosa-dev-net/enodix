@@ -291,26 +291,33 @@ The app, not the script, decides what the agent gives out:
   its window: it names the program by the file the system says it runs
   (not a name the program gives), with any invisible or direction-changing
   character in it written out (`\u{202E}`), its process number, the
-  program that started it, and what it asks for of the open workspace.
-- What a yes covers: one running program, until it ends. For `enodix-cli`,
-  which the Python package starts once for each login, that is the program
-  that started it, your script's Python or the shell you typed in, found
-  by its process number and the time it started (so a later process given
-  the same number is another program). Any other program is asked again:
-  a second script, the same `enodix-cli` file started by something else,
-  and a process a job started outside its job. **Refuse** holds the same
-  way. **Take back** in the Credentials view forgets an answer at once;
-  none outlasts the app. Where the system does not say which program
-  started the asker (macOS, or a parent already gone), the answer holds
-  for that one request only. While the card waits, the request waits, for
-  at most a minute, and is then refused and the card closes.
+  program that started it as the system reports it, and what it asks for
+  of the open workspace. What started it is shown for your information
+  only: on Windows a program can name any other program of yours as the
+  parent of a process it starts, so the app decides nothing on it.
+- What a yes covers: a secret. With the yes, the app hands the asking
+  program a random approval, and whoever shows it later is answered with
+  no question, for what a yes gives and no more: the workspace the yes was
+  given in, while it is open. It holds until you take it back
+  (**Take back** in the Credentials view), the app closes, or 8 hours
+  pass. The Python package keeps it in its own memory for as long as your
+  script runs, and gives it to each `enodix-cli` it starts on that
+  program's standard input: never in the environment, an argument or a
+  file, so it shows in no process list and in no `/proc/<pid>/environ`.
+  So a script is asked once. `enodix-cli` run by hand has nowhere to keep
+  it, so each run asks. Any program without it is asked: a second script,
+  and a program a job starts outside its job, whatever it names as its
+  parent. **Refuse** answers that request only; the next one is asked
+  again. A job's processes never get an approval, and one they show is not
+  looked at: their job's token decides. While the card waits, the request
+  waits, for at most a minute, and is then refused and the card closes.
   With nobody to ask (the window hidden or minimised, the vault locked, or
   the app not running and `enodix-cli` alone), it is refused, never
   allowed. The program is told only that it was refused, never why. Even
   with your yes it gets only the open workspace's logins and secrets,
-  never another workspace's. A flood of requests makes one card per
-  program (at most four at once), and only a click answers it: no key
-  does, and nothing on it has the focus.
+  never another workspace's. A flood of requests makes at most four cards
+  at once (the rest are refused at once), and only a click answers one: no
+  key does, and nothing on it has the focus.
 - Each request from outside a job is also shown in a notice, naming the
   program and what it got, and the Credentials view lists under **Asked
   by programs** what was asked lately. What was handed out stays listed
@@ -325,8 +332,11 @@ fork or a daemon, `systemd-run --user`, `at` or cron. On Linux such a
 process, while the job runs, still has the job's processes among its
 ancestors, and the app refuses it without asking. Otherwise it is any
 program of yours outside a job: it gets nothing without your yes, and the
-card names it and what started it (WMI's `WmiPrvSE.exe`, say). If you did
-not start the program the card names, refuse. A job whose processes the app could not hold together (no
+card names it and what the system says started it (WMI's `WmiPrvSE.exe`,
+say, or whatever program it named as its parent). If you did not start
+the program the card names, refuse. On Linux a process whose parent has
+ended is reparented, often to `systemd --user`, and the card then names
+that as what started it. A job whose processes the app could not hold together (no
 job object could be made, or no process group) is the same: its token is
 refused, and its processes count as programs outside a job.
 
@@ -340,10 +350,12 @@ Windows), or, on macOS, one that left the group.
 
 What the question cannot stop:
 
+- A program running as you can read another program's memory: the app's,
+  or your script's, and so the approval your script holds. This is the
+  same limit as any secret a program of yours holds.
 - A program running as you can drive the app's window: send it clicks, or
   press its buttons through the system's accessibility interface (UI
-  Automation on Windows). It can answer its own question that way. This is
-  the same limit as a program of yours reading the app's memory.
+  Automation on Windows). It can answer its own question that way.
 - With the vault off on Windows, your logins are in Credential Manager,
   and any program running as you can read them there without the app:
   Credential Manager keeps no list of which program may read an entry.

@@ -36,7 +36,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use zeroize::Zeroize;
 
 use super::access::{
-    peer, AgentAccess, AgentRequestKind, AgentToken, Asker, REFUSALS_BEFORE_DELAY, REFUSAL_DELAY,
+    peer, AgentAccess, AgentApproval, AgentRequestKind, AgentToken, Asker, REFUSALS_BEFORE_DELAY,
+    REFUSAL_DELAY,
 };
 use super::{
     CredentialProfile, CredentialStore, ProfileAuth, SecretValue, StoreContents, StoreError,
@@ -142,12 +143,18 @@ enum Request {
         /// A job's token ([`AgentToken`]), if the asker has one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
+        /// The approval of the user's earlier yes ([`AgentApproval`]), if
+        /// the asker holds one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<String>,
     },
     Secret {
         scope: String,
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<String>,
     },
 }
 
@@ -159,12 +166,21 @@ enum Answer {
     },
     Profile {
         profile: Option<CredentialProfile>,
+        /// The approval the user's yes to this request handed out, for
+        /// the asker to show from now on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<String>,
     },
     Secret {
         value: Option<SecretValue>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<String>,
     },
     /// The store is a vault that is not unlocked.
-    Locked,
+    Locked {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<String>,
+    },
     /// The asker may not have it ([`AgentAccess`]).
     Refused {
         message: String,
@@ -179,16 +195,32 @@ impl Answer {
     fn hands_out(&self) -> bool {
         matches!(
             self,
-            Self::Profile { profile: Some(_) } | Self::Secret { value: Some(_) }
+            Self::Profile {
+                profile: Some(_),
+                ..
+            } | Self::Secret { value: Some(_), .. }
         )
+    }
+
+    /// The approval it hands out, if any.
+    fn approval(&self) -> Option<&str> {
+        match self {
+            Self::Profile { approval, .. }
+            | Self::Secret { approval, .. }
+            | Self::Locked { approval } => approval.as_deref(),
+            _ => None,
+        }
     }
 
     fn wipe(&mut self) {
         match self {
             Self::Profile {
                 profile: Some(profile),
+                ..
             } => profile.wipe(),
-            Self::Secret { value: Some(value) } => value.wipe(),
+            Self::Secret {
+                value: Some(value), ..
+            } => value.wipe(),
             _ => {}
         }
     }
@@ -202,31 +234,59 @@ fn answer(
     asker: &Asker,
     request: Request,
 ) -> Answer {
-    let (kind, scope, name, token) = match request {
+    let (kind, scope, name, token, approval) = match request {
         Request::Status => {
             return Answer::Status {
                 status: store.vault_status(),
             }
         }
-        Request::Profile { scope, name, token } => (AgentRequestKind::Profile, scope, name, token),
-        Request::Secret { scope, name, token } => (AgentRequestKind::Secret, scope, name, token),
+        Request::Profile {
+            scope,
+            name,
+            token,
+            approval,
+        } => (AgentRequestKind::Profile, scope, name, token, approval),
+        Request::Secret {
+            scope,
+            name,
+            token,
+            approval,
+        } => (AgentRequestKind::Secret, scope, name, token, approval),
     };
     let token = token.map(AgentToken::from_text);
-    let verdict = match access.check(asker, token.as_ref(), kind, &scope, &name) {
+    let approval = approval.map(AgentApproval::from_text);
+    let verdict = match access.check(
+        asker,
+        token.as_ref(),
+        approval.as_ref(),
+        kind,
+        &scope,
+        &name,
+    ) {
         Ok(verdict) => verdict,
         Err(message) => return Answer::Refused { message },
     };
+    let given = verdict
+        .approval
+        .as_ref()
+        .map(|approval| approval.as_str().to_string());
     let answer = if store.vault_status() == VaultStatus::Locked {
-        Answer::Locked
+        Answer::Locked { approval: given }
     } else {
         let failed = |error: StoreError| Answer::Failed { message: error.0 };
         match kind {
             AgentRequestKind::Profile => match store.get(&scope, &name) {
-                Ok(profile) => Answer::Profile { profile },
+                Ok(profile) => Answer::Profile {
+                    profile,
+                    approval: given,
+                },
                 Err(error) => failed(error),
             },
             AgentRequestKind::Secret => match store.get_secret(&scope, &name) {
-                Ok(value) => Answer::Secret { value },
+                Ok(value) => Answer::Secret {
+                    value,
+                    approval: given,
+                },
                 Err(error) => failed(error),
             },
         }
@@ -342,8 +402,8 @@ async fn serve_connection<S: AsyncRead + AsyncWrite>(
         if matches!(
             answer,
             Answer::Refused { .. }
-                | Answer::Profile { profile: None }
-                | Answer::Secret { value: None }
+                | Answer::Profile { profile: None, .. }
+                | Answer::Secret { value: None, .. }
         ) {
             refusals = refusals.saturating_add(1);
             if refusals > REFUSALS_BEFORE_DELAY {
@@ -876,6 +936,11 @@ pub struct AgentStore {
     endpoint: AgentEndpoint,
     /// The job's token it asks with, if it has one.
     token: Option<AgentToken>,
+    /// The approval of the user's yes it asks with: the one it was given
+    /// ([`Self::with_approval`]), until the agent hands out another.
+    approval: Mutex<Option<AgentApproval>>,
+    /// Whether the agent handed out the one it holds now.
+    received: Mutex<bool>,
     connection: Mutex<Connection>,
 }
 
@@ -903,12 +968,42 @@ impl AgentStore {
         Ok(Connection::open(endpoint)?.map(|connection| Self {
             endpoint: endpoint.clone(),
             token,
+            approval: Mutex::new(None),
+            received: Mutex::new(false),
             connection: Mutex::new(connection),
         }))
     }
 
+    /// Asks with `approval`, the user's earlier yes (see
+    /// [`AgentApproval`]): a valid one is answered with no question.
+    pub fn with_approval(self, approval: Option<AgentApproval>) -> Self {
+        *self.approval.lock().unwrap_or_else(PoisonError::into_inner) = approval;
+        self
+    }
+
+    /// The approval the agent handed out to this connection (the user said
+    /// yes to one of its requests), for the program to show next time;
+    /// `None` if it handed out none.
+    pub fn received_approval(&self) -> Option<AgentApproval> {
+        if !*self.received.lock().unwrap_or_else(PoisonError::into_inner) {
+            return None;
+        }
+        self.approval
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     fn token(&self) -> Option<String> {
         self.token.as_ref().map(|token| token.as_str().to_string())
+    }
+
+    fn approval(&self) -> Option<String> {
+        self.approval
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|approval| approval.as_str().to_string())
     }
 
     /// Whether the store the agent serves is a vault, and whether it is
@@ -928,8 +1023,14 @@ impl AgentStore {
     }
 
     fn read(&self, request: &Request) -> Result<Answer, StoreError> {
-        match self.ask(request) {
-            Ok(Answer::Locked) => Err(StoreError(VaultError::Locked.to_string())),
+        let answer = self.ask(request);
+        if let Some(approval) = answer.as_ref().ok().and_then(Answer::approval) {
+            *self.approval.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(AgentApproval::from_text(approval));
+            *self.received.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        }
+        match answer {
+            Ok(Answer::Locked { .. }) => Err(StoreError(VaultError::Locked.to_string())),
             Ok(Answer::Refused { message }) => Err(StoreError(format!(
                 "the app refused to give it out: {message}"
             ))),
@@ -950,7 +1051,7 @@ fn unexpected(answer: &Answer) -> AgentError {
         Answer::Status { .. } => "status",
         Answer::Profile { .. } => "profile",
         Answer::Secret { .. } => "secret",
-        Answer::Locked => "locked",
+        Answer::Locked { .. } => "locked",
         Answer::Refused { .. } => "refused",
         Answer::Failed { .. } => "failed",
     };
@@ -971,9 +1072,10 @@ impl CredentialStore for AgentStore {
             scope: scope.into(),
             name: name.into(),
             token: self.token(),
+            approval: self.approval(),
         };
         match self.read(&request)? {
-            Answer::Profile { profile } => Ok(profile),
+            Answer::Profile { profile, .. } => Ok(profile),
             other => Err(mismatch(&other)),
         }
     }
@@ -995,9 +1097,10 @@ impl CredentialStore for AgentStore {
             scope: scope.into(),
             name: name.into(),
             token: self.token(),
+            approval: self.approval(),
         };
         match self.read(&request)? {
-            Answer::Secret { value } => Ok(value),
+            Answer::Secret { value, .. } => Ok(value),
             other => Err(mismatch(&other)),
         }
     }

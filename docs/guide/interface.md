@@ -32,10 +32,11 @@ it, and the terminals in tabs and split panes.
   and other programs asked the app for lately.
 - **Credential question** (top right): a program that is not a job of
   the app asks for a login or a secret of the open workspace. It names the
-  program's file and process, the program that started it, and what it
-  asks for; **Allow until it ends** (that running program only) or
-  **Refuse**. Nothing is given before the answer. The Credentials view
-  lists the answers that still hold, each with **Take back**.
+  program's file and process, the program the system says started it, and
+  what it asks for; **Allow** (a key for its later requests, until taken
+  back, the app closes or 8 hours pass) or **Refuse**. Nothing is given
+  before the answer. The Credentials view lists the yeses that still hold,
+  each with **Take back**.
 - **Credential request notice** (bottom right): a program that is not a
   job of the app asked for a login or a secret; it names the program and
   what it got. **Dismiss** hides it.

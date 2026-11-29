@@ -4,8 +4,10 @@
   // The card names the program by the file the system says it runs (never
   // a name the program gives), with invisible and direction-changing
   // characters written out, its process number, the program that started
-  // it (the answer holds for that one while it runs), the workspace and
-  // what it asks for. One card per calling program, however often it asks.
+  // it as the system reports it (information only: a program can name
+  // another as its parent, so nothing is decided on it), the workspace and
+  // what it asks for. One card per request. A yes hands the asker a key
+  // that answers its later requests (see `access.rs`).
   // Nothing is focused and no key answers it: only a click on one of its
   // buttons. A long path scrolls inside the card; the buttons stay.
   import { onMount } from "svelte";
@@ -74,7 +76,7 @@
           <span class="pid">{` (process ${question.process})`}</span>{/if}
       </p>
       {#if question.caller && question.caller !== question.program}
-        <p class="label">Started by</p>
+        <p class="label">Started by, as the system reports it</p>
         <p class="program" dir="ltr" data-agent-question-caller>
           {visible(question.caller)}{#if question.callerProcess !== null}
             <span class="pid">{` (process ${question.callerProcess})`}</span
@@ -90,16 +92,11 @@
           : ""}.
       </p>
       <p class="hint" data-agent-question-covers>
-        {#if question.caller}
-          Your answer holds for {question.caller === question.program
-            ? "this program"
-            : "the program that started it"} until it ends; any other program is asked
-          again.
-        {:else}
-          The system does not say which program started it, so your answer holds
-          for this request only.
-        {/if}
-        Allow it only if you started it yourself, for example
+        A yes hands it a key that answers its later requests with no question: a
+        script that uses the enodix Python package keeps it while it runs,
+        <code>enodix-cli</code> run by hand asks each time. The key holds in
+        this workspace until you take it back (Credentials), the app closes, or
+        8 hours pass. Allow it only if you started it yourself, for example
         <code>enodix-cli</code> or a Nornir script in a terminal. It never gets another
         workspace's logins.
       </p>
@@ -115,8 +112,7 @@
         type="button"
         data-agent-question-allow
         onmousedown={(event) => event.preventDefault()}
-        onclick={() => answer(question, true)}
-        >{question.caller ? "Allow until it ends" : "Allow this once"}</button
+        onclick={() => answer(question, true)}>Allow</button
       >
     </div>
   </div>
