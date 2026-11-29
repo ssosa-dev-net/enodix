@@ -5,8 +5,8 @@
 mod support;
 
 use enodix_core::import::csv::{
-    suggest_mapping, ColumnTarget, CsvError, CsvImport, CsvTable, HostField, MappingError,
-    PreviewOutcome, Separator,
+    suggest_mapping, ColumnTarget, CsvError, CsvImport, CsvTable, ExistingProfile, HostField,
+    ImportSetting, MappingError, PreviewOutcome, ProfileChoice, Separator,
 };
 use enodix_core::import::{ImportReport, ReportEntry};
 use enodix_core::workspace::{HostId, Workspace};
@@ -34,11 +34,7 @@ fn custom(key: &str) -> ColumnTarget {
 }
 
 fn import(text: &str, mapping: Vec<ColumnTarget>, target: &str) -> CsvImport {
-    CsvImport {
-        table: table(text),
-        mapping,
-        target: target.into(),
-    }
+    CsvImport::new(table(text), mapping, target)
 }
 
 /// `(line, name, reason)` of each entry.
@@ -353,8 +349,8 @@ fn an_address_with_a_space_or_a_port_fails_its_row_as_new_host_refuses_it() {
                 Some(2),
                 "r1".to_string(),
                 Some(
-                    "write the address without the port (10.0.0.1); a CSV import has no port \
-                     column, so set Port to 2222 in the host's details or on its folder"
+                    "write the address without the port (10.0.0.1); choose to split the port \
+                     off the address, or set Port to 2222 in the host's details or on its folder"
                         .to_string()
                 )
             ),
@@ -371,8 +367,9 @@ fn an_address_with_a_space_or_a_port_fails_its_row_as_new_host_refuses_it() {
                 Some(6),
                 "edge1.example.net:22".to_string(),
                 Some(
-                    "write the address without the port (edge1.example.net); a CSV import has \
-                     no port column, so set Port to 22 in the host's details or on its folder"
+                    "write the address without the port (edge1.example.net); choose to split \
+                     the port off the address, or set Port to 22 in the host's details or on \
+                     its folder"
                         .to_string()
                 )
             ),
@@ -437,11 +434,7 @@ fn a_file_without_a_row_of_column_names_is_told_to_get_one() {
     let (_temp, _root, workspace) = workspace();
     let table = CsvTable::parse(b"r1,10.0.0.1,ISR4321\r\nr2,10.0.0.2,ISR4321\r\n").unwrap();
     let mapping = suggest_mapping(&table.headers);
-    let job = CsvImport {
-        table,
-        mapping,
-        target: String::new(),
-    };
+    let job = CsvImport::new(table, mapping, "");
 
     let error = job.preview(&workspace).unwrap_err();
 
@@ -977,4 +970,993 @@ fn an_import_that_writes_nothing_does_not_reload() {
     let report = job.run(&mut workspace, &[]).unwrap();
     assert_eq!(report.skipped.len(), 1);
     assert_eq!(workspace.revision(), before);
+}
+
+// --- Settings, port, profiles and jump host (#142) ------------------------
+
+fn setting(setting: ImportSetting) -> ColumnTarget {
+    ColumnTarget::Setting { setting }
+}
+
+#[test]
+fn settings_are_suggested_from_their_headers() {
+    let headers: Vec<String> = [
+        "Name",
+        "IP",
+        "Protocol",
+        "Port",
+        "Jump host",
+        "Environment",
+        "Legacy crypto",
+        "Terminal type",
+        "Logging",
+        "Username",
+        "Serial port",
+        "Baud rate",
+        "Data bits",
+        "Parity",
+        "Stop bits",
+        "Flow control",
+        "Credentials",
+        "Password",
+    ]
+    .map(String::from)
+    .into();
+    assert_eq!(
+        suggest_mapping(&headers),
+        [
+            field(HostField::Name),
+            field(HostField::Address),
+            setting(ImportSetting::Protocol),
+            setting(ImportSetting::Port),
+            setting(ImportSetting::JumpHost),
+            setting(ImportSetting::Environment),
+            setting(ImportSetting::LegacyCrypto),
+            setting(ImportSetting::TerminalType),
+            setting(ImportSetting::Logging),
+            ColumnTarget::Username,
+            setting(ImportSetting::SerialPort),
+            setting(ImportSetting::BaudRate),
+            setting(ImportSetting::DataBits),
+            setting(ImportSetting::Parity),
+            setting(ImportSetting::StopBits),
+            setting(ImportSetting::FlowControl),
+            ColumnTarget::Ignore,
+            ColumnTarget::Ignore,
+        ]
+    );
+    // Others as before, and each setting once.
+    let headers: Vec<String> = ["Port", "SSH port", "Env"].map(String::from).into();
+    assert_eq!(
+        suggest_mapping(&headers),
+        [
+            setting(ImportSetting::Port),
+            custom("SSH port"),
+            setting(ImportSetting::Environment)
+        ]
+    );
+}
+
+#[test]
+fn every_setting_lands_in_the_host_file_as_the_app_writes_it() {
+    let (_temp, root, mut workspace) = workspace();
+    let job = import(
+        "name,address,protocol,port,environment,legacy,term,logging\n\
+         r1,192.0.2.1,SSH,2222,Production,yes,VT100,on\n\
+         r2,192.0.2.2,telnet,2323,lab,No,,0\n",
+        vec![
+            field(HostField::Name),
+            field(HostField::Address),
+            setting(ImportSetting::Protocol),
+            setting(ImportSetting::Port),
+            setting(ImportSetting::Environment),
+            setting(ImportSetting::LegacyCrypto),
+            setting(ImportSetting::TerminalType),
+            setting(ImportSetting::Logging),
+        ],
+        "Empty",
+    );
+    let report = job.run(&mut workspace, &[]).unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(
+        read(&root, "Empty/r1.yaml"),
+        "address: 192.0.2.1\nprotocol: ssh\nport: 2222\nlegacy_crypto: true\nlogging: true\n\
+         environment: production\nterminal_type: vt100\n"
+    );
+    // An empty cell sets nothing.
+    assert_eq!(
+        read(&root, "Empty/r2.yaml"),
+        "address: 192.0.2.2\nprotocol: telnet\nport: 2323\nlegacy_crypto: false\nlogging: false\n\
+         environment: lab\n"
+    );
+    let host = workspace
+        .resolve_host(&HostId::new("Empty/r1.yaml"))
+        .unwrap();
+    assert_eq!(host.settings.port.map(|port| port.value), Some(2222));
+}
+
+#[test]
+fn the_serial_settings_land_under_serial() {
+    let (_temp, root, mut workspace) = workspace();
+    let job = import(
+        "name,address,protocol,serial port,baud,data bits,parity,stop bits,flow control\n\
+         console,console,serial,COM3,115200,7,Even,2,Hardware\n",
+        vec![
+            field(HostField::Name),
+            field(HostField::Address),
+            setting(ImportSetting::Protocol),
+            setting(ImportSetting::SerialPort),
+            setting(ImportSetting::BaudRate),
+            setting(ImportSetting::DataBits),
+            setting(ImportSetting::Parity),
+            setting(ImportSetting::StopBits),
+            setting(ImportSetting::FlowControl),
+        ],
+        "Empty",
+    );
+    let report = job.run(&mut workspace, &[]).unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(
+        read(&root, "Empty/console.yaml"),
+        "address: console\nprotocol: serial\nserial:\n  port: COM3\n  baud_rate: 115200\n  \
+         data_bits: 7\n  parity: even\n  stop_bits: 2\n  flow_control: hardware\n"
+    );
+}
+
+/// A value the app would refuse (a host file with it is a problem of the
+/// file) is an error of its row, with the column's name; the other rows
+/// import and nothing is written for the failed ones.
+#[test]
+fn a_value_the_app_would_refuse_fails_its_row_only() {
+    let (_temp, root, mut workspace) = workspace();
+    let before = files(&root);
+    let job = import(
+        "name,address,protocol,port,environment,logging,baud,serial port\n\
+         ok,192.0.2.1,ssh,22,lab,yes,,\n\
+         p1,192.0.2.2,,70000,,,,\n\
+         p2,192.0.2.3,,0,,,,\n\
+         p3,192.0.2.4,,ssh,,,,\n\
+         pr,192.0.2.5,http,,,,,\n\
+         env,192.0.2.6,,,prod,,,\n\
+         log,192.0.2.7,,,,maybe,,\n\
+         baud,192.0.2.8,,,,,0,\n\
+         unc,192.0.2.9,,,,,,\\\\server\\share\n",
+        vec![
+            field(HostField::Name),
+            field(HostField::Address),
+            setting(ImportSetting::Protocol),
+            setting(ImportSetting::Port),
+            setting(ImportSetting::Environment),
+            setting(ImportSetting::Logging),
+            setting(ImportSetting::BaudRate),
+            setting(ImportSetting::SerialPort),
+        ],
+        "Empty",
+    );
+    let report = job.run(&mut workspace, &[]).unwrap();
+    assert_eq!(created(&report), ["Empty/ok.yaml"]);
+    let reasons: Vec<(String, String)> = report
+        .failed
+        .iter()
+        .map(|entry| (entry.name.clone(), entry.reason.clone().unwrap()))
+        .collect();
+    let reason = |name: &str| {
+        reasons
+            .iter()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("{name} did not fail: {reasons:?}"))
+            .1
+            .clone()
+    };
+    assert_eq!(reasons.len(), 8, "{reasons:?}");
+    assert_eq!(
+        reason("p1"),
+        "column port: `port` must be a number from 1 to 65535"
+    );
+    assert!(
+        reason("p2").starts_with("column port: "),
+        "{}",
+        reason("p2")
+    );
+    assert!(
+        reason("p3").starts_with("column port: "),
+        "{}",
+        reason("p3")
+    );
+    assert_eq!(
+        reason("pr"),
+        "column protocol: `protocol` must be one of ssh, telnet, serial"
+    );
+    assert!(
+        reason("env").starts_with("column environment: "),
+        "{}",
+        reason("env")
+    );
+    assert_eq!(
+        reason("log"),
+        "column logging: `logging` must be true or false"
+    );
+    assert!(
+        reason("baud").starts_with("column baud: "),
+        "{}",
+        reason("baud")
+    );
+    assert!(
+        reason("unc").starts_with("column serial port: "),
+        "{}",
+        reason("unc")
+    );
+    let mut after = files(&root);
+    after.retain(|f| f != "Empty/ok.yaml");
+    assert_eq!(after, before);
+}
+
+#[test]
+fn a_port_after_the_address_is_split_off_when_asked() {
+    let (_temp, root, mut workspace) = workspace();
+    let mut job = import(
+        "name,address,port\n\
+         r1,10.0.0.1:2222,\n\
+         r2,10.0.0.2:2222,2222\n\
+         r3,10.0.0.3:2222,22\n\
+         r4,10.0.0.4:99999,\n\
+         r5,10.0.0.5,2200\n\
+         r6,2001:db8::6,\n\
+         r7,10.0.0.7 8,\n",
+        vec![
+            field(HostField::Name),
+            field(HostField::Address),
+            setting(ImportSetting::Port),
+        ],
+        "Empty",
+    );
+    job.split_port = true;
+    let report = job.run(&mut workspace, &[]).unwrap();
+    assert_eq!(
+        created(&report),
+        [
+            "Empty/r1.yaml",
+            "Empty/r2.yaml",
+            "Empty/r5.yaml",
+            "Empty/r6.yaml"
+        ]
+    );
+    assert_eq!(
+        read(&root, "Empty/r1.yaml"),
+        "address: 10.0.0.1\nport: 2222\n"
+    );
+    assert_eq!(
+        read(&root, "Empty/r2.yaml"),
+        "address: 10.0.0.2\nport: 2222\n"
+    );
+    assert_eq!(
+        read(&root, "Empty/r5.yaml"),
+        "address: 10.0.0.5\nport: 2200\n"
+    );
+    assert_eq!(read(&root, "Empty/r6.yaml"), "address: 2001:db8::6\n");
+    let failed = entries(&report.failed);
+    assert_eq!(
+        failed.iter().map(|f| f.1.as_str()).collect::<Vec<_>>(),
+        ["r3", "r4", "r7"]
+    );
+    assert_eq!(
+        failed[0].2.as_deref(),
+        Some("the address 10.0.0.3:2222 has port 2222 after it, but the Port column says 22")
+    );
+    assert_eq!(
+        failed[1].2.as_deref(),
+        Some("99999, after the address 10.0.0.4:99999, is not a port (1 to 65535)")
+    );
+    assert!(failed[2].2.as_deref().unwrap().contains("space"));
+}
+
+#[test]
+fn a_row_named_by_its_address_is_named_without_the_split_port() {
+    let (_temp, root, mut workspace) = workspace();
+    let mut job = import("ip\n10.0.0.1:2222\n", vec![field(HostField::Address)], "");
+    job.split_port = true;
+    let report = job.run(&mut workspace, &[]).unwrap();
+    assert_eq!(created(&report), ["10.0.0.1.yaml"]);
+    assert_eq!(
+        read(&root, "10.0.0.1.yaml"),
+        "address: 10.0.0.1\nport: 2222\n"
+    );
+}
+
+#[test]
+fn a_username_column_proposes_one_profile_per_username_and_the_user_names_them() {
+    let (_temp, root, mut workspace) = workspace();
+    let csv = "name,address,user,password\n\
+               r1,192.0.2.1,admin,hunter2\n\
+               r2,192.0.2.2,netops,hunter3\n\
+               r3,192.0.2.3,admin,hunter2\n\
+               r4,192.0.2.4,,\n\
+               r5,192.0.2.5,guest,x\n\
+               r6,bad address,admin,hunter2\n";
+    let mapping = suggest_mapping(&table(csv).headers);
+    assert_eq!(mapping[2], ColumnTarget::Username);
+    let mut job = import(csv, mapping, "Empty");
+
+    // The proposal: distinct usernames of the rows that will be written, in
+    // the order of the file; rows without one give none.
+    let preview = job.preview(&workspace).unwrap();
+    let proposed: Vec<_> = preview
+        .proposed_profiles
+        .iter()
+        .map(|p| (p.username.as_str(), p.suggested_name.as_str(), p.rows))
+        .collect();
+    assert_eq!(
+        proposed,
+        [
+            ("admin", "admin", 2),
+            ("netops", "netops", 1),
+            ("guest", "guest", 1)
+        ]
+    );
+
+    // The user names two of them; guest gets no profile.
+    job.profiles = vec![
+        ProfileChoice {
+            username: "admin".into(),
+            name: "lab-admin".into(),
+        },
+        ProfileChoice {
+            username: "netops".into(),
+            name: "  ".into(),
+        },
+    ];
+    let report = job.run(&mut workspace, &[]).unwrap();
+    assert_eq!(report.created.len(), 5);
+    assert_eq!(
+        read(&root, "Empty/r1.yaml"),
+        "address: 192.0.2.1\ncredential_profile: lab-admin\n"
+    );
+    assert_eq!(read(&root, "Empty/r2.yaml"), "address: 192.0.2.2\n");
+    assert_eq!(
+        read(&root, "Empty/r3.yaml"),
+        "address: 192.0.2.3\ncredential_profile: lab-admin\n"
+    );
+    assert_eq!(read(&root, "Empty/r5.yaml"), "address: 192.0.2.5\n");
+    // What the user has to set up, since an import stores no password: the
+    // profile, the username it was proposed for and how many hosts use it.
+    assert_eq!(
+        report
+            .profiles
+            .iter()
+            .map(|p| (p.name.as_str(), p.username.as_str(), p.hosts))
+            .collect::<Vec<_>>(),
+        [("lab-admin", "admin", 2)]
+    );
+    // No password, and no username, in any file.
+    for file in files(&root) {
+        if file.ends_with(".yaml") {
+            let text = read(&root, &file);
+            assert!(!text.contains("hunter"), "{file}");
+            for word in ["username", "netops", "guest"] {
+                assert!(!text.contains(word), "{file}: {word}");
+            }
+        }
+    }
+    assert!(report.skipped.iter().any(|e| e.name == "password"));
+}
+
+#[test]
+fn a_profile_column_names_the_profile_and_an_invalid_name_fails_its_row() {
+    let (_temp, root, mut workspace) = workspace();
+    let job = import(
+        "name,address,credential profile\n\
+         r1,192.0.2.1,lab-admin\n\
+         r2,192.0.2.2,\n\
+         r3,192.0.2.3,bad\u{7}name\n",
+        vec![
+            field(HostField::Name),
+            field(HostField::Address),
+            setting(ImportSetting::CredentialProfile),
+        ],
+        "Empty",
+    );
+    let report = job.run(&mut workspace, &[]).unwrap();
+    assert_eq!(created(&report), ["Empty/r1.yaml", "Empty/r2.yaml"]);
+    assert_eq!(
+        read(&root, "Empty/r1.yaml"),
+        "address: 192.0.2.1\ncredential_profile: lab-admin\n"
+    );
+    assert_eq!(report.failed.len(), 1);
+    assert!(report.failed[0]
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("control characters"));
+}
+
+#[test]
+fn a_jump_host_names_a_host_of_the_workspace_or_of_the_file() {
+    let (_temp, root, mut workspace) = workspace();
+    let job = import(
+        "name,address,jump host\n\
+         bastion,192.0.2.1,\n\
+         by-name,192.0.2.2,sw1\n\
+         by-id,192.0.2.3,Core/core-r1.yaml\n\
+         in-file,192.0.2.4,BASTION\n\
+         in-file-id,192.0.2.5,Empty/bastion.yaml\n\
+         lost,192.0.2.6,nowhere\n\
+         self,192.0.2.7,self\n",
+        vec![
+            field(HostField::Name),
+            field(HostField::Address),
+            setting(ImportSetting::JumpHost),
+        ],
+        "Empty",
+    );
+    let report = job.run(&mut workspace, &[]).unwrap();
+    assert_eq!(
+        created(&report),
+        [
+            "Empty/bastion.yaml",
+            "Empty/by-name.yaml",
+            "Empty/by-id.yaml",
+            "Empty/in-file.yaml",
+            "Empty/in-file-id.yaml"
+        ]
+    );
+    assert_eq!(
+        read(&root, "Empty/by-name.yaml"),
+        "address: 192.0.2.2\njump_host: Access/sw1.yaml\n"
+    );
+    assert_eq!(
+        read(&root, "Empty/by-id.yaml"),
+        "address: 192.0.2.3\njump_host: Core/core-r1.yaml\n"
+    );
+    assert_eq!(
+        read(&root, "Empty/in-file.yaml"),
+        "address: 192.0.2.4\njump_host: Empty/bastion.yaml\n"
+    );
+    assert_eq!(
+        read(&root, "Empty/in-file-id.yaml"),
+        "address: 192.0.2.5\njump_host: Empty/bastion.yaml\n"
+    );
+    let failed = entries(&report.failed);
+    assert_eq!(failed.len(), 2);
+    assert!(failed[0]
+        .2
+        .as_deref()
+        .unwrap()
+        .starts_with("jump host nowhere"));
+    assert_eq!(
+        failed[1].2.as_deref(),
+        Some("the jump host self is the host itself")
+    );
+    // The chain works as connecting would need it.
+    let host = workspace
+        .resolve_host(&HostId::new("Empty/in-file.yaml"))
+        .unwrap();
+    assert_eq!(workspace.jump_chain(&host).unwrap().len(), 1);
+}
+
+#[test]
+fn a_confirmed_existing_host_takes_the_settings_of_its_row_and_keeps_the_rest() {
+    let (_temp, root, mut workspace) = workspace();
+    let job = import(
+        "name,address,port,environment\ncore-r1,10.0.0.1,2200,\n",
+        vec![
+            field(HostField::Name),
+            field(HostField::Address),
+            setting(ImportSetting::Port),
+            setting(ImportSetting::Environment),
+        ],
+        "Core",
+    );
+    let report = job
+        .run(&mut workspace, &[HostId::new("Core/core-r1.yaml")])
+        .unwrap();
+    assert_eq!(report.updated.len(), 1);
+    let text = read(&root, "Core/core-r1.yaml");
+    assert!(text.contains("port: 2200\n"), "{text}");
+    assert!(text.contains("vendor: Arista\n"), "{text}");
+    assert!(!text.contains("environment"), "{text}");
+}
+
+#[test]
+fn settings_columns_are_mapped_once_and_the_username_does_not_mix_with_the_profile() {
+    let (_temp, _root, workspace) = workspace();
+    let twice = import(
+        "a,b,c\n1,2,3\n",
+        vec![
+            field(HostField::Address),
+            setting(ImportSetting::Port),
+            setting(ImportSetting::Port),
+        ],
+        "",
+    );
+    assert_eq!(
+        twice.preview(&workspace).unwrap_err().to_string(),
+        "more than one column is mapped to port"
+    );
+    let users = import(
+        "a,b,c\n1,2,3\n",
+        vec![
+            field(HostField::Address),
+            ColumnTarget::Username,
+            ColumnTarget::Username,
+        ],
+        "",
+    );
+    assert_eq!(
+        users.preview(&workspace).unwrap_err().to_string(),
+        "more than one column is mapped to the username"
+    );
+    let both = import(
+        "a,b,c\n1,2,3\n",
+        vec![
+            field(HostField::Address),
+            ColumnTarget::Username,
+            setting(ImportSetting::CredentialProfile),
+        ],
+        "",
+    );
+    assert!(matches!(
+        both.preview(&workspace).unwrap_err(),
+        MappingError::UsernameAndProfile
+    ));
+}
+
+#[test]
+fn a_row_that_fails_to_find_its_jump_host_leaves_no_new_folder() {
+    let (_temp, root, mut workspace) = workspace();
+    let job = import(
+        "name,address,folder,jump host\n\
+         lost,192.0.2.1,Brand/New,nowhere\n\
+         fine,192.0.2.2,Other/Dir,sw1\n",
+        vec![
+            field(HostField::Name),
+            field(HostField::Address),
+            ColumnTarget::FolderPath,
+            setting(ImportSetting::JumpHost),
+        ],
+        "Empty",
+    );
+    let preview = job.preview(&workspace).unwrap();
+    assert_eq!(preview.new_folders, ["Empty/Other", "Empty/Other/Dir"]);
+    let report = job.run(&mut workspace, &[]).unwrap();
+    assert_eq!(report.created_folders, ["Empty/Other", "Empty/Other/Dir"]);
+    assert!(!root.join("Empty/Brand").exists());
+}
+
+// --- The review of #204: profile names and jump hosts that fail -----------
+
+fn choice(username: &str, name: &str) -> ProfileChoice {
+    ProfileChoice {
+        username: username.into(),
+        name: name.into(),
+    }
+}
+
+fn users_import(users: &[&str]) -> CsvImport {
+    let mut csv = String::from("name,address,user\n");
+    for (index, user) in users.iter().enumerate() {
+        csv.push_str(&format!("h{index},192.0.2.{},{user}\n", index + 1));
+    }
+    import(
+        &csv,
+        vec![
+            field(HostField::Name),
+            field(HostField::Address),
+            ColumnTarget::Username,
+        ],
+        "Empty",
+    )
+}
+
+fn outcome_kinds(preview: &enodix_core::import::csv::ImportPreview) -> Vec<&'static str> {
+    preview
+        .rows
+        .iter()
+        .map(|row| match row.outcome {
+            PreviewOutcome::Create { .. } => "create",
+            PreviewOutcome::Fail { .. } => "fail",
+            _ => "other",
+        })
+        .collect()
+}
+
+#[test]
+fn suggested_profile_names_are_one_name_ignoring_case_so_no_two_usernames_share_one() {
+    let (_temp, _root, workspace) = workspace();
+    let job = users_import(&["admin", "Admin", "ADMIN", "ops"]);
+    let preview = job.preview(&workspace).unwrap();
+    let suggested: Vec<&str> = preview
+        .proposed_profiles
+        .iter()
+        .map(|p| p.suggested_name.as_str())
+        .collect();
+    assert_eq!(suggested, ["admin", "Admin-2", "ADMIN-3", "ops"]);
+    assert!(preview
+        .proposed_profiles
+        .iter()
+        .all(|p| p.problem.is_none()));
+}
+
+#[test]
+fn two_usernames_cannot_choose_the_same_profile_and_their_rows_fail_saying_so() {
+    let (_temp, root, mut workspace) = workspace();
+    let mut job = users_import(&["admin", "netops", "ops"]);
+    // The same name, and the same ignoring case.
+    job.profiles = vec![
+        choice("admin", "shared"),
+        choice("netops", "SHARED"),
+        choice("ops", "ops"),
+    ];
+    let preview = job.preview(&workspace).unwrap();
+    let problems: Vec<(&str, bool)> = preview
+        .proposed_profiles
+        .iter()
+        .map(|p| (p.username.as_str(), p.problem.is_some()))
+        .collect();
+    assert_eq!(
+        problems,
+        [("admin", true), ("netops", true), ("ops", false)]
+    );
+    assert!(preview.proposed_profiles[0]
+        .problem
+        .as_deref()
+        .unwrap()
+        .contains("also chosen for user netops"));
+    assert_eq!(outcome_kinds(&preview), ["fail", "fail", "create"]);
+
+    let report = job.run(&mut workspace, &[]).unwrap();
+    assert_eq!(created(&report), ["Empty/h2.yaml"]);
+    assert_eq!(report.failed.len(), 2);
+    assert_eq!(
+        report
+            .profiles
+            .iter()
+            .map(|p| (p.name.as_str(), p.username.as_str()))
+            .collect::<Vec<_>>(),
+        [("ops", "ops")]
+    );
+    assert!(!root.join("Empty/h0.yaml").exists());
+
+    // Resolved: each has its own.
+    job.profiles = vec![choice("admin", "shared"), choice("netops", "shared-2")];
+    let preview = job.preview(&workspace).unwrap();
+    assert!(preview
+        .proposed_profiles
+        .iter()
+        .all(|p| p.problem.is_none()));
+}
+
+#[test]
+fn a_chosen_name_may_be_an_existing_profile_only_for_its_own_username() {
+    let (_temp, _root, mut workspace) = workspace();
+    let mut job = users_import(&["admin", "root"]);
+    job.existing_profiles = vec![
+        ExistingProfile {
+            name: "Admin".into(),
+            username: "admin".into(),
+        },
+        ExistingProfile {
+            name: "ROOT".into(),
+            username: "someone".into(),
+        },
+    ];
+    // Suggestions keep clear of profiles that log in as another user.
+    let preview = job.preview(&workspace).unwrap();
+    let suggested: Vec<&str> = preview
+        .proposed_profiles
+        .iter()
+        .map(|p| p.suggested_name.as_str())
+        .collect();
+    assert_eq!(suggested, ["admin", "root-2"]);
+
+    job.profiles = vec![choice("admin", "admin"), choice("root", "root")];
+    let preview = job.preview(&workspace).unwrap();
+    // admin: an existing profile of admin, nothing to set up. root: taken.
+    assert!(preview.proposed_profiles[0].exists);
+    assert!(preview.proposed_profiles[0].problem.is_none());
+    assert!(!preview.proposed_profiles[1].exists);
+    assert_eq!(
+        preview.proposed_profiles[1].problem.as_deref(),
+        Some("a profile called ROOT already exists for user someone: choose another name, or none")
+    );
+    let report = job.run(&mut workspace, &[]).unwrap();
+    assert_eq!(created(&report), ["Empty/h0.yaml"]);
+    assert_eq!(report.failed.len(), 1);
+    // The existing profile is used, and it is not asked to be set up.
+    assert!(report.profiles.is_empty(), "{:?}", report.profiles);
+}
+
+#[test]
+fn a_row_whose_jump_host_is_a_row_that_fails_fails_too() {
+    let (_temp, root, mut workspace) = workspace();
+    let job = import(
+        "name,address,jump host\n\
+         tochained,10.0.0.9,lost\n\
+         lost,10.0.0.10,nowhere\n\
+         deeper,10.0.0.11,tochained\n\
+         fine,10.0.0.12,sw1\n",
+        vec![
+            field(HostField::Name),
+            field(HostField::Address),
+            setting(ImportSetting::JumpHost),
+        ],
+        "Empty",
+    );
+    let preview = job.preview(&workspace).unwrap();
+    assert_eq!(outcome_kinds(&preview), ["fail", "fail", "fail", "create"]);
+    let report = job.run(&mut workspace, &[]).unwrap();
+    assert_eq!(created(&report), ["Empty/fine.yaml"]);
+    let failed = entries(&report.failed);
+    assert_eq!(failed.len(), 3);
+    assert!(failed[0]
+        .2
+        .as_deref()
+        .unwrap()
+        .contains("a host of the file that is not imported"));
+    assert!(!root.join("Empty/tochained.yaml").exists());
+    assert!(!root.join("Empty/deeper.yaml").exists());
+}
+
+#[test]
+fn jump_hosts_that_loop_among_the_rows_fail_those_rows() {
+    let (_temp, root, mut workspace) = workspace();
+    let job = import(
+        "name,address,jump host\n\
+         a,10.0.0.1,b\n\
+         b,10.0.0.2,c\n\
+         c,10.0.0.3,a\n\
+         d,10.0.0.4,a\n\
+         e,10.0.0.5,sw1\n",
+        vec![
+            field(HostField::Name),
+            field(HostField::Address),
+            setting(ImportSetting::JumpHost),
+        ],
+        "Empty",
+    );
+    let report = job.run(&mut workspace, &[]).unwrap();
+    // The three in the loop, and d, which goes through them.
+    assert_eq!(created(&report), ["Empty/e.yaml"]);
+    let failed = entries(&report.failed);
+    assert_eq!(failed.len(), 4);
+    assert!(failed[0]
+        .2
+        .as_deref()
+        .unwrap()
+        .starts_with("the jump hosts form a loop: a → b → c → a"));
+    assert!(!root.join("Empty/d.yaml").exists());
+}
+
+#[test]
+fn a_credential_profile_header_is_a_profile_not_a_secret() {
+    let headers: Vec<String> = ["Credential profile", "Credentials"]
+        .map(String::from)
+        .into();
+    assert_eq!(
+        suggest_mapping(&headers),
+        [
+            setting(ImportSetting::CredentialProfile),
+            ColumnTarget::Ignore
+        ]
+    );
+}
+
+#[test]
+fn a_file_with_a_username_and_a_credential_profile_header_suggests_the_first_only() {
+    let headers: Vec<String> = ["Username", "Credential profile"].map(String::from).into();
+    assert_eq!(
+        suggest_mapping(&headers),
+        [ColumnTarget::Username, custom("Credential profile")]
+    );
+    let headers: Vec<String> = ["Credential profile", "Username"].map(String::from).into();
+    assert_eq!(
+        suggest_mapping(&headers),
+        [
+            setting(ImportSetting::CredentialProfile),
+            custom("Username")
+        ]
+    );
+}
+
+#[test]
+fn the_error_for_a_username_and_a_profile_column_reads_as_one_line() {
+    let (_temp, _root, workspace) = workspace();
+    let job = import(
+        "a,b,c\n1,2,3\n",
+        vec![
+            field(HostField::Address),
+            ColumnTarget::Username,
+            setting(ImportSetting::CredentialProfile),
+        ],
+        "",
+    );
+    assert_eq!(
+        job.preview(&workspace).unwrap_err().to_string(),
+        "a column is mapped to the username and another to the credential profile: choose \
+         one, as the username column proposes the profiles"
+    );
+}
+
+#[test]
+fn a_bracketed_ipv6_address_with_a_port_is_split_when_asked() {
+    let (_temp, root, mut workspace) = workspace();
+    let mut job = import(
+        "name,address\nv6,[2001:db8::1]:830\nplain,2001:db8::2\n",
+        vec![field(HostField::Name), field(HostField::Address)],
+        "Empty",
+    );
+    job.split_port = true;
+    let report = job.run(&mut workspace, &[]).unwrap();
+    assert_eq!(created(&report), ["Empty/v6.yaml", "Empty/plain.yaml"]);
+    assert_eq!(
+        read(&root, "Empty/v6.yaml"),
+        "address: 2001:db8::1\nport: 830\n"
+    );
+    assert_eq!(read(&root, "Empty/plain.yaml"), "address: 2001:db8::2\n");
+}
+
+// --- A large file does not stall the app (the workspace lock is held while
+// the preview is planned) -------------------------------------------------
+
+/// Jump hosts and profiles of thousands of rows are planned in time that
+/// grows with the rows: a chain that ends at a missing host (every row
+/// fails, one pass each when it was repeated), a loop, a tree under one
+/// bastion, and a username for each row. The bound is generous (a debug
+/// build on a slow machine takes about a tenth of it).
+#[test]
+fn thousands_of_rows_with_jump_hosts_and_usernames_are_planned_quickly() {
+    use std::time::{Duration, Instant};
+
+    const ROWS: usize = 4000;
+    let (_temp, _root, workspace) = workspace();
+    let mapping = || {
+        vec![
+            field(HostField::Name),
+            field(HostField::Address),
+            setting(ImportSetting::JumpHost),
+            ColumnTarget::Username,
+        ]
+    };
+    let file = |jump: &dyn Fn(usize) -> String| {
+        let mut csv = String::from("name,address,jump host,user\n");
+        for row in 0..ROWS {
+            csv.push_str(&format!(
+                "h{row},10.{}.{}.{},{},user{row}\n",
+                row / 65536,
+                (row / 256) % 256,
+                row % 256,
+                jump(row)
+            ));
+        }
+        csv
+    };
+    let timed = |csv: String| {
+        let started = Instant::now();
+        let preview = import(&csv, mapping(), "Empty")
+            .preview(&workspace)
+            .unwrap();
+        (preview, started.elapsed())
+    };
+    let bound = Duration::from_secs(20);
+
+    // h0 -> h1 -> ... -> missing: every row fails.
+    let (preview, took) = timed(file(&|row| {
+        if row + 1 < ROWS {
+            format!("h{}", row + 1)
+        } else {
+            "missing".into()
+        }
+    }));
+    assert!(took < bound, "a chain took {took:?}");
+    assert!(preview
+        .rows
+        .iter()
+        .all(|row| matches!(row.outcome, PreviewOutcome::Fail { .. })));
+
+    // One loop through every row.
+    let (preview, took) = timed(file(&|row| format!("h{}", (row + 1) % ROWS)));
+    assert!(took < bound, "a loop took {took:?}");
+    assert!(preview
+        .rows
+        .iter()
+        .all(|row| matches!(row.outcome, PreviewOutcome::Fail { .. })));
+
+    // A bastion and everything else behind it, or behind the host before it
+    // (chains of any length that end well).
+    let (preview, took) = timed(file(&|row| match row {
+        0 => String::new(),
+        row if row % 2 == 0 => "h0".into(),
+        row => format!("h{}", row - 1),
+    }));
+    assert!(took < bound, "a tree took {took:?}");
+    assert_eq!(preview.rows.len(), ROWS);
+    assert!(preview
+        .rows
+        .iter()
+        .all(|row| matches!(row.outcome, PreviewOutcome::Create { .. })));
+    assert_eq!(preview.proposed_profiles.len(), ROWS);
+}
+
+/// A loop through a whole file names itself once, shortly: no reason lists
+/// the rows of the loop, so what goes to the window grows with the rows and
+/// no faster (it was every host of the loop in every row of it).
+#[test]
+fn a_loop_through_twenty_thousand_rows_gives_short_reasons_and_a_small_preview() {
+    const ROWS: usize = 20_000;
+    let (_temp, _root, mut workspace) = workspace();
+    let mut csv = String::from("name,address,jump host\n");
+    for row in 0..ROWS {
+        csv.push_str(&format!(
+            "host-with-a-longish-name-{row},10.{}.{}.{},host-with-a-longish-name-{}\n",
+            row / 65536,
+            (row / 256) % 256,
+            row % 256,
+            (row + 1) % ROWS
+        ));
+    }
+    let job = import(
+        &csv,
+        vec![
+            field(HostField::Name),
+            field(HostField::Address),
+            setting(ImportSetting::JumpHost),
+        ],
+        "Empty",
+    );
+    let preview = job.preview(&workspace).unwrap();
+    let sent = serde_json::to_string(&preview).unwrap().len();
+    let longest = preview
+        .rows
+        .iter()
+        .map(|row| match &row.outcome {
+            PreviewOutcome::Fail { reason } => reason.chars().count(),
+            _ => 0,
+        })
+        .max()
+        .unwrap();
+    assert!(longest <= 300, "a reason of {longest} characters");
+    // About 250 bytes a row; 1 KiB a row is a wide margin and 20 MB in all.
+    assert!(
+        sent < ROWS * 1024,
+        "the preview of {ROWS} rows is {sent} bytes"
+    );
+    let first = match &preview.rows[0].outcome {
+        PreviewOutcome::Fail { reason } => reason.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        first.starts_with(
+            "the jump hosts form a loop of 20000 hosts: host-with-a-longish-name-0 → "
+        ),
+        "{first}"
+    );
+    assert!(first.ends_with(" and 19996 more"), "{first}");
+
+    let report = job.run(&mut workspace, &[]).unwrap();
+    assert_eq!(report.failed.len(), ROWS);
+    let sent = serde_json::to_string(&report).unwrap().len();
+    assert!(sent < ROWS * 1024, "the report is {sent} bytes");
+}
+
+/// Reasons never list other rows or an unbounded value: a very long name or
+/// value is cut.
+#[test]
+fn a_reason_is_never_longer_than_the_cap() {
+    let (_temp, _root, workspace) = workspace();
+    let long = "x".repeat(5000);
+    let job = import(
+        &format!("name,address,protocol\nok,192.0.2.1,{long}\n"),
+        vec![
+            field(HostField::Name),
+            field(HostField::Address),
+            setting(ImportSetting::Protocol),
+        ],
+        "Empty",
+    );
+    let preview = job.preview(&workspace).unwrap();
+    match &preview.rows[0].outcome {
+        PreviewOutcome::Fail { reason } => {
+            assert!(reason.chars().count() <= 300, "{}", reason.len());
+        }
+        other => panic!("{other:?}"),
+    }
 }

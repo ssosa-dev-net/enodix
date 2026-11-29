@@ -594,7 +594,10 @@ r5:
     let job = import(hosts, None, None, "Empty");
     let preview = job.preview(&ws).unwrap();
     let r1 = preview.hosts[0].host.as_ref().unwrap();
-    assert_eq!((r1.address.as_str(), r1.port), ("10.1.0.1", Some(2222)));
+    assert_eq!(
+        (r1.address.as_str(), r1.settings.port),
+        ("10.1.0.1", Some(2222))
+    );
 
     let report = job.run(&mut ws, &[]).unwrap();
     assert_eq!(
