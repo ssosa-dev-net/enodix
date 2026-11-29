@@ -59,6 +59,11 @@ pub struct SftpQuirks {
     keep_at_most: Mutex<Option<u64>>,
     /// Removing a file is refused as permission denied.
     refuse_remove: AtomicBool,
+    /// Renaming fails (a plain failure, as OpenSSH answers).
+    refuse_rename: AtomicBool,
+    /// A rename over an existing file replaces it (a device with the
+    /// posix-rename extension), instead of failing as SFTP v3's does.
+    rename_replaces: AtomicBool,
     /// Writes past this many bytes of a file fail, as on a full disk
     /// (SFTP v3 has no code for it: OpenSSH answers a plain failure).
     full_after: Mutex<Option<u64>>,
@@ -70,6 +75,8 @@ impl Default for SftpQuirks {
             hold: watch::Sender::new(None),
             keep_at_most: Mutex::new(None),
             refuse_remove: AtomicBool::new(false),
+            refuse_rename: AtomicBool::new(false),
+            rename_replaces: AtomicBool::new(false),
             full_after: Mutex::new(None),
         }
     }
@@ -93,6 +100,14 @@ impl SftpQuirks {
 
     pub fn refuse_remove(&self) {
         self.refuse_remove.store(true, Ordering::SeqCst);
+    }
+
+    pub fn refuse_rename(&self) {
+        self.refuse_rename.store(true, Ordering::SeqCst);
+    }
+
+    pub fn rename_replaces(&self) {
+        self.rename_replaces.store(true, Ordering::SeqCst);
     }
 
     /// From now on, a write that would take a file past `bytes` fails: the
@@ -359,7 +374,11 @@ impl russh_sftp::server::Handler for FolderServer {
         if fs::symlink_metadata(&from).is_err() {
             return Err(StatusCode::NoSuchFile.into());
         }
-        if fs::symlink_metadata(&to).is_ok() {
+        if self.quirks.refuse_rename.load(Ordering::SeqCst) {
+            return Err(StatusCode::Failure.into());
+        }
+        if fs::symlink_metadata(&to).is_ok() && !self.quirks.rename_replaces.load(Ordering::SeqCst)
+        {
             return Err(StatusCode::Failure.into());
         }
         fs::rename(from, to).map_err(|e| refusal(&e))?;

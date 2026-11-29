@@ -171,6 +171,10 @@ pub enum TransferState {
         /// Whether the size was checked, in words.
         size: String,
         checked: bool,
+        /// How it came to be at its name, in words, when that is worth
+        /// saying (#168): the old file removed just before the rename, an
+        /// SCP upload written in place.
+        placed: Option<String>,
     },
     Failed {
         /// The device's words, or the app's.
@@ -199,6 +203,7 @@ impl From<&Status> for TransferState {
                 hashes: done.hashes.clone(),
                 size: done.size.to_string(),
                 checked: done.size == SizeCheck::Checked,
+                placed: done.placed.note().map(str::to_owned),
             },
             Status::Finished(Outcome::Failed { error, partial }) => Self::Failed {
                 reason: error.to_string(),

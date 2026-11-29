@@ -1224,6 +1224,11 @@
               <p class="outcome" data-transfer-outcome>
                 {state.checked ? "The size was checked." : sentence(state.size)}
               </p>
+              {#if state.placed}
+                <p class="outcome" data-transfer-placed>
+                  {sentence(state.placed)}
+                </p>
+              {/if}
               {#if state.hashes}
                 <dl class="hashes">
                   <dt>MD5</dt>

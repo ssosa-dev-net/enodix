@@ -138,6 +138,8 @@ export type TransferState =
       hashes: { md5: string; sha256: string } | null;
       size: string;
       checked: boolean;
+      /** How it came to be at its name, when that is worth saying (#168). */
+      placed: string | null;
     }
   | { kind: "failed"; reason: string; hint: string | null; partial: string }
   | { kind: "cancelled"; partial: string };

@@ -398,6 +398,9 @@ impl Sender {
                     "Sent {} bytes to {remote}; {}.",
                     done.bytes, done.size
                 ));
+                if let Some(note) = done.placed.note() {
+                    self.line(&format!("Note: {note}."));
+                }
                 match self.checked(&done, cancel).await {
                     None => (HostState::Done, Some(done.bytes)),
                     Some(reason) => (failed(reason), None),

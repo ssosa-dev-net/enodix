@@ -145,6 +145,17 @@ direction, name, progress and speed.
   button, to compare with the device's own check: `verify /md5 flash:x`
   on IOS, `bash md5sum /mnt/flash/x` on EOS, `file checksum md5 /var/tmp/x`
   on Junos. The app does not run that command for you.
+- A failed or cancelled transfer keeps the file that was there. An SFTP
+  upload is written under a hidden name in the same folder
+  (`.<name>.part-<digits>`) and renamed over the file when it is whole; a
+  download is written to `.<name>.part` beside the destination and renamed
+  over it. Where a device cannot rename over a file (SFTP version 3, most
+  devices), the old file is removed just before the rename, once the new one
+  is whole, and the transfer says so. If that last rename fails, the old file
+  is gone and the transfer says where the new one is kept. Over SCP, which
+  cannot rename, an upload writes to the file's own name and says so: a
+  failure can leave a partial file in the old one's place. A download over
+  SCP uses a `.part` file like the others.
 - A cancelled or failed SFTP upload removes its partial file and says so;
   where it cannot (the connection is gone, the login may not delete) it
   says the partial file remains. Over SCP nothing can be removed: the

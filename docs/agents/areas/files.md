@@ -388,8 +388,33 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
     is kept: links are counted). A lost SFTP link is also noticed before
     the next transfer starts.
   - How bytes move: a 256 KiB local buffer (`BUFFER_SIZE`), never the
-    whole file; uploads write to the final name (`Sftp::create`
-    truncates; no temporary name and rename). The stall rule: each SFTP
+    whole file; SFTP uploads write to a temporary name beside the
+    target (`remote_temp`: `<folder>/.<name>.part-<10 hex>`, the name cut
+    to 200 bytes, no `/` in it, a random token checked free with a `stat`)
+    and `place_upload` renames it over the target (#168): a rename
+    refused as `AlreadyExists` (SFTP v3) removes the old file and
+    renames again (`Placed::RemovedThenRenamed`; if that second rename
+    fails the old file is gone and `Partial::RemainsOnDevice` names the
+    temporary file that holds the new one); nothing in `place_upload` is
+    cancellable (a cancel during it is ignored: the file is whole). A
+    failed or cancelled upload removes the temporary file, never the
+    target. SCP uploads write to the final name (`Placed::InPlace`: SCP has
+    no rename and no temp or `.part` name is built for the remote side, so
+    `scp_path` is not involved; a failure may leave a partial file in the
+    old one's place, which `Done.placed.note()` / the Files tab
+    (`[data-transfer-placed]`) / the file job's log say). Downloads (SFTP and SCP)
+    write to `free_part(local)` (`.<name>.part`, `.<name>.2.part`... the
+    first name nothing is at, made with `create_new`), checked for the
+    announced size there, and renamed over the target
+    (`place_download`; a failed rename removes the part file). Tests:
+    `tests/transfers.rs` (a cancelled or failed upload keeps the old file,
+    the three placements, a refused rename, names with spaces, quotes and
+    240 characters stay in their folder, downloads keep the old copy over
+    SFTP and SCP); the test server's `refuse_rename` and `rename_replaces`
+    quirks. Verified on the lab (SR Linux, cEOS, FRR, cJunos, and
+    CSR over SCP): uploading a new file through the temporary name and
+    renaming it, and downloading through the `.part` file. Not verified on a
+    device: replacing an existing file (the lab check uploads a new name). The stall rule: each SFTP
     request (create, open, each write and read, `finish`) is bounded by
     `Sftp::stall_limit` (three connect timeouts); SCP's own waits are
     bounded the same way (`ScpError::TimedOut` → `Stalled`). Each SFTP

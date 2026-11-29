@@ -16,6 +16,12 @@
 //!   after a download the local file's size is compared with what the
 //!   device said (SFTP's stat, SCP's header); an SCP upload cannot be
 //!   checked, and its outcome says so;
+//! - an SFTP upload is written under a temporary name beside the target
+//!   and renamed over it when whole, so a failure or a cancel leaves the
+//!   file that was there (#168); where the device cannot rename over an
+//!   existing file, the old file is removed just before the rename, and
+//!   the outcome says so ([`Placed`]); a download is written to a
+//!   `.<name>.part` file beside the target and renamed over it when whole;
 //! - a failed or cancelled SFTP upload removes its partial remote file (or
 //!   says why it remains), an SCP upload says one may remain, a failed or
 //!   cancelled download removes its partial local file;
@@ -25,8 +31,9 @@
 //!   waiting ones wait until the caller gives the host a new link
 //!   ([`Transfers::connect`]) or cancels them.
 //!
-//! Uploads write to the final name, with no temporary name and rename. A
-//! file is never held in memory: it goes through a buffer of
+//! An SCP upload writes to the final name: SCP has no rename, so a failure
+//! can leave a partial file in the original's place ([`Placed::InPlace`]).
+//! A file is never held in memory: it goes through a buffer of
 //! [`BUFFER_SIZE`].
 
 use std::collections::{HashMap, VecDeque};
@@ -142,6 +149,40 @@ pub struct Done {
     /// The local file's hashes, for an upload.
     pub hashes: Option<Hashes>,
     pub size: SizeCheck,
+    /// How the file came to be at its name.
+    pub placed: Placed,
+}
+
+/// How a transfer put the file at its name (#168).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Placed {
+    /// It was written under another name and renamed into place when
+    /// whole: until then a file already at the name stayed as it was.
+    Renamed,
+    /// The device cannot rename over a file (SFTP v3), so the old file was
+    /// removed just before the new one was renamed into place. A failure
+    /// before that left the old file; one in between would leave the new
+    /// file under its temporary name.
+    RemovedThenRenamed,
+    /// It was written to its own name: SCP cannot rename, so a failure may
+    /// leave a partial file where the old one was.
+    InPlace,
+}
+
+impl Placed {
+    /// What the user should be told, if anything.
+    pub fn note(self) -> Option<&'static str> {
+        match self {
+            Self::Renamed => None,
+            Self::RemovedThenRenamed => Some(
+                "the device cannot rename over an existing file, so the old file was removed just before the new one was renamed into place",
+            ),
+            Self::InPlace => Some(
+                "SCP cannot rename: the file was written to its own name, so a failure would have left a partial file in the old one's place",
+            ),
+        }
+    }
 }
 
 /// A file's hashes, in lower-case hex.
@@ -844,6 +885,90 @@ async fn remove_local(local: &Path) -> Partial {
     }
 }
 
+/// The most bytes of a file's name kept in its temporary name, so that the
+/// temporary name stays under the 255 bytes most devices allow.
+const TEMP_NAME_KEPT: usize = 200;
+
+/// Where an upload to `remote` is written until it is whole: in the same
+/// folder, as `.<name>.part-<token>`. The name has no `/`, so it cannot
+/// leave the folder; `token` is random, and the caller looks that nothing
+/// is there ([`free_remote_temp`]).
+fn remote_temp(remote: &str, token: u64) -> String {
+    let (folder, name) = match remote.rfind('/') {
+        Some(at) => remote.split_at(at + 1),
+        None => ("", remote),
+    };
+    let mut end = name.len().min(TEMP_NAME_KEPT);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{folder}.{}.part-{token:010x}", &name[..end])
+}
+
+/// A temporary name for an upload to `remote` that nothing on the device
+/// has.
+async fn free_remote_temp(sftp: &Sftp, remote: &str) -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut temp = String::new();
+    for _ in 0..5 {
+        let token = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish()
+            & 0xff_ffff_ffff;
+        temp = remote_temp(remote, token);
+        if sftp.stat(&temp).await.is_err() {
+            break;
+        }
+    }
+    temp
+}
+
+/// Puts the finished upload `temp` at `remote`: renamed over it, or, where
+/// the device does not rename over a file, with the old file removed just
+/// before. A failure leaves the old file whenever it can: `partial` says
+/// what the device holds then.
+async fn place_upload(
+    sftp: &Sftp,
+    temp: &str,
+    remote: &str,
+) -> Result<Placed, Box<(TransferError, Partial)>> {
+    match device_step(sftp, sftp.rename(temp, remote)).await {
+        Ok(()) => return Ok(Placed::Renamed),
+        Err(TransferError::Device(FileError::AlreadyExists { .. })) => {}
+        Err(error) => return Err(Box::new((error, remove_remote(sftp, temp).await))),
+    }
+    // The old file goes only now, with the new one whole beside it.
+    if let Err(error) = device_step(sftp, sftp.delete_file(remote)).await {
+        return Err(Box::new((error, remove_remote(sftp, temp).await)));
+    }
+    match device_step(sftp, sftp.rename(temp, remote)).await {
+        Ok(()) => Ok(Placed::RemovedThenRenamed),
+        Err(error) => Err(Box::new((
+            error,
+            Partial::RemainsOnDevice {
+                reason: format!("the old file was removed and the new one is kept as {temp}"),
+            },
+        ))),
+    }
+}
+
+/// One request of [`place_upload`]: it ends when the device answers, the
+/// stall limit passes or the connection ends. A cancel does not stop it:
+/// the old file is removed and the new one put in its place, or neither.
+async fn device_step(
+    sftp: &Sftp,
+    operation: impl Future<Output = Result<(), FileError>>,
+) -> Result<(), TransferError> {
+    let limit = sftp.stall_limit();
+    while_connected(
+        sftp,
+        within(limit, async {
+            operation.await.map_err(|error| device_error(sftp, error))
+        }),
+    )
+    .await
+}
+
 async fn sftp_upload(
     sftp: &Sftp,
     local: &Path,
@@ -862,11 +987,13 @@ async fn sftp_upload(
     let total = file.metadata().await.ok().map(|metadata| metadata.len());
     progress.total(total);
     let limit = sftp.stall_limit();
+    // Written beside the target and renamed over it at the end (#168).
+    let temp = free_remote_temp(sftp, remote).await;
     let writer = tokio::select! {
         biased;
         () = cancelled(cancel.clone()) => return Outcome::Cancelled { partial: Partial::Nothing },
         created = while_connected(sftp, within(limit, async {
-            sftp.create(remote).await.map_err(|error| device_error(sftp, error))
+            sftp.create(&temp).await.map_err(|error| device_error(sftp, error))
         })) => match created {
             Ok(writer) => writer,
             Err(error) => return failed(error),
@@ -911,17 +1038,17 @@ async fn sftp_upload(
         copied = while_connected(sftp, copying) => Some(copied),
     };
     let sent = match copied {
-        None => return cancelled_upload(sftp, remote).await,
+        None => return cancelled_upload(sftp, &temp).await,
         Some(Err(error)) => {
             return Outcome::Failed {
                 error,
-                partial: remove_remote(sftp, remote).await,
+                partial: remove_remote(sftp, &temp).await,
             }
         }
         Some(Ok(sent)) => sent,
     };
     let stat = async {
-        sftp.stat(remote)
+        sftp.stat(&temp)
             .await
             .map_err(|error| device_error(sftp, error))
     };
@@ -931,29 +1058,39 @@ async fn sftp_upload(
         stat = while_connected(sftp, stat) => Some(stat),
     };
     let size = match stat {
-        None => return cancelled_upload(sftp, remote).await,
+        None => return cancelled_upload(sftp, &temp).await,
         Some(Ok(entry)) => entry.size,
         Some(Err(error)) => {
             return Outcome::Failed {
                 error,
-                partial: remove_remote(sftp, remote).await,
+                partial: remove_remote(sftp, &temp).await,
             }
         }
     };
     match size {
         Some(found) if found != sent => Outcome::Failed {
             error: TransferError::SizeOnDevice { sent, found },
-            partial: remove_remote(sftp, remote).await,
+            partial: remove_remote(sftp, &temp).await,
         },
-        found => Outcome::Done(Done {
-            bytes: sent,
-            hashes: Some(hasher.finish()),
-            size: if found.is_some() {
-                SizeCheck::Checked
-            } else {
-                SizeCheck::NotChecked
-            },
-        }),
+        found => {
+            // Not cancellable from here: the file is whole.
+            match place_upload(sftp, &temp, remote).await {
+                Err(failed) => {
+                    let (error, partial) = *failed;
+                    Outcome::Failed { error, partial }
+                }
+                Ok(placed) => Outcome::Done(Done {
+                    bytes: sent,
+                    hashes: Some(hasher.finish()),
+                    size: if found.is_some() {
+                        SizeCheck::Checked
+                    } else {
+                        SizeCheck::NotChecked
+                    },
+                    placed,
+                }),
+            }
+        }
     }
 }
 
@@ -986,9 +1123,14 @@ async fn sftp_download(
         Err(error) => return failed(error),
     };
     progress.total(announced);
-    let file = match tokio::fs::File::create(local).await {
-        Ok(file) => file,
+    // Written beside the target and renamed over it at the end (#168).
+    let part = match free_part(local) {
+        Ok(part) => part,
         Err(error) => return failed(local_error("create", local, error)),
+    };
+    let file = match create_new(&part).await {
+        Ok(file) => file,
+        Err(error) => return failed(local_error("create", &part, error)),
     };
     let copying = async {
         let (mut reader, mut file) = (reader, file);
@@ -1023,19 +1165,78 @@ async fn sftp_download(
     };
     match copied {
         None => Outcome::Cancelled {
-            partial: remove_local(local).await,
+            partial: remove_local(&part).await,
         },
         Some(Err(error)) => Outcome::Failed {
             error,
-            partial: remove_local(local).await,
+            partial: remove_local(&part).await,
         },
         Some(Ok(received)) => match announced {
-            Some(announced) => checked_on_disk(local, announced, received).await,
-            None => Outcome::Done(Done {
-                bytes: received,
-                hashes: None,
-                size: SizeCheck::NotChecked,
-            }),
+            Some(announced) => finish_download(&part, local, announced, received).await,
+            None => {
+                let done = Done {
+                    bytes: received,
+                    hashes: None,
+                    size: SizeCheck::NotChecked,
+                    placed: Placed::Renamed,
+                };
+                place_download(&part, local, done).await
+            }
+        },
+    }
+}
+
+/// A new file at `path`, for writing: an error if something is there.
+async fn create_new(path: &Path) -> io::Result<tokio::fs::File> {
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await
+}
+
+/// Where a download to `local` is written until it is whole: a
+/// `.<name>.part` file beside it (`.<name>.2.part` and so on if a file of
+/// that name is there), as the XMODEM receive does (#168). It has no
+/// separator, so it cannot leave the folder, and it is a name nothing is
+/// at.
+fn free_part(local: &Path) -> io::Result<PathBuf> {
+    let name = local
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file name"))?;
+    for count in 1..1000 {
+        let mut part = std::ffi::OsString::from(".");
+        part.push(name);
+        if count > 1 {
+            part.push(format!(".{count}"));
+        }
+        part.push(".part");
+        let path = local.with_file_name(part);
+        if std::fs::symlink_metadata(&path).is_err() {
+            return Ok(path);
+        }
+    }
+    Err(io::Error::other("too many .part files beside it"))
+}
+
+/// A finished download: `part` checked for the size the device announced,
+/// then renamed over `local`. Any failure removes `part` and leaves the
+/// file that was at `local`.
+async fn finish_download(part: &Path, local: &Path, announced: u64, received: u64) -> Outcome {
+    match checked_on_disk(part, announced, received).await {
+        Outcome::Done(done) => place_download(part, local, done).await,
+        other => other,
+    }
+}
+
+/// `part` renamed over `local` (replacing a file there, as the platform
+/// does: atomically where it can).
+async fn place_download(part: &Path, local: &Path, done: Done) -> Outcome {
+    match tokio::fs::rename(part, local).await {
+        Ok(()) => Outcome::Done(done),
+        Err(error) => Outcome::Failed {
+            error: local_error("replace", local, error),
+            partial: remove_local(part).await,
         },
     }
 }
@@ -1065,6 +1266,7 @@ async fn checked_on_disk(local: &Path, announced: u64, received: u64) -> Outcome
         bytes: received,
         hashes: None,
         size: SizeCheck::Checked,
+        placed: Placed::Renamed,
     })
 }
 
@@ -1147,6 +1349,7 @@ async fn scp_upload(
             bytes: size,
             hashes: Some(source.hasher.finish()),
             size: SizeCheck::NotChecked,
+            placed: Placed::InPlace,
         }),
         Err(ScpError::Cancelled) => Outcome::Cancelled {
             partial: Partial::MayRemainOnDevice,
@@ -1190,8 +1393,19 @@ async fn scp_download(
         Some(Ok(connection)) => connection,
     };
     progress.total(None);
+    // Written beside the target and renamed over it at the end (#168).
+    let part = match free_part(local) {
+        Ok(part) => part,
+        Err(error) => {
+            connection.close().await;
+            return Outcome::Failed {
+                error: local_error("create", local, error),
+                partial: Partial::Nothing,
+            };
+        }
+    };
     let mut destination = Writing {
-        path: local,
+        path: &part,
         file: None,
         done: 0,
         progress,
@@ -1206,11 +1420,11 @@ async fn scp_download(
     };
     let created = destination.file.is_some();
     drop(destination);
-    // Only a file this transfer created is removed: a refused fetch leaves
-    // an existing file of that name as it was.
+    // Only a file this transfer created is removed: a refused fetch never
+    // touched the file at the name.
     let partial = || async {
         if created {
-            remove_local(local).await
+            remove_local(&part).await
         } else {
             Partial::Nothing
         }
@@ -1224,12 +1438,12 @@ async fn scp_download(
             let made = if created {
                 Ok(())
             } else {
-                tokio::fs::File::create(local).await.map(drop)
+                create_new(&part).await.map(drop)
             };
             match made {
-                Ok(()) => checked_on_disk(local, bytes, bytes).await,
+                Ok(()) => finish_download(&part, local, bytes, bytes).await,
                 Err(error) => Outcome::Failed {
-                    error: local_error("create", local, error),
+                    error: local_error("create", &part, error),
                     partial: Partial::Nothing,
                 },
             }
@@ -1279,9 +1493,9 @@ impl<R: AsyncRead + Unpin> AsyncRead for Reading<'_, '_, R> {
     }
 }
 
-/// The local file of a download, created at the first byte (so that a
-/// fetch the device refuses never touches a file of that name) and counted
-/// as it is written.
+/// The `.part` file of a download, created at the first byte (so that a
+/// fetch the device refuses leaves nothing behind) and counted as it is
+/// written.
 struct Writing<'a, 'b> {
     path: &'a Path,
     file: Option<tokio::fs::File>,
@@ -1292,7 +1506,10 @@ struct Writing<'a, 'b> {
 impl Writing<'_, '_> {
     fn file(&mut self) -> io::Result<&mut tokio::fs::File> {
         if self.file.is_none() {
-            let created = std::fs::File::create(self.path)?;
+            let created = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.path)?;
             self.file = Some(tokio::fs::File::from_std(created));
         }
         Ok(self.file.as_mut().expect("just created"))
