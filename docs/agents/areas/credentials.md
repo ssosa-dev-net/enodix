@@ -430,8 +430,11 @@ profile|secret]` (`[data-profile-action=delete]` /
 
 - Security review (2026-11-22): new master passwords need 8 characters
   (`MIN_PASSWORD_CHARS`, create, turn on, change; unlocking an older short
-  one still works); `derive_key` refuses more than 16 passes or lanes
-  (`MAX_ITERATIONS`, `MAX_PARALLELISM`) besides 4 GiB; `WrongPassword`
+  one still works); `derive_key` refuses more than 10 passes or 8 lanes
+  (`MAX_ITERATIONS`, `MAX_PARALLELISM`) besides 1 GiB (`MAX_MEMORY_KIB`;
+  16, 16 and 4 GiB until #98, test
+  `a_header_asking_more_work_than_the_app_ever_writes_is_refused_at_once`
+  in `edge_vault.rs`), before deriving anything; `WrongPassword`
   says the file may have been altered. On Unix the `private` module makes
   the vault, its temporary files and its lock 0600 and its folder 0700,
   and tightens existing ones at unlock and at `make_folder`. The Linux

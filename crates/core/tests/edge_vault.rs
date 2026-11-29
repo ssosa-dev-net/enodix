@@ -331,6 +331,49 @@ fn a_vault_from_a_newer_version_says_so_and_is_never_written_over() {
     assert!(is_damaged(&error), "{error:?}");
 }
 
+/// A header asking the key derivation for more than the app ever writes
+/// (the default is 64 MiB, 3 passes, 4 lanes) is refused before any work
+/// (#98): a file someone altered must not make an unlock take a gigabyte
+/// or run for minutes. Up to 1 GiB, 10 passes and 8 lanes is taken; one
+/// more of any is not.
+#[test]
+fn a_header_asking_more_work_than_the_app_ever_writes_is_refused_at_once() {
+    let data = DataFolder::new();
+    let good = data.with_vault();
+    for (field, value) in [
+        ("memory_kib", 1024 * 1024 + 1),
+        ("iterations", 11),
+        ("parallelism", 9),
+    ] {
+        let costly = rewritten(&good, |file| file["kdf"][field] = value.into());
+        fs::write(data.vault(), &costly).unwrap();
+        let started = Instant::now();
+        let error = Vault::unlock(&data.vault(), MASTER).unwrap_err();
+        assert!(is_damaged(&error), "{field} {value}: {error:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{field} {value}: refused only after {:?}",
+            started.elapsed()
+        );
+    }
+    // The app writes no vault that it would refuse.
+    let refused = Vault::create_with(
+        &data.path("other.vault"),
+        MASTER,
+        KdfParams {
+            memory_kib: 8 * 1024,
+            iterations: 11,
+            parallelism: 1,
+        },
+        Default::default(),
+    )
+    .unwrap_err();
+    assert!(
+        is_damaged(&refused) || matches!(refused, VaultError::Invalid(_)),
+        "{refused:?}"
+    );
+}
+
 #[test]
 fn a_vault_file_that_is_a_folder_or_cannot_be_read_is_not_taken_for_no_vault() {
     let data = DataFolder::new();

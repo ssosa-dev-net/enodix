@@ -78,14 +78,16 @@ const ALGORITHM: &str = "argon2id";
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
 const MIN_SALT_LEN: usize = 16;
-/// The most memory a header may ask the key derivation for (4 GiB): a
-/// damaged or hostile header must not exhaust the machine.
-const MAX_MEMORY_KIB: u32 = 4 * 1024 * 1024;
+/// The most memory a header may ask the key derivation for (1 GiB, 16
+/// times the default): a damaged or hostile header must not exhaust the
+/// machine (#98; it was 4 GiB).
+const MAX_MEMORY_KIB: u32 = 1024 * 1024;
 /// The most passes and lanes a header may ask for (the default asks 3 and
 /// 4): without a bound, a file someone altered could make unlocking run
-/// for ever.
-const MAX_ITERATIONS: u32 = 16;
-const MAX_PARALLELISM: u32 = 16;
+/// for ever. With the memory's bound, an unlock costs at most seconds
+/// (#98; they were 16 and 16).
+const MAX_ITERATIONS: u32 = 10;
+const MAX_PARALLELISM: u32 = 8;
 /// The shortest new master password.
 const MIN_PASSWORD_CHARS: usize = 8;
 /// A temporary file of the vault's older than this was left by a write that
