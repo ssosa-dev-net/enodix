@@ -77,10 +77,15 @@ pub struct LoginBackupKey {
     pub workspace: String,
     /// The host's id in that workspace.
     pub host: String,
-    /// The address and port the host is reached at.
+    /// The address and port the host is reached at. An entry kept before
+    /// they were part of the key reads as `""` and 0, which match no host,
+    /// so that host asks again.
+    #[serde(default)]
     pub address: String,
+    #[serde(default)]
     pub port: u16,
     /// The credential profile that applies to it, if any.
+    #[serde(default)]
     pub profile: Option<String>,
 }
 

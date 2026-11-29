@@ -164,7 +164,7 @@ KeysRefused|Failed)`; `CloseReason::offers_password_login()` is true for
   `write_certificate_beside`, `TestAgent::start_with_certificate`: a small
   agent of its own, as russh's agent server holds no certificates); then keyboard-interactive only if
   offered and (partial success, or password method not offered, or a key
-  file refused). After a key or agent key accepted as a first step
+  file refused, or the password refused: #123). After a key or agent key accepted as a first step
   (partial success) with `password` offered next and keyboard-interactive
   not logging in, "Password: " (hidden) is asked (`ask_password`) and sent
   with the password method; a further partial success goes on to
@@ -172,9 +172,40 @@ KeysRefused|Failed)`; `CloseReason::offers_password_login()` is true for
   `KEY_THEN_PASSWORD_USERNAME`; tests in `ssh_login.rs`
   (`a_server_that_wants_a_password_after_the_key_asks_for_it` and the
   three after it). A key profile cannot hold that password: it is asked
-  every time. A refused password or agent is reported, not turned into
-  a question. A lone hidden "password" question gets the stored password
-  when the password method was not offered. Questions reach the owner as
+  every time. A refused agent is reported, not turned into a question.
+  A refused password goes on to keyboard-interactive once (each method is
+  tried once per connection); one lone hidden question for the login's own
+  password there gets the stored password (also when the password method
+  was not offered, but not after an accepted password: a second password
+  question is the user's). `is_password_question` matches the whole
+  question (trimmed, lower case, trailing `:` or `：` dropped): a word of
+  `PASSWORD_WORDS` (password in common languages), `enter password`,
+  `enter your password`, `<user>'s password`, `<user>@<host>'s password`,
+  `password for <user>` or `password for <user>@<host>`, with the login's
+  own username; a substring match sent the password into "One-time
+  password:", "New password:", "Enable password:" and "Password for
+  jump01:" (#214's review). Anything else is asked, and a round that asked
+  the user nothing leaves `AuthenticationFailed`, as does a hang-up during
+  that try (russh's server allows `max_auth_attempts` counting `none`;
+  OpenSSH's sshd does not count the first `none`: `edge_ssh.rs`
+  `a_device_that_refuses_the_login_and_hangs_up_says_the_login_failed`),
+  even a hang-up while the user answers a card (its login grace time): the
+  password was refused already. Test server users
+  `ASKED_USERNAME` (kbd-int asks the one question `ServerQuirks::ask_first`
+  sets; `interactive_answers` keeps the answers; tests
+  `the_stored_password_answers_a_question_for_the_logins_own_password`,
+  `any_other_question_goes_to_the_user_and_gets_no_stored_password`),
+  `INTERACTIVE_ONLY_USERNAME` (password method always refuses; kbd-int asks
+  password then code) and `EXPIRED_USERNAME` (kbd-int asks password then
+  `NEW_PASSWORD_QUESTION`); `ServerQuirks::password_attempts` /
+  `interactive_attempts` count tries; tests in `ssh_login.rs`
+  (`a_refused_password_goes_on_to_keyboard_interactive` and the two after
+  it). Known limit: russh 0.65.1 has no handling of
+  `SSH_MSG_USERAUTH_PASSWD_CHANGEREQ` (message 60 during a password
+  request falls through to its public-key branch), so a server that asks
+  for a change that way is not answered and the login waits for its
+  timeout; an expired password asked about over keyboard-interactive (PAM,
+  OpenSSH's sshd) works. Questions reach the owner as
   `SessionEvent::Prompt(LoginPrompt)` (while `Connecting`); answer with
   `SessionManager::answer(id, answers)`, refuse by closing.
 - `src/known_hosts.rs` — trusted SSH host keys, per host and port
@@ -618,8 +649,13 @@ parameters }`, `serial_ports`, `session_break`, `Opened.transport`.
   a sentence naming what a port looks like, `fits_any(name)`). Windows: a
   bare device name with no `\`, `/`, `:`, wildcard, blank or control
   character and not all dots (`COM3`, `CNCA0`), optionally after `\\.\`.
-  Unix: `/dev/tty*`, `/dev/cu*`, `/dev/pts/<x>`, `/dev/serial/<x>`, no
-  `..` component. `SystemSerialPorts::open` checks this system's rule
+  Unix: `/dev/tty<name>`, `/dev/cu<name>`, `/dev/pts/<digits>`, `/dev/serial/<x>`,
+  no `..` component; since #202 not `/dev/tty` or `/dev/cu` alone, not
+  `/dev/tty` followed only by digits (the Linux virtual consoles, any number),
+  not `/dev/pts/ptmx` (opens a pty master), nothing below a device
+  (`/dev/tty/x`, `/dev/pts/3/x`; `/dev/serial/` keeps its folders). Both rules
+  and `fits_any` refuse a name over `MAX_PORT_NAME_LEN` (256 bytes) with its
+  own sentence (no mention of COM3). `SystemSerialPorts::open` checks this system's rule
   after the parameters (InvalidInput, so the mark parity test keeps its
   reason) and before the driver; on Unix it opens with `open_native` and
   refuses a descriptor that is not `isatty` (`must_be_a_terminal`, unit

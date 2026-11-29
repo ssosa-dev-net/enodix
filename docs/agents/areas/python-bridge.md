@@ -78,7 +78,12 @@ jump_chain_error, behind_jump_host, withheld, custom`); `tags`/`enodix`
   the right key off port 22 and refused with a wrong one: skipped when
   scrapli is not installed, `npm run test:python` installs it); a Netmiko
   task refused with the wrong key and accepted with the right one;
-  `BridgeTest.trust_device()`. Not verified: NAPALM `nxos_ssh` (read in
+  `BridgeTest.trust_device()`. scrapli keeps one key per host name (`SSHKnownHosts.lookup`: the last line
+  wins), so a host with two trusted key types is checked against the last one
+  in `host_keys` only and can fail on the type it negotiates (test
+  `test_scrapli_keeps_one_key_per_host_name_the_last_line_wins`). A host on a
+  NAPALM driver that does not check (`NAPALM_UNCHECKED_DRIVERS`) is named once
+  per load in a warning (it got no NAPALM login). Not verified: NAPALM `nxos_ssh` (read in
   source), `junos`, `iosxr_netconf`, nornir_paramiko and nornir_netconf
   against a server (their behaviour is from their source), IPv6 and hashed
   entries end to end, scrapli 2026.x (the rewrite uses other option names). Hosts

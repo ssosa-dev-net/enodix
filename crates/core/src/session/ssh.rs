@@ -890,12 +890,15 @@ fn certificate_beside(key_file: &std::path::Path, key: &PrivateKey) -> Option<Ce
 
 /// Logs in with `login`, then with keyboard-interactive if the server offers
 /// it and asks for more (a one-time code after the password), takes no
-/// password method (devices that ask for the password that way), or
-/// refused the private key (as OpenSSH's client does). A refused password
-/// or agent is reported as such instead: the user retries knowing why.
+/// password method (devices that ask for the password that way), refused
+/// the password (an authentication server that answers only over
+/// keyboard-interactive: a challenge, an expired password) or refused the
+/// private key (as OpenSSH's client does). Each method is tried once. A
+/// refused agent is reported as such instead: the user retries knowing why.
 /// Keyboard-interactive questions go to the user through `prompter`,
-/// except a lone password question when the password method was not
-/// offered: that one gets the target's password.
+/// except one lone hidden password question, which gets the target's
+/// password; a round of keyboard-interactive that asked the user nothing
+/// leaves the first refusal as the news.
 async fn authenticate(
     connection: &mut Handle<Client>,
     username: &str,
@@ -930,11 +933,19 @@ async fn authenticate(
     let mut agent_error = None;
     // Whether a refusal leads on to keyboard-interactive.
     let mut ask_after_refusal = false;
+    // Whether the password method was tried.
+    let mut password_tried = false;
     let result = match login {
-        Login::Password(password) if offered.contains(&MethodKind::Password) => connection
-            .authenticate_password(username, password)
-            .await
-            .map_err(protocol)?,
+        Login::Password(password) if offered.contains(&MethodKind::Password) => {
+            // Refused, keyboard-interactive may still take it (#123).
+            password_for_prompt = Some(password);
+            ask_after_refusal = true;
+            password_tried = true;
+            connection
+                .authenticate_password(username, password)
+                .await
+                .map_err(protocol)?
+        }
         Login::Password(password) => {
             password_for_prompt = Some(password);
             ask_after_refusal = true;
@@ -999,7 +1010,20 @@ async fn authenticate(
     if (partial_success || ask_after_refusal)
         && remaining.contains(&MethodKind::KeyboardInteractive)
     {
-        match keyboard_interactive(connection, username, password_for_prompt, prompter).await? {
+        // An accepted password is not offered again: a password question
+        // after it is a second factor's, for the user.
+        let password_for_prompt = password_for_prompt.filter(|_| !partial_success);
+        let interactive =
+            keyboard_interactive(connection, username, password_for_prompt, prompter).await;
+        let interactive = match interactive {
+            // A device that allows few attempts hangs up on the second
+            // method: the refused password is still the news.
+            Err(_) if password_tried && !partial_success && connection.is_closed() => {
+                return Err(OpenError::AuthenticationFailed)
+            }
+            interactive => interactive?,
+        };
+        match interactive {
             Interactive::LoggedIn => return Ok(()),
             Interactive::Refused { asked_user: true } => {
                 return Err(OpenError::AuthenticationFailed)
@@ -1174,7 +1198,7 @@ async fn keyboard_interactive(
                 Vec::new()
             }
             KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. }
-                if password.is_some() && asks_only_for_password(&prompts) =>
+                if password.is_some() && asks_only_for_password(&prompts, username) =>
             {
                 vec![password.take().unwrap_or_default().to_owned()]
             }
@@ -1208,10 +1232,77 @@ async fn keyboard_interactive(
     }
 }
 
-/// Whether a keyboard-interactive round is one hidden question about a
-/// password, as servers that only offer keyboard-interactive ask it.
-fn asks_only_for_password(prompts: &[russh::client::Prompt]) -> bool {
-    matches!(prompts, [prompt] if !prompt.echo && prompt.prompt.to_lowercase().contains("password"))
+/// Whether a keyboard-interactive round is one hidden question for the
+/// login's own password, which the stored password may answer.
+fn asks_only_for_password(prompts: &[russh::client::Prompt], username: &str) -> bool {
+    matches!(prompts, [prompt] if !prompt.echo && is_password_question(&prompt.prompt, username))
+}
+
+/// The bare word for a password in common languages, lower case.
+const PASSWORD_WORDS: &[&str] = &[
+    "password",
+    "passwort",
+    "kennwort",
+    "mot de passe",
+    "contraseña",
+    "senha",
+    "wachtwoord",
+    "пароль",
+    "hasło",
+    "lösenord",
+    "adgangskode",
+    "passord",
+    "salasana",
+    "parola",
+    "heslo",
+    "jelszó",
+    "şifre",
+    "パスワード",
+    "密码",
+    "密碼",
+    "비밀번호",
+];
+
+/// Whether `text` asks for `username`'s own password and nothing else. The
+/// whole question must be one of a few shapes (the trailing colon, spaces
+/// and case aside): the bare word, "enter (your) password",
+/// "`<user>`'s password", "`<user>`@`<host>`'s password" or
+/// "password for `<user>`" (or `<user>@<host>`), with the login's own user.
+/// A question with anything more ("One-time password", "New password",
+/// "Enable password", "Password for jump01") is not the stored password's
+/// to answer: when in doubt, the user is asked.
+fn is_password_question(text: &str, username: &str) -> bool {
+    let text = text.trim();
+    let text = text
+        .strip_suffix(':')
+        .or_else(|| text.strip_suffix('：'))
+        .unwrap_or(text)
+        .trim()
+        .to_lowercase();
+    let user = username.to_lowercase();
+    let a_host = |host: &str| {
+        !host.is_empty() && !host.contains(|c: char| c.is_whitespace() || c == '\'' || c == '@')
+    };
+    let is_user = |name: &str| {
+        name == user
+            || name
+                .strip_prefix(user.as_str())
+                .and_then(|rest| rest.strip_prefix('@'))
+                .is_some_and(a_host)
+    };
+    if PASSWORD_WORDS.contains(&text.as_str()) {
+        return true;
+    }
+    if let Some(rest) = text.strip_prefix("enter ") {
+        return matches!(rest, "password" | "your password");
+    }
+    if let Some(name) = text.strip_suffix("'s password") {
+        return !user.is_empty() && is_user(name);
+    }
+    if let Some(name) = text.strip_prefix("password for ") {
+        return !user.is_empty() && is_user(name);
+    }
+    false
 }
 
 /// The agent `target` forwards, if it forwards one: the agent it logs in
