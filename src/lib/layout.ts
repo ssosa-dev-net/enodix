@@ -185,6 +185,8 @@ export type LayoutEdit =
   | { kind: "moveTabBy"; tab: TabId; offset: number }
   /** `index` counts the target pane's other tabs. */
   | { kind: "moveTab"; tab: TabId; pane: PaneId; index: number }
+  /** What a session tab connects to, for a layout kept for later (#104). */
+  | { kind: "describeTab"; tab: TabId; saved: SavedTab | null }
   | { kind: "split"; pane: PaneId; direction: SplitDirection }
   | { kind: "closePane"; pane: PaneId }
   /** Moves the divider on the `direction` edge of the pane's branch (use

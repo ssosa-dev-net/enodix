@@ -1,5 +1,6 @@
 <script lang="ts" module>
   import Columns2 from "@lucide/svelte/icons/columns-2";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import Plus from "@lucide/svelte/icons/plus";
   import Rows2 from "@lucide/svelte/icons/rows-2";
   import SquareX from "@lucide/svelte/icons/square-x";
@@ -31,6 +32,12 @@
     state: "connecting" | "connected" | "disconnected";
     /** Whether the tab is in the multi-send group. */
     member: boolean;
+    /** What the tab did while it was not shown and has not been looked at
+     * since (#106): printed something, or rang the bell (which counts for
+     * more). */
+    unseen?: "output" | "bell" | null;
+    /** Whether the user gave it a name of its own (`name` is that). */
+    renamed?: boolean;
   }
 
   export interface PaneHandlers {
@@ -43,6 +50,14 @@
     newTab: (pane: PaneId) => void;
     split: (pane: PaneId, direction: SplitDirection) => void;
     closePane: (pane: PaneId) => void;
+    /** The tab being renamed in its bar (#106); null: none. */
+    renaming?: () => TabId | null;
+    startRename?: (tab: TabId) => void;
+    /** Ends a rename: `name` is the new one, "" gives the default back,
+     * null leaves it as it was. */
+    rename?: (tab: TabId, name: string | null) => void;
+    /** Opens the list of the pane's tabs, with every full name, at x, y. */
+    tabList?: (pane: PaneId, x: number, y: number) => void;
     /** Moves a divider (#103): `pane` is the branch's `edgePane`;
      * `ratio` is the part before it taking that much of the two parts'
      * room, null evening them. */
@@ -63,6 +78,7 @@
 </script>
 
 <script lang="ts">
+  import { untrack } from "svelte";
   import PaneView from "./PaneView.svelte";
   import { edgePane, panesOf } from "./layout";
   import SplitDivider from "./SplitDivider.svelte";
@@ -269,7 +285,10 @@
 
   function onpointerdown(event: PointerEvent, tab: TabId) {
     if (event.button !== 0) return;
-    if ((event.target as Element).closest("[data-tab-close]")) return;
+    if (
+      (event.target as Element).closest("[data-tab-close], [data-tab-rename]")
+    )
+      return;
     (event.currentTarget as Element).setPointerCapture(event.pointerId);
     drag = { tab, x: event.clientX, y: event.clientY, moving: false };
   }
@@ -316,6 +335,24 @@
     if (by === 0) return;
     event.preventDefault();
     bar.scrollLeft += by;
+  }
+
+  /** The name typed in a tab being renamed. */
+  let renameText = $state("");
+  /** Set once a rename has ended, so that the input's blur adds nothing. */
+  let renameEnded = false;
+
+  /** Puts the field on its text and selects it, as it appears. */
+  function focusName(element: HTMLInputElement) {
+    renameEnded = false;
+    element.focus();
+    element.select();
+  }
+
+  function endRename(tab: TabId, name: string | null) {
+    if (renameEnded) return;
+    renameEnded = true;
+    handlers.rename?.(tab, name);
   }
 
   function onclick(tab: TabId) {
@@ -393,6 +430,8 @@
               data-tab={tab}
               data-tab-view={info.view ?? undefined}
               data-tab-state={info.view ? undefined : info.state}
+              data-tab-unseen={info.unseen ?? undefined}
+              data-tab-renamed={info.renamed ? "" : undefined}
               data-environment={info.environment}
               data-multi-send={info.member
                 ? info.state === "connected"
@@ -417,7 +456,11 @@
               onpointercancel={() => (drag = null)}
               onmousedown={(event) => {
                 // The keys stay with the terminal.
-                if (!(event.target as Element).closest("[data-tab-close]"))
+                if (
+                  !(event.target as Element).closest(
+                    "[data-tab-close], [data-tab-rename]",
+                  )
+                )
                   event.preventDefault();
               }}
               onclick={() => onclick(tab)}
@@ -444,7 +487,64 @@
               {#if info.role}
                 <span class="role"><RoleIcon role={info.role} /></span>
               {/if}
-              <span class="name" data-tab-name>{info.name}</span>
+              {#if handlers.renaming?.() === tab}
+                <input
+                  class="rename"
+                  data-tab-rename
+                  name="tab-name"
+                  aria-label="Name of this tab"
+                  placeholder={info.title}
+                  maxlength="80"
+                  autocomplete="off"
+                  bind:value={renameText}
+                  {@attach (element) => {
+                    // Once, as the field appears: not again when the tab
+                    // changes under what is being typed.
+                    untrack(() => {
+                      renameText = info.renamed ? info.name : "";
+                      focusName(element);
+                    });
+                  }}
+                  onkeydown={(event) => {
+                    event.stopPropagation();
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      endRename(tab, renameText);
+                    } else if (event.key === "Escape") {
+                      event.preventDefault();
+                      endRename(tab, null);
+                    }
+                  }}
+                  onblur={() => endRename(tab, renameText)}
+                  onclick={(event) => event.stopPropagation()}
+                  ondblclick={(event) => event.stopPropagation()}
+                />
+              {:else}
+                <!-- The tab is the control; renaming is also in its menu. -->
+                <!-- svelte-ignore a11y_no_static_element_interactions -->
+                <span
+                  class="name"
+                  class:unseen={info.unseen}
+                  data-tab-name
+                  ondblclick={() => {
+                    if (info.view || !handlers.startRename) return;
+                    handlers.startRename(tab);
+                  }}>{info.name}</span
+                >
+              {/if}
+              {#if info.unseen}
+                <span
+                  class="mark"
+                  class:bell={info.unseen === "bell"}
+                  data-tab-mark={info.unseen}
+                  aria-hidden="true"
+                ></span>
+                <span class="visually-hidden"
+                  >{info.unseen === "bell"
+                    ? "Rang the bell"
+                    : "Has new output"}</span
+                >
+              {/if}
               {#if info.member}
                 <span class="member" data-tab-multi-send>MULTI</span>
               {/if}
@@ -473,6 +573,20 @@
           {/if}
         {/each}
       </div>
+      {#if pane.tabs.length > 1 && handlers.tabList}
+        <button
+          class="icon"
+          data-tab-list
+          aria-label="List this pane's tabs"
+          title="List this pane's tabs"
+          onclick={(event) => {
+            const box = event.currentTarget.getBoundingClientRect();
+            handlers.tabList?.(pane.id, box.left, box.bottom);
+          }}
+          onmousedown={keepKeys}
+          ><ChevronDown size={16} aria-hidden="true" /></button
+        >
+      {/if}
       {#if connects && !folded}
         <button
           class="icon"
@@ -713,6 +827,38 @@
 
   .tab:hover {
     color: var(--text);
+  }
+
+  /* A tab not shown that printed something or rang the bell (#106). */
+  .name.unseen {
+    color: var(--text);
+    font-weight: var(--weight-semibold);
+  }
+
+  .mark {
+    flex: none;
+    width: 0.5rem;
+    height: 0.5rem;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+
+  .mark.bell {
+    background: var(--warning);
+    box-shadow: 0 0 0 2px var(--warning-bg);
+  }
+
+  .rename {
+    width: 9rem;
+    min-width: 0;
+    min-height: 0;
+    padding: 0 var(--space-1);
+    font: inherit;
+    color: var(--text);
+    background: var(--input);
+    border: 1px solid var(--accent);
+    border-radius: var(--radius-sm);
+    user-select: text;
   }
 
   .tab[aria-selected="true"] {

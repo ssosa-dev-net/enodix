@@ -16203,6 +16203,10 @@ async function tabsAndPanes({
   );
   await nextTab();
   await until("tab B shown", async () => (await activeTab()) === b);
+  // A tab not shown that printed something is marked (#106).
+  await until("tab A marked for its output", () =>
+    exists(`[data-tab="${a}"][data-tab-unseen=output]`),
+  );
   await sleep(3500);
   // It arrives after the new prompt: `test-ssh$ hidden-update`.
   const arrived = async () => /\$ hidden-update/.test(await screenOfTab(a));
@@ -16213,6 +16217,93 @@ async function tabsAndPanes({
   await previousTab();
   await until("the held output written once shown", arrived);
   step("a hidden terminal held its output and caught up when shown again");
+  await until(
+    "the mark gone once tab A was shown",
+    async () => !(await exists(`[data-tab="${a}"][data-tab-unseen]`)),
+  );
+  step("a tab not shown was marked for its new output until it was shown");
+
+  // A bell marks a tab that is not shown, more than output does (#106).
+  await type("bell 1\r");
+  await until("the bell command echoed", async () =>
+    (await screenOfTab(a)).includes("bell 1"),
+  );
+  await nextTab();
+  await until(
+    "tab B shown for the bell",
+    async () => (await activeTab()) === b,
+  );
+  await until("tab A marked for its bell", () =>
+    exists(`[data-tab="${a}"][data-tab-unseen=bell]`),
+  );
+  await previousTab();
+  await until("tab A shown again", async () => (await activeTab()) === a);
+  await until(
+    "the bell mark gone once shown",
+    async () => !(await exists(`[data-tab="${a}"][data-tab-unseen]`)),
+  );
+  step(
+    "a bell marked a tab that was not shown, and the mark went when it was shown",
+  );
+
+  // Renaming a tab, for its session only (#106): the tabs of two sessions
+  // to one host tell each other apart.
+  const nameOf = (tab) =>
+    evaluate(
+      `document.querySelector('[data-tab="${tab}"] [data-tab-name]')?.textContent.trim() ?? null`,
+    );
+  const before = await nameOf(a);
+  await mouseClick(evaluate, `[data-tab="${a}"] [data-tab-name]`, {
+    double: true,
+  });
+  await until("the name field", () => exists("[data-tab-rename]"));
+  await type("edge-1\r");
+  await until("the tab renamed", async () => (await nameOf(a)) === "edge-1");
+  if ((await nameOf(b)) !== before) fail("renaming one tab renamed the other");
+  if (
+    !(await evaluate(
+      `document.querySelector('[data-tab="${a}"]').title.includes("127.0.0.1")`,
+    ))
+  ) {
+    fail("the renamed tab's tooltip lost the host");
+  }
+  // Escape leaves a name as it was; an empty one gives the default back.
+  await mouseClick(evaluate, `[data-tab="${a}"] [data-tab-name]`, {
+    double: true,
+  });
+  await until("the name field again", () => exists("[data-tab-rename]"));
+  await type("oops");
+  await press("Escape", "Escape", 27);
+  await until(
+    "the field gone",
+    async () => !(await exists("[data-tab-rename]")),
+  );
+  if ((await nameOf(a)) !== "edge-1") fail("Escape changed the name");
+  step(
+    "a tab was renamed by a double click on its name, for its session only; Escape left the name",
+  );
+
+  // The list of a pane's tabs shows every full name and shows one.
+  await clickOn(".pane.active [data-tab-list]");
+  await until("the tab list", () => exists("[data-session-actions]"));
+  const listed = await evaluate(
+    `[...document.querySelectorAll("[data-session-actions] [data-session-action]")].map((entry) => entry.textContent.trim())`,
+  );
+  if (!listed.some((entry) => entry.startsWith("edge-1"))) {
+    fail(`the tab list lacks the renamed tab: ${json(listed)}`);
+  }
+  await clickOn(`[data-session-actions] [data-session-action="tab-${b}"]`);
+  await until(
+    "the list closed",
+    async () => !(await exists("[data-session-actions]")),
+  );
+  await until("the listed tab shown", async () => (await activeTab()) === b);
+  step("the pane's tab list showed every name and switched to a tab");
+  await clickOn(`[data-tab="${a}"]`);
+  await until(
+    "tab A shown after the list",
+    async () => (await activeTab()) === a,
+  );
 
   // Splitting right moves the shown tab into a new pane beside the other.
   await paneTool(

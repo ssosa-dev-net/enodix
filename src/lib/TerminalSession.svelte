@@ -120,6 +120,10 @@
     focusRequest?: number;
     /** Told every state the session goes through. */
     onstate?: (state: SessionState) => void;
+    /** Told when the terminal rings its bell, and when output arrives:
+     * what the tab marks while it is not shown (#106). */
+    onbell?: () => void;
+    onactivity?: () => void;
     /** Called when the user leaves this session's view. */
     ondismiss: () => void;
     /** Called with this session's id when the user duplicates it. */
@@ -181,6 +185,8 @@
     focused,
     focusRequest = 0,
     onstate,
+    onbell,
+    onactivity,
     ondismiss,
     onduplicate,
     onpasswordlogin,
@@ -1385,6 +1391,7 @@
     // For the smoke test, which checks where input came from.
     Object.assign(container, { input });
     terminalSize = size();
+    terminal.onBell(() => onbell?.());
     terminal.onResize((newSize) => {
       terminalSize = { cols: newSize.cols, rows: newSize.rows };
       session?.resize(newSize);
@@ -1427,6 +1434,7 @@
         // Acknowledged once xterm.js has parsed it, so a flood of output
         // never queues up faster than the terminal can show it.
         onOutput: (bytes, consumed) => {
+          onactivity?.();
           if (status.state === "connecting") bannerShown = true;
           deliver(bytes, consumed);
         },

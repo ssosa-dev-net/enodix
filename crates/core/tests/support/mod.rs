@@ -1757,6 +1757,15 @@ impl ScriptedShell {
                     let _ = handle.data(channel, text.into_bytes()).await;
                 });
             }
+            // The terminal's bell, at once or after the seconds given.
+            Some("bell") => {
+                let seconds: u64 = words.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                let handle = session.handle();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(seconds)).await;
+                    let _ = handle.data(channel, b"\x07ding\r\n".to_vec()).await;
+                });
+            }
             Some("drop") => return Err(russh::Error::Disconnect),
             // Each argument a data message of its own: a character split
             // across reads, bytes that are not UTF-8.

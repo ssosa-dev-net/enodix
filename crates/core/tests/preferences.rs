@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 
 use enodix_core::preferences::{
-    normalize_chord, reserved_key, ColorScheme, FontZoom, Preferences, SideView, Theme,
+    normalize_chord, reserved_key, Bell, ColorScheme, FontZoom, Preferences, SideView, Theme,
     DEFAULT_FONT_SIZE, DEFAULT_LEFT_PANEL_WIDTH, MAX_FONT_SIZE, MAX_PANEL_WIDTH, MAX_SCROLLBACK,
     MIN_FONT_SIZE, MIN_PANEL_WIDTH, RESERVED_KEYS,
 };
@@ -42,6 +42,7 @@ fn preferences_are_remembered_across_restarts() {
         confirm_line_break_paste: true,
         check_for_updates: false,
         reconnect_restored_tabs: true,
+        bell: Bell::Sound,
         ..Preferences::default()
     };
 
@@ -415,6 +416,7 @@ right_panel_hidden: true
             confirm_line_break_paste: false,
             check_for_updates: false,
             reconnect_restored_tabs: false,
+            bell: Bell::Mark,
             left_panel_width: 512,
             left_panel_hidden: true,
             side_view: SideView::Hosts,
@@ -607,4 +609,24 @@ fn the_reserved_keys_are_listed_with_what_they_do() {
         assert_eq!(reserved_key(default), None, "{default}");
     }
     assert!(!RESERVED_KEYS.is_empty());
+}
+
+#[test]
+fn the_bell_marks_the_tab_unless_the_user_chose_otherwise() {
+    let data = TempDir::new().unwrap();
+    assert_eq!(Preferences::load(data.path()).bell, Bell::Mark);
+
+    for chosen in [Bell::Off, Bell::Sound, Bell::Mark] {
+        Preferences {
+            bell: chosen,
+            ..Preferences::default()
+        }
+        .save(data.path())
+        .unwrap();
+        assert_eq!(Preferences::load(data.path()).bell, chosen);
+    }
+
+    // A value this version does not know is the default.
+    fs::write(data.path().join("preferences.yaml"), "bell: whistle\n").unwrap();
+    assert_eq!(Preferences::load(data.path()).bell, Bell::Mark);
 }

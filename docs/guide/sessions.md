@@ -184,6 +184,17 @@ Every session is a tab. Several sessions fit side by side:
 
 - **Split right** and **Split down** (buttons at the right of a pane's tab
   bar, or in its "…" menu when the pane is narrow) cut a pane in two.
+- **Rename tab** (double-click its name, or the tab's menu) gives one session
+  a name of its own, so that twenty tabs to one host can be told apart; the
+  tooltip still shows the host. Enter keeps the name, Escape leaves it, and an
+  empty name gives the host's back.
+- A tab that is not shown is marked with a dot, and its name goes bold, when it
+  printed something you have not seen, and with an amber dot when it rang the
+  terminal bell. Showing the tab clears the mark. **Preferences → Terminal
+  bell** chooses what a bell does: nothing, mark the tab (the default), or mark
+  it and play a short sound.
+- With many tabs, the arrow beside the **+** button lists every tab of the pane
+  with its full name and mark; choose one to show it.
 - **Close pane** moves its tabs to the pane next to it.
 - Drag the divider between two panes to resize them, or focus it and use
   the arrow keys; a double click evens the two. The sizes stay while the

@@ -61,6 +61,8 @@ it, and the terminals in tabs and split panes.
   `_workspace.yaml` names another one) is not taken for the one that was
   open: the notice says so, and Workspaces… opens it as what it is now.
 - **Terminal area**: tabs and split panes. A tab holds a session or a view.
+  A session's tab can be renamed, is marked when it printed or rang while not
+  shown, and a pane with several tabs has a list of them (see Sessions).
   Each session has one header line (role, name, address, jump host,
   protocol, markers, status) and a menu with its actions; the same menu is
   the tab's context menu. While an SSH session forwards ports, its header
