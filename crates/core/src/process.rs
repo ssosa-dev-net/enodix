@@ -55,12 +55,20 @@ impl Tree {
     pub(crate) fn stop(&mut self) {
         #[cfg(windows)]
         windows::stop(self.job.as_deref(), &self.child);
-        // On Linux, first the processes it started that left its group
-        // (`setsid`, `setpgid`), found by their parents while the program
-        // still runs; one whose parent has ended already is not found
-        // (#95, `docs/trust.md`).
+        // On Linux, the processes it started that left its group
+        // (`setsid`, `setpgid`) end too, found by their parents while the
+        // program still runs; one whose parent has ended already is not
+        // found (#95, `docs/trust.md`). The group is stopped first, so that
+        // nothing in it goes on when a child of its own is ended (a shell
+        // script would run its next line).
         #[cfg(target_os = "linux")]
-        linux::end_descendants(self.child.id());
+        if let Ok(group) = libc::pid_t::try_from(self.child.id()) {
+            // SAFETY: a plain system call; the group is the program's.
+            unsafe {
+                libc::kill(-group, libc::SIGSTOP);
+            }
+            linux::end_descendants(self.child.id());
+        }
         #[cfg(unix)]
         if let Ok(group) = libc::pid_t::try_from(self.child.id()) {
             // SAFETY: a plain system call; a negative id names the group
