@@ -8,7 +8,7 @@ mod support;
 use std::time::{Duration, Instant};
 
 use enodix_core::known_hosts::{
-    HostKey, HostKeyStatus, KnownHosts, KnownHostsError, FILE_NAME, LOCK_FILE_NAME, LOCK_WAIT,
+    HostKey, HostKeyStatus, KnownHosts, KnownHostsError, FILE_NAME, LOCK_FILE_NAME,
 };
 use enodix_core::session::{
     CloseReason, HostKeyDecision, HostKeyQuestion, OpenError, SessionEvents, SessionId,
@@ -585,13 +585,15 @@ fn keys_remembered_at_once_by_several_copies_are_all_kept() {
 }
 
 /// Another copy of the app that hangs while saving holds the lock: a save
-/// here gives up after `LOCK_WAIT` with an error saying why, rather than
+/// here gives up after its lock wait with an error saying why, rather than
 /// stalling every session of this copy, and leaves the file as it was.
-/// Once the lock is let go of, saving works again.
+/// The wait given up on lets go of the lock as soon as it gets it, so once
+/// the hung copy lets go, saving works again at once.
 #[test]
 fn a_save_gives_up_when_another_copy_holds_the_lock_too_long() {
+    const WAIT: Duration = Duration::from_millis(500);
     let data = TempDir::new().unwrap();
-    let known_hosts = KnownHosts::in_data_folder(data.path());
+    let known_hosts = KnownHosts::in_data_folder_with_lock_wait(data.path(), WAIT);
     let key = random_key();
     known_hosts.remember("r1.lab", 22, &key).unwrap();
     let before = std::fs::read(data.path().join(FILE_NAME)).unwrap();
@@ -609,18 +611,16 @@ fn a_save_gives_up_when_another_copy_holds_the_lock_too_long() {
     let waited = started.elapsed();
     match &error {
         KnownHostsError::Write { reason, .. } => assert!(
-            reason.contains("cannot lock the file") && reason.contains("another copy of the app"),
+            reason.contains("cannot lock the file")
+                && reason.contains("could not get the lock within 0.5 s"),
             "{reason}"
         ),
         other => panic!("not a write error: {other:?}"),
     }
-    assert!(waited >= LOCK_WAIT, "gave up after {waited:?}");
-    assert!(
-        waited < LOCK_WAIT + Duration::from_secs(5),
-        "waited {waited:?}"
-    );
+    assert!(waited >= WAIT, "gave up after {waited:?}");
+    assert!(waited < WAIT + Duration::from_secs(5), "waited {waited:?}");
     assert_eq!(std::fs::read(data.path().join(FILE_NAME)).unwrap(), before);
-    // A check is not held up meanwhile once the save has given up.
+    // A check is not held up once the save has given up.
     assert_eq!(
         known_hosts.check("r1.lab", 22, &key).unwrap(),
         HostKeyStatus::Trusted
@@ -628,11 +628,56 @@ fn a_save_gives_up_when_another_copy_holds_the_lock_too_long() {
 
     held.unlock().unwrap();
     drop(held);
+    // Within the short wait: the abandoned waiter does not keep the lock.
     known_hosts.remember("r2.lab", 22, &key).unwrap();
     assert_eq!(
         known_hosts.check("r2.lab", 22, &key).unwrap(),
         HostKeyStatus::Trusted
     );
+}
+
+/// The default lock wait is one normal contention never reaches: four
+/// copies saving without a pause while a fifth reads a host already known.
+/// The reader never sees it as unknown (the Windows rename window) and
+/// never gets an error, and no save gives up.
+#[test]
+fn a_reader_never_sees_a_known_host_as_unknown_while_others_save() {
+    let data = TempDir::new().unwrap();
+    let key = random_key();
+    KnownHosts::in_data_folder(data.path())
+        .remember("steady.lab", 22, &key)
+        .unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for copy in 0..4 {
+            let (folder, key, stop) = (data.path(), &key, &stop);
+            scope.spawn(move || {
+                let known_hosts = KnownHosts::in_data_folder(folder);
+                let mut n = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    known_hosts
+                        .remember(&format!("w{copy}-{n}"), 22, key)
+                        .unwrap();
+                    n += 1;
+                }
+            });
+        }
+        let reader = KnownHosts::in_data_folder(data.path());
+        let mut bad = Vec::new();
+        for _ in 0..3000 {
+            match reader.check("steady.lab", 22, &key) {
+                Ok(HostKeyStatus::Trusted) => {}
+                other => bad.push(format!("{other:?}")),
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            bad.is_empty(),
+            "{} bad reads, first {:?}",
+            bad.len(),
+            bad.first()
+        );
+    });
 }
 
 /// `[a]:2222` at port 22 would be written as the entry of `a` at port

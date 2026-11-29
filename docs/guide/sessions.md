@@ -73,8 +73,8 @@ an upgrade keeps showing the RSA key you trusted rather than looking changed.
 
 Several copies of the app can remember keys at the same moment: each save
 takes a lock file (`known_hosts.lock`) beside the file, so none loses
-another's key. If another copy hangs while saving, a save gives up after 5
-seconds and the session says the file could not be locked. A host name with
+another's key. If another copy hangs while saving, a save gives up after 30
+seconds and the session says it could not get the lock. A host name with
 `[` or `]` is not remembered, since OpenSSH writes a host on another port as
 `[host]:port`.
 

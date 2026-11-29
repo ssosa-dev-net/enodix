@@ -194,11 +194,18 @@ KeysRefused|Failed)`; `CloseReason::offers_password_login()` is true for
   turns (the cli only reads); a reader that meets a missing or refused file
   while a lock file exists waits on a shared lock and reads again
   (`Reader`; the save's own read never waits: it would deadlock on its own
-  lock). Both waits are `try_lock` in a loop bounded by `LOCK_WAIT` (5 s,
-  `wait_for_lock`), then a `TimedOut` error, so a hung copy holding the
-  lock cannot stall this one's saves and checks (they share the store's
-  mutex). The reader's wait itself is not exercised by a test: Windows
-  never left the name missing in the review's runs.
+  lock). Both waits (`wait_for_lock`) try the lock once, then take the
+  system's blocking lock, which queues waiters fairly, on a helper thread
+  and wait on a channel for at most `LOCK_WAIT` (30 s;
+  `KnownHosts::in_data_folder_with_lock_wait` for tests), then a
+  `TimedOut` error "could not get the lock within N s", so a hung copy
+  holding the lock cannot stall this one's saves and checks (they share
+  the store's mutex). A helper whose caller gave up drops the file when it
+  gets the lock, which lets go of it; until then it stays blocked (one
+  thread per given-up wait). An earlier version polled `try_lock`, and
+  waiters starved under load (#192's review). The reader's wait itself is
+  not exercised by a test: Windows never left the name missing in the
+  review's runs.
   `connect_and_log_in` puts the host-key types of `trusted(host, port)`
   first (`algorithms::prefer_stored_key_types`, RSA = any hash), as
   OpenSSH does: a device that gains Ed25519 keeps presenting its trusted

@@ -29,15 +29,18 @@
 //! lock file stays. Readers take no lock, except one that finds no file or
 //! is refused it while a lock file is there: it waits for the writer and
 //! reads again, as Windows can leave the name missing for a moment while a
-//! file is replaced. Neither waits longer than [`LOCK_WAIT`]: a copy that
-//! hangs while it holds the lock makes the save or read fail with an error
-//! saying so, rather than stalling every session of this copy.
+//! file is replaced. Both wait in the system's queue for the lock, so a
+//! waiter is served in turn however busy the others are, but never longer
+//! than [`LOCK_WAIT`]: a copy that hangs while it holds the lock makes the
+//! save or read fail with an error, rather than stalling every session of
+//! this copy.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use russh::keys::{HashAlg, PublicKey};
 use serde::Serialize;
@@ -50,12 +53,10 @@ pub const FILE_NAME: &str = "known_hosts";
 pub const LOCK_FILE_NAME: &str = "known_hosts.lock";
 
 /// How long a save, or a read that meets a save going on, waits for the
-/// lock before it fails. Saves hold it for milliseconds, so only a copy
-/// that hangs while saving makes anyone wait this long.
-pub const LOCK_WAIT: Duration = Duration::from_secs(5);
-
-/// How often a wait for the lock tries again.
-const LOCK_RETRY: Duration = Duration::from_millis(10);
+/// lock before it fails. Saves hold it for milliseconds and waiters are
+/// served in turn, so only a copy that hangs while saving makes anyone
+/// wait this long.
+pub const LOCK_WAIT: Duration = Duration::from_secs(30);
 
 /// The port at which OpenSSH writes a host by its bare name.
 const SSH_PORT: u16 = 22;
@@ -104,7 +105,7 @@ pub struct KnownHosts {
 }
 
 enum Store {
-    File(PathBuf),
+    File { file: PathBuf, lock_wait: Duration },
     Memory(Vec<Line>),
 }
 
@@ -112,7 +113,16 @@ impl KnownHosts {
     /// The keys kept in `data_folder` (the per-user application data
     /// folder). The file is created when the first key is remembered.
     pub fn in_data_folder(data_folder: &Path) -> Self {
-        Self::with(Store::File(data_folder.join(FILE_NAME)))
+        Self::in_data_folder_with_lock_wait(data_folder, LOCK_WAIT)
+    }
+
+    /// As [`KnownHosts::in_data_folder`], waiting at most `lock_wait`
+    /// rather than [`LOCK_WAIT`] for the lock of another copy's save.
+    pub fn in_data_folder_with_lock_wait(data_folder: &Path, lock_wait: Duration) -> Self {
+        Self::with(Store::File {
+            file: data_folder.join(FILE_NAME),
+            lock_wait,
+        })
     }
 
     /// Keys kept only as long as this value (and its clones) lives.
@@ -373,8 +383,9 @@ impl Store {
     fn load_as(&self, reader: Reader) -> Result<Vec<Line>, KnownHostsError> {
         match self {
             Self::Memory(lines) => Ok(lines.clone()),
-            Self::File(file) => {
-                let text = read(file, reader).map_err(|error| self.read_error(error))?;
+            Self::File { file, lock_wait } => {
+                let text =
+                    read(file, reader, *lock_wait).map_err(|error| self.read_error(error))?;
                 let Some(text) = text else {
                     return Ok(Vec::new());
                 };
@@ -395,7 +406,7 @@ impl Store {
     fn lock_for_saving(&self) -> Result<Option<SaveLock>, KnownHostsError> {
         match self {
             Self::Memory(_) => Ok(None),
-            Self::File(file) => SaveLock::take(file)
+            Self::File { file, lock_wait } => SaveLock::take(file, *lock_wait)
                 .map(Some)
                 .map_err(|error| self.write_error(format!("cannot lock the file: {error}"))),
         }
@@ -407,7 +418,7 @@ impl Store {
                 *stored = lines;
                 Ok(())
             }
-            Self::File(file) => {
+            Self::File { file, .. } => {
                 let text: String = lines.iter().map(|line| line.text() + "\n").collect();
                 write_atomically(file, &text).map_err(|error| self.write_error(error))
             }
@@ -430,7 +441,7 @@ impl Store {
 
     fn name(&self) -> String {
         match self {
-            Self::File(file) => file.display().to_string(),
+            Self::File { file, .. } => file.display().to_string(),
             Self::Memory(_) => "memory".into(),
         }
     }
@@ -442,7 +453,7 @@ impl Store {
 /// here, a reader that meets either waits for any save going on and reads
 /// again before concluding anything. One holding the save lock waits for
 /// nobody: no save but its own can be going on.
-fn read(file: &Path, reader: Reader) -> io::Result<Option<String>> {
+fn read(file: &Path, reader: Reader, lock_wait: Duration) -> io::Result<Option<String>> {
     let missing = |error: io::Error| match error.kind() {
         io::ErrorKind::NotFound => Ok(None),
         _ => Err(error),
@@ -456,7 +467,7 @@ fn read(file: &Path, reader: Reader) -> io::Result<Option<String>> {
                     io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
                 ) =>
         {
-            match SaveLock::wait_for_any(file)? {
+            match SaveLock::wait_for_any(file, lock_wait)? {
                 Some(_waited) => fs::read_to_string(file).map(Some).or_else(missing),
                 None => missing(error),
             }
@@ -479,9 +490,9 @@ struct SaveLock(fs::File);
 
 impl SaveLock {
     /// Waits for the lock of `file` (holders keep it for milliseconds), at
-    /// most [`LOCK_WAIT`], making the lock file, and its folder, if there
-    /// are none.
-    fn take(file: &Path) -> io::Result<Self> {
+    /// most `lock_wait`, making the lock file, and its folder, if there are
+    /// none.
+    fn take(file: &Path, lock_wait: Duration) -> io::Result<Self> {
         if let Some(folder) = file.parent() {
             fs::create_dir_all(folder)?;
         }
@@ -491,44 +502,66 @@ impl SaveLock {
             .create(true)
             .truncate(false)
             .open(lock_file(file))?;
-        wait_for_lock(&lock, fs::File::try_lock)?;
-        Ok(Self(lock))
+        wait_for_lock(lock, Kind::Exclusive, lock_wait).map(Self)
     }
 
-    /// Waits for a save of `file` going on, if any copy of the app has ever
-    /// saved it: `None` if there is no lock file (or it cannot be opened),
-    /// an error if the save takes more than [`LOCK_WAIT`].
-    fn wait_for_any(file: &Path) -> io::Result<Option<Self>> {
+    /// Waits, at most `lock_wait`, for a save of `file` going on, if any
+    /// copy of the app has ever saved it: `None` if there is no lock file
+    /// (or it cannot be opened).
+    fn wait_for_any(file: &Path, lock_wait: Duration) -> io::Result<Option<Self>> {
         let Ok(lock) = fs::File::open(lock_file(file)) else {
             return Ok(None);
         };
-        wait_for_lock(&lock, fs::File::try_lock_shared)?;
-        Ok(Some(Self(lock)))
+        wait_for_lock(lock, Kind::Shared, lock_wait).map(|lock| Some(Self(lock)))
     }
 }
 
-/// Tries `try_lock` on `lock` until it succeeds or [`LOCK_WAIT`] has
-/// passed, so a copy of the app that hangs while saving cannot stall this
-/// one's saves and checks for longer than that.
-fn wait_for_lock(
-    lock: &fs::File,
-    try_lock: fn(&fs::File) -> Result<(), fs::TryLockError>,
-) -> io::Result<()> {
-    let deadline = Instant::now() + LOCK_WAIT;
-    loop {
-        match try_lock(lock) {
-            Ok(()) => return Ok(()),
-            Err(fs::TryLockError::Error(error)) => return Err(error),
-            Err(fs::TryLockError::WouldBlock) if Instant::now() >= deadline => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "another copy of the app has been saving it for more than {} s",
-                        LOCK_WAIT.as_secs()
-                    ),
-                ));
-            }
-            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(LOCK_RETRY),
+/// The lock a save takes, or the one a reader waits on.
+#[derive(Clone, Copy)]
+enum Kind {
+    Exclusive,
+    Shared,
+}
+
+/// Locks `lock`, waiting at most `lock_wait`, so a copy of the app that
+/// hangs while saving cannot stall this one's saves and checks for longer.
+///
+/// A lock free at once is taken here. Otherwise the system's blocking lock,
+/// which serves waiters in turn, is taken on a helper thread and handed
+/// back; if the wait runs out first, the helper finds nobody to hand it to
+/// when it does get the lock and closes the file, which lets go of it.
+fn wait_for_lock(lock: fs::File, kind: Kind, lock_wait: Duration) -> io::Result<fs::File> {
+    let tried = match kind {
+        Kind::Exclusive => lock.try_lock(),
+        Kind::Shared => lock.try_lock_shared(),
+    };
+    match tried {
+        Ok(()) => return Ok(lock),
+        Err(fs::TryLockError::Error(error)) => return Err(error),
+        Err(fs::TryLockError::WouldBlock) => {}
+    }
+    let (hand_back, taken) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("known-hosts-lock".into())
+        .spawn(move || {
+            let locked = match kind {
+                Kind::Exclusive => lock.lock(),
+                Kind::Shared => lock.lock_shared(),
+            };
+            // Nobody waiting any more: dropping the file lets go of it.
+            let _ = hand_back.send(locked.map(|()| lock));
+        })?;
+    match taken.recv_timeout(lock_wait) {
+        Ok(locked) => locked,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "could not get the lock within {} s",
+                lock_wait.as_secs_f32()
+            ),
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(io::Error::other("the wait for the lock ended without it"))
         }
     }
 }
