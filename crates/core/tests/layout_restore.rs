@@ -326,6 +326,7 @@ fn a_restored_layout_restores_no_multi_send_group_and_its_tabs_join_only_with_a_
     let marked = |_| PasteSafety {
         environment: Some(Environment::Production),
         line_delay_ms: 0,
+        ..PasteSafety::default()
     };
     assert_eq!(
         windows.join_group_confirmed(WindowId::MAIN, production, false, marked),
