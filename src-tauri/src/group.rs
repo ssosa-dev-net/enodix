@@ -245,7 +245,11 @@ pub(crate) const MULTI_SEND_WAITING_EVENT: &str = "multi-send-waiting";
 
 /// The members last announced as waiting.
 #[derive(Default)]
-pub(crate) struct GroupWaiting(std::sync::Mutex<Vec<u64>>);
+pub(crate) struct GroupWaiting(
+    std::sync::Mutex<Vec<u64>>,
+    /// Whether a look after the pause is already on its way.
+    std::sync::atomic::AtomicBool,
+);
 
 impl GroupWaiting {
     /// Tells every window who of `targets` waits for the next line, if
@@ -256,11 +260,16 @@ impl GroupWaiting {
             return;
         }
         let waiting = Self::publish(app, manager, targets);
-        if !waiting.is_empty() {
+        let state = tauri::Manager::state::<GroupWaiting>(app);
+        if !waiting.is_empty() && !state.1.swap(true, Ordering::SeqCst) {
             let (app, manager, targets) = (app.clone(), manager.clone(), targets.to_vec());
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(GROUP_LINE_PAUSE + std::time::Duration::from_millis(200)).await;
-                Self::publish(&app, &manager, &targets);
+                tauri::Manager::state::<GroupWaiting>(&app)
+                    .1
+                    .store(false, Ordering::SeqCst);
+                // Keys typed meanwhile may have put the end further off.
+                Self::announce(&app, &manager, &targets);
             });
         }
     }

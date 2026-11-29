@@ -1485,14 +1485,68 @@ impl SessionManager {
     /// connecting is skipped (input typed while connecting is dropped
     /// anyway), and the result says which took it.
     ///
-    /// A member never gets a line from the middle (#118). The line is
-    /// begun by the members connected when its first key is typed; one
-    /// that connects, or joins `sessions`, after that is skipped until the
-    /// next line starts: after Enter (CR or LF) or Ctrl-C, or after
-    /// [`GROUP_LINE_PAUSE`] with nothing typed. [`Self::waiting_for_line`]
-    /// says who waits. This applies to input for two sessions or more: one
-    /// session alone is not a group's line.
+    /// A member never gets a line from the middle (#118): the input goes
+    /// only to those [`Self::group_line`] lets in. The shell, which gives
+    /// some members other bytes for the same key, calls `group_line` once
+    /// for the group and [`Self::write_to_sessions`] for each route.
     pub fn write_to_each(&self, sessions: &[SessionId], bytes: &[u8]) -> Fanout {
+        let allowed = self.group_line(sessions, bytes);
+        let mut fanout = self.write_to_sessions(&allowed, bytes);
+        // Whoever was not let in was skipped, in the order given.
+        fanout.skipped = sessions
+            .iter()
+            .copied()
+            .filter(|id| !fanout.written.contains(id))
+            .collect();
+        fanout
+    }
+
+    /// Writes `bytes` to each of `sessions` as they are, with no say on
+    /// whose line it is: [`Self::write_to_each`] without the multi-send
+    /// line (#118). Input for one session alone (a terminal's replies,
+    /// mouse reports, a paste, one route of a key the hosts take
+    /// differently) is written like this, and never begins or ends the
+    /// group's line.
+    pub fn write_to_sessions(&self, sessions: &[SessionId], bytes: &[u8]) -> Fanout {
+        let open = self.inner.sessions();
+        let mut fanout = Fanout::default();
+        for &id in sessions {
+            let written = open_session(&open, id).is_ok_and(|session| {
+                session.connected.load(Ordering::Acquire)
+                    && session
+                        .commands
+                        .send(Command::Write(bytes.to_vec()))
+                        .is_ok()
+            });
+            if written {
+                fanout.written.push(id);
+            } else {
+                fanout.skipped.push(id);
+            }
+        }
+        fanout
+    }
+
+    /// Which of `sessions`, the targets of input typed in the multi-send
+    /// group, may receive `bytes` without getting a line from the middle
+    /// (#118), and notes where the group's line is now. The line is begun
+    /// by the members connected when its first key is typed; one that
+    /// connects, or joins `sessions`, after that is left out until the
+    /// next line starts: after Enter (CR or LF) or Ctrl-C last in `bytes`,
+    /// or after [`GROUP_LINE_PAUSE`] with nothing typed. A member that was
+    /// in the line and is not connected now is out of it too: it waits
+    /// like a new one if it comes back before the line ends.
+    /// [`Self::waiting_for_line`] says who waits.
+    ///
+    /// Only input sent to the group is its line: for fewer than two
+    /// sessions every one is let in and nothing changes, so a reply, a
+    /// mouse report or a paste to one session never lets a waiting member
+    /// in. The sessions let in are the connected ones of the line; call
+    /// it once for the whole group, before splitting `bytes` among them.
+    pub fn group_line(&self, sessions: &[SessionId], bytes: &[u8]) -> Vec<SessionId> {
+        if sessions.len() < 2 {
+            return sessions.to_vec();
+        }
         let open = self.inner.sessions();
         let connected = |id: SessionId| {
             open_session(&open, id).is_ok_and(|session| session.connected.load(Ordering::Acquire))
@@ -1503,50 +1557,27 @@ impl SessionManager {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let now = std::time::Instant::now();
-        let mut reached = match line.started.take() {
-            Some((members, last))
-                if sessions.len() > 1 && now - last < self.inner.group_line_pause =>
-            {
-                Some(members)
-            }
-            _ => None,
-        };
-        if sessions.len() > 1 && reached.is_none() {
+        let members = match line.started.take() {
+            Some((members, last)) if now - last < self.inner.group_line_pause => members,
             // A line begins: the members connected now are its.
-            reached = Some(
-                sessions
-                    .iter()
-                    .copied()
-                    .filter(|&id| connected(id))
-                    .collect(),
-            );
-        }
-        let mut fanout = Fanout::default();
-        for &id in sessions {
-            let written = reached.as_ref().is_none_or(|members| members.contains(&id))
-                && open_session(&open, id).is_ok_and(|session| {
-                    session.connected.load(Ordering::Acquire)
-                        && session
-                            .commands
-                            .send(Command::Write(bytes.to_vec()))
-                            .is_ok()
-                });
-            if written {
-                fanout.written.push(id);
-            } else {
-                fanout.skipped.push(id);
-            }
-        }
-        if let Some(mut members) = reached {
-            // One that went away halfway is not given the rest if it comes
-            // back before the line ends.
-            members.retain(|id| fanout.written.contains(id));
-            let ends = bytes
-                .last()
-                .is_some_and(|key| matches!(key, b'\r' | b'\n' | 0x03));
-            line.started = (!ends).then_some((members, now));
-        }
-        fanout
+            _ => sessions
+                .iter()
+                .copied()
+                .filter(|&id| connected(id))
+                .collect(),
+        };
+        let allowed: Vec<SessionId> = sessions
+            .iter()
+            .copied()
+            .filter(|id| members.contains(id) && connected(*id))
+            .collect();
+        let ends = bytes
+            .last()
+            .is_some_and(|key| matches!(key, b'\r' | b'\n' | 0x03));
+        // One that went away is not given the rest if it comes back
+        // before the line ends.
+        line.started = (!ends).then(|| (allowed.iter().copied().collect(), now));
+        allowed
     }
 
     /// The members of `sessions` that are connected but skipped until the

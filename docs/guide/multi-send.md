@@ -99,5 +99,9 @@ its card is open.
   command that behaves differently on two platforms behaves differently.
 - A member that is connecting or disconnected receives nothing, and what it
   missed is not replayed. One that connects mid-line waits for the next line.
-  A group of one member never waits: its input is one session's alone.
+  A group of one member never waits: its input is one session's alone. After
+  a pause of three seconds a line is over: if you stop in the middle of a
+  command for longer than that, a member that connected meanwhile gets the
+  rest. The tab you type in can itself be the one that waits: its keys reach
+  its device from the next line.
 - View tabs (Jobs, Files, Preferences and the like) never join.

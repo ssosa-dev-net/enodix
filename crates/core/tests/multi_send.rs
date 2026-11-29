@@ -593,3 +593,111 @@ async fn closed_and_back_after_close(manager: &SessionManager, b: SessionId) -> 
     output_ending_with(&mut events, PROMPT).await;
     events
 }
+
+/// Reconnects the closed `b` and waits until it is connected again.
+async fn back_again(manager: &SessionManager, b: SessionId) -> SessionEvents {
+    let mut events = manager.reconnect(b, SIZE).unwrap();
+    loop {
+        if next_state(&mut events).await == SessionState::Connected {
+            break;
+        }
+    }
+    output_ending_with(&mut events, PROMPT).await;
+    events
+}
+
+#[tokio::test]
+async fn a_member_that_drops_in_the_middle_of_a_line_and_reconnects_waits_like_a_new_one() {
+    let servers = [TestSshServer::start().await, TestSshServer::start().await];
+    let manager = support::manager();
+    let (a, mut a_events) = ssh_shell(&manager, &servers[0]).await;
+    let (b, mut b_events) = ssh_shell(&manager, &servers[1]).await;
+
+    // Both are in the line when "no " is typed.
+    let early = type_keys(&manager, &[a, b], b"no ");
+    assert!(early.iter().all(|r| r.written == [a, b]));
+    // b drops (the link went away), and comes back before the line is over.
+    manager.close(b).unwrap();
+    loop {
+        if matches!(next_state(&mut b_events).await, SessionState::Closed(_)) {
+            break;
+        }
+    }
+    let skipped = manager.write_to_each(&[a, b], b"i");
+    assert_eq!((skipped.written, skipped.skipped), (vec![a], vec![b]));
+    let mut b_events = back_again(&manager, b).await;
+    assert_eq!(manager.waiting_for_line(&[a, b]), [b]);
+
+    let rest = type_keys(&manager, &[a, b], b"p\r");
+    assert!(rest.iter().all(|r| r.written == [a] && r.skipped == [b]));
+    let seen = output_ending_with(&mut a_events, PROMPT).await;
+    assert!(
+        String::from_utf8_lossy(&seen).starts_with("no ip"),
+        "{seen:?}"
+    );
+    no_output(&mut b_events).await;
+
+    let next = type_keys(&manager, &[a, b], b"size\r");
+    assert!(next.iter().all(|r| r.written == [a, b]));
+    assert_eq!(
+        output_ending_with(&mut b_events, PROMPT).await,
+        transcript("size", b"80x24\r\n")
+    );
+}
+
+#[tokio::test]
+async fn input_to_one_session_never_lets_a_waiting_member_in() {
+    let servers = [
+        TestSshServer::start().await,
+        TestSshServer::start().await,
+        TestSshServer::start().await,
+        TestSshServer::start().await,
+    ];
+    let manager = support::manager();
+    let (a, mut a_events) = ssh_shell(&manager, &servers[0]).await;
+    let (b, mut b_events) = ssh_shell(&manager, &servers[1]).await;
+    let (c, mut c_events) = ssh_shell(&manager, &servers[2]).await;
+    // A tab outside the group.
+    let (outside, _outside_events) = ssh_shell(&manager, &servers[3]).await;
+    manager.close(b).unwrap();
+    let _ = next_state(&mut b_events).await;
+    type_keys(&manager, &[a, b, c], b"no ");
+    let mut b_events = back_again(&manager, b).await;
+    assert_eq!(manager.waiting_for_line(&[a, b, c]), [b]);
+
+    // What the shell sends to one session: a terminal's reply, a mouse
+    // report, an empty write, a paste's line ending in Enter.
+    for bytes in [&b""[..], b"\x1b[0n", b"\r", b"\n"] {
+        manager.write_to_sessions(&[outside], bytes);
+        manager.write_to_each(&[outside], bytes);
+        assert_eq!(manager.waiting_for_line(&[a, b, c]), [b], "{bytes:?}");
+    }
+    // The line goes on as it was: a typed route of a split key (a Backspace
+    // two hosts take differently) is decided once for the group, then
+    // written route by route.
+    let allowed = manager.group_line(&[a, b, c], b"x");
+    assert_eq!(allowed, [a, c]);
+    manager.write_to_sessions(&[a], b"x");
+    manager.write_to_sessions(&[c], b"x");
+    assert_eq!(manager.waiting_for_line(&[a, b, c]), [b]);
+    let allowed = manager.group_line(&[a, b, c], b"\r");
+    assert_eq!(allowed, [a, c]);
+    manager.write_to_sessions(&allowed, b"\r");
+    assert_eq!(
+        manager.waiting_for_line(&[a, b, c]),
+        Vec::<SessionId>::new()
+    );
+    for events in [&mut a_events, &mut c_events] {
+        let seen = output_ending_with(events, PROMPT).await;
+        assert!(String::from_utf8_lossy(&seen).contains("no x"), "{seen:?}");
+    }
+    no_output(&mut b_events).await;
+
+    // The next line reaches b.
+    let next = type_keys(&manager, &[a, b, c], b"size\r");
+    assert!(next.iter().all(|r| r.written == [a, b, c]));
+    assert_eq!(
+        output_ending_with(&mut b_events, PROMPT).await,
+        transcript("size", b"80x24\r\n")
+    );
+}

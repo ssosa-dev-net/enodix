@@ -3300,13 +3300,22 @@ fn session_input(
     // The user's input stops a snippet's steps running on a target, which
     // then does not get it (#23).
     let targets = runs.user_input_of(targets, origin, paste);
+    // Typed in the group: whoever joined or connected mid-line waits for
+    // the next one (#118). Decided once for the whole group, before the
+    // split below; input to one session never changes it.
+    let group = targets.clone();
+    let targets = if origin == InputOrigin::Typed {
+        manager.group_line(&targets, &data)
+    } else {
+        targets
+    };
     // Backspace and Delete send what each target's host wants (#100).
     for (targets, data) in records.route_input(&targets, origin, &data) {
-        manager.write_to_each(&targets, &data);
-        // Who waits for the next line of the group's typing (#118).
-        if origin == InputOrigin::Typed {
-            group::GroupWaiting::announce(&app, &manager, &targets);
-        }
+        manager.write_to_sessions(&targets, &data);
+    }
+    // Who waits for the next line of the group's typing.
+    if origin == InputOrigin::Typed {
+        group::GroupWaiting::announce(&app, &manager, &group);
     }
 }
 
