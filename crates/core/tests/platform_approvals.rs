@@ -584,11 +584,18 @@ fn invisible_and_bidi_characters_are_refused_in_commands_and_the_file_folder() {
         let refused = definition.check().expect_err(text);
         assert!(refused.contains(&format!("`{field}`")), "{refused}");
     }
-    // Text in other scripts is fine.
+    // Text in other scripts is fine in a command. A file folder is held to
+    // the SCP path rule (#91), which takes ASCII only, even where SFTP
+    // would take the name: the same definition drives both.
     let mut fine = eos();
     fine.show_config = Some("show running-config | include Größe".into());
-    fine.file_folder = Some("/mnt/flash/données".into());
     assert!(fine.check().is_ok());
+    fine.file_folder = Some("/mnt/flash/données".into());
+    let refused = fine.check().expect_err("a folder SCP cannot take");
+    assert!(
+        refused.contains("`file_folder`") && refused.contains("é"),
+        "{refused}"
+    );
 }
 
 /// The interface shows what a changed definition changes: the built-in

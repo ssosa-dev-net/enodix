@@ -132,11 +132,13 @@ impl PlatformDefinition {
                 ));
             }
         }
-        if let Some(folder) = &self.file_folder {
-            if folder.chars().any(|c| c.is_control() || invisible(c)) {
-                errors.push(format!(
-                    "`{FILE_FOLDER}`: a folder is one line: it cannot hold a line break, another control character, or a character that shows as nothing or turns the text around"
-                ));
+        // The folder goes into the device's path over SCP, so it is held to
+        // the SCP path rule (#91) here, when the definition is loaded,
+        // even where SFTP would take the name: the same definition drives
+        // both. That rule refuses control and invisible characters too.
+        if let Some(folder) = self.file_folder.as_deref().filter(|f| !f.is_empty()) {
+            if let Err(refused) = crate::files::scp_path(folder) {
+                errors.push(format!("`{FILE_FOLDER}`: {refused}"));
             }
         }
         if self.prompt.trim().is_empty() {

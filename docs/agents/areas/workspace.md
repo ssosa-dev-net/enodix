@@ -393,8 +393,18 @@ file_folder }`
   U+034F, U+115F/U+1160, U+17B4/U+17B5, U+2800, U+3164, U+FFA0, the
   musical formatting U+1D173..U+1D17A, and the variation selectors
   U+180B..U+180F, U+FE00..U+FE0F, U+E0100..U+E01EF) in the three
-  commands, and control or invisible ones in `file_folder`.
-  `src/lib/visible.ts` holds the same set; change both together.
+  commands. A non-empty `file_folder` is held to the SCP path rule
+  (`files::scp_path`, #91), its refusal (`UnsafePath`, naming the
+  character and its position) the problem: "`file_folder`: SCP cannot
+  take this path: ...". That rule also covers control and invisible
+  characters. It is strict on purpose (follows #89 and #91): a folder only
+  SFTP could reach (non-ASCII, `'`, `\`, `& | < > ^ %` and the like) is
+  refused at load, since the same definition drives SCP, and the
+  definition is listed with the error and not used; a changed built-in is
+  then not used either. Tests: `tests/platforms.rs`
+  `a_file_folder_the_scp_path_rule_refuses_...` (every built-in folder
+  passes the rule). `src/lib/visible.ts` holds the same set as
+  `platform::invisible`; change both together.
   `PlatformDefinition::digest()` (#89): SHA-256 hex over each set field
   as length-prefixed (key, value) pairs in a fixed order (other names one
   pair each); an unset field adds nothing, so a new optional field leaves
