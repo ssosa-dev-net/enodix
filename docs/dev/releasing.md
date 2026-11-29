@@ -313,7 +313,7 @@ not on PyPI.
    run `node scripts/changelog.mjs release <version>`: it writes the
    fragments of `changelog.d/` under a new version heading in `CHANGELOG.md`
    (sections in a fixed order, entries by issue number) and deletes them;
-   read the result. Between releases nobody edits `CHANGELOG.md`.
+   read the result (the gate refuses a tag while fragments are left). Between releases nobody edits `CHANGELOG.md`.
    Read `docs/trust.md` against the code of this version and correct what
    changed, since it says of itself that it was checked against the source
    code of the version it ships with.

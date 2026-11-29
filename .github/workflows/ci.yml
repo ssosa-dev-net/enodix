@@ -83,6 +83,10 @@ jobs:
       - name: Changelog fragments (their tests, then a check of changelog.d/)
         run: npm run changelog:check
 
+      - name: Release gate tests
+        if: runner.os == 'Linux'
+        run: npm run test:release-gate
+
       - name: Lint (clippy, svelte-check)
         run: npm run lint
 

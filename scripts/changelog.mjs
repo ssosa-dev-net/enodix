@@ -56,12 +56,15 @@ export function parseFragment(name, content, errors) {
       errors.push(`${name}: the ${e.section} entry has no text`);
     } else if (!text.startsWith("- ")) {
       errors.push(`${name}: the ${e.section} entry must start with "- "`);
-    } else if (!/\[\d+\]\.?$/.test(text)) {
-      errors.push(
-        `${name}: the ${e.section} entry must end with the issue number in brackets, like [128]`,
-      );
     } else {
-      out.push({ section: e.section, text });
+      const bad = text.split(/\n(?=- )/).find((b) => !/\[\d+\]\.?$/.test(b));
+      if (bad) {
+        errors.push(
+          `${name}: the ${e.section} entry "${bad.split("\n")[0]}" must end with the issue number in brackets, like [128]`,
+        );
+      } else {
+        out.push({ section: e.section, text });
+      }
     }
   }
   return out;
@@ -72,7 +75,7 @@ export function parseFragment(name, content, errors) {
 export function readFragments(dir) {
   const errors = [];
   const files = existsSync(dir)
-    ? readdirSync(dir).filter((f) => f.endsWith(".md") && f !== "README.md")
+    ? readdirSync(dir).filter((f) => f !== "README.md")
     : [];
   const named = [];
   for (const f of files) {
@@ -97,6 +100,24 @@ export function readFragments(dir) {
   return { entries, files: named.map((n) => n.f), errors };
 }
 
+// The lines under "## Unreleased" in CHANGELOG.md that are not the pointer:
+// entries a pull request still wrote there by hand.
+export function strayUnreleased(changelog) {
+  const lines = changelog.replace(/\r\n/g, "\n").split("\n");
+  const start = lines.indexOf("## Unreleased");
+  if (start < 0) return [];
+  let next = lines.findIndex((l, i) => i > start && l.startsWith("## "));
+  if (next < 0) next = lines.length;
+  const pointer = POINTER.split("\n").map((l) => l.trim());
+  return lines
+    .slice(start + 1, next)
+    .filter((l) => l.trim() !== "" && !pointer.includes(l.trim()));
+}
+
+function strayMessage(stray) {
+  return `CHANGELOG.md: "## Unreleased" holds text of its own, starting with "${stray[0]}". Move it to a fragment in changelog.d/ (see its README) and leave only the pointer line.`;
+}
+
 // The sections as markdown, "### Heading" blocks in the fixed order.
 export function assemble(entries) {
   const blocks = [];
@@ -116,6 +137,8 @@ export function release(changelog, version, entries) {
   if (start < 0) throw new Error('CHANGELOG.md has no "## Unreleased" heading');
   if (lines.includes(`## ${version}`))
     throw new Error(`CHANGELOG.md already has ## ${version}`);
+  const stray = strayUnreleased(text);
+  if (stray.length) throw new Error(strayMessage(stray));
   if (entries.length === 0) throw new Error("no fragments to release");
   let next = lines.findIndex((l, i) => i > start && l.startsWith("## "));
   if (next < 0) next = lines.length;
@@ -150,6 +173,14 @@ function main(argv) {
     return 1;
   }
   if (command === "check") {
+    const path = join(root, "CHANGELOG.md");
+    const stray = existsSync(path)
+      ? strayUnreleased(readFileSync(path, "utf8"))
+      : [];
+    if (stray.length) {
+      console.error(strayMessage(stray));
+      return 1;
+    }
     console.log(
       entries.length ? assemble(entries) : "(no fragments: nothing unreleased)",
     );

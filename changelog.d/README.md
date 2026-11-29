@@ -15,6 +15,10 @@ brackets. A file can hold more than one entry: repeat the section line.
     - The host key prompt no longer shows the wrong fingerprint after a
       reconnect [128].
 
+A release lists the sections in the order above, Security first, on purpose:
+what a user must read comes first. Do not write under "Unreleased" in
+`CHANGELOG.md`; `check` and `release` fail on anything there.
+
 `npm run changelog:check` validates every fragment and prints what the next
 release will say. At release time `node scripts/changelog.mjs release <version>`
 writes the entries into `CHANGELOG.md`, ordered by section and issue number,

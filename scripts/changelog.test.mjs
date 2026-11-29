@@ -3,7 +3,12 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { assemble, readFragments, release } from "./changelog.mjs";
+import {
+  assemble,
+  readFragments,
+  release,
+  strayUnreleased,
+} from "./changelog.mjs";
 
 function dirWith(files) {
   const dir = mkdtempSync(join(tmpdir(), "changelog-"));
@@ -72,7 +77,7 @@ test("two fragments for one issue are both kept, in file name order", () => {
 
 test("release adds a version under Unreleased and keeps older sections", () => {
   const changelog =
-    "# Changelog\n\nintro\n\n## Unreleased\n\nold pointer\n\n## 0.8.1\n\n### Fixed\n\n- Old [1]\n";
+    "# Changelog\n\nintro\n\n## Unreleased\n\n## 0.8.1\n\n### Fixed\n\n- Old [1]\n";
   const out = release(changelog, "0.9.0", [
     { section: "New", text: "- Shiny [5]" },
   ]);
@@ -85,4 +90,43 @@ test("release adds a version under Unreleased and keeps older sections", () => {
     /already has/,
   );
   assert.throws(() => release(changelog, "0.9.0", []), /no fragments/);
+});
+
+test("a hand-written entry under Unreleased is named, by check and by release", () => {
+  const pointer =
+    "Entries wait as one file per pull request in `changelog.d/` and are added here\nat release time.";
+  const changelog = `# Changelog\n\n## Unreleased\n\n${pointer}\n\n- A stray entry [9].\n\n## 0.8.1\n`;
+  assert.deepEqual(strayUnreleased(changelog), ["- A stray entry [9]."]);
+  assert.throws(
+    () => release(changelog, "0.9.0", [{ section: "New", text: "- x [1]" }]),
+    /starting with "- A stray entry \[9\]\."/,
+  );
+  assert.deepEqual(
+    strayUnreleased(changelog.replace("- A stray entry [9].\n\n", "")),
+    [],
+  );
+});
+
+test("every bullet needs an issue number, not only the last", () => {
+  const dir = dirWith({
+    "5-a.md": "Fixed\n\n- First, no number.\n- Second [5]\n",
+  });
+  const { errors } = readFragments(dir);
+  rmSync(dir, { recursive: true });
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /First, no number/);
+});
+
+test("any file but README.md and <n>-<slug>.md is refused", () => {
+  const dir = dirWith({
+    "README.md": "x",
+    "1-ok.md": "Fixed\n\n- Fine [1]\n",
+    "notes.txt": "x",
+    "2-bad_name.md": "Fixed\n\n- Text [2]\n",
+  });
+  const { errors } = readFragments(dir);
+  rmSync(dir, { recursive: true });
+  assert.equal(errors.length, 2);
+  assert.ok(errors.some((e) => e.startsWith("notes.txt: name it")));
+  assert.ok(errors.some((e) => e.startsWith("2-bad_name.md: name it")));
 });

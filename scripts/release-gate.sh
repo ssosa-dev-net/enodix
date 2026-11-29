@@ -8,7 +8,8 @@
 # Checks, for the commit to be released:
 #   1. CI (ci.yml) finished green on exactly that commit (needs GH_TOKEN and
 #      GITHUB_REPOSITORY; skipped with a note when they are not set).
-#   2. 48 hours have passed since the last feature merge: the newest commit
+#   2. changelog.d/ holds no fragment: the release script has assembled them.
+#   3. 48 hours have passed since the last feature merge: the newest commit
 #      since the previous v* tag that changes anything but documentation,
 #      the changelog and the version lines of the manifests. A dependency
 #      bump, a lock file change or a change to a workflow or action is a feature
@@ -58,7 +59,14 @@ else
   echo "note: no GH_TOKEN or GITHUB_REPOSITORY; CI status not checked."
 fi
 
-# 2. 48 hours since the last feature merge.
+# 2. No changelog fragment left: the release script turns them into the
+# version's section and deletes them, so one left means it was not run.
+left=$(git ls-tree -r --name-only "$commit" -- changelog.d | grep -v '^changelog\.d/README\.md$' || true)
+if [ -n "$left" ]; then
+  fail "changelog.d/ still holds fragments (${left//$'\n'/ }); run node scripts/changelog.mjs release <version> first."
+fi
+
+# 3. 48 hours since the last feature merge.
 previous=$(git describe --tags --abbrev=0 --match 'v*' "$commit^" 2>/dev/null || true)
 range=${previous:+$previous..}$commit
 last=""
