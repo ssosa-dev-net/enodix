@@ -16484,7 +16484,28 @@ async function tabsAndPanes({
   }
 
   // A tab dragged into another pane moves there; its old pane, now empty,
-  // goes. The terminal (and its session) move with it.
+  // goes. The terminal (and its session) move with it. The drag aims at
+  // where the panes are when it starts: after the window was narrowed and
+  // widened again and the side view folded and opened, wait until they
+  // stay where they are (the one picture of this step failing, on #206,
+  // showed all three panes still there, nothing moved).
+  {
+    const placed = () =>
+      evaluate(`JSON.stringify([...document.querySelectorAll(".pane, [data-tab], [data-new-tab]")].map((element) => {
+        const box = element.getBoundingClientRect();
+        return [Math.round(box.x), Math.round(box.y), Math.round(box.width), Math.round(box.height)];
+      }))`);
+    let last = await placed();
+    let since = Date.now();
+    await until("the panes at rest", async () => {
+      const now = await placed();
+      if (now !== last) {
+        last = now;
+        since = Date.now();
+      }
+      return Date.now() - since >= 400;
+    });
+  }
   await drag(
     `[data-tab="${c}"]`,
     `.pane[data-pane="${panes[0].pane}"] [data-new-tab]`,
@@ -17703,10 +17724,11 @@ async function sessionWindows({ evaluate, devtools, screenshot, step }) {
   await show(back.id);
   if (!(await ranAnywhere(evaluate, slot(back.id), "winmoved")))
     fail("Dock back lost the scrollback");
-  // The shortcut below moves the session only when the pane says it may
-  // (`moveRefusal`: not while it is connecting, a question is open, ...);
-  // a refused one gives no sign, which is how "the window session-2" once
-  // never came (#205, no picture). So wait for the state the app asks for.
+  // A docked session refuses a move, and queues the keys typed, until it
+  // is connected (`moveRefusal`). The keys typed while it opens reached the
+  // device out of order, which is what made "the window session-2" never
+  // come (#220, found from CI's picture of #217): this wait steps round
+  // that fault and no step catches it until #220 has a test of its own.
   await until(
     "the docked session connected",
     async () =>
