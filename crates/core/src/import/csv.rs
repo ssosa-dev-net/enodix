@@ -24,9 +24,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    check_profile_name, existing_hosts, is_secret_name, plan_profiles, settle_jump_hosts,
-    write_planned, ImportReport, JumpEntry, Planned, ProfileToSetUp, ReportEntry,
-    PASSWORDS_SKIPPED,
+    cap_reason, check_profile_name, existing_hosts, is_secret_name, plan_profiles,
+    settle_jump_hosts, write_planned, ImportReport, JumpEntry, Planned, ProfileToSetUp,
+    ReportEntry, PASSWORDS_SKIPPED,
 };
 pub use super::{
     ExistingProfile, FieldValue, ImportedHost, PreviewOutcome, ProfileChoice, ProposedProfile,
@@ -993,7 +993,9 @@ impl<'a> Planner<'a> {
                         by_profile[index] = true;
                         failed_now = true;
                         row.outcome = PreviewOutcome::Fail {
-                            reason: format!("the profile for user {username}: {problem}"),
+                            reason: cap_reason(&format!(
+                                "the profile for user {username}: {problem}"
+                            )),
                         };
                         row.host = None;
                     }
@@ -1101,6 +1103,7 @@ impl<'a> Planner<'a> {
             username,
         };
         let fail = |name: String, reason: String| {
+            let reason = cap_reason(&reason);
             preview(name, PreviewOutcome::Fail { reason }, None, None)
         };
 

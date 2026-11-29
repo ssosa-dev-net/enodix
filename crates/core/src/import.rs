@@ -505,6 +505,23 @@ pub(crate) fn check_profile_name(name: &str) -> Result<(), String> {
     }
 }
 
+/// The longest reason an entry is left out with, in characters. Names and
+/// values come from the file, so a reason is cut, and none lists other
+/// entries: the preview's size grows with the rows and no faster.
+pub(crate) const MAX_REASON: usize = 300;
+
+/// How many hosts of a loop a reason names.
+const LOOP_NAMED: usize = 4;
+
+/// `reason`, cut to [`MAX_REASON`] characters.
+pub(crate) fn cap_reason(reason: &str) -> String {
+    if reason.chars().count() <= MAX_REASON {
+        return reason.to_string();
+    }
+    let cut: String = reason.chars().take(MAX_REASON - 1).collect();
+    format!("{cut}…")
+}
+
 /// An entry whose jump host is settled by [`settle_jump_hosts`].
 pub(crate) trait JumpEntry {
     /// The host's name.
@@ -634,12 +651,28 @@ pub(crate) fn settle_jump_hosts<E: JumpEntry>(
                 1 => {
                     // Back on the path: the entries from `at` on form a loop.
                     let from = path.iter().position(|index| *index == at).unwrap_or(0);
-                    let mut route: Vec<&str> = path[from..]
+                    // Named once, shortly: its length and its first hosts,
+                    // never every host of it (a loop through a whole file
+                    // would give every row a reason as long as the file).
+                    let size = path.len() - from;
+                    let first: Vec<&str> = path[from..]
                         .iter()
+                        .take(LOOP_NAMED)
                         .map(|index| entries[*index].name())
                         .collect();
-                    route.push(entries[at].name());
-                    let reason = format!("the jump hosts form a loop: {}", route.join(" → "));
+                    let reason = cap_reason(&if size > LOOP_NAMED {
+                        format!(
+                            "the jump hosts form a loop of {size} hosts: {} and {} more",
+                            first.join(" → "),
+                            size - LOOP_NAMED
+                        )
+                    } else {
+                        format!(
+                            "the jump hosts form a loop: {} → {}",
+                            first.join(" → "),
+                            entries[at].name()
+                        )
+                    });
                     for index in path.split_off(from) {
                         state[index] = 3;
                         failure[index] = Some(reason.clone());
@@ -686,7 +719,7 @@ pub(crate) fn settle_jump_hosts<E: JumpEntry>(
         }
         if state[index] == 3 {
             let reason = failure[index].take().unwrap_or_default();
-            entries[index].fail(reason);
+            entries[index].fail(cap_reason(&reason));
             continue;
         }
         let id = match &jump[index] {

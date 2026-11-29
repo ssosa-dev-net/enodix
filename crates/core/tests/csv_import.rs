@@ -1808,3 +1808,88 @@ fn thousands_of_rows_with_jump_hosts_and_usernames_are_planned_quickly() {
         .all(|row| matches!(row.outcome, PreviewOutcome::Create { .. })));
     assert_eq!(preview.proposed_profiles.len(), ROWS);
 }
+
+/// A loop through a whole file names itself once, shortly: no reason lists
+/// the rows of the loop, so what goes to the window grows with the rows and
+/// no faster (it was every host of the loop in every row of it).
+#[test]
+fn a_loop_through_twenty_thousand_rows_gives_short_reasons_and_a_small_preview() {
+    const ROWS: usize = 20_000;
+    let (_temp, _root, mut workspace) = workspace();
+    let mut csv = String::from("name,address,jump host\n");
+    for row in 0..ROWS {
+        csv.push_str(&format!(
+            "host-with-a-longish-name-{row},10.{}.{}.{},host-with-a-longish-name-{}\n",
+            row / 65536,
+            (row / 256) % 256,
+            row % 256,
+            (row + 1) % ROWS
+        ));
+    }
+    let job = import(
+        &csv,
+        vec![
+            field(HostField::Name),
+            field(HostField::Address),
+            setting(ImportSetting::JumpHost),
+        ],
+        "Empty",
+    );
+    let preview = job.preview(&workspace).unwrap();
+    let sent = serde_json::to_string(&preview).unwrap().len();
+    let longest = preview
+        .rows
+        .iter()
+        .map(|row| match &row.outcome {
+            PreviewOutcome::Fail { reason } => reason.chars().count(),
+            _ => 0,
+        })
+        .max()
+        .unwrap();
+    assert!(longest <= 300, "a reason of {longest} characters");
+    // About 250 bytes a row; 1 KiB a row is a wide margin and 20 MB in all.
+    assert!(
+        sent < ROWS * 1024,
+        "the preview of {ROWS} rows is {sent} bytes"
+    );
+    let first = match &preview.rows[0].outcome {
+        PreviewOutcome::Fail { reason } => reason.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        first.starts_with(
+            "the jump hosts form a loop of 20000 hosts: host-with-a-longish-name-0 → "
+        ),
+        "{first}"
+    );
+    assert!(first.ends_with(" and 19996 more"), "{first}");
+
+    let report = job.run(&mut workspace, &[]).unwrap();
+    assert_eq!(report.failed.len(), ROWS);
+    let sent = serde_json::to_string(&report).unwrap().len();
+    assert!(sent < ROWS * 1024, "the report is {sent} bytes");
+}
+
+/// Reasons never list other rows or an unbounded value: a very long name or
+/// value is cut.
+#[test]
+fn a_reason_is_never_longer_than_the_cap() {
+    let (_temp, _root, workspace) = workspace();
+    let long = "x".repeat(5000);
+    let job = import(
+        &format!("name,address,protocol\nok,192.0.2.1,{long}\n"),
+        vec![
+            field(HostField::Name),
+            field(HostField::Address),
+            setting(ImportSetting::Protocol),
+        ],
+        "Empty",
+    );
+    let preview = job.preview(&workspace).unwrap();
+    match &preview.rows[0].outcome {
+        PreviewOutcome::Fail { reason } => {
+            assert!(reason.chars().count() <= 300, "{}", reason.len());
+        }
+        other => panic!("{other:?}"),
+    }
+}

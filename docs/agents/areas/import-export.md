@@ -216,7 +216,11 @@ cancel]`, rows `[data-preview-host][data-outcome]`, `[data-replace]`,
   (names resolved through maps built once, each chain followed once with a
   mark on every entry; the preview is planned under the workspace read lock,
   so a few thousand rows must not stall the app: tested at 4000 rows in a
-  chain, a loop and a tree) (an id of the
+  chain, a loop and a tree). A reason never lists other rows: a loop is named
+  once by its length and its first four hosts ("a loop of 20000 hosts: a → b →
+  c → d and 19996 more"), and `cap_reason` cuts any reason to `MAX_REASON` (300)
+  characters, so the preview and the report grow with the rows and no faster
+  (tested at 20000 rows in a loop, by the size of the JSON sent) (an id of the
   workspace, an id of the hosts of the file, a name of the hosts of the file
   (one only), then a name of the workspace (`Workspace::host_named`, one
   only); the host itself, none found, a host of the file that itself fails
