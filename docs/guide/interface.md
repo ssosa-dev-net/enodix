@@ -199,6 +199,11 @@ it, and the terminals in tabs and split panes.
   session's header opens the details sheet in the main window.
 - **Status line** (foot of the window): the vault's state and the active
   session's size.
+- **Vault card** (bottom right, over the status line): when the vault is on
+  but its file is gone (**Look again**, **Turn the vault off**), or when
+  the vault file just unlocked is older than the one last saved on this
+  computer (**Use this file as it is**, **Not now**). It blocks nothing;
+  Preferences, Security says the same about a missing file.
 - **Palette** (Ctrl+K): hosts, snippets (`>`), and every action that has
   no button of its own any more: each side view, fold the side view, new
   host or folder, a new local shell, both imports, switch workspace, Preferences, platform

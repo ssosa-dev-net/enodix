@@ -4,12 +4,19 @@
 
 import { invoke } from "@tauri-apps/api/core";
 
-/** No vault file (the keychain is used), or one that is locked or open. */
-export type VaultStatus = "off" | "locked" | "unlocked";
+/** No vault file (the keychain is used), or one that is locked or open;
+ * or the vault was on and its file is gone (#98). */
+export type VaultStatus = "off" | "locked" | "unlocked" | "missing";
 
 /** Why a vault action did not work. */
 export interface VaultFailure {
-  kind: "wrongPassword" | "damaged" | "invalid" | "noKeychain" | "failed";
+  kind:
+    | "wrongPassword"
+    | "damaged"
+    | "invalid"
+    | "noKeychain"
+    | "missing"
+    | "failed";
   message: string;
 }
 
@@ -53,6 +60,27 @@ export function turnOffVault(password: string) {
 /** Deletes the locked vault and everything in it (forgotten password). */
 export function startVaultOver() {
   return invoke<VaultStatus>("vault_start_over");
+}
+
+/** The unlocked vault's file, if it is older than the one last saved on
+ * this computer (#98): its counter and the one saved here. */
+export interface OlderVaultFile {
+  file: number;
+  savedHere: number;
+}
+
+export function vaultOlderFile() {
+  return invoke<OlderVaultFile | null>("vault_older_file");
+}
+
+/** Takes the unlocked vault's file as the current one (#98). */
+export function acceptVaultFile() {
+  return invoke<void>("vault_accept_file");
+}
+
+/** Turns the vault off while its file is missing (#98). */
+export function forgetMissingVault() {
+  return invoke<VaultStatus>("vault_forget_missing");
 }
 
 export function quitApp() {

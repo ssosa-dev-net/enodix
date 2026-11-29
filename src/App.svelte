@@ -95,6 +95,7 @@
   import UnlockVault from "./lib/UnlockVault.svelte";
   import UpdateNotice from "./lib/UpdateNotice.svelte";
   import DataNotice from "./lib/DataNotice.svelte";
+  import VaultNotice from "./lib/VaultNotice.svelte";
   import { startUpdates } from "./lib/updates.svelte";
   import { vaultStatus } from "./lib/vault";
   import WorkspacesDialog from "./lib/WorkspacesDialog.svelte";
@@ -1222,6 +1223,11 @@
 
   /** With a vault, it is unlocked before the workspace opens. */
   let vaultLocked = $state(false);
+  /** How many times the vault was unlocked (its file is compared then). */
+  let vaultUnlocks = $state(0);
+  /** Whether unlocking reopens the last workspace: not when the vault
+   * locks while the app runs (its missing file put back, #98). */
+  let reopenAfterUnlock = true;
 
   function reopenWorkspace() {
     restoreWorkspace().then(setWorkspace, (error) => {
@@ -2298,6 +2304,13 @@
 
 <UpdateNotice live={liveSessions} />
 <DataNotice />
+<VaultNotice
+  unlocks={vaultUnlocks}
+  onlocked={() => {
+    reopenAfterUnlock = false;
+    vaultLocked = true;
+  }}
+/>
 
 {#if inventory.palette}
   <CommandPalette
@@ -2436,7 +2449,8 @@
     {name}
     onunlocked={() => {
       vaultLocked = false;
-      reopenWorkspace();
+      vaultUnlocks += 1;
+      if (reopenAfterUnlock) reopenWorkspace();
     }}
     onstartedover={() => {
       vaultLocked = false;

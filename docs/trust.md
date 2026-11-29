@@ -154,6 +154,34 @@ While that file exists the vault is the only store; turning the vault off
 moves everything back (an entry too large for Credential Manager, which
 holds 2,560 bytes per entry, is named before anything is moved).
 
+The app keeps a small record of the vault, `<local folder>\vault-record`,
+apart from the vault, which roams with your settings. It holds whether the
+vault is on, the vault's id (random, made when it was turned on, and kept
+inside the sealed file too) and how many times it was saved on this
+computer. Nothing else: no password, nothing derived from one, nothing of
+what the vault holds. With it the app notices two things a file alone
+could not tell:
+
+- **The vault file is gone** while the vault is on. The app does not use
+  Credential Manager in its place without a word: it says the file is
+  missing, and offers to look again once it is back, or to turn the vault
+  off (logins are saved in Credential Manager from then on). The rest of
+  the app works meanwhile. `enodix-cli` refuses then too, with the reason.
+- **The vault file is older** than the one last saved on this computer (a
+  backup put back, a sync that rolled it back). It opens as it is, as
+  restoring a backup is yours to do, and the app says so after the unlock:
+  changes saved here since are not in it. **Use this file as it is**, or
+  saving a change to it, takes it as the current one.
+
+A file saved on another computer since (a roaming profile) is newer, not
+older, and says nothing; so does a missing record (another computer, the
+first start after an upgrade), an unreadable one or one of another vault.
+The record catches a vault file put back, deleted or replaced on its own;
+not someone who can write both folders (your own programs can), nor a
+record removed too. **On Linux** the vault and its record are in the same
+folder, so restoring the whole folder from a backup restores both, and an
+older vault is not noticed.
+
 Beside the vault is `credentials.vault.lock`, an empty file: copies of the
 app take turns through it when they save a profile or secret, so that two
 copies saving at the same moment both keep their changes. It holds

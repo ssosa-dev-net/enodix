@@ -4305,6 +4305,45 @@ async function vaultUpkeep({ current, vaultFile, hostRow, step }) {
   await until("the workspace after unlocking", () => shown(hostRow));
   step("the master password was changed: afterwards only the new one unlocked");
 
+  // An older vault file put back (#98): used as it is, and said so after
+  // the unlock until it is accepted.
+  const older = readFileSync(vaultFile);
+  await newProfile(ev);
+  await fillForm(
+    {
+      "profile-name": "after-the-backup",
+      "profile-username": USERNAME,
+      "profile-password": PASSWORD,
+    },
+    `${CREDENTIALS} form`,
+  );
+  await until("the profile listed", () =>
+    shown(`${CREDENTIALS}[data-mode=list] [data-profile="after-the-backup"]`),
+  );
+  await showSideView(ev, "hosts");
+  writeFileSync(vaultFile, older);
+  await restart();
+  await until("the unlock screen", () => shown("[data-unlock-screen]"));
+  await unlockWith(NEW_MASTER_PASSWORD);
+  await until("the older vault file said", () =>
+    shown("[data-vault-notice=older]"),
+  );
+  await checkContrast(ev, "older vault file");
+  await clickOn("button[data-vault-notice=accept]");
+  await until(
+    "the older file accepted",
+    async () => !(await shown("[data-vault-notice]")),
+  );
+  await restart();
+  await until("the unlock screen", () => shown("[data-unlock-screen]"));
+  await unlockWith(NEW_MASTER_PASSWORD);
+  await until("the workspace after unlocking", () => shown(hostRow));
+  await sleep(500);
+  if (await shown("[data-vault-notice]")) {
+    fail("the accepted vault file is still called older");
+  }
+  step("an older vault file put back was used, said so, and accepted");
+
   // Turning the vault off asks for the password, then removes the file.
   await openSecurity("unlocked");
   await clickOn("[data-vault=turn-off]");
@@ -4349,6 +4388,35 @@ async function vaultUpkeep({ current, vaultFile, hostRow, step }) {
     shown(`${CREDENTIALS}[data-mode=list] [data-profile="vault-login"]`),
   );
   await showSideView(ev, "hosts");
+
+  // The vault file gone while the vault is on (#98): the window opens
+  // without the unlock screen, says the file is missing, and the keychain
+  // is not used in its place; put back and looked for again, it unlocks.
+  const kept = readFileSync(vaultFile);
+  rmSync(vaultFile);
+  await restart();
+  await until("the missing vault file said", () =>
+    shown("[data-vault-notice=missing]"),
+  );
+  await until("the workspace with the file missing", () => shown(hostRow));
+  if (await shown("[data-unlock-screen]")) {
+    fail("an unlock screen while the vault file is missing");
+  }
+  await checkContrast(ev, "missing vault file");
+  writeFileSync(vaultFile, kept);
+  await clickOn("button[data-vault-notice=look-again]");
+  await until("the unlock screen once the file is back", () =>
+    shown("[data-unlock-screen]"),
+  );
+  await unlockWith(MASTER_PASSWORD);
+  await until(
+    "the unlock screen gone",
+    async () => !(await shown("[data-unlock-screen]")),
+  );
+  step(
+    "the vault file gone was said, nothing locked out, and put back it unlocked",
+  );
+
   await restart();
   await until("the unlock screen", () => shown("[data-unlock-screen]"));
   await clickOn("[data-unlock=start-over]");
