@@ -213,6 +213,11 @@ connection, so it reconnects by itself; one the device closes does not.
   **Copy text when it is selected** copies as soon as you select.
 - **Paste**: Ctrl+V, Ctrl+Shift+V or Shift+Insert. **Paste with a right
   click in the terminal** is a preference.
+- **Cisco escape**: Ctrl+Shift+6 (Ctrl-^) and Ctrl+6 both send the byte
+  0x1E to the device, on any keyboard layout (the key that prints `^`, or
+  the 6 key with Ctrl+Shift). It stops a ping or a traceroute, and with `x`
+  suspends a session. It is typed input: it reaches the multi-send group
+  and stops a snippet's steps. A key binding you set on Ctrl+Shift+6 wins.
 - **Font size**: Ctrl+= and Ctrl+- (or Ctrl+scroll) step the size; Ctrl+0
   resets it. The size, the **Terminal font** and the number of **Scrollback
   lines** are set in Preferences and apply to every terminal.
