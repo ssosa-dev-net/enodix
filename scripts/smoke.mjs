@@ -15047,7 +15047,9 @@ async function screensOf080({
   step(
     "a 1024-bit key-exchange group was refused, named on the card with the system ssh offered",
   );
-  await closeShown();
+  // The session is closed already: the card's own New connection.
+  await clickButton(evaluate, "New connection", groupCard);
+  await until("the connect view", () => exists(".slot.connect"));
   rmSync(smallGroup);
   await until(
     "small-group-sw gone from the tree",
