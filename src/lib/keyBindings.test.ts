@@ -157,3 +157,23 @@ describe("bindingOf", () => {
     ).toEqual({ action: null, snippet: null });
   });
 });
+
+describe("Ctrl+Shift+6 (Ctrl-^)", () => {
+  test("is the chord Ctrl+Shift+6 whatever it prints, so a user's binding on it wins", () => {
+    for (const printed of ["^", "&", "6"]) {
+      const event = press(printed, "Digit6", { ctrl: true, shift: true });
+      expect(chordsOf(event)).toContain("Ctrl+Shift+6");
+      expect(bindingOf(event, {}, { "Ctrl+Shift+6": "snip" }, []).snippet).toBe(
+        "snip",
+      );
+    }
+  });
+
+  test("runs no app shortcut by default", () => {
+    const event = press("^", "Digit6", { ctrl: true, shift: true });
+    expect(bindingOf(event, {}, {}, [])).toEqual({
+      action: null,
+      snippet: null,
+    });
+  });
+});
