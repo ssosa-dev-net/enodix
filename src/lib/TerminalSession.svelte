@@ -215,6 +215,9 @@
     if (transferRunning) return "Not while a file transfer runs on it";
     if (windowQuestion) return windowQuestion;
     if (pastes > 0) return "Not while a paste is still being sent";
+    // Pasted lines go to the shell one call at a time (#220): the paste
+    // is done here before its last line is sent.
+    if (session.sending()) return "Not while input is still being sent";
     return null;
   }
 

@@ -747,3 +747,15 @@ plan asks), environment (strictest: production > staging > lab) }`;
   "Dock back" types a line while the session opens and checks the listing
   it prints. A shell that never answers a call would hold back the input
   after it; Tauri always answers or rejects.
+
+  The queue has an end, and what ends a connection waits for it (review of
+  #230): a paste with no line delay is done in `pasteEach` once its lines
+  are queued, so `moveRefusal` also asks `session.sending()` ("Not while
+  input is still being sent"; a dock or a move is refused, the session and
+  its queue stay in this window). `close` and `discard` go out after the
+  queue (`sendAfterInput`). `reconnect` counts a new connection
+  (`connections`): calls still queued for the old one are dropped, never
+  sent to the new, and the one in flight is answered first. Tests:
+  `queued input and what would end its connection`. Not done: a timeout on
+  the chain, and `session_break` and `session_resize` are still outside the
+  order.

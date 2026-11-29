@@ -86,6 +86,8 @@ afterEach(() => {
 interface Terminal {
   sendText(text: string): boolean;
   sessionId(): number | null;
+  moveRefusal(): string | null;
+  handOver(): Promise<{ id: number; snapshot: string } | null>;
 }
 
 /**
@@ -1009,5 +1011,94 @@ describe("input keeps its order", () => {
     type(tab, "cd");
     await wait(150);
     expect(handled.join("")).toBe("ab\x1b[1;1Rcd");
+  });
+});
+
+describe("queued input and what would end its connection", () => {
+  const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+  // A text the stand-in shell has a plan for: two lines.
+  const LINES = "show version\nshow clock\n";
+
+  /** A shell that takes 150 ms for each input, so a paste with no line
+   * delay is still queued when the test looks. */
+  function slowShell() {
+    const handled: string[] = [];
+    shell.answer("session_input", (args) =>
+      wait(150).then(() => {
+        handled.push(sentText({ command: "session_input", args }));
+      }),
+    );
+    return handled;
+  }
+
+  test("a move is refused while pasted lines wait to be sent", async () => {
+    const handled = slowShell();
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(LINES);
+    await settle();
+    await answerQuestion("send");
+    expect(handled.length).toBeLessThan(2);
+    expect(tab.terminal.moveRefusal()).not.toBeNull();
+    await wait(600);
+    expect(handled).toHaveLength(2);
+    expect(tab.terminal.moveRefusal()).toBeNull();
+  });
+
+  test("docking back gives the session up only once its input is sent", async () => {
+    const handled = slowShell();
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(LINES);
+    await settle();
+    await answerQuestion("send");
+    // Refused: the session stays here and keeps its queue.
+    expect(await tab.terminal.handOver()).toBeNull();
+    expect(shell.called("session_release")).toEqual([]);
+    await wait(600);
+    expect(handled).toHaveLength(2);
+  });
+
+  test("closing a tab waits for the lines queued before it", async () => {
+    const handled = slowShell();
+    shell.answer("session_discard", () => {});
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(LINES);
+    await settle();
+    await answerQuestion("send");
+    unmount(component!);
+    component = null;
+    await wait(60);
+    expect(shell.called("session_discard")).toEqual([]);
+    await wait(600);
+    expect(handled).toHaveLength(2);
+    expect(shell.called("session_discard")).toHaveLength(1);
+    const order = shell.calls.map((call) => call.command);
+    expect(order.lastIndexOf("session_input")).toBeLessThan(
+      order.indexOf("session_discard"),
+    );
+  });
+
+  test("a reconnect never sends the old connection's queued lines to the new one", async () => {
+    slowShell();
+    shell.answer("session_reconnect", () => ({ consumer: 2, note: null }));
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(LINES);
+    await settle();
+    await answerQuestion("send");
+    tab.events.closed();
+    await settle();
+    tab.press({ key: "Enter", code: "Enter", keyCode: 13 });
+    await wait(600);
+    const order = shell.calls.map((call) => call.command);
+    const at = order.indexOf("session_reconnect");
+    expect(at).toBeGreaterThan(-1);
+    expect(order.slice(at)).not.toContain("session_input");
+    // Some of the lines were sent before it: not all.
+    expect(
+      order.slice(0, at).filter((c) => c === "session_input").length,
+    ).toBeLessThan(2);
   });
 });

@@ -269,6 +269,11 @@ export interface Session {
   release(): Promise<void>;
   /** Takes the session back after a release, when the move failed. */
   reattach(): Promise<void>;
+  /**
+   * Whether input of this window is still waiting to be sent or being
+   * handled (#220): a session is not moved or given up before it is sent.
+   */
+  sending(): boolean;
   /** What the app keeps of the session, as any window shows it. */
   readonly record: SessionRecord;
   /**
@@ -549,6 +554,13 @@ function send(id: number, command: string, args: Record<string, unknown>) {
 const writing = new Map<number, Promise<void>>();
 
 /**
+ * Counts each session's connections as this window knows them (a
+ * reconnect starts a new one). Input queued for an older one is dropped,
+ * never sent to the new (#220).
+ */
+const connections = new Map<number, number>();
+
+/**
  * Sends input to the session `id` (`session_input`, `session_write`) one
  * call at a time: the next goes only when the shell has answered the one
  * before. A call per key, each its own request to the shell, can be handled
@@ -562,7 +574,12 @@ function sendInOrder(
   command: string,
   args: Record<string, unknown>,
 ) {
-  const start = () => invoke(command, { id, ...args });
+  const connection = connections.get(id) ?? 0;
+  const start = () =>
+    // Queued for a connection that has ended: never sent to the next.
+    (connections.get(id) ?? 0) === connection
+      ? invoke(command, { id, ...args })
+      : Promise.resolve();
   // Nothing in flight: the call goes at once.
   const previous = writing.get(id);
   const call = (previous ? previous.then(start) : start())
@@ -574,6 +591,21 @@ function sendInOrder(
       if (writing.get(id) === call) writing.delete(id);
     });
   writing.set(id, call);
+}
+
+/**
+ * Calls a command on the session `id` once the input already queued has
+ * been sent (`send` otherwise): a close or a discard does not overtake the
+ * lines before it.
+ */
+function sendAfterInput(
+  id: number,
+  command: string,
+  args: Record<string, unknown>,
+) {
+  const queued = writing.get(id);
+  if (!queued) return send(id, command, args);
+  queued.then(() => send(id, command, args));
 }
 
 /** A session just opened, as the shell returns it. */
@@ -651,6 +683,7 @@ export async function openSession(
     async reattach() {
       current = (await attach(id, handlers)).current;
     },
+    sending: () => writing.has(id),
     input: (data, origin, paste) =>
       sendInOrder(id, "session_input", {
         data: Array.from(data),
@@ -668,8 +701,12 @@ export async function openSession(
     decideLoginBackup: (decision) =>
       send(id, "session_decide_login_backup", { decision }),
     resize: (size) => send(id, "session_resize", { size }),
-    close: () => send(id, "session_close", {}),
+    close: () => sendAfterInput(id, "session_close", {}),
     async reconnect(size) {
+      // What waits for the old connection is dropped; what is on its way
+      // has been answered before the new one starts (#220).
+      connections.set(id, (connections.get(id) ?? 0) + 1);
+      await writing.get(id);
       // New channels: the old ones ended with the old connection.
       current = channels(handlers);
       const reconnected = await invoke<{
@@ -683,7 +720,7 @@ export async function openSession(
       current.ready(id, reconnected.consumer);
       return reconnected.note;
     },
-    discard: () => send(id, "session_discard", {}),
+    discard: () => sendAfterInput(id, "session_discard", {}),
   };
 }
 
