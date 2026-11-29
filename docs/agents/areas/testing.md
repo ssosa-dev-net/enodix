@@ -705,8 +705,11 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   overlap (the change is larger than the runs' own scatter). Not judged,
   only kept: `...WorstMs` (one sample of eight), `...Count`, `display...`.
   Exit codes: 0 nothing worse, 1 worse (or the run failed), 3 **not
-  judged**: the table is printed, but the comparison was not valid and
-  says nothing either way. There are two ways to compare:
+  judged**: the table is printed with the numbers, the spread and each
+  side's load but no verdict in any row (nothing marked worse or better),
+  and the reasons the comparison was not valid are said once at the end;
+  it says nothing either way. A run with `--save` prints no verdicts
+  either. There are two ways to compare:
   - **Against a build measured alongside** (`--against <folder>` holding
     the other `enodix.exe`, say main's: `git worktree add` main somewhere,
     `npm run app:build` there, copy its `target/release/enodix.exe` into a

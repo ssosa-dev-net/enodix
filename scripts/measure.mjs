@@ -24,7 +24,7 @@
 // A figure is worse only when its median moved beyond its margin and the
 // two sides' ranges do not overlap. Exit codes: 0 nothing worse, 1 worse
 // (or the run failed), 3 not judged (the comparison was not valid; the
-// table is still printed).
+// table is still printed, without a verdict in any row).
 //
 // Options:
 //   --hosts <n>        hosts in the generated workspace (default 5000)
@@ -1165,9 +1165,12 @@ function calibrationApart(a, b) {
  * Compares `now` with `before` (both summaries) figure by figure. A figure
  * is worse (or better) only when its median moved beyond the margin AND
  * the two sides' ranges do not overlap: the change is larger than the
- * runs' own scatter. Resolves to the figures found worse.
+ * runs' own scatter. Resolves to the figures found worse. Unless
+ * `judging` (a comparison that is not valid, or a run that saves), no row
+ * gets a verdict: the numbers only, so that nothing reads as worse or
+ * better when it was not judged.
  */
-function compare(now, before, labels) {
+function compare(now, before, labels, judging) {
   const rows = [];
   const regressions = [];
   const range = (spread) => (spread ? `${spread[0]}-${spread[1]}` : "");
@@ -1195,6 +1198,7 @@ function compare(now, before, labels) {
       else verdict = "same";
       if (verdict === "WORSE") regressions.push(name);
     } else verdict = "kept";
+    if (!judging) verdict = "";
     const change =
       base === undefined || base === 0
         ? ""
@@ -1424,7 +1428,8 @@ async function main() {
       );
     }
   }
-  const regressions = compare(result, before, labels);
+  const judging = !options.save && (unjudged.length === 0 || options.strict);
+  const regressions = compare(result, before, labels, judging);
   console.log("");
   for (const one of sides) {
     console.log(`${one.label}: ${describe(one.summary.conditions)}`);
