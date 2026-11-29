@@ -255,7 +255,10 @@ impl Workspace {
     }
 
     /// Gives the existing host `id` the imported values; returns whether its
-    /// file changed.
+    /// file changed. A file changed, broken or removed outside the app since
+    /// it was loaded is not written over ([`EditError::ChangedOutside`]),
+    /// as with any other save (#149): the edit made in another program
+    /// between the preview and the import stays.
     fn write_update(&self, id: &HostId, values: &ImportedValues) -> Result<bool, EditError> {
         let current = self.existing_host(id)?;
         let mut edit = current.clone();
@@ -264,6 +267,7 @@ impl Workspace {
         if document == current.document {
             return Ok(false);
         }
+        self.unchanged_on_disk(current)?;
         write_mapping(&self.root, id.as_str(), &document)?;
         Ok(true)
     }
