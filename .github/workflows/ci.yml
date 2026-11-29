@@ -100,7 +100,11 @@ jobs:
       # in (#[ignore]) as it needs both programs, which this job installs.
       - name: Serial transfers against lrzsz
         if: runner.os == 'Linux'
-        run: cargo test -p enodix-core --test serial_lrzsz -- --ignored
+        shell: bash
+        run: |
+          cargo test -p enodix-core --test serial_lrzsz -- --ignored | tee lrzsz.log
+          # Un-ignored or renamed tests would run none and stay green.
+          grep -q "test result: ok. 8 passed; 0 failed; 0 ignored" lrzsz.log
 
       # The cache restores target/, and with it a virtual environment from an
       # earlier run that may not work on this runner (pip half there): the

@@ -398,3 +398,142 @@ async fn a_file_whose_last_block_is_padded_loses_nothing_and_gains_nothing() {
         }
     }
 }
+
+/// Files YMODEM must keep exactly: it sends the size, so nothing is padding.
+fn exact_files() -> Vec<(&'static str, Vec<u8>)> {
+    let mut ends_in_sub = bytes(100);
+    ends_in_sub.extend(std::iter::repeat_n(0x1A, 30));
+    vec![
+        ("empty.bin", Vec::new()),
+        ("one128.bin", bytes(128)),
+        ("one1024.bin", bytes(1024)),
+        ("allsub.bin", vec![0x1A; 2000]),
+        ("endsub.bin", ends_in_sub),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs lrzsz and socat"]
+async fn ymodem_keeps_exact_sizes_and_padding_bytes_both_ways() {
+    for (name, data) in exact_files() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        fs::write(folder.join(name), &data).unwrap();
+
+        let inbox = folder.join("inbox");
+        fs::create_dir(&inbox).unwrap();
+        let state = transfer(
+            folder,
+            ModemProtocol::Ymodem,
+            TransferAction::Receive(inbox.clone()),
+            "sb",
+            &[name],
+        )
+        .await;
+        assert_eq!(state, TransferState::Done, "receive {name}");
+        assert_eq!(fs::read(inbox.join(name)).unwrap(), data, "receive {name}");
+
+        let outbox = folder.join("outbox");
+        fs::create_dir(&outbox).unwrap();
+        let state = transfer(
+            &outbox,
+            ModemProtocol::Ymodem,
+            TransferAction::Send(vec![folder.join(name)]),
+            "rb",
+            &[],
+        )
+        .await;
+        assert_eq!(state, TransferState::Done, "send {name}");
+        assert_eq!(fs::read(outbox.join(name)).unwrap(), data, "send {name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs lrzsz and socat"]
+async fn xmodem_moves_a_file_of_exactly_one_block_without_padding() {
+    for (length, protocol, receive, send) in [
+        (
+            128usize,
+            ModemProtocol::XmodemCrc,
+            &["file.bin"][..],
+            &["-c", "sent.bin"][..],
+        ),
+        (
+            1024,
+            ModemProtocol::Xmodem1k,
+            &["-k", "file.bin"][..],
+            &["-c", "sent.bin"][..],
+        ),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let data = bytes(length);
+        let source = folder.join("file.bin");
+        fs::write(&source, &data).unwrap();
+
+        let to = folder.join("got.bin");
+        let state = transfer(
+            folder,
+            protocol,
+            TransferAction::Receive(to.clone()),
+            "sx",
+            receive,
+        )
+        .await;
+        assert_eq!(state, TransferState::Done, "receive {length}");
+        assert_eq!(fs::read(&to).unwrap(), data, "receive {length}");
+
+        let outbox = folder.join("outbox");
+        fs::create_dir(&outbox).unwrap();
+        let state = transfer(
+            &outbox,
+            protocol,
+            TransferAction::Send(vec![source]),
+            "rx",
+            send,
+        )
+        .await;
+        assert_eq!(state, TransferState::Done, "send {length}");
+        // A whole block: no padding block follows, nothing is added.
+        assert_eq!(
+            fs::read(outbox.join("sent.bin")).unwrap(),
+            data,
+            "send {length}"
+        );
+    }
+}
+
+/// XMODEM sends no size, so a receiver cannot tell the padding from data:
+/// the app takes the end-of-file bytes at the end of the last block as
+/// padding and cuts them (a limit of the protocol, and why binary files go
+/// by YMODEM). Only the last block's: when such bytes reach back over a
+/// block boundary, the ones in the earlier block stay.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs lrzsz and socat"]
+async fn xmodem_cuts_the_end_of_file_bytes_of_the_last_block_only() {
+    // 110 bytes ending in 10 of them: one block, all of them cut.
+    // 130 bytes ending in 30: the second block is only those, and goes; the
+    // 28 at the end of the first block stay.
+    for (tail, expected) in [(10usize, 100usize), (30, 128)] {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let mut data = bytes(100);
+        let head = data.clone();
+        data.extend(std::iter::repeat_n(0x1A, tail));
+        fs::write(folder.join("file.bin"), &data).unwrap();
+        let to = folder.join("got.bin");
+        let state = transfer(
+            folder,
+            ModemProtocol::XmodemCrc,
+            TransferAction::Receive(to.clone()),
+            "sx",
+            &["file.bin"],
+        )
+        .await;
+        assert_eq!(state, TransferState::Done, "{tail}");
+        let got = fs::read(&to).unwrap();
+        assert_eq!(got.len(), expected, "{tail}");
+        assert_eq!(&got[..100], head.as_slice(), "{tail}");
+        assert!(got[100..].iter().all(|byte| *byte == 0x1A), "{tail}");
+    }
+}

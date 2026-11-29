@@ -756,7 +756,13 @@ block 1 as a NAK, as `sx` does; `VirtualDevice::line()`), the engine's unit
   socat and runs it on every pull request (#75); it also covers a cancel
   from either side, `Stop::Here`/`Stop::There`, the latter the cancel bytes written to the pty (lrzsz
   cannot be made to cancel itself every time: after SIGINT it stalled the
-  engine into retries in some runs), and files of 1, 127, 129 and 1025 bytes; it opens the pty's own
+  engine into retries in some runs), files of 1, 127, 128, 129, 1024 and 1025 bytes, YMODEM both ways with an
+  empty file, one block, a file of 0x1A bytes only and one ending in them
+  (kept exactly: the size is sent), and XMODEM's end-of-file bytes: a
+  receive cuts those at the end of the *last block* only (the protocol cannot
+  tell them from padding), so ones reaching back over a block boundary stay
+  in the earlier block; the CI step checks that 8 tests ran. A line-noise
+  fault like #63's needs `serial_transfer.rs`'s faulty device, not lrzsz; it opens the pty's own
   `/dev/pts/<n>` name, as the port name rule of #90 refuses a link: the test
   had gone stale unseen until CI ran it). Not verified: a real device's
   boot loader over a USB adapter, Windows' driver for it (the engine is
