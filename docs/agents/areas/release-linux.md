@@ -503,9 +503,13 @@ pty` could not be opened; `tests/serial_pty.rs`, Unix: bytes both ways,
 
   Rules every step keeps: no rename replaces anything (`rename_new`:
   `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`; `renameat2` with
-  `RENAME_NOREPLACE`, looked at first and then `rename` where the file
-  system lacks it; elsewhere looked at first); the only file replaced is
-  the marker. After `committed` nothing is put back and the former name is
+  `RENAME_NOREPLACE`; where that is missing (a Linux file system without
+  it, another Unix) a file is hard-linked to its new name, which fails if
+  the name is taken whoever takes it, then unlinked (a name that is
+  already the same file, after a kill between the two, is just unlinked),
+  a folder is renamed after a look, and a rename can only replace an
+  empty folder; a file system without hard links refuses the move and
+  says so); the only file replaced is the marker. After `committed` nothing is put back and the former name is
   never used again. From `alone` until the notes are in place the former
   local folder's two locks are held, opened with delete sharing on Windows
   so that `leave_note` can delete them while held (it deletes the locks,

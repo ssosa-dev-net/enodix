@@ -1239,12 +1239,47 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     }
     #[cfg(not(windows))]
     {
-        if present(to) {
-            return Err(io::Error::new(
+        // Without RENAME_NOREPLACE (another Unix, or a Linux file system
+        // without it). A file: a hard link, which fails when the name is
+        // taken, whoever takes it in between, then the old name removed. A
+        // folder cannot be linked, but a rename can only put it in the
+        // place of an empty folder (a file there, or a folder with
+        // anything in it, fails it), so nothing is lost; a name that is
+        // there is refused first.
+        let exists = || {
+            io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("{} is there already", to.display()),
-            ));
+            )
+        };
+        let source = fs::symlink_metadata(from)?;
+        if source.is_dir() {
+            if present(to) {
+                return Err(exists());
+            }
+            return fs::rename(from, to);
         }
-        fs::rename(from, to)
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(target) = fs::symlink_metadata(to) {
+                // A move cut short between the link and the removal: the
+                // two names are one file, and the old one goes.
+                if (target.dev(), target.ino()) == (source.dev(), source.ino()) {
+                    return fs::remove_file(from);
+                }
+                return Err(exists());
+            }
+        }
+        match fs::hard_link(from, to) {
+            Ok(()) => fs::remove_file(from),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(exists()),
+            Err(error) => Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "this file system can neither rename without replacing nor make a hard \
+                     link ({error}), so the app does not move files on it"
+                ),
+            )),
+        }
     }
 }
