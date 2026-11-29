@@ -315,6 +315,17 @@ async fn every_quoted_path_reaches_each_shell_as_one_word_and_runs_nothing() {
     let mut ran = Vec::new();
     let mut failures = Vec::new();
     for shell in SHELLS {
+        // A shell counts only if a plain command works under it: on
+        // Windows, `bash` can be WSL's launcher with no distribution
+        // behind it, which prints that and runs nothing.
+        let probe = run(shell, &["scp -t ok".to_owned()], folder.path());
+        if probe.as_ref().and_then(|lines| lines.first()) != Some(&printed("ok")) {
+            eprintln!(
+                "{}: not a working shell on this machine ({probe:?}), not run",
+                shell.name
+            );
+            continue;
+        }
         let Some(lines) = run(shell, &commands, folder.path()) else {
             eprintln!("{}: not on this machine, not run", shell.name);
             continue;
