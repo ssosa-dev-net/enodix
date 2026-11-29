@@ -138,6 +138,30 @@ What happens at connect depends on the host:
 - **A login with questions** (a one-time code, a push approval) shows each
   question as a card at the bottom of the terminal. Answers that should not
   show are hidden as you type.
+- **A refused password.** If the device refuses the password but also
+  offers keyboard-interactive login (a RADIUS or PAM server that sends a
+  challenge, or a password that has expired), the app tries that once. The
+  password (stored, or the one you typed) answers only one hidden question
+  that asks for exactly your password: "Password:", "Enter your password:",
+  "`<you>`'s password:", "Password for `<you>`:" or the same word in another
+  common language. Any other question goes to a card in the pane, even one
+  that has "password" in it: a one-time password, a new or the current
+  password, an enable password, another user's or host's password. If that
+  login asks only for the password again and refuses it, the connection
+  fails as a wrong password, without a card.
+
+  How many attempts a connection makes, for an account that locks after
+  failures: the app itself sends at most one try of the password method and
+  one keyboard-interactive login. A wrong password, stored or typed, is
+  therefore seen twice by a device that offers both methods: two failures
+  on its count, where it used to be one. A device that offers only one of
+  the two sees it once. If you answer a card yourself, that answer is one
+  more attempt, of your choosing. So a device that locks an account after
+  three failures is locked during your second connection with a wrong
+  password (its third failure), where it used to take the third connection. A job that logs in to
+  many devices with one wrong password costs the account two failures per
+  device, which matters when they all check one RADIUS or TACACS+ account.
+  The app never reconnects by itself after a refused login.
 - **A password after a key.** A server that wants both (OpenSSH's
   `AuthenticationMethods publickey,password`) accepts the profile's key or
   agent key first; the pane then asks for the password the same way.
@@ -169,6 +193,31 @@ Every session is a tab. Several sessions fit side by side:
 - Ctrl+Tab and Ctrl+Shift+Tab (or Ctrl+PageDown and Ctrl+PageUp) switch
   tabs; Ctrl+Shift+PageUp and Ctrl+Shift+PageDown move the tab;
   Ctrl+Shift+W closes it. A middle click on a tab closes it too.
+
+### Bringing the tabs back
+
+The app remembers the tabs and panes it had, and their sizes, for each
+workspace. At the next start a card offers them (**Restore layout**, or **Not
+now**). The tabs come back **closed**: each shows its host and a **Connect**
+button, and nothing connects by itself. **Connect all** connects every host
+that is not marked production; a production host is connected only from its
+own tab, whose button names it. A preference, **Connect a restored layout's
+tabs at once**, connects them as they come back, production hosts excepted.
+The app decides this when you connect, from the host as it is then: a host
+you marked production since, one that gets it from its folder, or one reached
+through a production jump host is left for its own button too.
+
+Only sessions to hosts of the workspace, shells on your computer and the host
+editor, snippets, preferences and similar tabs are kept; a quick connection
+is not (it holds a password you typed), and nor are session windows. A host
+you deleted meanwhile is left out and the app says so. A layout with no tab
+never replaces the one the last run left, so closing every tab on purpose
+does not stop the next start from offering the old one.
+
+To keep a layout for good, press Ctrl+K and choose **Save layout as…**, give it
+a name (say "Core routers"), and later choose **Open layout: Core routers**.
+Opening one replaces the tabs, so close the open sessions first. **Delete
+layout** forgets it.
 
 **Duplicate** in the session menu opens a second session to the same host.
 Closing a tab with a live session asks first.

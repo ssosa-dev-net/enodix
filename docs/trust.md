@@ -641,7 +641,9 @@ check imports nothing before it has taken that folder off Python's path.
   `` # $ ( ) * + , ; = ? @ [ ] ` { } ~ ``, and refused before connecting for
   any other character (`'`, `\`, `!`, `" & | < > ^ %`, a line break,
   anything outside ASCII, a leading `-`: see
-  [Files on a device](guide/files.md#a-device-with-scp-only)). The command
+  [Files on a device](guide/files.md#a-device-with-scp-only)). A
+  platform's file folder is held to that rule when the workspace is
+  loaded: a definition whose folder breaks it is not used at all. The command
   lines were run under `sh`, `dash`, `bash`, Windows PowerShell,
   PowerShell 7 and `cmd.exe` without running a second command; zsh, fish
   and csh were checked against their documented quoting rules only. Its

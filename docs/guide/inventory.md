@@ -289,6 +289,8 @@ eos:
 
 The optional keys are `other_names`, `disable_paging`, `privilege_command`, `privilege_prompt`, `show_config`, `ignored_lines` and `file_folder`. The **Platform definitions** button at the top of the Hosts view lists everything that applies, with the reason for any definition that cannot be used.
 
+A `file_folder` must be a path SCP can take, even on a device that offers SFTP, because the same definition is used for devices with SCP only: letters and digits (A-Z, a-z, 0-9), spaces and `` . _ : / - # $ ( ) * + , ; = ? @ [ ] ` { } ~ ``, not starting with `-`. A folder with any other character, a letter outside ASCII included, makes the definition unusable, and the reason names the character (see [Files on a device](files.md#a-device-with-scp-only)).
+
 ### `_roles.yaml`
 
 <a id="roles"></a>Roles say where a device sits in the network, and give it an icon and a colour in the tree. The app ships a starter list: `core`, `distribution`, `access`, `edge_router`, `firewall`, `load_balancer`, `wireless_controller`, `access_point`, `console_server` and `server`. Add your own, or replace a built-in one by using its id:
@@ -408,7 +410,7 @@ As with CSV, you see a preview first, and existing hosts are replaced only if yo
 
 As with the other imports, you see a preview first, and existing hosts are replaced only if you tick them.
 
-Every import finishes with a report of what was created, replaced, skipped and what failed.
+Every import finishes with a report of what was created, replaced, skipped and what failed. A host whose file was changed or removed in another program after the preview is not replaced: it is listed as failed, and your edit stays.
 
 ## Limits
 

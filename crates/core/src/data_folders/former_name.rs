@@ -30,17 +30,22 @@
 //!
 //! | From | To | When |
 //! | --- | --- | --- |
+//! | any | as it is, the data used where found | the current local folder's moving lock cannot be taken: nothing moves ([`NoticeKind::NotMoved`] when that is a former name) |
 //! | idle | idle | the former name holds nothing (no folder data, no saved logins), or it is the current one |
 //! | idle | idle, both hold | the current folders hold data: nothing touched, the current name used ([`NoticeKind::BothHold`]) |
 //! | idle | idle, former used | a former folder is a link (a junction or a symlink: data kept elsewhere), an older copy runs on it, or its logins cannot be read: nothing touched ([`NoticeKind::NotMoved`], [`NoticeKind::OtherCopyRunning`]) |
+//! | idle | idle, former used | the `moving` marker cannot be written: nothing touched ([`NoticeKind::NotMoved`]) |
 //! | idle | moving | the marker is written ([`NameStep::Started`]) |
 //! | moving | committed | every login copied and read back ([`NameStep::CopiedEntries`]), every entry of the former folders renamed into the current ones ([`NameStep::Moved`]), the marker rewritten ([`NameStep::Committed`]) |
+//! | moving | moving, current used | everything moved, but the `committed` marker cannot be written ([`NoticeKind::LeftBehind`]); the next start, finding the former folders empty, commits |
 //! | moving | idle, former used | a step failed and everything was put back: the copies of the logins removed, every moved entry renamed back ([`NoticeKind::NotMoved`]) |
 //! | moving | stuck, former used | a step failed and not everything could be put back: what could not stays where it is, both kept when a name is in both folders ([`NoticeKind::NotMoved`]) |
+//! | moving | moving, former used | not everything could be put back, and the `stuck` marker cannot be written either: as stuck, but [`name_in_use`] (which takes `moving` for a move about to finish) names the current name until a start records it, and the notice says so |
 //! | stuck | as moving | the next start tries the move again (forward, then put back) |
-//! | committed | idle | what an older copy left under the former name since moved too where its name is free, the logins copied again, the former logins whose copy reads the same removed ([`NameStep::RemovedEntries`]), the Python choice pointed at the moved environment, each former folder replaced by its note ([`NameStep::LeftNote`]), the marker removed |
+//! | committed | idle | what an older copy left under the former name since moved too where its name is free (a WebView2 cache under both names: the former one deleted), the logins copied again, the former logins whose copy reads the same removed ([`NameStep::RemovedEntries`]), the Python choice pointed at the moved environment, each former folder replaced by its note ([`NameStep::LeftNote`]), the marker removed |
+//! | committed | committed | an older copy runs on the former folders: nothing more happens, the current name used ([`NoticeKind::OtherCopyRunning`]) |
 //! | committed | committed | a step of that failed, or a name is in both folders (both kept): the current name used ([`NoticeKind::LeftBehind`]); the next start goes on |
-//! | unknown | unknown | nothing moves; the data used where [`name_in_use`] finds it ([`NoticeKind::NotMoved`]) |
+//! | unknown | unknown | nothing moves; the data used where [`name_in_use`] finds it, and the notice names every folder that holds data ([`NoticeKind::NotMoved`]). On Windows a marker naming its folder in other letters is that folder's |
 //!
 //! A start that finds a marker goes on with that former name's move before
 //! it looks at any other, from the state the marker gives, whatever cut the
@@ -89,6 +94,9 @@ pub const FORMER_IDENTIFIERS: &[&str] = &["dev.enodix.app", "dev.enodix"];
 /// way: its state (module documentation).
 pub const MARKER: &str = ".identifier-moving";
 
+/// The marker as it is written, before it is renamed into place.
+const MARKER_WRITTEN: &str = ".identifier-moving.new";
+
 /// WebView2's own folder in the local folder: a cache of the interface
 /// (which keeps nothing in it), not the user's data.
 pub const WEBVIEW_FOLDER: &str = "EBWebView";
@@ -126,7 +134,9 @@ impl NameFolders {
     }
 
     fn holds_data(&self) -> bool {
-        self.each().iter().any(|(_, folder)| holds_data(folder))
+        self.each()
+            .iter()
+            .any(|(label, folder)| holds_data(label, folder))
     }
 
     /// A folder of the two that is a link (a junction or a symlink).
@@ -164,6 +174,12 @@ pub enum NameStep {
     /// The former folders are replaced with the file that says where the
     /// data went.
     LeftNote,
+    /// One entry renamed back into a former folder by a move given up
+    /// before the commit.
+    PutBack { folder: &'static str, entry: String },
+    /// One former folder replaced with its note (the settings one, then the
+    /// local one).
+    Noted { folder: &'static str },
 }
 
 /// One former name: its folders and, where the system has one (and
@@ -294,8 +310,19 @@ pub fn take_over(options: Takeover<'_>) -> TakenOver {
                 message: format!(
                     "{} says a move of the data is under way ({named:?}), but not in words this \
                      version of the app wrote; nothing was moved or deleted, and the app uses \
-                     the data where it is",
-                    marker.display()
+                     {}. If a move was cut short, part of the data may be in the other places \
+                     it is kept: {}. Close the app and look in each before you remove anything",
+                    marker.display(),
+                    match in_use {
+                        NameInUse::Current => shown(&current),
+                        NameInUse::Former(index) => shown(&former_folders[index]),
+                    },
+                    std::iter::once(&current)
+                        .chain(&former_folders)
+                        .filter(|folders| folders.holds_data())
+                        .map(shown)
+                        .collect::<Vec<_>>()
+                        .join("; ")
                 ),
             });
             return held_if_former(in_use, false, notices, moving);
@@ -486,14 +513,27 @@ impl Run<'_, '_> {
                 (self.watch)(&NameStep::Committed);
                 self.forward(former_name, keychains)
             }
-            Err(reason) => match put_back(former, current, keychains) {
+            Err(reason) => match put_back(former, current, keychains, self.watch) {
                 Ok(()) => {
                     let _ = fs::remove_file(self.marker);
                     self.notices.push(not_moved(former, current, &reason));
                     Outcome::InUse
                 }
                 Err(stays) => {
-                    let _ = write_marker(self.marker, Phase::Stuck, former);
+                    // Not recorded as stuck (the marker cannot be written
+                    // either): it still says moving, so `enodix-cli`, which
+                    // takes that for a move about to finish, looks under the
+                    // current name until a start records it.
+                    let unrecorded = match write_marker(self.marker, Phase::Stuck, former) {
+                        Ok(()) => String::new(),
+                        Err(error) => format!(
+                            " This could not be recorded in {} ({error}): until it can, \
+                             enodix-cli and scripts look for the data in {}, not where the app \
+                             uses it.",
+                            self.marker.display(),
+                            shown(current)
+                        ),
+                    };
                     self.notices.push(Notice {
                         what: FOLDERS,
                         kind: NoticeKind::NotMoved,
@@ -501,7 +541,7 @@ impl Run<'_, '_> {
                             "the move of the data from {} to {} stopped ({reason}), and not \
                              everything could be put back ({stays}); nothing was deleted or \
                              written over. The app uses {} and tries again at its next start; \
-                             if something you expect is missing, it is in {}",
+                             if something you expect is missing, it is in {}.{unrecorded}",
                             shown(former),
                             shown(current),
                             shown(former),
@@ -583,19 +623,20 @@ impl Run<'_, '_> {
             }
         }
         let note = stub_text(self.product, self.version, current);
-        for (_, from) in former.each() {
-            if holds_data(from) {
+        for (label, from) in former.each() {
+            if holds_data(label, from) {
                 // What is under both names, reported above.
                 continue;
             }
-            if let Err(error) = leave_note(from, &note) {
+            if let Err(error) = leave_note(from, &note).inspect(|()| {
+                (self.watch)(&NameStep::Noted { folder: label });
+            }) {
                 finished = false;
                 self.notices.push(left_behind(
                     FOLDERS,
                     &format!(
                         "the data moved to {}, but {} could not be replaced with a note \
-                             ({error}; a window or a shell open in it?); it is tried again at \
-                             the next start",
+                             ({error}); it is tried again at the next start",
                         shown(current),
                         from.display()
                     ),
@@ -719,15 +760,21 @@ fn move_entries(
             let entry =
                 entry.map_err(|error| format!("{} cannot be read ({error})", from.display()))?;
             let name = entry.file_name();
-            if !is_data(&name) && name != WEBVIEW_FOLDER {
+            if !is_data(&name) {
                 // The locks, a marker of a move into this former name, an
                 // agent's socket: not data, they go with the folder.
                 continue;
             }
             let target = to.join(&name);
-            if name == WEBVIEW_FOLDER && present(&target) {
+            if is_cache(label, &name) && present(&target) {
                 if strict == Strict::No {
-                    // A cache: the current one stays.
+                    // Two caches after the commit: the current one is the
+                    // one in use; the former one (WebView2's cache, which
+                    // the interface keeps nothing in) is deleted, so that
+                    // its folder can be replaced by the note.
+                    remove_all(&entry.path()).map_err(|error| {
+                        format!("{} could not be deleted ({error})", entry.path().display())
+                    })?;
                     continue;
                 }
                 // Made by a start that used the former name: a cache.
@@ -794,30 +841,33 @@ fn put_back(
     former: &NameFolders,
     current: &NameFolders,
     keychains: Option<(&KeychainStore, &KeychainStore)>,
+    watch: &mut dyn FnMut(&NameStep),
 ) -> Result<(), String> {
     let mut stays = Vec::new();
-    for ((_, from), (_, to)) in former.each().into_iter().zip(current.each()) {
+    for ((label, from), (_, to)) in former.each().into_iter().zip(current.each()) {
         let Ok(entries) = fs::read_dir(to) else {
             continue;
         };
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if !is_data(&name) && name != WEBVIEW_FOLDER {
+            if !is_data(&name) {
                 continue;
             }
             let back = from.join(&name);
-            if name == WEBVIEW_FOLDER && present(&back) {
+            if is_cache(label, &name) && present(&back) {
                 // Two caches: the current one stays.
                 continue;
             }
-            if let Err(error) =
-                fs::create_dir_all(from).and_then(|()| rename_new(&entry.path(), &back))
-            {
-                stays.push(if error.kind() == io::ErrorKind::AlreadyExists {
+            match fs::create_dir_all(from).and_then(|()| rename_new(&entry.path(), &back)) {
+                Ok(()) => watch(&NameStep::PutBack {
+                    folder: label,
+                    entry: name.to_string_lossy().into_owned(),
+                }),
+                Err(error) => stays.push(if error.kind() == io::ErrorKind::AlreadyExists {
                     format!("{} is in both folders", name.to_string_lossy())
                 } else {
                     format!("{} ({error})", entry.path().display())
-                });
+                }),
             }
         }
     }
@@ -842,13 +892,41 @@ fn leave_note(folder: &Path, note: &str) -> io::Result<()> {
         Err(error) => return Err(error),
         Ok(meta) if !meta.is_dir() => return Ok(()),
         Ok(_) => {
-            for name in [MOVING_LOCK, RUNNING_LOCK, MARKER, AGENT_SOCKET] {
+            for name in [
+                MOVING_LOCK,
+                RUNNING_LOCK,
+                MARKER,
+                MARKER_WRITTEN,
+                AGENT_SOCKET,
+            ] {
                 match fs::remove_file(folder.join(name)) {
                     Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
                     _ => {}
                 }
             }
-            fs::remove_dir(folder)?;
+            if let Err(error) = fs::remove_dir(folder) {
+                // Say what is in the way: what is left in it, or, with
+                // nothing left, something that has it open.
+                let left: Vec<String> = fs::read_dir(folder)
+                    .map(|entries| {
+                        entries
+                            .flatten()
+                            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return Err(io::Error::new(
+                    error.kind(),
+                    if left.is_empty() {
+                        format!(
+                            "{error}; it is empty, so a window, a shell or another program \
+                             has it open"
+                        )
+                    } else {
+                        format!("{error}; it still holds {}", left.join(", "))
+                    },
+                ));
+            }
         }
     }
     let mut temporary = folder.as_os_str().to_owned();
@@ -998,23 +1076,36 @@ fn entries_of(keychain: &KeychainStore) -> Result<usize, crate::credentials::Sto
         .map(|found| found.profiles + found.secrets)
 }
 
-/// Whether an entry of a data folder is the user's data: anything but the
-/// two locks, the marker, an agent's socket and WebView2's cache.
+/// Whether an entry of a data folder moves with the data: anything but the
+/// two locks, the marker (and its copy being written) and an agent's
+/// socket, which belong to the folder.
 fn is_data(name: &std::ffi::OsStr) -> bool {
     name != MOVING_LOCK
         && name != RUNNING_LOCK
         && name != MARKER
+        && name != MARKER_WRITTEN
         && name != AGENT_SOCKET
-        && name != WEBVIEW_FOLDER
 }
 
-/// Whether `folder` holds the user's data. A link is followed: a former
-/// folder that is a link to data holds data (and is not moved).
-fn holds_data(folder: &Path) -> bool {
+/// Whether an entry is WebView2's cache: [`WEBVIEW_FOLDER`] in the local
+/// folder, where WebView2 keeps it (Windows). Of that name anywhere else
+/// (the settings folder) it is data like any other: moved or kept, never
+/// deleted.
+fn is_cache(label: &str, name: &std::ffi::OsStr) -> bool {
+    label == "local" && name == WEBVIEW_FOLDER
+}
+
+/// Whether the folder labelled `label` holds the user's data: anything that
+/// moves but WebView2's cache. A link is followed: a former folder that is
+/// a link to data holds data (and is not moved).
+fn holds_data(label: &str, folder: &Path) -> bool {
     let Ok(entries) = fs::read_dir(folder) else {
         return false;
     };
-    entries.flatten().any(|entry| is_data(&entry.file_name()))
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        is_data(&name) && !is_cache(label, &name)
+    })
 }
 
 /// A rename refused because the two places are on different drives.
@@ -1039,12 +1130,29 @@ fn present(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
+/// Removes `path`: a folder with what is in it, a file, or a link itself
+/// (never what it points to).
 fn remove_all(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
+        Ok(meta) if meta.file_type().is_symlink() => remove_link(path),
         Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
         Ok(_) => fs::remove_file(path),
+    }
+}
+
+/// Removes the link `path` itself. On Windows a directory junction or a
+/// directory symbolic link is removed as a folder (`remove_file` refuses
+/// it), a file symbolic link as a file; neither follows the link.
+fn remove_link(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        fs::remove_dir(path).or_else(|_| fs::remove_file(path))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::remove_file(path)
     }
 }
 
@@ -1085,10 +1193,20 @@ fn marked(marker: &Path, formers: &[NameFolders]) -> Marked {
     };
     formers
         .iter()
-        .position(|former| marker_folder(former) == named)
+        .position(|former| same_folder(&marker_folder(former), named))
         .map_or(Marked::Unknown(text.clone()), |index| {
             Marked::At(phase, index)
         })
+}
+
+/// Whether the marker's folder is this one: on Windows whatever the case of
+/// its letters (a profile folder renamed only in case is the same folder).
+fn same_folder(written: &str, named: &str) -> bool {
+    if cfg!(windows) {
+        written.to_lowercase() == named.to_lowercase()
+    } else {
+        written == named
+    }
 }
 
 /// How the marker names a former name: its local folder.
@@ -1099,9 +1217,7 @@ fn marker_folder(former: &NameFolders) -> String {
 /// Writes the marker: a file beside it, synced, renamed over it (the one
 /// file the move replaces: its own).
 fn write_marker(path: &Path, phase: Phase, former: &NameFolders) -> io::Result<()> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".new");
-    let temporary = PathBuf::from(temporary);
+    let temporary = path.with_file_name(MARKER_WRITTEN);
     let mut file = File::create(&temporary)?;
     io::Write::write_all(
         &mut file,
@@ -1173,12 +1289,50 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     }
     #[cfg(not(windows))]
     {
-        if present(to) {
-            return Err(io::Error::new(
+        // Without RENAME_NOREPLACE (another Unix, or a Linux file system
+        // without it). A file: a hard link, which fails when the name is
+        // taken, whoever takes it in between, then the old name removed. A
+        // folder cannot be linked, but a rename can only put it in the
+        // place of an empty folder (a file there, or a folder with
+        // anything in it, fails it), so nothing is lost; a name that is
+        // there is refused first.
+        let exists = || {
+            io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("{} is there already", to.display()),
-            ));
+            )
+        };
+        let source = fs::symlink_metadata(from)?;
+        if source.is_dir() {
+            if present(to) {
+                return Err(exists());
+            }
+            return fs::rename(from, to);
         }
-        fs::rename(from, to)
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(target) = fs::symlink_metadata(to) {
+                // A move cut short between the link and the removal: the
+                // two names are one file, and the old one goes.
+                if (target.dev(), target.ino()) == (source.dev(), source.ino()) {
+                    return fs::remove_file(from);
+                }
+                return Err(exists());
+            }
+        }
+        match fs::hard_link(from, to) {
+            Ok(()) => fs::remove_file(from),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(exists()),
+            // Another drive: kept as it is, so that the move says to move
+            // the folder by hand.
+            Err(error) if cross_device(&error) => Err(error),
+            Err(error) => Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "this file system can neither rename without replacing nor make a hard \
+                     link ({error}), so the app does not move files on it"
+                ),
+            )),
+        }
     }
 }

@@ -220,6 +220,17 @@ impl TestApp {
         }
     }
 
+    /// Asks `session_open` for a session to `target` in the tab `tab`, which
+    /// may be one that does not take it: the answer as it comes.
+    pub fn try_open_session_in(&self, target: Value, tab: u64) -> Result<Value, Value> {
+        let (mut args, _channels) = self.session_channels();
+        args["target"] = target;
+        args["tab"] = json!(tab);
+        args["name"] = json!("test");
+        args["title"] = json!("test");
+        self.invoke("session_open", args)
+    }
+
     /// The size and the eight channels a terminal passes to
     /// `session_open` and `session_reconnect`, and the ones a test reads.
     fn session_channels(&self) -> (Value, Channels) {
