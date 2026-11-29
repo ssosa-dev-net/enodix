@@ -536,8 +536,8 @@ check imports nothing before it has taken that folder off Python's path.
   and a definition whose command holds a line break is refused. A
   definition the workspace adds or changes is used for neither until you
   have read and approved it on this computer: a job's pre-flight shows it
-  and the job refuses its hosts without connecting to them, and a backup on
-  login asks first; so does a file job that would put the file in the
+  and the job does not start until you approve it, and a backup on login
+  asks first; so does a file job that would put the file in the
   definition's file folder. Its **Back up on login** setting only asks too:
   the first backup of a host on this computer names the lines it would send
   and sends nothing until you say so, and asks again if the host's address,

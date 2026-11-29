@@ -233,6 +233,14 @@ pub enum StartError {
     /// A script step with no [`JobOptions::script`]: no usable Python.
     #[error("no Python interpreter is set up to run the script")]
     NoPython,
+    /// Hosts driven by these platform definitions of the workspace, not
+    /// approved on this computer ([`JobOptions::approvals`]): the run would
+    /// refuse them, so it does not start (#89).
+    #[error(
+        "the workspace's platform definition {} is not approved on this computer: read it in pre-flight and approve it there",
+        .0.join(", ")
+    )]
+    NotApproved(Vec<String>),
 }
 
 /// A running job: its events, and a way to cancel it. Dropping it does not
@@ -292,6 +300,18 @@ pub fn check(plan: &JobPlan, options: &JobOptions) -> Result<(), StartError> {
     }
     if plan.step.runs_script() && options.script.is_none() {
         return Err(StartError::NoPython);
+    }
+    let mut unapproved: Vec<String> = Vec::new();
+    for host in &plan.hosts {
+        if let Some(platform) = &host.work.platform {
+            let name = &platform.definition.name;
+            if !unapproved.contains(name) && !options.approvals.trusts(platform) {
+                unapproved.push(name.clone());
+            }
+        }
+    }
+    if !unapproved.is_empty() {
+        return Err(StartError::NotApproved(unapproved));
     }
     Ok(())
 }

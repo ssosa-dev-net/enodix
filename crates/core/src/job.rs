@@ -175,9 +175,10 @@ pub struct JobPlan {
     pub file: Option<PlannedFile>,
     /// Set by [`JobPlan::check_platforms`]: each platform definition from
     /// the workspace that drives a planned host and is not approved on
-    /// this computer, once, in the order the hosts first use it. The run
-    /// refuses those hosts until it is approved
-    /// ([`Approvals::approve_platform`]).
+    /// this computer, once, in the order the hosts first use it. The job
+    /// does not start until it is approved ([`Approvals::approve_platform`])
+    /// or its hosts are left out ([`StartError::NotApproved`]); the run
+    /// checks again as each host starts.
     pub unapproved_platforms: Vec<PlatformInUse>,
     /// How many hosts run at once unless the run says otherwise:
     /// [`DEFAULT_PARALLEL`], or [`DEFAULT_FILE_PARALLEL`] for sending a
@@ -276,7 +277,7 @@ impl JobPlan {
             }
             host.platform_warning = Some(platform_not_approved(
                 platform,
-                "the job will refuse this host",
+                "the job cannot start with this host",
             ));
             if !self
                 .unapproved_platforms
@@ -409,8 +410,8 @@ pub struct PlannedHost {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform_in_use: Option<PlatformInUse>,
     /// Set by [`JobPlan::check_platforms`] when that definition comes from
-    /// the workspace and is not approved on this computer: the run will
-    /// refuse the host.
+    /// the workspace and is not approved on this computer: the job cannot
+    /// start with the host.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform_warning: Option<String>,
     /// For sending a file: the path it gets on the host.

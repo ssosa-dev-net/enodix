@@ -106,12 +106,13 @@ export interface PlannedHost {
   destination?: string;
   /**
    * For a job that sends the definition's commands (a snippet, a config
-   * backup): the definition, and whether it is the workspace's (#89).
+   * backup) or a file into its file folder: the definition, and whether it
+   * is the workspace's (#89).
    */
   platformInUse?: PlatformInUse;
   /**
    * Set when that definition comes from the workspace and is not approved
-   * on this computer: the run will refuse the host.
+   * on this computer: the job cannot start with the host.
    */
   platformWarning?: string;
   /**
@@ -152,8 +153,8 @@ export interface JobPlan {
   defaultParallel: number;
   /**
    * The platform definitions from the workspace that drive a planned host
-   * and are not approved on this computer (#89), each once: read and
-   * approve them before the start, or the run refuses those hosts.
+   * and are not approved on this computer (#89), each once: the job does
+   * not start until they are approved or their hosts left out.
    */
   unapprovedPlatforms: PlatformInUse[];
 }

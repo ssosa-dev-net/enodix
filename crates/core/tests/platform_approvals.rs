@@ -14,7 +14,8 @@ use enodix_core::approvals::{Approvals, ApproveError, LoginBackupKey, FILE_NAME}
 use enodix_core::configs::ConfigStore;
 use enodix_core::credentials::{CredentialProfile, MemoryStore, Profiles};
 use enodix_core::job::{
-    HostState, JobOptions, JobStep, LoginBackup, LoginBackupGate, SessionLogin,
+    self, HostState, JobOptions, JobStep, JobTarget, LoginBackup, LoginBackupGate, SessionLogin,
+    StartError,
 };
 use enodix_core::platform::{built_in_platform, PlatformDefinition, PlatformInUse, PlatformSource};
 use enodix_core::workspace::{HostId, Workspace};
@@ -250,11 +251,12 @@ async fn pre_flight_says_which_definition_drives_each_host_and_whether_it_is_the
     assert!(plan.hosts[0].platform_warning.is_some());
 }
 
-/// The run decides: a host driven by a definition from the workspace that
-/// is not approved is not even connected to, so neither its commands nor
-/// the enable secret reach anything; built-in hosts run as before.
+/// Pre-flight stops it: a plan with a host driven by a definition from the
+/// workspace that is not approved does not start, naming the definitions,
+/// so nothing connects and neither its commands nor the enable secret
+/// reach anything. Without those hosts it starts (second review of #196).
 #[tokio::test]
-async fn a_job_refuses_hosts_whose_definition_from_the_workspace_is_not_approved() {
+async fn a_job_does_not_start_while_a_definition_from_the_workspace_is_not_approved() {
     let (lab, [changed, own, built_in]) = three_hosts().await;
     lab.put(CredentialProfile {
         enable_secret: Some(support::ENABLE_SECRET.into()),
@@ -262,18 +264,32 @@ async fn a_job_refuses_hosts_whose_definition_from_the_workspace_is_not_approved
     });
     let plan = lab.plan(&folder(""), &snippet("Show"));
     let manager = support::manager();
-    let ran = run(&manager, plan, JobOptions::default(), RUN_WITHIN).await;
-
-    for id in ["r1.yaml", "r2.yaml"] {
-        let reason = ran.failure(id);
-        assert!(reason.contains("not approved on this computer"), "{reason}");
-        assert!(reason.contains("nothing was sent to it"), "{reason}");
-        assert!(ran.result(id).output.is_empty());
+    let refused = StartError::NotApproved(vec!["eos".into(), "mine".into()]);
+    assert_eq!(
+        job::check(&plan, &JobOptions::default()),
+        Err(refused.clone())
+    );
+    let started = job::start(&manager, plan, JobOptions::default());
+    assert_eq!(started.err(), Some(refused.clone()));
+    let said = refused.to_string();
+    assert!(
+        said.contains("eos, mine is not approved on this computer"),
+        "{said}"
+    );
+    assert!(said.contains("approve it there"), "{said}");
+    for server in [&changed, &own, &built_in] {
+        assert_eq!(server.connections(), 0);
     }
-    assert_eq!(changed.connections(), 0);
-    assert_eq!(own.connections(), 0);
+
+    // The two hosts taken out of the target: the built-in one starts.
+    let only_built_in = JobTarget::Hosts {
+        ids: vec![HostId::new("r3.yaml")],
+    };
+    let plan = lab.plan(&only_built_in, &snippet("Show"));
+    let ran = run(&manager, plan, JobOptions::default(), RUN_WITHIN).await;
     assert_eq!(*ran.state("r3.yaml"), HostState::Done);
     assert_eq!(built_in.connections(), 1);
+    assert_eq!(changed.connections() + own.connections(), 0);
 
     // Approved (as pre-flight does): they run, the secret answering the
     // approved definition's privilege question.
@@ -328,8 +344,42 @@ async fn a_definition_changed_after_its_approval_is_refused_again() {
         approvals,
         ..JobOptions::default()
     };
-    let ran = run(&support::manager(), plan, options, RUN_WITHIN).await;
-    assert!(ran.failure("r1.yaml").contains("not approved"));
+    assert_eq!(
+        job::start(&support::manager(), plan, options).err(),
+        Some(StartError::NotApproved(vec!["mine".into()]))
+    );
+    assert_eq!(server.connections(), 0);
+}
+
+/// The run checks again at each host: an approval taken back after the job
+/// started (its entry deleted from `approvals.json`) refuses the host at its
+/// turn, without connecting to it.
+#[tokio::test]
+async fn an_approval_taken_back_after_the_start_refuses_the_host_at_its_turn() {
+    let server = TestSshServer::start_device("r1").await;
+    let lab = Lab::new(&[
+        ("_platforms.yaml", OWN.into()),
+        ("_snippets.yaml", "Show: show hostname\n".into()),
+        ("r1.yaml", host(&server, "mine", "")),
+    ]);
+    let data = TempDir::new().unwrap();
+    let approvals = Approvals::in_data_folder(data.path());
+    approvals
+        .approve_platform(lab.workspace.platform("mine").unwrap())
+        .unwrap();
+    let plan = lab.plan(&folder(""), &snippet("Show"));
+    let options = JobOptions {
+        approvals,
+        ..JobOptions::default()
+    };
+    // The test's runtime has one thread: the job's hosts begin only once
+    // this test awaits, after the file is gone.
+    let job = job::start(&support::manager(), plan, options).unwrap();
+    fs::remove_file(data.path().join(FILE_NAME)).unwrap();
+    let ran = support::jobs::follow(job, RUN_WITHIN, |_, _| {}).await;
+    let reason = ran.failure("r1.yaml");
+    assert!(reason.contains("not approved on this computer"), "{reason}");
+    assert!(reason.contains("nothing was sent to it"), "{reason}");
     assert_eq!(server.connections(), 0);
 }
 
@@ -374,8 +424,28 @@ async fn a_file_job_into_the_file_folder_of_an_unapproved_definition_is_refused(
         Some("/tmp/x; touch /tmp/pwned #")
     );
 
-    // The run decides: never connected to.
-    let ran = run(&support::manager(), plan, JobOptions::default(), RUN_WITHIN).await;
+    // Pre-flight stops it, as it does a command job: it does not start.
+    assert_eq!(
+        job::start(&support::manager(), plan, JobOptions::default()).err(),
+        Some(StartError::NotApproved(vec!["mine".into()]))
+    );
+    assert_eq!(server.connections(), 0);
+
+    // Approved, then taken back after the start: the send checks again at
+    // its turn and never connects.
+    let data = TempDir::new().unwrap();
+    let approvals = Approvals::in_data_folder(data.path());
+    approvals
+        .approve_platform(lab.workspace.platform("mine").unwrap())
+        .unwrap();
+    let plan = lab.plan(&folder(""), &send(""));
+    let options = JobOptions {
+        approvals,
+        ..JobOptions::default()
+    };
+    let job = job::start(&support::manager(), plan, options).unwrap();
+    fs::remove_file(data.path().join(FILE_NAME)).unwrap();
+    let ran = support::jobs::follow(job, RUN_WITHIN, |_, _| {}).await;
     let reason = ran.failure("r1.yaml");
     assert!(reason.contains("not approved on this computer"), "{reason}");
     assert!(reason.contains("nothing was sent to it"), "{reason}");

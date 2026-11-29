@@ -21,7 +21,7 @@ in the project's tracker.
   folder against a digest of the whole definition, so any change to it asks
   again. A job's pre-flight names each host's definition and whether it is
   the workspace's, shows an unapproved one with every command and pattern,
-  and the run refuses its hosts without connecting to them. The first
+  and the job does not start until it is approved. The first
   backup on login of a host asks, naming the lines it would send, and the
   header says **Backing up** while it runs. A file job that puts the file
   in a definition's file folder needs the same approval. A command or file

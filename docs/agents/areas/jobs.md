@@ -344,14 +344,21 @@ confirmedProduction, parallel?, label }` checks `ready` before and after
   shell's `keep_plan`, beside `check_host_keys`) sets
   `PlannedHost.platform_warning` ("its platform definition eos is a
   built-in one the workspace changes and is not approved on this
-  computer, so the job will refuse this host: read its commands and
-  patterns in the job's pre-flight and approve it there") and
+  computer, so the job cannot start with this host: read its commands
+  and patterns in the job's pre-flight and approve it there") and
   `JobPlan.unapproved_platforms` (each once, by digest, hosts' order).
-  The run decides: `JobOptions.approvals` (default `Approvals::in_memory()`,
-  none: only built-in definitions run; the shell passes the data
-  folder's) is read as each host starts, before it takes a room; an
-  untrusted one fails `HostState::Failed` with "... so nothing was sent to
-  it ..." and no connection. `Approvals::trusts` works the digest out
+  Start decides first: `job::check` (so `job::start`, and the shell's
+  `job_start` before it keeps a run) refuses
+  `StartError::NotApproved(names)` while a planned host's
+  `HostWork.platform` is not trusted by `JobOptions.approvals` (default
+  `Approvals::in_memory()`, none: only built-in definitions run; the shell
+  passes the data folder's), and `JobTab`'s `ready` (Start) waits for
+  `unapprovedPlatforms` to be empty, as for missing variables (second
+  review of #196: a file job used to start and fail the host). The run
+  checks again as each host starts, before it takes a room (an approval
+  taken back after the start, by deleting its entry); an untrusted one
+  fails `HostState::Failed` with "... so nothing was sent to it ..." and
+  no connection. `Approvals::trusts` works the digest out
   again from the definition (a `PlatformInUse.digest` is for show) and
   counts `BuiltIn` only when the definition equals the shipped one. Shell:
   `Shell.approvals` (`Approvals::in_data_folder`, the same store as the
@@ -364,8 +371,13 @@ confirmedProduction, parallel?, label }` checks `ready` before and after
   every command and pattern) and `[data-platform-approve=<name>]`, which
   approves and plans again. Tests: `tests/platform_approvals.rs` (digest,
   the store, forged built-ins, an unreadable file, pre-flight sources and
-  warnings, the run refusing with no connection then running once
-  approved, a definition changed after approval refused again). Not in
+  warnings, the start refused with no connection then running once
+  approved or without those hosts, a definition changed after approval
+  refused again, an approval taken back after the start refusing the host
+  at its turn, for command and file jobs); `src/lib/JobTab.test.ts`
+  (Start disabled until Approve, for a snippet and a file job). The smoke
+  test's file job step checks Start is disabled, approves both
+  definitions, then sends. Not in
   the smoke yet: the smoke's jobs use built-in definitions.
 - Host keys at pre-flight (#129, `job.rs` `JobPlan::check_host_keys`,
   `HostKeyWarning`, `UntrustedKey`, private `KeyPlace` in `HostWork.keys`).

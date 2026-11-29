@@ -276,6 +276,9 @@
     plan !== null &&
       plan.hosts.length > 0 &&
       plan.missingVariables.length === 0 &&
+      // A definition the run would refuse stops it here, as a missing
+      // value does (#89): approve it, or plan without its hosts.
+      plan.unapprovedPlatforms.length === 0 &&
       parallelValid &&
       scriptOff === null &&
       (plan.production.length === 0 || productionConfirmed),
@@ -599,7 +602,8 @@
           >
           drives some of these hosts and is not approved on this computer: the job
           sends its commands, and types the enable secret when its privilege question
-          matches. Read it before you approve it.
+          matches. Read it before you approve it: the job cannot start until you do,
+          or until you go back and plan it without those hosts.
         </p>
         <PlatformReview {platform} />
         <div class="approve-row">
