@@ -862,6 +862,9 @@ fn said_name_step(step: &NameStep) -> String {
         NameStep::Committed => "committed".into(),
         NameStep::RemovedEntries => "removed entries".into(),
         NameStep::LeftNote => "left note".into(),
+        // The first entry put back stops it, whichever it is.
+        NameStep::PutBack { .. } => "put back".into(),
+        NameStep::Noted { folder } => format!("noted {folder}"),
     }
 }
 
@@ -2157,6 +2160,146 @@ fn a_marker_naming_the_folder_in_other_letters_goes_on() {
     let text = fs::read_to_string(&marker).unwrap();
     let (phase, folder) = text.split_once('\n').unwrap();
     fs::write(&marker, format!("{phase}\n{}", folder.to_uppercase())).unwrap();
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current);
+    assert!(taken.notices.is_empty(), "{:?}", taken.notices);
+    drop(taken);
+    names.check_moved(&expected);
+}
+
+/// Idle → idle, former used: the `moving` marker cannot be written (here a
+/// folder stands where it is written first): nothing moves, nothing is
+/// touched, and the start says why.
+#[test]
+fn a_moving_marker_that_cannot_be_written_moves_nothing() {
+    let names = Names::new().with_former_data();
+    let untouched = names.trees();
+    fs::create_dir_all(names.current.local.join(format!("{MARKER}.new"))).unwrap();
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Former(0));
+    assert_eq!(kinds(&taken), [(FOLDERS, NoticeKind::NotMoved)]);
+    assert!(taken.notices[0].message.contains(MARKER));
+    drop(taken);
+    assert_eq!(names.trees()[..2], untouched[..2]);
+    assert!(!names.current.local.join(MARKER).exists());
+}
+
+/// Moving → moving, current used: every entry has moved but the
+/// `committed` marker cannot be written. The start uses the current name
+/// (all the data is there) and says so; the next start commits and
+/// finishes.
+#[test]
+fn a_committed_marker_that_cannot_be_written_waits_for_the_next_start() {
+    let names = Names::new().with_former_data();
+    let expected = expected_after(&names);
+    names.cut_at("started");
+    let blocker = names.current.local.join(format!("{MARKER}.new"));
+    fs::create_dir_all(&blocker).unwrap();
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current);
+    assert_eq!(kinds(&taken), [(FOLDERS, NoticeKind::LeftBehind)]);
+    drop(taken);
+    assert_eq!(
+        every_file(&names.trees()),
+        every_file(&expected),
+        "a file is lost"
+    );
+    assert!(names.former.settings.is_dir(), "nothing is noted yet");
+    assert_eq!(
+        name_in_use(&names.formers(), &names.current),
+        NameInUse::Current
+    );
+
+    fs::remove_dir(&blocker).unwrap();
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current);
+    assert!(taken.notices.is_empty(), "{:?}", taken.notices);
+    drop(taken);
+    names.check_moved(&expected);
+}
+
+/// Committed → committed, an older copy running: after the commit it holds
+/// the former folder's running lock. Nothing more happens while it runs
+/// (the current name used, the start says so); once it ends, the next
+/// start finishes.
+#[test]
+fn an_older_copy_running_after_the_commit_waits_for_the_next_start() {
+    let names = Names::new().with_former_data();
+    let expected = expected_after(&names);
+    names.cut_at("committed");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(names.former.local.join(RUNNING_LOCK))
+        .unwrap();
+    lock.lock().unwrap();
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current);
+    assert_eq!(kinds(&taken), [(FOLDERS, NoticeKind::OtherCopyRunning)]);
+    drop(taken);
+    assert!(names.current.local.join(MARKER).exists());
+    assert!(names.former.local.is_dir());
+    drop(lock);
+
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current);
+    assert!(taken.notices.is_empty(), "{:?}", taken.notices);
+    drop(taken);
+    names.check_moved(&expected);
+}
+
+/// The current local folder's moving lock cannot be taken (here a file
+/// stands where the folder would be): nothing moves; the data is used
+/// where `name_in_use` finds it, and the start says why.
+#[test]
+fn the_moving_lock_that_cannot_be_taken_moves_nothing() {
+    let names = Names::new().with_former_data();
+    let untouched = names.trees();
+    fs::create_dir_all(names.current.local.parent().unwrap()).unwrap();
+    fs::write(&names.current.local, "not a folder").unwrap();
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Former(0));
+    assert_eq!(kinds(&taken), [(FOLDERS, NoticeKind::NotMoved)]);
+    drop(taken);
+    assert_eq!(names.trees()[..2], untouched[..2]);
+}
+
+/// A put back cut short (the process killed after its first entry went
+/// back): every file is whole in one of the two places, and the next start,
+/// the file free again, moves everything.
+#[test]
+fn a_put_back_cut_short_is_finished_at_the_next_start() {
+    let names = Names::new().with_former_data();
+    let expected = expected_after(&names);
+    let Some(release) = hold_unmovable(&names.former.local) else {
+        eprintln!("SKIPPED: this user can move anything");
+        return;
+    };
+    names.cut_at("put back");
+    release();
+    assert_eq!(
+        every_file(&names.trees()),
+        every_file(&expected),
+        "a file is lost"
+    );
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current, "{:?}", taken.notices);
+    assert!(taken.notices.is_empty(), "{:?}", taken.notices);
+    drop(taken);
+    names.check_moved(&expected);
+}
+
+/// The notes cut short between the two folders (the settings one noted,
+/// the local one not yet): the next start notes the other and finishes.
+#[test]
+fn the_notes_cut_short_between_the_folders_are_finished() {
+    let names = Names::new().with_former_data();
+    let expected = expected_after(&names);
+    names.cut_at("noted settings");
+    assert!(names.former.settings.is_file());
+    assert!(names.former.local.is_dir());
     let taken = names.take_over();
     assert_eq!(taken.in_use, NameInUse::Current);
     assert!(taken.notices.is_empty(), "{:?}", taken.notices);

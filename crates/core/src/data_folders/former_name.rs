@@ -30,17 +30,21 @@
 //!
 //! | From | To | When |
 //! | --- | --- | --- |
+//! | any | as it is, the data used where found | the current local folder's moving lock cannot be taken: nothing moves ([`NoticeKind::NotMoved`] when that is a former name) |
 //! | idle | idle | the former name holds nothing (no folder data, no saved logins), or it is the current one |
 //! | idle | idle, both hold | the current folders hold data: nothing touched, the current name used ([`NoticeKind::BothHold`]) |
 //! | idle | idle, former used | a former folder is a link (a junction or a symlink: data kept elsewhere), an older copy runs on it, or its logins cannot be read: nothing touched ([`NoticeKind::NotMoved`], [`NoticeKind::OtherCopyRunning`]) |
+//! | idle | idle, former used | the `moving` marker cannot be written: nothing touched ([`NoticeKind::NotMoved`]) |
 //! | idle | moving | the marker is written ([`NameStep::Started`]) |
 //! | moving | committed | every login copied and read back ([`NameStep::CopiedEntries`]), every entry of the former folders renamed into the current ones ([`NameStep::Moved`]), the marker rewritten ([`NameStep::Committed`]) |
+//! | moving | moving, current used | everything moved, but the `committed` marker cannot be written ([`NoticeKind::LeftBehind`]); the next start, finding the former folders empty, commits |
 //! | moving | idle, former used | a step failed and everything was put back: the copies of the logins removed, every moved entry renamed back ([`NoticeKind::NotMoved`]) |
 //! | moving | stuck, former used | a step failed and not everything could be put back: what could not stays where it is, both kept when a name is in both folders ([`NoticeKind::NotMoved`]) |
 //! | stuck | as moving | the next start tries the move again (forward, then put back) |
-//! | committed | idle | what an older copy left under the former name since moved too where its name is free, the logins copied again, the former logins whose copy reads the same removed ([`NameStep::RemovedEntries`]), the Python choice pointed at the moved environment, each former folder replaced by its note ([`NameStep::LeftNote`]), the marker removed |
+//! | committed | idle | what an older copy left under the former name since moved too where its name is free (a WebView2 cache under both names: the former one deleted), the logins copied again, the former logins whose copy reads the same removed ([`NameStep::RemovedEntries`]), the Python choice pointed at the moved environment, each former folder replaced by its note ([`NameStep::LeftNote`]), the marker removed |
+//! | committed | committed | an older copy runs on the former folders: nothing more happens, the current name used ([`NoticeKind::OtherCopyRunning`]) |
 //! | committed | committed | a step of that failed, or a name is in both folders (both kept): the current name used ([`NoticeKind::LeftBehind`]); the next start goes on |
-//! | unknown | unknown | nothing moves; the data used where [`name_in_use`] finds it ([`NoticeKind::NotMoved`]) |
+//! | unknown | unknown | nothing moves; the data used where [`name_in_use`] finds it, and the notice names every folder that holds data ([`NoticeKind::NotMoved`]). On Windows a marker naming its folder in other letters is that folder's |
 //!
 //! A start that finds a marker goes on with that former name's move before
 //! it looks at any other, from the state the marker gives, whatever cut the
@@ -88,6 +92,9 @@ pub const FORMER_IDENTIFIERS: &[&str] = &["dev.enodix.app", "dev.enodix"];
 /// In the current local folder while a move from a former name is under
 /// way: its state (module documentation).
 pub const MARKER: &str = ".identifier-moving";
+
+/// The marker as it is written, before it is renamed into place.
+const MARKER_WRITTEN: &str = ".identifier-moving.new";
 
 /// WebView2's own folder in the local folder: a cache of the interface
 /// (which keeps nothing in it), not the user's data.
@@ -164,6 +171,12 @@ pub enum NameStep {
     /// The former folders are replaced with the file that says where the
     /// data went.
     LeftNote,
+    /// One entry renamed back into a former folder by a move given up
+    /// before the commit.
+    PutBack { folder: &'static str, entry: String },
+    /// One former folder replaced with its note (the settings one, then the
+    /// local one).
+    Noted { folder: &'static str },
 }
 
 /// One former name: its folders and, where the system has one (and
@@ -497,7 +510,7 @@ impl Run<'_, '_> {
                 (self.watch)(&NameStep::Committed);
                 self.forward(former_name, keychains)
             }
-            Err(reason) => match put_back(former, current, keychains) {
+            Err(reason) => match put_back(former, current, keychains, self.watch) {
                 Ok(()) => {
                     let _ = fs::remove_file(self.marker);
                     self.notices.push(not_moved(former, current, &reason));
@@ -594,12 +607,14 @@ impl Run<'_, '_> {
             }
         }
         let note = stub_text(self.product, self.version, current);
-        for (_, from) in former.each() {
+        for (label, from) in former.each() {
             if holds_data(from) {
                 // What is under both names, reported above.
                 continue;
             }
-            if let Err(error) = leave_note(from, &note) {
+            if let Err(error) = leave_note(from, &note).inspect(|()| {
+                (self.watch)(&NameStep::Noted { folder: label });
+            }) {
                 finished = false;
                 self.notices.push(left_behind(
                     FOLDERS,
@@ -810,9 +825,10 @@ fn put_back(
     former: &NameFolders,
     current: &NameFolders,
     keychains: Option<(&KeychainStore, &KeychainStore)>,
+    watch: &mut dyn FnMut(&NameStep),
 ) -> Result<(), String> {
     let mut stays = Vec::new();
-    for ((_, from), (_, to)) in former.each().into_iter().zip(current.each()) {
+    for ((label, from), (_, to)) in former.each().into_iter().zip(current.each()) {
         let Ok(entries) = fs::read_dir(to) else {
             continue;
         };
@@ -826,14 +842,16 @@ fn put_back(
                 // Two caches: the current one stays.
                 continue;
             }
-            if let Err(error) =
-                fs::create_dir_all(from).and_then(|()| rename_new(&entry.path(), &back))
-            {
-                stays.push(if error.kind() == io::ErrorKind::AlreadyExists {
+            match fs::create_dir_all(from).and_then(|()| rename_new(&entry.path(), &back)) {
+                Ok(()) => watch(&NameStep::PutBack {
+                    folder: label,
+                    entry: name.to_string_lossy().into_owned(),
+                }),
+                Err(error) => stays.push(if error.kind() == io::ErrorKind::AlreadyExists {
                     format!("{} is in both folders", name.to_string_lossy())
                 } else {
                     format!("{} ({error})", entry.path().display())
-                });
+                }),
             }
         }
     }
@@ -1037,11 +1055,13 @@ fn entries_of(keychain: &KeychainStore) -> Result<usize, crate::credentials::Sto
 }
 
 /// Whether an entry of a data folder is the user's data: anything but the
-/// two locks, the marker, an agent's socket and WebView2's cache.
+/// two locks, the marker (and its copy being written), an agent's socket
+/// and WebView2's cache.
 fn is_data(name: &std::ffi::OsStr) -> bool {
     name != MOVING_LOCK
         && name != RUNNING_LOCK
         && name != MARKER
+        && name != MARKER_WRITTEN
         && name != AGENT_SOCKET
         && name != WEBVIEW_FOLDER
 }
@@ -1147,9 +1167,7 @@ fn marker_folder(former: &NameFolders) -> String {
 /// Writes the marker: a file beside it, synced, renamed over it (the one
 /// file the move replaces: its own).
 fn write_marker(path: &Path, phase: Phase, former: &NameFolders) -> io::Result<()> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".new");
-    let temporary = PathBuf::from(temporary);
+    let temporary = path.with_file_name(MARKER_WRITTEN);
     let mut file = File::create(&temporary)?;
     io::Write::write_all(
         &mut file,
