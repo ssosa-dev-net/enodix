@@ -298,7 +298,10 @@ impl Windows {
             .layouts
             .get_mut(&window)
             .ok_or(LayoutError::NoSuchWindow(window))?;
-        let restored = Layout::restore(saved, current.shows_views(), host);
+        let mut restored = Layout::restore(saved, current.shows_views(), host);
+        // The interface shows a layout only if it is newer than the one it
+        // has: this one replaces it, whatever its own count is.
+        restored.layout.revision = restored.layout.revision.max(current.revision + 1);
         *current = restored.layout.clone();
         self.forget_window(window);
         Ok(restored)

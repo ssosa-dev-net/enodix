@@ -226,6 +226,26 @@ fn restoring_replaces_the_windows_layout_and_its_tabs_leave_the_group() {
     assert!(windows.restore(WindowId(99), &saved, &known).is_err());
 }
 
+#[test]
+fn a_restored_layout_is_newer_than_the_one_it_replaces() {
+    let mut windows = Windows::new();
+    for _ in 0..5 {
+        windows.layout_mut(WindowId::MAIN).unwrap().open_tab();
+    }
+    let before = windows.layout(WindowId::MAIN).unwrap().revision();
+
+    let restored = windows
+        .restore(WindowId::MAIN, &three_panes().save(), &known)
+        .unwrap();
+
+    // The interface ignores a layout that is not newer than the one it has.
+    assert!(restored.layout.revision() > before);
+    assert_eq!(
+        windows.layout(WindowId::MAIN).unwrap().revision(),
+        restored.layout.revision()
+    );
+}
+
 // The store.
 
 fn store() -> (TempDir, LayoutStore) {
