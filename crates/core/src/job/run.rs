@@ -1308,9 +1308,6 @@ fn without_blanks(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-/// How many lines the echo may be wrapped over at most.
-const ECHO_LINES: usize = 12;
-
 impl Echo {
     fn of(sent: &str, shown: &str) -> Self {
         Self {
@@ -1337,11 +1334,9 @@ impl Echo {
                 self.held.push(line.to_string());
                 EchoStep::Done(self.rewritten(&at))
             }
-            Some(rest)
-                if !rest.is_empty()
-                    && self.target.starts_with(rest)
-                    && self.held.len() < ECHO_LINES =>
-            {
+            Some(rest) if !rest.is_empty() && self.target.starts_with(rest) => {
+                // However many lines it is wrapped over: it can be no longer
+                // than the line sent.
                 self.held.push(line.to_string());
                 EchoStep::Held
             }
