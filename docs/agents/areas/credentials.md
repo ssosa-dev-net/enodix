@@ -430,9 +430,26 @@ profile|secret]` (`[data-profile-action=delete]` /
 
 - Security review (2026-11-22): new master passwords need 8 characters
   (`MIN_PASSWORD_CHARS`, create, turn on, change; unlocking an older short
-  one still works); `derive_key` refuses more than 16 passes or lanes
-  (`MAX_ITERATIONS`, `MAX_PARALLELISM`) besides 4 GiB; `WrongPassword`
-  says the file may have been altered. On Unix the `private` module makes
+  one still works). A key derivation may cost at most 1 GiB, 10 passes
+  and 8 lanes (`MAX_MEMORY_KIB`, `MAX_ITERATIONS`, `MAX_PARALLELISM`,
+  `within_limits`; until #98 they were 4 GiB, 16 and 16). `read_sealed`
+  checks the header against them before anything else is derived, so
+  `Vault::check` (and `enodix-cli`, before it asks for the password),
+  `unlock` and every reread refuse such a file as `Damaged`; `derive_key`
+  checks again, and `create_with` refuses such parameters as `Invalid`.
+  A vault file over 32 MiB (`MAX_FILE_BYTES`) is refused as `Damaged`
+  before it is read (`read_bounded`), and `Vault::write` refuses to write
+  one: `Invalid` (`too_large`: the size, the bound, the largest secret
+  over 64 KiB or the counts), before anything is written, so the file and
+  the store's contents stay as they were. 32 MiB: an entry of the largest
+  size Credential Manager takes is about 5.5 KB sealed, some 6,000 of
+  them. The dev profile optimises `chacha20` and `poly1305`, as the tests
+  seal tens of megabytes. Tests: `edge_vault.rs`
+  `a_header_asking_more_work_than_the_app_ever_writes_is_refused_at_once`,
+  `a_vault_file_larger_than_any_vault_is_refused_before_it_is_read`,
+  `a_vault_is_written_up_to_the_size_it_may_be_read_and_not_beyond` (at
+  the bound and one byte over), `a_vault_growing_over_the_bound_keeps_its_last_file`.
+  `WrongPassword` says the file may have been altered. On Unix the `private` module makes
   the vault, its temporary files and its lock 0600 and its folder 0700,
   and tightens existing ones at unlock and at `make_folder`. The Linux
   agent trusts `geteuid()`, no longer the socket file's owner read after
