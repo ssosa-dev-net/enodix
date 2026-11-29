@@ -1283,6 +1283,24 @@ async fn an_echo_wrapped_at_the_terminal_width_is_hidden_whole() {
 }
 
 #[tokio::test]
+async fn an_echo_wrapped_over_more_lines_than_it_holds_is_hidden_too() {
+    // Two bytes to a line: the echo takes 20 lines, more than are held.
+    let shown = the_echo_of(
+        "\"configure set community {{snmp_community}} ro\"",
+        EchoStyle::WrapAt(2),
+    )
+    .await;
+    let joined: String = shown.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(!joined.contains("s3cr3tcomm"), "{shown}");
+    assert!(shown.contains("********"), "{shown}");
+    // Whole, not cut after the lines it holds.
+    assert!(
+        !shown.lines().any(|l| l == "s3" || l == "cr" || l == "3t"),
+        "{shown}"
+    );
+}
+
+#[tokio::test]
 async fn an_echo_that_arrives_in_two_reads_is_hidden_whole() {
     // "r1# " then the line: the pause comes in the middle of the secret.
     let shown = the_echo_of(

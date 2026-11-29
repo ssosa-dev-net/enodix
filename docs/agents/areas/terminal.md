@@ -461,7 +461,36 @@ GroupPaste|Reply|Mouse`, kebab-case over IPC): typed = every member's
   across windows" below.
   `write_to_each(&[id], bytes)` → `Fanout { written, skipped }`: skips
   unknown, closed and still-connecting sessions (a `connected` flag the
-  `Link` sets), never stops on one. Shell: `session_input { id, data,
+  `Link` sets), never stops on one. Never half a line (#118): `group_line(&targets, bytes)`
+  decides, once for the whole group, which targets may receive typed
+  input: the line being typed (`GroupLine` in the manager's `Inner`) is
+  begun by the members connected at its first key; one that connects or
+  joins the list afterwards, or that was in the line, dropped and came
+  back, is left out until the line ends (Enter, LF or Ctrl-C last in the
+  bytes, or `GROUP_LINE_PAUSE` = 3 s with nothing typed;
+  `with_group_line_pause` for tests). `write_to_each` = `group_line` +
+  `write_to_sessions` (no line rule: one route of a split key, a reply, a
+  mouse report, a paste's line). Fewer than two targets never begin, end
+  or change the line, so input to one session cannot let a waiting member
+  in. The shell's `session_input` calls `group_line` for typed input
+  before `route_input` splits Backspace and Delete (#100) and writes each
+  route with `write_to_sessions`. `waiting_for_line(&[id])` → the
+  connected ones being skipped. Shell: `group::GroupWaiting::announce`
+  (after a typed `session_input`, one look after the pause pending at a
+  time) emits `multi-send-waiting` (session ids, only on change, and once more
+  after the pause); interface `multiSend.svelte.ts` +
+  `MultiSendWaiting.svelte` in the session's multi-send marker
+  `[data-waiting-for-line]` "· waiting for the next line"; vitest
+  `MultiSendWaiting.test.ts`, smoke step in `multiSend`. Known limits: the pause
+  lets the tail through (`no ip`, 3 s, `route`); a tab that is itself the
+  new member does not get its own keys until the line ends; the
+  tab strip does not show it (the App has no session id per tab), only the
+  header does. Tests (`tests/multi_send.rs`):
+  `a_member_that_connects_in_the_middle_of_a_line_waits_for_the_next_one`,
+  `a_member_that_joins_in_the_middle_of_a_line_waits_for_the_next_one`,
+  `a_pause_with_nothing_typed_or_a_ctrl_c_starts_a_new_line`,
+  `a_member_that_drops_in_the_middle_of_a_line_and_reconnects_waits_like_a_new_one`,
+  `input_to_one_session_never_lets_a_waiting_member_in`. Shell: `session_input { id, data,
   origin }` (routed through `input_targets`), `session_write` stays
   for this session only (input while not connected);
   `LayoutEdit::JoinGroup|LeaveGroup|EndGroup`.
@@ -683,3 +712,24 @@ plan asks), environment (strictest: production > staging > lab) }`;
   `TerminalSession.svelte`: OSC 8 hyperlinks a device prints open nothing
   (xterm's default asked with a dialog, then the window refused the
   window.open).
+
+- Terminal input faults (#112). `altClickMovesCursor: false` in the
+  `Terminal` options (an Alt+click sent arrow keys to the device).
+  `PasteSafety.encoding` is the host's `encoding` setting, and
+  `PastePlan.unencodable` the characters (each once) it cannot hold
+  (`Encoding::unencodable`, what `encode` would send as `?`, the help key),
+  `unencodableShown` the same by code (`U+200B`, `日 (U+65E5)`): never
+  drawn, as an invisible or bidi character is outside every single-byte
+  encoding. A snippet's steps do not go through it (#224); typed input is
+  not checked (the guide says so). The note starts with CR LF, like the
+  other terminal notes.
+  `sendPaste` writes "Paste not sent: ..." on the terminal and sends
+  nothing, and a group paste throws the same to the window's `failed`
+  (no member gets anything). A paste dropped because the session closed
+  (before it was planned, while asked about, or between its lines) says so
+  the same way (`dropped`). xterm.js and its addons are pinned to exact
+  versions in `package.json`; `xtermPin.test.ts` fails when the installed
+  version differs or lacks what `terminalInput.ts` and `handover.ts` read.
+  Not done, as they are features and not faults: dragging a tab between
+  windows, and a local shell of the user's own choosing (ROADMAP, Later).
+  Not covered by the smoke test: nothing on a screen changed.

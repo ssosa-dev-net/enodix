@@ -381,6 +381,8 @@ export interface SessionHandlers {
 export type LoginBackupOutcome =
   | { kind: "asking"; question: LoginBackupQuestion }
   | { kind: "declined" }
+  /** "Always" could not be kept on this computer: it runs this once. */
+  | { kind: "notKept"; reason: string }
   | { kind: "started" }
   | { kind: "saved"; version: string }
   | { kind: "unchanged"; version: string }
@@ -672,7 +674,7 @@ const NO_RECORD: SessionRecord = {
   jumpHost: null,
   host: null,
   workspace: null,
-  safety: { environment: null, lineDelayMs: 0 },
+  safety: { environment: null, lineDelayMs: 0, encoding: "utf-8" },
   role: null,
   insecure: null,
 };

@@ -71,6 +71,11 @@ pub enum LoginBackupOutcome {
     /// The user said not now: nothing was sent. The next connection asks
     /// again.
     Declined,
+    /// The user said always, but the answer could not be kept on this
+    /// computer, for `reason` (the approvals file cannot be read or
+    /// written): the backup runs this once, and the next connection asks
+    /// again. Comes before [`Self::Started`].
+    NotKept { reason: String },
     /// Approved: the backup is running, out of sight, on a second channel
     /// (or connection).
     Started,
@@ -376,12 +381,21 @@ impl LoginBackup {
     /// Remembers that the user always backs up this host with this
     /// definition. A write that fails still runs this backup, and the next
     /// connection asks again.
-    fn approve(&self) {
+    /// Keeps the user's "always"; what went wrong if it could not be kept.
+    fn approve(&self) -> Result<(), String> {
         let approvals = self.gate.approvals();
-        if self.platform.source.from_workspace() {
-            let _ = approvals.approve_platform(&self.platform.definition);
-        }
-        let _ = approvals.approve_login_backup(self.key.clone());
+        let kept = if self.platform.source.from_workspace() {
+            approvals.approve_platform(&self.platform.definition)
+        } else {
+            Ok(())
+        };
+        kept.and_then(|()| approvals.approve_login_backup(self.key.clone()))
+            .map_err(|error| {
+                format!(
+                    "your answer could not be kept on this computer ({}: {error}), so the next connection asks again",
+                    crate::approvals::FILE_NAME
+                )
+            })
     }
 }
 
@@ -391,7 +405,11 @@ impl WhenConnected for LoginBackup {
         tokio::spawn(async move {
             if !backup.approved() {
                 match backup.ask(&session).await {
-                    Some(LoginBackupDecision::Always) => backup.approve(),
+                    Some(LoginBackupDecision::Always) => {
+                        if let Err(reason) = backup.approve() {
+                            session.report_backup(LoginBackupOutcome::NotKept { reason });
+                        }
+                    }
                     Some(LoginBackupDecision::NotNow) => {
                         session.report_backup(LoginBackupOutcome::Declined);
                         return;

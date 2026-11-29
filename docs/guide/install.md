@@ -127,12 +127,15 @@ Your data stays, so a later install finds it again, unless you tick
 **Also delete settings, saved logins and the vault, ...** on the uninstall
 page. That deletes:
 
-- `%APPDATA%\dev.enodix.app`: settings, the vault, known host keys, the
+- `%APPDATA%\dev.enodix.enodix`: settings, the vault, known host keys, the
   list of workspaces and the Python choice;
-- `%LOCALAPPDATA%\dev.enodix.app`: session logs, config backups, kept job
+- `%LOCALAPPDATA%\dev.enodix.enodix`: session logs, config backups, kept job
   results, the Python environment and the window's web view data;
 - the saved logins (credential profiles and named secrets) in Windows
-  Credential Manager, the entries whose names start with `dev.enodix.app`;
+  Credential Manager, the entries whose names start with `dev.enodix.enodix`;
+- what is left under the name used up to 0.8.1, `dev.enodix.app`: the
+  note in place of each of the two folders above, and its Credential
+  Manager entries;
 - the registry key `HKCU\Software\Sergio Sosa\enodix`, where the installer
   remembers the program folder.
 
@@ -147,8 +150,9 @@ binary](cli.md#remove-every-saved-login)).
 ## Upgrading from 0.4 or earlier
 
 Config backups, kept job results and the Python environment are large and
-only make sense on one computer, so from 0.5.0 they live in
-`%LOCALAPPDATA%\dev.enodix.app`, not in the roaming `%APPDATA%`, which a
+only make sense on one computer, so from 0.5.0 they live in the local
+folder (`%LOCALAPPDATA%\dev.enodix.app` then, now named
+`%LOCALAPPDATA%\dev.enodix.enodix`), not in the roaming `%APPDATA%`, which a
 company's roaming profiles copy at every logon. The first start of the new
 version moves them there, once, before it shows anything:
 
@@ -168,4 +172,63 @@ version moves them there, once, before it shows anything:
 - While another copy of enodix runs, a starting copy moves nothing: the
   move waits for a start when it runs alone.
 
-On Linux everything lives in `~/.local/share/dev.enodix.app` and nothing moves.
+On Linux everything lives in `~/.local/share/dev.enodix.enodix` and nothing moves.
+
+## Upgrading from 0.8 or earlier
+
+Up to 0.8.1 the app kept its data in folders named `dev.enodix.app`
+(`%APPDATA%\dev.enodix.app`, `%LOCALAPPDATA%\dev.enodix.app`, on Linux
+`~/.local/share/dev.enodix.app`) and its saved logins in Credential Manager
+entries named the same way. The first start of the new version moves all
+of it to `dev.enodix.enodix`, once, before it shows anything: your settings,
+saved logins, vault, trusted host keys, workspaces, logs, job results,
+config backups and Python environment. Nothing needs doing on your side.
+
+- Each saved login is written under the new name and read back before the
+  old one is deleted; each file is renamed, not copied, and nothing is
+  ever written over.
+- A move that is cut short is taken up at the next start. One that fails
+  (a file held open by another program) is put back: that start uses the
+  data where it is, says so in a notice, and the next start tries again.
+  While an older copy of enodix runs, nothing moves.
+- A data folder that is a link to another drive (a junction) is not
+  moved: the app goes on using it there, and its notice says how to move
+  it yourself if you want to.
+- Each old folder is replaced by a short text file of the same name that
+  says where the data went. An older version started afterwards does not
+  start again with no settings; use this version or a later one. Delete
+  the file once no older version is used (the uninstaller does, with its
+  data box ticked).
+- If a window or a shell has an old folder open at that moment, the file
+  cannot take its place yet, and the app says so. Until its next start
+  the old folder stays there, empty: an older version started meanwhile
+  would open with no settings. Close what has the folder open and start
+  this version again before you run an older one. Nothing is lost either
+  way: what an older version writes there is kept beside your data and
+  reported.
+- If both names hold data (the file was removed and an older version run
+  again), neither is changed: the app uses the new one and says where the
+  other is.
+
+Scripts and `enodix-cli` find the data under the old name until the app
+has moved it, and under the new one afterwards.
+
+### If something looks missing after the upgrade
+
+Nothing is deleted by the move, so it is in one of the two places. Do not
+delete either folder before you have looked in it.
+
+1. Read the card **Where your data is** the app shows in a corner at start
+   (it comes back at every start while there is something to say): it
+   names the folder the app uses and the other one.
+2. Close the app. Look in both: `%APPDATA%\dev.enodix.enodix` and
+   `%APPDATA%\dev.enodix.app`, `%LOCALAPPDATA%\dev.enodix.enodix` and
+   `%LOCALAPPDATA%\dev.enodix.app` (on Linux `~/.local/share/dev.enodix.enodix`
+   and `~/.local/share/dev.enodix.app`). The one that is a small text file,
+   not a folder, has been moved: open it to see where to.
+3. If the old name is still a folder with your files in it, copy what you
+   need from it into the new one, while the app is closed. Saved logins
+   left under the old name are in Credential Manager, named
+   `dev.enodix.app:...`.
+4. Start the app again. Once you have what you need, delete the old
+   folder (the uninstaller does, with its data box ticked).

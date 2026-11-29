@@ -296,3 +296,20 @@ async fn the_log_is_utf_8_too() {
     let text = fs::read_to_string(file).unwrap();
     assert!(text.contains("café"), "{text}");
 }
+
+#[test]
+fn the_characters_an_encoding_lacks_are_listed_once_in_order() {
+    assert_eq!(Encoding::Utf8.unencodable("日本 é€"), "");
+    assert_eq!(Encoding::Iso8859_1.unencodable("é€日€本日 abc"), "€日本");
+    // The euro sign is in Windows-1252 only.
+    assert_eq!(Encoding::Windows1252.unencodable("é€日"), "日");
+    assert_eq!(Encoding::Cp437.unencodable("é€ ╔═╗"), "€");
+    // Exactly what `encode` would turn into `?`.
+    let text = "a€é日b";
+    let lacking = Encoding::Iso8859_1.unencodable(text);
+    let sent = Encoding::Iso8859_1.encode(text.as_bytes());
+    assert_eq!(
+        sent.iter().filter(|&&byte| byte == b'?').count(),
+        lacking.chars().count()
+    );
+}

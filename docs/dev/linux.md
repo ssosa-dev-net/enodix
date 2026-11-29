@@ -97,7 +97,7 @@ click on a control something is drawn over, and the script reads the page
 to check what is shown. It starts the example SSH server (with telnet),
 an `ssh-agent` of its own holding the test key, a release server for the
 update check and the app with a temporary data folder and temporary XDG
-folders (`~/.local/share/dev.enodix.app` is never touched), on ports
+folders (the user's own `~/.local/share` is never touched), on ports
 24722-24728. The desktop's openers (`xdg-open` and the others the app
 tries; under WSL first `powershell.exe`, which hands links to Windows'
 browser) are replaced on the app's PATH by scripts that record what they

@@ -6,6 +6,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { webglRenderer } from "./renderer";
   import ForwardsMarker from "./ForwardsMarker.svelte";
+  import MultiSendWaiting from "./MultiSendWaiting.svelte";
   import { terminalInput, type TerminalInput } from "./terminalInput";
   import { unserializedModes } from "./handover";
   import { giveKeys } from "./keys";
@@ -279,6 +280,9 @@
   let backup = $state<LoginBackupOutcome | null>(null);
   /** Whether the failed backup's notice was dismissed. */
   let backupNoticeDismissed = $state(false);
+  /** Why the user's "always" could not be kept on this computer (#89);
+   * null: it was, or no answer was given. */
+  let backupNotKept = $state<string | null>(null);
   /** A paste waiting for the user to confirm it; see `pasteText`. */
   let pasteQuestion = $state<{
     text: string;
@@ -521,6 +525,8 @@
         return "The workspace asks to back up this host at login: nothing is sent until you answer";
       case "declined":
         return "Not backed up at this login: you said not now";
+      case "notKept":
+        return `Backing up on login this once: ${outcome.reason}`;
       case "started":
         return "Backing up on login, on a second channel you do not see";
       case "saved":
@@ -636,6 +642,7 @@
     logFailure = null;
     backup = null;
     backupNoticeDismissed = false;
+    backupNotKept = null;
     markReconnect();
     const requested = currentSize();
     reconnecting.reconnect(requested).then(
@@ -994,6 +1001,9 @@
       // xterm asks with a dialog and then calls window.open, which the
       // window refuses, so the question would only mislead.
       linkHandler: { activate: () => {} },
+      // Alt+click would send arrow keys to the device to move its cursor:
+      // on a router's command line that edits what is being typed (#112).
+      altClickMovesCursor: false,
     });
     xterm = terminal;
     const fit = new FitAddon();
@@ -1139,16 +1149,31 @@
       });
     // Read afresh after each wait (the session may end meanwhile).
     const ended = () => disposed || status.state === "closed";
+    /** Says on the terminal why a paste was not sent (#112): a paste that
+     * goes nowhere without a word looks as if it worked. */
+    const dropped = (why: string) => {
+      if (!disposed)
+        terminal.write(`\r\n\x1b[2mPaste not sent: ${why}\x1b[0m\r\n`);
+    };
+    const closed = "the session is closed (Enter opens it again).";
     const sendPaste = async (text: string) => {
       // A session that ended takes nothing (and asks nothing).
-      if (ended()) return;
+      if (ended()) return dropped(closed);
       const rules = untrack(() => safety);
       // A paste the core cannot plan is not sent (it may need asking).
       const plan = await planPaste(text, rules);
-      if (ended()) return;
+      if (ended()) return dropped(closed);
+      // The device's encoding would turn each of these into `?`, which is
+      // the help key on most network command lines.
+      if (plan.unencodable !== "") {
+        return dropped(
+          `the host's encoding cannot hold ${plan.unencodableShown}; each would be sent as ? (the help key).`,
+        );
+      }
       if (plan.confirm) {
         const send = await ask(plan, rules);
-        if (!send || ended()) return;
+        if (!send) return;
+        if (ended()) return dropped(closed);
       }
       await pasteEach(plan.lines, plan.lineDelayMs, false);
     };
@@ -1167,7 +1192,8 @@
       for (const [index, line] of lines.entries()) {
         if (index > 0 && lineDelayMs > 0) await wait(lineDelayMs);
         // A session that ended (or a terminal gone) takes no more lines.
-        if (ended()) return;
+        if (ended())
+          return dropped(`${closed} Lines from ${index + 1} on were not sent.`);
         // A paste belongs to the group it began in: a member that left
         // gets no more of it.
         if (group && untrack(() => groupSize) === null) return;
@@ -1416,6 +1442,7 @@
           if (state.state === "closed" && pasteQuestion) {
             pasteQuestion.answer(false);
             pasteQuestion = null;
+            dropped("the session closed while it was asked about.");
           }
           // Nor are a snippet's steps run on it.
           if (state.state === "closed" && stepsQuestion) {
@@ -1430,6 +1457,11 @@
         onAlgorithms: (agreed) => (algorithms = agreed),
         onLogFailure: (reason) => (logFailure = reason),
         onBackup: (outcome) => {
+          // Said in a bar of its own; the marker waits for the start.
+          if (outcome.kind === "notKept") {
+            backupNotKept = outcome.reason;
+            return;
+          }
           backup = outcome;
           // Every window refreshes its config views on the shell's
           // config-saved (#78), this one included.
@@ -1638,6 +1670,8 @@
               ? 'disconnected'
               : 'connecting'}">· not receiving</span
           >
+        {:else}
+          <MultiSendWaiting sessionId={session?.id ?? null} />
         {/if}
       </span>
     {/if}
@@ -1859,6 +1893,22 @@
           xterm?.focus();
         }}
       />
+    {/if}
+    {#if backupNotKept}
+      <div class="backup-failed" role="status" data-login-backup-not-kept>
+        <span class="reason"
+          >The backup on login runs this once, but {backupNotKept}.</span
+        >
+        <button
+          data-login-backup-not-kept-dismiss
+          onclick={() => {
+            backupNotKept = null;
+            xterm?.focus();
+          }}
+        >
+          Dismiss
+        </button>
+      </div>
     {/if}
     {#if backup?.kind === "failed" && !backupNoticeDismissed}
       <div class="backup-failed" role="status" data-login-backup-failed>
