@@ -89,6 +89,21 @@
     />
   </header>
 
+  {#if inventory.editError}
+    <!-- The reason a snippet could not be sent or run, or deleted: the
+        Hosts view shows it too, but this view is the one on screen. -->
+    <p class="error" role="alert" data-snippet-error>
+      <span>{inventory.editError}</span>
+      <IconButton
+        icon={X}
+        size="compact"
+        class="dismiss"
+        label="Dismiss"
+        onclick={() => (inventory.editError = null)}
+      />
+    </p>
+  {/if}
+
   {#if !workspace}
     <p class="hint" data-needs-workspace>
       Snippets live in a workspace: open or create one to see them here.
@@ -296,6 +311,20 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .error {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-1-5);
+    margin: var(--space-2) var(--space-3) 0;
+    color: var(--danger);
+    font-size: var(--text-xs);
+    overflow-wrap: anywhere;
+  }
+
+  .error span {
+    flex: 1;
   }
 
   .target strong {

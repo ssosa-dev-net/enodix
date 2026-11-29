@@ -1715,9 +1715,12 @@
     }
     if (expansion.kind === "steps") {
       // Run on this session alone, the device waited for (#23).
-      const refused =
-        (await terminals[tab]?.runSteps(name, answers)) ??
-        "the session is no longer connected";
+      // A run that started gives null: only a missing pane is a refusal
+      // (`??` took the null for one, and every run said it could not start).
+      const terminal = terminals[tab];
+      const refused = terminal
+        ? await terminal.runSteps(name, answers)
+        : "the session is no longer connected";
       if (refused) inventory.editError = `Cannot run ${name}: ${refused}.`;
       return;
     }

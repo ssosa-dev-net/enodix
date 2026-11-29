@@ -18,7 +18,9 @@ use std::time::Duration;
 
 use enodix_core::configs::ConfigStore;
 use enodix_core::credentials::Profiles;
-use enodix_core::job::{HostState, JobOptions, LoginBackup, LoginBackupOutcome, SessionLogin};
+use enodix_core::job::{
+    HostState, JobOptions, LoginBackup, LoginBackupGate, LoginBackupOutcome, SessionLogin,
+};
 use enodix_core::session::{
     AgentApprovals, AgentForwardingDecision, AgentForwardingQuestion, HostSession, HostWay,
     JumpHost, OpenOptions, SessionEvent, SessionEvents, SessionId, SessionManager, SessionState,
@@ -549,14 +551,20 @@ async fn the_backup_on_login_channel_does_not_ask_for_the_agent() {
     let profiles = Profiles::new(&lab.store, &lab.workspace);
     let r1 = HostId::new("r1.yaml");
     let configs = ConfigStore::new(lab.temp.path().join("data").join("configs"));
+    // Approved on this computer, so that it runs without asking (#89).
+    let gate = LoginBackupGate::default();
     let backup = LoginBackup::plan(
         &lab.workspace,
         &profiles,
         &r1,
         SessionLogin::Profile,
         configs,
+        &gate,
     )
     .expect("the backup applies");
+    gate.approvals()
+        .approve_login_backup(backup.key().clone())
+        .unwrap();
     // Opened by its target, which forwards the agent (allowed explicitly).
     let target = profiles.profile_target(&r1).unwrap();
     assert!(target.agent_forwarding);
@@ -576,6 +584,7 @@ async fn the_backup_on_login_channel_does_not_ask_for_the_agent() {
         loop {
             match events.next().await {
                 Some(SessionEvent::Output(bytes)) => events.acknowledge(bytes.len()),
+                Some(SessionEvent::Backup(LoginBackupOutcome::Started)) => {}
                 Some(SessionEvent::Backup(outcome)) => return outcome,
                 other => panic!("expected the backup outcome, got {other:?}"),
             }
