@@ -19,6 +19,10 @@ use tauri_plugin_updater::UpdaterExt;
 use super::support::http::{Reply, TestHttpServer};
 use crate::updater_plugin;
 
+/// The release's platform as these tests name it, on every system (the
+/// plugin would look for its own, `windows-x86_64` and the like).
+const TARGET: &str = "enodix-test";
+
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/fixtures/updater");
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -71,7 +75,7 @@ async fn offered(config: Value, announced: &str, served: &str, signed: &str) -> 
     let release = json!({
         "version": announced,
         "platforms": {
-            "windows-x86_64": {
+            (TARGET): {
                 "url": files.url(&format!("/{served}")),
                 "signature": fixture_text(&format!("{signed}.sig")),
             }
@@ -80,6 +84,7 @@ async fn offered(config: Value, announced: &str, served: &str, signed: &str) -> 
     let server = TestHttpServer::serving(&release.to_string()).await;
     let update = app
         .updater_builder()
+        .target(TARGET)
         .endpoints(vec![server.url("/latest.json").parse().unwrap()])
         .unwrap()
         .build()
@@ -185,7 +190,7 @@ async fn without_the_signed_version_required_the_plugin_would_take_it() {
     let release = json!({
         "version": "0.9.0",
         "platforms": {
-            "windows-x86_64": {
+            (TARGET): {
                 "url": files.url("/old-unversioned.bin"),
                 "signature": fixture_text("old-unversioned.bin.sig"),
             }
@@ -194,6 +199,7 @@ async fn without_the_signed_version_required_the_plugin_would_take_it() {
     let server = TestHttpServer::serving(&release.to_string()).await;
     let update = app
         .updater_builder()
+        .target(TARGET)
         .endpoints(vec![server.url("/latest.json").parse().unwrap()])
         .unwrap()
         .build()
