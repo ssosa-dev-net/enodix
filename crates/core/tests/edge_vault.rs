@@ -1076,7 +1076,10 @@ fn a_vault_is_written_up_to_the_size_it_may_be_read_and_not_beyond() {
     assert!(matches!(error, VaultError::Invalid(_)), "{error:?}");
     let message = error.to_string();
     assert!(
-        message.contains("32 MiB") && message.contains("\"big\""),
+        message.contains("32 MiB")
+            && message.contains("\"big\"")
+            && message.contains("the vault was not made")
+            && message.contains("remove or shorten that secret"),
         "{message}"
     );
     assert!(!over.exists(), "nothing is written");
@@ -1105,6 +1108,7 @@ fn a_vault_growing_over_the_bound_keeps_its_last_file() {
     };
     let (error, before) = refused;
     assert!(error.to_string().contains("was not saved"), "{error}");
+    assert!(error.to_string().contains("remove or shorten"), "{error}");
     assert_eq!(fs::read(data.vault()).unwrap(), before, "the file changed");
     assert!(fs::metadata(data.vault()).unwrap().len() <= MAX_FILE);
     let reopened = Vault::unlock(&data.vault(), MASTER).unwrap();

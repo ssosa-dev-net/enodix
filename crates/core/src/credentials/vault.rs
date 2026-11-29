@@ -622,7 +622,11 @@ impl Vault {
             .map_err(|error| VaultError::Io(format!("cannot encode the file: {error}")))?;
         // Before anything is written: the file on the disk stays as it was.
         if file.len() as u64 > MAX_FILE_BYTES {
-            return Err(VaultError::Invalid(too_large(body, file.len())));
+            return Err(VaultError::Invalid(too_large(
+                body,
+                file.len(),
+                present(&self.path),
+            )));
         }
         write_atomically(&self.path, &file).map_err(|error| VaultError::Io(error.to_string()))?;
         if let Some(record) = &self.record {
@@ -714,27 +718,39 @@ fn store_error(error: VaultError) -> StoreError {
 
 /// Why contents that would seal to `size` bytes are not saved: the bound,
 /// and the largest secret (or how many entries there are).
-fn too_large(body: &Body, size: usize) -> String {
+fn too_large(body: &Body, size: usize, exists: bool) -> String {
     let mib = |bytes: f64| bytes / (1024.0 * 1024.0);
     let largest = body
         .secrets
         .iter()
         .map(|((scope, _), (name, value))| (value.expose().len(), scope, name))
         .max_by_key(|(len, _, _)| *len);
-    let what = match largest {
-        Some((len, scope, name)) if len >= 64 * 1024 => format!(
-            "its largest secret, {name:?} of workspace {scope}, is {:.1} MiB",
-            mib(len as f64)
+    let (what, remedy) = match largest {
+        Some((len, scope, name)) if len >= 64 * 1024 => (
+            format!(
+                "its largest secret, {name:?} of workspace {scope}, is {:.1} MiB",
+                mib(len as f64)
+            ),
+            "remove or shorten that secret, or another large one",
         ),
-        _ => format!(
-            "it holds {} profiles and {} secrets",
-            body.profiles.len(),
-            body.secrets.len()
+        _ => (
+            format!(
+                "it holds {} profiles and {} secrets",
+                body.profiles.len(),
+                body.secrets.len()
+            ),
+            "remove profiles or secrets you no longer use",
         ),
     };
+    // Turning the vault on, there is no vault yet to leave as it was.
+    let kept = if exists {
+        "this change was not saved, and the vault is as it was"
+    } else {
+        "the vault was not made, and nothing was moved"
+    };
     format!(
-        "the vault would be {:.1} MiB, more than the {} MiB a vault may be ({what}); this change \
-         was not saved, and the vault is as it was",
+        "the vault would be {:.1} MiB, more than the {} MiB a vault may be ({what}); {kept}: \
+         {remedy}, then try again",
         mib(size as f64),
         MAX_FILE_BYTES / (1024 * 1024)
     )
