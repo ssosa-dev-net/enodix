@@ -582,7 +582,7 @@ fn lock_file(file: &Path) -> PathBuf {
 
 /// Writes `text` to a temporary file beside `file`, then puts it in place,
 /// so that a crash never leaves half a file. Creates the folder if needed.
-fn write_atomically(file: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn write_atomically(file: &Path, text: &str) -> io::Result<()> {
     if let Some(folder) = file.parent() {
         fs::create_dir_all(folder)?;
     }

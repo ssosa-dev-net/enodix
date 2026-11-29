@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use enodix_core::app_state::{resolved_path, AppState, KnownWorkspace};
+use enodix_core::approvals::Approvals;
 use enodix_core::configs::{BackedUpHost, ConfigStore, ConfigVersion};
 use enodix_core::credentials::{
     prepare_workspace, vault_file, ActiveStore, AgentEndpoint, AgentServer, HostLogin,
@@ -29,7 +30,8 @@ use enodix_core::import::ImportReport;
 use enodix_core::job::results::{OutputRef, RunList, RunStore, SearchHit, StoredRun};
 use enodix_core::job::{
     self, JobEvent, JobOptions, JobPlan, JobStep, JobTarget, KeptPlan, KeptPlans, LiveJob,
-    LiveJobs, LoginBackup, LoginBackupOutcome, NewLiveJob, PlanId, RunningJobs,
+    LiveJobs, LoginBackup, LoginBackupDecision, LoginBackupGate, LoginBackupOutcome, NewLiveJob,
+    PlanId, RunningJobs,
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::layout::{
@@ -189,6 +191,9 @@ struct CredentialAgent(#[allow(dead_code)] Option<AgentServer>);
 /// Where app-level state lives, the open workspace, and where credential
 /// profiles are kept.
 struct Shell {
+    /// What the user approved on this computer of what a workspace sends
+    /// out of sight (#89): platform definitions, backups on login.
+    approvals: Approvals,
     data_folder: PathBuf,
     /// Held while `state.yaml` is read, changed and written back.
     app_state: Mutex<()>,
@@ -1686,8 +1691,10 @@ fn runs_cleaned(cleaned: State<'_, RunsCleaned>) -> Option<enodix_core::job::res
         .filter(|done| done.runs > 0 || !done.failed.is_empty())
 }
 
-/// Where config backups are kept: per user, outside every workspace.
-struct Configs(ConfigStore);
+/// Where config backups are kept: per user, outside every workspace; and
+/// where backups on login read the user's approvals and wait for the
+/// answers to their questions (#89).
+struct Configs(ConfigStore, LoginBackupGate);
 
 /// Where the data was found at start, what moved and what to tell the user
 /// (#128); holds the running copy's lock on the data folders.
@@ -1734,6 +1741,7 @@ fn keep_plan(
         let workspace = guard.as_ref().ok_or("no workspace is open")?;
         let mut plan = plan(workspace, &Profiles::new(&*shell.credentials, workspace))?;
         plan.check_host_keys(&manager.known_hosts());
+        plan.check_platforms(&shell.approvals);
         KeptPlan {
             workspace: workspace.id().map(str::to_string),
             plan,
@@ -1963,6 +1971,7 @@ async fn job_start(
         parallel: parallel.unwrap_or(planned.plan.default_parallel),
         configs: Some(configs.0.clone()),
         script,
+        approvals: shell.approvals.clone(),
         ..JobOptions::default()
     };
     // A start that would be refused keeps no run.
@@ -2531,10 +2540,15 @@ fn host_options(
     let workspace = profiles.workspace();
     let host = session.origin.host();
     let when_connected = match session.target.transport() {
-        Transport::Ssh => {
-            LoginBackup::plan(workspace, profiles, host, session.login, configs.0.clone())
-                .map(|backup| Arc::new(backup) as Arc<dyn WhenConnected>)
-        }
+        Transport::Ssh => LoginBackup::plan(
+            workspace,
+            profiles,
+            host,
+            session.login,
+            configs.0.clone(),
+            &configs.1,
+        )
+        .map(|backup| Arc::new(backup) as Arc<dyn WhenConnected>),
         Transport::Telnet | Transport::Serial | Transport::Local => None,
     };
     // The host's port forwards (#21), over its SSH connection.
@@ -2709,7 +2723,15 @@ impl Consumer for Channels {
             SessionEvent::Algorithms(algorithms) => self.algorithms.send(algorithms),
             SessionEvent::LogFailed(failure) => self.log_failure.send(failure.to_string()),
             SessionEvent::Backup(outcome) => {
-                let _ = self.app.emit(CONFIG_SAVED_EVENT, ());
+                // Only an end can have kept a version.
+                if !matches!(
+                    outcome,
+                    LoginBackupOutcome::Asking { .. }
+                        | LoginBackupOutcome::Declined
+                        | LoginBackupOutcome::Started
+                ) {
+                    let _ = self.app.emit(CONFIG_SAVED_EVENT, ());
+                }
                 self.backup.send(outcome)
             }
             // Read back with `session_forwards` / `forwards_list`.
@@ -3212,6 +3234,33 @@ fn session_decide_agent_forwarding(
 ) -> Result<(), String> {
     manager
         .decide_agent_forwarding(SessionId(id), decision)
+        .map_err(|error| error.to_string())
+}
+
+/// Answers whether the backup on login of session `id` runs, as it asked
+/// (#89; the approvals and their keying live in the core).
+#[tauri::command]
+fn session_decide_login_backup(
+    configs: State<'_, Configs>,
+    id: u64,
+    decision: LoginBackupDecision,
+) -> Result<(), String> {
+    configs
+        .1
+        .decide(SessionId(id), decision)
+        .map_err(|error| error.to_string())
+}
+
+/// Approves on this computer the open workspace's platform definition
+/// called `name`, as the user was shown it: refused if its digest is no
+/// longer `digest` (it changed since), or it is built in as shipped (#89).
+#[tauri::command]
+fn platform_approve(shell: State<'_, Shell>, name: String, digest: String) -> Result<(), String> {
+    let guard = shell.workspace();
+    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    shell
+        .approvals
+        .approve_shown(workspace, &name, &digest)
         .map_err(|error| error.to_string())
 }
 
@@ -3943,7 +3992,13 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(RunsCleaned(Mutex::new(runs.clean_secret_answers_once())));
             app.manage(Runs(runs));
             // Config backups likewise.
-            app.manage(Configs(ConfigStore::new(folders.configs.clone())));
+            // What the user approved of what a workspace sends out of
+            // sight (#89): per user, never in a workspace.
+            let approvals = Approvals::in_data_folder(&data_folder);
+            app.manage(Configs(
+                ConfigStore::new(folders.configs.clone()),
+                LoginBackupGate::new(approvals.clone()),
+            ));
             // Holds the running copy's lock on the data folders for the
             // app's life.
             app.manage(DataMove(settled));
@@ -3983,6 +4038,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 updater_plugin,
             });
             app.manage(Shell {
+                approvals,
                 data_folder,
                 app_state: Mutex::new(()),
                 logs: LogFolder::new(log_folder),
@@ -4164,6 +4220,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_answer,
             session_decide_host_key,
             session_decide_agent_forwarding,
+            session_decide_login_backup,
+            platform_approve,
             session_acknowledge,
             session_resize,
             session_close,

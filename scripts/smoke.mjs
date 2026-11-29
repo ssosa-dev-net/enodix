@@ -8446,9 +8446,32 @@ async function jobs({
     await until("jobs-b1's prompt in a terminal", async () =>
       (await screen()).includes("lab-r1#"),
     );
-    await until(
-      "the backup on login",
-      async () => (await backupMarker()) !== null,
+    // The setting is the workspace's (#89): the first backup on login of
+    // the host asks, naming what it sends, and sends nothing until then.
+    const question = `${SHOWN_SESSION} [data-login-backup-question]`;
+    await until("the backup on login's question", () => exists(question));
+    if ((await backupMarker())?.kind !== "asking") {
+      fail(`the header while the backup asks: ${json(await backupMarker())}`);
+    }
+    const asked = await evaluate(
+      `[...document.querySelectorAll(${json(`${question} [data-login-backup-command]`)})].map((c) => c.textContent)`,
+    );
+    if (!asked.includes("show running-config")) {
+      fail(`the question names ${json(asked)}`);
+    }
+    await screenshot("backup-on-login-question");
+    await clickOn(`${question} [data-login-backup-decision=always]`);
+    await until("the question answered", async () => !(await exists(question)));
+    if (
+      !readFileSync(join(appData, "approvals.json"), "utf8").includes("jobs-b1")
+    ) {
+      fail("the answer was not kept in the data folder");
+    }
+    step(
+      "the first backup on login asked, naming its commands, and the answer was kept on this computer",
+    );
+    await until("the backup on login", async () =>
+      ["saved", "unchanged", "failed"].includes((await backupMarker())?.kind),
     );
     const unchanged = await backupMarker();
     if (unchanged.kind !== "unchanged" || unchanged.version !== third.version) {
@@ -10104,6 +10127,40 @@ async function fileJob({ evaluate, fillForm, screenshot, step }) {
     await screenshot("file-job-preflight");
     step(
       "Send file… on a folder plans the file's name and size, each host's platform file folder, skips the telnet host, asks for production once and starts at 3 hosts at once",
+    );
+
+    // The file folders come from the workspace's own definitions, not
+    // approved on this computer: pre-flight lists each, warns on its host,
+    // and Start stays unavailable even with production confirmed (#89).
+    await clickOn(`${JOB_TAB} [name=job-confirm-production]`);
+    const blocked = await evaluate(`(() => {
+      const d = document.querySelector(${json(JOB_TAB)});
+      return {
+        listed: [...d.querySelectorAll("[data-job-unapproved-platform]")].map((b) => b.dataset.jobUnapprovedPlatform),
+        warned: [...d.querySelectorAll("[data-job-host]")].filter((r) => r.querySelector("[data-job-platform-warning]")).map((r) => r.dataset.jobHost),
+        confirmed: d.querySelector("[name=job-confirm-production]").checked,
+        startDisabled: d.querySelector("[data-job=start]").disabled,
+      };
+    })()`);
+    if (
+      json(blocked.listed) !== json(["smoke-stage-prod", "smoke-stage"]) ||
+      json(blocked.warned) !== json([prod, r1]) ||
+      !blocked.confirmed ||
+      !blocked.startDisabled
+    )
+      fail(
+        `pre-flight must stop the job until its definitions are approved: ${json(blocked)}`,
+      );
+    await screenshot("file-job-unapproved");
+    for (const name of blocked.listed) {
+      const box = `${JOB_TAB} [data-job-unapproved-platform=${json(name)}]`;
+      await clickOn(`${box} [data-platform-approve]`);
+      await until(`${name} approved`, async () => !(await exists(box)));
+    }
+    if (await exists(`${JOB_TAB} [data-job-platform-warning]`))
+      fail("a host still carries the definition's warning once approved");
+    step(
+      "the workspace's definitions whose file folders the job sends to stop it in pre-flight (Start unavailable, each host warned); approving each on this computer clears them",
     );
 
     await confirmAndStart();
