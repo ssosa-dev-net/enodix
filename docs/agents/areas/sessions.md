@@ -6,7 +6,13 @@ The core's session manager and its transports (`crates/core/src/session/`), SSH 
   bytes out, resize, close, state changes). Each transport (`ssh.rs`,
   `telnet.rs`, `serial.rs`) is a function that drives a `Link` and returns a
   `CloseReason`. `tcp.rs` has `tcp::connect` (resolve, per-address timeout
-  share, failure kinds), shared by SSH and telnet.
+  share, failure kinds, Nagle off with `set_nodelay(true)`, #110), shared by
+  SSH (a direct connection, the first leg of a jump chain, file
+  connections) and telnet; later legs are SSH channels, with no socket of
+  their own. russh's `client::Config::nodelay` is not used: it applies only
+  in `client::connect`, which opens its own socket, and the app passes its
+  socket to `client::connect_stream`. Test (in-crate, the socket read back):
+  `tcp.rs` `a_connection_sends_small_writes_at_once`.
 - `src/session/output.rs` — the output pipeline: `SessionEvents::next` batches
   output (idle flush, else 10 ms / 64 KiB), and flow control (`Flow`) counts
   unacknowledged bytes. Consumers **must** acknowledge output
@@ -298,6 +304,43 @@ authorities, `validate` now, no critical options (OpenSSH: "unsupported
 legacy_crypto })` with `legacy_crypto_would_help()` /
   `unsupported_even_with_legacy_crypto()` (simulates negotiation);
   `CloseReason::negotiation_failure()` also unwraps a jump host's.
+- russh 0.65.1 → 0.65.4 (#98; still `=`-pinned, `ring`, `des`/`dsa`/`rsa`).
+  What changed for the client, and what it does to the app:
+  - The key exchange refuses a host key, or a signature, of another
+    algorithm than the one negotiated (GHSA-66vf-xq4p-pg7q): a key of
+    another type, or `ssh-rsa` (SHA-1) where `rsa-sha2-*` was agreed. With
+    legacy crypto on, `ssh-rsa` is in `LEGACY_HOST_KEYS`, so old devices
+    that sign with it still connect; with it off, such a signature is now
+    refused (0.65.1 took it). Host certificates are unaffected (the check
+    is on the certificate's key; `host_certificates.rs` passes). Test:
+    `tests/hostile_key_exchange.rs`, a hand-written server answering the
+    exchange (curve25519-sha256): both downgrades refused (no `NEWKEYS`),
+    two controls accepted; against 0.65.1 the two refusals fail.
+  - A `USERAUTH_FAILURE` that answers no request, and a
+    `CHANNEL_OPEN_CONFIRMATION` / `CHANNEL_OPEN_FAILURE` for a channel
+    not being opened, end the connection (`Inconsistent`) instead of
+    queuing or being taken (GHSA-ppq4-8rhp-9xrq, GHSA-7qgr-cjxw-6vjf).
+    Keyboard-interactive (#214) answers each request once, so it is not
+    hit; SFTP, SCP and forwards open channels the usual way. Not tested
+    here: both arrive encrypted, after the key exchange, which a
+    hand-written server would have to implement whole; russh's own tests
+    (`unsolicited_userauth_failure_is_rejected`, the channel-open ones)
+    cover them.
+  - `CHANNEL_CLOSE` from the peer is answered and the channel dropped at
+    once (`close_from_peer`); a global request that wants no reply gets
+    none; a certificate whose signing key is itself a certificate is
+    refused; the `hostkeys-prove` reply's RSA signatures must be of an
+    allowed algorithm (the app does not ask for host-key rotation).
+  - Unchanged: negotiation and its lists (`negotiation.rs` identical),
+    group exchange (the sizes #83 relies on), keepalives (#179), the
+    channel buffer and why keepalives stop while output is paused, agent
+    authentication, the legacy features.
+  - Server-side only (the tests' server): the login banner goes after the
+    first `USERAUTH_REQUEST`; pending data of a channel the peer closed is
+    dropped.
+  - `ssh-key` is still a release candidate (0.7.0-rc.12, russh's choice);
+    `rsa` 0.10.0 and `pkcs1` 0.8.0 are final, and `cargo deny` no longer
+    ignores RUSTSEC-2023-0071.
   Negotiated algorithms come from the `kex_done` handler callback and are
   sent once as `SessionEvent::Algorithms(Vec<NegotiatedAlgorithms>)` (jump
   hosts first) just before `Connected`; `.legacy` lists the outdated ones.
@@ -619,7 +662,7 @@ SessionLogin, note }` (through `profile_target` / `prompted_target` /
   (`SessionError::BreakUnsupported` for SSH). Telnet (#24): `Command::Break`
   sends `IAC BRK` (RFC 854) through the same writer queue, after the input
   before it; a terminal server turns it into a break on its console line.
-  SSH cannot yet: `russh` 0.65.1 has no `break` request (RFC 4335) and no raw
+  SSH cannot yet: `russh` 0.65.4 (as 0.65.1) has no `break` request (RFC 4335) and no raw
   channel request, so it needs a deliberate `russh` bump or a patch (known
   limit). Tests: `tests/telnet_session.rs` (`breaks` counter in
   `support/telnet.rs`), `an_ssh_session_cannot_send_a_break`;
@@ -1065,7 +1108,7 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
 
   A paused SSH session (not done, pinned by
   `a_link_that_goes_silent_while_output_is_paused_is_noticed_once_reading_resumes`).
-  Why keepalives stop, in russh 0.65.1: the connection's loop
+  Why keepalives stop, in russh 0.65.1 and still in 0.65.4: the connection's loop
   (`client::Session::run`) decodes a `CHANNEL_DATA` packet and, inside the
   same `select!` arm, `chan.send(ChannelMsg::Data).await`s on the
   channel's bounded queue (`channel_buffer_size`, 100 messages,

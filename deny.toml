@@ -19,11 +19,6 @@ yanked = "deny"
 # workspace depends on directly (cargo-deny's default).
 unsound = "all"
 ignore = [
-  # rsa: the Marvin timing side channel. No fixed release of the rsa crate
-  # exists; every Rust SSH stack has it (russh and ssh-key use rsa). It is
-  # only reached when signing with an RSA private key; Ed25519 and ECDSA keys
-  # do not use it. Drop this once russh moves to a fixed rsa.
-  { id = "RUSTSEC-2023-0071", reason = "no fixed rsa release; only RSA client keys reach it; Ed25519 keys avoid it" },
   # chrono marked unmaintained: no safe upgrade or drop-in replacement yet,
   # and russh-sftp and russh-util need it too. Not a vulnerability.
   { id = "RUSTSEC-2026-0543", reason = "unmaintained notice, no replacement; used by russh as well" },

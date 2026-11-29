@@ -22,7 +22,8 @@ use enodix_core::enrich::{self, EnrichPreview, EnrichReport};
 use enodix_core::highlight::{HighlightRule, Highlighter, ListedRule, Span};
 use enodix_core::history::{self, LeftHistory};
 use enodix_core::import::csv::{
-    suggest_mapping, ColumnTarget, CsvImport, CsvTable, ImportPreview, Separator,
+    suggest_mapping, ColumnTarget, CsvImport, CsvTable, ExistingProfile, ImportPreview,
+    ProfileChoice, Separator,
 };
 use enodix_core::import::nornir::{NornirImport, NornirInventory, NornirPreview};
 use enodix_core::import::ssh_config::{SshConfig, SshConfigImport, SshConfigPreview};
@@ -35,7 +36,8 @@ use enodix_core::job::{
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::layout::{
-    InputOrigin, LayoutError, PaneId, Split, TabId, View, WindowId, WindowView, Windows,
+    InputOrigin, LayoutError, LayoutStore, Offered, PaneId, Released, RestoredTab, SavedTab, Split,
+    TabId, View, WindowId, WindowView, Windows,
 };
 use enodix_core::logging::{LogFolder, SessionLog};
 use enodix_core::paste::{
@@ -195,6 +197,8 @@ struct Shell {
     /// out of sight (#89): platform definitions, backups on login.
     approvals: Approvals,
     data_folder: PathBuf,
+    /// The layouts kept for the next start and the ones saved by name (#104).
+    layouts: LayoutStore,
     /// Held while `state.yaml` is read, changed and written back.
     app_state: Mutex<()>,
     /// Where session logs go: per user, outside every workspace.
@@ -1496,12 +1500,14 @@ fn csv_import(
     file: &CsvFile,
     mapping: Vec<ColumnTarget>,
     target: String,
+    split_port: bool,
+    profiles: Vec<ProfileChoice>,
 ) -> Result<CsvImport, String> {
     let table = file.lock().clone().ok_or("no CSV file has been read")?;
     Ok(CsvImport {
-        table,
-        mapping,
-        target,
+        split_port,
+        profiles,
+        ..CsvImport::new(table, mapping, target)
     })
 }
 
@@ -1512,9 +1518,34 @@ fn csv_import_preview(
     file: State<'_, CsvFile>,
     mapping: Vec<ColumnTarget>,
     target: String,
+    split_port: bool,
+    profiles: Vec<ProfileChoice>,
 ) -> Result<ImportPreview, String> {
-    let import = csv_import(&file, mapping, target)?;
-    read(&shell, |workspace| import.preview(workspace))?.map_err(|error| error.to_string())
+    let mut import = csv_import(&file, mapping, target, split_port, profiles)?;
+    read(&shell, |workspace| {
+        import.existing_profiles = existing_profiles(&shell, workspace);
+        import.preview(workspace)
+    })?
+    .map_err(|error| error.to_string())
+}
+
+/// The profiles of the open workspace's store, as names and usernames: what
+/// the CSV import checks a chosen profile name against. A store that cannot
+/// be listed (a locked vault) gives none, and the import goes on without the
+/// check.
+fn existing_profiles(shell: &Shell, workspace: &Workspace) -> Vec<ExistingProfile> {
+    Profiles::new(&*shell.credentials, workspace)
+        .list()
+        .map(|profiles| {
+            profiles
+                .into_iter()
+                .map(|profile| ExistingProfile {
+                    name: profile.name,
+                    username: profile.username,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Imports the CSV file read last. Existing hosts are only written if
@@ -1525,11 +1556,14 @@ fn csv_import_run(
     file: State<'_, CsvFile>,
     mapping: Vec<ColumnTarget>,
     target: String,
+    split_port: bool,
+    profiles: Vec<ProfileChoice>,
     replace: Vec<HostId>,
 ) -> Result<Edited<ImportReport>, String> {
-    let import = csv_import(&file, mapping, target)?;
+    let mut import = csv_import(&file, mapping, target, split_port, profiles)?;
     let mut guard = shell.workspace();
     let workspace = guard.as_mut().ok_or("no workspace is open")?;
+    import.existing_profiles = existing_profiles(&shell, workspace);
     let report = import
         .run(workspace, &replace)
         .map_err(|error| error.to_string())?;
@@ -2343,6 +2377,11 @@ async fn session_open(
     preferred: State<'_, UserPreferences>,
 ) -> Result<Opened, String> {
     let window = calling_window(&window)?;
+    // A tab a restored layout made opens no session until the core has
+    // released it: nothing the window sends gets round the rule (#104).
+    tabs.lock()
+        .check_open(window, tab)
+        .map_err(|error| error.to_string())?;
     let (made, options, record) = match target {
         ConnectTarget::Quick {
             host,
@@ -2998,7 +3037,12 @@ impl Tabs {
     rename_all_fields = "camelCase"
 )]
 enum LayoutEdit {
-    OpenTab,
+    /// A new session tab; `saved` says what it connects to, for a layout
+    /// kept for later (#104).
+    OpenTab {
+        #[serde(default)]
+        saved: Option<SavedTab>,
+    },
     /// Shows a view: its tab if open, else a new one (#68).
     OpenView {
         view: String,
@@ -3052,6 +3096,12 @@ enum LayoutEdit {
         pane: PaneId,
         direction: Split,
         ratio: Option<f64>,
+    },
+    /// What the tab connects to, for a layout kept for later (#104); none
+    /// for a session a layout cannot keep (a quick connection).
+    DescribeTab {
+        tab: TabId,
+        saved: Option<SavedTab>,
     },
     /// `confirmed`: the user answered the join question (#123); a
     /// production session joins only then.
@@ -3107,6 +3157,187 @@ fn layout_reset(
     Ok(view)
 }
 
+/// A layout kept for later, opened again (#104): the new layout and the tabs
+/// that wait, closed, to be connected.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RestoredLayout {
+    layout: WindowView,
+    tabs: Vec<RestoredTab>,
+    /// What may connect at once: none, unless the user chose that, and
+    /// then never a production host (the core decides, as it does for
+    /// `layout_connect_restored`).
+    released: Vec<TabId>,
+    /// Tabs left out, their host no longer in the workspace.
+    dropped: usize,
+}
+
+/// Which layout to open.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum LayoutSource {
+    /// The one offered at the start.
+    Last,
+    /// One saved by name.
+    Named { name: String },
+}
+
+/// What the last run of the open workspace left, to offer (#104).
+#[tauri::command]
+fn layout_offer(shell: State<'_, Shell>) -> Option<Offered> {
+    let key = shell.workspace().as_ref()?.credential_scope();
+    shell.layouts.offer(&key)
+}
+
+/// Declines the offered layout.
+#[tauri::command]
+fn layout_dismiss_offer(shell: State<'_, Shell>) {
+    let key = shell.workspace().as_ref().map(|w| w.credential_scope());
+    if let Some(key) = key {
+        shell.layouts.take_offer(&key);
+    }
+}
+
+/// The names of the layouts saved for the open workspace.
+#[tauri::command]
+fn layout_names(shell: State<'_, Shell>) -> Vec<String> {
+    let key = shell.workspace().as_ref().map(|w| w.credential_scope());
+    key.map(|key| shell.layouts.names(&key)).unwrap_or_default()
+}
+
+/// Saves the main window layout under `name`.
+#[tauri::command]
+fn layout_save_named(
+    shell: State<'_, Shell>,
+    tabs: State<'_, Tabs>,
+    name: String,
+) -> Result<(), String> {
+    let key = shell.workspace().as_ref().map(|w| w.credential_scope());
+    let key = key.ok_or("open a workspace first: a layout names its hosts")?;
+    let layout = tabs
+        .lock()
+        .layout(WindowId::MAIN)
+        .cloned()
+        .ok_or("the main window has no layout")?;
+    shell
+        .layouts
+        .save_named(&key, &name, &layout)
+        .map_err(|error| error.to_string())
+}
+
+/// Forgets the layout saved as `name`.
+#[tauri::command]
+fn layout_delete_named(shell: State<'_, Shell>, name: String) -> Result<(), String> {
+    let key = shell.workspace().as_ref().map(|w| w.credential_scope());
+    let key = key.ok_or("open a workspace first")?;
+    shell
+        .layouts
+        .delete_named(&key, &name)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// Replaces the main window layout with a kept one. Nothing connects here:
+/// the tabs come back closed (see `enodix_core::layout::Restored`).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn layout_restore(
+    app: AppHandle,
+    window: WebviewWindow,
+    shell: State<'_, Shell>,
+    tabs: State<'_, Tabs>,
+    files: State<'_, files::FileTabs>,
+    records: State<'_, SessionRecords>,
+    preferred: State<'_, UserPreferences>,
+    source: LayoutSource,
+) -> Result<RestoredLayout, String> {
+    if calling_window(&window)? != WindowId::MAIN {
+        return Err("a layout opens in the main window".into());
+    }
+    let reconnect_preferred = preferred.lock().reconnect_restored_tabs;
+    // The workspace is not held while the windows are locked below.
+    let held = shell.workspace().as_ref().map(|w| {
+        (
+            w.credential_scope(),
+            w.host_paste_safety().into_keys().collect::<BTreeSet<_>>(),
+            w.production_hosts(),
+        )
+    });
+    let (key, known, production) =
+        held.ok_or("open a workspace first: a layout names its hosts")?;
+    let saved = match source {
+        LayoutSource::Last => shell
+            .layouts
+            .take_offer(&key)
+            .ok_or("there is no layout to bring back")?,
+        LayoutSource::Named { name } => shell
+            .layouts
+            .named(&key, &name)
+            .ok_or_else(|| format!("there is no layout named {name}"))?,
+    };
+    // Files tabs of the layout replaced close their connections.
+    {
+        let _runtime = tauri::async_runtime::handle().inner().enter();
+        files.browsers.close_all();
+    }
+    let (restored, released, layout) = {
+        let mut windows = tabs.lock();
+        let restored = windows
+            .restore(WindowId::MAIN, &saved, &|host| {
+                known.contains(host).then(|| production.contains(host))
+            })
+            .map_err(|error| error.to_string())?;
+        // Only what the user chose connects by itself, and the core leaves
+        // production hosts out of it as it does for every release.
+        let released = if reconnect_preferred {
+            let every: Vec<TabId> = restored.tabs.iter().map(|tab| tab.tab).collect();
+            windows
+                .release_restored(WindowId::MAIN, &every, None, &|host| {
+                    production.contains(host)
+                })
+                .map_err(|error| error.to_string())?
+                .released
+        } else {
+            Vec::new()
+        };
+        (restored, released, window_view(&windows, WindowId::MAIN)?)
+    };
+    group::tell_windows(&app, &tabs, &records);
+    Ok(RestoredLayout {
+        layout,
+        released,
+        dropped: restored.dropped,
+        tabs: restored.tabs,
+    })
+}
+
+/// Lets restored tabs connect (#104). The core decides, from the workspace
+/// as it is now (a host marked production since, one that inherits it, one
+/// reached through a production jump host): a production tab is released
+/// only when `tabs` is that one tab and `named` is it, the press of its own
+/// button. The others are counted in `leftProduction` and stay closed,
+/// whatever this window sent; a session cannot open in a tab that was not
+/// released (`session_open` asks the core again).
+#[tauri::command]
+fn layout_connect_restored(
+    window: WebviewWindow,
+    shell: State<'_, Shell>,
+    tabs: State<'_, Tabs>,
+    restored: Vec<TabId>,
+    named: Option<TabId>,
+) -> Result<Released, String> {
+    let window = calling_window(&window)?;
+    // The workspace first, then the windows (as everywhere else).
+    let workspace = shell.workspace();
+    let production = workspace
+        .as_ref()
+        .map(Workspace::production_hosts)
+        .unwrap_or_default();
+    tabs.lock()
+        .release_restored(window, &restored, named, &|host| production.contains(host))
+        .map_err(|error| error.to_string())
+}
+
 /// Edits the calling window's layout, or the app's multi-send group, from
 /// any window (#87). A session window's edit may change the session it is
 /// named by: every window is told (#85); so is a change to the group. A
@@ -3122,18 +3353,33 @@ fn layout_edit(
     edit: LayoutEdit,
 ) -> Result<LayoutChanged, String> {
     let window = calling_window(&window)?;
-    let changed = {
+    let (changed, kept) = {
         // The workspace first, then the windows (as everywhere else).
         let workspace = shell.workspace();
         let safety = |session| records.paste_safety(session, workspace.as_ref());
         let mut windows = tabs.lock();
         let created = apply_layout_edit(&mut windows, window, edit, safety)
             .map_err(|error| error.to_string())?;
-        LayoutChanged {
-            layout: window_view(&windows, window)?,
-            created,
-        }
+        let kept = (window == WindowId::MAIN)
+            .then(|| {
+                let key = workspace.as_ref()?.credential_scope();
+                Some((key, windows.layout(window)?.clone()))
+            })
+            .flatten();
+        (
+            LayoutChanged {
+                layout: window_view(&windows, window)?,
+                created,
+            },
+            kept,
+        )
     };
+    // What the window looks like is kept for the next start (#104).
+    if let Some((key, layout)) = kept {
+        if let Err(error) = shell.layouts.remember(&key, &layout) {
+            eprintln!("the window layout could not be kept: {error}");
+        }
+    }
     if window != WindowId::MAIN {
         session_windows::announce(&app, &tabs, &records);
     }
@@ -3177,7 +3423,11 @@ fn apply_layout_edit(
         .layout_mut(window)
         .ok_or(LayoutError::NoSuchWindow(window))?;
     Ok(match edit {
-        LayoutEdit::OpenTab => Some(layout.open_tab().0),
+        LayoutEdit::OpenTab { saved } => {
+            let tab = layout.open_tab();
+            layout.describe_tab(tab, saved)?;
+            Some(tab.0)
+        }
         LayoutEdit::OpenView { view, subject } => {
             Some(layout.open_view(View::new(view, subject))?.0)
         }
@@ -3209,6 +3459,7 @@ fn apply_layout_edit(
             direction,
             ratio,
         } => layout.set_divider(pane, direction, ratio).map(|_| None)?,
+        LayoutEdit::DescribeTab { tab, saved } => layout.describe_tab(tab, saved).map(|()| None)?,
         LayoutEdit::JoinGroup { .. }
         | LayoutEdit::JoinPane { .. }
         | LayoutEdit::LeaveGroup { .. }
@@ -4137,6 +4388,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             });
             app.manage(Shell {
                 approvals,
+                layouts: LayoutStore::new(data_folder.clone()),
                 data_folder,
                 app_state: Mutex::new(()),
                 logs: LogFolder::new(log_folder),
@@ -4345,6 +4597,13 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             web_link_open,
             layout_reset,
             layout_edit,
+            layout_offer,
+            layout_dismiss_offer,
+            layout_names,
+            layout_save_named,
+            layout_delete_named,
+            layout_restore,
+            layout_connect_restored,
             preferences_get,
             reserved_keys,
             preferences_save,

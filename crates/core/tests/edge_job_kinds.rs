@@ -135,6 +135,8 @@ async fn a_backup_cut_while_the_configuration_is_shown_keeps_nothing() {
                 if text.contains("interface Ethernet3\n") && !cut {
                     cut = true;
                     if closing {
+                        // Issued here, not in a thread that may start late (#221).
+                        ending.end_all(APP_CLOSED, Duration::ZERO);
                         let ending = ending.clone();
                         std::thread::spawn(move || ending.end_all(APP_CLOSED, APP_CLOSE_WAIT));
                     } else {
@@ -455,6 +457,12 @@ async fn closing_the_app_while_a_file_is_sent_ends_it_and_says_what_was_left() {
             followed.record(event).unwrap();
             if let JobEvent::Progress { done, .. } = event {
                 if *done > 0 && closing.is_none() {
+                    // The close is issued (every job told to cancel, with
+                    // no wait) before the device goes on, here and not in
+                    // a thread that may start late: on a loaded machine
+                    // the rest of the file went through first and there
+                    // was nothing left to cancel (#221).
+                    ending.end_all(APP_CLOSED, Duration::ZERO);
                     let ending = ending.clone();
                     closing = Some(std::thread::spawn(move || {
                         ending.end_all(APP_CLOSED, APP_CLOSE_WAIT)
@@ -534,6 +542,8 @@ async fn cancelling_a_file_sent_to_a_device_that_stopped_answering_ends_it_at_on
                 if *done > 0 && cancelled_at.is_none() {
                     cancelled_at = Some(std::time::Instant::now());
                     if closing {
+                        // Issued here, not in a thread that may start late (#221).
+                        ending.end_all(APP_CLOSED, Duration::ZERO);
                         let ending = ending.clone();
                         closing_thread = Some(std::thread::spawn(move || {
                             ending.end_all(APP_CLOSED, APP_CLOSE_WAIT)
