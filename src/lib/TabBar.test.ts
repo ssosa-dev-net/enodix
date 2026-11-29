@@ -83,10 +83,14 @@ describe("renaming a tab", () => {
       1: info("127.0.0.1"),
       2: info("x"),
     });
-    tabEl(1)
-      .querySelector("[data-tab-name]")!
-      .dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    // The tab itself is the target: a press on it captures the pointer.
+    tabEl(1).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
     expect(calls.startRename).toHaveBeenCalledWith(1);
+    // Not a double click on its close button.
+    tabEl(1)
+      .querySelector("[data-tab-close]")!
+      .dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    expect(calls.startRename).toHaveBeenCalledTimes(1);
   });
 
   test("the field is where the name was; Enter keeps what was typed", () => {
@@ -149,9 +153,7 @@ describe("renaming a tab", () => {
     const { calls } = show(pane([1]), {
       1: info("Preferences", { view: "preferences" }),
     });
-    tabEl(1)
-      .querySelector("[data-tab-name]")!
-      .dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    tabEl(1).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
     expect(calls.startRename).not.toHaveBeenCalled();
   });
 });

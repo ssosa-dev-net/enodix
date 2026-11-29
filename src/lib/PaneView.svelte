@@ -464,6 +464,14 @@
                   event.preventDefault();
               }}
               onclick={() => onclick(tab)}
+              ondblclick={(event) => {
+                // On the tab, not on its name: a press on the tab captures
+                // the pointer, so the second click reaches the tab itself.
+                if (info.view || !handlers.startRename) return;
+                if ((event.target as Element).closest("[data-tab-close]"))
+                  return;
+                handlers.startRename(tab);
+              }}
               onauxclick={(event) => {
                 if (event.button === 1) handlers.close(tab);
               }}
@@ -520,16 +528,8 @@
                   ondblclick={(event) => event.stopPropagation()}
                 />
               {:else}
-                <!-- The tab is the control; renaming is also in its menu. -->
-                <!-- svelte-ignore a11y_no_static_element_interactions -->
-                <span
-                  class="name"
-                  class:unseen={info.unseen}
-                  data-tab-name
-                  ondblclick={() => {
-                    if (info.view || !handlers.startRename) return;
-                    handlers.startRename(tab);
-                  }}>{info.name}</span
+                <span class="name" class:unseen={info.unseen} data-tab-name
+                  >{info.name}</span
                 >
               {/if}
               {#if info.unseen}
