@@ -763,8 +763,14 @@ plan asks), environment (strictest: production > staging > lab) }`;
 
   How long a move waits: until the queue is answered, one shell round trip
   per queued call (milliseconds each; a 2,000-line paste with no line delay
-  is 2,000 of them, a line delay above 0 keeps the queue at one call).
-  While it waits nothing is shown: the session stays in this window and
-  keeps working. If the shell never answers a call the wait never ends and
-  the move or dock never happens, with no message, and the same call holds
-  back all later input of the session (no timeout on the chain, known).
+  is 2,000 of them, a line delay above 0 keeps the queue at one call), at
+  most `MOVE_WAIT_MS` (10 s). While it waits `movePending` is set: the
+  status line says "Connected, moving once its input is sent…", and
+  `moveRefusal` answers "Already moving once its input is sent", so a second
+  press of the move key (or Open in window) does nothing and the session is
+  given up once. A move ends without moving, with its reason in a banner
+  (`data-move-ended`, dismissable), when the queue has not drained in time
+  or the session closes meanwhile; the session stays here. A call the shell
+  never answers still holds back the session's later input (no timeout on
+  the chain itself, known). Tests: `queued input and what would end its
+  connection`.

@@ -199,6 +199,15 @@
   let moved = false;
   /** Pastes queued or still being sent, line by line. */
   let pastes = $state(0);
+  /** The session is giving itself up and waits for its input to be sent
+   * (#220): a second press of the move key is told so, not obeyed. */
+  let movePending = $state(false);
+  /** Why a move that waited ended without moving (shown until dismissed). */
+  let moveEnded = $state<string | null>(null);
+  /** How long a move waits for the queued input to be answered. */
+  const MOVE_WAIT_MS = 10_000;
+  /** Set while a move waits: ends it when the session closes. */
+  let onMoveClosed: (() => void) | null = null;
 
   /**
    * Why the session cannot move to another window now, or null (#84):
@@ -214,6 +223,7 @@
     if (stepsRun) return "Not while a snippet's steps run on it";
     if (transferRunning) return "Not while a file transfer runs on it";
     if (windowQuestion) return windowQuestion;
+    if (movePending) return "Already moving once its input is sent";
     if (pastes > 0) return "Not while a paste is still being sent";
     return null;
   }
@@ -561,7 +571,9 @@
     status.state === "connecting"
       ? "Connecting…"
       : status.state === "connected"
-        ? "Connected"
+        ? movePending
+          ? "Connected, moving once its input is sent…"
+          : "Connected"
         : `Closed: ${status.reason}`,
   );
 
@@ -1401,25 +1413,55 @@
     /** Whether a state arrived here yet (it is newer than a taken one). */
     let stateSeen = false;
     giveUp = async () => {
-      if (!session || moveRefusal() !== null) return null;
+      if (!session || moved || moveRefusal() !== null) return null;
       const giving = session;
-      // Held output goes into xterm first, or the snapshot would miss it.
-      reveal();
       // Pasted lines go to the shell one call at a time (#220), so a paste
-      // can be done here before its last line is sent: the move waits.
-      await giving.drained();
-      await giving.release();
-      await new Promise<void>((resolve) => terminal.write("", resolve));
-      // A paste or a question may have begun meanwhile: it stays here.
-      if (moveRefusal() !== null) {
-        await giving.reattach().catch(() => {});
-        return null;
+      // can be done here before its last line is sent: the move waits, up
+      // to `MOVE_WAIT_MS`, and ends with its reason if the session closes
+      // or the queue does not drain. A second call meanwhile gets null
+      // (`moveRefusal` says why).
+      movePending = true;
+      moveEnded = null;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const outcome = await Promise.race([
+          giving.drained().then(() => "sent"),
+          new Promise<string>((resolve) => {
+            timer = setTimeout(() => resolve("slow"), MOVE_WAIT_MS);
+          }),
+          new Promise<string>((resolve) => {
+            onMoveClosed = () => resolve("closed");
+          }),
+        ]);
+        if (outcome !== "sent") {
+          moveEnded =
+            outcome === "closed"
+              ? "The session closed before its input was sent, so it did not move."
+              : `Its input was not sent within ${MOVE_WAIT_MS / 1000} seconds, so the session did not move.`;
+          return null;
+        }
+        // Held output goes into xterm first, or the snapshot would miss it.
+        reveal();
+        await giving.release();
+        await new Promise<void>((resolve) => terminal.write("", resolve));
+        // A paste or a question may have begun meanwhile: it stays here.
+        movePending = false;
+        const blocked = moveRefusal() !== null;
+        movePending = true;
+        if (blocked) {
+          await giving.reattach().catch(() => {});
+          return null;
+        }
+        moved = true;
+        return {
+          id: giving.id,
+          snapshot: serializer.serialize() + unserializedModes(terminal),
+        };
+      } finally {
+        clearTimeout(timer);
+        onMoveClosed = null;
+        movePending = false;
       }
-      moved = true;
-      return {
-        id: giving.id,
-        snapshot: serializer.serialize() + unserializedModes(terminal),
-      };
     };
     const requestedSize = size();
     openSession(
@@ -1436,6 +1478,7 @@
         onState: (state) => {
           stateSeen = true;
           status = state;
+          if (state.state === "closed") onMoveClosed?.();
           if (state.state !== "connecting") {
             prompt = null;
             hostKey = null;
@@ -1896,6 +1939,20 @@
           xterm?.focus();
         }}
       />
+    {/if}
+    {#if moveEnded}
+      <div class="backup-failed" role="status" data-move-ended>
+        <span class="reason">{moveEnded}</span>
+        <button
+          data-move-ended-dismiss
+          onclick={() => {
+            moveEnded = null;
+            xterm?.focus();
+          }}
+        >
+          Dismiss
+        </button>
+      </div>
     {/if}
     {#if backupNotKept}
       <div class="backup-failed" role="status" data-login-backup-not-kept>

@@ -5,7 +5,7 @@
 // says, and the terminal's input is not lost while the session opens.
 
 import { flushSync, mount, unmount } from "svelte";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import TerminalSession from "./TerminalSession.svelte";
 import { preferences } from "./preferences.svelte";
 import type { PasteSafety } from "./workspace";
@@ -1067,6 +1067,85 @@ describe("queued input and what would end its connection", () => {
       order.indexOf("session_release"),
     );
     expect(handled).toHaveLength(2);
+  });
+
+  test("a second press while a move waits is ignored, and the wait is shown", async () => {
+    slowShell();
+    shell.answer("session_release", () => 0);
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(LINES);
+    await settle();
+    await answerQuestion("send");
+    const first = tab.terminal.handOver();
+    await settle();
+    expect(tab.terminal.moveRefusal()).toBe(
+      "Already moving once its input is sent",
+    );
+    expect(document.querySelector(".status")?.textContent).toContain(
+      "moving once its input is sent",
+    );
+    // The second press gives nothing, nor does it release the session.
+    expect(await tab.terminal.handOver()).toBeNull();
+    expect(await first).not.toBeNull();
+    expect(shell.called("session_release")).toHaveLength(1);
+    expect(document.querySelector(".status")?.textContent).not.toContain(
+      "moving",
+    );
+  });
+
+  /** A shell that never answers an input: the queue never drains. */
+  async function stuckTab() {
+    // (Answered at the end of the test: a queue is kept per session id.)
+    shell.answer(
+      "session_input",
+      () => new Promise<void>((resolve) => unstick.push(resolve)),
+    );
+    shell.answer("session_release", () => 0);
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(LINES);
+    await settle();
+    await answerQuestion("send");
+    return tab;
+  }
+  const unstick: (() => void)[] = [];
+  afterEach(async () => {
+    // A call answered starts the next: answer those too.
+    for (let round = 0; round < 5; round++) {
+      unstick.splice(0).forEach((resolve) => resolve());
+      await settle();
+    }
+  });
+  const ended = () =>
+    document.querySelector("[data-move-ended]")?.textContent ?? "";
+
+  test("a move whose input does not drain ends with its reason", async () => {
+    const tab = await stuckTab();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const moving = tab.terminal.handOver();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await moving).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+    await settle();
+    expect(ended()).toContain("not sent within 10 seconds");
+    expect(shell.called("session_release")).toEqual([]);
+    // Free to try again.
+    expect(tab.terminal.moveRefusal()).toBeNull();
+  });
+
+  test("a move ends with its reason when the session closes first", async () => {
+    const tab = await stuckTab();
+    const moving = tab.terminal.handOver();
+    await settle();
+    tab.events.closed();
+    expect(await moving).toBeNull();
+    await settle();
+    expect(ended()).toContain("session closed");
+    expect(shell.called("session_release")).toEqual([]);
   });
 
   test("closing a tab waits for the lines queued before it", async () => {
