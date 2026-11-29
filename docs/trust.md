@@ -353,6 +353,9 @@ What the question cannot stop:
 - A program running as you can read another program's memory: the app's,
   or your script's, and so the approval your script holds. This is the
   same limit as any secret a program of yours holds.
+- A program running as you that replaces the `enodix-cli` your scripts
+  find, or sets `ENODIX_CLI` for them, would be handed the approval by
+  your next script.
 - A program running as you can drive the app's window: send it clicks, or
   press its buttons through the system's accessibility interface (UI
   Automation on Windows). It can answer its own question that way.

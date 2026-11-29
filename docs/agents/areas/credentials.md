@@ -482,14 +482,20 @@ caller, scope, at_ms, until_ms }` and `APPROVAL_LIFETIME` (8 h,
   set) in an isolated left-to-right run, and its body scrolls under a
   maximum height so the buttons stay (`[data-agent-question-caller]`,
   `[data-agent-question-covers]`). Tests:
-  `tests/credential_agent_escapes.rs` (a copy of the test binary named
+  `tests/credential_agent_escapes.rs`, built only with the `escape-tests`
+  feature (off by default: it starts processes through WMI and names a
+  false parent, and antivirus programs quarantine it; run it with `cargo
+  test -p enodix-core --features escape-tests --test
+  credential_agent_escapes`, as CI does on both runners; `testing.md`) (a
+  copy of the test binary named
   `enodix-cli`: a script that hands its approval to its next run on stdin
   is asked once, a second script asks again with its own; after a yes by
   hand the same file started for a job by WMI asks again, by `setsid` is
   refused with no question; the reviewer's case, a binary a WMI-started
   process starts naming the approved script as its parent, asks again; a
-  no is not kept; a job's process showing a valid approval gets only its
-  job's profiles and none handed out), the ancestry unit tests in
+  no is not kept), `tests/credential_agent_jobs.rs` (a job's process
+  showing a valid approval gets only its job's profiles, is never asked,
+  and is handed none), the ancestry unit tests in
   `access.rs`, `credential_agent.rs` (a wrong, made-up, token-shaped,
   taken-back or expired approval asks again; it holds only in its own
   open workspace; it is in no record, question, decision list or `Debug`;
@@ -533,7 +539,7 @@ given|nothing]`, `[data-agent-request=<name>]`,
   refused to the test process while the job runs and marked `outside`,
   after the job ended, to another running job's process; odd tokens; a
   token in the given environment replaced), the unit test of the unheld
-  refusal, `tests/credential_agent_escapes.rs` (the job's script starts
+  refusal, `tests/credential_agent_escapes.rs` (`escape-tests` only; the job's script starts
   the asker outside its job, `setsid` on Unix and WMI on Windows: nothing
   without a yes, the login after one; Linux: cancel ends a process that
   left the group), `src-tauri/src/tests/agent.rs` (the app asks; yes and

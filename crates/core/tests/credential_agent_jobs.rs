@@ -15,9 +15,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use enodix_core::credentials::{
-    AgentAccess, AgentEndpoint, AgentServer, AgentStore, AgentToken, CredentialProfile,
-    CredentialStore, MemoryStore, ProfileAuth, Profiles, SecretValue, AGENT_TOKEN_VARIABLE,
-    REFUSED,
+    AgentAccess, AgentApproval, AgentEndpoint, AgentServer, AgentStore, AgentToken,
+    CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles, SecretValue,
+    AGENT_TOKEN_VARIABLE, REFUSED,
 };
 use enodix_core::job::{
     self, HostState, Job, JobEvent, JobOptions, JobPlan, JobReport, JobStep, JobTarget,
@@ -43,6 +43,8 @@ const WAIT_VARIABLE: &str = "ENODIX_TEST_WAIT_FOR";
 const TOKEN_FILE_VARIABLE: &str = "ENODIX_TEST_TOKEN_FILE";
 /// Set: the asker drops its token, as a script can.
 const NO_TOKEN_VARIABLE: &str = "ENODIX_TEST_NO_TOKEN";
+/// A file holding an approval the asker shows with its requests.
+const APPROVAL_FILE_VARIABLE: &str = "ENODIX_TEST_APPROVAL_FILE";
 
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -77,9 +79,12 @@ fn ask() -> ! {
         None => AgentToken::from_environment(),
     };
     let data = PathBuf::from(std::env::var_os(DATA_VARIABLE).unwrap());
+    let approval = std::env::var_os(APPROVAL_FILE_VARIABLE)
+        .map(|file| AgentApproval::from_text(fs::read_to_string(file).unwrap().trim()));
     let store = AgentStore::connect_with(&AgentEndpoint::for_data_folder(&data), token)
         .unwrap()
-        .expect("the agent listens");
+        .expect("the agent listens")
+        .with_approval(approval);
     let asks = std::env::var(ASK_VARIABLE).unwrap();
     let answers: Vec<String> = asks
         .split(';')
@@ -105,6 +110,14 @@ fn ask() -> ! {
             }
         })
         .collect();
+    write_whole(
+        &out.join("received.txt"),
+        if store.received_approval().is_some() {
+            "yes"
+        } else {
+            "no"
+        },
+    );
     write_whole(&out.join("answers.txt"), &answers.join("\n"));
     std::process::exit(0)
 }
@@ -638,4 +651,47 @@ async fn a_token_in_the_given_environment_is_replaced_by_the_jobs_own() {
     assert_eq!(answers(&out), ["given lab-user"]);
     let token = fs::read_to_string(out.join("token.txt")).unwrap();
     assert_ne!(Path::new(token.trim()), forged);
+}
+
+/// A job's process that shows a valid approval (the user said yes to a
+/// program outside every job) gets only its job's logins, is never asked
+/// about, and is handed no approval (#95, review round 5).
+#[tokio::test]
+async fn a_jobs_process_showing_an_approval_gets_only_its_jobs_logins() {
+    let lab = Lab::open();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = asked.clone();
+    let answering = Arc::downgrade(&lab.access);
+    // Shown, and the user says yes.
+    lab.access.on_question(move |question| {
+        counting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(access) = answering.upgrade() {
+            access.answer_question(question.id, true);
+        }
+        true
+    });
+    // The user said yes to this test (outside every job).
+    let asking = AgentStore::connect_with(&AgentEndpoint::for_data_folder(&lab.data()), None)
+        .unwrap()
+        .unwrap();
+    assert!(asking.get(SCOPE, "other").unwrap().is_some());
+    let approval = asking.received_approval().unwrap();
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let out = lab.temp.path().join("job");
+    fs::create_dir_all(&out).unwrap();
+    let file = lab.temp.path().join("approval.txt");
+    fs::write(&file, approval.as_str()).unwrap();
+    let asks = [
+        format!("profile {SCOPE} other"),
+        format!("profile {SCOPE} lab"),
+    ]
+    .join(";");
+    let mut job = lab.start("Site", &out, &asks, &[(APPROVAL_FILE_VARIABLE, &file)]);
+    assert_done(&finish(&mut job).await);
+    let got = answers(&out);
+    refused(&got[0], "not the profile of one of the job's hosts");
+    assert_eq!(got[1], "given lab-user");
+    assert_eq!(read_when_there(&out.join("received.txt")), "no");
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

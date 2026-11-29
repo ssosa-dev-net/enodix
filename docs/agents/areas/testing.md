@@ -31,6 +31,22 @@ The core's integration tests and their support, the interface tests, the contain
   containerlab suite and the installer checks (they need the lab, Windows
   Sandbox). The smoke test is, since #72: see "Smoke test in CI" below.
 
+- The credential agent's escape tests, opt-in at build time (#95):
+  `crates/core/tests/credential_agent_escapes.rs` is built only with the
+  `escape-tests` feature of `enodix-core` (`required-features` on its
+  `[[test]]` entry), so `cargo test --workspace`, `npm test` and
+  `npm run check` neither build nor run it. Why: that test binary starts
+  processes through WMI and starts one naming a false parent
+  (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`), which is what malware does, and
+  antivirus programs (Bitdefender here) quarantine it. Its spoofing and WMI
+  helpers stay inside that file, never in `tests/support`, which every test
+  binary links. CI runs it on both runners as its own step, "Credential
+  agent escape tests (opt-in)": clippy on that target, then `cargo test -p
+  enodix-core --features escape-tests --test credential_agent_escapes`. Run
+  it by hand the same way, on a machine whose antivirus allows it. Tests
+  that need no escape helper are in the default suite
+  (`credential_agent.rs`, `credential_agent_jobs.rs`).
+
 - The shell's tests (#70, `src-tauri/src/tests/`, `cargo test -p
   enodix`; part of `npm test` and of CI on Linux and Windows). The app as
   `run` builds it (`with_app`: its state, its main window, every command)

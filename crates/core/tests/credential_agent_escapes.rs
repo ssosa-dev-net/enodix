@@ -11,12 +11,18 @@
 //!   again; another script is, and so is the binary a job starts outside
 //!   its job. On Windows a process started under the approved script's
 //!   name (its parent named by whoever starts it) is asked again.
-//! - A no is not kept; a job's process that shows an approval gets only
-//!   its job's logins.
+//! - A no is not kept. (A job's process that shows an approval gets only
+//!   its job's logins: `credential_agent_jobs.rs`, in the default suite.)
 //! - Cancelling a job (Linux) ends a process that left its process group.
 //!
 //! The processes are this test binary run again as helpers. The headless
 //! binary is played by a copy of this test binary named `enodix-cli`.
+//!
+//! Built only with the `escape-tests` feature of `enodix-core`
+//! (`required-features` in its manifest): this binary starts processes
+//! through WMI and names a false parent for one, as malware does, and
+//! antivirus programs quarantine it. `cargo test --workspace` leaves it
+//! out; CI runs it on both runners (`testing.md`).
 
 mod support;
 
@@ -71,8 +77,6 @@ const APPROVAL_STDIN_VARIABLE: &str = "ENODIX_TEST_APPROVAL_STDIN";
 const RECEIVED_VARIABLE: &str = "ENODIX_TEST_RECEIVED";
 /// The profiles the asker asks for, separated by `;` (default `lab`).
 const NAMES_VARIABLE: &str = "ENODIX_TEST_NAMES";
-/// The approval the job's own process shows (`inside`).
-const JOB_APPROVAL_VARIABLE: &str = "ENODIX_TEST_JOB_APPROVAL";
 const RUNS_VARIABLE: &str = "ENODIX_TEST_RUNS";
 const WAIT: Duration = Duration::from_secs(60);
 const HELPER_ARGS: [&str; 5] = ["--exact", "helper", "--nocapture", "--test-threads=1", "-q"];
@@ -311,19 +315,6 @@ fn spawn_with_parent(program: &Path, parent: u32, env: &[(&str, &str)]) -> Resul
 fn escape() -> ! {
     let out = out_dir();
     let way = std::env::var(WAY_VARIABLE).unwrap();
-    if way == "inside" {
-        let approval = std::env::var(JOB_APPROVAL_VARIABLE)
-            .ok()
-            .map(AgentApproval::from_text);
-        let names = std::env::var(NAMES_VARIABLE).unwrap_or_else(|_| "lab".into());
-        let (got, received) = ask_for(&names, approval);
-        write_whole(
-            &out.join("received.txt"),
-            if received.is_some() { "yes" } else { "no" },
-        );
-        write_whole(&out.join("answers.txt"), &got);
-        std::process::exit(0)
-    }
     let exe = asker_program();
     #[cfg(target_os = "linux")]
     let role = if way == "sleeper" { SLEEPER } else { ASKER };
@@ -847,47 +838,6 @@ async fn a_binary_started_under_an_approved_scripts_name_is_asked_again() {
 
 /// A job's own process that shows a valid approval gets only its job's
 /// logins, and is handed none: the job's grant decides.
-#[cfg(any(windows, target_os = "linux"))]
-#[tokio::test]
-async fn a_jobs_process_showing_an_approval_gets_only_its_jobs_logins() {
-    let lab = Lab::new(Some(true));
-    // The user said yes to this test (outside every job).
-    let asking = AgentStore::connect_with(&AgentEndpoint::for_data_folder(&lab.data()), None)
-        .unwrap()
-        .unwrap();
-    assert!(asking.get(SCOPE, "other").unwrap().is_some());
-    let approval = asking.received_approval().unwrap();
-    assert_eq!(lab.asked(), 1);
-
-    let out = lab.temp.path().join("job");
-    let mut job = lab.start_with(
-        "inside",
-        &out,
-        None,
-        &[
-            (JOB_APPROVAL_VARIABLE, approval.as_str()),
-            (NAMES_VARIABLE, "other;lab"),
-        ],
-    );
-    let report = finish(&mut job).await;
-    assert_eq!(
-        report.hosts[0].state,
-        HostState::Done,
-        "{}",
-        report.hosts[0].output
-    );
-    let got = read_when_there(&out.join("answers.txt"));
-    let lines: Vec<&str> = got.lines().collect();
-    assert!(lines[0].starts_with("refused"), "{got}");
-    assert!(
-        lines[0].contains("not the profile of one of the job's hosts"),
-        "{got}"
-    );
-    assert_eq!(lines[1], "given lab-user");
-    assert_eq!(read_when_there(&out.join("received.txt")), "no");
-    assert_eq!(lab.asked(), 1);
-}
-
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cancelling_the_job_ends_a_process_that_left_its_group() {
