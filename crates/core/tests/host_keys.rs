@@ -639,45 +639,52 @@ fn a_save_gives_up_when_another_copy_holds_the_lock_too_long() {
 /// The default lock wait is one normal contention never reaches: four
 /// copies saving without a pause while a fifth reads a host already known.
 /// The reader never sees it as unknown (the Windows rename window) and
-/// never gets an error, and no save gives up.
+/// never gets an error, and no save gives up. Each copy saves its own few
+/// hosts over and over, so the file stays small and every save still
+/// replaces it.
 #[test]
 fn a_reader_never_sees_a_known_host_as_unknown_while_others_save() {
+    const COPIES: usize = 4;
+    const SAVES: usize = 150;
+    const HOSTS: usize = 4;
     let data = TempDir::new().unwrap();
     let key = random_key();
     KnownHosts::in_data_folder(data.path())
         .remember("steady.lab", 22, &key)
         .unwrap();
-    let stop = std::sync::atomic::AtomicBool::new(false);
+    let saving = std::sync::atomic::AtomicUsize::new(COPIES);
     std::thread::scope(|scope| {
-        for copy in 0..4 {
-            let (folder, key, stop) = (data.path(), &key, &stop);
+        for copy in 0..COPIES {
+            let (folder, key, saving) = (data.path(), &key, &saving);
             scope.spawn(move || {
                 let known_hosts = KnownHosts::in_data_folder(folder);
-                let mut n = 0;
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                for n in 0..SAVES {
                     known_hosts
-                        .remember(&format!("w{copy}-{n}"), 22, key)
+                        .remember(&format!("w{copy}-{}", n % HOSTS), 22, key)
                         .unwrap();
-                    n += 1;
                 }
+                saving.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             });
         }
         let reader = KnownHosts::in_data_folder(data.path());
         let mut bad = Vec::new();
-        for _ in 0..3000 {
+        let mut reads = 0;
+        while saving.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             match reader.check("steady.lab", 22, &key) {
                 Ok(HostKeyStatus::Trusted) => {}
                 other => bad.push(format!("{other:?}")),
             }
+            reads += 1;
         }
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(
             bad.is_empty(),
-            "{} bad reads, first {:?}",
+            "{} bad reads of {reads}, first {:?}",
             bad.len(),
             bad.first()
         );
     });
+    let text = std::fs::read_to_string(data.path().join(FILE_NAME)).unwrap();
+    assert_eq!(text.lines().count(), 1 + COPIES * HOSTS, "{text}");
 }
 
 /// `[a]:2222` at port 22 would be written as the entry of `a` at port
