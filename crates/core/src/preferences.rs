@@ -256,6 +256,10 @@ pub struct Preferences {
     /// A single line that ends with its line break asks first (#113). Off by
     /// default, as before; a production host always asks.
     pub confirm_line_break_paste: bool,
+    /// A restored layout connects its tabs at once (#104), except production
+    /// hosts, which are never reconnected but by their own tab. Off by
+    /// default: each tab then waits, closed.
+    pub reconnect_restored_tabs: bool,
     /// The app looks for a newer release once at start (see
     /// [`crate::update`]). Off, it makes no connection on its own.
     pub check_for_updates: bool,
@@ -296,6 +300,7 @@ impl Default for Preferences {
             highlighting: true,
             confirm_multi_line_paste: true,
             confirm_line_break_paste: false,
+            reconnect_restored_tabs: false,
             check_for_updates: true,
             side_view: SideView::Hosts,
             left_panel_width: DEFAULT_LEFT_PANEL_WIDTH,
@@ -340,6 +345,8 @@ impl Preferences {
                 .unwrap_or(defaults.confirm_multi_line_paste),
             confirm_line_break_paste: read(&mapping, "confirm_line_break_paste")
                 .unwrap_or(defaults.confirm_line_break_paste),
+            reconnect_restored_tabs: read(&mapping, "reconnect_restored_tabs")
+                .unwrap_or(defaults.reconnect_restored_tabs),
             check_for_updates: read(&mapping, "check_for_updates")
                 .unwrap_or(defaults.check_for_updates),
             side_view: read(&mapping, "side_view").unwrap_or(defaults.side_view),
@@ -388,6 +395,10 @@ impl Preferences {
         put(
             "confirm_line_break_paste",
             preferences.confirm_line_break_paste.into(),
+        );
+        put(
+            "reconnect_restored_tabs",
+            preferences.reconnect_restored_tabs.into(),
         );
         put("check_for_updates", preferences.check_for_updates.into());
         put(

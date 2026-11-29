@@ -171,16 +171,33 @@
     type SessionState,
   } from "./lib/session";
   import {
+    connectRestored,
+    deleteLayoutNamed,
+    dismissLayoutOffer,
     editLayout,
+    layoutNames,
+    layoutOffer,
     panesOf,
     resetLayout,
+    restoreLayout,
+    saveLayoutNamed,
     type Layout,
     type LayoutEdit,
+    type LayoutSource,
+    type OfferedLayout,
     type PaneId,
+    type RestoredTab,
+    type SavedTab,
     type TabId,
     type ViewRef,
     viewOf,
   } from "./lib/layout";
+  import ClosedTab from "./lib/ClosedTab.svelte";
+  import RestoreBar from "./lib/RestoreBar.svelte";
+  import SaveLayout from "./lib/SaveLayout.svelte";
+  import Save from "@lucide/svelte/icons/save";
+  import LayoutPanelTop from "@lucide/svelte/icons/layout-panel-top";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
   import { askForKeys, givingKeys, keyMark, keysAsked } from "./lib/keys";
   import { bindingOf, typedLetter } from "./lib/keyBindings";
   import {
@@ -240,6 +257,12 @@
     role: Role | null;
     /** The host and username, when logging in with a profile. */
     profileLogin?: { host: Host; username: string };
+    /**
+     * A tab brought back by a restored layout (#104), not connected: it
+     * shows its closed bar until the user connects it. Whether its host is
+     * production is the core's word.
+     */
+    restored?: { production: boolean };
   }
 
   let name = $state("");
@@ -708,9 +731,276 @@
   });
 
   function tabState(tab: TabId): TabInfo["state"] {
+    if (sessions[tab]?.restored) return "disconnected";
     const state = states[tab] ?? "connecting";
     return state === "closed" ? "disconnected" : state;
   }
+
+  // Kept layouts (#104): the last run's, offered at a start, and the ones
+  // saved by name. Restoring never connects: each tab comes back closed.
+
+  /** What a tab was, as a layout keeps it; null for one it cannot keep. */
+  function savedOf(target: ConnectTarget, name: string): SavedTab | null {
+    switch (target.kind) {
+      case "host":
+        return { kind: "host", host: target.id, protocol: "own", name };
+      case "telnet":
+        return { kind: "host", host: target.id, protocol: "telnet", name };
+      case "serial":
+        return { kind: "host", host: target.id, protocol: "serial", name };
+      case "local":
+        return { kind: "local", shell: target.shell };
+      default:
+        // A quick connection holds a typed password and names no host.
+        return null;
+    }
+  }
+
+  /** The layout the last run left, on offer; null: none or answered. */
+  let layoutOffered = $state<OfferedLayout | null>(null);
+  /** The names of the layouts saved for the open workspace. */
+  let savedLayouts = $state<string[]>([]);
+  let savingLayout = $state(false);
+  let saveLayoutError = $state<string | null>(null);
+
+  // The offer is the open workspace's: asked again when it changes.
+  $effect(() => {
+    const root = inventory.workspace?.root;
+    layoutOffered = null;
+    savedLayouts = [];
+    if (!root) return;
+    void layoutOffer().then(
+      (offer) => {
+        if (inventory.workspace?.root === root) layoutOffered = offer;
+      },
+      () => {},
+    );
+    void layoutNames().then(
+      (names) => {
+        if (inventory.workspace?.root === root) savedLayouts = names;
+      },
+      () => {},
+    );
+  });
+
+  /** The offer is for a window with nothing in it: a start, not a run
+   * that has tabs to lose track of. */
+  const noTabsOpen = $derived(panes.every((pane) => pane.tabs.length === 0));
+
+  /** Restored tabs still closed. */
+  const closedTabs = $derived(
+    Object.entries(sessions)
+      .filter(([, session]) => session.restored)
+      .map(([key]) => Number(key)),
+  );
+  /** The closed tabs whose host is not production, as far as the page
+   * knows: what the button says. The core decides when they connect. */
+  const reconnectableTabs = $derived(
+    closedTabs.filter((tab) => !sessions[tab]?.restored?.production),
+  );
+
+  /**
+   * Asks the core to connect the closed tabs `tabs` (#104): `named` is the
+   * one whose own button was pressed. The core decides from the workspace as
+   * it is now and refuses a production host unless it is named alone; a tab
+   * it left closed shows as production from then on.
+   */
+  async function connectClosed(tabs: TabId[], named: TabId | null) {
+    let result;
+    try {
+      result = await connectRestored(tabs, named);
+    } catch (error) {
+      inventory.editError = `The tabs could not be connected: ${error}`;
+      return;
+    }
+    result.released.forEach(openRestored);
+    for (const tab of tabs) {
+      const session = sessions[tab];
+      if (session?.restored && !result.released.includes(tab)) {
+        session.restored.production = true;
+      }
+    }
+  }
+
+  /** Opens the session of the closed tab `tab`, which the core released:
+   * it connects as its target says. */
+  function openRestored(tab: TabId) {
+    const session = sessions[tab];
+    if (!session?.restored) return;
+    session.restored = undefined;
+    if (session.hostId && session.source.kind === "target") {
+      const { target } = session.source;
+      if (target.kind === "host" || target.kind === "telnet") {
+        const hostId = session.hostId;
+        resolveSettings({ kind: "host", id: hostId }).then(
+          (settings) => {
+            const jump = jumpHostOf(hostId, settings);
+            if (sessions[tab]) sessions[tab].jumpHost = jump;
+          },
+          () => {},
+        );
+      }
+    }
+    requestKeys();
+  }
+
+  /** The tab as a session of this page, closed. */
+  function closedSession(restored: RestoredTab): OpenSession | null {
+    const saved = restored.saved;
+    if (saved.kind === "host") {
+      const root = inventory.workspace?.root ?? null;
+      const target: ConnectTarget =
+        saved.protocol === "telnet"
+          ? { kind: "telnet", id: saved.host }
+          : saved.protocol === "serial"
+            ? { kind: "serial", id: saved.host }
+            : { kind: "host", id: saved.host, credentials: null };
+      const host = inventory.workspace
+        ? findHost(inventory.workspace.tree, saved.host)
+        : null;
+      const title = host ? host.name : saved.name;
+      return {
+        source: { kind: "target", target, name: saved.name, title },
+        name: saved.name,
+        title,
+        address: host ? addressBesides(host, title) : null,
+        jumpHost: null,
+        hostId: saved.host,
+        workspace: root,
+        safety: hostSafety(saved.host) ?? NO_SAFETY,
+        role: hostRole(saved.host),
+        restored: { production: restored.production },
+      };
+    }
+    if (saved.kind === "local") {
+      const target: ConnectTarget = { kind: "local", shell: saved.shell };
+      return {
+        source: {
+          kind: "target",
+          target,
+          name: "Local shell",
+          title: "Local shell",
+        },
+        name: "Local shell",
+        title: "Local shell",
+        address: null,
+        jumpHost: null,
+        hostId: null,
+        workspace: null,
+        safety: NO_SAFETY,
+        role: null,
+        restored: { production: false },
+      };
+    }
+    return null;
+  }
+
+  /** Whether any tab has a session running: opening a layout would end it. */
+  function sessionsRunning(): boolean {
+    return Object.keys(sessions).some((key) => {
+      const tab = Number(key);
+      return !sessions[tab].restored && tabState(tab) !== "disconnected";
+    });
+  }
+
+  /** Brings a kept layout back, its tabs closed. */
+  async function restoreKept(source: LayoutSource) {
+    if (sessionsRunning()) {
+      inventory.editError =
+        "Close the open sessions first: opening a layout replaces the tabs.";
+      return;
+    }
+    let restored;
+    try {
+      restored = await restoreLayout(source);
+    } catch (error) {
+      inventory.editError = `The layout could not be opened: ${error}`;
+      return;
+    }
+    layoutOffered = null;
+    for (const key of Object.keys(sessions)) {
+      const tab = Number(key);
+      delete sessions[tab];
+      delete states[tab];
+      delete sizes[tab];
+    }
+    for (const tab of restored.tabs) {
+      const session = closedSession(tab);
+      if (session) sessions[tab.tab] = session;
+    }
+    adopt(restored.layout);
+    forgetClosedTabs();
+    if (restored.dropped > 0) {
+      inventory.editError = `${restored.dropped} ${restored.dropped === 1 ? "tab was" : "tabs were"} left out: ${restored.dropped === 1 ? "its host is" : "their hosts are"} no longer in the workspace.`;
+    }
+    // Only what the user chose connects by itself, and never a production
+    // host (the core leaves those out of `released`).
+    restored.released.forEach(openRestored);
+  }
+
+  function dismissOffer() {
+    layoutOffered = null;
+    void dismissLayoutOffer().catch(() => {});
+  }
+
+  async function saveLayoutAs(name: string) {
+    try {
+      await saveLayoutNamed(name);
+    } catch (error) {
+      saveLayoutError = String(error);
+      return;
+    }
+    savingLayout = false;
+    saveLayoutError = null;
+    savedLayouts = await layoutNames().catch(() => savedLayouts);
+    requestKeys();
+  }
+
+  async function forgetLayout(name: string) {
+    try {
+      await deleteLayoutNamed(name);
+    } catch (error) {
+      inventory.editError = `The layout could not be deleted: ${error}`;
+    }
+    savedLayouts = await layoutNames().catch(() => savedLayouts);
+  }
+
+  /** The palette's entries for kept layouts. */
+  const layoutActions = $derived<PaletteAction[]>(
+    inventory.workspace
+      ? [
+          {
+            id: "layout-save",
+            label: "Save layout as…",
+            words: "layout tabs panes save name remember",
+            detail: "Keeps the tabs and panes",
+            icon: Save,
+            run: () => {
+              saveLayoutError = null;
+              savingLayout = true;
+            },
+          },
+          ...savedLayouts.flatMap((name) => [
+            {
+              id: `layout-open-${name}`,
+              label: `Open layout: ${name}`,
+              words: "layout tabs panes restore open",
+              detail: "Tabs come back closed",
+              icon: LayoutPanelTop,
+              run: () => void restoreKept({ kind: "named", name }),
+            },
+            {
+              id: `layout-delete-${name}`,
+              label: `Delete layout: ${name}`,
+              words: "layout forget remove delete",
+              detail: "",
+              icon: Trash2,
+              run: () => void forgetLayout(name),
+            },
+          ]),
+        ]
+      : [],
+  );
 
   const handlers: PaneHandlers = {
     tab(tab) {
@@ -1385,7 +1675,7 @@
         : null;
     askForKeys(mark);
     void edit(
-      { kind: "openTab" },
+      { kind: "openTab", saved: savedOf(target, name) ?? undefined },
       (tab) => {
         sessions[tab] = {
           source: { kind: "target", target, name, title },
@@ -1985,39 +2275,49 @@
               void terminalUsed(tab);
             }}
           >
-            <TerminalSession
-              bind:this={terminals[tab]}
-              source={session.source}
-              {tab}
-              groupSize={inGroup(tab) ? layout.groupSize : null}
-              ontogglegroup={() => toggleGroup(tab)}
-              onendgroup={() =>
-                void edit({ kind: "endGroup" }, undefined, false)}
-              ongrouppaste={(text) => groupPaste.paste(tab, text)}
-              title={session.title}
-              address={session.address}
-              jumpHost={session.jumpHost}
-              onsize={(size) => (sizes[tab] = size)}
-              role={roleOf(session)}
-              safety={safetyOf(session)}
-              autoReconnect={reconnectsOf(session)}
-              name={session.name}
-              {shown}
-              {focused}
-              {focusRequest}
-              onstate={(state) => (states[tab] = state.state)}
-              ondismiss={() => dismiss(tab)}
-              onduplicate={(id) => duplicate(tab, id)}
-              onpasswordlogin={passwordLogin(tab, session)}
-              onsystemssh={systemSsh(tab, session)}
-              ondetails={detailsOf(session)}
-              onfiles={filesOf(session)}
-              moves={windowMoves(
-                (into) => void openInWindow(tab, into),
-                "Ctrl+Shift+N",
-              )}
-              windowQuestion={windowQuestionOf(tab)}
-            />
+            {#if session.restored}
+              <ClosedTab
+                name={session.name}
+                address={session.address}
+                environment={safetyOf(session).environment}
+                {focused}
+                onconnect={() => void connectClosed([tab], tab)}
+              />
+            {:else}
+              <TerminalSession
+                bind:this={terminals[tab]}
+                source={session.source}
+                {tab}
+                groupSize={inGroup(tab) ? layout.groupSize : null}
+                ontogglegroup={() => toggleGroup(tab)}
+                onendgroup={() =>
+                  void edit({ kind: "endGroup" }, undefined, false)}
+                ongrouppaste={(text) => groupPaste.paste(tab, text)}
+                title={session.title}
+                address={session.address}
+                jumpHost={session.jumpHost}
+                onsize={(size) => (sizes[tab] = size)}
+                role={roleOf(session)}
+                safety={safetyOf(session)}
+                autoReconnect={reconnectsOf(session)}
+                name={session.name}
+                {shown}
+                {focused}
+                {focusRequest}
+                onstate={(state) => (states[tab] = state.state)}
+                ondismiss={() => dismiss(tab)}
+                onduplicate={(id) => duplicate(tab, id)}
+                onpasswordlogin={passwordLogin(tab, session)}
+                onsystemssh={systemSsh(tab, session)}
+                ondetails={detailsOf(session)}
+                onfiles={filesOf(session)}
+                moves={windowMoves(
+                  (into) => void openInWindow(tab, into),
+                  "Ctrl+Shift+N",
+                )}
+                windowQuestion={windowQuestionOf(tab)}
+              />
+            {/if}
             {#if groupPasteQuestion?.tab === tab}
               {@const question = groupPasteQuestion}
               <PasteConfirm
@@ -2053,6 +2353,14 @@
             {/if}
           </div>
         {/each}
+        <RestoreBar
+          offer={noTabsOpen ? layoutOffered : null}
+          closed={closedTabs.length}
+          reconnectable={reconnectableTabs.length}
+          onrestore={() => void restoreKept({ kind: "last" })}
+          ondismiss={dismissOffer}
+          onconnectall={() => void connectClosed(closedTabs, null)}
+        />
         {#each viewTabs as item (item.tab)}
           {@const place = placement.get(item.tab)}
           {@const rect = place ? rects[place.pane] : undefined}
@@ -2312,12 +2620,24 @@
   }}
 />
 
+{#if savingLayout}
+  <SaveLayout
+    taken={savedLayouts}
+    error={saveLayoutError}
+    onsave={(name) => void saveLayoutAs(name)}
+    oncancel={() => {
+      savingLayout = false;
+      requestKeys();
+    }}
+  />
+{/if}
+
 {#if inventory.palette}
   <CommandPalette
     onconnect={prompt}
     onsnippet={(snippet) => void sendSnippetFromView(snippet)}
     target={snippetTarget}
-    actions={paletteActions}
+    actions={[...paletteActions, ...layoutActions]}
     onclose={() => (inventory.palette = false)}
   />
 {/if}
