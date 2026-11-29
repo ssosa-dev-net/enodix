@@ -6680,6 +6680,78 @@ async function csvImport({
   step(
     "a CSV file with no row of column names, and one that is not there, say what to do",
   );
+
+  // Settings, a port written after the address, and a profile proposed for
+  // each username (#142): the headers suggest the mapping, a value the app
+  // refuses fails its row, and the report says which profiles to set up.
+  const settingsFile = join(userData, "settings.csv");
+  writeFileSync(
+    settingsFile,
+    [
+      "Name,IP,Protocol,Port,Username,Environment",
+      "set-1,10.9.1.1:2200,ssh,,admin,lab",
+      "set-2,10.9.1.2,telnet,2323,admin,",
+      "set-3,10.9.1.3,ftp,,ops,",
+      "",
+    ].join("\r\n"),
+  );
+  await clickOn("[data-add-menu]");
+  await clickOn("[data-add-entries] [data-open-csv-import]");
+  await until("the CSV import tab", () => atStep("file"));
+  await fillForm({ "csv-file": settingsFile }, `${dialog} form`);
+  await until("the column mapping", () => atStep("map"));
+  const suggestedSettings =
+    "field:name field:address setting:protocol setting:port username setting:environment";
+  await until(
+    `the suggested mapping ${suggestedSettings}`,
+    async () => (await choices()) === suggestedSettings,
+  );
+  await clickOn(`${dialog} [data-csv-split-port]`);
+  await preview();
+  const settingsRows = "2:create 3:create 4:fail";
+  await until(
+    `the preview rows ${settingsRows}`,
+    async () => (await outcomes()) === settingsRows,
+  );
+  if (!(await exists(`${dialog} [data-proposed-profile="admin"]`)))
+    fail("the preview does not propose a profile for admin");
+  // Only the usernames of rows that would be written are proposed.
+  if (await exists(`${dialog} [data-proposed-profile="ops"]`))
+    fail("the preview proposes a profile for the failing row's user");
+  await evaluate(`(() => {
+    const input = document.querySelector("${dialog} input[name=csv-profile-0]");
+    input.value = "lab-admin";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await runImport();
+  const settingsCounts = "created=2 updated=0 skipped=0 failed=1";
+  await until(
+    `the report ${settingsCounts}`,
+    async () => (await counts()) === settingsCounts,
+  );
+  const refused = await text(`${dialog} [data-report=failed]`);
+  if (!refused.includes("column Protocol"))
+    fail(`the refused protocol: ${refused}`);
+  if (!(await exists(`${dialog} [data-report-profile="lab-admin"]`)))
+    fail("the report does not say which profile to set up");
+  const setFirst = readFileSync(join(workspace, "set-1.yaml"), "utf8");
+  const wantFirst =
+    "address: 10.9.1.1\nprotocol: ssh\nport: 2200\ncredential_profile: lab-admin\nenvironment: lab\n";
+  if (setFirst !== wantFirst) fail(`set-1.yaml holds ${json(setFirst)}`);
+  const setSecond = readFileSync(join(workspace, "set-2.yaml"), "utf8");
+  const wantSecond =
+    "address: 10.9.1.2\nprotocol: telnet\nport: 2323\ncredential_profile: lab-admin\n";
+  if (setSecond !== wantSecond) fail(`set-2.yaml holds ${json(setSecond)}`);
+  if (existsSync(join(workspace, "set-3.yaml")))
+    fail("the row with a protocol the app refuses was imported");
+  // The hosts are not needed by what follows.
+  rmSync(join(workspace, "set-1.yaml"));
+  rmSync(join(workspace, "set-2.yaml"));
+  await clickOn(`${dialog} [data-csv=close]`);
+  await until("the CSV import tab closed", async () => !(await exists(dialog)));
+  step(
+    "a CSV maps settings from their headers, splits a port off the address, fails a refused value and proposes a profile for each username",
+  );
 }
 
 /**
@@ -16457,7 +16529,28 @@ async function tabsAndPanes({
   }
 
   // A tab dragged into another pane moves there; its old pane, now empty,
-  // goes. The terminal (and its session) move with it.
+  // goes. The terminal (and its session) move with it. The drag aims at
+  // where the panes are when it starts: after the window was narrowed and
+  // widened again and the side view folded and opened, wait until they
+  // stay where they are (the one picture of this step failing, on #206,
+  // showed all three panes still there, nothing moved).
+  {
+    const placed = () =>
+      evaluate(`JSON.stringify([...document.querySelectorAll(".pane, [data-tab], [data-new-tab]")].map((element) => {
+        const box = element.getBoundingClientRect();
+        return [Math.round(box.x), Math.round(box.y), Math.round(box.width), Math.round(box.height)];
+      }))`);
+    let last = await placed();
+    let since = Date.now();
+    await until("the panes at rest", async () => {
+      const now = await placed();
+      if (now !== last) {
+        last = now;
+        since = Date.now();
+      }
+      return Date.now() - since >= 400;
+    });
+  }
   await drag(
     `[data-tab="${c}"]`,
     `.pane[data-pane="${panes[0].pane}"] [data-new-tab]`,
@@ -17676,10 +17769,11 @@ async function sessionWindows({ evaluate, devtools, screenshot, step }) {
   await show(back.id);
   if (!(await ranAnywhere(evaluate, slot(back.id), "winmoved")))
     fail("Dock back lost the scrollback");
-  // The shortcut below moves the session only when the pane says it may
-  // (`moveRefusal`: not while it is connecting, a question is open, ...);
-  // a refused one gives no sign, which is how "the window session-2" once
-  // never came (#205, no picture). So wait for the state the app asks for.
+  // A docked session refuses a move, and queues the keys typed, until it
+  // is connected (`moveRefusal`). The keys typed while it opens reached the
+  // device out of order, which is what made "the window session-2" never
+  // come (#220, found from CI's picture of #217): this wait steps round
+  // that fault and no step catches it until #220 has a test of its own.
   await until(
     "the docked session connected",
     async () =>
