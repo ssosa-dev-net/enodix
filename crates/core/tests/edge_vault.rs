@@ -347,6 +347,10 @@ fn a_header_asking_more_work_than_the_app_ever_writes_is_refused_at_once() {
     ] {
         let costly = rewritten(&good, |file| file["kdf"][field] = value.into());
         fs::write(data.vault(), &costly).unwrap();
+        // `check` refuses it too, so `enodix-cli` says so before it asks
+        // for a password that could not help.
+        let error = Vault::check(&data.vault()).unwrap_err();
+        assert!(is_damaged(&error), "check, {field} {value}: {error:?}");
         let started = Instant::now();
         let error = Vault::unlock(&data.vault(), MASTER).unwrap_err();
         assert!(is_damaged(&error), "{field} {value}: {error:?}");
@@ -356,7 +360,8 @@ fn a_header_asking_more_work_than_the_app_ever_writes_is_refused_at_once() {
             started.elapsed()
         );
     }
-    // The app writes no vault that it would refuse.
+    // The app writes no vault that it would refuse; the file does not
+    // exist yet, so it is not called damaged.
     let refused = Vault::create_with(
         &data.path("other.vault"),
         MASTER,
@@ -368,9 +373,49 @@ fn a_header_asking_more_work_than_the_app_ever_writes_is_refused_at_once() {
         Default::default(),
     )
     .unwrap_err();
+    assert!(matches!(refused, VaultError::Invalid(_)), "{refused:?}");
+    assert!(!data.path("other.vault").exists());
+}
+
+/// A vault file larger than any vault (16 MiB) is refused as damaged before
+/// it is read, by `check` and `unlock` alike, at once (#98): a file put in
+/// its place must not make unlocking read and parse hundreds of megabytes.
+/// The file is made long with `set_len`, nothing written to it.
+#[test]
+fn a_vault_file_larger_than_any_vault_is_refused_before_it_is_read() {
+    let data = DataFolder::new();
+    let good = data.with_vault();
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(data.vault())
+        .unwrap();
+    file.set_len(256 * 1024 * 1024).unwrap();
+    drop(file);
+    for (what, error) in [
+        ("check", Vault::check(&data.vault()).map(drop)),
+        ("unlock", Vault::unlock(&data.vault(), MASTER).map(drop)),
+    ] {
+        let started = Instant::now();
+        let error = error.unwrap_err();
+        assert!(is_damaged(&error), "{what}: {error:?}");
+        assert!(
+            error.to_string().contains("larger than any vault"),
+            "{error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1), "{what}");
+    }
+    // At 16 MiB it is read (and here, its end being zeros, is no JSON).
+    fs::write(data.vault(), &good).unwrap();
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(data.vault())
+        .unwrap();
+    file.set_len(16 * 1024 * 1024).unwrap();
+    drop(file);
+    let error = Vault::check(&data.vault()).unwrap_err();
     assert!(
-        is_damaged(&refused) || matches!(refused, VaultError::Invalid(_)),
-        "{refused:?}"
+        is_damaged(&error) && !error.to_string().contains("larger than any vault"),
+        "{error}"
     );
 }
 

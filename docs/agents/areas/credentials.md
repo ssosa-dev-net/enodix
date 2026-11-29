@@ -430,12 +430,18 @@ profile|secret]` (`[data-profile-action=delete]` /
 
 - Security review (2026-11-22): new master passwords need 8 characters
   (`MIN_PASSWORD_CHARS`, create, turn on, change; unlocking an older short
-  one still works); `derive_key` refuses more than 10 passes or 8 lanes
-  (`MAX_ITERATIONS`, `MAX_PARALLELISM`) besides 1 GiB (`MAX_MEMORY_KIB`;
-  16, 16 and 4 GiB until #98, test
+  one still works). A key derivation may cost at most 1 GiB, 10 passes
+  and 8 lanes (`MAX_MEMORY_KIB`, `MAX_ITERATIONS`, `MAX_PARALLELISM`,
+  `within_limits`; until #98 they were 4 GiB, 16 and 16). `read_sealed`
+  checks the header against them before anything else is derived, so
+  `Vault::check` (and `enodix-cli`, before it asks for the password),
+  `unlock` and every reread refuse such a file as `Damaged`; `derive_key`
+  checks again, and `create_with` refuses such parameters as `Invalid`.
+  A vault file over 16 MiB (`MAX_FILE_BYTES`) is refused as `Damaged`
+  before it is read (`read_bounded`). Tests: `edge_vault.rs`
   `a_header_asking_more_work_than_the_app_ever_writes_is_refused_at_once`
-  in `edge_vault.rs`), before deriving anything; `WrongPassword`
-  says the file may have been altered. On Unix the `private` module makes
+  and `a_vault_file_larger_than_any_vault_is_refused_before_it_is_read`.
+  `WrongPassword` says the file may have been altered. On Unix the `private` module makes
   the vault, its temporary files and its lock 0600 and its folder 0700,
   and tightens existing ones at unlock and at `make_folder`. The Linux
   agent trusts `geteuid()`, no longer the socket file's owner read after

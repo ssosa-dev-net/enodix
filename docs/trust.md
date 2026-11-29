@@ -164,9 +164,11 @@ or off.
   64 MiB of memory, 3 passes, 4 lanes, a 32-byte key, and a random 32-byte
   salt per file. The parameters are written in the file, so a later
   version can raise them; a file asking for more than 1 GiB, more than 10
-  passes or more than 8 lanes is refused as damaged before any work, so an
-  altered file cannot make an unlock take more than seconds. A new master password needs
-  at least 8 characters.
+  passes or more than 8 lanes is refused as damaged before any work, and so
+  is a file larger than 16 MiB (a real vault holds kilobytes) before it is
+  read. So an altered or replaced file cannot make an unlock take more
+  than seconds, or most of the memory. A new master password needs at
+  least 8 characters.
 - **Encryption:** XChaCha20-Poly1305 with a new random 24-byte nonce each
   time the file is written. The file's header (format, version, key
   parameters and salt) is bound to the encrypted body, so it cannot be

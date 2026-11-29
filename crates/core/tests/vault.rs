@@ -477,7 +477,7 @@ fn a_key_derivation_cost_beyond_what_the_app_writes_is_damage() {
         let error =
             Vault::create_with(&data.vault(), MASTER, kdf, StoreContents::default()).unwrap_err();
         assert!(
-            matches!(error, VaultError::Damaged(_)),
+            matches!(error, VaultError::Invalid(_)),
             "{kdf:?}: {error:?}"
         );
     }
