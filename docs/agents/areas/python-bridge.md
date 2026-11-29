@@ -114,7 +114,9 @@ test:python` (`scripts/test-python.mjs`, NOT in `npm run check`: it
   `ENODIX_TEST_PYTHON` / `py -3` / `python3` / `python`, else "SKIPPED"
   and exit 0; builds `enodix-cli` + the `test_ssh_server` example
   (debug), the wheel, a venv `target/python-test/venv-<x.y>` (nornir,
-  nornir-netmiko, ncclient (#93) from the index if missing; wheel force-reinstalled), then
+  nornir-netmiko, ncclient (#93) from the index, at the versions of
+  `python/constraints.txt` and from wheels only, at every run (nothing is
+  fetched when they are there); wheel force-reinstalled), then
   `unittest discover python/tests` from `target/python-test` (imports the
   installed wheel) with `ENODIX_CLI`, `ENODIX_TEST_SSH_SERVER`.
   `tests/support.py`: each test copies `tests/fixtures/workspace` (id
@@ -140,3 +142,26 @@ show hostname` on `r-pass` (password) and `r-key` (key) through
   agent). Not verified: Linux/macOS (no default location there: `PATH`),
   scrapli and NAPALM with these options, installing from the installed
   app's folder.
+
+- Pinned Python libraries (#98). `python/constraints.txt` gives the exact
+  version of every library the app's environment setup and
+  `npm run test:python` install, and of everything they need, for every
+  platform and Python from 3.10 (environment markers where a version
+  differs). Both install with `--constraint python/constraints.txt
+  --only-binary=:all:`: a library released without wheels for the Python
+  in use fails at once instead of being compiled (lxml 6.2.1, released on
+  2026-11-29 without Linux wheels, broke CI that way). The one exception
+  is the app's `--no-binary=pyeapi`: NAPALM's pyeapi has only ever been a
+  source package (pure Python; it needs no compiler). The core embeds the
+  file (`python::CONSTRAINTS`, `include_str!`) and writes it into the
+  setup step's private run folder. lxml is 6.2.0, the last version with
+  wheels for CPython 3.10 to 3.15 on Windows and Linux. Refreshing: edit
+  `python/constraints.in` (the libraries and their ranges, which match
+  `Library::requirement`, its Nornir plugins and `scripts/test-python.mjs`)
+  if one changes, then `npm run python:pins` (needs `uv`; `uv pip compile
+  --universal`, wheels only but pyeapi) and commit both files; whoever
+  bumps a library, or a lane that finds a pinned version with an
+  advisory, runs it, in a pull request of its own whose CI proves the
+  pins on both runners. Not done: hashes. pip takes no hashes in a
+  constraints file, and a hashed requirements file would install every
+  library whatever the user ticked.

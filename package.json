@@ -19,6 +19,7 @@
     "measure:hidden": "py scripts/run-on-desktop.py enodix-measure target/measure-hidden.log node scripts/measure.mjs",
     "test:lab": "cargo build -p enodix-cli && cargo test -p enodix-core --test containerlab -- --ignored --nocapture --test-threads=1",
     "test:python": "node scripts/test-python.mjs",
+    "python:pins": "uv pip compile python/constraints.in --universal --python-version 3.10 --only-binary :all: --no-binary pyeapi --no-annotate --quiet -o python/constraints.txt",
     "test:release-gate": "bash scripts/test-release-gate.sh",
     "test:linux": "node scripts/test-linux.mjs",
     "test:linux-desktop": "node scripts/linux-desktop-check.mjs",
