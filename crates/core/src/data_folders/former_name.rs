@@ -1309,6 +1309,9 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
         match fs::hard_link(from, to) {
             Ok(()) => fs::remove_file(from),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(exists()),
+            // Another drive: kept as it is, so that the move says to move
+            // the folder by hand.
+            Err(error) if cross_device(&error) => Err(error),
             Err(error) => Err(io::Error::new(
                 error.kind(),
                 format!(
