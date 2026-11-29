@@ -624,7 +624,8 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   address each; the same arguments always give the same files), opened on
   launch through `state.yaml`'s `last_workspace`. One launch first that is
   not counted (WebView2 makes its folder, the system caches the files),
-  then `--runs` launches (default 3) per part; every figure is the median.
+  then `--runs` launches per part (default 5); every figure is the median,
+  kept with its range.
   Frames are timed in the page with `requestAnimationFrame`: the longest gap
   between two frames is how long the window could not draw (what a user
   feels as a freeze). A filter change is timed from the field's `input`
@@ -637,7 +638,11 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   `lines <n>` typed with xterm's `terminal.input` (the path a key takes),
   timed to the frame after `line <n>` is parsed into the buffer.
   **Figures** (names `hosts.<hosts>x<folders>.*` and `terminal.*`):
-  `startToTreeMs` (process start to the first folder row), `filterAllMs`,
+  `startToTreeMs` (process start to the first folder row: WebView2's start
+  and DevTools included, read by a 20 ms poll), `pageToTreeMs` (the same
+  row from the page's navigation start, inside the page: what #81 moves),
+  `domContentLoadedMs` (the interface's module script loaded and run),
+  `filterAllMs`,
   `filterAllLongestFrameMs`, `filterAllDomNodes` (the filter `perf`,
   every host), `keystrokeBlockMs` (median longest frame of eight keystrokes
   `-` `0` `0` `1` and four Backspaces after it, each changing what shows),
@@ -656,28 +661,96 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   at once), `panes20WebglCount` / `panes20DomCount` (renderers in use: at
   most 8 WebGL, `renderer.ts`); `displayFps` (idle frames, the display's
   rate on that desktop).
-  **Baseline and margins.** `target/measure/last.json` gets every run's
-  medians; `scripts/measure-baseline.json` is the baseline, compared figure
-  by figure. Worse beyond the margin fails the run (exit 1): `...Ms` 25 %
-  + 20 ms, `...LongestFrameMs` 50 % + 50 ms, `...Fps` 15 % + 3, `...MBps`
-  25 % + 0.2, `...MB` 25 % + 10, `...Nodes` 10 % + 100; `...Count` and
-  `display...` are kept, not judged. Judged only on the baseline's machine
-  (processor, cores, memory, window size and pixel ratio); elsewhere the
-  table is printed and nothing fails unless `--strict`. To judge a branch
-  on another machine: on main `npm run measure:hidden -- --save --baseline
-  target/main.json`, then on the branch `-- --baseline target/main.json`.
-  `--save` merges the run into the baseline (figures of other sizes stay).
-  A pull request that makes something faster (#146, #81) saves the new
-  baseline in the same pull request, with the before and after in its
-  description. Other work on the machine (cargo builds of other worktrees)
-  moves the figures; the medians absorb some of it, not all: measure on a
-  quiet machine and run again before believing a failure.
+  **The machine's state.** Before every launch the script samples, into
+  `conditions` of `last.json`: the processors' use over 2 s with no app
+  running (`backgroundCpuPercent`, median and max), the build processes
+  running (`buildProcessesMax`: `cargo`, `rustc`, `link`, `lld-link`, `cl`,
+  `msbuild`, `esbuild` in `tasklist`), and a fixed loop of 20 M
+  multiplications timed in node and, once the page has loaded, in the page
+  (`calibrationNodeMs`, `calibrationPageMs`, median of 5 each): a processor
+  clocked down or shared with other work shows there. `build` records the
+  app measured: its file's size, time and SHA-256 (the same digest is the
+  same build), the commit, with `+changes` only when a build source
+  (`crates`, `src`, `src-tauri`, the npm and cargo manifests and locks, the
+  Vite, Svelte and TypeScript configs) differs from it, and
+  `olderThanSources` (a warning is printed when the file is older than its
+  sources' last commit: build again).
+  **What load does** (the review of #203, the same build as the first
+  baseline, three runs of 3 while about a dozen builds of other worktrees
+  ran, the processors some 37% busy): every timing figure was about twice
+  the baseline's (`filterAllMs` 954-1008 ms against 467, `startToTreeMs`
+  4.7-7.4 s against 1.6 s, throughput 6.8-8.8 MB/s against 13.8,
+  `panes20Ms` 1.2 s against 670 ms), and the scatter between runs grew to
+  28-44% for `startToTreeMs`, `keystrokeBlockWorstMs`,
+  `scrollLongestFrameMs`, the single-terminal throughputs and
+  `scrollback100kFillMs`; counts and memory (`filterAllDomNodes`, the
+  heaps, the renderers) did not move at all. A busy machine compared with
+  a quiet baseline reads as a regression of everything, so the script no
+  longer judges such a comparison.
+  **Comparing, and when a comparison is valid.** Every figure is the median
+  of `--runs` launches (default 5) with its range (`spread` in `last.json`:
+  min and max). A figure is **worse** (or better) only when both hold: its
+  median moved beyond the figure's margin (`...Ms` 25% + 20 ms,
+  `...LongestFrameMs` 50% + 50 ms, `...Fps` 15% + 3, `...MBps` 25% + 0.2,
+  `...MB` 25% + 10, `...Nodes` 10% + 100), and the two sides' ranges do not
+  overlap (the change is larger than the runs' own scatter). Not judged,
+  only kept: `...WorstMs` (one sample of eight), `...Count`, `display...`.
+  Exit codes: 0 nothing worse, 1 worse (or the run failed), 3 **not
+  judged**: the table is printed, but the comparison was not valid and
+  says nothing either way. There are two ways to compare:
+  - **Against a build measured alongside** (`--against <folder>` holding
+    the other `enodix.exe`, say main's: `git worktree add` main somewhere,
+    `npm run app:build` there, copy its `target/release/enodix.exe` into a
+    folder of its own). The two builds take turns launch by launch, in an
+    order that turns round every run (A B, B A, ...), so load weighs on
+    both alike: valid on a machine in use, as long as the two sides'
+    calibrations are within 10% of each other (else exit 3). This is how
+    #146 and #81 are to be judged: `npm run measure:hidden -- --against
+    <main's folder>` (and `--hosts 20000 --folders 200 --parts hosts` for
+    #146's size). Under load the ranges widen, so a small change can come
+    out "same": the rule errs towards "no change found", never towards a
+    false regression.
+  - **Against the baseline file** (`scripts/measure-baseline.json`, or
+    `--baseline <file>`): valid only when this run and the baseline were
+    both made on a quiet machine (`backgroundCpuPercent` at most 5, no
+    build process in any sample), on the same machine and display
+    (processor, cores, memory, window size, pixel ratio, refresh rate), and
+    with calibrations within 10% of each other; otherwise exit 3 with the
+    reasons listed (`--strict` judges anyway). `--save` merges a run into
+    the baseline (figures of other sizes stay) and is refused on a machine
+    that is not quiet (`--force` overrides, and the baseline then records
+    the load it was made at, so no later comparison with it is judged).
+  Either way a side needs at least 5 runs (the default; fewer: exit 3):
+  two sets of 3 samples of the same thing fall wholly apart one time in
+  10, two sets of 5 one time in 126, and the margin must be passed too.
+  A change counts as real when the run says WORSE or better: beyond the
+  margin and outside the scatter. "same" means no change larger than the
+  noise was found, not that there is none.
+  **How the comparison was checked** (2026-11-29). The same `enodix.exe`
+  against a copy of itself (`--against`), while other worktrees built
+  (processors 50-67% busy on median, up to 100%, 44-89 build processes):
+  at 1,000 hosts with 3 runs, nothing worse but one false "better"
+  (`startToTreeMs`, ranges 1840-2879 against 1213-1626 ms), hence the 5
+  runs; at 5,000 hosts with 5 runs, every figure "same" and exit 0, with
+  timing scatter of 30-60% (`startToTreeMs` 42%, `filterAllMs` 54%) and
+  none for counts and memory. So under that load a timing change has to be
+  about 1.5× or more to be found; #146's targets (rows drawn, DOM nodes,
+  the time to show every host) are far larger, and DOM nodes and heaps are
+  exact at any load. The compare rule run on made-up figures marks a 2×
+  slower median with apart ranges WORSE and a 70% slower one whose ranges
+  overlap "same". The calibration loop did not slow under that load (16.5
+  to 18.3 ms on both sides: one thread finds a free core among 32): it
+  shows a different or clocked-down processor, not other work; the
+  processor use and build processes show that.
   **The first figures** (2026-11-28, the build of 8db53ec = 0.8.1 plus
   #191, i9-13900K, 32 threads, 64 GB, Windows 11, a hidden desktop at 240
   frames a second, the window 1100 × 720 at pixel ratio 1, medians of 3;
-  `scripts/measure-baseline.json`). The three runs of each part were
-  within a few percent of each other, except the tree's scrolling at
-  20,000 hosts (40 to 100 frames a second).
+  `scripts/measure-baseline.json`), taken on a quieter machine before the
+  script recorded the machine's state: the baseline has no `conditions`,
+  so nothing is judged against it until it is remade with `--save` on a
+  quiet machine (on 2026-11-29 the machine never was: up to 100% busy).
+  The three runs of each part were within a few percent of each other,
+  except the tree's scrolling at 20,000 hosts (40 to 100 frames a second).
 
   | Hosts view                      | 5,000 / 100 | 20,000 / 200 |
   | ------------------------------- | ----------- | ------------ |

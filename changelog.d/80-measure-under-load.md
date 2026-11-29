@@ -5,5 +5,7 @@ For contributors
   keystroke in the filter, scrolling, the page memory after seven filter
   changes) and the terminal (throughput with and without highlighting,
   twenty panes streaming at once, a scrollback of 100,000 lines). It keeps
-  the figures and fails when one is worse than the recorded baseline beyond
-  its margin [80].
+  the figures with their spread and the machine's load, and compares them
+  with another build measured in turns alongside (`--against`) or with a
+  recorded baseline when the machine is quiet; a figure counts as worse
+  only beyond its margin and outside the runs' spread [80].

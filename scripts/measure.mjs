@@ -7,23 +7,36 @@
 //   npm run app:build && npm run measure
 //   npm run measure:hidden        the same on a desktop of its own (Windows)
 //
-// Every figure is the median of `--runs` launches. The figures are written
-// to target/measure/last.json and compared with the baseline
-// (scripts/measure-baseline.json): a figure worse than the baseline beyond
-// its margin fails the run (exit code 1). The baseline is only judged on the
-// machine that made it (same processor, cores, memory and window); on
-// another machine the comparison is printed but fails nothing unless
-// `--strict` is given. Make a baseline of your own on main with `--save
-// --baseline <file>`, then measure the branch with `--baseline <file>`.
+// Every figure is the median of `--runs` launches, kept with their range.
+// Before each launch the machine's state is sampled (processor use, build
+// processes running, a fixed loop's time here and in the page). The
+// figures go to target/measure/last.json and are compared, either:
+//
+// - with a build measured alongside (`--against <folder of its
+//   enodix.exe>`, main's build say): the two take turns launch by launch,
+//   so a busy machine weighs on both alike. This is how a change is judged
+//   on a machine that is in use. Or
+// - with the baseline (scripts/measure-baseline.json), only when this run
+//   and the baseline were both made on a quiet machine (no build running,
+//   the processors at most 5% busy), on the same machine and display, at
+//   the same calibration speed (within 10%).
+//
+// A figure is worse only when its median moved beyond its margin and the
+// two sides' ranges do not overlap. Exit codes: 0 nothing worse, 1 worse
+// (or the run failed), 3 not judged (the comparison was not valid; the
+// table is still printed).
 //
 // Options:
 //   --hosts <n>        hosts in the generated workspace (default 5000)
 //   --folders <n>      folders they are spread over (default 100)
-//   --runs <n>         launches per part; the median is kept (default 3)
+//   --runs <n>         launches per part and build (default 5)
 //   --parts <list>     hosts,terminal (default both)
-//   --save             write the figures into the baseline (merged by name)
+//   --against <folder> measure that build too, in turns, and compare with it
+//   --save             write the figures into the baseline (merged by name);
+//                      refused on a machine that is not quiet
+//   --force            save even then
 //   --baseline <file>  the baseline to compare with and save to
-//   --strict           judge even on a machine other than the baseline's
+//   --strict           judge even when the comparison is not valid
 //   --keep             keep the generated workspace and data folders
 //
 // Where it finds what it runs: target/release/enodix.exe (MEASURE_APP_FOLDER
@@ -33,12 +46,14 @@
 // time, nor beside a smoke run of the same ports (none are shared).
 
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -79,6 +94,8 @@ const JUDGED = [
 
 function judgeOf(name) {
   if (name.startsWith("display")) return null;
+  // The worst of eight keystrokes: one sample, too scattered to judge.
+  if (name.endsWith("WorstMs")) return null;
   for (const [ending, judge] of JUDGED) if (name.endsWith(ending)) return judge;
   return null;
 }
@@ -87,12 +104,14 @@ function parseArguments(argv) {
   const options = {
     hosts: 5000,
     folders: 100,
-    runs: 3,
+    runs: 5,
     parts: ["hosts", "terminal"],
     save: false,
     baseline: DEFAULT_BASELINE,
     strict: false,
     keep: false,
+    against: null,
+    force: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -109,6 +128,8 @@ function parseArguments(argv) {
     else if (arg === "--baseline") options.baseline = value();
     else if (arg === "--strict") options.strict = true;
     else if (arg === "--keep") options.keep = true;
+    else if (arg === "--against") options.against = value();
+    else if (arg === "--force") options.force = true;
     else usage(`unknown argument ${arg}`);
   }
   for (const key of ["hosts", "folders", "runs"]) {
@@ -125,7 +146,7 @@ function parseArguments(argv) {
 function usage(problem) {
   console.error(`measure: ${problem}`);
   console.error(
-    "usage: node scripts/measure.mjs [--hosts n] [--folders n] [--runs n] [--parts hosts,terminal] [--save] [--baseline file] [--strict] [--keep]",
+    "usage: node scripts/measure.mjs [--hosts n] [--folders n] [--runs n] [--parts hosts,terminal] [--save] [--baseline file] [--strict] [--keep] [--against folder] [--force]",
   );
   process.exit(2);
 }
@@ -246,11 +267,93 @@ function startServer() {
 
 let userData = null;
 
-/** Starts the app on `data`; resolves to the process and the time it was
- * started (`performance.now()` of this script). */
-function startApp(data) {
+// ------------------------------------------------- the state of the machine
+
+/**
+ * What a launch was measured under, collected per build (`side`): how busy
+ * the processors were in the 2 s before it (the app not running), how many
+ * build processes were running, and a fixed loop's time in this script and
+ * in the page (a slower processor clock, or one shared with other work,
+ * shows there). Every timing figure depends on these; the counts and
+ * memory figures do not.
+ */
+const conditionsOf = () => ({ cpu: [], builds: [], node: [], page: [] });
+
+/** The build being measured now, and where its figures and conditions go. */
+let side = null;
+
+/** Build tools whose processes mean the machine is busy. */
+const BUILD_TOOLS = [
+  "cargo.exe",
+  "rustc.exe",
+  "link.exe",
+  "lld-link.exe",
+  "cl.exe",
+  "msbuild.exe",
+  "esbuild.exe",
+];
+
+/** The fixed loop (some 20 M multiplications); the same text runs in the page. */
+const CALIBRATION_LOOP = `(() => {
+  const times = [];
+  for (let round = 0; round < 5; round++) {
+    const start = performance.now();
+    let x = 1;
+    for (let i = 0; i < 20000000; i++) x = Math.imul(x ^ i, 2654435761) >>> 0;
+    times.push(performance.now() - start + (x === -1 ? 1 : 0));
+  }
+  times.sort((a, b) => a - b);
+  return times[2];
+})()`;
+
+function cpuTimes() {
+  let busy = 0;
+  let total = 0;
+  for (const { times } of os.cpus()) {
+    const all = times.user + times.nice + times.sys + times.idle + times.irq;
+    total += all;
+    busy += all - times.idle;
+  }
+  return { busy, total };
+}
+
+function buildProcesses() {
+  const listed =
+    spawnSync("tasklist", ["/FO", "CSV", "/NH"], {
+      encoding: "utf8",
+      windowsHide: true,
+    }).stdout ?? "";
+  return listed
+    .split(/\r?\n/)
+    .map((line) => line.split('","')[0]?.replace(/^"/, "").toLowerCase())
+    .filter((name) => BUILD_TOOLS.includes(name)).length;
+}
+
+/** Samples the machine's state before a launch, into the current side. */
+async function sampleConditions() {
+  const before = cpuTimes();
+  await sleep(2000);
+  const after = cpuTimes();
+  side.conditions.cpu.push(
+    (100 * (after.busy - before.busy)) /
+      Math.max(1, after.total - before.total),
+  );
+  side.conditions.builds.push(buildProcesses());
+  side.conditions.node.push(new Function(`return ${CALIBRATION_LOOP}`)());
+}
+
+/** The same loop in the page, once it has loaded (not while timing). */
+async function calibratePage(client) {
+  side.conditions.page.push(await client.evaluate(CALIBRATION_LOOP));
+}
+
+/** Starts the current side's app on `data`, after sampling the machine;
+ * resolves to the process and the time it was started (`performance.now()`
+ * of this script). */
+async function startApp(data) {
+  await sampleConditions();
   const started = performance.now();
-  const app = spawn(join(APP_FOLDER, "enodix.exe"), [], {
+  const app = spawn(join(side.folder, "enodix.exe"), [], {
     stdio: ["ignore", "ignore", "inherit"],
     env: {
       ...process.env,
@@ -511,20 +614,29 @@ async function key(client, name) {
 /** The figures of the Hosts view, from a launch on `workspace`. */
 async function measureHosts(workspace, size) {
   const data = dataFolder(workspace);
-  const { app, started } = startApp(data);
+  const { app, started } = await startApp(data);
   const client = await connect();
-  // Start to the tree: the first folder row drawn.
-  await until(
+  // Start to the tree: the first folder row drawn. From the process's
+  // start (WebView2's start and DevTools included), and inside the page
+  // from its navigation start (what the interface's own loading costs),
+  // read by the same probe that finds the row (within its 20 ms).
+  const pageToTreeMs = await until(
     "the tree",
     () =>
       client.evaluate(
-        `!!document.querySelector('nav [data-item=folder][data-path="site-001"]')`,
+        `document.querySelector('nav [data-item=folder][data-path="site-001"]') ? performance.now() : null`,
       ),
     120_000,
     20,
   );
   const startToTreeMs = performance.now() - started;
+  // The interface's script loaded and run (it is a module: run before
+  // DOMContentLoaded ends).
+  const domContentLoadedMs = await client.evaluate(
+    `performance.getEntriesByType("navigation")[0]?.domContentLoadedEventEnd ?? null`,
+  );
   await client.evaluate(PAGE_HELPERS);
+  await calibratePage(client);
   await sleep(1000);
   const display = await client.evaluate(`(async () => {
     const recorder = window.__measure.frames();
@@ -620,6 +732,8 @@ async function measureHosts(workspace, size) {
   return {
     metrics: {
       [`${p}startToTreeMs`]: startToTreeMs,
+      [`${p}pageToTreeMs`]: pageToTreeMs,
+      [`${p}domContentLoadedMs`]: domContentLoadedMs,
       [`${p}filterAllMs`]: all.settle,
       [`${p}filterAllLongestFrameMs`]: all.longest,
       [`${p}filterAllDomNodes`]: filterAllDomNodes,
@@ -744,7 +858,7 @@ const terminalOf = (pane) =>
  * window's pane; resolves to the app, its page and the pane.
  */
 async function oneTerminal(workspace, preferences) {
-  const { app } = startApp(dataFolder(workspace, preferences));
+  const { app } = await startApp(dataFolder(workspace, preferences));
   const client = await connect();
   await until("the connect view", () =>
     client.evaluate(
@@ -752,6 +866,7 @@ async function oneTerminal(workspace, preferences) {
     ),
   );
   await client.evaluate(PAGE_HELPERS);
+  await calibratePage(client);
   const [pane] = await panesNow(client);
   await quickConnect(client, pane);
   await sleep(500);
@@ -828,7 +943,7 @@ async function measureOneTerminal(workspace) {
 /** Twenty panes (four columns of five), a session each, streaming at once. */
 async function measureTwentyPanes(workspace) {
   const data = dataFolder(workspace);
-  const { app } = startApp(data);
+  const { app } = await startApp(data);
   const client = await connect();
   await until("the connect view", () =>
     client.evaluate(
@@ -836,6 +951,7 @@ async function measureTwentyPanes(workspace) {
     ),
   );
   await client.evaluate(PAGE_HELPERS);
+  await calibratePage(client);
   const split = async (pane, direction) => {
     const before = await panesNow(client);
     await client.evaluate(
@@ -904,6 +1020,16 @@ function median(values) {
 const round = (value) =>
   Math.abs(value) >= 100 ? Math.round(value) : Math.round(value * 10) / 10;
 
+/** How quiet a machine must be for its figures to be compared: median
+ * processor use before the launches at most this, and no build running. */
+const QUIET_CPU_PERCENT = 5;
+/** The fewest runs a side needs for its range to mean something: two
+ * sets of 3 samples of the same thing fall apart (one range wholly above
+ * the other) one time in 10, two sets of 5 one time in 126. */
+const MIN_RUNS_TO_JUDGE = 5;
+/** How far the calibration loop may be off the other side's, as a share. */
+const CALIBRATION_TOLERANCE = 0.1;
+
 function machine(display) {
   const cpus = os.cpus();
   return {
@@ -917,7 +1043,7 @@ function machine(display) {
 }
 
 /** Whether two machines are the same for judging: processor, cores,
- * memory, the window's size and pixel ratio. */
+ * memory, the window's size and pixel ratio, the display's rate. */
 function sameMachine(a, b) {
   return (
     !!a &&
@@ -925,61 +1051,191 @@ function sameMachine(a, b) {
     a.processor === b.processor &&
     a.cores === b.cores &&
     a.memoryGB === b.memoryGB &&
-    JSON.stringify(a.window) === JSON.stringify(b.window)
+    JSON.stringify(a.window) === JSON.stringify(b.window) &&
+    a.refreshFps === b.refreshFps
   );
 }
 
-function commit() {
-  const run = (args) =>
-    spawnSync("git", args, { encoding: "utf8" }).stdout?.trim() ?? "";
-  const head = run(["rev-parse", "--short", "HEAD"]);
-  return run(["status", "--porcelain"]) ? `${head}+changes` : head;
+/** What the build is made from: a change elsewhere (scripts, docs) does
+ * not change what is measured. */
+const BUILD_SOURCES = [
+  "crates",
+  "src",
+  "src-tauri",
+  "index.html",
+  "package.json",
+  "package-lock.json",
+  "Cargo.toml",
+  "Cargo.lock",
+  "vite.config.ts",
+  "svelte.config.js",
+  "tsconfig.json",
+];
+
+const git = (args) =>
+  spawnSync("git", args, { encoding: "utf8" }).stdout?.trim() ?? "";
+
+/**
+ * The app measured: its file's size, time and digest (the same digest is
+ * the same build), and, for this checkout's own build, the commit with
+ * `+changes` when a build source differs from it (scripts and docs do not
+ * count) and whether the file is older than its sources' last commit.
+ */
+function buildOf(folder, own) {
+  const file = join(folder, "enodix.exe");
+  const bytes = readFileSync(file);
+  const { mtime, size } = statSync(file);
+  const build = {
+    file,
+    size,
+    modified: mtime.toISOString(),
+    sha256: createHash("sha256").update(bytes).digest("hex").slice(0, 16),
+  };
+  if (own) {
+    const head = git(["rev-parse", "--short", "HEAD"]);
+    const changed = git(["status", "--porcelain", "--", ...BUILD_SOURCES])
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => line.slice(3));
+    build.commit = changed.length > 0 ? `${head}+changes` : head;
+    if (changed.length > 0) build.changed = changed;
+    const sources = Number(
+      git(["log", "-1", "--format=%ct", "--", ...BUILD_SOURCES]),
+    );
+    build.olderThanSources = mtime.getTime() / 1000 < sources;
+  }
+  return build;
 }
 
-/** Compares `now` with `baseline`; resolves to the regressions. */
-function compare(now, baseline) {
+/** A side's figures: medians, the range of the runs, and its conditions. */
+function summarize(sideData) {
+  const metrics = {};
+  const spread = {};
+  for (const [name, values] of Object.entries(sideData.samples)) {
+    metrics[name] = round(median(values));
+    spread[name] = [round(Math.min(...values)), round(Math.max(...values))];
+  }
+  const { cpu, builds, node, page } = sideData.conditions;
+  return {
+    metrics,
+    spread,
+    conditions: {
+      backgroundCpuPercent: round(median(cpu)),
+      backgroundCpuPercentMax: round(Math.max(...cpu)),
+      buildProcessesMax: Math.max(...builds),
+      calibrationNodeMs: round(median(node)),
+      calibrationPageMs: page.length > 0 ? round(median(page)) : null,
+    },
+  };
+}
+
+/** Why `conditions` are not quiet enough to compare with a baseline. */
+function noisy(conditions) {
+  const reasons = [];
+  if (!conditions) return ["no conditions recorded"];
+  if (conditions.backgroundCpuPercent > QUIET_CPU_PERCENT) {
+    reasons.push(
+      `processors ${conditions.backgroundCpuPercent}% busy before the launches (at most ${QUIET_CPU_PERCENT}%)`,
+    );
+  }
+  if (conditions.buildProcessesMax > 0) {
+    reasons.push(
+      `${conditions.buildProcessesMax} build processes running (none allowed)`,
+    );
+  }
+  return reasons;
+}
+
+/** Why two sides' calibration loops say they ran at different speeds. */
+function calibrationApart(a, b) {
+  const reasons = [];
+  for (const key of ["calibrationNodeMs", "calibrationPageMs"]) {
+    const x = a?.[key];
+    const y = b?.[key];
+    if (x && y && Math.abs(x / y - 1) > CALIBRATION_TOLERANCE) {
+      reasons.push(
+        `${key} ${x} against ${y} (more than ${CALIBRATION_TOLERANCE * 100}% apart)`,
+      );
+    }
+  }
+  return reasons;
+}
+
+/**
+ * Compares `now` with `before` (both summaries) figure by figure. A figure
+ * is worse (or better) only when its median moved beyond the margin AND
+ * the two sides' ranges do not overlap: the change is larger than the
+ * runs' own scatter. Resolves to the figures found worse.
+ */
+function compare(now, before, labels) {
   const rows = [];
   const regressions = [];
-  for (const [name, value] of Object.entries(now)) {
-    const before = baseline?.[name];
+  const range = (spread) => (spread ? `${spread[0]}-${spread[1]}` : "");
+  for (const [name, value] of Object.entries(now.metrics)) {
+    const base = before?.metrics?.[name];
     const judge = judgeOf(name);
+    const [low, high] = now.spread[name];
+    const baseSpread = before?.spread?.[name];
     let verdict = "";
-    if (before === undefined) verdict = "new";
+    if (base === undefined) verdict = "new";
     else if (judge) {
-      const worse =
-        judge.better === "lower"
-          ? value > before * (1 + judge.relative) + judge.absolute
-          : value < before * (1 - judge.relative) - judge.absolute;
-      const better = judge.better === "lower" ? value < before : value > before;
-      verdict = worse ? "WORSE" : better ? "better" : "same";
-      if (worse) regressions.push(name);
-    }
+      const lower = judge.better === "lower";
+      const beyond = lower
+        ? value > base * (1 + judge.relative) + judge.absolute
+        : value < base * (1 - judge.relative) - judge.absolute;
+      const beyondBetter = lower
+        ? value < base * (1 - judge.relative) - judge.absolute
+        : value > base * (1 + judge.relative) + judge.absolute;
+      // Without the baseline's range, its median stands for it.
+      const [baseLow, baseHigh] = baseSpread ?? [base, base];
+      const apartWorse = lower ? low > baseHigh : high < baseLow;
+      const apartBetter = lower ? high < baseLow : low > baseHigh;
+      if (beyond && apartWorse) verdict = "WORSE";
+      else if (beyondBetter && apartBetter) verdict = "better";
+      else verdict = "same";
+      if (verdict === "WORSE") regressions.push(name);
+    } else verdict = "kept";
     const change =
-      before === undefined || before === 0
+      base === undefined || base === 0
         ? ""
-        : `${value >= before ? "+" : ""}${Math.round(((value - before) / before) * 100)}%`;
+        : `${value >= base ? "+" : ""}${Math.round(((value - base) / base) * 100)}%`;
+    const scatter =
+      value === 0
+        ? ""
+        : `${Math.round(((high - low) / Math.abs(value)) * 100)}%`;
     rows.push([
       name,
-      before === undefined ? "" : String(round(before)),
-      String(round(value)),
+      base === undefined ? "" : String(base),
+      range(baseSpread),
+      String(value),
+      range(now.spread[name]),
+      scatter,
       change,
       verdict,
     ]);
   }
-  const widths = [0, 1, 2, 3].map((i) =>
-    Math.max(...rows.map((row) => row[i].length), 8),
+  const header = [
+    "figure",
+    labels[0],
+    "range",
+    labels[1],
+    "range",
+    "spread",
+    "change",
+    "",
+  ];
+  const widths = header.map((cell, i) =>
+    Math.max(cell.length, ...rows.map((row) => row[i].length)),
   );
   console.log("");
-  console.log(
-    ["figure", "baseline", "now", "change", ""]
-      .map((cell, i) => cell.padEnd(widths[i] ?? 0))
-      .join("  "),
-  );
+  console.log(header.map((cell, i) => cell.padEnd(widths[i])).join("  "));
   for (const row of rows) {
     console.log(
       row
         .map((cell, i) =>
-          i === 0 ? cell.padEnd(widths[0]) : cell.padStart(widths[i] ?? 0),
+          i === 0 || i === 7
+            ? cell.padEnd(widths[i])
+            : cell.padStart(widths[i]),
         )
         .join("  "),
     );
@@ -987,123 +1243,233 @@ function compare(now, baseline) {
   return regressions;
 }
 
+const describe = (conditions) =>
+  `processors ${conditions.backgroundCpuPercent}% busy (max ${conditions.backgroundCpuPercentMax}%), ` +
+  `${conditions.buildProcessesMax} build processes at most, calibration ` +
+  `${conditions.calibrationNodeMs} ms here / ${conditions.calibrationPageMs} ms in the page`;
+
 // --------------------------------------------------------------------- main
+
+/** Exit code of a run that could not judge (a busy machine, another
+ * machine, calibrations apart): neither a pass nor a regression. */
+const NOT_JUDGED = 3;
 
 async function main() {
   const options = parseArguments(process.argv.slice(2));
   keepFolders = options.keep;
   if (process.platform !== "win32")
     fail("Windows only (WebView2's DevTools port)");
-  if (!existsSync(join(APP_FOLDER, "enodix.exe"))) {
-    fail(`no ${join(APP_FOLDER, "enodix.exe")}: run npm run app:build first`);
+  const sides = [];
+  if (options.against) {
+    sides.push({ label: "reference", folder: options.against, own: false });
   }
+  sides.push({ label: "this build", folder: APP_FOLDER, own: true });
+  for (const one of sides) {
+    if (!existsSync(join(one.folder, "enodix.exe"))) {
+      fail(
+        `no ${join(one.folder, "enodix.exe")}${one.own ? ": run npm run app:build first" : ""}`,
+      );
+    }
+    one.build = buildOf(one.folder, one.own);
+    one.samples = {};
+    one.conditions = conditionsOf();
+  }
+  const own = sides.at(-1);
+  if (own.build.olderThanSources) {
+    console.log(
+      `WARNING: ${own.build.file} is older than the last commit of its sources: build it again (npm run app:build)`,
+    );
+  }
+  if (own.build.changed) {
+    console.log(
+      `note: the build's sources differ from ${own.build.commit.replace("+changes", "")}: ${own.build.changed.join(", ")}`,
+    );
+  }
+  if (options.against && own.build.sha256 === sides[0].build.sha256) {
+    console.log("note: the reference is the same file as this build");
+  }
+
   userData = temporaryFolder("enodix-measure-webview-");
   await startServer();
   const size = `${options.hosts}x${options.folders}`;
-  const samples = {};
   const keep = (metrics) => {
     for (const [name, value] of Object.entries(metrics)) {
-      if (typeof value === "number") (samples[name] ??= []).push(value);
+      if (typeof value === "number") (side.samples[name] ??= []).push(value);
     }
   };
-  let display = { window: null, fps: null };
+  const display = { window: null, fps: null };
+  const hostsWorkspace = options.parts.includes("hosts")
+    ? (() => {
+        const started = performance.now();
+        const workspace = generateWorkspace(options.hosts, options.folders);
+        console.log(
+          `workspace: ${options.hosts} hosts in ${options.folders} folders, made in ${Math.round(performance.now() - started)} ms`,
+        );
+        return workspace;
+      })()
+    : null;
+  const terminalWorkspace = generateWorkspace(1, 1);
 
-  if (options.parts.includes("hosts")) {
-    const started = performance.now();
-    const workspace = generateWorkspace(options.hosts, options.folders);
-    console.log(
-      `workspace: ${options.hosts} hosts in ${options.folders} folders, made in ${Math.round(performance.now() - started)} ms`,
+  // A first launch of each build, not counted: WebView2 makes its data
+  // folder and the system caches the files, as on any start but the very
+  // first. Its conditions are not kept either.
+  for (const one of sides) {
+    side = { ...one, conditions: conditionsOf() };
+    const { app } = await startApp(
+      dataFolder(hostsWorkspace ?? terminalWorkspace),
     );
-    // A first launch, not counted: WebView2 makes its data folder and the
-    // system caches the files, as on any start but the very first.
-    {
-      const { app } = startApp(dataFolder(workspace));
-      const client = await connect();
-      await until(
-        "the tree",
-        () =>
-          client.evaluate(`!!document.querySelector('nav [data-item=folder]')`),
-        120_000,
-      );
-      await stopApp(app, client);
-    }
-    for (let run = 1; run <= options.runs; run++) {
-      const { metrics, window } = await measureHosts(workspace, size);
-      display.window = window;
-      keep(metrics);
-      console.log(
-        `hosts run ${run}: ${JSON.stringify(metrics, (_, v) => (typeof v === "number" ? round(v) : v))}`,
-      );
+    const client = await connect();
+    await until(
+      "the app",
+      () =>
+        client.evaluate(
+          `!!document.querySelector('nav [data-item=folder], .slot.connect input[name=host]')`,
+        ),
+      120_000,
+    );
+    await stopApp(app, client);
+  }
+
+  // The builds take turns, in an order that turns round every run (A B,
+  // B A, ...), so that a load that rises or falls weighs on both alike.
+  for (let run = 1; run <= options.runs; run++) {
+    const order = run % 2 ? sides : [...sides].reverse();
+    for (const one of order) {
+      side = one;
+      const label = sides.length > 1 ? ` (${one.label})` : "";
+      if (hostsWorkspace) {
+        const { metrics, window } = await measureHosts(hostsWorkspace, size);
+        display.window = window;
+        keep(metrics);
+        console.log(
+          `hosts run ${run}${label}: ${JSON.stringify(metrics, (_, v) => (typeof v === "number" ? round(v) : v))}`,
+        );
+      }
+      if (options.parts.includes("terminal")) {
+        const single = await measureOneTerminal(terminalWorkspace);
+        display.window ??= single.window;
+        const many = await measureTwentyPanes(terminalWorkspace);
+        const metrics = { ...single, ...many };
+        keep(metrics);
+        console.log(
+          `terminal run ${run}${label}: ${JSON.stringify(metrics, (_, v) => (typeof v === "number" ? round(v) : v))}`,
+        );
+      }
     }
   }
-  if (options.parts.includes("terminal")) {
-    const workspace = generateWorkspace(1, 1);
-    for (let run = 1; run <= options.runs; run++) {
-      const one = await measureOneTerminal(workspace);
-      display.window ??= one.window;
-      const many = await measureTwentyPanes(workspace);
-      const metrics = { ...one, ...many };
-      keep(metrics);
-      console.log(
-        `terminal run ${run}: ${JSON.stringify(metrics, (_, v) => (typeof v === "number" ? round(v) : v))}`,
-      );
-    }
-  }
-  const metrics = Object.fromEntries(
-    Object.entries(samples).map(([name, values]) => [
-      name,
-      round(median(values)),
-    ]),
-  );
-  display.fps = metrics.displayFps ?? null;
+
+  for (const one of sides) one.summary = summarize(one);
+  display.fps = own.summary.metrics.displayFps ?? null;
   const result = {
-    commit: commit(),
     date: new Date().toISOString().slice(0, 10),
     runs: options.runs,
     machine: machine(display),
-    metrics,
+    build: own.build,
+    conditions: own.summary.conditions,
+    metrics: own.summary.metrics,
+    spread: own.summary.spread,
   };
+  if (options.against) {
+    result.reference = {
+      build: sides[0].build,
+      conditions: sides[0].summary.conditions,
+      metrics: sides[0].summary.metrics,
+      spread: sides[0].summary.spread,
+    };
+  }
   mkdirSync(join("target", "measure"), { recursive: true });
   writeFileSync(
     join("target", "measure", "last.json"),
     `${JSON.stringify(result, null, 2)}\n`,
   );
 
-  const baseline = existsSync(options.baseline)
-    ? JSON.parse(readFileSync(options.baseline, "utf8"))
-    : null;
-  const judged =
-    options.strict || sameMachine(baseline?.machine, result.machine);
-  const regressions = compare(metrics, baseline?.metrics);
+  // What it is compared with: the reference measured alongside, or the
+  // baseline file.
+  let before;
+  let labels;
+  const unjudged = [];
+  if (options.runs < MIN_RUNS_TO_JUDGE) {
+    unjudged.push(
+      `${options.runs} runs: at least ${MIN_RUNS_TO_JUDGE} are needed for the ranges to mean anything`,
+    );
+  }
+  if (options.against) {
+    before = sides[0].summary;
+    labels = ["reference", "this"];
+    unjudged.push(
+      ...calibrationApart(own.summary.conditions, before.conditions).map(
+        (reason) => `the two builds ran at different speeds: ${reason}`,
+      ),
+    );
+  } else {
+    const baseline = existsSync(options.baseline)
+      ? JSON.parse(readFileSync(options.baseline, "utf8"))
+      : null;
+    before = baseline;
+    labels = ["baseline", "now"];
+    if (!baseline) unjudged.push(`no baseline in ${options.baseline}`);
+    else {
+      if (!sameMachine(baseline.machine, result.machine)) {
+        unjudged.push("the baseline was made on another machine or display");
+      }
+      unjudged.push(
+        ...noisy(result.conditions).map((reason) => `this run: ${reason}`),
+        ...noisy(baseline.conditions).map(
+          (reason) => `the baseline: ${reason}`,
+        ),
+        ...calibrationApart(result.conditions, baseline.conditions).map(
+          (reason) =>
+            `this machine runs at another speed than the baseline's: ${reason}`,
+        ),
+      );
+    }
+  }
+  const regressions = compare(result, before, labels);
   console.log("");
+  for (const one of sides) {
+    console.log(`${one.label}: ${describe(one.summary.conditions)}`);
+  }
+  if (!options.against && before?.conditions) {
+    console.log(`baseline: ${describe(before.conditions)}`);
+  }
   console.log(`written to ${join("target", "measure", "last.json")}`);
 
   if (options.save) {
+    const quiet = noisy(result.conditions);
+    if (quiet.length > 0 && !options.force) {
+      console.log(
+        `NOT SAVED: the machine was not quiet (${quiet.join("; ")}); --force saves anyway`,
+      );
+      cleanUp();
+      process.exit(NOT_JUDGED);
+    }
+    const baseline = existsSync(options.baseline)
+      ? JSON.parse(readFileSync(options.baseline, "utf8"))
+      : null;
+    const keepOld = sameMachine(baseline?.machine, result.machine);
     const merged = {
       ...result,
-      metrics: {
-        ...(sameMachine(baseline?.machine, result.machine)
-          ? baseline?.metrics
-          : {}),
-        ...metrics,
-      },
+      metrics: { ...(keepOld ? baseline.metrics : {}), ...result.metrics },
+      spread: { ...(keepOld ? baseline.spread : {}), ...result.spread },
     };
+    delete merged.reference;
     writeFileSync(options.baseline, `${JSON.stringify(merged, null, 2)}\n`);
     console.log(`saved as the baseline in ${options.baseline}`);
   }
   cleanUp();
-  if (!baseline) {
-    console.log("no baseline to compare with");
-  } else if (!judged) {
+  if (options.save) return;
+  if (unjudged.length > 0 && !options.strict) {
+    console.log("NOT JUDGED (compared, not judged; --strict to judge anyway):");
+    for (const reason of unjudged) console.log(`  - ${reason}`);
+    process.exit(NOT_JUDGED);
+  }
+  if (regressions.length > 0) {
     console.log(
-      "the baseline was made on another machine: compared, not judged (--strict to judge)",
-    );
-  } else if (regressions.length > 0 && !options.save) {
-    console.log(
-      `worse than the baseline beyond the margin: ${regressions.join(", ")}`,
+      `WORSE beyond the margin and the runs' spread: ${regressions.join(", ")}`,
     );
     process.exit(1);
   }
+  console.log("nothing worse beyond the margin and the runs' spread");
 }
 
 main().catch((error) => fail(error.stack ?? String(error)));

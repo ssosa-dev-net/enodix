@@ -1,15 +1,23 @@
 {
-  "commit": "8db53ec+changes",
   "date": "2026-11-28",
   "runs": 3,
+  "note": "Made on a quieter machine before the script recorded the machine's state: no conditions, so nothing is judged against it until it is remade with --save on a quiet machine. The build measured was 8db53ec (its sources unchanged; the +changes then was the new script itself).",
   "machine": {
     "processor": "13th Gen Intel(R) Core(TM) i9-13900K",
     "cores": 32,
     "memoryGB": 64,
     "system": "Windows_NT 10.0.26300",
-    "window": [1100, 720, 1],
+    "window": [
+      1100,
+      720,
+      1
+    ],
     "refreshFps": 240
   },
+  "build": {
+    "commit": "8db53ec"
+  },
+  "conditions": null,
   "metrics": {
     "hosts.5000x100.startToTreeMs": 1618,
     "hosts.5000x100.filterAllMs": 467,
