@@ -42,8 +42,8 @@ use sha2::Digest;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
 
-use super::sftp::file_error;
 use super::scp::checked;
+use super::sftp::file_error;
 use super::{FileConnection, FileError, Files, Lost, NoSftp, Protocol, Scp, ScpError, Sftp};
 
 /// How much of a file is read (or written) at a time, locally.

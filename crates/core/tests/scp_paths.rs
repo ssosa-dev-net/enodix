@@ -12,8 +12,7 @@ use std::path::{Path, PathBuf};
 
 use enodix_core::files::{
     scp_path, FileConnection, Files, Link, NoSftp, Outcome, Partial, RefusedPath, Scp, ScpError,
-    Transfer,
-    TransferError, Transfers, UnsafePath, SCP_PATH_MAX, SCP_QUOTED,
+    Transfer, TransferError, Transfers, UnsafePath, SCP_PATH_MAX, SCP_QUOTED,
 };
 use support::{known_hosts, TestSshServer, WAIT};
 use tempfile::TempDir;

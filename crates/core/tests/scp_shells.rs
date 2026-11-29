@@ -220,7 +220,13 @@ const SHELLS: &[Shell] = &[
     Shell {
         name: "Windows PowerShell",
         program: "powershell",
-        args: &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"],
+        args: &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ],
         prelude: POWERSHELL,
         newline: "[Console]::Out.Write(\"`n\")",
         extension: "ps1",
@@ -228,7 +234,13 @@ const SHELLS: &[Shell] = &[
     Shell {
         name: "PowerShell 7",
         program: "pwsh",
-        args: &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"],
+        args: &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ],
         prelude: POWERSHELL,
         newline: "[Console]::Out.Write(\"`n\")",
         extension: "ps1",
@@ -245,7 +257,11 @@ fn run(shell: &Shell, commands: &[String], folder: &Path) -> Option<Vec<String>>
         script.push_str(shell.newline);
         script.push('\n');
     }
-    let file = folder.join(format!("{}.{}", shell.name.replace(' ', "-"), shell.extension));
+    let file = folder.join(format!(
+        "{}.{}",
+        shell.name.replace(' ', "-"),
+        shell.extension
+    ));
     let mut written = std::fs::File::create(&file).unwrap();
     if shell.extension == "ps1" {
         // Windows PowerShell reads a script without a byte order mark in
