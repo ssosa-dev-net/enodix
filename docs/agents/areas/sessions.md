@@ -618,7 +618,7 @@ parameters }`, `serial_ports`, `session_break`, `Opened.transport`.
   a sentence naming what a port looks like, `fits_any(name)`). Windows: a
   bare device name with no `\`, `/`, `:`, wildcard, blank or control
   character and not all dots (`COM3`, `CNCA0`), optionally after `\\.\`.
-  Unix: `/dev/tty<name>`, `/dev/cu<name>`, `/dev/pts/<x>`, `/dev/serial/<x>`,
+  Unix: `/dev/tty<name>`, `/dev/cu<name>`, `/dev/pts/<digits>`, `/dev/serial/<x>`,
   no `..` component; since #202 not `/dev/tty` or `/dev/cu` alone, not
   `/dev/tty` followed only by digits (the Linux virtual consoles, any number),
   not `/dev/pts/ptmx` (opens a pty master), nothing below a device

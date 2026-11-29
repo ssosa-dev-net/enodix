@@ -90,6 +90,125 @@ impl KeychainStore {
             secrets: os::targets(&format!("{}.secret:*", self.prefix))?.len(),
         })
     }
+
+    /// The prefix the entries are named with.
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// Writes every entry of `former` (the same entries under another
+    /// prefix: the app's former identifier, #185) under this store's
+    /// prefix, as it is, each read back as it is written. `former` is not
+    /// changed. An entry already here with the same secret is left as it
+    /// is (a move cut short wrote it); one here with another secret is
+    /// kept and the former one is not copied ([`CopiedEntries::kept`]); a
+    /// former entry that cannot be read as the app's is not copied
+    /// ([`CopiedEntries::unreadable`]).
+    pub fn copy_entries_from(&self, former: &KeychainStore) -> Result<CopiedEntries, StoreError> {
+        let mut copied = CopiedEntries::default();
+        for pair in self.pairs_with(former)? {
+            let Some(blob) = os::read(&pair.former)? else {
+                continue;
+            };
+            let Some(username) = (pair.kind.username)(&blob) else {
+                copied.unreadable.push(pair.former);
+                continue;
+            };
+            match os::read(&pair.current)? {
+                Some(here) if *here == *blob => copied.already += 1,
+                Some(_) => copied.kept.push(pair.current),
+                None => {
+                    os::write(&pair.current, &username, pair.kind, &blob)?;
+                    match os::read(&pair.current)? {
+                        Some(here) if *here == *blob => copied.copied += 1,
+                        _ => {
+                            return Err(StoreError(format!(
+                                "{} was not kept when it was copied",
+                                pair.current
+                            )))
+                        }
+                    }
+                }
+            }
+        }
+        Ok(copied)
+    }
+
+    /// Removes each entry of `former` whose copy here holds the same
+    /// secret, read again just before: an entry with no copy here, or a
+    /// copy that differs, stays. Returns how many were removed.
+    pub fn remove_copied_from(&self, former: &KeychainStore) -> Result<usize, StoreError> {
+        let mut removed = 0;
+        for pair in self.pairs_with(former)? {
+            let (Some(blob), Some(here)) = (os::read(&pair.former)?, os::read(&pair.current)?)
+            else {
+                continue;
+            };
+            if *here == *blob && os::delete(&pair.former)? {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Removes each entry here that is a copy of the entry of `former` of
+    /// the same name (the same secret): undoes
+    /// [`copy_entries_from`](Self::copy_entries_from) for a move that is
+    /// given up. `former` is not changed; an entry here that differs stays.
+    pub fn remove_copies_of(&self, former: &KeychainStore) -> Result<usize, StoreError> {
+        let mut removed = 0;
+        for pair in self.pairs_with(former)? {
+            let (Some(blob), Some(here)) = (os::read(&pair.former)?, os::read(&pair.current)?)
+            else {
+                continue;
+            };
+            if *here == *blob && os::delete(&pair.current)? {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Every entry of `former`, named exactly with its prefix (the
+    /// system's filter ignores case), with the name it has here.
+    fn pairs_with(&self, former: &KeychainStore) -> Result<Vec<Pair>, StoreError> {
+        let mut pairs = Vec::new();
+        for (separator, kind) in [(":", &PROFILE), (".secret:", &SECRET)] {
+            let start = format!("{}{separator}", former.prefix);
+            for target in os::targets(&format!("{start}*"))? {
+                if let Some(rest) = target.strip_prefix(&start) {
+                    pairs.push(Pair {
+                        current: format!("{}{separator}{rest}", self.prefix),
+                        former: target.clone(),
+                        kind,
+                    });
+                }
+            }
+        }
+        Ok(pairs)
+    }
+}
+
+/// One entry under a former prefix and its name under this one.
+struct Pair {
+    former: String,
+    current: String,
+    kind: &'static EntryKind,
+}
+
+/// What [`KeychainStore::copy_entries_from`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CopiedEntries {
+    /// Written here and read back.
+    pub copied: usize,
+    /// Here already, with the same secret.
+    pub already: usize,
+    /// Names here that hold another secret than the former entry: kept,
+    /// the former entry left where it is.
+    pub kept: Vec<String>,
+    /// Former entries that are not the app's (cannot be read as a profile
+    /// or a secret): left where they are.
+    pub unreadable: Vec<String>,
 }
 
 /// How many entries [`KeychainStore::remove_all`] removed (or, from
@@ -108,15 +227,28 @@ pub struct RemovedEntries {
 struct EntryKind {
     comment: &'static str,
     noun: &'static str,
+    /// The user name an entry of this kind is written with, from its
+    /// secret; `None` when it is not one.
+    username: fn(&[u8]) -> Option<String>,
 }
 
 const PROFILE: EntryKind = EntryKind {
     comment: "Credential profile (written by the app; edit it there)",
     noun: "the profile",
+    username: |blob| {
+        serde_json::from_slice::<Entry>(blob)
+            .ok()
+            .map(|entry| entry.profile.username)
+    },
 };
 const SECRET: EntryKind = EntryKind {
     comment: "Named secret (written by the app; edit it there)",
     noun: "the secret",
+    username: |blob| {
+        serde_json::from_slice::<SecretEntry>(blob)
+            .ok()
+            .map(|entry| entry.name)
+    },
 };
 
 /// What one keychain entry of a named secret holds.

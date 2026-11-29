@@ -1996,7 +1996,18 @@ async function captureFailure(folder) {
           text: shorten(element),
         }));
         const middle = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+        const tabs = [...document.querySelectorAll("[role=tab]")].map((tab) => ({
+          id: tab.dataset.tab,
+          name: tab.querySelector("[data-tab-name]")?.textContent?.trim() ?? shorten(tab),
+          state: tab.dataset.tabState ?? null,
+          selected: tab.getAttribute("aria-selected"),
+        }));
+        const statuses = [...document.querySelectorAll("[role=status], [role=alert]")].map(
+          (element) => ({ role: element.getAttribute("role"), text: shorten(element) }),
+        );
         return {
+          tabs,
+          statuses,
           label,
           title: document.title,
           size: [innerWidth, innerHeight],
@@ -5948,6 +5959,12 @@ async function snippets({
   await fillForm({ "snippet-name": "Smoke renamed" }, "[data-snippet-form]");
   await until("the renamed snippet in the workspace", () =>
     fileText().startsWith("Smoke renamed:\n  group: Smoke\n"),
+  );
+  // The panel lists the new name once the workspace's reload reached it,
+  // which is after the file was written (main failed here once: "is not
+  // on screen").
+  await until("the renamed snippet in the panel", () =>
+    exists('[data-snippet-delete="Smoke renamed"]'),
   );
   await clickOn('[data-snippet-delete="Smoke renamed"]');
   await until("the delete confirmation", () =>
@@ -16066,6 +16083,55 @@ async function tabsAndPanes({
   await screenshot("split-panes");
   step("the window split right and down, each pane showing its own session");
 
+  // The divider between panes (#103): keys, the mouse and a double click
+  // move it, and the panes follow. The top-right pane has a least width, so
+  // the split is not asked to be even: only that the panes change.
+  const divider = "[data-divider=right]";
+  const firstPaneWidth = () =>
+    evaluate(
+      `document.querySelector("${divider}").previousElementSibling.getBoundingClientRect().width`,
+    );
+  const dividerRatio = () =>
+    evaluate(
+      `Number(document.querySelector("${divider}").getAttribute("aria-valuenow"))`,
+    );
+  const keyDivider = (key) =>
+    evaluate(
+      `document.querySelector("${divider}").dispatchEvent(new KeyboardEvent("keydown", { key: ${json(key)}, bubbles: true }))`,
+    );
+  const evenWidth = await firstPaneWidth();
+  if ((await dividerRatio()) !== 50) fail("the split did not start even");
+  // One key at a time, each answered by the core before the next.
+  for (let i = 1; i <= 5; i += 1) {
+    await keyDivider("ArrowLeft");
+    await until(`key ${i} moved the divider to ${50 - 2 * i}%`, async () => {
+      return (await dividerRatio()) === 50 - 2 * i;
+    });
+  }
+  await until("the first pane got narrower", async () => {
+    return (await firstPaneWidth()) < evenWidth - 20;
+  });
+  const afterKeys = await firstPaneWidth();
+  await mouseClick(evaluate, divider, { double: true });
+  await until("a double click evened the panes", async () => {
+    return (
+      (await dividerRatio()) === 50 && (await firstPaneWidth()) > afterKeys + 20
+    );
+  });
+  // A drag with the mouse: the first pane follows the pointer, and the core
+  // keeps the ratio.
+  await drag(divider, divider, -120);
+  await until("the divider followed the mouse", async () => {
+    const width = await firstPaneWidth();
+    return width < evenWidth - 80 && (await dividerRatio()) < 45;
+  });
+  const dragged = await dividerRatio();
+  await mouseClick(evaluate, divider, { double: true });
+  await until("evened again", async () => (await dividerRatio()) === 50);
+  step(
+    `the divider between panes moved by the arrow keys and by the mouse (to ${dragged}%), and a double click evened the panes`,
+  );
+
   // The window's buttons (#80) end the top-right pane's bar, cover no tab,
   // and only the bars at the window's top drag it.
   const frame = await evaluate(`(() => {
@@ -16499,6 +16565,55 @@ async function multiSend({
   await until("that typing in the other member", () => ran(b, "multisend3"));
   step(
     "a disconnected member was marked and skipped, and received again after reconnecting",
+  );
+
+  // A member that reconnects while a line is being typed waits for the next
+  // line, and its header says so (#118): it never gets the tail of a
+  // command (`ip route` for `no ip route`).
+  await show(a);
+  await sessionAction(evaluate, "disconnect", slot(a));
+  await until(
+    "the member disconnected before the line",
+    async () => (await tabOf(a)).member === "not-receiving",
+  );
+  await show(b);
+  await type("multisend4");
+  await show(a);
+  await type("\r");
+  await until(
+    "the member reconnected in the middle of the line",
+    async () => (await tabOf(a)).member === "receiving",
+  );
+  await show(b);
+  await type("Z");
+  await show(a);
+  await until("the waiting-for-the-next-line note", () =>
+    exists(`${slot(a)} [data-waiting-for-line]`),
+  );
+  await screenshot("multi-send-waiting-for-line");
+  await show(b);
+  await type("\r");
+  await until("the line run in the member that began it", () =>
+    ran(b, "multisend4Z"),
+  );
+  await show(a);
+  await sleep(500);
+  if (await ran(a, "multisend4Z")) fail("the member got the tail of a line");
+  await until(
+    "the note gone once the line is over",
+    async () => !(await exists(`${slot(a)} [data-waiting-for-line]`)),
+  );
+  await until("the reconnected member's prompt", async () =>
+    /test-ssh\$ *$/.test((await screenOfTab(a)).trimEnd()),
+  );
+  await type("multisend5\r");
+  await until("the next line in the member that waited", () =>
+    ran(a, "multisend5"),
+  );
+  await show(b);
+  await until("the next line in the other member", () => ran(b, "multisend5"));
+  step(
+    "a member that reconnected mid-line said it waited for the next line, got none of the tail, and received the next line",
   );
 
   // A production session asks before it joins, with Cancel focused; so
@@ -17307,6 +17422,15 @@ async function sessionWindows({ evaluate, devtools, screenshot, step }) {
   await show(back.id);
   if (!(await ranAnywhere(evaluate, slot(back.id), "winmoved")))
     fail("Dock back lost the scrollback");
+  // The shortcut below moves the session only when the pane says it may
+  // (`moveRefusal`: not while it is connecting, a question is open, ...);
+  // a refused one gives no sign, which is how "the window session-2" once
+  // never came (#205, no picture). So wait for the state the app asks for.
+  await until(
+    "the docked session connected",
+    async () =>
+      (await tabs()).find((tab) => tab.id === back.id)?.state === "connected",
+  );
   step("Dock back returned it to a tab here, with its scrollback");
 
   // By the shortcut, while a listing arrives: unbroken in the window.

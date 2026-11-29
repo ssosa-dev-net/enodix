@@ -319,23 +319,55 @@ function nsisText(text) {
   return text.replaceAll("$", "$$$$");
 }
 
+/** The app's former identifiers, oldest first, as the core defines them
+ * (#185). */
+function formerIdentifiers() {
+  const source = readFileSync(
+    join(ROOT, "crates", "core", "src", "data_folders", "former_name.rs"),
+    "utf8",
+  );
+  const found = source.match(
+    /pub const FORMER_IDENTIFIERS: &\[&str\] = &\[([^\]]*)\];/,
+  );
+  const names = found
+    ? [...found[1].matchAll(/"([^"]+)"/g)].map((name) => name[1])
+    : [];
+  if (names.length === 0) fail("the core defines no FORMER_IDENTIFIERS");
+  if (names.includes(tauriConfig.identifier))
+    fail("a former identifier is the current one");
+  return names;
+}
+
 /** Writes the installer hooks Tauri is given: enodix's values, then
  * src-tauri/installer/hooks.nsh (which explains them); returns the path. */
 function writeInstallerHooks() {
+  const formers = formerIdentifiers();
   const defines = {
     ENODIX_PRODUCT: productName,
     ENODIX_PUBLISHER: publisher,
     ENODIX_DESCRIPTION: tauriConfig.bundle?.shortDescription ?? productName,
     // Tauri's MANUFACTURER when no publisher is set: the vendor key of the
-    // releases made before one was.
-    ENODIX_OLD_VENDOR: tauriConfig.identifier.split(".")[1],
+    // releases made before one was, all of them under the oldest identifier.
+    ENODIX_OLD_VENDOR: formers[0].split(".")[1],
     ENODIX_CLI: CLI_EXE,
     ENODIX_WHEEL: wheel,
+    // The former identifiers (#185), for the uninstaller's message.
+    ENODIX_FORMER_IDENTIFIERS: formers.join(" or "),
   };
   const file = join(ROOT, "target", "installer-hooks.nsh");
   const lines = Object.entries(defines).map(
     ([name, value]) => `!define ${name} "${nsisText(value)}"`,
   );
+  // What is left under each former identifier (#185), removed by the
+  // uninstaller: NSIS has no loop over a list of names.
+  lines.push("!macro ENODIX_REMOVE_FORMER_FOLDERS");
+  for (const name of formers) {
+    for (const parent of ["$APPDATA", "$LOCALAPPDATA"]) {
+      const folder = `${parent}\\${nsisText(name)}`;
+      lines.push(`  Delete "${folder}"`, `  RMDir /r "${folder}"`);
+    }
+  }
+  lines.push("!macroend");
   lines.push(`!include "${join(ROOT, "src-tauri", "installer", "hooks.nsh")}"`);
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, `${lines.join("\r\n")}\r\n`);

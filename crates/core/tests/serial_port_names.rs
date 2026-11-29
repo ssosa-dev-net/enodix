@@ -105,6 +105,7 @@ const NOT_UNIX_PORTS: &[&str] = &[
     "/dev/tty64",
     "/dev/tty0123456789",
     "/dev/pts/ptmx",
+    "/dev/pts/abc",
     // Not devices: something below a device, or below a terminal's folder.
     "/dev/ttyUSB0/x",
     "/dev/tty/x",
@@ -153,11 +154,25 @@ fn anything_else_is_refused_by_the_unix_rule_saying_what_a_port_looks_like() {
 }
 
 #[test]
-fn a_refused_terminal_says_what_a_port_is_not() {
+fn a_refused_terminal_says_what_a_port_is_not_and_a_real_port_has_nothing_to_say() {
     for name in ["/dev/tty", "/dev/cu", "/dev/tty1", "/dev/pts/ptmx"] {
         let problem = PortNameRule::Unix.problem(name).unwrap();
         assert!(problem.contains("virtual console"), "{name:?}: {problem}");
     }
+    for name in ["/dev/ttyS0", "/dev/pts/3"] {
+        assert_eq!(PortNameRule::Unix.problem(name), None, "{name:?}");
+    }
+}
+
+#[test]
+fn the_length_cap_counts_and_says_bytes() {
+    // 108 characters of three bytes each: 324 bytes.
+    let name = format!("/dev/tty{}", "日".repeat(108));
+    let problem = PortNameRule::Unix.problem(&name).unwrap();
+    assert!(
+        problem.contains("at most 256 bytes") && problem.contains("has 332"),
+        "{problem}"
+    );
 }
 
 #[test]
@@ -168,7 +183,7 @@ fn a_name_is_at_most_a_few_hundred_characters_under_both_rules() {
     let problem = PortNameRule::Unix
         .problem(&unix(MAX_PORT_NAME_LEN + 1))
         .expect("one byte too long");
-    assert!(problem.contains("at most 256 characters"), "{problem}");
+    assert!(problem.contains("at most 256 bytes"), "{problem}");
     let windows = |length: usize| "C".repeat(length);
     assert_eq!(
         PortNameRule::Windows.problem(&windows(MAX_PORT_NAME_LEN)),
@@ -177,7 +192,7 @@ fn a_name_is_at_most_a_few_hundred_characters_under_both_rules() {
     let problem = PortNameRule::Windows
         .problem(&windows(MAX_PORT_NAME_LEN + 1))
         .expect("one byte too long");
-    assert!(problem.contains("at most 256 characters"), "{problem}");
+    assert!(problem.contains("at most 256 bytes"), "{problem}");
     // A workspace cannot hold one either, whatever the system.
     assert!(PortNameRule::fits_any(&unix(MAX_PORT_NAME_LEN)));
     assert!(!PortNameRule::fits_any(&unix(MAX_PORT_NAME_LEN + 1)));

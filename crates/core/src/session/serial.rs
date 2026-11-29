@@ -103,7 +103,7 @@ impl PortNameRule {
     pub fn problem(self, name: &str) -> Option<String> {
         if name.len() > MAX_PORT_NAME_LEN {
             return Some(format!(
-                "a serial port's name is at most {MAX_PORT_NAME_LEN} characters long, this one has {}",
+                "a serial port's name is at most {MAX_PORT_NAME_LEN} bytes long, this one has {}",
                 name.len()
             ));
         }
@@ -161,8 +161,8 @@ fn unix_port_name(name: &str) -> bool {
         }
         // `/dev/cu` alone is no device.
         "/dev/cu" => !rest.is_empty() && !rest.contains('/'),
-        // `/dev/pts/ptmx` opens a new pty master; a slave is a number.
-        "/dev/pts/" => !rest.is_empty() && rest != "ptmx" && !rest.contains('/'),
+        // A pty slave is a number; `/dev/pts/ptmx` opens a new pty master.
+        "/dev/pts/" => !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()),
         // `/dev/serial/` is a folder: a device is under it.
         _ => !rest.is_empty(),
     };

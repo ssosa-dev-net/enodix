@@ -585,6 +585,9 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   `SMOKE_SCREENSHOTS` folder (the capture gives up after 90 s; without the
   variable the failure says to set it), so the artifact says what was on
   screen (#73).
+  `failed.txt` also lists the tabs with their states and the status and alert
+  lines (the reason a shortcut was refused, such as `moveRefusal`'s, shows
+  there).
   A click or a key must wait for what the step before it left closing: after
   a dialog's form, wait for the dialog to be gone (`dialogClosed`), not only
   for its effect on disk, or the next click lands on the backdrop.

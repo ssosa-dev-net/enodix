@@ -46,8 +46,9 @@ The app appears in the application menu with its icon.
 - **Serial ports** are the system's (`/dev/ttyUSB0`, `/dev/ttyS0`, ...).
   Opening one usually needs your user in the `dialout` group. Only a
   terminal device under `/dev/tty*`, `/dev/cu*`, `/dev/pts/` or
-  `/dev/serial/` is opened (see the serial settings in the inventory
-  guide); a Bluetooth `/dev/rfcomm0` is not, for now.
+  `/dev/serial/` is opened, but not `/dev/tty`, a virtual console such as
+  `/dev/tty1` or `/dev/pts/ptmx`, and a name is at most 256 bytes (see the
+  serial settings in the inventory guide); a Bluetooth `/dev/rfcomm0` is not, for now.
 - **Light and dark.** With the theme on "system", the .deb and the .rpm
   follow the desktop's light and dark switch while they run. The AppImage
   picks Adwaita light or dark when it starts, from the desktop's colour
@@ -70,8 +71,12 @@ The packages install:
   with the third-party notices beside it as `THIRD-PARTY-NOTICES.txt`.
 
 Settings, the vault, known hosts, logs, job results, config backups and the
-Python environment all live in one folder, `~/.local/share/dev.enodix.app`
+Python environment all live in one folder, `~/.local/share/dev.enodix.enodix`
 (`$XDG_DATA_HOME`).
+Up to 0.8.1 it was `~/.local/share/dev.enodix.app`: the first start of a
+later version moves what is in it, keeping its permissions, and leaves a
+short text file of that name saying where it went ([Upgrading from 0.8 or
+earlier](install.md#upgrading-from-08-or-earlier)).
 
 The AppImage carries the binary and the wheel inside it, so scripts run
 outside the app need `ENODIX_CLI` set (see [Python and
@@ -87,9 +92,11 @@ Remove the package with the package manager:
 That takes away the program, `enodix-cli`, the wheel, the licence, the
 notices and the menu entry. For the AppImage, delete the file.
 
-Your data stays in `~/.local/share/dev.enodix.app` either way, so a later
+Your data stays in `~/.local/share/dev.enodix.enodix` either way, so a later
 install finds it. Delete that folder to remove settings, the vault, known
 hosts, logs, job results, config backups and the Python environment too.
+Delete the file `~/.local/share/dev.enodix.app` too, if an upgrade from
+0.8 or earlier left it.
 Nothing is kept in a system keychain on Linux.
 
 ## Limits

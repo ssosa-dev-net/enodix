@@ -44,6 +44,9 @@ pub struct ScpMode {
     /// The folder served; `None`: SCP is not offered (exec refused).
     pub root: Option<PathBuf>,
     pub quirks: Vec<ScpQuirk>,
+    /// The name a fetch's header gives the file instead of its own (a
+    /// device naming it as it likes, #91).
+    pub header_name: Option<String>,
 }
 
 /// The plain text cEOS answers at privilege 1.
@@ -55,23 +58,103 @@ pub const NOT_FOUND: &str = "sh: scp: not found";
 /// How many SCP transfers the server is running now.
 pub type Running = Arc<AtomicUsize>;
 
-/// `scp -t <path>` or `scp -f <path>`: sending (to the server) or not.
+/// Every exec request's command line, byte for byte, in order.
+pub type Execs = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
+/// The words a POSIX shell (`sh -c`) runs for `command`, or why it would
+/// do something else than run one program with literal words: a second
+/// command, a pipe, a redirection, an expansion, a glob, a comment, a
+/// tilde (#91). Quotes and backslashes are read as `sh` reads them.
+pub fn shell_words(command: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = command.chars();
+    let unterminated = || "an unterminated quote".to_owned();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next().ok_or_else(unterminated)? {
+                        '\'' => break,
+                        c => word.push(c),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next().ok_or_else(unterminated)? {
+                        '"' => break,
+                        '\\' => match chars.next().ok_or_else(unterminated)? {
+                            c @ ('$' | '`' | '"' | '\\') => word.push(c),
+                            '\n' => {}
+                            c => {
+                                word.push('\\');
+                                word.push(c);
+                            }
+                        },
+                        c @ ('$' | '`') => return Err(format!("an expansion ({c}) in quotes")),
+                        c => word.push(c),
+                    }
+                }
+            }
+            '\\' => match chars.next() {
+                Some('\n') => return Err("a line continuation".into()),
+                Some(c) => {
+                    in_word = true;
+                    word.push(c);
+                }
+                None => return Err("a trailing backslash".into()),
+            },
+            ';' | '&' | '|' | '<' | '>' | '(' | ')' | '\n' => {
+                return Err(format!("the operator {c:?}"))
+            }
+            '$' | '`' => return Err(format!("an expansion ({c})")),
+            '*' | '?' | '[' => return Err(format!("a glob ({c})")),
+            '#' | '~' if !in_word => return Err(format!("{c:?} at the start of a word")),
+            c => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    Ok(words)
+}
+
+/// `scp -t <path>` or `scp -f <path>`, read as a POSIX shell reads it:
+/// sending (to the server) or not, and the one path. `None` for anything
+/// else, a command a shell would read as more than `scp` included.
 pub fn parse(command: &str) -> Option<(bool, String)> {
-    let mut words = command.split_whitespace();
-    if words.next() != Some("scp") {
+    let words = shell_words(command).ok()?;
+    let mut words = words.into_iter();
+    if words.next().as_deref() != Some("scp") {
         return None;
     }
     let mut to_server = None;
-    let mut path = None;
+    let mut paths = Vec::new();
     for word in words {
-        match word {
+        match word.as_str() {
             "-t" => to_server = Some(true),
             "-f" => to_server = Some(false),
             flag if flag.starts_with('-') => {}
-            other => path = Some(other.to_owned()),
+            _ => paths.push(word),
         }
     }
-    Some((to_server?, path?))
+    match paths.len() {
+        1 => Some((to_server?, paths.remove(0))),
+        _ => None,
+    }
 }
 
 /// The path on disk of the device's `path`.
@@ -205,6 +288,7 @@ pub async fn serve(
             send(
                 &mut link,
                 &path,
+                mode.header_name.as_deref(),
                 &local(&root, &path),
                 quirk(ScpQuirk::ShortFetch),
                 quirk(ScpQuirk::StallMidway),
@@ -289,7 +373,14 @@ async fn receive(link: &mut Link, target: &Path, write_fails: bool, stall: bool)
 }
 
 /// `scp -f`: sends the file at `source`. Whether the transfer went through.
-async fn send(link: &mut Link, asked: &str, source: &Path, short: bool, stall: bool) -> bool {
+async fn send(
+    link: &mut Link,
+    asked: &str,
+    header_name: Option<&str>,
+    source: &Path,
+    short: bool,
+    stall: bool,
+) -> bool {
     if link.byte().await != Some(0) {
         return false;
     }
@@ -303,10 +394,13 @@ async fn send(link: &mut Link, asked: &str, source: &Path, short: bool, stall: b
         }
     };
     let size = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
-    let name = source
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let name = match header_name {
+        Some(name) => name.to_owned(),
+        None => source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    };
     link.send(format!("C0644 {size} {name}\n").as_bytes()).await;
     if link.byte().await != Some(0) {
         return false;
