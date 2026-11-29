@@ -579,6 +579,15 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   cancel (a timeout) the log, pictures and net logs are the artifact
   `smoke-failure` (14 days). The first app start waits up to 90 s for the
   webview (a fresh runner is slow); later starts the usual 15 s.
+  When a step fails, `smoke.mjs` takes, before it kills the app, a picture of
+  every window and a `failed.txt` (each page's label, its open dialogs and
+  menus, what is drawn at the window's middle) into `failure/` of the
+  `SMOKE_SCREENSHOTS` folder (the capture gives up after 90 s; without the
+  variable the failure says to set it), so the artifact says what was on
+  screen (#73).
+  A click or a key must wait for what the step before it left closing: after
+  a dialog's form, wait for the dialog to be gone (`dialogClosed`), not only
+  for its effect on disk, or the next click lands on the backdrop.
   The release gate (`scripts/release-gate.sh`) needs a green `ci.yml` run on the
   tagged commit, and the smoke job is part of that run, so a tag without a
   passing smoke run is refused. The gate never reads the job's name: it
@@ -811,7 +820,10 @@ isolate` taken out, the run fails on the host-key question's Trust once
   Judged in node as each line arrives: allowed are a listening socket on
   loopback, a connection to loopback owned by the test or the app, or to a
   loopback port the test named (`CLOSED_PORT` 1, for the refused
-  connection, has no owner); anything else (any non-loopback remote, a
+  connection, has no owner), or one whose *local* port is a port the test
+  named (the DevTools port: the app's end of the test's own client, whose
+  row can be gone from the table before the sample reads it, so its owner
+  cannot be told, #73); anything else (any non-loopback remote, a
   listener on `0.0.0.0`, a UDP socket on a non-loopback address) is a
   problem with the step that was running. Three things of WebView2's own
   are known and handled by name:
