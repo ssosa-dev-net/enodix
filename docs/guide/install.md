@@ -150,8 +150,9 @@ binary](cli.md#remove-every-saved-login)).
 ## Upgrading from 0.4 or earlier
 
 Config backups, kept job results and the Python environment are large and
-only make sense on one computer, so from 0.5.0 they live in
-`%LOCALAPPDATA%\dev.enodix.enodix`, not in the roaming `%APPDATA%`, which a
+only make sense on one computer, so from 0.5.0 they live in the local
+folder (`%LOCALAPPDATA%\dev.enodix.app` then, now named
+`%LOCALAPPDATA%\dev.enodix.enodix`), not in the roaming `%APPDATA%`, which a
 company's roaming profiles copy at every logon. The first start of the new
 version moves them there, once, before it shows anything:
 
