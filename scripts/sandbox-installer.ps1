@@ -188,9 +188,11 @@ if ($checked -ne 0) { Problem "check-installer.ps1 failed" }
 # roaming folder (the settings) must still be there.
 
 # Every file below $folder: its path from there and its SHA-256.
+# Every file under $folder with its hash; the mark of the kept runs'
+# one-time clean-up (#94), which the first start writes in jobs\, left out.
 function Tree([string]$folder) {
   if (-not (Test-Path $folder)) { return @() }
-  @(Get-ChildItem $folder -Recurse -File -Force | Sort-Object FullName | ForEach-Object {
+  @(Get-ChildItem $folder -Recurse -File -Force | Where-Object { $_.Name -ne ".secret-answers-cleaned" } | Sort-Object FullName | ForEach-Object {
       "$($_.FullName.Substring($folder.Length + 1)) $((Get-FileHash $_.FullName -Algorithm SHA256).Hash)"
     })
 }
@@ -340,7 +342,20 @@ try {
   $shown = if ($window) { "showed a window" } else { "showed no window within 20 s" }
   $ended = if ($process.HasExited) { "ended by itself, exit code $($process.ExitCode)" } else { "was still running" }
   Write-Output "the older release started after the move $shown and $ended after $(Elapsed $started) s"
-  if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force; Start-Sleep -Seconds 2 }
+  # What it says (0.8.1: WebView2 cannot use its folder, where the note
+  # stands), then its message closed so that no later step meets it.
+  $windows = $automation::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
+  foreach ($other in $windows) {
+    try {
+      if ($other.Current.ClassName -eq "#32770" -and (Control $other "OK")) {
+        Write-Output "the older release said: $(Texts $other)"
+        Press $other "OK"
+      }
+    } catch {}
+  }
+  if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force }
+  Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($oldCopy) } | Stop-Process -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Seconds 2
   foreach ($folder in $formerRoaming, $formerLocal) {
     if (Test-Path $folder -PathType Container) { Problem "the older release made a folder at $folder after the move: $((Get-ChildItem $folder -Force | ForEach-Object Name) -join ', ')" }
     elseif (-not (Test-Path $folder -PathType Leaf)) { Problem "the note at $folder is gone after the older release started" }

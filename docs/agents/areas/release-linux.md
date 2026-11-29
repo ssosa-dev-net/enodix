@@ -547,14 +547,24 @@ pty` could not be opened; `tests/serial_pty.rs`, Unix: bytes both ways,
   `the_identifier_is_none_of_the_former_ones` (and no name is another's
   `.secret` prefix), `the_docs_name_the_identifier`.
   `sandbox-installer.ps1` 1b seeds the older release's data under the
-  oldest former name and checks it under the new one, the notes in
-  place, and the leftovers of every name after the uninstall.
+  oldest former name, with a saved login written as the app writes one
+  (its JSON through `CredWriteW`) and a vault file; installs the new
+  build as the in-app updater does (`/P /UPDATE`); checks the login under
+  the new name with the same bytes and gone from the old, the vault and
+  `known_hosts` with the same bytes, every other file of the roaming
+  folder present, the notes in place; then starts 0.8.1 (a copy kept
+  aside) and checks it made no folder and changed nothing; and the
+  leftovers of every name after the uninstall. Its trees leave out the
+  kept runs' clean-up mark (`.secret-answers-cleaned`, #94).
 
   Not verified: the move on a real user's folders; the read-back in
   `KeychainStore::copy_entries_from` (no test fails without it: only a
   Credential Manager that drops a write would, and nothing short of a
-  fake of the keychain makes one); what an older version shows when it
-  meets the note; the WebView2 folder held by a lingering
+  fake of the keychain makes one); on Linux what an older version shows
+  when it meets the note (on Windows, seen in the sandbox: 0.8.1 shows
+  WebView2's "can't read and write to its data directory" naming
+  `dev.enodix.app\EBWebView`, makes no folder and changes nothing); the
+  WebView2 folder held by a lingering
   `msedgewebview2.exe` (fails the rename: put back, retried); on Linux an
   older copy with its agent off (it would then not be seen: the move may
   rename files from under it, and its later writes go to a folder that is
