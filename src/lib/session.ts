@@ -237,7 +237,12 @@ export interface Session {
    * and only while its tab is a member; anything else to this session
    * only.
    */
-  input(data: Uint8Array, origin: SessionInputOrigin, paste?: number): void;
+  input(
+    data: Uint8Array,
+    origin: SessionInputOrigin,
+    paste?: number,
+    token?: string,
+  ): void;
   /** Input for this session alone (the terminal's replies, mouse reports). */
   write(data: Uint8Array): void;
   /** Sends a break on the line (serial sessions only). */
@@ -623,11 +628,14 @@ export async function openSession(
     async reattach() {
       current = (await attach(id, handlers)).current;
     },
-    input: (data, origin, paste) =>
+    input: (data, origin, paste, token) =>
       send(id, "session_input", {
         data: Array.from(data),
         origin,
         paste: paste ?? null,
+        // A pasted line's plan token (#116): without one the core sends
+        // no pasted line.
+        token: token ?? null,
       }),
     write: (data) => send(id, "session_write", { data: Array.from(data) }),
     sendBreak: () => send(id, "session_break", {}),

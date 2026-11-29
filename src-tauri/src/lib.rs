@@ -41,7 +41,8 @@ use enodix_core::layout::{
 };
 use enodix_core::logging::{LogFolder, SessionLog};
 use enodix_core::paste::{
-    confirm_joining, plan_group_paste, plan_paste, GroupPastePlan, PastePlan, PasteSafety,
+    confirm_joining, is_mouse_report, is_typing, GatedGroupPastePlan, GatedPastePlan, PasteGate,
+    PasteRefused, PasteSafety, PasteToken, SessionNow,
 };
 use enodix_core::platform::{ListedPlatform, PlatformDefinition, PlatformName};
 use enodix_core::preferences::{FontZoom, Preferences, Theme};
@@ -3622,15 +3623,57 @@ fn session_decide_host_key(
 #[allow(clippy::too_many_arguments)]
 fn session_input(
     app: AppHandle,
+    shell: State<'_, Shell>,
     manager: State<'_, SessionManager>,
     tabs: State<'_, Tabs>,
     runs: State<'_, StepRuns>,
     records: State<'_, SessionRecords>,
+    gate: State<'_, PasteGate>,
     id: u64,
     data: Vec<u8>,
     origin: InputOrigin,
     paste: Option<u64>,
+    token: Option<PasteToken>,
 ) {
+    // A paste goes out only as the core planned it, with its token, while
+    // the session is as it was planned (#116); text marked typed that
+    // holds several lines, or is longer than typing, is no typing (#187).
+    let now = |id: u64| {
+        SessionNow::of(
+            &manager,
+            &records,
+            SessionId(id),
+            shell.workspace().as_ref(),
+        )
+    };
+    let admitted = match origin {
+        InputOrigin::Pasted => gate.pasted(token.as_ref(), SessionId(id), &data, None, now(id)),
+        InputOrigin::GroupPaste => {
+            let revision = tabs.lock().group_revision();
+            gate.pasted(
+                token.as_ref(),
+                SessionId(id),
+                &data,
+                Some(revision),
+                now(id),
+            )
+        }
+        // An X10 mouse report's coordinates can read as NEL: no line.
+        InputOrigin::Mouse if is_mouse_report(&data) => Ok(()),
+        _ if is_typing(&data) => Ok(()),
+        _ => Err(PasteRefused::NotTyping),
+    };
+    if let Err(refused) = admitted {
+        // Said to the user in the session's terminal, not only logged.
+        let _ = app.emit(
+            PASTE_REFUSED_EVENT,
+            PasteNotSent {
+                id,
+                reason: refused.to_string(),
+            },
+        );
+        return;
+    }
     let targets = tabs.lock().input_targets(SessionId(id), origin);
     // The user's input stops a snippet's steps running on a target, which
     // then does not get it (#23).
@@ -3654,10 +3697,26 @@ fn session_input(
     }
 }
 
+/// Sent to every window when input for a session was not sent (#116): a
+/// paste that was not planned or approved, whose session changed, or text
+/// that is no typing. The session's terminal says so.
+const PASTE_REFUSED_EVENT: &str = "paste-refused";
+
+#[derive(Clone, Serialize)]
+struct PasteNotSent {
+    id: u64,
+    reason: String,
+}
+
 /// Input for the session `id` alone: the terminal's own replies to the
 /// device and mouse reports, which are never shared.
 #[tauri::command]
 fn session_write(manager: State<'_, SessionManager>, id: u64, data: Vec<u8>) -> Result<(), String> {
+    // Replies and mouse reports hold no lines: several lines are a paste,
+    // which goes through `session_input` with its plan (#116, #187).
+    if !is_typing(&data) && !is_mouse_report(&data) {
+        return Err("several lines are sent only as a planned paste".into());
+    }
     manager
         .write(SessionId(id), data)
         .map_err(|error| error.to_string())
@@ -3868,39 +3927,95 @@ fn preferences_zoom(
     adopt_preferences(&app, &shell, &mut current, next)
 }
 
-/// How `text` is pasted into a session with `safety` (its host's, from
-/// the workspace view): its lines, and whether the user confirms it first.
+/// How `text` is pasted into the session `id`: its lines, whether the user
+/// confirms it first, and the token its lines go out with (#116). The
+/// safety is the core's record of the session's host, not the window's.
 #[tauri::command]
 fn paste_plan(
+    shell: State<'_, Shell>,
     preferred: State<'_, UserPreferences>,
+    records: State<'_, SessionRecords>,
+    manager: State<'_, SessionManager>,
+    gate: State<'_, PasteGate>,
+    id: u64,
     text: String,
-    safety: PasteSafety,
-) -> PastePlan {
+) -> GatedPastePlan {
     let rules = preferred.lock().paste_rules();
-    plan_paste(&text, &safety, rules)
+    let now = SessionNow::of(
+        &manager,
+        &records,
+        SessionId(id),
+        shell.workspace().as_ref(),
+    );
+    gate.plan(SessionId(id), &text, now, rules)
 }
 
-/// One member of the multi-send group a paste goes to: the text it is to
-/// receive and its safety, as the interface shows them.
+/// One member's text of a paste to the multi-send group: its session and
+/// the text it is to receive.
 #[derive(Deserialize)]
 struct GroupPasteMember {
+    session: u64,
     text: String,
-    safety: PasteSafety,
 }
 
-/// How a paste goes out to the multi-send group's members (#36): one
-/// confirmation for all, each member its own lines and delay.
+/// How a paste in the calling window's tab `tab` goes out to the
+/// multi-send group (#36): to the group's members and at its revision as
+/// the core has them now (#116), each the text the window gives it (a
+/// member it gives none still counts for the question); one confirmation
+/// for all, one token for all their lines. Refused if the tab is no
+/// longer a member.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn paste_plan_group(
+    window: WebviewWindow,
+    shell: State<'_, Shell>,
     preferred: State<'_, UserPreferences>,
+    records: State<'_, SessionRecords>,
+    manager: State<'_, SessionManager>,
+    tabs: State<'_, Tabs>,
+    gate: State<'_, PasteGate>,
+    tab: TabId,
     members: Vec<GroupPasteMember>,
-) -> GroupPastePlan {
+) -> Result<GatedGroupPastePlan, String> {
     let rules = preferred.lock().paste_rules();
-    let members: Vec<(&str, PasteSafety)> = members
+    let calling = calling_window(&window)?;
+    let group = tabs
+        .lock()
+        .group_paste_members(calling, tab)
+        .map_err(|refused| refused.to_string())?;
+    let nows: Vec<SessionNow> = {
+        let workspace = shell.workspace();
+        group
+            .members
+            .iter()
+            .map(|(_, session)| SessionNow::of(&manager, &records, *session, workspace.as_ref()))
+            .collect()
+    };
+    let planned: Vec<(SessionId, Option<&str>, SessionNow)> = group
+        .members
         .iter()
-        .map(|member| (member.text.as_str(), member.safety))
+        .zip(nows)
+        .map(|((_, session), now)| {
+            let text = members
+                .iter()
+                .find(|member| SessionId(member.session) == *session)
+                .map(|member| member.text.as_str());
+            (*session, text, now)
+        })
         .collect();
-    plan_group_paste(&members, rules)
+    Ok(gate.plan_group(&planned, rules, group.revision))
+}
+
+/// The user said yes to the paste of `token` (#116): its lines may go out.
+#[tauri::command]
+fn paste_approve(gate: State<'_, PasteGate>, token: PasteToken) -> bool {
+    gate.approve(&token)
+}
+
+/// The paste of `token` is not sent (cancelled): forgotten.
+#[tauri::command]
+fn paste_forget(gate: State<'_, PasteGate>, token: PasteToken) {
+    gate.forget(&token);
 }
 
 /// A tab about to join the multi-send group, with its session's safety.
@@ -4443,6 +4558,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 known_hosts,
             });
             app.manage(Tabs::new());
+            // The paste plans given out and not yet sent (#116).
+            app.manage(PasteGate::new());
             app.manage(group::GroupWaiting::default());
             app.manage(SessionRelays::new());
             app.manage(SessionRecords::new());
@@ -4734,6 +4851,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             preferences_zoom,
             paste_plan,
             paste_plan_group,
+            paste_approve,
+            paste_forget,
             group_join_check,
             group::group_members,
             group::group_paste_send,

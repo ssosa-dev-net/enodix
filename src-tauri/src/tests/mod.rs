@@ -15,6 +15,7 @@ mod support;
 mod agent;
 mod app;
 mod layouts;
+mod paste;
 mod sessions;
 mod updater;
 mod workspace_lock;

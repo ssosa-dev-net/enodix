@@ -39,17 +39,23 @@ let revision: number;
 
 beforeEach(() => {
   shell = fakeShell();
+  // The core takes the yes for a plan it still has (#116).
+  shell.answer("paste_approve", () => true);
   revision = 4;
   shell.answer("group_members", () => ({ revision, members: MEMBERS }));
   // As the core plans it: a line per line, asked first (a production
   // member is in the group).
+  // The core takes each member's safety from its own record of the
+  // session (#116): here, as `MEMBERS` says.
   shell.answer("paste_plan_group", (args) => {
-    const members = args.members as { text: string; safety: typeof SAFE }[];
+    const members = args.members as { session: number; text: string }[];
     return {
-      members: members.map(({ text, safety }) => ({
+      members: members.map(({ session, text }) => ({
         lines: text.split(/(?<=\n)/),
         confirm: true,
-        lineDelayMs: safety.lineDelayMs,
+        lineDelayMs:
+          MEMBERS.find((each) => each.session === session)?.safety
+            .lineDelayMs ?? 0,
         shown: text,
         controls: false,
         markerRemoved: false,
@@ -58,6 +64,8 @@ beforeEach(() => {
       })),
       confirm: true,
       environment: "production",
+      // The core plans at the group's revision as it has it.
+      token: `token-${revision}`,
     };
   });
   shell.answer("group_paste_check", (args) => {
@@ -80,10 +88,11 @@ function pastingWindow() {
   }[] = [];
   const failures: unknown[] = [];
   let withdrawn = 0;
-  const lines: { session: number; lines: string[] }[] = [];
+  const lines: { session: number; lines: string[]; token: string }[] = [];
   const terminal = (session: number): MemberTerminal => ({
     sessionId: () => session,
-    pasteLines: async (sent) => void lines.push({ session, lines: sent }),
+    pasteLines: async (sent, _delay, token) =>
+      void lines.push({ session, lines: sent, token }),
   });
   const hooks: GroupPasteHooks = {
     terminals: { 1: terminal(11), 2: terminal(12) },
@@ -134,7 +143,20 @@ describe("a group paste", () => {
           { session: 11, lines: ["conf t\n", "end\n"], lineDelayMs: 0 },
           { session: 12, lines: ["conf t\n", "end\n"], lineDelayMs: 50 },
         ],
+        token: "token-4",
       },
+    ]);
+    // Planned for the members' sessions in the tab pasted in; the yes
+    // approves the plan's token before anything is sent (#116).
+    expect(shell.called("paste_plan_group")[0].args).toEqual({
+      tab: 1,
+      members: [
+        { session: 11, text: "conf t\nend\n" },
+        { session: 12, text: "conf t\nend\n" },
+      ],
+    });
+    expect(shell.called("paste_approve").map((call) => call.args)).toEqual([
+      { token: "token-4" },
     ]);
   });
 
@@ -244,12 +266,12 @@ describe("a group paste", () => {
     // Where the two differ (a carriage return, a control character) the
     // card must draw what the core says to show.
     shell.answer("paste_plan_group", (args) => {
-      const members = args.members as { text: string; safety: typeof SAFE }[];
+      const members = args.members as { session: number; text: string }[];
       return {
-        members: members.map(({ text, safety }) => ({
+        members: members.map(({ text }) => ({
           lines: text.split(/(?<=\n)/),
           confirm: true,
-          lineDelayMs: safety.lineDelayMs,
+          lineDelayMs: 0,
           shown: "show ver^M\nreload",
           controls: true,
           markerRemoved: false,
@@ -258,6 +280,7 @@ describe("a group paste", () => {
         })),
         confirm: true,
         environment: "production",
+        token: "token",
       };
     });
     const { paste, questions } = pastingWindow();

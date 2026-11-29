@@ -390,6 +390,20 @@ new key), NAPALM's `junos`, `iosxr_netconf`, `eos` and `nxos`, and
 them for that host, with a warning each time it loads. Connect to each host once in the app, and trust and
 remember its key, before a script logs in to it.
 
+## The paste question
+
+A paste with a line break asks first where the rules say so, always on a
+production host. The app's core plans each paste with its own record of the
+host and checks every pasted line against that plan: a pasted line it did
+not plan, one sent before the yes, one for another session, or one after the
+session reconnected or its host was marked production, is not sent. This
+guards against a fault in the window. It does not guard against a program
+that has taken over the window (a page running code it should not): the
+window draws the question and passes on the yes, and a window can type a
+paste a line at a time, which the core cannot tell from your typing. Text
+sent as typed is held to what keys and input methods send (no line break
+with other text, at most 1024 bytes at once).
+
 ## Every connection the app can make
 
 | Connection                             | Who starts it                                                         | Where to                                                       |
