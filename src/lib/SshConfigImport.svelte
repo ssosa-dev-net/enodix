@@ -119,8 +119,10 @@
     const host = entry.host;
     if (!host) return "";
     return [
-      ...(host.port !== null ? [`Port: ${host.port}`] : []),
-      ...(host.jumpHost !== null ? [`Jump host: ${host.jumpHost}`] : []),
+      ...(host.settings.port !== null ? [`Port: ${host.settings.port}`] : []),
+      ...(host.settings.jump_host !== null
+        ? [`Jump host: ${host.settings.jump_host}`]
+        : []),
     ].join(" · ");
   }
 

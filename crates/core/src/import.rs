@@ -8,11 +8,11 @@
 
 use std::collections::HashMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::names;
 use crate::workspace::import::{HostWrite, ImportedValues, WriteOutcome};
-use crate::workspace::{CustomField, HostId, Workspace};
+use crate::workspace::{CustomField, HostId, Settings, Workspace};
 
 pub mod csv;
 pub mod nornir;
@@ -39,6 +39,20 @@ pub struct ImportReport {
     /// The hosts were written but the workspace could not be reloaded
     /// afterwards: why.
     pub reload_error: Option<String>,
+    /// Credential profiles the written hosts name that still have to be set
+    /// up (an import stores no password, so it creates none).
+    pub profiles: Vec<ProfileToSetUp>,
+}
+
+/// A credential profile an import named on hosts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileToSetUp {
+    pub name: String,
+    /// The username the file gave for it.
+    pub username: String,
+    /// How many written hosts use it.
+    pub hosts: usize,
 }
 
 /// One line of an [`ImportReport`].
@@ -81,10 +95,10 @@ pub struct ImportedHost {
     pub folder: String,
     /// The other built-in fields with a value.
     pub fields: Vec<FieldValue>,
-    /// The port setting, if the entry gives one.
-    pub port: Option<u16>,
-    /// The jump host setting (a host id), if the entry gives one.
-    pub jump_host: Option<String>,
+    /// The settings the entry gives (port, jump host as a host id,
+    /// protocol, credential profile, environment, legacy crypto, terminal
+    /// type, logging, serial line); what is not set is left as it is.
+    pub settings: Settings,
     pub tags: Vec<String>,
     /// Custom fields with a value.
     pub custom: Vec<CustomField>,
@@ -280,8 +294,7 @@ fn values(host: &ImportedHost) -> ImportedValues {
             .iter()
             .map(|field| (field.field.key(), field.value.clone()))
             .collect(),
-        port: host.port,
-        jump_host: host.jump_host.clone(),
+        settings: host.settings.clone(),
         tags: (!host.tags.is_empty()).then(|| host.tags.clone()),
         custom: host
             .custom
@@ -289,4 +302,455 @@ fn values(host: &ImportedHost) -> ImportedValues {
             .map(|field| (field.key.clone(), field.value.clone()))
             .collect(),
     }
+}
+
+// --- Rules every importer shares: credential profiles and jump hosts -------
+
+/// The name the user gave the credential profile of a username.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileChoice {
+    pub username: String,
+    pub name: String,
+}
+
+/// A credential profile the workspace's store already has: its name and the
+/// username it logs in with (never a secret).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExistingProfile {
+    pub name: String,
+    pub username: String,
+}
+
+/// A credential profile an import proposes: one per distinct username, in
+/// the order of the file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposedProfile {
+    pub username: String,
+    /// What to call it unless the user says otherwise: the username, or
+    /// that with a number when another suggestion or a profile that logs in
+    /// as someone else already has the name (ignoring case).
+    pub suggested_name: String,
+    /// How many rows give this username.
+    pub rows: usize,
+    /// The chosen name is a profile that already exists with this username:
+    /// the hosts use it and nothing is left to set up.
+    pub exists: bool,
+    /// Why the chosen name cannot be used (taken by another username, or by
+    /// a profile of another username, or not a name): the rows of this
+    /// username fail until the user chooses another.
+    pub problem: Option<String>,
+}
+
+/// What [`plan_profiles`] decided.
+pub(crate) struct ProfilePlan {
+    pub proposed: Vec<ProposedProfile>,
+    /// The chosen name of each username that has one and no problem.
+    names: HashMap<String, String>,
+    /// Why the rows of a username fail.
+    problems: HashMap<String, String>,
+}
+
+impl ProfilePlan {
+    /// The profile the hosts of `username` get.
+    pub fn name_for(&self, username: &str) -> Option<&str> {
+        self.names.get(username.trim()).map(String::as_str)
+    }
+
+    /// Why the rows of `username` fail, if they do.
+    pub fn problem_for(&self, username: &str) -> Option<&str> {
+        self.problems.get(username.trim()).map(String::as_str)
+    }
+}
+
+/// Proposes a credential profile for each distinct username of
+/// `usernames` (one per row that would be written) and checks the names the
+/// user chose: a name is one name ignoring case and Unicode form, so no
+/// two usernames may share one, and none may take the name of an existing
+/// profile that logs in as someone else. Linear in the rows and profiles.
+pub(crate) fn plan_profiles<'a>(
+    usernames: impl Iterator<Item = &'a str>,
+    choices: &[ProfileChoice],
+    existing: &[ExistingProfile],
+) -> ProfilePlan {
+    let mut proposed: Vec<ProposedProfile> = Vec::new();
+    let mut index_of: HashMap<&str, usize> = HashMap::new();
+    for username in usernames.map(str::trim).filter(|name| !name.is_empty()) {
+        match index_of.get(username) {
+            Some(index) => proposed[*index].rows += 1,
+            None => {
+                index_of.insert(username, proposed.len());
+                proposed.push(ProposedProfile {
+                    username: username.to_string(),
+                    suggested_name: String::new(),
+                    rows: 1,
+                    exists: false,
+                    problem: None,
+                });
+            }
+        }
+    }
+    // The profile that has each name (ignoring case), with its username.
+    let mut stored: HashMap<String, &ExistingProfile> = HashMap::new();
+    for profile in existing {
+        stored
+            .entry(names::folded(&profile.name))
+            .or_insert(profile);
+    }
+    let taken_by_other = |name: &str, username: &str| {
+        stored
+            .get(&names::folded(name))
+            .copied()
+            .filter(|profile| profile.username != username)
+    };
+    // Suggestions: the username, kept apart from every other suggestion and
+    // from profiles of other usernames.
+    let mut suggested: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for profile in &mut proposed {
+        let mut name = profile.username.clone();
+        let mut number = 1;
+        while suggested.contains(&names::folded(&name))
+            || taken_by_other(&name, &profile.username).is_some()
+        {
+            number += 1;
+            name = format!("{}-{number}", profile.username);
+        }
+        suggested.insert(names::folded(&name));
+        profile.suggested_name = name;
+    }
+    // The choices, checked against each other and the store.
+    let chosen: Vec<Option<String>> = {
+        let by_username: HashMap<&str, &str> = choices
+            .iter()
+            .map(|choice| (choice.username.trim(), choice.name.trim()))
+            .collect();
+        proposed
+            .iter()
+            .map(|profile| {
+                by_username
+                    .get(profile.username.as_str())
+                    .filter(|name| !name.is_empty())
+                    .map(|name| (*name).to_string())
+            })
+            .collect()
+    };
+    let mut sharing: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, name) in chosen.iter().enumerate() {
+        if let Some(name) = name {
+            sharing.entry(names::folded(name)).or_default().push(index);
+        }
+    }
+    let mut names_ok = HashMap::new();
+    let mut problems = HashMap::new();
+    for (index, name) in chosen.iter().enumerate() {
+        let Some(name) = name else { continue };
+        let username = proposed[index].username.clone();
+        let problem = if let Err(reason) = check_profile_name(name) {
+            Some(reason)
+        } else if let Some(other) = sharing[&names::folded(name)]
+            .iter()
+            .find(|other| **other != index)
+        {
+            Some(format!(
+                "the profile name {name} is also chosen for user {}: a profile has one \
+                 username, so give each username its own name",
+                proposed[*other].username
+            ))
+        } else {
+            taken_by_other(name, &username).map(|profile| {
+                format!(
+                    "a profile called {} already exists for user {}: choose another name, or \
+                     none",
+                    profile.name, profile.username
+                )
+            })
+        };
+        let profile = &mut proposed[index];
+        match problem {
+            Some(problem) => {
+                problems.insert(username, problem.clone());
+                profile.problem = Some(problem);
+            }
+            None => {
+                profile.exists = stored
+                    .get(&names::folded(name))
+                    .is_some_and(|existing| existing.username == username);
+                names_ok.insert(username, name.clone());
+            }
+        }
+    }
+    ProfilePlan {
+        proposed,
+        names: names_ok,
+        problems,
+    }
+}
+
+/// A credential profile name as the Credentials view takes one: not blank,
+/// no control characters, at most [`crate::credentials::MAX_PROFILE_NAME`]
+/// characters.
+pub(crate) fn check_profile_name(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        Err("a profile needs a name".into())
+    } else if name.chars().any(char::is_control) {
+        Err("a profile name cannot hold control characters".into())
+    } else if name.chars().count() > crate::credentials::MAX_PROFILE_NAME {
+        Err(format!(
+            "a profile name can have at most {} characters",
+            crate::credentials::MAX_PROFILE_NAME
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// The longest reason an entry is left out with, in characters. Names and
+/// values come from the file, so a reason is cut, and none lists other
+/// entries: the preview's size grows with the rows and no faster.
+pub(crate) const MAX_REASON: usize = 300;
+
+/// How many hosts of a loop a reason names.
+const LOOP_NAMED: usize = 4;
+
+/// `reason`, cut to [`MAX_REASON`] characters.
+pub(crate) fn cap_reason(reason: &str) -> String {
+    if reason.chars().count() <= MAX_REASON {
+        return reason.to_string();
+    }
+    let cut: String = reason.chars().take(MAX_REASON - 1).collect();
+    format!("{cut}…")
+}
+
+/// An entry whose jump host is settled by [`settle_jump_hosts`].
+pub(crate) trait JumpEntry {
+    /// The host's name.
+    fn name(&self) -> &str;
+    /// The id the host would be written to; `None` once it fails.
+    fn id(&self) -> Option<HostId>;
+    /// The jump host setting, if the host is still imported.
+    fn jump_host(&mut self) -> Option<&mut Option<String>>;
+    /// The host is not imported after all.
+    fn fail(&mut self, reason: String);
+}
+
+/// Where the jump host of an entry is.
+#[derive(Clone)]
+enum Jump {
+    /// The entry names none.
+    None,
+    /// A host of the workspace.
+    Workspace(HostId),
+    /// Another entry.
+    Entry(usize),
+    /// It cannot be used.
+    Refused(String),
+}
+
+/// Gives each entry its jump host, written in `written` (one per entry): the
+/// id of a host of the workspace or of the entries, else a name that only one
+/// host (of the entries first, then of the workspace) has. An entry that
+/// names none that is imported, itself, or a loop of entries fails, and
+/// so do the entries that lead to it: a host is never written with a jump
+/// host that does not exist.
+///
+/// Linear in the entries: names are resolved through maps built once, and
+/// each chain of jump hosts is followed once, with a mark on every entry
+/// seen. A file of many thousand rows settles in milliseconds.
+pub(crate) fn settle_jump_hosts<E: JumpEntry>(
+    workspace: &Workspace,
+    entries: &mut [E],
+    written: &[Option<String>],
+) {
+    let count = entries.len();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut not_imported: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let own: Vec<Option<HostId>> = entries.iter().map(JumpEntry::id).collect();
+    for (index, id) in own.iter().enumerate() {
+        match id {
+            Some(id) => {
+                by_id.insert(names::folded(id.as_str()), index);
+                by_name
+                    .entry(names::folded(entries[index].name()))
+                    .or_default()
+                    .push(index);
+            }
+            None if !entries[index].name().is_empty() => {
+                not_imported.insert(names::folded(entries[index].name()));
+            }
+            None => {}
+        }
+    }
+    // The workspace's hosts by name, built when a name needs it.
+    let mut workspace_names: Option<HashMap<String, Vec<HostId>>> = None;
+
+    // 1. Where each entry's jump host is, resolved once.
+    let mut jump: Vec<Jump> = vec![Jump::None; count];
+    for index in 0..count {
+        let (Some(_), Some(text)) = (&own[index], &written[index]) else {
+            continue;
+        };
+        let text = text.trim();
+        let folded = names::folded(text);
+        let resolved = if let Some(id) = workspace.find_host_id(text) {
+            Jump::Workspace(id)
+        } else if let Some(target) = by_id.get(&folded) {
+            Jump::Entry(*target)
+        } else {
+            match by_name.get(&folded).map(Vec::as_slice) {
+                Some([one]) => Jump::Entry(*one),
+                Some(_) => Jump::Refused(format!(
+                    "several hosts of the file are called {text}: write the id of the jump \
+                     host (its folder and file name)"
+                )),
+                None if not_imported.contains(&folded) => Jump::Refused(format!(
+                    "jump host {text} is a host of the file that is not imported: fix its row \
+                     first"
+                )),
+                None => {
+                    let names =
+                        workspace_names.get_or_insert_with(|| workspace_host_names(workspace));
+                    match names.get(&folded).map(Vec::as_slice) {
+                        Some([one]) => Jump::Workspace(one.clone()),
+                        _ => Jump::Refused(format!(
+                            "jump host {text}: no host of this workspace or of the file has \
+                             that id, or is the only one with that name"
+                        )),
+                    }
+                }
+            }
+        };
+        jump[index] = match resolved {
+            Jump::Entry(target) if target == index => {
+                Jump::Refused(format!("the jump host {text} is the host itself"))
+            }
+            Jump::Workspace(id) if own[index].as_ref() == Some(&id) => {
+                Jump::Refused(format!("the jump host {text} is the host itself"))
+            }
+            other => other,
+        };
+    }
+
+    // 2. Follow each chain once. `state`: 0 not seen, 1 on the path being
+    // followed, 2 settled well, 3 failed (with its reason in `failure`).
+    let mut state = vec![0u8; count];
+    let mut failure: Vec<Option<String>> = vec![None; count];
+    let mut path: Vec<usize> = Vec::new();
+    for start in 0..count {
+        if state[start] != 0 || own[start].is_none() {
+            continue;
+        }
+        path.clear();
+        let mut at = start;
+        // Whether the chain ends well; the entries left on `path` follow it.
+        let ends_well = loop {
+            match state[at] {
+                2 => break true,
+                3 => break false,
+                1 => {
+                    // Back on the path: the entries from `at` on form a loop.
+                    let from = path.iter().position(|index| *index == at).unwrap_or(0);
+                    // Named once, shortly: its length and its first hosts,
+                    // never every host of it (a loop through a whole file
+                    // would give every row a reason as long as the file).
+                    let size = path.len() - from;
+                    let first: Vec<&str> = path[from..]
+                        .iter()
+                        .take(LOOP_NAMED)
+                        .map(|index| entries[*index].name())
+                        .collect();
+                    let reason = cap_reason(&if size > LOOP_NAMED {
+                        format!(
+                            "the jump hosts form a loop of {size} hosts: {} and {} more",
+                            first.join(" → "),
+                            size - LOOP_NAMED
+                        )
+                    } else {
+                        format!(
+                            "the jump hosts form a loop: {} → {}",
+                            first.join(" → "),
+                            entries[at].name()
+                        )
+                    });
+                    for index in path.split_off(from) {
+                        state[index] = 3;
+                        failure[index] = Some(reason.clone());
+                    }
+                    break false;
+                }
+                _ => {}
+            }
+            match &jump[at] {
+                Jump::None | Jump::Workspace(_) => {
+                    state[at] = 1;
+                    path.push(at);
+                    break true;
+                }
+                Jump::Refused(reason) => {
+                    state[at] = 3;
+                    failure[at] = Some(reason.clone());
+                    break false;
+                }
+                Jump::Entry(next) => {
+                    state[at] = 1;
+                    path.push(at);
+                    at = *next;
+                }
+            }
+        };
+        for index in path.drain(..) {
+            if ends_well {
+                state[index] = 2;
+            } else {
+                state[index] = 3;
+                failure[index] = Some(format!(
+                    "jump host {} is a host of the file that is not imported: fix its row first",
+                    written[index].as_deref().unwrap_or_default().trim()
+                ));
+            }
+        }
+    }
+
+    // 3. Apply.
+    for index in 0..count {
+        if own[index].is_none() {
+            continue;
+        }
+        if state[index] == 3 {
+            let reason = failure[index].take().unwrap_or_default();
+            entries[index].fail(cap_reason(&reason));
+            continue;
+        }
+        let id = match &jump[index] {
+            Jump::Workspace(id) => Some(id.to_string()),
+            Jump::Entry(target) => own[*target].as_ref().map(ToString::to_string),
+            _ => None,
+        };
+        if let (Some(id), Some(setting)) = (id, entries[index].jump_host()) {
+            *setting = Some(id);
+        }
+    }
+}
+
+/// The hosts of the workspace by lower-case name, each name with the ids of
+/// the hosts that have it.
+fn workspace_host_names(workspace: &Workspace) -> HashMap<String, Vec<HostId>> {
+    fn collect(workspace: &Workspace, folder: &str, found: &mut HashMap<String, Vec<HostId>>) {
+        let Some(folder) = workspace.folder(folder) else {
+            return;
+        };
+        for host in &folder.hosts {
+            found
+                .entry(names::folded(&host.name))
+                .or_default()
+                .push(host.id.clone());
+        }
+        for child in &folder.folders {
+            collect(workspace, &child.path, found);
+        }
+    }
+    let mut found = HashMap::new();
+    collect(workspace, "", &mut found);
+    found
 }

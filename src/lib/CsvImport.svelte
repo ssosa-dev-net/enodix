@@ -14,7 +14,9 @@
     type HostField,
     type ImportPreview,
     type ImportReport,
+    type ImportSetting,
     type PreviewRow,
+    type ProfileChoice,
     type ReportEntry,
   } from "./workspace";
 
@@ -46,12 +48,34 @@
   const fieldLabel = (field: HostField) =>
     FIELDS.find(([key]) => key === field)?.[1] ?? field;
 
+  const SETTINGS: [ImportSetting, string][] = [
+    ["protocol", "Protocol"],
+    ["port", "Port"],
+    ["credential_profile", "Credential profile"],
+    ["jump_host", "Jump host"],
+    ["environment", "Environment"],
+    ["legacy_crypto", "Legacy crypto"],
+    ["terminal_type", "Terminal type"],
+    ["logging", "Logging"],
+    ["serial_port", "Serial port"],
+    ["baud_rate", "Baud rate"],
+    ["data_bits", "Data bits"],
+    ["parity", "Parity"],
+    ["stop_bits", "Stop bits"],
+    ["flow_control", "Flow control"],
+  ];
+
   type Step = "file" | "map" | "preview" | "report";
   let step = $state<Step>("file");
   let path = $state("");
   let file = $state<CsvFileView | null>(null);
-  /** Per column: `ignore`, `tags`, `folderPath`, `custom` or `field:<key>`. */
+  /** Per column: `ignore`, `tags`, `folderPath`, `username`, `custom`,
+   * `field:<key>` or `setting:<key>`. */
   let choices = $state<string[]>([]);
+  /** A port written after the address becomes the Port setting. */
+  let splitPort = $state(false);
+  /** The credential profile named for each username of the file. */
+  let profileNames = $state<Record<string, string>>({});
   /** Per column: the custom field's key, when `custom`. */
   let keys = $state<string[]>([]);
   let target = $state(untrack(() => folder));
@@ -83,7 +107,9 @@
   );
 
   function choiceOf(target: ColumnTarget): string {
-    return target.kind === "field" ? `field:${target.field}` : target.kind;
+    if (target.kind === "field") return `field:${target.field}`;
+    if (target.kind === "setting") return `setting:${target.setting}`;
+    return target.kind;
   }
 
   const mapping = $derived(
@@ -91,10 +117,21 @@
       if (choice.startsWith("field:")) {
         return { kind: "field", field: choice.slice(6) as HostField };
       }
+      if (choice.startsWith("setting:")) {
+        return { kind: "setting", setting: choice.slice(8) as ImportSetting };
+      }
       if (choice === "custom") return { kind: "custom", key: keys[column] };
-      return { kind: choice as "tags" | "folderPath" | "ignore" };
+      return {
+        kind: choice as "tags" | "folderPath" | "username" | "ignore",
+      };
     }),
   );
+
+  const profiles = (): ProfileChoice[] =>
+    Object.entries(profileNames).map(([username, name]) => ({
+      username,
+      name,
+    }));
 
   const existing = $derived(
     preview?.rows.flatMap((row) =>
@@ -130,6 +167,7 @@
     return attempt(async () => {
       const view = await readCsv(path.trim());
       file = view;
+      profileNames = {};
       choices = view.suggested.map(choiceOf);
       keys = view.suggested.map((target, column) =>
         target.kind === "custom" ? target.key : view.headers[column],
@@ -140,15 +178,40 @@
 
   function showPreview() {
     return attempt(async () => {
-      preview = await previewCsv(mapping, target);
+      let shown = await previewCsv(mapping, target, splitPort, profiles());
+      // A username met for the first time is proposed under its own name,
+      // until the user types another (or none).
+      const added = shown.proposedProfiles.filter(
+        (proposed) => !(proposed.username in profileNames),
+      );
+      if (added.length > 0) {
+        for (const proposed of added) {
+          profileNames[proposed.username] = proposed.suggestedName;
+        }
+        shown = await previewCsv(mapping, target, splitPort, profiles());
+      }
+      preview = shown;
       replace = {};
       step = "preview";
     });
   }
 
+  /** The preview again, after a profile was named; the ticks are kept. */
+  function refresh() {
+    return attempt(async () => {
+      preview = await previewCsv(mapping, target, splitPort, profiles());
+    });
+  }
+
   function run() {
     return attempt(async () => {
-      report = await runCsvImport(mapping, target, confirmed);
+      report = await runCsvImport(
+        mapping,
+        target,
+        splitPort,
+        profiles(),
+        confirmed,
+      );
       if (target) reveal(target, true);
       step = "report";
     });
@@ -157,8 +220,28 @@
   function summary(row: PreviewRow): string {
     const host = row.host;
     if (!host) return "";
+    const set = host.settings;
+    const settings: [string, unknown][] = [
+      ["Protocol", set.protocol],
+      ["Port", set.port],
+      ["Credential profile", set.credential_profile],
+      ["Jump host", set.jump_host],
+      ["Environment", set.environment],
+      ["Legacy crypto", set.legacy_crypto],
+      ["Terminal type", set.terminal_type],
+      ["Logging", set.logging],
+      ["Serial port", set.serial.port],
+      ["Baud rate", set.serial.baud_rate],
+      ["Data bits", set.serial.data_bits],
+      ["Parity", set.serial.parity],
+      ["Stop bits", set.serial.stop_bits],
+      ["Flow control", set.serial.flow_control],
+    ];
     return [
       ...host.fields.map((f) => `${fieldLabel(f.field)}: ${f.value}`),
+      ...settings
+        .filter(([, value]) => value !== null && value !== undefined)
+        .map(([label, value]) => `${label}: ${value}`),
       ...(host.tags.length ? [`Tags: ${host.tags.join(", ")}`] : []),
       ...host.custom.map((c) => `${c.key}: ${c.value}`),
     ].join(" · ");
@@ -237,6 +320,14 @@
                           <option value="field:{key}">{label}</option>
                         {/each}
                       </optgroup>
+                      <optgroup label="Setting">
+                        {#each SETTINGS as [key, label] (key)}
+                          <option value="setting:{key}">{label}</option>
+                        {/each}
+                      </optgroup>
+                      <option value="username"
+                        >Username (proposes profiles)</option
+                      >
                       <option value="custom">Custom field…</option>
                       <option value="tags">Tags</option>
                       <option value="folderPath">Folder path</option>
@@ -269,10 +360,22 @@
           {/each}
         </select>
       </label>
+      <label class="target">
+        <input
+          type="checkbox"
+          name="csv-split-port"
+          data-csv-split-port
+          bind:checked={splitPort}
+        />
+        Split a port written after the address (<code>10.0.0.1:2222</code>) into
+        the Port setting
+      </label>
       <p class="note">
         Tags may be separated by commas, semicolons or |. A folder path such as
-        <code>Europe/Madrid</code> is created under the folder imported into. Password
-        columns are never imported.
+        <code>Europe/Madrid</code> is created under the folder imported into. A jump
+        host is the id or the name of a host of the workspace or of the file. A username
+        column proposes one credential profile per username, which you name on the
+        next step. Password columns are never imported.
       </p>
       <div class="actions">
         <button type="button" onclick={() => (step = "file")}>Back</button>
@@ -300,6 +403,47 @@
           Column “{column.name}”: {column.reason}.
         </p>
       {/each}
+      {#if preview.proposedProfiles.length > 0}
+        <div class="profiles" data-proposed-profiles>
+          <p class="note">
+            Credential profiles for the usernames of the file. Name the one each
+            username logs in with, or leave the name empty for none. Nothing but
+            the name is written to the hosts: the import stores no password, so
+            you set the profiles up in Credentials afterwards.
+          </p>
+          {#each preview.proposedProfiles as proposed, index (proposed.username)}
+            <label
+              class="row"
+              data-proposed-profile={proposed.username}
+              data-problem={proposed.problem ? "" : undefined}
+              title="{proposed.rows} {proposed.rows === 1 ? 'row' : 'rows'}"
+            >
+              <span class="user">{proposed.username}</span>
+              <input
+                name="csv-profile-{index}"
+                aria-label="Profile name for {proposed.username}"
+                bind:value={profileNames[proposed.username]}
+                onchange={refresh}
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <span class="count">
+                {proposed.rows}
+                {proposed.rows === 1 ? "row" : "rows"}
+              </span>
+            </label>
+            {#if proposed.problem}
+              <p class="note warning" data-proposed-problem={proposed.username}>
+                {proposed.problem}
+              </p>
+            {:else if proposed.exists}
+              <p class="note" data-proposed-exists={proposed.username}>
+                An existing profile: the hosts use it as it is.
+              </p>
+            {/if}
+          {/each}
+        </div>
+      {/if}
       {#if existing.length > 0}
         <label class="note">
           <input
@@ -398,6 +542,23 @@
             {/if}
           </section>
         {/each}
+        {#if report.profiles.length > 0}
+          <section data-report-profiles>
+            <h3>Credential profiles to set up</h3>
+            <p class="note">
+              Set these up in Credentials with their password or key: the import
+              stored none.
+            </p>
+            <ul>
+              {#each report.profiles as profile (profile.name + " / " + profile.username)}
+                <li data-report-profile={profile.name}>
+                  {profile.name} — user {profile.username}, {profile.hosts}
+                  {profile.hosts === 1 ? "host" : "hosts"}
+                </li>
+              {/each}
+            </ul>
+          </section>
+        {/if}
         {#if report.createdFolders.length > 0}
           <p class="note" data-report-folders>
             New folders: {report.createdFolders.join(", ")}
@@ -553,6 +714,21 @@
     margin: 0;
     color: var(--muted);
     line-height: 1.5;
+  }
+
+  .profiles {
+    display: grid;
+    gap: var(--space-1);
+  }
+
+  .profiles .user {
+    min-width: 8rem;
+    font-weight: var(--weight-semibold);
+  }
+
+  .profiles .count {
+    color: var(--muted);
+    white-space: nowrap;
   }
 
   .note.warning {
