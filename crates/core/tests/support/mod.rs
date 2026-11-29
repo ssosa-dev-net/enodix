@@ -360,6 +360,8 @@ pub struct TestSshServer {
     /// How it answers `scp -t` and `scp -f`, and how many run now.
     scp: Arc<Mutex<scp::ScpMode>>,
     scp_running: scp::Running,
+    /// Every exec request's command, byte for byte, in order.
+    execs: scp::Execs,
     /// How many shells its clients started.
     shells: Arc<AtomicUsize>,
     /// How many agent forwards (`auth-agent-req@openssh.com`) its clients
@@ -734,6 +736,7 @@ impl TestSshServer {
         let sftp_quirks = Arc::<sftp::SftpQuirks>::default();
         let scp = Arc::<Mutex<scp::ScpMode>>::default();
         let scp_running = scp::Running::default();
+        let execs = scp::Execs::default();
         let shells = Arc::<AtomicUsize>::default();
         let agent_requests = Arc::<AtomicUsize>::default();
         let alive = Arc::<AtomicUsize>::default();
@@ -749,6 +752,7 @@ impl TestSshServer {
             sftp_serving: SftpServing::default(),
             scp: scp.clone(),
             scp_running: scp_running.clone(),
+            execs: execs.clone(),
             shells: shells.clone(),
             agent_requests: agent_requests.clone(),
             alive: alive.clone(),
@@ -806,6 +810,7 @@ impl TestSshServer {
             sftp_quirks,
             scp,
             scp_running,
+            execs,
             shells,
             agent_requests,
             alive,
@@ -833,7 +838,20 @@ impl TestSshServer {
         *self.scp.lock().unwrap() = scp::ScpMode {
             root: Some(folder.to_path_buf()),
             quirks: Vec::new(),
+            header_name: None,
         };
+    }
+
+    /// From now on, a fetch's header names the file `name`, whatever it
+    /// is called (a device naming it as it likes).
+    pub fn scp_header_name(&self, name: &str) {
+        self.scp.lock().unwrap().header_name = Some(name.to_owned());
+    }
+
+    /// Every exec request's command line its clients sent, byte for byte,
+    /// in order (refused ones included).
+    pub fn exec_commands(&self) -> Vec<Vec<u8>> {
+        self.execs.lock().unwrap().clone()
     }
 
     /// From now on, SCP also behaves as `quirk` says.
@@ -1210,6 +1228,7 @@ struct ScriptedServer {
     sftp_serving: SftpServing,
     scp: Arc<Mutex<scp::ScpMode>>,
     scp_running: scp::Running,
+    execs: scp::Execs,
     shells: Arc<AtomicUsize>,
     agent_requests: Arc<AtomicUsize>,
     alive: Arc<AtomicUsize>,
@@ -1245,6 +1264,7 @@ impl Server for ScriptedServer {
             sftp_serving: self.sftp_serving.clone(),
             scp: self.scp.clone(),
             scp_running: self.scp_running.clone(),
+            execs: self.execs.clone(),
             connection: {
                 static NEXT: AtomicUsize = AtomicUsize::new(0);
                 NEXT.fetch_add(1, Ordering::SeqCst)
@@ -1332,6 +1352,7 @@ struct ScriptedShell {
     connection: usize,
     scp: Arc<Mutex<scp::ScpMode>>,
     scp_running: scp::Running,
+    execs: scp::Execs,
     shells: Arc<AtomicUsize>,
     agent_requests: Arc<AtomicUsize>,
     alive: Arc<AtomicUsize>,
@@ -2439,6 +2460,7 @@ impl Handler for ScriptedShell {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.execs.lock().unwrap().push(data.to_vec());
         let mode = self.scp.lock().unwrap().clone();
         let offered = mode.root.is_some() || !mode.quirks.is_empty();
         let command = String::from_utf8_lossy(data).into_owned();

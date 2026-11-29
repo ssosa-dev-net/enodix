@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 use enodix_core::app_state::resolved_path;
 use enodix_core::credentials::{
     vault_file, AgentEndpoint, AgentStore, CredentialStore, HostCredentials, KeychainStore,
-    NamedSecret, Profiles, Secrets, Vault, VaultError, VaultStatus,
+    NamedSecret, Profiles, RemovedEntries, Secrets, StoreError, Vault, VaultError, VaultStatus,
 };
+use enodix_core::data_folders::{name_in_use, NameFolders, NameInUse, FORMER_IDENTIFIERS};
 use enodix_core::job::script::ScriptTargets;
 use enodix_core::workspace::{HostId, Workspace};
 use zeroize::Zeroize;
@@ -30,6 +31,10 @@ const DATA_DIR_VARIABLE: &str = "ENODIX_DATA_DIR";
 /// Overrides the keychain entries' prefix (the tests' own, never the app's
 /// real entries).
 const KEYCHAIN_PREFIX_VARIABLE: &str = "ENODIX_KEYCHAIN_PREFIX";
+/// With [`KEYCHAIN_PREFIX_VARIABLE`], the prefixes that stand for the
+/// app's former identifiers (#185), oldest first and separated by commas;
+/// alone it is not read.
+const FORMER_KEYCHAIN_PREFIXES_VARIABLE: &str = "ENODIX_FORMER_KEYCHAIN_PREFIXES";
 /// How many times a wrong master password may be typed.
 const PASSWORD_ATTEMPTS: usize = 3;
 
@@ -68,8 +73,8 @@ pub fn secret(args: &[String]) -> Result<(), Failure> {
 }
 
 /// `clear-keychain --yes`: removes every credential profile and named
-/// secret this app keeps in the system keychain, of every workspace, and
-/// says how many. Without `--yes` it says what it would remove, removes
+/// secret this app keeps in the system keychain, of every workspace, under
+/// its identifier and its former ones (#185), and says how many. Without `--yes` it says what it would remove, removes
 /// nothing and fails (status 1). The uninstaller runs it with `--yes` when
 /// the app's data is deleted. Neither the running app nor the vault is
 /// asked: the vault is a file in the data folder, which goes with it.
@@ -93,20 +98,27 @@ pub fn clear_keychain(args: &[String]) -> Result<(), Failure> {
             "{PRODUCT} keeps nothing in a keychain on this system: nothing removed\n"
         ));
     }
-    let store = keychain();
+    let stores = keychains();
+    let each = |count: &dyn Fn(&KeychainStore) -> Result<RemovedEntries, StoreError>| {
+        stores
+            .iter()
+            .try_fold(RemovedEntries::default(), |sum, store| {
+                let found = count(store).map_err(|error| Failure::Error(error.to_string()))?;
+                Ok::<_, Failure>(RemovedEntries {
+                    profiles: sum.profiles + found.profiles,
+                    secrets: sum.secrets + found.secrets,
+                })
+            })
+    };
     if !confirmed {
-        let found = store
-            .count_all()
-            .map_err(|error| Failure::Error(error.to_string()))?;
+        let found = each(&KeychainStore::count_all)?;
         return Err(Failure::Error(format!(
             "this would remove {} and {} from the keychain, of every workspace; nothing was removed: run it with --yes to remove them",
             counted(found.profiles, "credential profile"),
             counted(found.secrets, "named secret"),
         )));
     }
-    let removed = store
-        .remove_all()
-        .map_err(|error| Failure::Error(error.to_string()))?;
+    let removed = each(&KeychainStore::remove_all)?;
     print(&format!(
         "removed {} and {} from the keychain\n",
         counted(removed.profiles, "credential profile"),
@@ -121,11 +133,50 @@ fn counted(count: usize, noun: &str) -> String {
     }
 }
 
-/// The app's entries in the keychain, or the tests' own
-/// ([`KEYCHAIN_PREFIX_VARIABLE`]).
+/// The prefixes of the app's entries in the keychain, under its identifier
+/// and its former ones (oldest first), or the tests' own
+/// ([`KEYCHAIN_PREFIX_VARIABLE`], with [`FORMER_KEYCHAIN_PREFIXES_VARIABLE`]
+/// if set).
+fn prefixes() -> (String, Vec<String>) {
+    match std::env::var(KEYCHAIN_PREFIX_VARIABLE) {
+        Ok(prefix) => (
+            prefix,
+            std::env::var(FORMER_KEYCHAIN_PREFIXES_VARIABLE)
+                .map(|formers| {
+                    formers
+                        .split(',')
+                        .filter(|former| !former.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        ),
+        Err(_) => (
+            IDENTIFIER.into(),
+            FORMER_IDENTIFIERS.iter().map(|&name| name.into()).collect(),
+        ),
+    }
+}
+
+/// The app's entries in the keychain under every name.
+fn keychains() -> Vec<KeychainStore> {
+    let (current, former) = prefixes();
+    std::iter::once(current)
+        .chain(former)
+        .map(KeychainStore::new)
+        .collect()
+}
+
+/// The app's entries in the keychain under the name its data is under: a
+/// former one until the app has moved them (`enodix-cli` never moves).
 fn keychain() -> KeychainStore {
-    let prefix = std::env::var(KEYCHAIN_PREFIX_VARIABLE).unwrap_or_else(|_| IDENTIFIER.into());
-    KeychainStore::new(prefix)
+    let (current, mut formers) = prefixes();
+    match names().map(|(in_use, _)| in_use) {
+        Some(NameInUse::Former(index)) if index < formers.len() => {
+            KeychainStore::new(formers.swap_remove(index))
+        }
+        _ => KeychainStore::new(current),
+    }
 }
 
 /// `<workspace> <value>`; after `--`, an argument that starts with `-` is
@@ -165,19 +216,50 @@ fn print_secret(value: &impl serde::Serialize) -> Result<(), Failure> {
 }
 
 /// The app's per-user data folder: as the app finds it (Tauri's app data
-/// folder, named after the identifier), or `ENODIX_DATA_DIR`.
+/// folder, named after the identifier, or after a former one until the
+/// app has moved it), or `ENODIX_DATA_DIR`.
 pub(crate) fn data_folder() -> Result<PathBuf, Failure> {
     if let Some(folder) = std::env::var_os(DATA_DIR_VARIABLE) {
         return Ok(PathBuf::from(folder));
     }
-    platform_data_folder()
-        .map(|folder| folder.join(IDENTIFIER))
+    names()
+        .map(|(_, folder)| folder)
         .ok_or_else(|| Failure::Error("cannot tell where this user's data folder is".into()))
+}
+
+/// Which name the data is under, and its settings folder; `None` with
+/// `ENODIX_DATA_DIR` or when the system's folders are unknown.
+fn names() -> Option<(NameInUse, PathBuf)> {
+    if std::env::var_os(DATA_DIR_VARIABLE).is_some() {
+        return None;
+    }
+    let settings = platform_data_folder()?;
+    let local = platform_local_folder().unwrap_or_else(|| settings.clone());
+    let current = NameFolders::named(&settings, &local, IDENTIFIER);
+    let formers: Vec<NameFolders> = FORMER_IDENTIFIERS
+        .iter()
+        .map(|name| NameFolders::named(&settings, &local, name))
+        .collect();
+    Some(match name_in_use(&formers, &current) {
+        NameInUse::Former(index) => (NameInUse::Former(index), formers[index].settings.clone()),
+        NameInUse::Current => (NameInUse::Current, current.settings),
+    })
 }
 
 #[cfg(windows)]
 fn platform_data_folder() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(PathBuf::from)
+}
+
+/// Where the local folder is, where it is not the data folder (Windows).
+#[cfg(windows)]
+fn platform_local_folder() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+}
+
+#[cfg(not(windows))]
+fn platform_local_folder() -> Option<PathBuf> {
+    None
 }
 
 #[cfg(target_os = "macos")]

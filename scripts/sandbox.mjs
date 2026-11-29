@@ -67,6 +67,8 @@ const TREE = [
   "scripts",
   "crates/core/tests/fixtures/keys",
   "src-tauri/tauri.conf.json",
+  // The former identifier (#185), which sandbox-installer.ps1 reads.
+  "crates/core/src/data_folders/former_name.rs",
   "Cargo.toml",
 ];
 const TIMEOUT_MS = { smoke: 45 * 60 * 1000, installer: 20 * 60 * 1000 };
