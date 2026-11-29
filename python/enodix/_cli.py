@@ -35,6 +35,29 @@ PACKAGE_VERSION: Optional[str] = getattr(_build, "VERSION", None)
 #: than ``--`` still runs every command line it understood.
 END_OF_OPTIONS = "--"
 
+#: Put before the command: the binary reads the approval of the user's
+#: earlier yes from the first line of its standard input, and prints the
+#: one the app hands out as the JSON's ``approval``.
+APPROVAL_OPTION = "--approval-from-stdin"
+#: The variable a script job's processes find the job's token in: they ask
+#: with it, never with an approval.
+AGENT_TOKEN_VARIABLE = "ENODIX_AGENT_TOKEN"
+#: The commands that read credentials (the others never ask the app).
+_ASKING_COMMANDS = frozenset({"credentials", "secret", "tunnel"})
+
+#: The approval the app handed out for the user's yes (#95), kept in this
+#: process's memory only: never in the environment, an argument or a file.
+#: Each run of the binary gets it on its standard input.
+_APPROVAL: Optional[str] = None
+#: Whether a command that reads credentials has been answered with no
+#: approval (no app running, or nothing to ask): runs need not wait for
+#: each other any more.
+_SETTLED = False
+_APPROVAL_LOCK = threading.Lock()
+#: Held by a run that may be asked, while no approval is held: the runs of
+#: a script (Nornir's threads) ask the user once, not each at the same time.
+_ASKING = threading.Lock()
+
 #: The binaries whose version was compared with the package's already.
 _COMPARED: Set[str] = set()
 _COMPARED_LOCK = threading.Lock()
@@ -201,17 +224,76 @@ def option(name: str, value: str) -> List[str]:
     return [name, value]
 
 
+def in_a_job() -> bool:
+    """Whether this runs in one of the app's script jobs: its processes ask
+    with the job's token, never with an approval."""
+    return bool(os.environ.get(AGENT_TOKEN_VARIABLE, "").strip())
+
+
+def approval_line() -> bytes:
+    """What the binary reads on its standard input after
+    :data:`APPROVAL_OPTION`: the approval held, or an empty line."""
+    with _APPROVAL_LOCK:
+        held = _APPROVAL
+    return f"{held or ''}\n".encode("ascii")
+
+
+def keep_approval(answer: Any) -> None:
+    """Takes the approval out of the binary's ``answer`` and keeps it, for
+    the next runs: a script never sees it."""
+    global _APPROVAL
+    if not isinstance(answer, dict):
+        return
+    given = answer.pop("approval", None)
+    if isinstance(given, str) and given:
+        with _APPROVAL_LOCK:
+            _APPROVAL = given
+
+
+def _settle(args: Sequence[str]) -> None:
+    global _SETTLED
+    if args and args[0] in _ASKING_COMMANDS:
+        with _APPROVAL_LOCK:
+            if _APPROVAL is None:
+                _SETTLED = True
+
+
+def _may_ask(args: Sequence[str]) -> bool:
+    """Whether running ``args`` may put a question to the user that a run
+    beside it would put too."""
+    if in_a_job() or not args or args[0] not in _ASKING_COMMANDS:
+        return False
+    with _APPROVAL_LOCK:
+        return _APPROVAL is None and not _SETTLED
+
+
 def run(args: Sequence[str]) -> Any:
     """Runs the binary with ``args`` and returns the JSON it printed.
 
     The terminal stays the binary's: with the app's vault locked or closed
     it asks for the master password there, hidden, never through this
-    process. What it prints goes nowhere but the returned value."""
+    process. What it prints goes nowhere but the returned value.
+
+    Outside a script job, the binary gets the approval of the user's
+    earlier yes on its standard input (:data:`APPROVAL_OPTION`), and the
+    one the app hands out is kept here, in memory only. While none is held,
+    the runs that read credentials go one at a time, so that the user is
+    asked once."""
+    if _may_ask(args):
+        with _ASKING:
+            return _run(args)
+    return _run(args)
+
+
+def _run(args: Sequence[str]) -> Any:
     cli = find_cli()
     compare_version(cli)
+    job = in_a_job()
+    command = [str(cli), *args] if job else [str(cli), APPROVAL_OPTION, *args]
     try:
         done = subprocess.run(
-            [str(cli), *args],
+            command,
+            input=None if job else approval_line(),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,
@@ -234,4 +316,7 @@ def run(args: Sequence[str]) -> Any:
             f"{cli} speaks format {found}, this package reads format {FORMAT}: "
             "install the package that ships with that version of the app"
         )
+    if not job:
+        keep_approval(answer)
+        _settle(args)
     return answer

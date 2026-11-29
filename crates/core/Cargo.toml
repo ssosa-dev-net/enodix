@@ -61,6 +61,8 @@ tokio = { workspace = true, features = ["fs"] }
 unicode-normalization = "0.1"
 # Checking web links before they are opened (http and https only).
 url = "2"
+# The credential agent's job tokens: random bytes from the system (#95).
+getrandom = "0.3"
 # Workspace identifiers (random, so that two workspaces never share one).
 uuid = { version = "1", features = ["v4"] }
 
@@ -73,11 +75,27 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[features]
+# Builds the credential agent's escape tests (`tests/credential_agent_escapes.rs`),
+# off by default: that test binary starts processes through WMI and names a
+# false parent for one, which antivirus programs take for malware. CI runs
+# them: `cargo test -p enodix-core --features escape-tests --test credential_agent_escapes`.
+escape-tests = []
+
+[[test]]
+name = "credential_agent_escapes"
+required-features = ["escape-tests"]
+
 [dev-dependencies]
 # Streams of connections for the in-process SSH agent (tests/support).
 futures = "0.3"
 rand = { version = "0.10", features = ["thread_rng"] }
 tempfile = "3"
+# A server that misbehaves in the key exchange, written by hand
+# (tests/hostile_key_exchange.rs): its X25519 and its RSA signatures with a
+# chosen hash. Both are already in the tree through russh.
+curve25519-dalek = "5"
+signature = "3"
 
 # The in-process stand-in for Pageant needs Pageant's pipe name; the
 # transfer memory test reads the process's working set; the TCP keepalive

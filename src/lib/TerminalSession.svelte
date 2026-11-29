@@ -7,7 +7,7 @@
   import { webglRenderer } from "./renderer";
   import ForwardsMarker from "./ForwardsMarker.svelte";
   import MultiSendWaiting from "./MultiSendWaiting.svelte";
-  import { terminalInput, type TerminalInput } from "./terminalInput";
+  import { isTyping, terminalInput, type TerminalInput } from "./terminalInput";
   import { unserializedModes } from "./handover";
   import { giveKeys } from "./keys";
   import { typedLetter } from "./keyBindings";
@@ -40,7 +40,14 @@
   } from "./modem";
   import { sizeText } from "./files";
   import { startSteps, stepsPreview, stopSteps } from "./steps";
-  import { ENVIRONMENT_NAMES, planPaste, type PastePlan } from "./paste";
+  import {
+    ENVIRONMENT_NAMES,
+    approvePaste,
+    forgetPaste,
+    onInputRefused,
+    planPaste,
+    type PastePlan,
+  } from "./paste";
   import {
     fontStack,
     isDark,
@@ -769,6 +776,7 @@
   let sendLines: (
     lines: string[],
     lineDelayMs: number,
+    token: string,
   ) => Promise<void> = async () => {};
 
   /**
@@ -776,13 +784,15 @@
    * one member's part of a multi-send group paste that was already planned
    * and confirmed: `lineDelayMs` apart, stopping if the session ends or
    * its tab leaves the group (#123; the shell refuses such a line too).
-   * Resolves once the last line is sent (or it stopped).
+   * Resolves once the last line is sent (or it stopped). `token`: the
+   * group plan's, which every line goes out with (#116).
    */
   export function pasteLines(
     lines: string[],
     lineDelayMs: number,
+    token: string,
   ): Promise<void> {
-    return sendLines(lines, lineDelayMs);
+    return sendLines(lines, lineDelayMs, token);
   }
 
   /** The core's id for the session, once it has opened. */
@@ -1160,22 +1170,40 @@
       // A session that ended takes nothing (and asks nothing).
       if (ended()) return dropped(closed);
       const rules = untrack(() => safety);
-      // A paste the core cannot plan is not sent (it may need asking).
-      const plan = await planPaste(text, rules);
-      if (ended()) return dropped(closed);
+      // Planned by the core for this session (its own record of the host),
+      // with the token every line goes out with (#116). A paste the core
+      // cannot plan is not sent (it may need asking).
+      const id = session?.id;
+      if (id === undefined) return dropped(closed);
+      const plan = await planPaste(text, rules, id);
+      if (ended()) {
+        void forgetPaste(plan.token);
+        return dropped(closed);
+      }
       // The device's encoding would turn each of these into `?`, which is
-      // the help key on most network command lines.
+      // the help key on most network command lines. The core refuses the
+      // plan's lines too (its token can never be approved).
       if (plan.unencodable !== "") {
+        void forgetPaste(plan.token);
         return dropped(
           `the host's encoding cannot hold ${plan.unencodableShown}; each would be sent as ? (the help key).`,
         );
       }
       if (plan.confirm) {
         const send = await ask(plan, rules);
-        if (!send) return;
-        if (ended()) return dropped(closed);
+        if (!send) {
+          void forgetPaste(plan.token);
+          return;
+        }
+        if (ended()) {
+          void forgetPaste(plan.token);
+          return dropped(closed);
+        }
+        // A plan left open too long is gone from the core: say so.
+        if (!(await approvePaste(plan.token)))
+          return dropped("it waited too long; paste again.");
       }
-      await pasteEach(plan.lines, plan.lineDelayMs, false);
+      await pasteEach(plan.lines, plan.lineDelayMs, false, plan.token);
     };
     /**
      * Sends the lines to this session (never fanned out, #123); `group`:
@@ -1186,6 +1214,7 @@
       lines: string[],
       lineDelayMs: number,
       group: boolean,
+      token: string,
     ) => {
       // One id for the paste: the core refuses all of it or none.
       const id = newPasteId();
@@ -1199,11 +1228,13 @@
         if (group && untrack(() => groupSize) === null) return;
         pastingGroup = group;
         pasteId = id;
+        pasteToken = token;
         try {
           input?.paste(line);
         } finally {
           pastingGroup = false;
           pasteId = undefined;
+          pasteToken = undefined;
         }
       }
     };
@@ -1229,8 +1260,8 @@
       }
       void queuePaste(() => sendPaste(text));
     };
-    sendLines = (lines, lineDelayMs) =>
-      queuePaste(() => pasteEach(lines, lineDelayMs, true));
+    sendLines = (lines, lineDelayMs, token) =>
+      queuePaste(() => pasteEach(lines, lineDelayMs, true, token));
     const paste = async () => {
       try {
         pasteText(await navigator.clipboard.readText());
@@ -1292,6 +1323,19 @@
       event.stopPropagation();
       pasteText(event.clipboardData?.getData("text/plain") ?? "");
     };
+    // Text the system enters into the terminal's text box (an input
+    // method, dictation, clipboard history, a tool that types for the user:
+    // an `input` event, #187) is a paste when it holds a line break: planned
+    // and asked about as one, never sent as typed (the core refuses several
+    // lines marked typed). A composed character or word goes on as typed.
+    const oninput = (event: Event) => {
+      const data = (event as InputEvent).data;
+      if (!data || !/[\r\n]/.test(data)) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (event.target instanceof HTMLTextAreaElement) event.target.value = "";
+      pasteText(data);
+    };
     // Copy-on-select copies what the mouse selects (not a search match),
     // when the button is released, wherever the drag ends. (Copying later,
     // outside the click, is refused by the webview.)
@@ -1326,6 +1370,7 @@
       wheel = 0;
     };
     container.addEventListener("paste", onpaste, { capture: true });
+    container.addEventListener("input", oninput, { capture: true });
     container.addEventListener("mousedown", onmousedown, { capture: true });
     container.addEventListener("contextmenu", oncontextmenu);
     container.addEventListener("wheel", onwheel, {
@@ -1337,12 +1382,23 @@
     /** Set while one of this member's lines of a group paste goes out. */
     let pastingGroup = false;
     let pasteId: number | undefined;
+    /** The plan's token the pasted line going out now carries (#116). */
+    let pasteToken: string | undefined;
+    /** Stops listening for input the core did not send. */
+    let disposeRefused = () => {};
     const encoder = new TextEncoder();
     const size = () => ({ cols: terminal.cols, rows: terminal.rows });
     currentSize = size;
     markReconnect = () =>
       terminal.write("\r\n\x1b[2m--- reconnecting ---\x1b[0m\r\n");
     noteReconnect = (note) => terminal.write(`\x1b[2m${note}\x1b[0m\r\n`);
+    // Input the core did not send (a paste whose plan is gone or whose
+    // session changed, text that is no typing) is said here (#116).
+    const stopRefused = onInputRefused((refused) => {
+      if (refused.id === session?.id)
+        noteReconnect(`--- not sent: ${refused.reason} ---`);
+    });
+    disposeRefused = () => void stopRefused.then((unlisten) => unlisten());
 
     // Every input goes to the shell with its origin (#34, #123), which
     // routes it: only typed keys fan out to the multi-send group. A paste
@@ -1350,6 +1406,13 @@
     // its own terminal); the terminal's replies and mouse reports depend on
     // this terminal's screen and go to this session only.
     input = terminalInput(terminal, ({ data, binary, origin }) => {
+      // Text marked typed that is no typing (an input method's commit of
+      // several lines, a long one) is a paste (#187): planned and asked
+      // about, never sent as typed (the core would refuse it).
+      if (origin === "typed" && !binary && !isTyping(data)) {
+        pasteText(data);
+        return;
+      }
       // A closed session keeps its scrollback; Enter reconnects it.
       if (status.state === "closed") {
         // Any key stops the automatic tries; Enter reconnects at once.
@@ -1367,16 +1430,18 @@
         : encoder.encode(data);
       const group = origin === "pasted" && pastingGroup;
       const paste = pasteId;
+      const token = origin === "pasted" ? pasteToken : undefined;
       const send = () => {
         // Only a connected session shares (input while connecting is
         // dropped by the core anyway, and must not reach the other members).
         if (status.state !== "connected") session?.write(bytes);
-        else if (group) session?.input(bytes, "group-paste", paste);
+        else if (group) session?.input(bytes, "group-paste", paste, token);
         else
           session?.input(
             bytes,
             origin,
             origin === "pasted" ? paste : undefined,
+            token,
           );
       };
       if (session) send();
@@ -1514,6 +1579,8 @@
       disposed = true;
       pasteQuestion?.answer(false);
       container.removeEventListener("paste", onpaste, { capture: true });
+      container.removeEventListener("input", oninput, { capture: true });
+      disposeRefused();
       container.removeEventListener("mousedown", onmousedown, {
         capture: true,
       });

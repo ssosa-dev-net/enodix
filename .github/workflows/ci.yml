@@ -106,6 +106,15 @@ jobs:
           # Un-ignored or renamed tests would run none and stay green.
           grep -q "test result: ok. 8 passed; 0 failed; 0 ignored" lrzsz.log
 
+      # Off in every other build (the `escape-tests` feature of enodix-core):
+      # this test binary starts processes through WMI and names a false
+      # parent, so antivirus programs quarantine it (testing.md).
+      - name: Credential agent escape tests (opt-in)
+        shell: bash
+        run: |
+          cargo clippy -p enodix-core --features escape-tests --test credential_agent_escapes -- -D warnings
+          cargo test -p enodix-core --features escape-tests --test credential_agent_escapes --no-fail-fast
+
       # The cache restores target/, and with it a virtual environment from an
       # earlier run that may not work on this runner (pip half there): the
       # tests then make a fresh one.

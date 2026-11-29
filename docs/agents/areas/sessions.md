@@ -304,6 +304,43 @@ authorities, `validate` now, no critical options (OpenSSH: "unsupported
 legacy_crypto })` with `legacy_crypto_would_help()` /
   `unsupported_even_with_legacy_crypto()` (simulates negotiation);
   `CloseReason::negotiation_failure()` also unwraps a jump host's.
+- russh 0.65.1 → 0.65.4 (#98; still `=`-pinned, `ring`, `des`/`dsa`/`rsa`).
+  What changed for the client, and what it does to the app:
+  - The key exchange refuses a host key, or a signature, of another
+    algorithm than the one negotiated (GHSA-66vf-xq4p-pg7q): a key of
+    another type, or `ssh-rsa` (SHA-1) where `rsa-sha2-*` was agreed. With
+    legacy crypto on, `ssh-rsa` is in `LEGACY_HOST_KEYS`, so old devices
+    that sign with it still connect; with it off, such a signature is now
+    refused (0.65.1 took it). Host certificates are unaffected (the check
+    is on the certificate's key; `host_certificates.rs` passes). Test:
+    `tests/hostile_key_exchange.rs`, a hand-written server answering the
+    exchange (curve25519-sha256): both downgrades refused (no `NEWKEYS`),
+    two controls accepted; against 0.65.1 the two refusals fail.
+  - A `USERAUTH_FAILURE` that answers no request, and a
+    `CHANNEL_OPEN_CONFIRMATION` / `CHANNEL_OPEN_FAILURE` for a channel
+    not being opened, end the connection (`Inconsistent`) instead of
+    queuing or being taken (GHSA-ppq4-8rhp-9xrq, GHSA-7qgr-cjxw-6vjf).
+    Keyboard-interactive (#214) answers each request once, so it is not
+    hit; SFTP, SCP and forwards open channels the usual way. Not tested
+    here: both arrive encrypted, after the key exchange, which a
+    hand-written server would have to implement whole; russh's own tests
+    (`unsolicited_userauth_failure_is_rejected`, the channel-open ones)
+    cover them.
+  - `CHANNEL_CLOSE` from the peer is answered and the channel dropped at
+    once (`close_from_peer`); a global request that wants no reply gets
+    none; a certificate whose signing key is itself a certificate is
+    refused; the `hostkeys-prove` reply's RSA signatures must be of an
+    allowed algorithm (the app does not ask for host-key rotation).
+  - Unchanged: negotiation and its lists (`negotiation.rs` identical),
+    group exchange (the sizes #83 relies on), keepalives (#179), the
+    channel buffer and why keepalives stop while output is paused, agent
+    authentication, the legacy features.
+  - Server-side only (the tests' server): the login banner goes after the
+    first `USERAUTH_REQUEST`; pending data of a channel the peer closed is
+    dropped.
+  - `ssh-key` is still a release candidate (0.7.0-rc.12, russh's choice);
+    `rsa` 0.10.0 and `pkcs1` 0.8.0 are final, and `cargo deny` no longer
+    ignores RUSTSEC-2023-0071.
   Negotiated algorithms come from the `kex_done` handler callback and are
   sent once as `SessionEvent::Algorithms(Vec<NegotiatedAlgorithms>)` (jump
   hosts first) just before `Connected`; `.legacy` lists the outdated ones.
@@ -311,6 +348,37 @@ legacy_crypto })` with `legacy_crypto_would_help()` /
   puts a `negotiation` object in the closed state; `TerminalSession` shows
   the `[data-legacy-crypto]` header marker and `NegotiationFailure.svelte`
   (`[data-negotiation-failure=legacy-would-help|unsupported|no-advice]`).
+- Diffie-Hellman group exchange sizes (#83). `algorithms::group_exchange`
+  gives `client::Config::gex`: with the switch off, russh's defaults
+  (3072 to 8192 bits, preferably 8192); with it on, 2048 (russh's floor,
+  `GexParams::new` refuses less), preferably 3072, at most 8192. russh
+  ends an exchange whose group is outside the range with a bare
+  `Error::KexInit`; `ssh.rs` then calls `algorithms::refused_group` on the
+  recorded bytes (the key exchange is unencrypted until `NEWKEYS`): when
+  the client's first key exchange the device offers is a group exchange
+  and the device's `KEX_DH_GEX_GROUP` (31) prime is of a size not taken
+  (in whole bytes, as russh counts), it is `OpenError::Negotiation` with
+  `NegotiationFailure::refused_group_size: Some(bits)`. 2048 to 8192 with
+  the switch off: `legacy_crypto_would_help()`; below 2048 (or above
+  8192): `unsupported_even_with_legacy_crypto() == Some(KeyExchange)`, so
+  the card offers the system ssh. Any other `KexInit` stays
+  `OpenError::Protocol`. The shell passes `refusedGroupSize`; the card's
+  heading is then "The device sent a N-bit key-exchange group"
+  (`[data-refused-group=N]`). Tests: `tests/group_exchange.rs` (support:
+  `ServerQuirks::send_group(DhGroup)` makes the server's
+  `lookup_dh_gex_group` send that group, `asked_group_sizes()` records the
+  client's request; `russh::kex::dh::groups::DH_GROUP1` is 1024 bits,
+  `DH_GROUP14` 2048), `src/lib/NegotiationFailure.test.ts`; smoke in
+  `screensOf080` (`--small-group-device`, 22730). Checked against russh
+  0.65.1 and 0.65.4: `client/kex.rs`'s size check, `GexParams` and its
+  defaults are the same in both. Known limits: the client still prefers
+  the group exchange over a fixed group the device also offers, so a
+  device with only 1024-bit moduli that offers `diffie-hellman-group14-sha1`
+  too is not reached (a retry without the group exchange would be a
+  follow-up); and the system's OpenSSH also refuses a group exchange
+  group under 2048 bits, so its tab reaches such a device only if it
+  picks a fixed group (one the device offers and the group exchange does
+  not come first for it).
 - Connection failures and reconnecting (#15). `SshTarget.connect_timeout`
   (`ResolvedHost::ssh_target_with` copies the `connect_timeout` setting;
   quick connect uses the default) bounds each wait on the network while
@@ -625,7 +693,7 @@ SessionLogin, note }` (through `profile_target` / `prompted_target` /
   (`SessionError::BreakUnsupported` for SSH). Telnet (#24): `Command::Break`
   sends `IAC BRK` (RFC 854) through the same writer queue, after the input
   before it; a terminal server turns it into a break on its console line.
-  SSH cannot yet: `russh` 0.65.1 has no `break` request (RFC 4335) and no raw
+  SSH cannot yet: `russh` 0.65.4 (as 0.65.1) has no `break` request (RFC 4335) and no raw
   channel request, so it needs a deliberate `russh` bump or a patch (known
   limit). Tests: `tests/telnet_session.rs` (`breaks` counter in
   `support/telnet.rs`), `an_ssh_session_cannot_send_a_break`;
@@ -1083,7 +1151,7 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
 
   A paused SSH session (not done, pinned by
   `a_link_that_goes_silent_while_output_is_paused_is_noticed_once_reading_resumes`).
-  Why keepalives stop, in russh 0.65.1: the connection's loop
+  Why keepalives stop, in russh 0.65.1 and still in 0.65.4: the connection's loop
   (`client::Session::run`) decodes a `CHANNEL_DATA` packet and, inside the
   same `select!` arm, `chan.send(ChannelMsg::Data).await`s on the
   channel's bounded queue (`channel_buffer_size`, 100 messages,

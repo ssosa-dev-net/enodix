@@ -466,24 +466,25 @@ fn a_key_derivation_cost_beyond_what_the_app_writes_is_damage() {
     let data = DataFolder::new();
     for kdf in [
         KdfParams {
-            iterations: 17,
+            iterations: 11,
             ..cheap()
         },
         KdfParams {
-            parallelism: 17,
+            parallelism: 9,
             ..cheap()
         },
     ] {
         let error =
             Vault::create_with(&data.vault(), MASTER, kdf, StoreContents::default()).unwrap_err();
         assert!(
-            matches!(error, VaultError::Damaged(_)),
+            matches!(error, VaultError::Invalid(_)),
             "{kdf:?}: {error:?}"
         );
     }
+    // The most it takes (#98): 10 passes, 8 lanes.
     let most = KdfParams {
-        iterations: 16,
-        parallelism: 16,
+        iterations: 10,
+        parallelism: 8,
         ..cheap()
     };
     drop(Vault::create_with(&data.vault(), MASTER, most, StoreContents::default()).unwrap());

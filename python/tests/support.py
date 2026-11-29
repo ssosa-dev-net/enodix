@@ -226,6 +226,12 @@ class BridgeTest(unittest.TestCase):
 
     def setUp(self) -> None:
         required("ENODIX_CLI")
+        # Each test's agent is a new "app": an approval from another
+        # test's is worth nothing there, so none is held.
+        from enodix import _cli
+
+        _cli._APPROVAL = None
+        _cli._SETTLED = False
         # A test that hangs ends the run with every thread's traceback.
         faulthandler.dump_traceback_later(HANG_AFTER, exit=True)
         self.addCleanup(faulthandler.cancel_dump_traceback_later)

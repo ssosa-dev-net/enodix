@@ -5,6 +5,8 @@ logins from each kind of profile, jump hosts, and named secrets."""
 from __future__ import annotations
 
 import os
+import subprocess
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -14,6 +16,7 @@ from nornir.core.filter import F
 from nornir.core.inventory import Inventory
 
 import enodix
+from enodix import _cli
 from enodix.nornir import EnodixInventory
 
 from support import SCOPE, BridgeTest
@@ -354,6 +357,70 @@ class Secrets(BridgeTest):
         with self.assertRaises(enodix.CliFailed) as raised:
             enodix.secret(self.workspace.root, "nothing")
         self.assertIn("there is no secret called nothing", str(raised.exception))
+
+
+class Approvals(BridgeTest):
+    """The user's yes is proven by the approval the app hands out (#95):
+    the package keeps it in memory only and gives it to each run of the
+    binary on its standard input."""
+
+    def questions(self) -> int:
+        log = self.workspace.data / "agent-questions.txt"
+        return len(log.read_text(encoding="utf-8").splitlines()) if log.exists() else 0
+
+    def test_a_script_is_asked_once_and_keeps_the_approval_in_memory_only(self) -> None:
+        root = self.workspace.root
+        with mock.patch("enodix._cli.subprocess.run", wraps=subprocess.run) as started:
+            # Nornir's threads, all at once: one question.
+            answers = []
+            threads = [
+                threading.Thread(target=lambda: answers.append(enodix.credentials(root, "devices/r-pass.yaml")))
+                for _ in range(4)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertEqual(len(answers), 4)
+            self.assertEqual(enodix.secret(root, "netbox-token"), self.server.agent["secrets"]["netbox-token"])
+        self.assertEqual(self.questions(), 1)
+        approval = _cli._APPROVAL
+        self.assertIsNotNone(approval)
+        assert approval is not None
+        self.assertEqual(len(approval), 64)
+        # Never in what the script gets, the environment or a command line;
+        # only on the binary's standard input.
+        for answer in answers:
+            self.assertNotIn("approval", answer)
+        self.assertFalse(any(approval in value for value in os.environ.values()))
+        for call in started.call_args_list:
+            command = call.args[0]
+            self.assertEqual(command[1], _cli.APPROVAL_OPTION)
+            self.assertFalse(any(approval in part for part in command))
+            self.assertIsNone(call.kwargs.get("env"))
+        self.assertTrue(any(approval.encode() in (call.kwargs.get("input") or b"") for call in started.call_args_list))
+
+        # Another script (nothing held): asked, and its own approval.
+        _cli._APPROVAL = None
+        enodix.credentials(root, "devices/r-pass.yaml")
+        self.assertEqual(self.questions(), 2)
+        self.assertNotEqual(_cli._APPROVAL, approval)
+        # A wrong one: asked again, and replaced.
+        _cli._APPROVAL = "0" * 64
+        enodix.credentials(root, "devices/r-pass.yaml")
+        self.assertEqual(self.questions(), 3)
+        self.assertNotEqual(_cli._APPROVAL, "0" * 64)
+
+    def test_a_script_job_sends_no_approval(self) -> None:
+        _cli._APPROVAL = "1" * 64
+        with mock.patch.dict(os.environ, {_cli.AGENT_TOKEN_VARIABLE: "2" * 64}):
+            with mock.patch("enodix._cli.subprocess.run", wraps=subprocess.run) as started:
+                with self.assertRaises(enodix.CliFailed):
+                    enodix.credentials(self.workspace.root, "devices/r-pass.yaml")
+        command = started.call_args.args[0]
+        self.assertNotIn(_cli.APPROVAL_OPTION, command)
+        self.assertIsNone(started.call_args.kwargs.get("input"))
+        self.assertEqual(self.questions(), 0)
 
 
 if __name__ == "__main__":
