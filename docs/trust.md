@@ -346,6 +346,14 @@ revocation status from its issuer to do so).
   installer, checks its signature against the release key and runs it. A
   portable copy, and every copy on Linux, only shows the release's page,
   which opens in your browser.
+- The signature also names the version it was signed for (the release key
+  signs that too), and the updater installs only when it is the version
+  `latest.json` announces. So the release server, or someone who can
+  change its answer, cannot offer an older signed release as a newer one:
+  a signature naming another version, or none, is refused. An installed
+  copy has an updater only if its build requires that, allows no
+  downgrade and turns off none of the download's checks; any other build
+  only shows the release's page.
 
 ### Tunnels for scripts
 

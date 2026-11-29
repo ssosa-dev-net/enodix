@@ -15,4 +15,5 @@ mod support;
 mod app;
 mod layouts;
 mod sessions;
+mod updater;
 mod workspace_lock;
