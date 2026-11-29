@@ -34,7 +34,10 @@ app_version)` (Python looked for first, then the wheel `enodix-<v>-py3-none-any.
   `create_environment(plan, data, expected, &SetupCanceller, progress)`:
   `<base> -m venv <env>` (in place if there), `pip install --no-index
 --force-reinstall --no-deps <wheel>`, one `pip install` of the index
-  packages, then checks and saves the `Managed` choice;
+  packages (`--constraint <run folder>/constraints.txt --only-binary=:all:
+  --no-binary=pyeapi`: the pinned versions of `python/constraints.txt`,
+  #98; how they are refreshed is in `python-bridge.md`), then checks and
+  saves the `Managed` choice;
   `SetupProgress::Step | Output` per line; `SetupError::Failed { step,
 reason } | Cancelled | NotWorking | NotSaved`. Shell (`src-tauri/src/
 python.rs`, `Arc<PythonSetup>`; wheel folder = `<exe dir>/python`, which
