@@ -70,6 +70,14 @@ mkdir -p docs && echo x >docs/a.md
 commit_now docs
 expect pass "documentation restarts nothing"
 
+new_repo changelog-fragment
+mkdir -p changelog.d && printf 'Fixed\n\n- A fix [1].\n' >changelog.d/1-fix.md
+commit_now fragment
+expect fail "a tag with a changelog fragment left is refused"
+git rm -q changelog.d/1-fix.md && echo "## 0.1.1" >CHANGELOG.md
+commit_now "release the fragments"
+expect pass "assembling and deleting the fragments restarts nothing"
+
 new_repo source-change
 echo two >src/main.rs
 commit_now code
