@@ -141,7 +141,9 @@ pane, index)` (index among the other tabs), `split` (moves the shown tab
   after a delay). `TerminalSession.svelte` got two optional props
   (`onbell`, `onactivity`) and a `BellScanner` fed in `onOutput`, nothing else. Not done: a colour of its own
   for a tab (the issue names it; the role colour and environment colour
-  stay), and a rename is not kept for a quick connection.
+  stay), and a rename is not kept for a quick connection. A renamed tab
+  moved to a window of its own shows the host's name there (the label lives
+  in the main page).
   Kept layouts (#104, `src/layout/saved.rs`, `library.rs`). `Layout::save`
   gives a `SavedLayout` (panes in a tree with their shares, tabs, the shown
   tab and the active pane by index in reading order); `Layout::restore(saved,

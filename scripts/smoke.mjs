@@ -16351,6 +16351,17 @@ async function tabsAndPanes({
     async () => !(await exists("[data-tab-rename]")),
   );
   if ((await nameOf(a)) !== "edge-1") fail("Escape changed the name");
+  // An empty name gives the host's name back (the name is a tab's own: it
+  // does not follow the session into a window of its own).
+  await mouseClick(evaluate, `[data-tab="${a}"] [data-tab-name]`, {
+    double: true,
+  });
+  await until("the name field for the default", () =>
+    exists("[data-tab-rename]"),
+  );
+  await press("Backspace", "Backspace", 8);
+  await press("Enter", "Enter", 13);
+  await until("the host's name back", async () => (await nameOf(a)) === before);
   step(
     "a tab was renamed by a double click on its name, for its session only; Escape left the name",
   );
