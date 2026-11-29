@@ -391,30 +391,46 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
     whole file; SFTP uploads write to a temporary name beside the
     target (`remote_temp`: `<folder>/.<name>.part-<10 hex>`, the name cut
     to 200 bytes, no `/` in it, a random token checked free with a `stat`)
-    and `place_upload` renames it over the target (#168): a rename
-    refused as `AlreadyExists` (SFTP v3) removes the old file and
-    renames again (`Placed::RemovedThenRenamed`; if that second rename
-    fails the old file is gone and `Partial::RemainsOnDevice` names the
-    temporary file that holds the new one); nothing in `place_upload` is
-    cancellable (a cancel during it is ignored: the file is whole). A
-    failed or cancelled upload removes the temporary file, never the
-    target. SCP uploads write to the final name (`Placed::InPlace`: SCP has
-    no rename and no temp or `.part` name is built for the remote side, so
-    `scp_path` is not involved; a failure may leave a partial file in the
-    old one's place, which `Done.placed.note()` / the Files tab
-    (`[data-transfer-placed]`) / the file job's log say). Downloads (SFTP and SCP)
+    and `place_upload` puts it at the target (#168), never deleting the
+    old file first: a rename refused as `AlreadyExists` (SFTP v3) renames
+    the old file aside (`aside_name`: `.<name>.old-<token>`), the new one
+    in, then deletes the aside copy (a failed delete is `Placed::OldKept`);
+    a failed rename in renames the old one back, and if that fails
+    `Partial::BothKept` names both. Before any byte is sent
+    `device_renames` makes a file and renames it once (cached per
+    connection once it worked): a device that cannot rename writes in place
+    (`Placed::InPlace`) for a new file, and for an existing one fails with
+    `TransferError::OnlyInPlace` unless `Transfer::in_place(true)` (the
+    Files tab's **Overwrite in place** button sends again with
+    `files_send_in_place` / `Browser::send_in_place`; a file job passes its
+    `overwrite` box). The target's permissions are read first and set on the
+    temporary file (`Sftp::mode` / `set_mode`); downloads copy the old
+    file's mode on Unix. Not kept: the owner, a link at the target (it is
+    replaced). Not built: `posix-rename@openssh.com` (russh-sftp hides the
+    raw session, and the aside sequence closes the window without it); no
+    cleanup of a temp file a lost connection left (it is named in the
+    outcome). Nothing in `place_upload` is cancellable (a cancel during it
+    is ignored: the file is whole). A failed or cancelled upload removes
+    the temporary file, never the target. SCP uploads write to the final
+    name (`Placed::InPlace`: SCP has no rename and no temp or `.part` name
+    is built for the remote side, so `scp_path` is not involved; a failure
+    may leave a partial file in the old one's place, which
+    `Done.placed.note()` / the Files tab (`[data-transfer-placed]`) / the
+    file job's log say). Downloads (SFTP and SCP)
     write to `free_part(local)` (`.<name>.part`, `.<name>.2.part`... the
     first name nothing is at, made with `create_new`), checked for the
     announced size there, and renamed over the target
     (`place_download`; a failed rename removes the part file). Tests:
-    `tests/transfers.rs` (a cancelled or failed upload keeps the old file,
-    the three placements, a refused rename, names with spaces, quotes and
-    240 characters stay in their folder, downloads keep the old copy over
-    SFTP and SCP); the test server's `refuse_rename` and `rename_replaces`
-    quirks. Verified on the lab (SR Linux, cEOS, FRR, cJunos, and
-    CSR over SCP): uploading a new file through the temporary name and
-    renaming it, and downloading through the `.part` file. Not verified on a
-    device: replacing an existing file (the lab check uploads a new name). The stall rule: each SFTP
+    `tests/transfers.rs` (a cancelled or failed upload keeps the old file;
+    the placements; a failure at each of the five renames of an overwrite
+    leaves the old file whole, put back or named with the new one; a
+    device that cannot rename is refused before a byte, or written in
+    place when allowed or for a new file; permissions kept; names with
+    spaces, quotes and 240 characters stay in their folder; downloads keep
+    the old copy over SFTP and SCP); the test server's `refuse_rename`,
+    `fail_rename_at`, `fail_renames_from` and `rename_replaces` quirks.
+    Verified on the lab (SR Linux, cEOS, FRR, cJunos over SFTP, CSR over
+    SCP): see the PR for the replace run. The stall rule: each SFTP
     request (create, open, each write and read, `finish`) is bounded by
     `Sftp::stall_limit` (three connect timeouts); SCP's own waits are
     bounded the same way (`ScpError::TimedOut` → `Stalled`). Each SFTP
@@ -449,8 +465,6 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   `Hashes` deserialise (kept runs), `files::hash_file(path)`
   (crate-private) hashes a local file the way an upload does, and
   `SessionManager::known_hosts()` gives the store sessions use.
-- Not built yet (later tickets): the `posix-rename@openssh.com`
-  extension.
 - An SCP-only tab's transfers ask (#109). The browser's SCP link is
   `Link::scp(Asking { scp, events, commands, asking })` (private, in
   `browser.rs`): the browser task hands it its event sender and its

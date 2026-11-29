@@ -147,15 +147,33 @@ direction, name, progress and speed.
   on Junos. The app does not run that command for you.
 - A failed or cancelled transfer keeps the file that was there. An SFTP
   upload is written under a hidden name in the same folder
-  (`.<name>.part-<digits>`) and renamed over the file when it is whole; a
-  download is written to `.<name>.part` beside the destination and renamed
-  over it. Where a device cannot rename over a file (SFTP version 3, most
-  devices), the old file is removed just before the rename, once the new one
-  is whole, and the transfer says so. If that last rename fails, the old file
-  is gone and the transfer says where the new one is kept. Over SCP, which
-  cannot rename, an upload writes to the file's own name and says so: a
-  failure can leave a partial file in the old one's place. A download over
-  SCP uses a `.part` file like the others.
+  (`.<name>.part-<digits>`) and put in place when it is whole; a download is
+  written to `.<name>.part` beside the destination and renamed over it.
+  The old file is never deleted before the new one is at its name. Most
+  devices cannot rename over an existing file (SFTP version 3), so the
+  old file is first renamed aside (`.<name>.old-<digits>`), the new one
+  renamed in, and only then the old one deleted. If the new one cannot be
+  put in place, the old file is renamed back; in the rare case that fails
+  too, the transfer says where both files are. If the old file cannot be
+  deleted afterwards, the transfer says it is kept under its other name.
+- The replacing file keeps the old file's permissions (a script stays
+  executable, a private file stays private), but not its owner: a login
+  that is not root cannot give a file away. A symbolic link at the name is
+  replaced by the file, not written through.
+- A device that cannot rename at all (rare) can only overwrite a file in
+  place, and a failure part-way then leaves a partial file where the old
+  one was. The app finds this out before it sends a byte: the transfer
+  fails at once saying so, and the Files tab offers **Overwrite in place**.
+  A file job overwrites in place when its **overwrite** box is ticked. A new
+  file needs no choice: nothing is there to lose. Over SCP, which cannot
+  rename either, an upload always writes to the file's own name, and says
+  so; a download over SCP uses a `.part` file like the others.
+- The hidden copy needs room beside the old file. A device with space for
+  only one copy of an image (common on network devices) fails the upload
+  with "could not write": the old file is untouched. Delete the old file
+  first if you want it replaced, or free some space.
+- A hidden `.part-<digits>` file left by a lost connection stays on the
+  device; the transfer names it. Delete it by hand.
 - A cancelled or failed SFTP upload removes its partial file and says so;
   where it cannot (the connection is gone, the login may not delete) it
   says the partial file remains. Over SCP nothing can be removed: the

@@ -350,9 +350,10 @@ impl Sender {
         self.line(&format!("Sending {} to {remote}.", self.file.name));
         let key = host.id.as_str();
         self.transfers.connect(key, ready.link);
-        let (id, mut watch) = self
-            .transfers
-            .add(key, Transfer::upload(&self.file.path, remote));
+        let (id, mut watch) = self.transfers.add(
+            key,
+            Transfer::upload(&self.file.path, remote).in_place(self.overwrite),
+        );
         let mut sent_at: Option<Instant> = None;
         let mut unsent: Option<(u64, Option<u64>)> = None;
         let mut cancelling = false;

@@ -190,6 +190,23 @@ pub(super) async fn files_send(
     Ok(forward(vec![added], on_update).remove(0))
 }
 
+/// Sends the local file `local` to the device path `remote`, overwriting a
+/// file there in place if the device cannot rename (#168).
+#[tauri::command]
+pub(super) async fn files_send_in_place(
+    files: State<'_, FileTabs>,
+    id: BrowserId,
+    local: PathBuf,
+    remote: String,
+    on_update: Channel<TransferUpdate>,
+) -> Result<Added, String> {
+    let added = files
+        .browsers
+        .send_in_place(id, local, &remote)
+        .map_err(|error| error.to_string())?;
+    Ok(forward(vec![added], on_update).remove(0))
+}
+
 /// Fetches the device path `remote` into the local folder `into`.
 #[tauri::command]
 pub(super) async fn files_fetch(

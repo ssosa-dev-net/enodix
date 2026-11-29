@@ -179,6 +179,10 @@ pub enum TransferState {
     Failed {
         /// The device's words, or the app's.
         reason: String,
+        /// An upload the device could only take by overwriting the file in
+        /// place, which it was not allowed to (#168): sent again with
+        /// `send_in_place`, it goes.
+        in_place_only: bool,
         /// The app's hint for that refusal, apart from it.
         hint: Option<String>,
         /// What was left behind.
@@ -203,10 +207,11 @@ impl From<&Status> for TransferState {
                 hashes: done.hashes.clone(),
                 size: done.size.to_string(),
                 checked: done.size == SizeCheck::Checked,
-                placed: done.placed.note().map(str::to_owned),
+                placed: done.placed.note(),
             },
             Status::Finished(Outcome::Failed { error, partial }) => Self::Failed {
                 reason: error.to_string(),
+                in_place_only: matches!(error, TransferError::OnlyInPlace { .. }),
                 hint: match error {
                     TransferError::Scp(error) => error.hint().map(str::to_owned),
                     _ => None,
@@ -546,12 +551,35 @@ impl FileBrowsers {
         local: PathBuf,
         remote: &str,
     ) -> Result<(Added, TransferWatch), BrowseError> {
+        self.send_allowing(id, local, remote, false)
+    }
+
+    /// As [`Self::send`], overwriting in place a file on a device that
+    /// cannot rename (the answer to a transfer that failed with
+    /// `TransferError::OnlyInPlace`).
+    pub fn send_in_place(
+        &self,
+        id: BrowserId,
+        local: PathBuf,
+        remote: &str,
+    ) -> Result<(Added, TransferWatch), BrowseError> {
+        self.send_allowing(id, local, remote, true)
+    }
+
+    fn send_allowing(
+        &self,
+        id: BrowserId,
+        local: PathBuf,
+        remote: &str,
+        in_place: bool,
+    ) -> Result<(Added, TransferWatch), BrowseError> {
         let remote = remote.trim();
         let name = checked_name(remote_name(remote))
             .map_err(|_| bad_name("a path on the device, ending in the file's name, is needed"))?
             .to_owned();
         local_name(&local)?;
-        let mut added = self.add(id, vec![(name, Transfer::upload(local, remote))])?;
+        let upload = Transfer::upload(local, remote).in_place(in_place);
+        let mut added = self.add(id, vec![(name, upload)])?;
         Ok(added.pop().expect("one added"))
     }
 

@@ -16,6 +16,7 @@ use enodix_core::files::{
 use enodix_core::session::SshTarget;
 use sha2::Digest;
 use support::scp::ScpQuirk;
+use support::sftp::SftpQuirks;
 use support::{known_hosts, TestSshServer, WAIT};
 use tempfile::TempDir;
 
@@ -936,78 +937,195 @@ async fn a_failed_sftp_upload_over_a_file_leaves_that_file_as_it_was() {
 }
 
 #[tokio::test]
-async fn an_sftp_upload_over_a_file_replaces_it_and_says_how() {
+async fn an_sftp_upload_over_a_file_replaces_it_and_leaves_nothing_behind() {
     let (server, remote) = sftp_server().await;
+    let local = TempDir::new().unwrap();
+    let transfers = engine(&server).await;
+
+    // Nothing there; a file there (the device does not rename over it, so
+    // the old file is moved aside, never deleted first); a device that
+    // renames over a file.
+    for (round, replaces) in [(0, false), (1, false), (2, true)] {
+        if replaces {
+            server.sftp_quirks().rename_replaces();
+        }
+        let new = content(300_000 + round);
+        let path = local_file(&local, "image.bin", &new);
+        let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/image.bin"));
+        let finished = done(outcome(watch).await);
+        assert_eq!(finished.placed, Placed::Renamed, "round {round}");
+        assert_eq!(finished.placed.note(), None);
+        assert_eq!(fs::read(remote.path().join("image.bin")).unwrap(), new);
+        assert_eq!(leftovers(&remote), 0, "round {round}");
+    }
+}
+
+/// What is on the device after an upload over "the old image", with the
+/// server failing renames as `quirk` says: the outcome, and every file in
+/// the folder with its bytes.
+async fn overwrite_with(quirk: impl FnOnce(&SftpQuirks)) -> (Outcome, Vec<(String, Vec<u8>)>) {
+    let (server, remote) = sftp_server().await;
+    fs::write(remote.path().join("image.bin"), b"the old image").unwrap();
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "image.bin", &content(300_000));
+    let transfers = engine(&server).await;
+    quirk(server.sftp_quirks());
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/image.bin"));
+    let result = outcome(watch).await;
+    let mut files: Vec<(String, Vec<u8>)> = fs::read_dir(remote.path())
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                fs::read(entry.path()).unwrap(),
+            )
+        })
+        .collect();
+    files.sort();
+    (result, files)
+}
+
+fn the_old_image_alone() -> Vec<(String, Vec<u8>)> {
+    vec![("image.bin".to_owned(), b"the old image".to_vec())]
+}
+
+// With the old file there and a device that does not rename over a file, the
+// renames asked are: 1 the probe, 2 the new file over the old (refused, as
+// the old is there), 3 the old file aside, 4 the new file in, 5 the old file
+// back after a failed 4.
+
+#[tokio::test]
+async fn a_device_that_cannot_rename_is_asked_about_before_a_byte_is_sent() {
+    let (result, files) = overwrite_with(|quirks| quirks.refuse_rename()).await;
+    let Outcome::Failed { error, partial } = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(
+        error,
+        TransferError::OnlyInPlace {
+            path: "/image.bin".into()
+        }
+    );
+    assert_eq!(partial, Partial::Nothing);
+    assert_eq!(files, the_old_image_alone());
+}
+
+#[tokio::test]
+async fn the_old_file_is_whole_when_moving_it_aside_fails() {
+    let (result, files) = overwrite_with(|quirks| quirks.fail_rename_at(3)).await;
+    let Outcome::Failed { partial, .. } = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(partial, Partial::RemovedFromDevice);
+    assert_eq!(files, the_old_image_alone());
+}
+
+#[tokio::test]
+async fn the_old_file_is_put_back_when_the_new_one_cannot_be_renamed_in() {
+    let (result, files) = overwrite_with(|quirks| quirks.fail_rename_at(4)).await;
+    let Outcome::Failed { partial, .. } = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(partial, Partial::RemovedFromDevice);
+    assert_eq!(files, the_old_image_alone());
+}
+
+#[tokio::test]
+async fn both_files_are_named_when_the_old_one_cannot_be_put_back() {
+    let (result, files) = overwrite_with(|quirks| quirks.fail_renames_from(4)).await;
+    let Outcome::Failed { partial, .. } = result else {
+        panic!("{result:?}")
+    };
+    let Partial::BothKept { old, new } = partial else {
+        panic!("{partial:?}")
+    };
+    assert!(old.starts_with("/.image.bin.old-"), "{old}");
+    assert!(new.starts_with("/.image.bin.part-"), "{new}");
+    let bytes = |name: &str| {
+        files
+            .iter()
+            .find(|(each, _)| each == name.trim_start_matches('/'))
+            .map(|(_, bytes)| bytes.clone())
+    };
+    assert_eq!(bytes(&old), Some(b"the old image".to_vec()));
+    assert_eq!(bytes(&new), Some(content(300_000)));
+    assert_eq!(files.len(), 2);
+}
+
+#[tokio::test]
+async fn an_old_file_that_cannot_be_deleted_afterwards_is_named() {
+    let (result, files) = overwrite_with(|quirks| quirks.refuse_remove()).await;
+    let Outcome::Done(finished) = result else {
+        panic!("{result:?}")
+    };
+    let Placed::OldKept { name } = &finished.placed else {
+        panic!("{:?}", finished.placed)
+    };
+    assert!(name.starts_with("/.image.bin.old-"), "{name}");
+    assert!(finished.placed.note().unwrap().contains("kept as"));
+    let bytes = |wanted: &str| {
+        files
+            .iter()
+            .find(|(each, _)| each == wanted.trim_start_matches('/'))
+            .map(|(_, bytes)| bytes.clone())
+    };
+    assert_eq!(bytes("/image.bin"), Some(content(300_000)));
+    assert_eq!(bytes(name), Some(b"the old image".to_vec()));
+}
+
+#[tokio::test]
+async fn a_device_that_cannot_rename_overwrites_in_place_when_allowed_or_for_a_new_file() {
+    let (server, remote) = sftp_server().await;
+    server.sftp_quirks().refuse_rename();
     let local = TempDir::new().unwrap();
     let new = content(300_000);
     let path = local_file(&local, "image.bin", &new);
     let transfers = engine(&server).await;
 
-    // Nothing there: renamed into place.
+    // A new file: nothing to lose, written in place as before.
     let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/image.bin"));
-    assert_eq!(done(outcome(watch).await).placed, Placed::Renamed);
+    let finished = done(outcome(watch).await);
+    assert_eq!(finished.placed, Placed::InPlace);
+    assert!(finished.placed.note().unwrap().contains("cannot rename"));
     assert_eq!(fs::read(remote.path().join("image.bin")).unwrap(), new);
+    assert_eq!(leftovers(&remote), 0);
 
-    // A file there, on a device that cannot rename over it (SFTP v3): the
-    // old file is removed just before, and the outcome says so.
+    // An existing file: refused until the transfer allows it.
     let newer = content(310_000);
     let path = local_file(&local, "image.bin", &newer);
     let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/image.bin"));
-    let finished = done(outcome(watch).await);
-    assert_eq!(finished.placed, Placed::RemovedThenRenamed);
-    assert!(finished
-        .placed
-        .note()
-        .unwrap()
-        .contains("removed just before"));
+    assert!(matches!(
+        outcome(watch).await,
+        Outcome::Failed {
+            error: TransferError::OnlyInPlace { .. },
+            ..
+        }
+    ));
+    assert_eq!(fs::read(remote.path().join("image.bin")).unwrap(), new);
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/image.bin").in_place(true));
+    assert_eq!(done(outcome(watch).await).placed, Placed::InPlace);
     assert_eq!(fs::read(remote.path().join("image.bin")).unwrap(), newer);
-    assert_eq!(leftovers(&remote), 0);
-
-    // A device that renames over a file: nothing is removed first.
-    server.sftp_quirks().rename_replaces();
-    let newest = content(320_000);
-    let path = local_file(&local, "image.bin", &newest);
-    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/image.bin"));
-    assert_eq!(done(outcome(watch).await).placed, Placed::Renamed);
-    assert_eq!(fs::read(remote.path().join("image.bin")).unwrap(), newest);
     assert_eq!(leftovers(&remote), 0);
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn a_device_that_refuses_to_rename_leaves_the_old_file_or_says_where_the_new_one_is() {
+async fn a_replaced_file_keeps_the_permissions_it_had() {
+    use std::os::unix::fs::PermissionsExt;
     let (server, remote) = sftp_server().await;
-    fs::write(remote.path().join("image.bin"), b"the old image").unwrap();
-    server.sftp_quirks().refuse_rename();
+    let old = remote.path().join("run.sh");
+    fs::write(&old, b"old").unwrap();
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o750)).unwrap();
     let local = TempDir::new().unwrap();
-    let path = local_file(&local, "image.bin", &content(300_000));
+    let path = local_file(&local, "run.sh", b"new");
     let transfers = engine(&server).await;
 
-    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/image.bin"));
-    let Outcome::Failed { partial, .. } = outcome(watch).await else {
-        panic!("not failed")
-    };
-    // The old file went just before the second rename, which was refused
-    // as the first was: the outcome names the file that holds the new one.
-    let Partial::RemainsOnDevice { reason } = partial else {
-        panic!("{partial:?}")
-    };
-    assert!(
-        reason.starts_with("the old file was removed and the new one is kept as /.image.bin.part-"),
-        "{reason}"
-    );
-    assert_eq!(leftovers(&remote), 1);
-
-    // With nothing at the name, the refused rename leaves nothing behind.
-    let (server, remote) = sftp_server().await;
-    server.sftp_quirks().refuse_rename();
-    let transfers = engine(&server).await;
-    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/fresh.bin"));
-    let Outcome::Failed { partial, .. } = outcome(watch).await else {
-        panic!("not failed")
-    };
-    assert_eq!(partial, Partial::RemovedFromDevice);
-    assert_eq!(leftovers(&remote), 0);
-    assert!(!exists(&remote, "fresh.bin"));
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/run.sh"));
+    done(outcome(watch).await);
+    assert_eq!(fs::read(&old).unwrap(), b"new");
+    let mode = fs::metadata(&old).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o750);
 }
 
 #[tokio::test]
@@ -1082,6 +1200,24 @@ async fn a_cancelled_or_failed_download_leaves_the_file_that_was_there() {
     assert_eq!(leftovers_local(&local), 0);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_download_over_a_file_keeps_the_permissions_it_had() {
+    use std::os::unix::fs::PermissionsExt;
+    let (server, remote) = sftp_server().await;
+    fs::write(remote.path().join("run.sh"), b"new").unwrap();
+    let local = TempDir::new().unwrap();
+    let target = local_file(&local, "run.sh", b"old");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    let transfers = engine(&server).await;
+
+    let (_, watch) = transfers.add(HOST, Transfer::download("/run.sh", &target));
+    done(outcome(watch).await);
+    assert_eq!(fs::read(&target).unwrap(), b"new");
+    let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o600);
+}
+
 /// Hidden entries of a local folder.
 fn leftovers_local(folder: &TempDir) -> usize {
     leftovers(folder)
@@ -1147,11 +1283,7 @@ async fn an_scp_upload_cannot_rename_and_says_it_was_written_in_place() {
     let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "flash:image.bin"));
     let finished = done(outcome(watch).await);
     assert_eq!(finished.placed, Placed::InPlace);
-    assert!(finished
-        .placed
-        .note()
-        .unwrap()
-        .contains("SCP cannot rename"));
+    assert!(finished.placed.note().unwrap().contains("cannot rename"));
     assert_eq!(fs::read(remote.path().join("image.bin")).unwrap(), new);
     // No temporary name was made on a device that cannot rename.
     assert_eq!(leftovers(&remote), 0);

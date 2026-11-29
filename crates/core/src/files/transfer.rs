@@ -18,10 +18,14 @@
 //!   checked, and its outcome says so;
 //! - an SFTP upload is written under a temporary name beside the target
 //!   and renamed over it when whole, so a failure or a cancel leaves the
-//!   file that was there (#168); where the device cannot rename over an
-//!   existing file, the old file is removed just before the rename, and
-//!   the outcome says so ([`Placed`]); a download is written to a
-//!   `.<name>.part` file beside the target and renamed over it when whole;
+//!   file that was there (#168). Where the device cannot rename over an
+//!   existing file, the old file is renamed aside first, the new one
+//!   renamed into place, and only then the old one deleted; any failure
+//!   in between puts the old file back, or names where both are. A
+//!   device that cannot rename at all can only be overwritten in place,
+//!   which is refused until the transfer says it may ([`Transfer::in_place`]).
+//!   A download is written to a `.<name>.part` file beside the target and
+//!   renamed over it when whole;
 //! - a failed or cancelled SFTP upload removes its partial remote file (or
 //!   says why it remains), an SCP upload says one may remain, a failed or
 //!   cancelled download removes its partial local file;
@@ -91,6 +95,11 @@ pub struct Transfer {
     pub direction: Direction,
     pub local: PathBuf,
     pub remote: String,
+    /// An upload may overwrite a file in place when the device cannot
+    /// rename (a failure part-way then leaves a partial file in the old
+    /// one's place). Without it such an upload to an existing file is
+    /// refused before it sends a byte.
+    pub in_place: bool,
 }
 
 impl Transfer {
@@ -100,7 +109,15 @@ impl Transfer {
             direction: Direction::Upload,
             local: local.into(),
             remote: remote.into(),
+            in_place: false,
         }
+    }
+
+    /// Lets an upload overwrite in place a file on a device that cannot
+    /// rename.
+    pub fn in_place(mut self, allowed: bool) -> Self {
+        self.in_place = allowed;
+        self
     }
 
     /// Fetches `remote` into the local file `local`, replacing a file
@@ -110,6 +127,7 @@ impl Transfer {
             direction: Direction::Download,
             local: local.into(),
             remote: remote.into(),
+            in_place: false,
         }
     }
 }
@@ -154,33 +172,33 @@ pub struct Done {
 }
 
 /// How a transfer put the file at its name (#168).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Placed {
-    /// It was written under another name and renamed into place when
-    /// whole: until then a file already at the name stayed as it was.
+    /// It was written under another name and put in place when whole:
+    /// until then a file already at the name stayed as it was.
     Renamed,
-    /// The device cannot rename over a file (SFTP v3), so the old file was
-    /// removed just before the new one was renamed into place. A failure
-    /// before that left the old file; one in between would leave the new
-    /// file under its temporary name.
-    RemovedThenRenamed,
-    /// It was written to its own name: SCP cannot rename, so a failure may
-    /// leave a partial file where the old one was.
+    /// It was written to its own name: SCP cannot rename, and some SFTP
+    /// devices cannot either. A failure may leave a partial file where the
+    /// old one was.
     InPlace,
+    /// It is in place, but the old file could not be deleted afterwards:
+    /// it is kept under this name.
+    OldKept { name: String },
 }
 
 impl Placed {
     /// What the user should be told, if anything.
-    pub fn note(self) -> Option<&'static str> {
+    pub fn note(&self) -> Option<String> {
         match self {
             Self::Renamed => None,
-            Self::RemovedThenRenamed => Some(
-                "the device cannot rename over an existing file, so the old file was removed just before the new one was renamed into place",
-            ),
             Self::InPlace => Some(
-                "SCP cannot rename: the file was written to its own name, so a failure would have left a partial file in the old one's place",
+                "this device cannot rename files: the file was written to its own name, so a failure would have left a partial file in the old one's place"
+                    .into(),
             ),
+            Self::OldKept { name } => Some(format!(
+                "the new file is in place, but the old one could not be deleted: it is kept as {name}"
+            )),
         }
     }
 }
@@ -226,6 +244,11 @@ pub enum Partial {
         .after.as_secs()
     )]
     RemoveUnanswered { after: Duration },
+    /// An overwrite that failed after the old file was moved aside and the
+    /// new one could not be put at its name, and the old one could not be
+    /// put back: both files are on the device.
+    #[error("both files are on the device: the old one is kept as {old} and the new one as {new}")]
+    BothKept { old: String, new: String },
     #[error("the partial local file was removed")]
     RemovedLocally,
     #[error("a partial local file remains; it could not be removed ({reason})")]
@@ -255,6 +278,11 @@ pub enum TransferError {
     /// A download ended with another size than the device announced.
     #[error("the device announced {announced} bytes and {received} arrived")]
     SizeDiffers { announced: u64, received: u64 },
+    /// The device cannot rename files, so a file at the name could only be
+    /// overwritten in place; the transfer was not allowed to
+    /// ([`Transfer::in_place`]). Nothing was sent or changed.
+    #[error("this device cannot rename files, so {path} could only be overwritten in place: a failure part-way would leave a partial file in the old one's place. Nothing was sent and the old file is as it was")]
+    OnlyInPlace { path: String },
     /// Connecting for an SCP transfer failed.
     #[error("could not connect for the transfer: {0}")]
     Connect(String),
@@ -723,7 +751,7 @@ async fn run(
     let remote = transfer.remote.as_str();
     match (&link.inner, transfer.direction) {
         (LinkInner::Sftp { sftp, .. }, Direction::Upload) => {
-            sftp_upload(sftp, local, remote, &progress, cancel).await
+            sftp_upload(sftp, local, remote, transfer.in_place, &progress, cancel).await
         }
         (LinkInner::Sftp { sftp, .. }, Direction::Download) => {
             sftp_download(sftp, remote, local, &progress, cancel).await
@@ -858,7 +886,7 @@ async fn remove_remote(sftp: &Sftp, remote: &str) -> Partial {
         Ok(()) => Partial::RemovedFromDevice,
         Err(TransferError::Device(FileError::NotFound { .. })) => Partial::Nothing,
         Err(error) => Partial::RemainsOnDevice {
-            reason: error.to_string(),
+            reason: format!("{error}; it is {remote}"),
         },
     }
 }
@@ -923,42 +951,86 @@ async fn free_remote_temp(sftp: &Sftp, remote: &str) -> String {
     temp
 }
 
-/// Puts the finished upload `temp` at `remote`: renamed over it, or, where
-/// the device does not rename over a file, with the old file removed just
-/// before. A failure leaves the old file whenever it can: `partial` says
-/// what the device holds then.
+/// Whether the device renames files: an empty file is made at `first` and
+/// renamed to `temp`, which is where the upload then goes. Asked before a
+/// byte of it is sent. `Ok(false)` when the device refused the rename (and
+/// `first` is removed); a lost connection or a stall is an error.
+async fn device_renames(sftp: &Sftp, first: &str, temp: &str) -> Result<bool, TransferError> {
+    if sftp.renames_known() {
+        return Ok(true);
+    }
+    device_step(sftp, async { sftp.create(first).await?.finish().await }).await?;
+    match device_step(sftp, sftp.rename(first, temp)).await {
+        Ok(()) => {
+            sftp.note_renames();
+            Ok(true)
+        }
+        Err(TransferError::Device(_)) => {
+            let _ = remove_remote(sftp, first).await;
+            Ok(false)
+        }
+        Err(error) => {
+            let _ = remove_remote(sftp, first).await;
+            Err(error)
+        }
+    }
+}
+
+/// A name for the old file to be kept under while the new one is put at
+/// its name: beside it, as `temp`'s name with `.old` for `.part`.
+fn aside_name(temp: &str) -> String {
+    match temp.rfind(".part-") {
+        Some(at) => format!("{}.old-{}", &temp[..at], &temp[at + ".part-".len()..]),
+        None => format!("{temp}.old"),
+    }
+}
+
+/// Puts the finished upload `temp` at `remote`, never deleting the old
+/// file before the new one is at the name: renamed over it where the device
+/// does that; else the old file is renamed aside, the new one renamed in and
+/// the old one deleted. A failure in between puts the old file back, or
+/// names where both files are.
 async fn place_upload(
     sftp: &Sftp,
     temp: &str,
     remote: &str,
 ) -> Result<Placed, Box<(TransferError, Partial)>> {
+    let fail = |error, partial| Err(Box::new((error, partial)));
     match device_step(sftp, sftp.rename(temp, remote)).await {
         Ok(()) => return Ok(Placed::Renamed),
         Err(TransferError::Device(FileError::AlreadyExists { .. })) => {}
-        Err(error) => return Err(Box::new((error, remove_remote(sftp, temp).await))),
+        Err(error) => return fail(error, remove_remote(sftp, temp).await),
     }
-    // The old file goes only now, with the new one whole beside it.
-    if let Err(error) = device_step(sftp, sftp.delete_file(remote)).await {
-        return Err(Box::new((error, remove_remote(sftp, temp).await)));
+    let aside = aside_name(temp);
+    if let Err(error) = device_step(sftp, sftp.rename(remote, &aside)).await {
+        // Nothing was moved: the old file is at its name.
+        return fail(error, remove_remote(sftp, temp).await);
     }
-    match device_step(sftp, sftp.rename(temp, remote)).await {
-        Ok(()) => Ok(Placed::RemovedThenRenamed),
-        Err(error) => Err(Box::new((
-            error,
-            Partial::RemainsOnDevice {
-                reason: format!("the old file was removed and the new one is kept as {temp}"),
-            },
-        ))),
+    if let Err(error) = device_step(sftp, sftp.rename(temp, remote)).await {
+        return match device_step(sftp, sftp.rename(&aside, remote)).await {
+            Ok(()) => fail(error, remove_remote(sftp, temp).await),
+            Err(_) => fail(
+                error,
+                Partial::BothKept {
+                    old: aside,
+                    new: temp.to_owned(),
+                },
+            ),
+        };
+    }
+    match device_step(sftp, sftp.delete_file(&aside)).await {
+        Ok(()) => Ok(Placed::Renamed),
+        Err(_) => Ok(Placed::OldKept { name: aside }),
     }
 }
 
-/// One request of [`place_upload`]: it ends when the device answers, the
-/// stall limit passes or the connection ends. A cancel does not stop it:
-/// the old file is removed and the new one put in its place, or neither.
-async fn device_step(
+/// One request of the steps that put an upload in place: it ends when the
+/// device answers, the stall limit passes or the connection ends. A cancel
+/// does not stop it: the steps are done, or undone.
+async fn device_step<T>(
     sftp: &Sftp,
-    operation: impl Future<Output = Result<(), FileError>>,
-) -> Result<(), TransferError> {
+    operation: impl Future<Output = Result<T, FileError>>,
+) -> Result<T, TransferError> {
     let limit = sftp.stall_limit();
     while_connected(
         sftp,
@@ -973,6 +1045,7 @@ async fn sftp_upload(
     sftp: &Sftp,
     local: &Path,
     remote: &str,
+    allow_in_place: bool,
     progress: &Progress<'_>,
     cancel: watch::Receiver<bool>,
 ) -> Outcome {
@@ -987,8 +1060,36 @@ async fn sftp_upload(
     let total = file.metadata().await.ok().map(|metadata| metadata.len());
     progress.total(total);
     let limit = sftp.stall_limit();
-    // Written beside the target and renamed over it at the end (#168).
-    let temp = free_remote_temp(sftp, remote).await;
+    // Written beside the target and renamed over it at the end (#168). The
+    // old file's permissions are asked now, and whether the device renames
+    // before a byte is sent: where it does not, the file is written in
+    // place, which only a new file or an allowed transfer does.
+    let mut temp = free_remote_temp(sftp, remote).await;
+    let old_mode = match device_step(sftp, sftp.mode(remote)).await {
+        Ok(mode) => Some(mode),
+        Err(TransferError::Device(_)) => None,
+        Err(error) => return failed(error),
+    };
+    let mut in_place = false;
+    let first = free_remote_temp(sftp, remote).await;
+    match device_renames(sftp, &first, &temp).await {
+        Ok(true) => {}
+        Ok(false) if old_mode.is_some() && !allow_in_place => {
+            return failed(TransferError::OnlyInPlace {
+                path: remote.to_owned(),
+            })
+        }
+        Ok(false) => {
+            in_place = true;
+            temp = remote.to_owned();
+        }
+        Err(error) => {
+            return Outcome::Failed {
+                error,
+                partial: Partial::Nothing,
+            }
+        }
+    }
     let writer = tokio::select! {
         biased;
         () = cancelled(cancel.clone()) => return Outcome::Cancelled { partial: Partial::Nothing },
@@ -1073,8 +1174,17 @@ async fn sftp_upload(
             partial: remove_remote(sftp, &temp).await,
         },
         found => {
-            // Not cancellable from here: the file is whole.
-            match place_upload(sftp, &temp, remote).await {
+            // Not cancellable from here: the file is whole. It keeps the
+            // permissions of the file it replaces (not its owner).
+            let placed = if in_place {
+                Ok(Placed::InPlace)
+            } else {
+                if let Some(Some(mode)) = old_mode {
+                    let _ = device_step(sftp, sftp.set_mode(&temp, mode)).await;
+                }
+                place_upload(sftp, &temp, remote).await
+            };
+            match placed {
                 Err(failed) => {
                     let (error, partial) = *failed;
                     Outcome::Failed { error, partial }
@@ -1232,6 +1342,11 @@ async fn finish_download(part: &Path, local: &Path, announced: u64, received: u6
 /// `part` renamed over `local` (replacing a file there, as the platform
 /// does: atomically where it can).
 async fn place_download(part: &Path, local: &Path, done: Done) -> Outcome {
+    // The file it replaces keeps its permissions (not its owner).
+    #[cfg(unix)]
+    if let Ok(old) = tokio::fs::metadata(local).await {
+        let _ = tokio::fs::set_permissions(part, old.permissions()).await;
+    }
     match tokio::fs::rename(part, local).await {
         Ok(()) => Outcome::Done(done),
         Err(error) => Outcome::Failed {

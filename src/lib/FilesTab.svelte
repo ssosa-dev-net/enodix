@@ -55,6 +55,7 @@
     presentFiles,
     renameFile,
     sendFile,
+    sendFileInPlace,
     sizeText,
     timeText,
     uploadFiles,
@@ -162,6 +163,8 @@
     /** Bytes per second, smoothed; null until known. */
     speed: number | null;
     sample: { done: number; at: number } | null;
+    /** Sent again with the overwrite in place allowed. */
+    retried?: boolean;
   }
 
   let transfers = $state<Row[]>([]);
@@ -645,6 +648,18 @@
   function cancel(row: Row) {
     if (row.state.kind === "waiting") removing.add(row.added.id);
     void cancelTransfer(row.added.id);
+  }
+
+  /** Sends again a file the device could only take by overwriting it in
+   * place, which the user now allows (#168). */
+  function overwriteInPlace(row: Row) {
+    const id = browser;
+    if (id === null || row.state.kind !== "failed") return;
+    row.retried = true;
+    const { local, remote } = row.added;
+    void startTransfers(async () => [
+      await sendFileInPlace(id, local, remote, track),
+    ]);
   }
 
   /** A local file for the SCP form's send, with the path on the device
@@ -1261,6 +1276,16 @@
               <p class="outcome note" data-transfer-partial>
                 {sentence(state.partial)}
               </p>
+              {#if state.inPlaceOnly && !row.retried}
+                <button
+                  type="button"
+                  class="small"
+                  data-transfer-action="overwrite-in-place"
+                  title="Write the file over the old one, in place"
+                  onclick={() => overwriteInPlace(row)}
+                  >Overwrite in place</button
+                >
+              {/if}
             {:else if state.kind === "cancelled"}
               <p class="outcome note" data-transfer-outcome>
                 <span data-transfer-partial>{sentence(state.partial)}</span>
