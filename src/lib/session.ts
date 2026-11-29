@@ -270,10 +270,10 @@ export interface Session {
   /** Takes the session back after a release, when the move failed. */
   reattach(): Promise<void>;
   /**
-   * Whether input of this window is still waiting to be sent or being
-   * handled (#220): a session is not moved or given up before it is sent.
+   * Resolves once the input this window queued for the session has been
+   * answered (#220): a session is not given up before it is sent.
    */
-  sending(): boolean;
+  drained(): Promise<void>;
   /** What the app keeps of the session, as any window shows it. */
   readonly record: SessionRecord;
   /**
@@ -683,7 +683,11 @@ export async function openSession(
     async reattach() {
       current = (await attach(id, handlers)).current;
     },
-    sending: () => writing.has(id),
+    async drained() {
+      // More may be queued while waiting: until there is none.
+      for (let queued = writing.get(id); queued; queued = writing.get(id))
+        await queued;
+    },
     input: (data, origin, paste) =>
       sendInOrder(id, "session_input", {
         data: Array.from(data),

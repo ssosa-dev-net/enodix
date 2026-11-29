@@ -750,9 +750,10 @@ plan asks), environment (strictest: production > staging > lab) }`;
 
   The queue has an end, and what ends a connection waits for it (review of
   #230): a paste with no line delay is done in `pasteEach` once its lines
-  are queued, so `moveRefusal` also asks `session.sending()` ("Not while
-  input is still being sent"; a dock or a move is refused, the session and
-  its queue stay in this window). `close` and `discard` go out after the
+  are queued, so `giveUp` first awaits `session.drained()`: a dock or a move
+  waits until everything this window sent has been answered, then releases
+  (it is not a `moveRefusal`: a shortcut pressed right after typing must
+  still move the session, the smoke test's Ctrl+Shift+N does). `close` and `discard` go out after the
   queue (`sendAfterInput`). `reconnect` counts a new connection
   (`connections`): calls still queued for the old one are dropped, never
   sent to the new, and the one in flight is answered first. Tests:

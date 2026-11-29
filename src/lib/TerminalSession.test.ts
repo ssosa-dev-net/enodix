@@ -1031,31 +1031,41 @@ describe("queued input and what would end its connection", () => {
     return handled;
   }
 
-  test("a move is refused while pasted lines wait to be sent", async () => {
+  test("a move waits for the pasted lines still queued", async () => {
     const handled = slowShell();
+    shell.answer("session_release", () => 0);
     const tab = await openTab();
     await tab.connect();
     tab.terminal.sendText(LINES);
     await settle();
     await answerQuestion("send");
     expect(handled.length).toBeLessThan(2);
-    expect(tab.terminal.moveRefusal()).not.toBeNull();
-    await wait(600);
+    const moving = tab.terminal.handOver();
+    await wait(60);
+    // Nothing was given up while a line waits to be sent.
+    expect(shell.called("session_release")).toEqual([]);
+    await moving;
     expect(handled).toHaveLength(2);
-    expect(tab.terminal.moveRefusal()).toBeNull();
+    expect(shell.called("session_release")).toHaveLength(1);
   });
 
-  test("docking back gives the session up only once its input is sent", async () => {
+  test("docking back waits for them too", async () => {
     const handled = slowShell();
+    shell.answer("session_release", () => 0);
     const tab = await openTab();
     await tab.connect();
     tab.terminal.sendText(LINES);
     await settle();
     await answerQuestion("send");
-    // Refused: the session stays here and keeps its queue.
-    expect(await tab.terminal.handOver()).toBeNull();
+    const docking = tab.terminal.handOver();
+    await settle();
     expect(shell.called("session_release")).toEqual([]);
-    await wait(600);
+    await docking;
+    // The release was after the last line, so nothing queued is left here.
+    const order = shell.calls.map((call) => call.command);
+    expect(order.lastIndexOf("session_input")).toBeLessThan(
+      order.indexOf("session_release"),
+    );
     expect(handled).toHaveLength(2);
   });
 

@@ -215,9 +215,6 @@
     if (transferRunning) return "Not while a file transfer runs on it";
     if (windowQuestion) return windowQuestion;
     if (pastes > 0) return "Not while a paste is still being sent";
-    // Pasted lines go to the shell one call at a time (#220): the paste
-    // is done here before its last line is sent.
-    if (session.sending()) return "Not while input is still being sent";
     return null;
   }
 
@@ -1408,6 +1405,9 @@
       const giving = session;
       // Held output goes into xterm first, or the snapshot would miss it.
       reveal();
+      // Pasted lines go to the shell one call at a time (#220), so a paste
+      // can be done here before its last line is sent: the move waits.
+      await giving.drained();
       await giving.release();
       await new Promise<void>((resolve) => terminal.write("", resolve));
       // A paste or a question may have begun meanwhile: it stays here.
