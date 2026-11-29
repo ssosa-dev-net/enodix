@@ -139,6 +139,68 @@ pane, index)` (index among the other tabs), `split` (moves the shown tab
   Known: a pane can shrink below the 5% a divider keeps (splitting a small
   one in two, closing panes), and any new layout during a drag drops its
   live ratio until the next pointer move.
+  Kept layouts (#104, `src/layout/saved.rs`, `library.rs`). `Layout::save`
+  gives a `SavedLayout` (panes in a tree with their shares, tabs, the shown
+  tab and the active pane by index in reading order); `Layout::restore(saved,
+  views, host_safety)` makes a layout from it with new ids and a
+  `Restored { layout, tabs: Vec<RestoredTab { tab, saved, production }>,
+  dropped }`. What a session tab connects to is told by the interface in
+  the edit that opens it (`LayoutEdit::OpenTab { saved }`, or `DescribeTab`;
+  `Layout::describe_tab`): a `SavedTab::Host { host, protocol, name }`
+  (never a login), `Local { shell }` or a kept `View` (`KEPT_VIEWS`: host,
+  snippet, preferences, highlights, platforms; the others show runs or
+  imports that are gone). A quick connection is not kept (it holds a typed
+  password and no host id). **Restoring never connects**, and the core holds that rule, not the page:
+the tabs a restore makes are `pending` in the layout and no session may open
+in one (`Windows::check_open`, asked again by `session_open`, refusing with
+`LayoutError::NotReleased`). `Windows::release_restored(window, tabs, named,
+production)` is the only way out: the caller says which hosts are production
+**now** (`Workspace::production_hosts`: the host's inherited settings as they
+are at that moment, or a production jump host in its chain), and a production
+tab is released only when `tabs` is that one tab and `named` is it (the press
+of its own button); every other production tab stays closed and is counted in
+`Released::left_production`. "Connect all" (`layout_connect_restored`), the
+preference `reconnect_restored_tabs` (default off, applied by
+`layout_restore`) and a single tab's button all go through it, so a host
+marked production after the restore, one that inherits production from its
+folder, and one behind a production jump host stay closed. The page's
+`production` flag on a closed tab is only what it shows (a tab the core
+refuses is shown production from then on). A host the workspace no longer has
+  is left out (`dropped`). Sizes that cannot be right are made even.
+  `LayoutStore` (`layouts.json` in the settings folder, by workspace
+  `credential_scope`; a `version`; layouts are kept as the JSON they were
+  written in and read when used, so an entry or a tab kind this version
+  cannot read costs no other layout and is written back as it was; a file
+  that is no JSON is moved to `layouts.json.damaged-<pid>-<ms>-<n>`, never
+  over an earlier copy, and the temporary file has a name of its own too): `remember(workspace, layout)` after every main
+  window edit (a layout with no tab never replaces the last one),
+  `offer`/`take_offer` (read once per launch and kept, so that the first
+  edit of the new run does not replace what is on offer), and layouts by
+  name (`save_named`, `names`, `named`, `delete_named`; a name is trimmed,
+  1 to 80 characters). `Windows::restore(window, saved, host)` replaces a
+  window's layout (its tabs leave the group). Shell: `layout_offer`,
+  `layout_dismiss_offer`, `layout_names`, `layout_save_named`,
+  `layout_delete_named`, `layout_restore { source: {kind: last} | {kind:
+  named, name} }` → `{ layout, tabs, released, dropped }`, and
+  `layout_connect_restored { restored, named }` → `{ released, leftProduction }`.
+  Interface: `RestoreBar.svelte` (the offer card, `[data-layout-offer]`,
+  `[data-layout-restore]`, `[data-layout-dismiss]`; once restored, the card
+  `[data-closed-tabs]` with `[data-connect-all]`, which counts no production
+  host), `ClosedTab.svelte` (a restored tab's body, `[data-closed-tab]`,
+  `[data-closed-connect]`, named with "(production)" on a production
+  host), `SaveLayout.svelte` (`[data-save-layout]`, `[name=layout-name]`),
+  palette entries `layout-save`, `layout-open-<name>`, `layout-delete-<name>`.
+  A restored tab is an `OpenSession` with `restored` set: `tabState` says
+  disconnected, closing it asks nothing, and its terminal mounts (and
+  connects) only when `connectRestored` clears the flag. Opening a layout
+  while a session runs is refused (it would replace the tabs). Tests:
+  `tests/layout_restore.rs` (the production rule among them), the shell's
+  `tests/layouts.rs`, `RestoreBar.test.ts`, the smoke stage `keptLayouts`.
+  Not done: session windows are not kept (#233; their sessions are handed
+  over from the main window), a duplicated or docked-back tab is not
+  described, and quick connections are not kept. The file is written on
+  every main-window layout edit (no debounce: a held arrow key on a divider
+  writes several times a second).
   One layout per window (#83, `src/layout/windows.rs`): `Windows` holds a
   `Layout` per `WindowId` (`WindowId::MAIN` always, never closed:
   `LayoutError::MainWindow`) and the app's multi-send group
@@ -155,9 +217,9 @@ pane, index)` (index among the other tabs), `split` (moves the shown tab
   on load), `layout_edit { edit: LayoutEdit }` → `{ layout, created }`,
   both on the calling window: `calling_window(&WebviewWindow)` maps its label
   (only `main` for now; any other is refused) to a `WindowId`, so the
-  window is never an argument. Not
-  persisted (spec wants the window layout in the data folder some day;
-  sessions do not survive a restart anyway). Interface: `src/lib/layout.ts`,
+  window is never an argument. The
+  layout itself is not persisted: what is kept is a `SavedLayout` (below).
+  Interface: `src/lib/layout.ts`,
   `PaneView.svelte` (recursive; tab bars with `[data-tab]`,
   `[data-tab-state=connecting|connected|disconnected]`, `[data-tab-close]`,
   `[data-new-tab]`, `[data-split=right|down]`, `[data-close-pane]`; tab

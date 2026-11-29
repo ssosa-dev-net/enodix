@@ -255,9 +255,13 @@ export function openCsvImport(folder: string) {
 export async function runCsvImport(
   mapping: api.ColumnTarget[],
   target: string,
+  splitPort: boolean,
+  profiles: api.ProfileChoice[],
   replace: string[],
 ): Promise<api.ImportReport> {
-  return apply(await api.importCsv(mapping, target, replace));
+  return apply(
+    await api.importCsv(mapping, target, splitPort, profiles, replace),
+  );
 }
 
 /**

@@ -150,8 +150,9 @@ binary](cli.md#remove-every-saved-login)).
 ## Upgrading from 0.4 or earlier
 
 Config backups, kept job results and the Python environment are large and
-only make sense on one computer, so from 0.5.0 they live in
-`%LOCALAPPDATA%\dev.enodix.enodix`, not in the roaming `%APPDATA%`, which a
+only make sense on one computer, so from 0.5.0 they live in the local
+folder (`%LOCALAPPDATA%\dev.enodix.app` then, now named
+`%LOCALAPPDATA%\dev.enodix.enodix`), not in the roaming `%APPDATA%`, which a
 company's roaming profiles copy at every logon. The first start of the new
 version moves them there, once, before it shows anything:
 
@@ -198,6 +199,13 @@ config backups and Python environment. Nothing needs doing on your side.
   start again with no settings; use this version or a later one. Delete
   the file once no older version is used (the uninstaller does, with its
   data box ticked).
+- If a window or a shell has an old folder open at that moment, the file
+  cannot take its place yet, and the app says so. Until its next start
+  the old folder stays there, empty: an older version started meanwhile
+  would open with no settings. Close what has the folder open and start
+  this version again before you run an older one. Nothing is lost either
+  way: what an older version writes there is kept beside your data and
+  reported.
 - If both names hold data (the file was removed and an older version run
   again), neither is changed: the app uses the new one and says where the
   other is.
