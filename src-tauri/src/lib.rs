@@ -3882,24 +3882,17 @@ pub fn run() {
     // installs updates (`InstallKind::detect`): elsewhere the address is
     // used for the check alone, and the plugin is left out.
     let updater_config = context.config().plugins.0.get("updater").cloned();
-    // The updater only with a configuration that requires the signature to
-    // name the version (#98); a build without it only announces updates.
-    let updater_plugin = cfg!(windows)
-        && match &updater_config {
-            None => false,
-            Some(config) => match enodix_core::update::updater_config_installs(config) {
-                Ok(()) => true,
-                Err(error) => {
-                    eprintln!("the updater is off: its configuration {error}");
-                    false
-                }
-            },
-        };
+    let updater = if cfg!(windows) {
+        updater_plugin(updater_config.as_ref())
+    } else {
+        None
+    };
+    let updater_plugin = updater.is_some();
     let mut builder = tauri::Builder::<Runtime>::new()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init());
-    if updater_plugin {
-        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    if let Some(updater) = updater {
+        builder = builder.plugin(updater);
     }
     let start = Start {
         data_folder: std::env::var_os(DATA_DIR_VARIABLE).map(PathBuf::from),
@@ -3916,6 +3909,26 @@ pub fn run() {
                 end_with_the_app(app);
             }
         });
+}
+
+/// The updater plugin for a build whose updater configuration is `config`
+/// (#98): only when the core finds that it may install
+/// (`update::updater_config_installs`: the release key, the signature made
+/// to name the version, no downgrade and no `dangerous` setting). With
+/// that, the plugin refuses an installer whose signature names another
+/// version than the release server announces, or none. Without a
+/// configuration, or with one that may not install, there is no plugin
+/// and the build only announces updates.
+fn updater_plugin<R: tauri::Runtime>(
+    config: Option<&serde_json::Value>,
+) -> Option<tauri::plugin::TauriPlugin<R, tauri_plugin_updater::Config>> {
+    match enodix_core::update::updater_config_installs(config?) {
+        Ok(()) => Some(tauri_plugin_updater::Builder::new().build()),
+        Err(error) => {
+            eprintln!("the updater is off: its configuration {error}");
+            None
+        }
+    }
 }
 
 /// What `run` reads from the environment and the app's configuration

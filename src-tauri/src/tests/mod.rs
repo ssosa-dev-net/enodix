@@ -14,4 +14,5 @@ mod support;
 
 mod app;
 mod sessions;
+mod updater;
 mod workspace_lock;
