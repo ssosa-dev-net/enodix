@@ -535,11 +535,15 @@ check imports nothing before it has taken that folder off Python's path.
   definition whose command holds a line break is refused). Its platforms'
   file folders, and the host fields a file job's destination is filled
   from, become paths on SCP's command line for a device without SFTP: a
-  path is sent bare only when it is made of `A-Z a-z 0-9 . _ : / -`, any
-  other is quoted for a shell, and one no quoting makes safe (a line
-  break, `&`, `|`, a leading `-` and the others in
-  [Files on a device](guide/files.md#a-device-with-scp-only)) is refused
-  before connecting, so a path cannot run a command on the device. Its hosts'
+  path is sent bare only when it is made of `A-Z a-z 0-9 . _ : / -`, in
+  single quotes when it also holds a space or one of
+  `` # $ ( ) * + , ; = ? @ [ ] ` { } ~ ``, and refused before connecting for
+  any other character (`'`, `\`, `!`, `" & | < > ^ %`, a line break,
+  anything outside ASCII, a leading `-`: see
+  [Files on a device](guide/files.md#a-device-with-scp-only)). The command
+  lines were run under `sh`, `dash`, `bash`, Windows PowerShell,
+  PowerShell 7 and `cmd.exe` without running a second command; zsh, fish
+  and csh were checked against their documented quoting rules only. Its hosts'
   addresses decide where your logins go. Its serial ports are only ever
   port names (`COM3`, `\\.\COM3`, or a terminal device under `/dev/tty*`,
   `/dev/cu*`, `/dev/pts/` or `/dev/serial/`): a network path or any other

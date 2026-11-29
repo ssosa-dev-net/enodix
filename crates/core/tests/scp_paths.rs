@@ -11,8 +11,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use enodix_core::files::{
-    scp_path, FileConnection, Files, Link, Outcome, Partial, Scp, ScpError, Transfer,
-    TransferError, Transfers, UnsafePath, SCP_PATH_MAX,
+    scp_path, FileConnection, Files, Link, NoSftp, Outcome, Partial, RefusedPath, Scp, ScpError,
+    Transfer,
+    TransferError, Transfers, UnsafePath, SCP_PATH_MAX, SCP_QUOTED,
 };
 use support::{known_hosts, TestSshServer, WAIT};
 use tempfile::TempDir;
@@ -21,7 +22,8 @@ const HOST: &str = "router1";
 
 /// The payloads from the issue and its comments, and the other ways a shell
 /// would read more than one path out of a command line. Each is quoted, and
-/// a shell reads it back as the one literal path.
+/// a shell reads it back as the one literal path (`tests/scp_shells.rs`
+/// runs them under real shells too).
 const QUOTED: &[&str] = &[
     "flash:; id #",
     "flash:$(id)",
@@ -30,9 +32,6 @@ const QUOTED: &[&str] = &[
     "/a`id`",
     "/a$(id)",
     "/a${IFS}id",
-    "/it's",
-    "/'; id; echo '",
-    r"/a\b",
     "/a*b",
     "/a?b",
     "/[ab]",
@@ -40,13 +39,10 @@ const QUOTED: &[&str] = &[
     "~/x",
     "#x",
     "/x #y",
-    "/a!b",
     "/a(b)",
     "/a{b,c}",
     "/a=b",
-    "/caf\u{e9}.bin",
-    "/\u{65e5}\u{672c}.txt",
-    "/x\u{a0}y",
+    "/a+b,c@d",
 ];
 
 /// Paths that go as they are: the device's own forms and plain POSIX paths.
@@ -79,14 +75,13 @@ fn the_devices_own_forms_and_plain_posix_paths_go_as_they_are() {
 }
 
 #[test]
-fn any_other_path_is_quoted_for_a_posix_shell_which_reads_it_back_as_one_word() {
+fn a_path_with_the_quoted_characters_goes_in_single_quotes_as_one_word() {
     assert_eq!(scp_path("flash:; id #").as_deref(), Ok("'flash:; id #'"));
     assert_eq!(scp_path("flash:$(id)").as_deref(), Ok("'flash:$(id)'"));
-    assert_eq!(scp_path("/it's").as_deref(), Ok(r"'/it'\''s'"));
-    assert_eq!(scp_path(r"/a\b").as_deref(), Ok(r"'/a\b'"));
+    assert_eq!(SCP_QUOTED, " #$()*+,;=?@[]`{}~");
     for path in QUOTED {
         let quoted = scp_path(path).unwrap_or_else(|error| panic!("{path:?}: {error}"));
-        assert!(quoted.starts_with('\''), "{path:?} went bare: {quoted}");
+        assert_eq!(quoted, format!("'{path}'"), "{path:?}");
         let words = support::scp::shell_words(&format!("scp -t {quoted}"));
         assert_eq!(
             words,
@@ -97,7 +92,7 @@ fn any_other_path_is_quoted_for_a_posix_shell_which_reads_it_back_as_one_word() 
 }
 
 #[test]
-fn a_path_no_quoting_makes_safe_is_refused_naming_its_character() {
+fn any_other_character_is_refused_and_named() {
     let cases: &[(&str, char, usize, &str)] = &[
         ("/a\nid", '\n', 3, "a line break (U+000A)"),
         ("/a\rid", '\r', 3, "a carriage return (U+000D)"),
@@ -106,24 +101,9 @@ fn a_path_no_quoting_makes_safe_is_refused_naming_its_character() {
         ("/a\u{1b}[2J", '\u{1b}', 3, "a control character (U+001B)"),
         ("/a\u{7f}", '\u{7f}', 3, "a control character (U+007F)"),
         ("/a\u{85}", '\u{85}', 3, "a control character (U+0085)"),
-        (
-            "/a\u{2028}b",
-            '\u{2028}',
-            3,
-            "an invisible character (U+2028)",
-        ),
-        (
-            "/txt.\u{202e}nib",
-            '\u{202e}',
-            6,
-            "an invisible character (U+202E)",
-        ),
-        (
-            "/a\u{200b}b",
-            '\u{200b}',
-            3,
-            "an invisible character (U+200B)",
-        ),
+        ("/it's", '\'', 4, "\"'\" (U+0027)"),
+        (r"/a\b", '\\', 3, "\"\\\" (U+005C)"),
+        ("/a!b", '!', 3, "\"!\" (U+0021)"),
         ("/a&id", '&', 3, "\"&\" (U+0026)"),
         ("flash:x|id", '|', 8, "\"|\" (U+007C)"),
         ("/a>b", '>', 3, "\">\" (U+003E)"),
@@ -131,8 +111,42 @@ fn a_path_no_quoting_makes_safe_is_refused_naming_its_character() {
         ("/a^b", '^', 3, "\"^\" (U+005E)"),
         ("/%PATH%", '%', 2, "\"%\" (U+0025)"),
         ("/a\"b", '"', 3, "\"\"\" (U+0022)"),
-        ("/a\u{2019};id", '\u{2019}', 3, "\"\u{2019}\" (U+2019)"),
-        ("/a\u{201c}b", '\u{201c}', 3, "\"\u{201c}\" (U+201C)"),
+        (
+            "/caf\u{e9}.bin",
+            '\u{e9}',
+            5,
+            "the letter \"\u{e9}\", which is not ASCII (U+00E9)",
+        ),
+        (
+            "/a\u{2028}b",
+            '\u{2028}',
+            3,
+            "a character that is not ASCII (U+2028)",
+        ),
+        (
+            "/txt.\u{202e}nib",
+            '\u{202e}',
+            6,
+            "a character that is not ASCII (U+202E)",
+        ),
+        (
+            "/a\u{2019};id",
+            '\u{2019}',
+            3,
+            "a character that is not ASCII (U+2019)",
+        ),
+        (
+            "/x\u{ff02}y",
+            '\u{ff02}',
+            3,
+            "a character that is not ASCII (U+FF02)",
+        ),
+        (
+            "/x\u{a0}y",
+            '\u{a0}',
+            3,
+            "a character that is not ASCII (U+00A0)",
+        ),
     ];
     for &(path, character, position, described) in cases {
         let error = scp_path(path).unwrap_err();
@@ -147,7 +161,7 @@ fn a_path_no_quoting_makes_safe_is_refused_naming_its_character() {
         assert_eq!(
             error.to_string(),
             format!(
-                "SCP cannot take this path: character {position} is {described}, which a shell on the device could read as part of a command"
+                "SCP cannot take this path: character {position} is {described}, and over SCP a path holds only letters and digits (A-Z, a-z, 0-9), spaces and . _ : / - # $ ( ) * + , ; = ? @ [ ] ` {{ }} ~, since a shell on the device could read anything else as part of a command"
             )
         );
     }
@@ -271,8 +285,8 @@ async fn names_with_spaces_and_shell_characters_go_up_and_come_back() {
         ("flash:; id #", "; id #"),
         ("flash:$(id)", "$(id)"),
         ("/a`id`", "a`id`"),
-        ("/it's (old).txt", "it's (old).txt"),
-        ("/caf\u{e9}.bin", "caf\u{e9}.bin"),
+        ("/old (2) [a+b], c@d=e~.txt", "old (2) [a+b], c@d=e~.txt"),
+        ("/{x}.bin", "{x}.bin"),
     ] {
         send(&connection, path, path.as_bytes())
             .await
@@ -301,6 +315,10 @@ const REFUSED: &[&str] = &[
     "/%x%",
     "/a\u{2019};id",
     "/a\u{202e}b",
+    "/it's",
+    "/a\';id #",
+    "/a!b",
+    "/caf\u{e9}",
     "-oProxyCommand=id",
     "-r",
     "",
@@ -321,7 +339,10 @@ async fn a_refused_path_sends_no_exec_request_on_an_open_connection() {
     let long = format!("/{}", "a".repeat(SCP_PATH_MAX));
     assert!(matches!(
         send(&connection, &long, b"x").await,
-        Err(ScpError::Path(UnsafePath::TooLong { .. }))
+        Err(ScpError::Path(RefusedPath {
+            why: UnsafePath::TooLong { .. },
+            no_sftp: None
+        }))
     ));
     assert_eq!(server.exec_commands(), Vec::<Vec<u8>>::new());
     assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
@@ -337,6 +358,14 @@ async fn after_a_fall_back_a_refused_path_makes_no_connection() {
     for path in REFUSED {
         let sent = scp.send(path, 1, &b"x"[..], std::future::pending()).await;
         assert!(matches!(sent, Err(ScpError::Path(_))), "{path:?}: {sent:?}");
+        // The refusal says SFTP would take the name, and why it was not used.
+        assert_eq!(
+            sent.unwrap_err().to_string(),
+            format!(
+                "{}. SFTP would take this name, but the device does not offer SFTP: it refused the SFTP subsystem",
+                scp_path(path).unwrap_err()
+            )
+        );
         let mut back = Vec::new();
         let fetched = scp.fetch(path, &mut back).await;
         assert!(matches!(fetched, Err(ScpError::Path(_))), "{path:?}");
@@ -360,9 +389,12 @@ async fn outcome(watch: enodix_core::files::TransferWatch) -> Outcome {
 fn path_refused(outcome: Outcome) -> UnsafePath {
     match outcome {
         Outcome::Failed {
-            error: TransferError::Scp(ScpError::Path(error)),
+            error: TransferError::Scp(ScpError::Path(RefusedPath { why, no_sftp })),
             partial: Partial::Nothing,
-        } => error,
+        } => {
+            assert_eq!(no_sftp, Some(NoSftp::Refused), "the fall back's reason");
+            why
+        }
         other => panic!("not refused for its path: {other:?}"),
     }
 }

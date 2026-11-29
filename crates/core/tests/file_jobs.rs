@@ -685,7 +685,7 @@ async fn a_file_folder_or_destination_scp_cannot_take_fails_its_host_and_sends_n
     .await;
     assert_eq!(
         failure(&by_folder.report, "folder.yaml"),
-        "SCP cannot take this path: character 9 is \"&\" (U+0026), which a shell on the device could read as part of a command"
+        "SCP cannot take this path: character 9 is \"&\" (U+0026), and over SCP a path holds only letters and digits (A-Z, a-z, 0-9), spaces and . _ : / - # $ ( ) * + , ; = ? @ [ ] ` { } ~, since a shell on the device could read anything else as part of a command. SFTP would take this name, but the device does not offer SFTP: it refused the SFTP subsystem"
     );
     let by_field = run(
         &manager,
@@ -701,7 +701,7 @@ async fn a_file_folder_or_destination_scp_cannot_take_fails_its_host_and_sends_n
     .await;
     assert_eq!(
         failure(&by_field.report, "field.yaml"),
-        "SCP cannot take this path: character 2 is a line break (U+000A), which a shell on the device could read as part of a command"
+        "SCP cannot take this path: character 2 is a line break (U+000A), and over SCP a path holds only letters and digits (A-Z, a-z, 0-9), spaces and . _ : / - # $ ( ) * + , ; = ? @ [ ] ` { } ~, since a shell on the device could read anything else as part of a command. SFTP would take this name, but the device does not offer SFTP: it refused the SFTP subsystem"
     );
     let by_option = run(
         &manager,

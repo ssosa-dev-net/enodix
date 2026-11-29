@@ -18,16 +18,15 @@
 //!
 //! Paths are the device's own (`flash:name`, `/var/tmp/name`). They go on a
 //! command line, which the far end may hand to a shell (Linux, FRR, a
-//! bastion, the shells of EOS and Junos) or to its own parser (IOS), and
-//! the app cannot tell which (#91). [`scp_path`] decides how a path goes:
-//! bare when every character is one of `A-Z a-z 0-9 . _ : / -`, so that it
-//! means the same to a shell and to a device; otherwise quoted for a POSIX
-//! shell; refused when no quoting is safe everywhere (control and invisible
-//! characters, the characters `cmd.exe` and PowerShell read inside single
-//! quotes, a leading `-`, an empty or over-long path). The check comes
-//! before any connection for SCP is made, and wherever the path came from:
-//! typed, a platform's file folder, a job's filled destination, a local
-//! file's name.
+//! bastion, the shells of EOS and Junos, a Windows server's `cmd.exe` or
+//! PowerShell) or to its own parser (IOS), and the app cannot tell which
+//! (#91). [`scp_path`] decides how a path goes: bare when every character
+//! is one of `A-Z a-z 0-9 . _ : / -`, so that it means the same to a shell
+//! and to a device; in single quotes when it also holds characters of
+//! [`SCP_QUOTED`], each shown literal inside them to every shell; refused
+//! otherwise, naming the character. The check comes before any connection
+//! for SCP is made, and wherever the path came from: typed, a platform's
+//! file folder, a job's filled destination, a local file's name.
 
 use std::borrow::Cow;
 use std::future::Future;
@@ -106,11 +105,22 @@ pub enum ScpError {
     /// The path cannot go on SCP's command line ([`scp_path`]); nothing
     /// was sent and no connection made for it.
     #[error("{0}")]
-    Path(UnsafePath),
+    Path(RefusedPath),
 }
 
 /// The longest path SCP takes, in bytes (a POSIX `PATH_MAX`).
 pub const SCP_PATH_MAX: usize = 4096;
+
+/// The characters a path may hold over SCP beyond the bare ones, and only
+/// inside single quotes. Each is literal inside single quotes to POSIX `sh`
+/// (dash, bash, ksh, zsh), fish, PowerShell and csh, and none is an
+/// operator, expansion or escape to `cmd.exe`, which does not read single
+/// quotes at all: there a second command needs `& | < > ^ % "` or a line
+/// break, all refused. Not among them: `'` (it would end the quotes; `'\''`
+/// works for `sh` and lets PowerShell out), `\` (an escape inside single
+/// quotes to fish), `!` (history inside single quotes to csh and tcsh, and
+/// to an interactive bash or zsh), `" & | < > ^ %` (`cmd.exe`).
+pub const SCP_QUOTED: &str = " #$()*+,;=?@[]`{}~";
 
 /// Why a path cannot go on SCP's command line ([`scp_path`]).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -125,13 +135,40 @@ pub enum UnsafePath {
     Option,
     #[error("SCP cannot take a path of {bytes} bytes: at most {SCP_PATH_MAX}")]
     TooLong { bytes: usize },
-    /// The `position`th character (from 1) is `character`, which no quoting
-    /// keeps from a shell on every kind of device.
+    /// The `position`th character (from 1) is `character`, which is neither
+    /// bare nor in [`SCP_QUOTED`].
     #[error(
-        "SCP cannot take this path: character {position} is {}, which a shell on the device could read as part of a command",
+        "SCP cannot take this path: character {position} is {}, and over SCP a path holds only letters and digits (A-Z, a-z, 0-9), spaces and {SCP_SHOWN}, since a shell on the device could read anything else as part of a command",
         described(*.character)
     )]
     Character { character: char, position: usize },
+}
+
+/// The characters a path may hold besides letters, digits and spaces, as
+/// the refusal lists them.
+const SCP_SHOWN: &str = ". _ : / - # $ ( ) * + , ; = ? @ [ ] ` { } ~";
+
+/// A refused path, and why SFTP, which takes any name, was not used when
+/// the refusal comes after a fall back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedPath {
+    pub why: UnsafePath,
+    /// Why the device's files are reached over SCP; `None` when the caller
+    /// asked for SCP itself.
+    pub no_sftp: Option<NoSftp>,
+}
+
+impl std::fmt::Display for RefusedPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.why)?;
+        match self.no_sftp {
+            Some(no_sftp) => write!(
+                f,
+                ". SFTP would take this name, but the device does not offer SFTP: {no_sftp}"
+            ),
+            None => Ok(()),
+        }
+    }
 }
 
 /// `character` as the refusal names it: what it is, and its code point.
@@ -142,8 +179,9 @@ fn described(character: char) -> String {
         '\0' => "a NUL byte".to_owned(),
         '\t' => "a tab".to_owned(),
         c if c.is_control() => "a control character".to_owned(),
-        c if invisible(c) => "an invisible character".to_owned(),
-        c => format!("\"{c}\""),
+        c if c.is_ascii() => format!("\"{c}\""),
+        c if c.is_alphanumeric() => format!("the letter \"{c}\", which is not ASCII"),
+        _ => "a character that is not ASCII".to_owned(),
     };
     format!("{what} (U+{:04X})", character as u32)
 }
@@ -154,44 +192,17 @@ fn bare(character: char) -> bool {
     character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | ':' | '/' | '-')
 }
 
-/// Formatting characters that show nothing (or turn text around): a path
-/// holding them is not the path the user reads.
-fn invisible(character: char) -> bool {
-    matches!(
-        character,
-        '\u{00AD}'
-            | '\u{061C}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206F}'
-            | '\u{FEFF}'
-            | '\u{FFF9}'..='\u{FFFB}'
-    )
-}
-
-/// Characters no quoting makes safe on every far end: control characters
-/// (a line break ends the command), invisible ones, what `cmd.exe` reads
-/// even inside single quotes (`" & | < > ^ %`: a Windows SSH server's
-/// default shell), and the typographic quotes PowerShell takes for quotes
-/// (U+2018 to U+201E), which would close a single-quoted string.
-fn never_safe(character: char) -> bool {
-    character.is_control()
-        || invisible(character)
-        || matches!(character, '"' | '&' | '|' | '<' | '>' | '^' | '%')
-        || matches!(character, '\u{2018}'..='\u{201E}')
-}
-
 /// How `path` goes on SCP's command line: as it is when every character is
 /// one of `A-Z a-z 0-9 . _ : / -` (`flash:image.bin`, `bootflash:/x`,
-/// `/var/tmp/x`); otherwise in single quotes for a POSIX shell, an embedded
-/// `'` written `'\''` (a device that does not read quotes then refuses the
-/// path in its own words, which the transfer shows). Refused, never
-/// changed: an empty path, one over [`SCP_PATH_MAX`] bytes, one starting
-/// with `-`, and one holding a character no quoting makes safe on every far
-/// end (see [`UnsafePath::Character`]): control characters, line breaks,
-/// invisible characters, `" & | < > ^ %` and typographic quotes.
+/// `/var/tmp/x`); in single quotes when it also holds characters of
+/// [`SCP_QUOTED`] (a space, `;`, `$`...), which every shell then reads as
+/// part of the one word, and a device that does not read quotes refuses
+/// in its own words. Refused, never changed: an empty path, one over
+/// [`SCP_PATH_MAX`] bytes, one starting with `-`, and one holding any other
+/// character ([`UnsafePath::Character`], the first one): a control
+/// character, `' \ ! " & | < > ^ %`, and any character outside ASCII (an
+/// invisible one, a typographic quote, a full-width form Windows may map to
+/// an ASCII quote, a letter with an accent).
 ///
 /// SFTP takes paths as data, not as a command line: none of this applies
 /// to it.
@@ -202,7 +213,11 @@ pub fn scp_path(path: &str) -> Result<Cow<'_, str>, UnsafePath> {
     if path.len() > SCP_PATH_MAX {
         return Err(UnsafePath::TooLong { bytes: path.len() });
     }
-    if let Some((index, character)) = path.chars().enumerate().find(|&(_, c)| never_safe(c)) {
+    let refused = path
+        .chars()
+        .enumerate()
+        .find(|&(_, c)| !bare(c) && !SCP_QUOTED.contains(c));
+    if let Some((index, character)) = refused {
         return Err(UnsafePath::Character {
             character,
             position: index + 1,
@@ -214,13 +229,19 @@ pub fn scp_path(path: &str) -> Result<Cow<'_, str>, UnsafePath> {
     if path.chars().all(bare) {
         return Ok(Cow::Borrowed(path));
     }
-    Ok(Cow::Owned(format!("'{}'", path.replace('\'', r"'\''"))))
+    Ok(Cow::Owned(format!("'{path}'")))
+}
+
+/// `path` as SCP sends it, or its refusal, saying why SFTP was not used
+/// (`no_sftp`) when there is a reason.
+pub(crate) fn checked(path: &str, no_sftp: Option<NoSftp>) -> Result<Cow<'_, str>, ScpError> {
+    scp_path(path).map_err(|why| ScpError::Path(RefusedPath { why, no_sftp }))
 }
 
 /// The command line that sends (`scp -t`) or fetches (`scp -f`) `path`.
 fn scp_command(sending: bool, path: &str) -> Result<String, ScpError> {
     let flag = if sending { "-t" } else { "-f" };
-    let path = scp_path(path).map_err(ScpError::Path)?;
+    let path = checked(path, None)?;
     Ok(format!("scp {flag} {path}"))
 }
 
@@ -664,7 +685,7 @@ impl Scp {
         source: impl AsyncRead + Unpin,
         cancelled: impl Future<Output = ()>,
     ) -> Result<(), ScpError> {
-        scp_path(path).map_err(ScpError::Path)?;
+        checked(path, Some(self.no_sftp))?;
         let connection = self.connect_unattended().await.map_err(ScpError::Connect)?;
         let sent = connection.scp_send(path, size, source, cancelled).await;
         connection.close().await;
@@ -679,7 +700,7 @@ impl Scp {
         path: &str,
         destination: impl AsyncWrite + Unpin,
     ) -> Result<u64, ScpError> {
-        scp_path(path).map_err(ScpError::Path)?;
+        checked(path, Some(self.no_sftp))?;
         let connection = self.connect_unattended().await.map_err(ScpError::Connect)?;
         let fetched = connection.scp_fetch(path, destination).await;
         connection.close().await;

@@ -65,25 +65,38 @@ idle connection would take one of the device's few lines. The tab says
 that no connection is held.
 
 SCP puts the path on a command line (`scp -t <path>`), which a device may
-hand to a shell (Linux, FRR, the shells of EOS and Junos) or read itself
-(IOS). The app cannot tell which, so it sends the path in a form that
-cannot be read as a command on either:
+hand to a shell (Linux, FRR, the shells of EOS and Junos, a Windows
+server's `cmd.exe` or PowerShell) or read itself (IOS). The app cannot
+tell which, so it sends only paths that cannot be read as a command by
+any of them:
 
 - A path made only of letters, digits and `. _ : / -` goes as it is:
   `flash:image.bin`, `bootflash:/images/x.bin`, `/var/tmp/x`.
-- Any other path goes in single quotes, as a shell needs it: a name with a
-  space, parentheses, a `'`, `$`, `;`, `#`, `~` or a letter outside ASCII.
-  A shell reads it as the one name, and so does IOS-XE (tried on a CSR
-  1000v: `flash:my file.bin` went and came back). A device that does not
-  read quotes refuses such a path in its own words, which the transfer
-  shows: rename the file, or use SFTP, there. `~` is not expanded: a path
-  without a leading `/` is from the login's folder already.
-- A path no quoting makes safe on every device is refused before the app
-  connects, and the message names the character: a line break or any
-  other control character, an invisible character, `" & | < > ^ %` (which
-  a Windows SSH server's `cmd.exe` reads even inside quotes), the
-  typographic quotes `‘ ’ “ ”`, a path starting with `-` (`scp` would read
-  it as an option: write `./-name`), and a path over 4096 bytes.
+- A path that also holds any of these goes in single quotes: a space and
+  `` # $ ( ) * + , ; = ? @ [ ] ` { } ~ ``. Inside single quotes each of them
+  is plain text to `sh`, `bash`, `zsh`, `fish`, `csh` and PowerShell, and
+  `cmd.exe`, which does not read single quotes, has no command in any of
+  them. IOS-XE reads the quotes too (tried on a CSR 1000v:
+  `flash:my file.bin` went and came back). A device that does not read
+  quotes refuses such a path in its own words, which the transfer shows.
+  `~` is not expanded: a path without a leading `/` is from the login's
+  folder already.
+- Any other path is refused before the app connects, and the message names
+  the character: a line break or any other control character, `'`
+  (PowerShell does not read the `'\''` that `sh` needs, so a quote inside
+  the name would let the rest run), `\` (fish reads it inside single
+  quotes), `!` (csh reads it inside single quotes), `" & | < > ^ %`
+  (`cmd.exe` reads them), any character outside ASCII (an accented
+  letter, an invisible character, a typographic or full-width quote that
+  Windows may turn into an ASCII one), a path starting with `-` (`scp`
+  would read it as an option: write `./-name`), and a path over 4096
+  bytes. After a fall back from SFTP the message adds that SFTP would take
+  the name and why the device has no SFTP.
+
+How this was checked: the app's tests run the exact command lines under
+`sh`, `dash`, `bash`, Windows PowerShell 5.1, PowerShell 7 and `cmd.exe`.
+zsh, fish and csh were not run; they are covered by their documented
+quoting rules.
 
 This holds wherever the path comes from: typed in the form, a platform's
 file folder, a file job's destination and the host fields it is filled
@@ -217,12 +230,13 @@ Which device platforms and versions this was tried on is in the
 - **SCP-only devices have no listing**, no rename and no delete. The app
   runs no `dir` or other command on a device to make up for it.
 - **Over SCP some names cannot be used** (see "A device with SCP only"): a
-  name with a control character, `" & | < > ^ %`, a typographic quote, or
-  a leading `-` is refused before connecting, on every device. A name with
-  a space or another character outside `A-Z a-z 0-9 . _ : / -` goes
-  quoted, which a device that does not read quotes refuses (IOS-XE reads
-  them; NX-OS and the others reached over SCP were not tried). Rename the
-  file, or use SFTP.
+  name with `'`, `\`, `!`, `" & | < > ^ %`, a control character, any
+  character outside ASCII (`café.bin`, `设备.txt`) or a leading `-` is
+  refused before connecting, on every device. A name with a space or one
+  of `` # $ ( ) * + , ; = ? @ [ ] ` { } ~ `` goes quoted, which a device that
+  does not read quotes refuses (IOS-XE reads them; NX-OS, and cEOS and
+  Junos over SCP, were not tried). Rename the file, or use SFTP, which
+  takes any name.
 - **Over SCP an existing file is replaced without a question**, since the
   device cannot be asked. For the same reason the file job fails such a
   host unless Overwrite is ticked.
