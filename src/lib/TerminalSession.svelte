@@ -38,7 +38,7 @@
   } from "./modem";
   import { sizeText } from "./files";
   import { startSteps, stepsPreview, stopSteps } from "./steps";
-  import { ENVIRONMENT_NAMES, planPaste } from "./paste";
+  import { ENVIRONMENT_NAMES, planPaste, type PastePlan } from "./paste";
   import {
     fontStack,
     isDark,
@@ -284,6 +284,8 @@
     lineCount: number;
     environment: Environment | null;
     lineDelayMs: number;
+    controls: boolean;
+    markerRemoved: boolean;
     answer: (send: boolean) => void;
   } | null>(null);
 
@@ -1102,13 +1104,17 @@
     };
     const wait = (ms: number) =>
       new Promise<void>((resolve) => setTimeout(resolve, ms));
-    const ask = (text: string, lineCount: number, rules: PasteSafety) =>
+    const ask = (plan: PastePlan, rules: PasteSafety) =>
       new Promise<boolean>((answer) => {
         pasteQuestion = {
-          text,
-          lineCount,
+          // What the question shows is the core's: control characters as
+          // marks, the bracketed-paste end marker gone.
+          text: plan.shown,
+          lineCount: plan.lines.length,
           environment: rules.environment,
-          lineDelayMs: rules.lineDelayMs,
+          lineDelayMs: plan.lineDelayMs,
+          controls: plan.controls,
+          markerRemoved: plan.markerRemoved,
           answer,
         };
       });
@@ -1122,10 +1128,7 @@
       const plan = await planPaste(text, rules);
       if (ended()) return;
       if (plan.confirm) {
-        const send = await ask(text, plan.lines.length, {
-          ...rules,
-          lineDelayMs: plan.lineDelayMs,
-        });
+        const send = await ask(plan, rules);
         if (!send || ended()) return;
       }
       await pasteEach(plan.lines, plan.lineDelayMs, false);
@@ -1544,7 +1547,7 @@
         class="marker environment"
         data-environment-badge={safety.environment}
         title={safety.environment === "production"
-          ? "A production device: a paste of more than one line always asks first"
+          ? "A production device: a paste with a line break always asks first"
           : `Marked as ${ENVIRONMENT_NAMES[safety.environment].toLowerCase()}`}
       >
         {ENVIRONMENT_NAMES[safety.environment]}
@@ -1901,6 +1904,8 @@
         target={name}
         environment={pasteQuestion.environment}
         lineDelayMs={pasteQuestion.lineDelayMs}
+        controls={pasteQuestion.controls}
+        markerRemoved={pasteQuestion.markerRemoved}
         onsend={() => answerPaste(true)}
         oncancel={() => answerPaste(false)}
       />

@@ -116,6 +116,7 @@ Run from the repo root (Git Bash on Windows).
 | Figures under load (#80)       | `npm run measure:hidden` (release build; `testing.md`)    |
 | Installer check, clean Windows | `npm run test:installer:sandbox -- --old <setup.exe>`     |
 | Containerlab device suite      | `npm run test:lab` (needs a lab: `docs/containerlab.md`)  |
+| Changelog fragments            | `npm run changelog:check` (tests, validate, print)        |
 | Python bridge tests            | `npm run test:python` (Python 3.10+; network once)        |
 | Linux checks (core, cli, Py)   | `npm run test:linux` (in WSL on Windows: `docs/linux.md`) |
 | Drive the Linux app (WSLg)     | `npm run test:linux-desktop` (setup: `docs/linux.md`)     |
@@ -143,6 +144,8 @@ typing and clicking then fails it at random steps. One smoke run at a time
 - The user-visible app name is defined once: `productName` in
   `src-tauri/tauri.conf.json`. Do not hard-code it anywhere else; the shell's
   `app_name` command serves it to the interface.
+- The changelog is one fragment per pull request in `changelog.d/` (its README
+  has the format): never edit `CHANGELOG.md` between releases.
 - The core must not contain Windows-only assumptions.
 - In shell heredocs, backslash escapes and apostrophes get mangled by the agent Bash
   tool; write files with the file tools instead.

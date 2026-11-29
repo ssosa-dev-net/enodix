@@ -155,6 +155,30 @@ The core's integration tests and their support, the interface tests, the contain
   mounted), mouse reports, real layout and the WebGL renderer (the smoke
   test has those).
 
+- **A port nothing listens on (#186).** Get it from `support::closed_port()`
+  (`unlistened_port()` when not async; the cli's `tunnel.rs` has its own
+  copy): a socket bound to 127.0.0.1 port 0 and kept for the life of the
+  process, never made to listen. Connections to it are refused and nobody
+  else can bind the port. Never bind port 0, read the port and drop the
+  listener: the port is free again at once, another test in the process (or
+  anything on the machine) can take it before the connection is made, and
+  the test then fails at random (`update_check.rs` on Linux, `jump_hosts.rs`
+  before it). `tests/closed_port.rs` checks the refusal and the exclusivity.
+  A listener the test needs to talk to is bound and held for the test's
+  length instead. Timing: a watcher batch is reported after `quiet` of
+  silence or `max_delay`, so a test that needs a burst in one notification
+  (`workspace_watch.rs`) sets `quiet` far above what writing the files can
+  take on a loaded runner (4 s) and `max_delay` above that; the split at
+  `max_delay` is by design, not a fault of the core. A test asserting "no
+  second notification" waits longer than the `quiet` it set
+  (`assert_no_change_within(quiet + SETTLE)`): a second batch cannot be
+  reported sooner than `quiet` after its first event, so a shorter wait
+  proves nothing. Checked by mutation (#186): the watcher sending its own
+  batch again after reporting it fails `a_burst_of_changes_is_reported_once`.
+  A server started with `start_on(port)` on a port `closed_port()` gave takes
+  over the held socket and listens on it, so the port is never free between.
+  A held port is not exclusive against a Windows socket that sets
+  `SO_REUSEADDR`; nothing in the tests does.
 - `tests/` — integration tests through the public API only.
   `output_flow.rs` covers batching and flow control;
   `session_handover.rs` handing a session from one consumer to another

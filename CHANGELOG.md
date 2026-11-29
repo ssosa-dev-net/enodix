@@ -5,67 +5,8 @@ in the project's tracker.
 
 ## Unreleased
 
-### Security
-
-- A serial port setting can only be a port's name: `COM3` or `\\.\COM3` on
-  Windows, a terminal device under `/dev/tty*`, `/dev/cu*`, `/dev/pts/` or
-  `/dev/serial/` on Linux and macOS. A workspace could set a network path,
-  which Windows would open (signing in to that server) when you connected,
-  or any file on Linux. Anything else is a problem of the workspace file,
-  and is refused again when a session opens, quick connect included [90].
-- Python started by the app (the interpreter check, the setup) no longer
-  runs in the system's temp folder, from which it would import a module
-  another user of the computer left there; it runs in a new folder only you
-  can write [90].
-
-### Changed
-
-- `npm run measure` measures the release build under load on a generated
-  workspace: the Hosts view (start, a filter that shows every host, each
-  keystroke in the filter, scrolling, the page memory after seven filter
-  changes) and the terminal (throughput with and without highlighting,
-  twenty panes streaming at once, a scrollback of 100,000 lines). It keeps
-  the figures and fails when one is worse than the recorded baseline beyond
-  its margin [80].
-
-- The release process has a gate: CI, smoke and lab output on record, 48 hours
-  after the last feature merge, a pre-release first. The release workflow now
-  checks CI and the wait before building, publishes only pre-releases and no
-  longer starts the PyPI and winget upload by itself; every pull request's
-  review is written down in `docs/dev/releasing.md` [76].
-
-- The end-to-end smoke test now runs in CI on a Windows runner for every
-  pull request and push to `main`, clipboard steps included, and keeps its
-  log and pictures when it fails. A release needs it green
-  on the tagged commit, as part of the release gate's CI check [72].
-
-### Fixed
-
-- Documentation that no longer matched the app: which workspaces the
-  credential agent answers for, the update check of signed releases, telnet
-  through a jump host in the lab guide, automatic reconnect, the 1.25 MiB a
-  background tab takes before its device is paused, and the date the device
-  platforms were last tested. The release steps now include checking
-  `docs/trust.md` against the code [78].
-
-### For contributors
-
-- The interface has tests of its own, run by `npm run test:ui` (vitest),
-  `npm run check` and CI: every way to paste asks first where it should,
-  where terminal input comes from, shortcut keys on AZERTY, Dvorak and
-  other layouts, the multi-send group's pastes, and a session's first
-  output before it has opened [71].
-- The window's side of the app (the shell) has tests of its own: each kind
-  of session (SSH, telnet, serial, a local shell, the system ssh tab) is
-  opened through the same commands the window uses, without a window, and
-  must answer in time; and a check of the shell's source fails on any call
-  that would lock the workspace again while it is held, the fault behind
-  0.8.0's system ssh tab. They run on Linux and Windows with the other
-  tests [70].
-- The core can send SSH keepalives at an interval of its own instead of one
-  per connect timeout; nothing changes for you, and a setting for it comes
-  later. The idle-session test no longer relies on a 200 ms login, which
-  failed on a loaded machine [74].
+Entries wait as one file per pull request in `changelog.d/` and are added here
+at release time.
 
 ## 0.8.1
 

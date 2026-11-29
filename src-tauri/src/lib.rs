@@ -1672,6 +1672,20 @@ struct ShownPlan {
 /// Where job runs are kept: per user, outside every workspace.
 struct Runs(RunStore);
 
+/// What the one-time clean-up of kept runs did at this start (#94), until
+/// the interface has been told.
+struct RunsCleaned(Mutex<Option<enodix_core::job::results::CleanedRuns>>);
+
+/// What the start's one-time clean-up of kept runs removed (answers to
+/// secret-looking variables), once; `None` when it did nothing to tell
+/// (not the first start, or no run held such an answer and none failed).
+#[tauri::command]
+fn runs_cleaned(cleaned: State<'_, RunsCleaned>) -> Option<enodix_core::job::results::CleanedRuns> {
+    let mut held = cleaned.0.lock().unwrap_or_else(|e| e.into_inner());
+    held.take()
+        .filter(|done| done.runs > 0 || !done.failed.is_empty())
+}
+
 /// Where config backups are kept: per user, outside every workspace.
 struct Configs(ConfigStore);
 
@@ -2772,6 +2786,7 @@ async fn session_reconnect(
     shell: State<'_, Shell>,
     configs: State<'_, Configs>,
     relays: State<'_, SessionRelays>,
+    records: State<'_, SessionRecords>,
     id: u64,
     size: Size,
     on_output: Channel<InvokeResponseBody>,
@@ -2803,6 +2818,10 @@ async fn session_reconnect(
                 }
                 Ok(Reconnection::AsMade { note }) => Some((None, note)),
                 Ok(Reconnection::Again(host)) => {
+                    // Its Backspace and Delete keys are the host's now (#100).
+                    if let Some(workspace) = guard.as_ref() {
+                        records.reconnected(session, workspace);
+                    }
                     let options = open
                         .as_ref()
                         .map(|profiles| host_options(&shell, &configs, profiles, &host))
@@ -3216,10 +3235,12 @@ fn session_decide_host_key(
 /// (`Windows::input_targets`). `paste`: the id the interface gives all lines
 /// of one paste, so a paste that stops a snippet's steps is refused whole.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn session_input(
     manager: State<'_, SessionManager>,
     tabs: State<'_, Tabs>,
     runs: State<'_, StepRuns>,
+    records: State<'_, SessionRecords>,
     id: u64,
     data: Vec<u8>,
     origin: InputOrigin,
@@ -3229,7 +3250,10 @@ fn session_input(
     // The user's input stops a snippet's steps running on a target, which
     // then does not get it (#23).
     let targets = runs.user_input_of(targets, origin, paste);
-    manager.write_to_each(&targets, &data);
+    // Backspace and Delete send what each target's host wants (#100).
+    for (targets, data) in records.route_input(&targets, origin, &data) {
+        manager.write_to_each(&targets, &data);
+    }
 }
 
 /// Input for the session `id` alone: the terminal's own replies to the
@@ -3454,8 +3478,8 @@ fn paste_plan(
     text: String,
     safety: PasteSafety,
 ) -> PastePlan {
-    let confirm = preferred.lock().confirm_multi_line_paste;
-    plan_paste(&text, &safety, confirm)
+    let rules = preferred.lock().paste_rules();
+    plan_paste(&text, &safety, rules)
 }
 
 /// One member of the multi-send group a paste goes to: the text it is to
@@ -3473,12 +3497,12 @@ fn paste_plan_group(
     preferred: State<'_, UserPreferences>,
     members: Vec<GroupPasteMember>,
 ) -> GroupPastePlan {
-    let confirm = preferred.lock().confirm_multi_line_paste;
+    let rules = preferred.lock().paste_rules();
     let members: Vec<(&str, PasteSafety)> = members
         .iter()
         .map(|member| (member.text.as_str(), member.safety))
         .collect();
-    plan_group_paste(&members, confirm)
+    plan_group_paste(&members, rules)
 }
 
 /// A tab about to join the multi-send group, with its session's safety.
@@ -3913,7 +3937,11 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(EnrichPreviews(Mutex::new(None)));
             // Job runs are per user, in the local data folder, keyed by
             // workspace id.
-            app.manage(Runs(RunStore::new(folders.jobs.clone())));
+            let runs = RunStore::new(folders.jobs.clone());
+            // Runs kept before secret answers were left out are cleaned
+            // of them, once (#94).
+            app.manage(RunsCleaned(Mutex::new(runs.clean_secret_answers_once())));
+            app.manage(Runs(runs));
             // Config backups likewise.
             app.manage(Configs(ConfigStore::new(folders.configs.clone())));
             // Holds the running copy's lock on the data folders for the
@@ -4018,6 +4046,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             files::files_delete,
             files::files_make_folder,
             data_notices,
+            runs_cleaned,
             enrich_preview,
             workspace_current,
             window_detach_run,

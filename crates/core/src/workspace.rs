@@ -70,7 +70,7 @@ use crate::paste::PasteSafety;
 pub use filters::{Condition, SavedFilter, FILTERS_FILE};
 pub use highlights::HIGHLIGHTS_FILE;
 pub use identity::WORKSPACE_FILE;
-pub use jobs::{secret_answers, SavedJob, JOBS_FILE};
+pub use jobs::{secret_answer_values, secret_answers, without_secret_answers, SavedJob, JOBS_FILE};
 pub use jumps::JumpChainError;
 pub use kind::{folder_kind, FolderKind};
 pub use moves::{HostMove, Moved};
@@ -81,16 +81,16 @@ pub use scripts::{ScriptError, SCRIPT_EXTENSION};
 use search::SearchIndex;
 pub use search::{FieldMatch, FilterView, SearchHit, SearchResults};
 use settings::{
-    apply_settings, settings_from_document, Level, AGENT_FORWARDING, AUTO_RECONNECT,
-    BACKUP_ON_LOGIN, CONNECT_TIMEOUT, CREDENTIAL_PROFILE, ENCODING, ENVIRONMENT, FORWARDS,
-    JUMP_HOST, LEGACY_CRYPTO, LOGGING, LOG_TIMESTAMPS, PASTE_LINE_DELAY, PLATFORM, PORT, PROTOCOL,
-    SERIAL, TERMINAL_TYPE, WEB_LINKS,
+    apply_settings, settings_from_document, Level, AGENT_FORWARDING, AUTO_RECONNECT, BACKSPACE,
+    BACKUP_ON_LOGIN, CONNECT_TIMEOUT, CREDENTIAL_PROFILE, DELETE_KEY, ENCODING, ENVIRONMENT,
+    FORWARDS, JUMP_HOST, LEGACY_CRYPTO, LOGGING, LOG_TIMESTAMPS, PASTE_LINE_DELAY, PLATFORM, PORT,
+    PROTOCOL, SERIAL, TERMINAL_TYPE, WEB_LINKS,
 };
 pub use settings::{
-    Effective, EffectiveSerial, EffectiveSettings, Encoding, Environment, FlowControl,
-    ForwardSetting, Origin, Parity, Protocol, SerialSettings, Settings, TerminalType, WebLink,
-    DEFAULT_BAUD_RATE, DEFAULT_CONNECT_TIMEOUT_SECONDS, DEFAULT_DATA_BITS, DEFAULT_STOP_BITS,
-    FORWARD_OFF, MAX_CONNECT_TIMEOUT_SECONDS,
+    BackspaceKey, DeleteKey, Effective, EffectiveSerial, EffectiveSettings, Encoding, Environment,
+    FlowControl, ForwardSetting, Origin, Parity, Protocol, SerialSettings, Settings, TerminalType,
+    WebLink, DEFAULT_BAUD_RATE, DEFAULT_CONNECT_TIMEOUT_SECONDS, DEFAULT_DATA_BITS,
+    DEFAULT_STOP_BITS, FORWARD_OFF, MAX_CONNECT_TIMEOUT_SECONDS,
 };
 pub use snippets::{ExpandError, Snippet, SNIPPETS_FILE};
 pub use watch::{Changes, WatchError, WatchOptions, WorkspaceWatcher};
@@ -119,7 +119,7 @@ const CUSTOM: &str = "custom";
 /// Where the app puts a built-in key that a host file does not have yet:
 /// right after the nearest key before it in this list that the file has.
 /// Keys the app does not know stay where they are.
-pub const HOST_KEY_ORDER: [&str; 33] = [
+pub const HOST_KEY_ORDER: [&str; 35] = [
     NAME,
     ADDRESS,
     PROTOCOL,
@@ -137,6 +137,8 @@ pub const HOST_KEY_ORDER: [&str; 33] = [
     PASTE_LINE_DELAY,
     TERMINAL_TYPE,
     ENCODING,
+    BACKSPACE,
+    DELETE_KEY,
     SERIAL,
     VENDOR,
     PLATFORM,
@@ -156,7 +158,7 @@ pub const HOST_KEY_ORDER: [&str; 33] = [
 ];
 
 /// The same for a folder's settings file.
-pub const FOLDER_KEY_ORDER: [&str; 21] = [
+pub const FOLDER_KEY_ORDER: [&str; 23] = [
     DESCRIPTION,
     TAGS,
     PLATFORM,
@@ -175,6 +177,8 @@ pub const FOLDER_KEY_ORDER: [&str; 21] = [
     PASTE_LINE_DELAY,
     TERMINAL_TYPE,
     ENCODING,
+    BACKSPACE,
+    DELETE_KEY,
     SERIAL,
     WEB_LINKS,
     FORWARDS,
