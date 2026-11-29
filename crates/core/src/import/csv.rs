@@ -24,10 +24,13 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    existing_hosts, is_secret_name, write_planned, ImportReport, Planned, ProfileToSetUp,
-    ReportEntry, PASSWORDS_SKIPPED,
+    check_profile_name, existing_hosts, is_secret_name, plan_profiles, settle_jump_hosts,
+    write_planned, ImportReport, JumpEntry, Planned, ProfileToSetUp, ReportEntry,
+    PASSWORDS_SKIPPED,
 };
-pub use super::{FieldValue, ImportedHost, PreviewOutcome};
+pub use super::{
+    ExistingProfile, FieldValue, ImportedHost, PreviewOutcome, ProfileChoice, ProposedProfile,
+};
 use crate::names;
 use crate::workspace::import::{check_import_name, overlay, settings_from_text, TextKind};
 use crate::workspace::{bad_address, BadAddress};
@@ -517,7 +520,10 @@ pub fn suggest_mapping(headers: &[String]) -> Vec<ColumnTarget> {
     let mut taken = Vec::new();
     let mut settings_taken = Vec::new();
     let mut folder_taken = false;
+    // The username and the credential profile are not both suggested: the
+    // import refuses a mapping with both.
     let mut username_taken = false;
+    let mut profile_taken = false;
     headers
         .iter()
         .map(|header| {
@@ -538,7 +544,7 @@ pub fn suggest_mapping(headers: &[String]) -> Vec<ColumnTarget> {
             if matches!(normal.as_str(), "tags" | "tag" | "labels") {
                 return ColumnTarget::Tags;
             }
-            if USERNAME_HEADERS.contains(&normal.as_str()) && !username_taken {
+            if USERNAME_HEADERS.contains(&normal.as_str()) && !username_taken && !profile_taken {
                 username_taken = true;
                 return ColumnTarget::Username;
             }
@@ -557,8 +563,11 @@ pub fn suggest_mapping(headers: &[String]) -> Vec<ColumnTarget> {
                 taken.push(field);
                 return ColumnTarget::Field { field };
             } else if let Some(setting) = ImportSetting::ALL.into_iter().find(|setting| {
-                !settings_taken.contains(setting) && setting.headers().contains(&normal.as_str())
+                !settings_taken.contains(setting)
+                    && setting.headers().contains(&normal.as_str())
+                    && !(*setting == ImportSetting::CredentialProfile && username_taken)
             }) {
+                profile_taken |= setting == ImportSetting::CredentialProfile;
                 settings_taken.push(setting);
                 return ColumnTarget::Setting { setting };
             }
@@ -592,9 +601,7 @@ pub enum MappingError {
     SettingTwice(ImportSetting),
     #[error("more than one column is mapped to the username")]
     UsernameTwice,
-    #[error(
-        "a column is mapped to the username and another to the credential profile:          choose one, as the username column proposes the profiles"
-    )]
+    #[error("a column is mapped to the username and another to the credential profile: choose one, as the username column proposes the profiles")]
     UsernameAndProfile,
     #[error("more than one column is mapped to the custom field `{0}`")]
     CustomTwice(String),
@@ -620,25 +627,10 @@ pub struct CsvImport {
     /// username column. A username with no entry (or a blank name) gives its
     /// hosts no profile.
     pub profiles: Vec<ProfileChoice>,
-}
-
-/// The name the user gave the credential profile of a username.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProfileChoice {
-    pub username: String,
-    pub name: String,
-}
-
-/// A credential profile the username column proposes: one per distinct
-/// username, in the order of the file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProposedProfile {
-    pub username: String,
-    /// What to call it unless the user says otherwise: the username.
-    pub suggested_name: String,
-    /// How many rows give it.
-    pub rows: usize,
+    /// The credential profiles that exist already (names and usernames,
+    /// no secrets): a chosen name may be one of them only for its own
+    /// username, and then needs no setting up.
+    pub existing_profiles: Vec<ExistingProfile>,
 }
 
 /// What [`CsvImport::run`] would do.
@@ -671,6 +663,30 @@ pub struct PreviewRow {
 
 const EMPTY_ROW: &str = "the row has nothing to import";
 
+impl JumpEntry for PreviewRow {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn id(&self) -> Option<HostId> {
+        match (&self.outcome, &self.host) {
+            (PreviewOutcome::Create { id } | PreviewOutcome::Exists { id }, Some(_)) => {
+                Some(id.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn jump_host(&mut self) -> Option<&mut Option<String>> {
+        self.host.as_mut().map(|host| &mut host.settings.jump_host)
+    }
+
+    fn fail(&mut self, reason: String) {
+        self.outcome = PreviewOutcome::Fail { reason };
+        self.host = None;
+    }
+}
+
 impl CsvImport {
     /// An import of `table` with `mapping` into `target`, splitting no port
     /// and naming no profile.
@@ -681,6 +697,7 @@ impl CsvImport {
             target: target.into(),
             split_port: false,
             profiles: Vec::new(),
+            existing_profiles: Vec::new(),
         }
     }
 
@@ -735,7 +752,12 @@ fn profiles_to_set_up(preview: &ImportPreview, report: &ImportReport) -> Vec<Pro
         .filter(|row| written.contains(&row.line))
     {
         let (Some(username), Some(name)) = (
-            row.username.as_ref(),
+            row.username.as_ref().filter(|username| {
+                !preview
+                    .proposed_profiles
+                    .iter()
+                    .any(|proposed| proposed.username == username.trim() && proposed.exists)
+            }),
             row.host
                 .as_ref()
                 .and_then(|host| host.settings.credential_profile.as_ref()),
@@ -760,45 +782,6 @@ fn profiles_to_set_up(preview: &ImportPreview, report: &ImportReport) -> Vec<Pro
 /// The file keys of a setting as the path into a host file.
 fn path_of(setting: ImportSetting) -> Vec<&'static str> {
     setting.key().split('.').collect()
-}
-
-/// A credential profile name as the Credentials view takes one: not blank,
-/// no control characters, at most [`crate::credentials::MAX_PROFILE_NAME`]
-/// characters.
-fn check_profile_name(name: &str) -> Result<(), String> {
-    let name = name.trim();
-    if name.is_empty() {
-        Err("a profile needs a name".into())
-    } else if name.chars().any(char::is_control) {
-        Err("a profile name cannot hold control characters".into())
-    } else if name.chars().count() > crate::credentials::MAX_PROFILE_NAME {
-        Err(format!(
-            "a profile name can have at most {} characters",
-            crate::credentials::MAX_PROFILE_NAME
-        ))
-    } else {
-        Ok(())
-    }
-}
-
-/// The distinct usernames of the rows that would be imported, in order.
-fn proposed_profiles(rows: &[PreviewRow]) -> Vec<ProposedProfile> {
-    let mut proposed: Vec<ProposedProfile> = Vec::new();
-    for username in rows
-        .iter()
-        .filter(|row| row.host.is_some())
-        .filter_map(|row| row.username.as_deref())
-    {
-        match proposed.iter_mut().find(|p| p.username == username) {
-            Some(profile) => profile.rows += 1,
-            None => proposed.push(ProposedProfile {
-                username: username.to_string(),
-                suggested_name: username.to_string(),
-                rows: 1,
-            }),
-        }
-    }
-    proposed
 }
 
 /// The lower-case words of a header, one space between them.
@@ -833,7 +816,6 @@ struct Planner<'a> {
     /// Existing hosts by folder path, then lower-case file stem.
     existing: HashMap<String, HashMap<String, HostId>>,
     /// The profile name chosen for each username.
-    profile_names: HashMap<String, String>,
     /// What each planned row wants settled later, by row.
     wants: Vec<Wants>,
 }
@@ -910,17 +892,6 @@ impl<'a> Planner<'a> {
                     || matches!(target, ColumnTarget::Custom { key } if is_secret_name(key))
             })
             .collect();
-        let profile_names = import
-            .profiles
-            .iter()
-            .filter(|choice| !choice.name.trim().is_empty())
-            .map(|choice| {
-                (
-                    choice.username.trim().to_string(),
-                    choice.name.trim().to_string(),
-                )
-            })
-            .collect();
         Ok(Self {
             import,
             workspace,
@@ -929,7 +900,6 @@ impl<'a> Planner<'a> {
             new_folder_order: Vec::new(),
             planned: HashMap::new(),
             existing: HashMap::new(),
-            profile_names,
             wants: Vec::new(),
         })
     }
@@ -957,7 +927,7 @@ impl<'a> Planner<'a> {
             })
             .collect();
         let mut rows: Vec<PreviewRow> = table.rows.iter().map(|row| self.plan_row(row)).collect();
-        self.settle_jump_hosts(&mut rows);
+        let proposed_profiles = self.settle(&mut rows);
         // Only the folders the rows that will be written need (a row that
         // failed to find its jump host has none).
         let written: Vec<String> = rows
@@ -973,13 +943,67 @@ impl<'a> Planner<'a> {
                 .iter()
                 .any(|path| *path == folder || path.starts_with(&format!("{folder}/")))
         });
-        let proposed_profiles = proposed_profiles(&rows);
         Ok(ImportPreview {
             rows,
             new_folders: self.new_folder_order,
             skipped_columns,
             proposed_profiles,
         })
+    }
+
+    /// Settles what depends on other rows: jump hosts and the profiles of
+    /// usernames, until no row fails any more (a row that fails takes with
+    /// it the rows that name it as their jump host). Returns the profiles
+    /// proposed.
+    fn settle(&self, rows: &mut [PreviewRow]) -> Vec<ProposedProfile> {
+        let written: Vec<Option<String>> = self
+            .wants
+            .iter()
+            .map(|wants| wants.jump_host.clone())
+            .collect();
+        // Rows that fail for their profile keep taking part in the plan, so
+        // that the proposal shows the problem that failed them.
+        let mut by_profile = vec![false; rows.len()];
+        loop {
+            settle_jump_hosts(self.workspace, rows, &written);
+            let plan = plan_profiles(
+                rows.iter()
+                    .enumerate()
+                    .filter(|(index, row)| row.host.is_some() || by_profile[*index])
+                    .filter_map(|(_, row)| row.username.as_deref()),
+                &self.import.profiles,
+                &self.import.existing_profiles,
+            );
+            let mut failed_now = false;
+            for (index, row) in rows.iter_mut().enumerate() {
+                let Some(username) = row.username.clone() else {
+                    continue;
+                };
+                if row.host.is_none() && !by_profile[index] {
+                    continue;
+                }
+                match plan.problem_for(&username) {
+                    Some(problem) if !by_profile[index] => {
+                        by_profile[index] = true;
+                        failed_now = true;
+                        row.outcome = PreviewOutcome::Fail {
+                            reason: format!("the profile for user {username}: {problem}"),
+                        };
+                        row.host = None;
+                    }
+                    Some(_) => {}
+                    None => {
+                        if let (Some(host), Some(name)) = (&mut row.host, plan.name_for(&username))
+                        {
+                            host.settings.credential_profile = Some(name.to_string());
+                        }
+                    }
+                }
+            }
+            if !failed_now {
+                return plan.proposed;
+            }
+        }
     }
 
     fn plan_row(&mut self, row: &CsvRow) -> PreviewRow {
@@ -1097,14 +1121,25 @@ impl<'a> Planner<'a> {
         }
         // As New host checks it (#131); a port after the address is split
         // off when the user asked for it (#142).
-        if let Some(bad) = bad_address(&address) {
-            let split = match &bad {
-                BadAddress::Port { host, port } if self.import.split_port => {
-                    Some((host.to_string(), port.to_string()))
-                }
-                _ => None,
-            };
+        let bad = bad_address(&address);
+        let split = if self.import.split_port {
+            match &bad {
+                Some(BadAddress::Port { host, port }) => Some((host.to_string(), port.to_string())),
+                Some(BadAddress::Space) => None,
+                // An IPv6 address in brackets, `[2001:db8::1]:830`, as URLs
+                // write it.
+                None => address
+                    .strip_prefix('[')
+                    .and_then(|rest| rest.split_once("]:"))
+                    .filter(|(host, _)| host.parse::<std::net::Ipv6Addr>().is_ok())
+                    .map(|(host, port)| (host.to_string(), port.to_string())),
+            }
+        } else {
+            None
+        };
+        if bad.is_some() || split.is_some() {
             let Some((host, written)) = split else {
+                let bad = bad.expect("a bad address or a split one");
                 let reason = bad.reason(&address, |port| {
                     format!(
                         "; choose to split the port off the address, or set Port to {port} in \
@@ -1137,14 +1172,6 @@ impl<'a> Planner<'a> {
         if let Some(reason) = refused {
             return fail(name, reason);
         }
-        if let Some(username) = &username {
-            if let Some(chosen) = self.profile_names.get(username.trim()) {
-                if let Err(reason) = check_profile_name(chosen) {
-                    return fail(name, format!("the profile for user {username}: {reason}"));
-                }
-                settings.credential_profile = Some(chosen.clone());
-            }
-        }
         let host_name = match check_import_name(&name) {
             Ok(checked) => checked.to_string(),
             Err(reason) => return fail(name, reason),
@@ -1167,9 +1194,7 @@ impl<'a> Planner<'a> {
             address,
             folder: folder.clone(),
             fields,
-            port,
-            jump_host: None,
-            settings,
+            settings: Settings { port, ..settings },
             tags,
             custom,
         };
@@ -1183,84 +1208,6 @@ impl<'a> Planner<'a> {
             }
         };
         preview(host_name, outcome, Some(host), username)
-    }
-
-    /// Gives each row its jump host: the id or name written, looked up in
-    /// the workspace and in the file's own hosts. A row that names none that
-    /// exists fails.
-    fn settle_jump_hosts(&self, rows: &mut [PreviewRow]) {
-        let mut by_name: HashMap<String, Vec<HostId>> = HashMap::new();
-        let mut by_id: HashMap<String, HostId> = HashMap::new();
-        for row in rows.iter() {
-            if let (Some(_), PreviewOutcome::Create { id } | PreviewOutcome::Exists { id }) =
-                (&row.host, &row.outcome)
-            {
-                by_name
-                    .entry(names::folded(&row.name))
-                    .or_default()
-                    .push(id.clone());
-                by_id.insert(names::folded(id.as_str()), id.clone());
-            }
-        }
-        for (row, wants) in rows.iter_mut().zip(&self.wants) {
-            let Some(written) = &wants.jump_host else {
-                continue;
-            };
-            let (PreviewOutcome::Create { id } | PreviewOutcome::Exists { id }) = &row.outcome
-            else {
-                continue;
-            };
-            match self.jump_host(written, id, &by_name, &by_id) {
-                Ok(jump) => {
-                    if let Some(host) = &mut row.host {
-                        host.jump_host = Some(jump.to_string());
-                    }
-                }
-                Err(reason) => {
-                    row.outcome = PreviewOutcome::Fail { reason };
-                    row.host = None;
-                    row.username = None;
-                }
-            }
-        }
-    }
-
-    /// The host `written` names as the jump host of the host `own`: an id
-    /// of the workspace or the file, else a name (of the file first, then
-    /// of the workspace) that only one host has.
-    fn jump_host(
-        &self,
-        written: &str,
-        own: &HostId,
-        by_name: &HashMap<String, Vec<HostId>>,
-        by_id: &HashMap<String, HostId>,
-    ) -> Result<HostId, String> {
-        let written = written.trim();
-        let id = if let Some(id) = self.workspace.find_host_id(written) {
-            id
-        } else if let Some(id) = by_id.get(&names::folded(written)) {
-            id.clone()
-        } else {
-            match by_name.get(&names::folded(written)).map(Vec::as_slice) {
-                Some([one]) => one.clone(),
-                Some(_) => {
-                    return Err(format!(
-                        "several hosts of the file are called {written}: write the id of the \
-                         jump host (its folder and file name)"
-                    ))
-                }
-                None => self.workspace.host_named(written).ok_or_else(|| {
-                    format!(
-                        "jump host {written}: no host of this workspace or of the file has \
-                         that id, or is the only one with that name"
-                    )
-                })?,
-            }
-        };
-        if id == *own {
-            return Err(format!("the jump host {written} is the host itself"));
-        }
-        Ok(id)
     }
 
     /// The workspace path of the folder `path` names below the target: each

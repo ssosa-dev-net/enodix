@@ -410,7 +410,7 @@ impl SshConfigImport {
             match jump_host(proxy, &ids, &host.name) {
                 Ok((jump, dropped)) => {
                     if let Some(values) = &mut host.host {
-                        values.jump_host = jump.map(|id| id.to_string());
+                        values.settings.jump_host = jump.map(|id| id.to_string());
                     }
                     if let Some(reason) = dropped {
                         skipped.push(ReportEntry {
@@ -502,9 +502,10 @@ fn imported_host(
         address,
         folder: target.to_string(),
         fields: Vec::new(),
-        port,
-        jump_host: None,
-        settings: Settings::default(),
+        settings: Settings {
+            port,
+            ..Settings::default()
+        },
         tags: Vec::new(),
         custom: Vec::new(),
     })

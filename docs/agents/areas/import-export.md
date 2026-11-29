@@ -208,35 +208,53 @@ cancel]`, rows `[data-preview-host][data-outcome]`, `[data-replace]`,
   (`workspace::import::settings_from_text` builds a one-key mapping and runs
   the file reader, so the errors are the file's words; choices in any case,
   flags `yes/no/true/false/on/off/1/0`); a refusal fails the row as
-  `column <header>: <reason>`. `ImportedHost.settings` (a `Settings` overlay;
-  `port` and `jump_host` stay their own fields) is applied by
-  `workspace::import::overlay` (only the settings imports fill). Jump host
-  (`Planner::settle_jump_hosts`, after every row is planned): an id of the
+  `column <header>: <reason>`. `ImportedHost.settings` (a `Settings` overlay:
+  the one place for the port and the jump host too, since the review of
+  #204) is applied by `workspace::import::overlay` (only the settings imports
+  fill, port and jump host included). Rules shared by every importer, in
+  `import.rs`: `settle_jump_hosts` over `JumpEntry`s (an id of the
   workspace, an id of the hosts of the file, a name of the hosts of the file
   (one only), then a name of the workspace (`Workspace::host_named`, one
-  only); the host itself or none found fails the row. `CsvImport::new(table,
-  mapping, target)`, `split_port` (the address's `host:port` becomes `Port`; a
-  Port column must agree; else the row fails as before, the reason now saying
-  to split or set Port) and `profiles: Vec<ProfileChoice { username, name }>`.
+  only); the host itself, none found, a host of the file that itself fails
+  (settled again until nothing changes) or a loop among the file's hosts
+  fails the row, so a host is never written with a jump host that does not
+  exist), and `plan_profiles` with `ProfileChoice`, `ExistingProfile`,
+  `ProposedProfile { username, suggested_name, rows, exists, problem }` and
+  `check_profile_name`. A profile name is one name ignoring case and Unicode
+  form: suggestions are made distinct (`admin`, `Admin-2`) and clear of
+  existing profiles of other usernames; two usernames choosing one name, or a
+  name that is an existing profile of another username, is a `problem` that
+  fails those usernames' rows until the user chooses again; an existing
+  profile of the same username is `exists`, used as it is and left out of the
+  report's list. `CsvImport::new(table, mapping, target)`, `split_port` (the
+  address's `host:port`, or `[ipv6]:port`, becomes `Port`; a Port column must
+  agree; else the row fails as before, the reason saying to split or set
+  Port), `profiles: Vec<ProfileChoice { username, name }>` and
+  `existing_profiles` (names and usernames of the store: the shell fills them
+  from `Profiles::list`, none when the store cannot be listed, a locked
+  vault, and then the check against existing profiles is skipped).
   `ImportPreview.proposed_profiles` (one per distinct username of the rows
-  that would be written, `suggested_name` = the username, `rows`);
-  `PreviewRow.username`. A chosen name goes to the `credential_profile` of the
-  row; no entry or a blank name gives none. The import creates **no profile**
-  (a profile needs a secret and the import has none):
-  `ImportReport.profiles: Vec<ProfileToSetUp { name, username, hosts }>`
-  (written hosts only) tells the user what to set up in Credentials; the
-  hosts name a profile that is "missing" until then. New folders are noted as
-  rows are planned and trimmed after the jump hosts settle, so a row that
-  fails there leaves none. Shell: `csv_import_preview` and `csv_import_run`
-  take `split_port` and `profiles`. Interface: `CsvImport.svelte`: optgroup
-  "Setting" and a "Username" option in `csv-column-<i>`, checkbox
-  `[data-csv-split-port]`, on the preview `[data-proposed-profiles]` with
-  `[data-proposed-profile=<username>]` and inputs `csv-profile-<i>` (a first
-  preview adds the suggested names and previews again; a change previews
-  again), on the report `[data-report-profiles]` with
-  `[data-report-profile=<name>]`. Tests: `csv_import.rs` (settings
-  suggested, every setting in the file, serial, refused values, split port,
-  usernames and profiles, profile column, jump host, confirmed update,
-  mapping errors). Smoke: `csvImport` (a settings file at its end). Not done:
+  that would be written); `PreviewRow.username`. A chosen name goes to the
+  `credential_profile` of the row; no entry or a blank name gives none. The
+  import creates **no profile** (a profile needs a secret and the import has
+  none): `ImportReport.profiles: Vec<ProfileToSetUp { name, username, hosts
+  }>` (written hosts, not the existing profiles) tells the user what to set
+  up in Credentials; the hosts name a profile that is "missing" until then.
+  New folders are noted as rows are planned and trimmed after the rows
+  settle, so a row that fails there leaves none. `suggest_mapping` suggests
+  the username or the profile column, not both. Shell: `csv_import_preview`
+  and `csv_import_run` take `split_port` and `profiles`. Interface:
+  `CsvImport.svelte`: optgroup "Setting" and a "Username" option in
+  `csv-column-<i>`, checkbox `[data-csv-split-port]`, on the preview
+  `[data-proposed-profiles]` with `[data-proposed-profile=<username>]`,
+  inputs `csv-profile-<i>`, `[data-proposed-problem]` and
+  `[data-proposed-exists]` (a first preview adds the suggested names and
+  previews again; a change previews again), on the report
+  `[data-report-profiles]` with `[data-report-profile=<name>]`. Tests:
+  `csv_import.rs` (settings suggested, every setting in the file, serial,
+  refused values, split port and bracketed IPv6, usernames and profiles,
+  name collisions and existing profiles, profile column, jump hosts that
+  fail or loop, confirmed update, mapping errors). Smoke: `csvImport` (a
+  settings file at its end; the collisions are not in the smoke). Not done:
   the Nornir and SSH config imports give no such settings (their own
   tickets); the shell commands are not covered by a shell test.

@@ -399,11 +399,11 @@ How to connect can come from the file too. These columns are suggested from head
 | Terminal type | `xterm-256color`, `xterm`, `vt100`, `ansi` or `linux` |
 | Serial port, baud rate, data bits, parity, stop bits, flow control | as in the serial settings of a host |
 
-An empty cell sets nothing. A value the app would refuse (a port of 70000, a protocol of `ftp`) fails its own row, with the column named; the other rows import.
+A jump host that is not found fails its row, and so does a row that names a row of the file that fails, or a loop of jump hosts among the rows. An empty cell sets nothing. A value the app would refuse (a port of 70000, a protocol of `ftp`) fails its own row, with the column named; the other rows import.
 
-**Split a port written after the address** (a checkbox on the mapping step) turns `10.0.0.1:2222` into the address `10.0.0.1` and the port `2222`. With a Port column too, the two must agree. Without the box, such a row fails, as New host refuses it.
+**Split a port written after the address** (a checkbox on the mapping step) turns `10.0.0.1:2222` (or `[2001:db8::1]:830`) into the address and the port. With a Port column too, the two must agree. Without the box, such a row fails, as New host refuses it.
 
-A **Username** column proposes credential profiles, one per distinct username. On the preview you name the profile each username logs in with (it starts as the username; empty means none), and the hosts get that profile name. enodix never imports a password: the report lists the profiles to set up in **Credentials**, each with its username and how many hosts use it.
+A **Username** column proposes credential profiles, one per distinct username. On the preview you name the profile each username logs in with (it starts as the username, made different from the others; empty means none), and the hosts get that profile name. A profile name is one name whatever its case, so two usernames cannot share one, and a name that is already a profile for another username is refused: the preview says so, and the rows of those usernames fail until you choose other names. A name that is already a profile for the same username is used as it is. enodix never imports a password: the report lists the profiles still to set up in **Credentials**, each with its username and how many hosts use it.
 
 ### From a Nornir inventory
 

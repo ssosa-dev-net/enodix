@@ -128,7 +128,7 @@
     const host = entry.host;
     if (!host) return "";
     return [
-      ...(host.port !== null ? [`Port: ${host.port}`] : []),
+      ...(host.settings.port !== null ? [`Port: ${host.settings.port}`] : []),
       ...host.fields.map(
         (f) => `${FIELD_LABELS[f.field] ?? f.field}: ${f.value}`,
       ),

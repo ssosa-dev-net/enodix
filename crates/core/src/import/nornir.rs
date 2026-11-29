@@ -507,9 +507,10 @@ impl<'a> Resolver<'a> {
             address,
             folder: target.to_string(),
             fields,
-            port,
-            jump_host: None,
-            settings: Settings::default(),
+            settings: Settings {
+                port,
+                ..Settings::default()
+            },
             tags: groups,
             custom,
         })

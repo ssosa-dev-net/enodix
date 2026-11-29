@@ -5,8 +5,8 @@
 mod support;
 
 use enodix_core::import::csv::{
-    suggest_mapping, ColumnTarget, CsvError, CsvImport, CsvTable, HostField, ImportSetting,
-    MappingError, PreviewOutcome, ProfileChoice, Separator,
+    suggest_mapping, ColumnTarget, CsvError, CsvImport, CsvTable, ExistingProfile, HostField,
+    ImportSetting, MappingError, PreviewOutcome, ProfileChoice, Separator,
 };
 use enodix_core::import::{ImportReport, ReportEntry};
 use enodix_core::workspace::{HostId, Workspace};
@@ -924,7 +924,6 @@ fn settings_are_suggested_from_their_headers() {
         "Terminal type",
         "Logging",
         "Username",
-        "Credential profile",
         "Serial port",
         "Baud rate",
         "Data bits",
@@ -949,8 +948,6 @@ fn settings_are_suggested_from_their_headers() {
             setting(ImportSetting::TerminalType),
             setting(ImportSetting::Logging),
             ColumnTarget::Username,
-            // A profile's name is not a secret, whatever its header says.
-            setting(ImportSetting::CredentialProfile),
             setting(ImportSetting::SerialPort),
             setting(ImportSetting::BaudRate),
             setting(ImportSetting::DataBits),
@@ -1456,4 +1453,276 @@ fn a_row_that_fails_to_find_its_jump_host_leaves_no_new_folder() {
     let report = job.run(&mut workspace, &[]).unwrap();
     assert_eq!(report.created_folders, ["Empty/Other", "Empty/Other/Dir"]);
     assert!(!root.join("Empty/Brand").exists());
+}
+
+// --- The review of #204: profile names and jump hosts that fail -----------
+
+fn choice(username: &str, name: &str) -> ProfileChoice {
+    ProfileChoice {
+        username: username.into(),
+        name: name.into(),
+    }
+}
+
+fn users_import(users: &[&str]) -> CsvImport {
+    let mut csv = String::from("name,address,user\n");
+    for (index, user) in users.iter().enumerate() {
+        csv.push_str(&format!("h{index},192.0.2.{},{user}\n", index + 1));
+    }
+    import(
+        &csv,
+        vec![
+            field(HostField::Name),
+            field(HostField::Address),
+            ColumnTarget::Username,
+        ],
+        "Empty",
+    )
+}
+
+fn outcome_kinds(preview: &enodix_core::import::csv::ImportPreview) -> Vec<&'static str> {
+    preview
+        .rows
+        .iter()
+        .map(|row| match row.outcome {
+            PreviewOutcome::Create { .. } => "create",
+            PreviewOutcome::Fail { .. } => "fail",
+            _ => "other",
+        })
+        .collect()
+}
+
+#[test]
+fn suggested_profile_names_are_one_name_ignoring_case_so_no_two_usernames_share_one() {
+    let (_temp, _root, workspace) = workspace();
+    let job = users_import(&["admin", "Admin", "ADMIN", "ops"]);
+    let preview = job.preview(&workspace).unwrap();
+    let suggested: Vec<&str> = preview
+        .proposed_profiles
+        .iter()
+        .map(|p| p.suggested_name.as_str())
+        .collect();
+    assert_eq!(suggested, ["admin", "Admin-2", "ADMIN-3", "ops"]);
+    assert!(preview
+        .proposed_profiles
+        .iter()
+        .all(|p| p.problem.is_none()));
+}
+
+#[test]
+fn two_usernames_cannot_choose_the_same_profile_and_their_rows_fail_saying_so() {
+    let (_temp, root, mut workspace) = workspace();
+    let mut job = users_import(&["admin", "netops", "ops"]);
+    // The same name, and the same ignoring case.
+    job.profiles = vec![
+        choice("admin", "shared"),
+        choice("netops", "SHARED"),
+        choice("ops", "ops"),
+    ];
+    let preview = job.preview(&workspace).unwrap();
+    let problems: Vec<(&str, bool)> = preview
+        .proposed_profiles
+        .iter()
+        .map(|p| (p.username.as_str(), p.problem.is_some()))
+        .collect();
+    assert_eq!(
+        problems,
+        [("admin", true), ("netops", true), ("ops", false)]
+    );
+    assert!(preview.proposed_profiles[0]
+        .problem
+        .as_deref()
+        .unwrap()
+        .contains("also chosen for user netops"));
+    assert_eq!(outcome_kinds(&preview), ["fail", "fail", "create"]);
+
+    let report = job.run(&mut workspace, &[]).unwrap();
+    assert_eq!(created(&report), ["Empty/h2.yaml"]);
+    assert_eq!(report.failed.len(), 2);
+    assert_eq!(
+        report
+            .profiles
+            .iter()
+            .map(|p| (p.name.as_str(), p.username.as_str()))
+            .collect::<Vec<_>>(),
+        [("ops", "ops")]
+    );
+    assert!(!root.join("Empty/h0.yaml").exists());
+
+    // Resolved: each has its own.
+    job.profiles = vec![choice("admin", "shared"), choice("netops", "shared-2")];
+    let preview = job.preview(&workspace).unwrap();
+    assert!(preview
+        .proposed_profiles
+        .iter()
+        .all(|p| p.problem.is_none()));
+}
+
+#[test]
+fn a_chosen_name_may_be_an_existing_profile_only_for_its_own_username() {
+    let (_temp, _root, mut workspace) = workspace();
+    let mut job = users_import(&["admin", "root"]);
+    job.existing_profiles = vec![
+        ExistingProfile {
+            name: "Admin".into(),
+            username: "admin".into(),
+        },
+        ExistingProfile {
+            name: "ROOT".into(),
+            username: "someone".into(),
+        },
+    ];
+    // Suggestions keep clear of profiles that log in as another user.
+    let preview = job.preview(&workspace).unwrap();
+    let suggested: Vec<&str> = preview
+        .proposed_profiles
+        .iter()
+        .map(|p| p.suggested_name.as_str())
+        .collect();
+    assert_eq!(suggested, ["admin", "root-2"]);
+
+    job.profiles = vec![choice("admin", "admin"), choice("root", "root")];
+    let preview = job.preview(&workspace).unwrap();
+    // admin: an existing profile of admin, nothing to set up. root: taken.
+    assert!(preview.proposed_profiles[0].exists);
+    assert!(preview.proposed_profiles[0].problem.is_none());
+    assert!(!preview.proposed_profiles[1].exists);
+    assert_eq!(
+        preview.proposed_profiles[1].problem.as_deref(),
+        Some("a profile called ROOT already exists for user someone: choose another name, or none")
+    );
+    let report = job.run(&mut workspace, &[]).unwrap();
+    assert_eq!(created(&report), ["Empty/h0.yaml"]);
+    assert_eq!(report.failed.len(), 1);
+    // The existing profile is used, and it is not asked to be set up.
+    assert!(report.profiles.is_empty(), "{:?}", report.profiles);
+}
+
+#[test]
+fn a_row_whose_jump_host_is_a_row_that_fails_fails_too() {
+    let (_temp, root, mut workspace) = workspace();
+    let job = import(
+        "name,address,jump host\n\
+         tochained,10.0.0.9,lost\n\
+         lost,10.0.0.10,nowhere\n\
+         deeper,10.0.0.11,tochained\n\
+         fine,10.0.0.12,sw1\n",
+        vec![
+            field(HostField::Name),
+            field(HostField::Address),
+            setting(ImportSetting::JumpHost),
+        ],
+        "Empty",
+    );
+    let preview = job.preview(&workspace).unwrap();
+    assert_eq!(outcome_kinds(&preview), ["fail", "fail", "fail", "create"]);
+    let report = job.run(&mut workspace, &[]).unwrap();
+    assert_eq!(created(&report), ["Empty/fine.yaml"]);
+    let failed = entries(&report.failed);
+    assert_eq!(failed.len(), 3);
+    assert!(failed[0]
+        .2
+        .as_deref()
+        .unwrap()
+        .contains("a host of the file that is not imported"));
+    assert!(!root.join("Empty/tochained.yaml").exists());
+    assert!(!root.join("Empty/deeper.yaml").exists());
+}
+
+#[test]
+fn jump_hosts_that_loop_among_the_rows_fail_those_rows() {
+    let (_temp, root, mut workspace) = workspace();
+    let job = import(
+        "name,address,jump host\n\
+         a,10.0.0.1,b\n\
+         b,10.0.0.2,c\n\
+         c,10.0.0.3,a\n\
+         d,10.0.0.4,a\n\
+         e,10.0.0.5,sw1\n",
+        vec![
+            field(HostField::Name),
+            field(HostField::Address),
+            setting(ImportSetting::JumpHost),
+        ],
+        "Empty",
+    );
+    let report = job.run(&mut workspace, &[]).unwrap();
+    // The three in the loop, and d, which goes through them.
+    assert_eq!(created(&report), ["Empty/e.yaml"]);
+    let failed = entries(&report.failed);
+    assert_eq!(failed.len(), 4);
+    assert!(failed[0]
+        .2
+        .as_deref()
+        .unwrap()
+        .starts_with("the jump hosts form a loop: a → b → c → a"));
+    assert!(!root.join("Empty/d.yaml").exists());
+}
+
+#[test]
+fn a_credential_profile_header_is_a_profile_not_a_secret() {
+    let headers: Vec<String> = ["Credential profile", "Credentials"]
+        .map(String::from)
+        .into();
+    assert_eq!(
+        suggest_mapping(&headers),
+        [
+            setting(ImportSetting::CredentialProfile),
+            ColumnTarget::Ignore
+        ]
+    );
+}
+
+#[test]
+fn a_file_with_a_username_and_a_credential_profile_header_suggests_the_first_only() {
+    let headers: Vec<String> = ["Username", "Credential profile"].map(String::from).into();
+    assert_eq!(
+        suggest_mapping(&headers),
+        [ColumnTarget::Username, custom("Credential profile")]
+    );
+    let headers: Vec<String> = ["Credential profile", "Username"].map(String::from).into();
+    assert_eq!(
+        suggest_mapping(&headers),
+        [
+            setting(ImportSetting::CredentialProfile),
+            custom("Username")
+        ]
+    );
+}
+
+#[test]
+fn the_error_for_a_username_and_a_profile_column_reads_as_one_line() {
+    let (_temp, _root, workspace) = workspace();
+    let job = import(
+        "a,b,c\n1,2,3\n",
+        vec![
+            field(HostField::Address),
+            ColumnTarget::Username,
+            setting(ImportSetting::CredentialProfile),
+        ],
+        "",
+    );
+    assert_eq!(
+        job.preview(&workspace).unwrap_err().to_string(),
+        "a column is mapped to the username and another to the credential profile: choose \
+         one, as the username column proposes the profiles"
+    );
+}
+
+#[test]
+fn a_bracketed_ipv6_address_with_a_port_is_split_when_asked() {
+    let (_temp, root, mut workspace) = workspace();
+    let mut job = import(
+        "name,address\nv6,[2001:db8::1]:830\nplain,2001:db8::2\n",
+        vec![field(HostField::Name), field(HostField::Address)],
+        "Empty",
+    );
+    job.split_port = true;
+    let report = job.run(&mut workspace, &[]).unwrap();
+    assert_eq!(created(&report), ["Empty/v6.yaml", "Empty/plain.yaml"]);
+    assert_eq!(
+        read(&root, "Empty/v6.yaml"),
+        "address: 2001:db8::1\nport: 830\n"
+    );
+    assert_eq!(read(&root, "Empty/plain.yaml"), "address: 2001:db8::2\n");
 }

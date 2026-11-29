@@ -20,13 +20,9 @@ pub(crate) struct ImportedValues {
     pub address: Option<String>,
     /// Built-in text fields by file key (`vendor`, `rack_unit`, ...).
     pub text: Vec<(&'static str, String)>,
-    /// The port setting; `None` leaves it as it is.
-    pub port: Option<u16>,
-    /// The jump host setting (a host id); `None` leaves it as it is.
-    pub jump_host: Option<String>,
-    /// Other settings an entry gives (protocol, credential profile,
-    /// environment, legacy crypto, terminal type, logging, serial line);
-    /// only what is set is applied.
+    /// The settings an entry gives (port, jump host, protocol, credential
+    /// profile, environment, legacy crypto, terminal type, logging, serial
+    /// line); only what is set is applied.
     pub settings: Settings,
     pub tags: Option<Vec<String>>,
     /// Custom fields by key; blank values remove the field.
@@ -374,12 +370,6 @@ fn apply(host: &mut Host, values: &ImportedValues) {
             *field = Some(value.clone());
         }
     }
-    if let Some(port) = values.port {
-        host.settings.port = Some(port);
-    }
-    if let Some(jump_host) = &values.jump_host {
-        host.settings.jump_host = Some(jump_host.clone());
-    }
     overlay(&mut host.settings, &values.settings);
     if let Some(tags) = &values.tags {
         host.tags = tags.clone();
@@ -405,6 +395,8 @@ pub(crate) fn overlay(into: &mut Settings, from: &Settings) {
         }
     }
     set(&mut into.protocol, &from.protocol);
+    set(&mut into.port, &from.port);
+    set(&mut into.jump_host, &from.jump_host);
     set(&mut into.credential_profile, &from.credential_profile);
     set(&mut into.legacy_crypto, &from.legacy_crypto);
     set(&mut into.logging, &from.logging);

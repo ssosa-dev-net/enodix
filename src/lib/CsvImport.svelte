@@ -223,9 +223,9 @@
     const set = host.settings;
     const settings: [string, unknown][] = [
       ["Protocol", set.protocol],
-      ["Port", host.port],
+      ["Port", set.port],
       ["Credential profile", set.credential_profile],
-      ["Jump host", host.jumpHost],
+      ["Jump host", set.jump_host],
       ["Environment", set.environment],
       ["Legacy crypto", set.legacy_crypto],
       ["Terminal type", set.terminal_type],
@@ -415,6 +415,7 @@
             <label
               class="row"
               data-proposed-profile={proposed.username}
+              data-problem={proposed.problem ? "" : undefined}
               title="{proposed.rows} {proposed.rows === 1 ? 'row' : 'rows'}"
             >
               <span class="user">{proposed.username}</span>
@@ -431,6 +432,15 @@
                 {proposed.rows === 1 ? "row" : "rows"}
               </span>
             </label>
+            {#if proposed.problem}
+              <p class="note warning" data-proposed-problem={proposed.username}>
+                {proposed.problem}
+              </p>
+            {:else if proposed.exists}
+              <p class="note" data-proposed-exists={proposed.username}>
+                An existing profile: the hosts use it as it is.
+              </p>
+            {/if}
           {/each}
         </div>
       {/if}
@@ -540,7 +550,7 @@
               stored none.
             </p>
             <ul>
-              {#each report.profiles as profile (profile.name)}
+              {#each report.profiles as profile (profile.name + " / " + profile.username)}
                 <li data-report-profile={profile.name}>
                   {profile.name} — user {profile.username}, {profile.hosts}
                   {profile.hosts === 1 ? "host" : "hosts"}

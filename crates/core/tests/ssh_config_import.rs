@@ -159,7 +159,7 @@ Host * !bastion
             .iter()
             .find(|host| host.name == name)
             .and_then(|host| host.host.as_ref())
-            .and_then(|host| host.jump_host.clone())
+            .and_then(|host| host.settings.jump_host.clone())
     };
     assert_eq!(jump("bastion"), None);
     assert_eq!(jump("core-r1").as_deref(), Some("Core/bastion.yaml"));
@@ -394,7 +394,10 @@ Host r3
     let preview = import(config, "Empty").preview(&ws).unwrap();
     for name in ["r1", "r2", "r3"] {
         let host = preview.hosts.iter().find(|host| host.name == name).unwrap();
-        let jump = host.host.as_ref().and_then(|host| host.jump_host.clone());
+        let jump = host
+            .host
+            .as_ref()
+            .and_then(|host| host.settings.jump_host.clone());
         assert_eq!(jump.as_deref(), Some("Empty/bastion.yaml"), "{name}");
     }
     let reason = |what: &str| {

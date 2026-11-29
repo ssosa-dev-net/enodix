@@ -748,6 +748,12 @@ export interface ProposedProfile {
   suggestedName: string;
   /** How many rows give this username. */
   rows: number;
+  /** The chosen name is a profile that exists with this username: nothing
+   * is left to set up. */
+  exists: boolean;
+  /** Why the chosen name cannot be used; the rows of this username fail
+   * until another is chosen. */
+  problem: string | null;
 }
 
 /** A credential profile an import named on hosts, still to set up. */
@@ -789,11 +795,8 @@ export interface ImportedHost {
   address: string;
   folder: string;
   fields: { field: HostField; value: string }[];
-  /** The port setting, if the import gives one. */
-  port: number | null;
-  /** The jump host setting (a host id), if the import gives one. */
-  jumpHost: string | null;
-  /** The other settings the import gives (null or empty: none). */
+  /** The settings the import gives (port, jump host as a host id, ...);
+   * null or empty: none. */
   settings: Settings;
   tags: string[];
   custom: CustomField[];
