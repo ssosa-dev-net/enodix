@@ -123,26 +123,13 @@ async function openPreferences(evaluate) {
     if (shown && !document.querySelector("[data-view=preferences]"))
       window.smokeBeforePreferences = shown.dataset.tab;
   })()`);
-  const onScreen = () =>
+  await mouseClick(evaluate, `[data-open-preferences]`);
+  await until("the Preferences tab", () =>
     evaluate(`(() => {
       const view = document.querySelector(${JSON.stringify(PREFERENCES)});
       return !!view && !view.closest("[hidden]");
-    })()`);
-  await mouseClick(evaluate, `[data-open-preferences]`);
-  // The first click after the app starts again has failed to open it on a
-  // CI runner (#73, no picture then to say why): a user would click again,
-  // so once, and the run says it did.
-  const opened = await until("the Preferences tab", onScreen, 8000).then(
-    () => true,
-    () => false,
+    })()`),
   );
-  if (!opened) {
-    console.log(
-      "note - the first click on Preferences did nothing; clicking again",
-    );
-    await mouseClick(evaluate, `[data-open-preferences]`);
-    await until("the Preferences tab", onScreen);
-  }
 }
 
 /** Closes the Preferences tab and shows again the session shown before
@@ -17759,8 +17746,18 @@ try {
   // Before the app is killed below: a picture of every window (#73).
   const pictures = process.env.SMOKE_SCREENSHOTS;
   if (pictures) {
-    await captureFailure(join(pictures, "failure")).catch((captureError) =>
+    // Bounded: a window that does not answer must not hold the run.
+    await Promise.race([
+      captureFailure(join(pictures, "failure")),
+      sleep(90_000).then(() => {
+        throw new Error("no answer within 90 s");
+      }),
+    ]).catch((captureError) =>
       console.error(`no pictures of the failure: ${captureError.message}`),
+    );
+  } else {
+    console.error(
+      "no pictures of the failure: set SMOKE_SCREENSHOTS to a folder to get a picture of every window and what each showed (failure/failed.txt)",
     );
   }
 } finally {
