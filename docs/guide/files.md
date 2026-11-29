@@ -64,6 +64,32 @@ between: IOS-XE closes the connection after each transfer anyway, and an
 idle connection would take one of the device's few lines. The tab says
 that no connection is held.
 
+SCP puts the path on a command line (`scp -t <path>`), which a device may
+hand to a shell (Linux, FRR, the shells of EOS and Junos) or read itself
+(IOS). The app cannot tell which, so it sends the path in a form that
+cannot be read as a command on either:
+
+- A path made only of letters, digits and `. _ : / -` goes as it is:
+  `flash:image.bin`, `bootflash:/images/x.bin`, `/var/tmp/x`.
+- Any other path goes in single quotes, as a shell needs it: a name with a
+  space, parentheses, a `'`, `$`, `;`, `#`, `~` or a letter outside ASCII.
+  A shell reads it as the one name, and so does IOS-XE (tried on a CSR
+  1000v: `flash:my file.bin` went and came back). A device that does not
+  read quotes refuses such a path in its own words, which the transfer
+  shows: rename the file, or use SFTP, there. `~` is not expanded: a path
+  without a leading `/` is from the login's folder already.
+- A path no quoting makes safe on every device is refused before the app
+  connects, and the message names the character: a line break or any
+  other control character, an invisible character, `" & | < > ^ %` (which
+  a Windows SSH server's `cmd.exe` reads even inside quotes), the
+  typographic quotes `‘ ’ “ ”`, a path starting with `-` (`scp` would read
+  it as an option: write `./-name`), and a path over 4096 bytes.
+
+This holds wherever the path comes from: typed in the form, a platform's
+file folder, a file job's destination and the host fields it is filled
+from, or a file's name on your disk. Over SFTP none of this applies: a
+path there is data, not a command, and every name works.
+
 So each file is a new login. A stored profile makes that invisible, and a
 login typed when the tab opened is kept while the tab is open and used for
 each file. What the device itself asks at each login is asked over the
@@ -190,6 +216,13 @@ Which device platforms and versions this was tried on is in the
 
 - **SCP-only devices have no listing**, no rename and no delete. The app
   runs no `dir` or other command on a device to make up for it.
+- **Over SCP some names cannot be used** (see "A device with SCP only"): a
+  name with a control character, `" & | < > ^ %`, a typographic quote, or
+  a leading `-` is refused before connecting, on every device. A name with
+  a space or another character outside `A-Z a-z 0-9 . _ : / -` goes
+  quoted, which a device that does not read quotes refuses (IOS-XE reads
+  them; NX-OS and the others reached over SCP were not tried). Rename the
+  file, or use SFTP.
 - **Over SCP an existing file is replaced without a question**, since the
   device cannot be asked. For the same reason the file job fails such a
   host unless Overwrite is ticked.

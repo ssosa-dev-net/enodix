@@ -43,7 +43,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
 
 use super::sftp::file_error;
-use super::{FileConnection, FileError, Files, Lost, Protocol, Scp, ScpError, Sftp};
+use super::{scp_path, FileConnection, FileError, Files, Lost, Protocol, Scp, ScpError, Sftp};
 
 /// How much of a file is read (or written) at a time, locally.
 const BUFFER_SIZE: usize = 256 * 1024;
@@ -1100,6 +1100,10 @@ async fn scp_upload(
         error,
         partial: Partial::Nothing,
     };
+    // Before the file is opened or a connection made (#91).
+    if let Err(unsafe_path) = scp_path(remote) {
+        return failed(TransferError::Scp(ScpError::Path(unsafe_path)));
+    }
     let file = match tokio::fs::File::open(local).await {
         Ok(file) => file,
         Err(error) => return failed(local_error("open", local, error)),
@@ -1153,6 +1157,13 @@ async fn scp_download(
     progress: &Progress<'_>,
     cancel: watch::Receiver<bool>,
 ) -> Outcome {
+    // Before a connection is made (#91).
+    if let Err(unsafe_path) = scp_path(remote) {
+        return Outcome::Failed {
+            error: TransferError::Scp(ScpError::Path(unsafe_path)),
+            partial: Partial::Nothing,
+        };
+    }
     let connection = match scp_connection(connect, progress, cancel.clone()).await {
         None => {
             return Outcome::Cancelled {

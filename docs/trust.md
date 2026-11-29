@@ -532,7 +532,14 @@ check imports nothing before it has taken that folder off Python's path.
   workspace, and covers that workspace, host, address and port only). Its scripts are code that runs as you, and its
   platform definitions say what is sent at login (paging off, privileged
   mode, the show command of back up on login; each must be one line, and a
-  definition whose command holds a line break is refused). Its hosts'
+  definition whose command holds a line break is refused). Its platforms'
+  file folders, and the host fields a file job's destination is filled
+  from, become paths on SCP's command line for a device without SFTP: a
+  path is sent bare only when it is made of `A-Z a-z 0-9 . _ : / -`, any
+  other is quoted for a shell, and one no quoting makes safe (a line
+  break, `&`, `|`, a leading `-` and the others in
+  [Files on a device](guide/files.md#a-device-with-scp-only)) is refused
+  before connecting, so a path cannot run a command on the device. Its hosts'
   addresses decide where your logins go. Its serial ports are only ever
   port names (`COM3`, `\\.\COM3`, or a terminal device under `/dev/tty*`,
   `/dev/cu*`, `/dev/pts/` or `/dev/serial/`): a network path or any other

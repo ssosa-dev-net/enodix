@@ -16,9 +16,20 @@
 //! - a fetch's header is not compared with the path asked for: IOS names
 //!   the file without its folder (`ten.bin` for `bootflash:ten.bin`).
 //!
-//! Paths are the device's own (`flash:name`, `/var/tmp/name`) and passed on
-//! as given.
+//! Paths are the device's own (`flash:name`, `/var/tmp/name`). They go on a
+//! command line, which the far end may hand to a shell (Linux, FRR, a
+//! bastion, the shells of EOS and Junos) or to its own parser (IOS), and
+//! the app cannot tell which (#91). [`scp_path`] decides how a path goes:
+//! bare when every character is one of `A-Z a-z 0-9 . _ : / -`, so that it
+//! means the same to a shell and to a device; otherwise quoted for a POSIX
+//! shell; refused when no quoting is safe everywhere (control and invisible
+//! characters, the characters `cmd.exe` and PowerShell read inside single
+//! quotes, a leading `-`, an empty or over-long path). The check comes
+//! before any connection for SCP is made, and wherever the path came from:
+//! typed, a platform's file folder, a job's filled destination, a local
+//! file's name.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::time::Duration;
 
@@ -92,6 +103,125 @@ pub enum ScpError {
     /// The connection carries a channel already.
     #[error("the connection already carries a channel; close it first")]
     Busy,
+    /// The path cannot go on SCP's command line ([`scp_path`]); nothing
+    /// was sent and no connection made for it.
+    #[error("{0}")]
+    Path(UnsafePath),
+}
+
+/// The longest path SCP takes, in bytes (a POSIX `PATH_MAX`).
+pub const SCP_PATH_MAX: usize = 4096;
+
+/// Why a path cannot go on SCP's command line ([`scp_path`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UnsafePath {
+    #[error("SCP needs a path")]
+    Empty,
+    /// It starts with `-`, which `scp` on the device would read as one of
+    /// its options, quoted or not.
+    #[error(
+        "SCP cannot take a path that starts with \"-\": scp would read it as an option (write ./ in front of it)"
+    )]
+    Option,
+    #[error("SCP cannot take a path of {bytes} bytes: at most {SCP_PATH_MAX}")]
+    TooLong { bytes: usize },
+    /// The `position`th character (from 1) is `character`, which no quoting
+    /// keeps from a shell on every kind of device.
+    #[error(
+        "SCP cannot take this path: character {position} is {}, which a shell on the device could read as part of a command",
+        described(*.character)
+    )]
+    Character { character: char, position: usize },
+}
+
+/// `character` as the refusal names it: what it is, and its code point.
+fn described(character: char) -> String {
+    let what = match character {
+        '\n' => "a line break".to_owned(),
+        '\r' => "a carriage return".to_owned(),
+        '\0' => "a NUL byte".to_owned(),
+        '\t' => "a tab".to_owned(),
+        c if c.is_control() => "a control character".to_owned(),
+        c if invisible(c) => "an invisible character".to_owned(),
+        c => format!("\"{c}\""),
+    };
+    format!("{what} (U+{:04X})", character as u32)
+}
+
+/// Characters a path is sent with as it is: they mean the same to a POSIX
+/// shell, `cmd.exe`, PowerShell and a device's own parser.
+fn bare(character: char) -> bool {
+    character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | ':' | '/' | '-')
+}
+
+/// Formatting characters that show nothing (or turn text around): a path
+/// holding them is not the path the user reads.
+fn invisible(character: char) -> bool {
+    matches!(
+        character,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
+
+/// Characters no quoting makes safe on every far end: control characters
+/// (a line break ends the command), invisible ones, what `cmd.exe` reads
+/// even inside single quotes (`" & | < > ^ %`: a Windows SSH server's
+/// default shell), and the typographic quotes PowerShell takes for quotes
+/// (U+2018 to U+201E), which would close a single-quoted string.
+fn never_safe(character: char) -> bool {
+    character.is_control()
+        || invisible(character)
+        || matches!(character, '"' | '&' | '|' | '<' | '>' | '^' | '%')
+        || matches!(character, '\u{2018}'..='\u{201E}')
+}
+
+/// How `path` goes on SCP's command line: as it is when every character is
+/// one of `A-Z a-z 0-9 . _ : / -` (`flash:image.bin`, `bootflash:/x`,
+/// `/var/tmp/x`); otherwise in single quotes for a POSIX shell, an embedded
+/// `'` written `'\''` (a device that does not read quotes then refuses the
+/// path in its own words, which the transfer shows). Refused, never
+/// changed: an empty path, one over [`SCP_PATH_MAX`] bytes, one starting
+/// with `-`, and one holding a character no quoting makes safe on every far
+/// end (see [`UnsafePath::Character`]): control characters, line breaks,
+/// invisible characters, `" & | < > ^ %` and typographic quotes.
+///
+/// SFTP takes paths as data, not as a command line: none of this applies
+/// to it.
+pub fn scp_path(path: &str) -> Result<Cow<'_, str>, UnsafePath> {
+    if path.is_empty() {
+        return Err(UnsafePath::Empty);
+    }
+    if path.len() > SCP_PATH_MAX {
+        return Err(UnsafePath::TooLong { bytes: path.len() });
+    }
+    if let Some((index, character)) = path.chars().enumerate().find(|&(_, c)| never_safe(c)) {
+        return Err(UnsafePath::Character {
+            character,
+            position: index + 1,
+        });
+    }
+    if path.starts_with('-') {
+        return Err(UnsafePath::Option);
+    }
+    if path.chars().all(bare) {
+        return Ok(Cow::Borrowed(path));
+    }
+    Ok(Cow::Owned(format!("'{}'", path.replace('\'', r"'\''"))))
+}
+
+/// The command line that sends (`scp -t`) or fetches (`scp -f`) `path`.
+fn scp_command(sending: bool, path: &str) -> Result<String, ScpError> {
+    let flag = if sending { "-t" } else { "-f" };
+    let path = scp_path(path).map_err(ScpError::Path)?;
+    Ok(format!("scp {flag} {path}"))
 }
 
 impl ScpError {
@@ -291,8 +421,9 @@ impl FileConnection {
         mut source: impl AsyncRead + Unpin,
         cancelled: impl Future<Output = ()>,
     ) -> Result<(), ScpError> {
+        let command = scp_command(true, path)?;
         let _channel = self.channel_permit().ok_or(ScpError::Busy)?;
-        let (mut answers, write) = self.scp_channel(&format!("scp -t {path}")).await?;
+        let (mut answers, write) = self.scp_channel(&command).await?;
         let timeout = answers.timeout;
         let write = &write;
         let send = |bytes: Vec<u8>| put(write, timeout, bytes);
@@ -358,8 +489,9 @@ impl FileConnection {
         mut destination: impl AsyncWrite + Unpin,
         announced: impl FnOnce(u64),
     ) -> Result<u64, ScpError> {
+        let command = scp_command(false, path)?;
         let _channel = self.channel_permit().ok_or(ScpError::Busy)?;
-        let (mut answers, write) = self.scp_channel(&format!("scp -f {path}")).await?;
+        let (mut answers, write) = self.scp_channel(&command).await?;
         let timeout = answers.timeout;
         let send = |bytes: Vec<u8>| put(&write, timeout, bytes);
         if send(vec![0]).await.is_err() {
@@ -523,7 +655,8 @@ impl Scp {
     }
 
     /// [`FileConnection::scp_send`] on a connection of its own, opened
-    /// unattended and closed afterwards.
+    /// unattended and closed afterwards. A path [`scp_path`] refuses is
+    /// refused before connecting.
     pub async fn send(
         &self,
         path: &str,
@@ -531,6 +664,7 @@ impl Scp {
         source: impl AsyncRead + Unpin,
         cancelled: impl Future<Output = ()>,
     ) -> Result<(), ScpError> {
+        scp_path(path).map_err(ScpError::Path)?;
         let connection = self.connect_unattended().await.map_err(ScpError::Connect)?;
         let sent = connection.scp_send(path, size, source, cancelled).await;
         connection.close().await;
@@ -538,12 +672,14 @@ impl Scp {
     }
 
     /// [`FileConnection::scp_fetch`] on a connection of its own, opened
-    /// unattended and closed afterwards.
+    /// unattended and closed afterwards. A path [`scp_path`] refuses is
+    /// refused before connecting.
     pub async fn fetch(
         &self,
         path: &str,
         destination: impl AsyncWrite + Unpin,
     ) -> Result<u64, ScpError> {
+        scp_path(path).map_err(ScpError::Path)?;
         let connection = self.connect_unattended().await.map_err(ScpError::Connect)?;
         let fetched = connection.scp_fetch(path, destination).await;
         connection.close().await;

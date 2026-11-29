@@ -214,12 +214,58 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
     channel that closes without an answer gives what was left unread, then
     stderr, then `(exit status N)` (`sh: scp: not found (exit status
     127)`), or `ConnectionLost` when the connection itself ended. An exec
-    `Failure` is "it would not run scp". Paths are passed on as given
-    (`flash:x`, `/var/tmp/x`). Each wait (a message, a write taking window)
+    `Failure` is "it would not run scp". Each wait (a message, a write taking window)
     is bounded by the stall limit, three connect timeouts:
     `ScpError::TimedOut`. Also `Busy` (the one channel is taken),
     `Connection(reason)` (the channel did not open), `Local(reason)` (the
     local file), `Connect(ConnectError)` (from `Scp`'s own connection).
+  - The path on the command line (#91): `scp -t` and `scp -f` are the
+    only command lines the app sends for files (no `mkdir`, `ls`, `rm`,
+    checksum or space command; listing, rename, delete and make folder are
+    SFTP, or `TransferOnly` over SCP). Both are built by `scp_command`
+    from `pub fn scp_path(path) -> Result<Cow<str>, UnsafePath>` (public
+    with `UnsafePath` and `SCP_PATH_MAX` = 4096): bare when every
+    character is `A-Z a-z 0-9 . _ : / -` (whatever the prefix: `flash:`,
+    `bootflash:`, `disk0:`, `nvram:`, a leading `/`); otherwise in single
+    quotes, `'` as `'\''`; refused (`UnsafePath::Empty`, `Option` for a
+    leading `-`, `TooLong { bytes }`, `Character { character, position }`
+    from 1) for control characters (`char::is_control`, C1 and DEL
+    included), the invisible ones (`invisible`: soft hyphen, zero-width,
+    bidi controls, U+2028/2029, BOM...), `" & | < > ^ %` (read by
+    `cmd.exe` inside single quotes) and U+2018..=U+201E (PowerShell's
+    typographic quotes). Never fixed up. `ScpError::Path(UnsafePath)`
+    carries the refusal; its text names the character and its code point.
+    The check runs before any SCP connection, at three layers, so no
+    caller can skip it: `scp_send` / `scp_fetch_announcing` (before the
+    channel), `Scp::send` / `Scp::fetch` (before connecting) and the
+    engine's `scp_upload` / `scp_download` (before `Connect::connect`,
+    as `TransferError::Scp(ScpError::Path)`, `Partial::Nothing`). Every
+    source therefore gets the same rule: the Files tab's form, a folder
+    upload's local names, a platform's `file_folder`, a file job's filled
+    destination (host and custom fields), a definition approved under #89
+    (approval does not make a path safe). SFTP is untouched: its paths are
+    protocol fields, every name works, and a fall back from SFTP to SCP
+    meets the same check. The device's header name on a fetch is ignored
+    (the local path is the caller's), so a name the device reports goes
+    nowhere. Tests: `tests/scp_paths.rs` (the exact exec bytes, each
+    payload read back by a shell, refusals before any exec or login, the
+    engine, device-reported names, SFTP unrestricted) and two in
+    `tests/file_jobs.rs` (a filled destination quoted; a `file_folder`, a
+    field with a line break and a leading `-` refused with no exec).
+    Support: the test server records every exec request's bytes
+    (`exec_commands()`), reads the SCP command as `sh -c` would
+    (`support::scp::shell_words`: an unquoted operator, expansion, glob,
+    comment or tilde is not SCP and is refused), and
+    `scp_header_name(name)` makes a fetch's header name the file as a
+    device likes. The lab's SCP round also sends `enodix lab check.bin`
+    (quoted) and reports whether the device took it or refused it in its
+    words. On the lab (2026-11-29) csr1 (IOS-XE) took
+    `flash:enodix lab check.bin` and gave it back. Known limits: a device
+    that reads no quotes refuses any name outside the bare set (over SCP
+    only IOS-XE and the test server were tried); `~` is not expanded once
+    quoted; a Windows
+    server running PowerShell or `cmd.exe` is defended by the refused set,
+    not tried.
   - Hints, apart from the device's words: `ScpError::hint()` is
     `Some` only for a refusal containing `Administratively disabled`
     ("turn it on with ip scp server enable"); `Scp::hint()` only when the

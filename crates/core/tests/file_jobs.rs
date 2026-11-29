@@ -593,6 +593,139 @@ async fn a_device_that_offers_only_scp_fails_without_overwrite_and_is_sent_to_wi
     );
 }
 
+/// A device that offers only SCP, serving a new temporary folder.
+async fn scp_only() -> (TestSshServer, TempDir) {
+    let server = TestSshServer::start().await;
+    let remote = TempDir::new().unwrap();
+    server.serve_scp(remote.path());
+    (server, remote)
+}
+
+#[tokio::test]
+async fn a_destination_filled_with_shell_characters_reaches_an_scp_device_as_one_quoted_path() {
+    let temp = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    let file = local_file(&local, "image.bin", b"data");
+    let (server, remote) = scp_only().await;
+    fs::create_dir(remote.path().join("; id #")).unwrap();
+    // A shared workspace sets the field the destination is filled from
+    // (#91).
+    let workspace = workspace(
+        &temp,
+        &[(
+            "r1.yaml",
+            host(&server, "bare", "custom:\n  region: '; id #'\n"),
+        )],
+    );
+    let store = store(&workspace);
+    let ran = run(
+        &support::manager(),
+        plan(
+            &workspace,
+            &store,
+            &folder(""),
+            &send(&file, "/{{region}}", true),
+        ),
+    )
+    .await;
+    assert_eq!(state(&ran.report, "r1.yaml"), HostState::Done);
+    assert_eq!(
+        server.exec_commands(),
+        [b"scp -t '/; id #/image.bin'".to_vec()]
+    );
+    assert_eq!(
+        fs::read(remote.path().join("; id #").join("image.bin")).unwrap(),
+        b"data"
+    );
+}
+
+#[tokio::test]
+async fn a_file_folder_or_destination_scp_cannot_take_fails_its_host_and_sends_nothing() {
+    let temp = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    let file = local_file(&local, "image.bin", b"data");
+    let (folder_server, _) = scp_only().await;
+    let (field_server, _) = scp_only().await;
+    let (option_server, _) = scp_only().await;
+    let workspace = workspace(
+        &temp,
+        &[
+            (
+                "_platforms.yaml",
+                format!("{PLATFORMS}shared:\n  prompt: '#'\n  file_folder: 'flash:x & reboot &'\n"),
+            ),
+            ("folder.yaml", host(&folder_server, "shared", "")),
+            (
+                "field.yaml",
+                host(&field_server, "bare", "custom:\n  region: \"a\\nreboot\"\n"),
+            ),
+            (
+                "option.yaml",
+                host(
+                    &option_server,
+                    "bare",
+                    "custom:\n  region: '-oProxyCommand=id'\n",
+                ),
+            ),
+        ],
+    );
+    let store = store(&workspace);
+    let manager = support::manager();
+    let by_folder = run(
+        &manager,
+        plan(
+            &workspace,
+            &store,
+            &JobTarget::Hosts {
+                ids: vec![HostId::new("folder.yaml")],
+            },
+            &send(&file, "", true),
+        ),
+    )
+    .await;
+    assert_eq!(
+        failure(&by_folder.report, "folder.yaml"),
+        "SCP cannot take this path: character 9 is \"&\" (U+0026), which a shell on the device could read as part of a command"
+    );
+    let by_field = run(
+        &manager,
+        plan(
+            &workspace,
+            &store,
+            &JobTarget::Hosts {
+                ids: vec![HostId::new("field.yaml")],
+            },
+            &send(&file, "{{region}}", true),
+        ),
+    )
+    .await;
+    assert_eq!(
+        failure(&by_field.report, "field.yaml"),
+        "SCP cannot take this path: character 2 is a line break (U+000A), which a shell on the device could read as part of a command"
+    );
+    let by_option = run(
+        &manager,
+        plan(
+            &workspace,
+            &store,
+            &JobTarget::Hosts {
+                ids: vec![HostId::new("option.yaml")],
+            },
+            &send(&file, "{{region}}", true),
+        ),
+    )
+    .await;
+    assert!(
+        failure(&by_option.report, "option.yaml")
+            .starts_with("SCP cannot take a path that starts with \"-\""),
+        "{:?}",
+        by_option.report
+    );
+    for server in [&folder_server, &field_server, &option_server] {
+        assert_eq!(server.exec_commands(), Vec::<Vec<u8>>::new());
+    }
+}
+
 #[tokio::test]
 async fn an_untrusted_key_and_a_login_question_fail_their_hosts_and_the_others_finish() {
     let temp = TempDir::new().unwrap();

@@ -29,7 +29,7 @@ pub use browser::{
     existing_locally, follow, join_path, parent_folder, resolve_path, Added, BrowseError,
     BrowserEvent, BrowserId, FileBrowsers, Listing, TransferState,
 };
-pub use scp::{Files, Protocol, Scp, ScpError};
+pub use scp::{scp_path, Files, Protocol, Scp, ScpError, UnsafePath, SCP_PATH_MAX};
 pub use sftp::{
     EntryKind, FileError, NoSftp, RemoteEntry, RemoteReader, RemoteWriter, Sftp, StartError,
 };
