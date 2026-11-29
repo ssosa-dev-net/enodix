@@ -184,7 +184,33 @@ KeysRefused|Failed)`; `CloseReason::offers_password_login()` is true for
   tests. `check` → `HostKeyStatus::Trusted | Unknown | Changed { stored }`
   (any stored key that differs counts, even of another type); an
   unreadable file or a damaged entry for the host is an error, never
-  `Unknown`. `remember` replaces the host's keys, keeping every other line.
+  `Unknown`. `remember` replaces the host's keys (plain or hashed names),
+  keeping every other line; it refuses names with `,`, whitespace, `*?!`,
+  `[`, `]` or a leading `#@|` (brackets: `[a]:2222` at 22 = `a` at 2222;
+  a colon is allowed for IPv6). Entries under hashed names (`|1|salt|hash`)
+  count in `check`/`trusted` (`names` in `known_hosts.rs`, #128). Saves
+  hold an exclusive `File::lock` on `known_hosts.lock` beside the file
+  (`SaveLock`), from the read to the rename, so copies of the app take
+  turns (the cli only reads); a reader that meets a missing or refused file
+  while a lock file exists waits on a shared lock and reads again
+  (`Reader`; the save's own read never waits: it would deadlock on its own
+  lock). Both waits (`wait_for_lock`) try the lock once, then take the
+  system's blocking lock, which queues waiters fairly, on a helper thread
+  and wait on a channel for at most `LOCK_WAIT` (30 s;
+  `KnownHosts::in_data_folder_with_lock_wait` for tests), then a
+  `TimedOut` error "could not get the lock within N s", so a hung copy
+  holding the lock cannot stall this one's saves and checks (they share
+  the store's mutex). A helper whose caller gave up drops the file when it
+  gets the lock, which lets go of it; until then it stays blocked (one
+  thread per given-up wait). An earlier version polled `try_lock`, and
+  waiters starved under load (#192's review). The reader's wait itself is
+  not exercised by a test: Windows never left the name missing in the
+  review's runs.
+  `connect_and_log_in` puts the host-key types of `trusted(host, port)`
+  first (`algorithms::prefer_stored_key_types`, RSA = any hash), as
+  OpenSSH does: a device that gains Ed25519 keeps presenting its trusted
+  RSA key. Tests in `tests/host_keys.rs`; two host keys through
+  `start_tuned(|c| c.keys.push(rsa))`.
   `SessionManager::new(known_hosts)` / `with_output_options(known_hosts,
 options)` take the store. In `ssh.rs` the russh `Client` handler checks
   the key; an untrusted one reaches the owner as
@@ -215,8 +241,8 @@ authorities, `validate` now, no critical options (OpenSSH: "unsupported
   checked first in `check_server_key`: a plain key, a certificate's key or
   its signer that is revoked is `OpenError::KnownHosts("... revoked ...")`,
   no question. Marker-line patterns may be hashed (`|1|salt|hash`,
-  HMAC-SHA1 of the lower-cased name: `matches_hashed`); plain entries under
-  hashed names are still ignored by `check`/`trusted`. `KnownHosts::trusted`
+  HMAC-SHA1 of the lower-cased name: `matches_hashed`), as plain entries'
+  names may. `KnownHosts::trusted`
   never returns a key a matching `@revoked` line names (tunnel, cli export,
   pre-flight all use it); `revoked_remembered` gives the remembered keys it
   left out, so tunnel and pre-flight say "revoked" instead of "not trusted
@@ -225,7 +251,7 @@ authorities, `validate` now, no critical options (OpenSSH: "unsupported
   is read; a save writes the file without it. Tests: `tests/host_certificates.rs`
   (servers get `config.certificates` through `start_tuned`; `host_ca()`,
   `certificate()` in support), `preflight_host_keys.rs`. Known limit:
-  writes are serialised per process only.
+  plain entries' wildcards and `!` are not interpreted (they never match).
 - `src/session/algorithms.rs` — what SSH sessions offer and the
   legacy-crypto switch (`docs/legacy-crypto.md` is the user doc).
   `SshTarget.legacy_crypto` / `JumpHost.legacy_crypto` (each hop its
