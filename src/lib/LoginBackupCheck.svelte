@@ -29,7 +29,9 @@
         >{visible(command)}</code
       >
     {/each}{#if question.enableSecretOf}
-      , and type the enable secret of <strong>{question.enableSecretOf}</strong>
+      , and type the enable secret of <strong
+        >{visible(question.enableSecretOf)}</strong
+      >
       when the device asks for it{/if}.
   </p>
   {#if !question.platformApproved}

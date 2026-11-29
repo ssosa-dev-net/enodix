@@ -226,6 +226,14 @@ export class GroupPaste {
         safety: member.safety,
       })),
     );
+    // A member whose device cannot hold a character would get `?` (the
+    // help key) for it: nothing is sent to any member.
+    for (const [index, member] of members.entries()) {
+      const lacking = plan.members[index].unencodable;
+      if (lacking !== "") {
+        throw `${member.name}'s encoding cannot hold ${plan.members[index].unencodableShown}, so nothing was pasted`;
+      }
+    }
     if (plan.confirm) {
       // The text pasted in; a member filled differently shows its own.
       const shown = plan.members[0].shown;

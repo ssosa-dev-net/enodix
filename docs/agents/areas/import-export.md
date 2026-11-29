@@ -22,7 +22,14 @@ line, name, outcome: Create|Exists|Skip|Fail, host }` + `new_folders`;
   `run(&mut ws, replace: &[HostId])`. Existing = same folder and the name
   (file stem or `name:`) ignoring case; only ids in `replace` are written,
   taking the row's non-empty values (tags replaced if the row has any),
-  the rest kept, name/file unchanged. Folder path: `/` or `\`, matched to
+  the rest kept, name/file unchanged. A replace is refused like any save
+  (#149): `Workspace::write_update` (shared by the three imports) checks
+  `unchanged_on_disk` first, so a file edited, broken or removed outside the
+  app since the workspace was loaded (between the preview and the import,
+  before the watcher reloaded) is not written over; the row is in
+  `report.failed` with `ChangedOutside`'s text (`tests/csv_import.rs`:
+  `a_host_edited_after_the_preview_is_not_replaced_and_is_named_in_the_report`,
+  `a_host_removed_after_the_preview_is_not_written_back_by_replace`). Folder path: `/` or `\`, matched to
   existing folders ignoring case. Name defaults to the address. Shell:
   `CsvFile` state keeps the table read by `csv_import_read` (→ headers,
   sample, suggested), `csv_import_preview`, `csv_import_run` (→

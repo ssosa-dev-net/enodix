@@ -740,6 +740,73 @@ fn a_confirmed_host_takes_the_imported_values_and_keeps_the_rest() {
 }
 
 #[test]
+fn a_host_edited_after_the_preview_is_not_replaced_and_is_named_in_the_report() {
+    let (_temp, root, mut workspace) = workspace();
+    let job = reimport_core_r1();
+    let preview = job.preview(&workspace).unwrap();
+    assert!(matches!(
+        preview.rows[0].outcome,
+        PreviewOutcome::Exists { .. }
+    ));
+    // Someone edits the file in another program meanwhile (the watcher has
+    // not reloaded the workspace yet).
+    let edited = format!(
+        "{}note: edited elsewhere
+",
+        read(&root, "Core/core-r1.yaml")
+    );
+    std::fs::write(root.join("Core/core-r1.yaml"), &edited).unwrap();
+
+    let report = job
+        .run(&mut workspace, &[HostId::new("Core/core-r1.yaml")])
+        .unwrap();
+
+    // Refused, and the edit is still there.
+    assert_eq!(read(&root, "Core/core-r1.yaml"), edited);
+    assert!(report.updated.is_empty(), "{report:?}");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    let failed = &report.failed[0];
+    assert_eq!(failed.host, Some(HostId::new("Core/core-r1.yaml")));
+    assert_eq!(failed.line, Some(2));
+    let reason = failed.reason.as_deref().unwrap();
+    assert!(
+        reason.contains("Core/core-r1.yaml") && reason.contains("was changed outside the app"),
+        "{reason}"
+    );
+    // The new hosts of the same import are still created.
+    assert_eq!(created(&report), ["Core/core-r3.yaml"]);
+
+    // Once the workspace is read again, the same import replaces it.
+    let mut workspace = Workspace::open(&root).unwrap();
+    let report = job
+        .run(&mut workspace, &[HostId::new("Core/core-r1.yaml")])
+        .unwrap();
+    assert_eq!(report.updated.len(), 1, "{report:?}");
+    assert!(read(&root, "Core/core-r1.yaml").contains("note: edited elsewhere"));
+}
+
+#[test]
+fn a_host_removed_after_the_preview_is_not_written_back_by_replace() {
+    let (_temp, root, mut workspace) = workspace();
+    let job = reimport_core_r1();
+    job.preview(&workspace).unwrap();
+    std::fs::remove_file(root.join("Core/core-r1.yaml")).unwrap();
+
+    let report = job
+        .run(&mut workspace, &[HostId::new("Core/core-r1.yaml")])
+        .unwrap();
+
+    assert!(!root.join("Core/core-r1.yaml").exists());
+    assert!(report.updated.is_empty(), "{report:?}");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert!(report.failed[0]
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("removed or moved"));
+}
+
+#[test]
 fn a_host_named_in_its_file_counts_as_existing() {
     let (_temp, root) = fixture_copy("edit");
     std::fs::write(

@@ -107,7 +107,7 @@ These keys can be written in a host file or in a `_folder.yaml`, and the nearest
 | `agent_forwarding` | `true` or `false`: let the device use your SSH agent (see [Agent forwarding](sessions.md#agent-forwarding)) | `false` |
 | `connect_timeout` | Seconds to wait for the device, 1 to 3600 | 15 |
 | `logging` | `true` or `false`: save a text log of each session on this computer | `true` |
-| `encoding` | How the device's bytes stand for characters: `utf-8`, `iso-8859-1`, `windows-1252` or `cp437`. The terminal and the session log always show UTF-8 | `utf-8` |
+| `encoding` | How the device's bytes stand for characters: `utf-8`, `iso-8859-1`, `windows-1252` or `cp437`. The terminal and the session log always show UTF-8. A paste with a character the encoding cannot hold is not sent (it would go out as `?`, the help key); the terminal says which characters | `utf-8` |
 | `auto_reconnect` | `true` or `false`: a session that drops tries again by itself, waiting longer each time (2 s up to 60 s, 8 tries); any key stops it. It never repeats a refused login or one the device hung up on, and never answers a host-key question. The count starts again once a session has stayed connected for a minute | `false` |
 | `log_timestamps` | `true` or `false`: write the local time before each line of the session log | `false` |
 | `backup_on_login` | `true` or `false`: save the configuration to the config history when an SSH session connects | `false` |
@@ -135,7 +135,7 @@ Without a `serial.port` anywhere, a serial connection asks which port to open. T
 `serial.port` must be a port's name, and nothing else is opened:
 
 - On Windows, a device name such as `COM3`, `COM10` or a com0com pair's `CNCA0`, or that name after `\\.\` (`\\.\COM10`). A network path (`\\server\share`), a drive path or a name with a `:` is refused.
-- On Linux and macOS, a device under `/dev/tty*`, `/dev/cu*`, `/dev/pts/` or `/dev/serial/` (`/dev/ttyUSB0`, `/dev/cu.usbserial-A10K`, `/dev/serial/by-id/...`), with no `..` in the path. Once open it must be a terminal device, or it is closed again and the session refused.
+- On Linux and macOS, a device under `/dev/tty*`, `/dev/cu*`, `/dev/pts/` or `/dev/serial/` (`/dev/ttyUSB0`, `/dev/cu.usbserial-A10K`, `/dev/serial/by-id/...`), with no `..` in the path and at most 256 bytes. `/dev/tty` (the terminal the app was started from), a virtual console such as `/dev/tty1` and `/dev/pts/ptmx` are terminals but not serial ports, and are refused. Once open it must be a terminal device, or it is closed again and the session refused.
 
 A workspace file may hold either form, as one workspace can serve Windows and Linux computers; each is refused when opened on the other system. Anything else is reported as a problem of the file. The check is on the name only: a port whose adapter is unplugged is still a valid setting.
 
@@ -289,6 +289,8 @@ eos:
 
 The optional keys are `other_names`, `disable_paging`, `privilege_command`, `privilege_prompt`, `show_config`, `ignored_lines` and `file_folder`. The **Platform definitions** button at the top of the Hosts view lists everything that applies, with the reason for any definition that cannot be used.
 
+A `file_folder` must be a path SCP can take, even on a device that offers SFTP, because the same definition is used for devices with SCP only: letters and digits (A-Z, a-z, 0-9), spaces and `` . _ : / - # $ ( ) * + , ; = ? @ [ ] ` { } ~ ``, not starting with `-`. A folder with any other character, a letter outside ASCII included, makes the definition unusable, and the reason names the character (see [Files on a device](files.md#a-device-with-scp-only)).
+
 ### `_roles.yaml`
 
 <a id="roles"></a>Roles say where a device sits in the network, and give it an icon and a colour in the tree. The app ships a starter list: `core`, `distribution`, `access`, `edge_router`, `firewall`, `load_balancer`, `wireless_controller`, `access_point`, `console_server` and `server`. Add your own, or replace a built-in one by using its id:
@@ -408,7 +410,7 @@ As with CSV, you see a preview first, and existing hosts are replaced only if yo
 
 As with the other imports, you see a preview first, and existing hosts are replaced only if you tick them.
 
-Every import finishes with a report of what was created, replaced, skipped and what failed.
+Every import finishes with a report of what was created, replaced, skipped and what failed. A host whose file was changed or removed in another program after the preview is not replaced: it is listed as failed, and your edit stays.
 
 ## Limits
 

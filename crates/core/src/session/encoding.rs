@@ -77,6 +77,22 @@ impl Encoding {
             .collect()
     }
 
+    /// The characters of `text` this encoding cannot hold, each once, in
+    /// the order they first appear: what [`Encoding::encode`] would send as
+    /// `?` (the help key on most network command lines).
+    pub fn unencodable(self, text: &str) -> String {
+        let mut found = String::new();
+        if self == Self::Utf8 {
+            return found;
+        }
+        for c in text.chars() {
+            if !c.is_ascii() && self.byte_of(c).is_none() && !found.contains(c) {
+                found.push(c);
+            }
+        }
+        found
+    }
+
     /// The character a byte from 0x80 up stands for.
     fn char_of(self, byte: u8) -> char {
         match self {
