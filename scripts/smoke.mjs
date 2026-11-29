@@ -3731,6 +3731,8 @@ async function main() {
     step,
   });
 
+  await secureCrtImport({ evaluate, fillForm, text, screenshot, step });
+
   await nornirImport({
     evaluate,
     fillForm,
@@ -6457,6 +6459,102 @@ async function webLinks({ evaluate, text, screenshot, step }) {
  * top of the workspace with one existing host confirmed, then imported again
  * without confirming anything.
  */
+/**
+ * SecureCRT import (#138): an XML export with a folder, a serial session, a
+ * jump host, a protocol that is not supported and a stored password; the
+ * profiles proposed for the usernames; the files written and no secret in
+ * them or on screen.
+ */
+async function secureCrtImport({ evaluate, fillForm, text, screenshot, step }) {
+  const json = (value) => JSON.stringify(value);
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const clickOn = (selector) => mouseClick(evaluate, selector);
+  const dialog = ".slot.view [data-view=securecrt-import]";
+  const atStep = (name) => exists(`${dialog}[data-step=${name}]`);
+  const secret = "MADE-UP-STORED-SECRET";
+  const exportFile = join(userData, "securecrt.xml");
+  writeFileSync(
+    exportFile,
+    [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<VanDyke version="3.0"><key name="Sessions">',
+      '<key name="Lab"><key name="crt-core">',
+      '<string name="Protocol Name">SSH2</string>',
+      '<string name="Hostname">192.0.2.71</string>',
+      '<dword name="[SSH2] Port">22</dword>',
+      '<string name="Username">crtops</string>',
+      `<string name="Password V2">02:${secret}</string>`,
+      '<string name="Firewall Name">Session:crt-bastion</string>',
+      "</key></key>",
+      '<key name="crt-bastion">',
+      '<string name="Protocol Name">SSH2</string>',
+      '<string name="Hostname">192.0.2.70</string>',
+      '<string name="Username">crtops</string>',
+      "</key>",
+      '<key name="crt-old"><string name="Protocol Name">SSH1</string>',
+      '<string name="Hostname">192.0.2.72</string></key>',
+      "</key></VanDyke>",
+    ].join("\n"),
+  );
+  await clickOn("[data-add-menu]");
+  await clickOn("[data-add-entries] [data-open-securecrt-import]");
+  await until("the SecureCRT import tab", () => atStep("file"));
+  await evaluate(`(() => {
+    const target = document.querySelector("${dialog} select[name=session-target]");
+    target.value = "";
+    target.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await fillForm({ "session-file": exportFile }, `${dialog} form`);
+  await until("the SecureCRT preview", () => atStep("preview"));
+  const rows = await evaluate(
+    `[...document.querySelectorAll("${dialog} [data-preview-host]")].map((row) => row.dataset.previewHost + ":" + row.dataset.outcome).join(" ")`,
+  );
+  const expected = "crt-core:create crt-bastion:create crt-old:skip";
+  if (rows !== expected) fail(`the SecureCRT preview rows ${json(rows)}`);
+  if (!(await exists(`${dialog} [data-proposed-profile="crtops"]`)))
+    fail("the SecureCRT preview does not propose a profile for crtops");
+  const left = await text(`${dialog} [data-preview-skipped]`);
+  if (!left.includes("1 thing")) fail(`the left out summary: ${left}`);
+  const shown = await text(dialog);
+  if (shown.includes(secret)) fail("the preview shows the stored password");
+  await screenshot("securecrt-preview");
+  await evaluate(`(() => {
+    const input = document.querySelector("${dialog} input[name=session-profile-0]");
+    input.value = "crt-login";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await clickOn(`${dialog} [data-session-import=import]`);
+  await until("the SecureCRT report", () => atStep("report"));
+  if (!(await exists(`${dialog} [data-report-profile="crt-login"]`)))
+    fail("the SecureCRT report does not say which profile to set up");
+  const core = readFileSync(join(workspace, "Lab", "crt-core.yaml"), "utf8");
+  const wanted = `address: 192.0.2.71\nprotocol: ssh\nport: 22\ncredential_profile: crt-login\njump_host: crt-bastion.yaml\n`;
+  if (core !== wanted) fail(`crt-core.yaml holds ${json(core)}`);
+  if (existsSync(join(workspace, "crt-old.yaml")))
+    fail("the SSH1 session was imported");
+  for (const file of [
+    join(workspace, "Lab", "crt-core.yaml"),
+    join(workspace, "crt-bastion.yaml"),
+  ]) {
+    if (readFileSync(file, "utf8").includes(secret))
+      fail(`${file} holds the stored password`);
+  }
+  if ((await text(dialog)).includes(secret))
+    fail("the report shows the stored password");
+  await screenshot("securecrt-report");
+  rmSync(join(workspace, "Lab", "crt-core.yaml"));
+  rmSync(join(workspace, "crt-bastion.yaml"));
+  await clickOn(`${dialog} [data-session-import=close]`);
+  await until(
+    "the SecureCRT import tab closed",
+    async () => !(await exists(dialog)),
+  );
+  step(
+    "a SecureCRT export is previewed with its profiles proposed and its stored password left behind, then imported with its jump host",
+  );
+}
+
 async function csvImport({
   evaluate,
   fillForm,
@@ -13418,6 +13516,7 @@ async function paletteActions({
     ["csv-import", "import csv"],
     ["nornir-import", "import nornir"],
     ["ssh-config-import", "import ssh config"],
+    ["securecrt-import", "import securecrt"],
   ]) {
     const tab = `[data-tab-view=${JSON.stringify(view)}]`;
     const before = await exists(tab);
@@ -15477,14 +15576,14 @@ async function editInventory({
   if (await evaluate(`!!document.querySelector(".toolbar")`)) {
     fail("a toolbar of text buttons is still there");
   }
-  // The add control offers hosts, folders and the three imports.
+  // The add control offers hosts, folders and the imports.
   await clickOn("[data-add-menu]");
   const additions = await evaluate(
     `[...document.querySelectorAll("[data-add-entries] [data-add]")].map((b) => b.dataset.add)`,
   );
   if (
     JSON.stringify(additions) !==
-    '["host","folder","csv","nornir","ssh-config"]'
+    '["host","folder","csv","nornir","ssh-config","securecrt"]'
   ) {
     fail(`the add control offers ${JSON.stringify(additions)}`);
   }

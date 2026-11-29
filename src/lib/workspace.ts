@@ -913,6 +913,63 @@ export function importNornir(replace: string[]) {
   return invoke<Edited<ImportReport>>("nornir_import_run", { replace });
 }
 
+/** One session of another tool's files, and what would become of it. */
+export interface SessionPreviewHost {
+  /** Its row: the line it starts on, or its place in the list. */
+  line: number;
+  /** Where it is in the tool's own list (`Lab/r1`). */
+  source: string;
+  name: string;
+  outcome: PreviewOutcome;
+  host: ImportedHost | null;
+  username: string | null;
+}
+
+/** What importing the sessions read last would do. */
+export interface SessionPreview {
+  hosts: SessionPreviewHost[];
+  /** What was left out of the sessions that would be imported. */
+  skipped: ReportEntry[];
+  newFolders: string[];
+  proposedProfiles: ProposedProfile[];
+}
+
+/** Asks for the file or the folder of another tool's sessions; null if
+ * none was picked. */
+export async function pickSessionPath(
+  directory: boolean,
+  title: string,
+): Promise<string | null> {
+  const picked = await open({ title, directory });
+  return typeof picked === "string" ? picked : null;
+}
+
+/** Reads another tool's sessions (`securecrt`); returns how many there are. */
+export function readSessions(tool: string, path: string) {
+  return invoke<number>("session_import_read", { tool, path });
+}
+
+/** What importing the sessions read last into `target` would do. */
+export function previewSessions(target: string, profiles: ProfileChoice[]) {
+  return invoke<SessionPreview>("session_import_preview", {
+    target,
+    profiles,
+  });
+}
+
+/** Imports the sessions read last; existing hosts only if in `replace`. */
+export function importSessions(
+  target: string,
+  profiles: ProfileChoice[],
+  replace: string[],
+) {
+  return invoke<Edited<ImportReport>>("session_import_run", {
+    target,
+    profiles,
+    replace,
+  });
+}
+
 /** What importing an OpenSSH config file would do. */
 export interface SshConfigPreview {
   /** One per name of a Host line, in file order. */
