@@ -285,6 +285,25 @@ impl Windows {
         Ok(())
     }
 
+    /// Replaces `window`'s layout with `saved` (#104), as [`Layout::restore`]
+    /// makes it: no session is connected, and the tabs the window had leave
+    /// the group. Returns what the interface needs to show the closed tabs.
+    pub fn restore(
+        &mut self,
+        window: WindowId,
+        saved: &super::SavedLayout,
+        host: &dyn Fn(&crate::workspace::HostId) -> Option<crate::paste::PasteSafety>,
+    ) -> Result<super::Restored, LayoutError> {
+        let current = self
+            .layouts
+            .get_mut(&window)
+            .ok_or(LayoutError::NoSuchWindow(window))?;
+        let restored = Layout::restore(saved, current.shows_views(), host);
+        *current = restored.layout.clone();
+        self.forget_window(window);
+        Ok(restored)
+    }
+
     /// What `window`'s interface is sent.
     pub fn view(&self, window: WindowId) -> Option<WindowView> {
         Some(WindowView {

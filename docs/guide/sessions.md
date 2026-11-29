@@ -170,6 +170,26 @@ Every session is a tab. Several sessions fit side by side:
   tabs; Ctrl+Shift+PageUp and Ctrl+Shift+PageDown move the tab;
   Ctrl+Shift+W closes it. A middle click on a tab closes it too.
 
+### Bringing the tabs back
+
+The app remembers the tabs and panes it had, and their sizes, for each
+workspace. At the next start a card offers them (**Restore layout**, or **Not
+now**). The tabs come back **closed**: each shows its host and a **Connect**
+button, and nothing connects by itself. **Connect all** connects every host
+that is not marked production; a production host is connected only from its
+own tab, whose button names it. A preference, **Connect a restored layout's
+tabs at once**, connects them as they come back, production hosts excepted.
+
+Only sessions to hosts of the workspace, shells on your computer and the host
+editor, snippets, preferences and similar tabs are kept; a quick connection
+is not (it holds a password you typed), and nor are session windows. A host
+you deleted meanwhile is left out and the app says so.
+
+To keep a layout for good, press Ctrl+K and choose **Save layout as…**, give it
+a name (say "Core routers"), and later choose **Open layout: Core routers**.
+Opening one replaces the tabs, so close the open sessions first. **Delete
+layout** forgets it.
+
 **Duplicate** in the session menu opens a second session to the same host.
 Closing a tab with a live session asks first.
 

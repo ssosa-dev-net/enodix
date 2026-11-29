@@ -76,8 +76,79 @@ export interface Layout {
   revision: number;
 }
 
+/** What a tab was, as a kept layout holds it (#104): never a login. */
+export type SavedTab =
+  | {
+      kind: "host";
+      host: string;
+      /** "own": the host's own protocol. */
+      protocol: "own" | "telnet" | "serial";
+      name: string;
+    }
+  | { kind: "local"; shell: string | null }
+  | { kind: "view"; view: string; subject: string | null };
+
+/** What the app offers to bring back at a start. */
+export interface OfferedLayout {
+  tabs: number;
+  panes: number;
+  /** The hosts' names, in reading order. */
+  names: string[];
+}
+
+/** A session tab made by a restore: closed until the user connects it. */
+export interface RestoredTab {
+  tab: TabId;
+  saved: SavedTab;
+  /** A production host is never reconnected but by its own tab. */
+  production: boolean;
+}
+
+export interface RestoredLayout {
+  layout: Layout;
+  tabs: RestoredTab[];
+  /** What "Reconnect all" connects: no production host. */
+  reconnect: TabId[];
+  /** What connects at once: none, unless the user chose that. */
+  connectNow: TabId[];
+  /** Tabs left out, their host no longer in the workspace. */
+  dropped: number;
+}
+
+export type LayoutSource = { kind: "last" } | { kind: "named"; name: string };
+
+/** What the last run left, to offer; null: nothing (#104). */
+export function layoutOffer(): Promise<OfferedLayout | null> {
+  return invoke<OfferedLayout | null>("layout_offer");
+}
+
+/** Declines the offered layout. */
+export function dismissLayoutOffer(): Promise<void> {
+  return invoke<void>("layout_dismiss_offer");
+}
+
+/** Replaces the window's layout with a kept one, its tabs closed. */
+export function restoreLayout(source: LayoutSource): Promise<RestoredLayout> {
+  return invoke<RestoredLayout>("layout_restore", { source });
+}
+
+/** The layouts saved by name for the open workspace. */
+export function layoutNames(): Promise<string[]> {
+  return invoke<string[]>("layout_names");
+}
+
+export function saveLayoutNamed(name: string): Promise<void> {
+  return invoke<void>("layout_save_named", { name });
+}
+
+export function deleteLayoutNamed(name: string): Promise<void> {
+  return invoke<void>("layout_delete_named", { name });
+}
+
 export type LayoutEdit =
-  | { kind: "openTab" }
+  /** `saved`: what the tab connects to, for a layout kept for later; none
+   * for a session that cannot be kept (a quick connection, #104). */
+  | { kind: "openTab"; saved?: SavedTab }
   /** Shows the view's tab if it is open, else opens one. */
   | { kind: "openView"; view: ViewName; subject: string | null }
   /** The view about `from` is about `to` now (its host moved, #99). */

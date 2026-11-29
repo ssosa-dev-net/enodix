@@ -22,7 +22,9 @@
 mod answers;
 mod closing;
 mod dead;
+mod library;
 mod placement;
+mod saved;
 mod windows;
 
 use std::collections::BTreeMap;
@@ -33,8 +35,12 @@ use serde::{Deserialize, Serialize};
 pub use answers::{Answered, PageAnswers, PAGE_ANSWER_WAIT, PAGE_ASK_EVERY};
 pub use closing::{close_workspace_sessions, live_in_session_windows, WorkspaceClosed};
 pub use dead::take_over_dead_window;
+pub use library::{LayoutStore, Offered};
 pub use placement::{
     place_session_window, Frame, PhysicalRect, Placement, SESSION_WINDOW_MIN_SIZE,
+};
+pub use saved::{
+    Restored, RestoredTab, SavedLayout, SavedNode, SavedPane, SavedProtocol, SavedTab, KEPT_VIEWS,
 };
 pub use windows::{
     GroupPasteMembers, GroupPasteRefused, InputOrigin, LayoutMut, Member, Taken, Used, WindowId,
@@ -175,6 +181,10 @@ pub struct Layout {
     active_pane: PaneId,
     /// What each tab holds.
     kinds: BTreeMap<TabId, TabKind>,
+    /// What each session tab connects to, as the interface told ([`saved`]):
+    /// what a saved layout keeps of it.
+    #[serde(skip)]
+    descriptions: BTreeMap<TabId, SavedTab>,
     revision: u64,
     #[serde(skip)]
     next_id: u64,
@@ -197,6 +207,7 @@ impl Layout {
             root: Node::Pane(empty_pane(pane)),
             active_pane: pane,
             kinds: BTreeMap::new(),
+            descriptions: BTreeMap::new(),
             revision: 0,
             next_id: 2,
             views: true,
@@ -523,6 +534,7 @@ impl Layout {
     /// Drops what the layout knew about a tab that is gone.
     fn forget(&mut self, tab: TabId) {
         self.kinds.remove(&tab);
+        self.descriptions.remove(&tab);
     }
 
     fn step(&mut self, by: isize) {
