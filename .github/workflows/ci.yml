@@ -48,7 +48,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config \
             libudev-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
-            librsvg2-dev libxdo-dev libssl-dev
+            librsvg2-dev libxdo-dev libssl-dev lrzsz socat
 
       - name: Rust (stable, with clippy and rustfmt)
         run: |
@@ -95,6 +95,12 @@ jobs:
 
       - name: Tests
         run: cargo test --workspace --no-fail-fast
+
+      # XMODEM and YMODEM against the real lrzsz over a socat pty pair: opt
+      # in (#[ignore]) as it needs both programs, which this job installs.
+      - name: Serial transfers against lrzsz
+        if: runner.os == 'Linux'
+        run: cargo test -p enodix-core --test serial_lrzsz -- --ignored
 
       # The cache restores target/, and with it a virtual environment from an
       # earlier run that may not work on this runner (pip half there): the

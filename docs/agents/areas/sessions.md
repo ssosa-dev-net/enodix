@@ -752,7 +752,13 @@ block 1 as a NAK, as `sx` does; `VirtualDevice::line()`), the engine's unit
   tests (CRC, names), and `tests/serial_lrzsz.rs` (Unix, `#[ignore]`:
   `sx`/`sb`/`rx`/`rb` of lrzsz through the real driver on a `socat` pty
   pair; `cargo test -p enodix-core --test serial_lrzsz -- --ignored`,
-  passed on Linux in the cloud for #47). Not verified: a real device's
+  passed on Linux in the cloud for #47; the Linux CI job installs lrzsz and
+  socat and runs it on every pull request (#75); it also covers a cancel
+  from either side, `Stop::Here`/`Stop::There`, the latter the cancel bytes written to the pty (lrzsz
+  cannot be made to cancel itself every time: after SIGINT it stalled the
+  engine into retries in some runs), and files of 1, 127, 129 and 1025 bytes; it opens the pty's own
+  `/dev/pts/<n>` name, as the port name rule of #90 refuses a link: the test
+  had gone stale unseen until CI ran it). Not verified: a real device's
   boot loader over a USB adapter, Windows' driver for it (the engine is
   the same), the smoke test (no part for it).
 - Session logging (#20, `src/logging.rs`). `LogFolder::new(root)`:
