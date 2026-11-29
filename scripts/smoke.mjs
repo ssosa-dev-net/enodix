@@ -1996,7 +1996,18 @@ async function captureFailure(folder) {
           text: shorten(element),
         }));
         const middle = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+        const tabs = [...document.querySelectorAll("[role=tab]")].map((tab) => ({
+          id: tab.dataset.tab,
+          name: tab.querySelector("[data-tab-name]")?.textContent?.trim() ?? shorten(tab),
+          state: tab.dataset.tabState ?? null,
+          selected: tab.getAttribute("aria-selected"),
+        }));
+        const statuses = [...document.querySelectorAll("[role=status], [role=alert]")].map(
+          (element) => ({ role: element.getAttribute("role"), text: shorten(element) }),
+        );
         return {
+          tabs,
+          statuses,
           label,
           title: document.title,
           size: [innerWidth, innerHeight],
@@ -5948,6 +5959,12 @@ async function snippets({
   await fillForm({ "snippet-name": "Smoke renamed" }, "[data-snippet-form]");
   await until("the renamed snippet in the workspace", () =>
     fileText().startsWith("Smoke renamed:\n  group: Smoke\n"),
+  );
+  // The panel lists the new name once the workspace's reload reached it,
+  // which is after the file was written (main failed here once: "is not
+  // on screen").
+  await until("the renamed snippet in the panel", () =>
+    exists('[data-snippet-delete="Smoke renamed"]'),
   );
   await clickOn('[data-snippet-delete="Smoke renamed"]');
   await until("the delete confirmation", () =>
@@ -17307,6 +17324,15 @@ async function sessionWindows({ evaluate, devtools, screenshot, step }) {
   await show(back.id);
   if (!(await ranAnywhere(evaluate, slot(back.id), "winmoved")))
     fail("Dock back lost the scrollback");
+  // The shortcut below moves the session only when the pane says it may
+  // (`moveRefusal`: not while it is connecting, a question is open, ...);
+  // a refused one gives no sign, which is how "the window session-2" once
+  // never came (#205, no picture). So wait for the state the app asks for.
+  await until(
+    "the docked session connected",
+    async () =>
+      (await tabs()).find((tab) => tab.id === back.id)?.state === "connected",
+  );
   step("Dock back returned it to a tab here, with its scrollback");
 
   // By the shortcut, while a listing arrives: unbroken in the window.
