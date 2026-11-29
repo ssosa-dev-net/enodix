@@ -8,6 +8,7 @@
   import TurnOnVaultForm from "./TurnOnVaultForm.svelte";
   import {
     changeVaultPassword,
+    forgetMissingVault,
     turnOffVault,
     vaultFailure,
     vaultKeychain,
@@ -19,6 +20,18 @@
   type Mode = "on" | "change" | "off";
 
   let status = $state<VaultStatus | null>(null);
+  let missingError = $state("");
+
+  /** The vault turned off while its file is missing (#98). */
+  async function forgetMissing() {
+    try {
+      status = await forgetMissingVault();
+      missingError = "";
+      void refreshProfiles();
+    } catch (error) {
+      missingError = vaultFailure(error).message;
+    }
+  }
   /** Whether the system has a keychain (assumed until known). */
   let keychain = $state(true);
   let mode = $state<Mode | null>(null);
@@ -122,6 +135,19 @@
       keeps them in an encrypted file instead, behind a master password asked
       for once at every start.
     </p>
+  {/if}
+  {#if status === "missing"}
+    <p data-vault-missing>
+      The vault was on, but its file is gone: saved logins are neither read nor
+      saved until it is back. Put the file back and start the app again, or turn
+      the vault off to keep logins in the system's keychain from now on.
+    </p>
+    {#if missingError}<p class="error" data-vault-error>{missingError}</p>{/if}
+    <div>
+      <button type="button" data-vault="forget-missing" onclick={forgetMissing}
+        >Turn the vault off</button
+      >
+    </div>
   {/if}
   {#if status === "off"}
     {#if !mode}

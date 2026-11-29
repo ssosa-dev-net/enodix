@@ -12,9 +12,10 @@ use enodix_core::app_state::{resolved_path, AppState, KnownWorkspace};
 use enodix_core::approvals::Approvals;
 use enodix_core::configs::{BackedUpHost, ConfigStore, ConfigVersion};
 use enodix_core::credentials::{
-    prepare_workspace, vault_file, ActiveStore, AgentAccess, AgentDecision, AgentEndpoint,
-    AgentQuestion, AgentRequest, AgentServer, HostLogin, KeychainStore, MemoryStore, ProfileDraft,
-    ProfileError, ProfileSummary, Profiles, Secrets, VaultError, VaultStatus,
+    prepare_workspace, vault_file, vault_record_file, ActiveStore, AgentAccess, AgentDecision,
+    AgentEndpoint, AgentQuestion, AgentRequest, AgentServer, HostLogin, KeychainStore, MemoryStore,
+    OlderVaultFile, ProfileDraft, ProfileError, ProfileSummary, Profiles, Secrets, VaultError,
+    VaultStatus,
 };
 use enodix_core::data_folders;
 use enodix_core::diff::DiffLine;
@@ -1069,6 +1070,7 @@ impl From<VaultError> for VaultFailure {
             VaultError::Damaged(_) => "damaged",
             VaultError::Invalid(_) => "invalid",
             VaultError::NoKeychain => "noKeychain",
+            VaultError::Missing(_) => "missing",
             _ => "failed",
         };
         Self {
@@ -1166,6 +1168,27 @@ fn vault_turn_off(shell: State<'_, Shell>, password: String) -> Result<VaultStat
 #[tauri::command]
 fn vault_start_over(shell: State<'_, Shell>) -> Result<VaultStatus, VaultFailure> {
     shell.credentials.start_over()?;
+    Ok(shell.credentials.status())
+}
+
+/// The unlocked vault's file, if it is older than the one last saved on
+/// this computer (#98): a backup put back, a copy that has not caught up.
+#[tauri::command]
+fn vault_older_file(shell: State<'_, Shell>) -> Option<OlderVaultFile> {
+    shell.credentials.older_vault_file()
+}
+
+/// Takes the unlocked vault's file as the current one (#98).
+#[tauri::command]
+fn vault_accept_file(shell: State<'_, Shell>) -> Result<(), VaultFailure> {
+    Ok(shell.credentials.accept_vault_file()?)
+}
+
+/// Turns the vault off while its file is missing (#98): logins are saved
+/// in the keychain from now on.
+#[tauri::command]
+fn vault_forget_missing(shell: State<'_, Shell>) -> Result<VaultStatus, VaultFailure> {
+    shell.credentials.forget_missing_vault()?;
     Ok(shell.credentials.status())
 }
 
@@ -4594,17 +4617,22 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             // Without a keychain (Linux; the smoke's `none`) it is the only
             // store.
             let vault = vault_file(&data_folder);
-            let credentials = Arc::new(match credential_store.as_deref() {
-                Some("memory") => ActiveStore::new(Box::new(MemoryStore::new()), vault),
-                Some("none") => ActiveStore::without_keychain(vault),
-                // Entries are named after the app's identifier (the former
-                // one while the data is still under it), which stays put if
-                // the product is renamed.
-                _ if KeychainStore::is_supported() => {
-                    ActiveStore::new(Box::new(KeychainStore::new(keychain_prefix)), vault)
+            let credentials = Arc::new(
+                match credential_store.as_deref() {
+                    Some("memory") => ActiveStore::new(Box::new(MemoryStore::new()), vault),
+                    Some("none") => ActiveStore::without_keychain(vault),
+                    // Entries are named after the app's identifier (the
+                    // former one while the data is still under it), which
+                    // stays put if the product is renamed.
+                    _ if KeychainStore::is_supported() => {
+                        ActiveStore::new(Box::new(KeychainStore::new(keychain_prefix)), vault)
+                    }
+                    _ => ActiveStore::without_keychain(vault),
                 }
-                _ => ActiveStore::without_keychain(vault),
-            });
+                // Its record in the local folder, apart from the vault,
+                // which roams (#98).
+                .with_record(vault_record_file(&local_folder)),
+            );
             // Scripts get credentials from the running app over a pipe only
             // this user can open (the headless binary asks there first).
             // Without it (another instance serves already) they read the
@@ -4848,6 +4876,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             vault_change_password,
             vault_turn_off,
             vault_start_over,
+            vault_older_file,
+            vault_accept_file,
+            vault_forget_missing,
             workspace_open,
             workspace_folder_kind,
             workspace_create,
