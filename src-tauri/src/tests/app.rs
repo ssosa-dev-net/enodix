@@ -169,6 +169,11 @@ impl TestApp {
         (json!(format!("{CHANNEL_PREFIX}{id}")), receiver)
     }
 
+    /// The app's data folder (where its credential agent listens).
+    pub fn data_folder(&self) -> &Path {
+        self._data.path()
+    }
+
     /// Runs `action` while the workspace is locked, as an import or a save
     /// holds it. What `action` calls must not wait for the workspace (it
     /// would never get it: the deadlock check of [`Self::invoke`] fails it).
@@ -351,15 +356,25 @@ impl TestSession<'_> {
         }
     }
 
-    /// Types `text` in the terminal.
+    /// Types `text` in the terminal, a key at a time as a keyboard does
+    /// (several lines at once are no typing, #187).
     pub fn type_text(&self, text: &str) {
-        self.send(text.as_bytes(), "typed");
+        for key in text.chars() {
+            let mut bytes = [0; 4];
+            self.send(key.encode_utf8(&mut bytes).as_bytes(), "typed");
+        }
     }
 
     pub fn send(&self, bytes: &[u8], origin: &str) {
+        self.send_with(bytes, origin, Value::Null);
+    }
+
+    /// Sends `bytes` from `origin` with the paste `token` (a plan's, or
+    /// null).
+    pub fn send_with(&self, bytes: &[u8], origin: &str, token: Value) {
         self.app.call(
             "session_input",
-            json!({ "id": self.id, "data": bytes, "origin": origin, "paste": null }),
+            json!({ "id": self.id, "data": bytes, "origin": origin, "paste": null, "token": token }),
         );
     }
 

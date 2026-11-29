@@ -580,3 +580,29 @@ fn the_app_environment_is_created_from_a_real_python() {
     .unwrap();
     assert!(again.existing);
 }
+
+/// The setup installs from pinned versions (#98): every library it offers,
+/// its Nornir plugins and lxml (NAPALM's) have an exact version in the
+/// constraints it installs with.
+#[test]
+fn every_library_the_setup_offers_is_pinned() {
+    let pinned: Vec<&str> = enodix_core::python::CONSTRAINTS
+        .lines()
+        .filter_map(|line| line.split_once("=="))
+        .map(|(name, _)| name.trim())
+        .collect();
+    for name in [
+        "nornir",
+        "netmiko",
+        "scrapli",
+        "napalm",
+        "nornir-netmiko",
+        "nornir-scrapli",
+        "nornir-napalm",
+        "ncclient",
+        "lxml",
+    ] {
+        assert!(pinned.contains(&name), "{name} is not pinned: {pinned:?}");
+    }
+    assert!(!enodix_core::python::CONSTRAINTS.contains("lxml==6.2.1"));
+}

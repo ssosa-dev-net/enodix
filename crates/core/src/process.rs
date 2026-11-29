@@ -39,7 +39,9 @@ pub(crate) struct Tree {
     /// The job object holding them all (`None`: it could not be made,
     /// and [`Tree::stop`] falls back to ending the process tree).
     #[cfg(windows)]
-    job: Option<std::os::windows::io::OwnedHandle>,
+    /// Shared only weakly (the credential agent's view of the job, #95):
+    /// this is the one strong handle, so the job still ends with it.
+    job: Option<std::sync::Arc<std::os::windows::io::OwnedHandle>>,
     /// The writing end of the keeper's pipe (`None`: no keeper, as the
     /// program leads no process group).
     #[cfg(unix)]
@@ -52,7 +54,21 @@ impl Tree {
     /// then its id cannot name anything else.
     pub(crate) fn stop(&mut self) {
         #[cfg(windows)]
-        windows::stop(self.job.as_ref(), &self.child);
+        windows::stop(self.job.as_deref(), &self.child);
+        // On Linux, the processes it started that left its group
+        // (`setsid`, `setpgid`) end too, found by their parents while the
+        // program still runs; one whose parent has ended already is not
+        // found (#95, `docs/trust.md`). The group is stopped first, so that
+        // nothing in it goes on when a child of its own is ended (a shell
+        // script would run its next line).
+        #[cfg(target_os = "linux")]
+        if let Ok(group) = libc::pid_t::try_from(self.child.id()) {
+            // SAFETY: a plain system call; the group is the program's.
+            unsafe {
+                libc::kill(-group, libc::SIGSTOP);
+            }
+            linux::end_descendants(self.child.id());
+        }
         #[cfg(unix)]
         if let Ok(group) = libc::pid_t::try_from(self.child.id()) {
             // SAFETY: a plain system call; a negative id names the group
@@ -63,6 +79,108 @@ impl Tree {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    //! The descendants of a process, from `/proc`, whatever group or
+    //! session they are in.
+
+    use std::collections::{HashMap, HashSet};
+
+    /// Every process's parent, as `/proc` says now.
+    fn parents() -> HashMap<i32, i32> {
+        let mut parents = HashMap::new();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return parents;
+        };
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<i32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            // `pid (name) state ppid ...`: the name may hold anything, so
+            // read after its last `)`.
+            let Some(rest) = stat.rfind(')').map(|at| &stat[at + 1..]) else {
+                continue;
+            };
+            if let Some(parent) = rest.split_whitespace().nth(1).and_then(|p| p.parse().ok()) {
+                parents.insert(pid, parent);
+            }
+        }
+        parents
+    }
+
+    /// The descendants of `root` now, `root` not included.
+    fn descendants(root: i32) -> HashSet<i32> {
+        let parents = parents();
+        let mut found = HashSet::new();
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for (&pid, &parent) in &parents {
+                if (parent == root || found.contains(&parent)) && found.insert(pid) {
+                    grew = true;
+                }
+            }
+        }
+        found
+    }
+
+    /// Stops `root`'s descendants (so that they start no more), looks
+    /// again until no new one shows, then ends them all.
+    pub(super) fn end_descendants(root: u32) {
+        let Ok(root) = i32::try_from(root) else {
+            return;
+        };
+        let mut stopped = HashSet::new();
+        for _ in 0..10 {
+            let now = descendants(root);
+            let new: Vec<i32> = now.difference(&stopped).copied().collect();
+            if new.is_empty() {
+                break;
+            }
+            for pid in new {
+                // SAFETY: a plain system call on a process id.
+                unsafe {
+                    libc::kill(pid, libc::SIGSTOP);
+                }
+                stopped.insert(pid);
+            }
+        }
+        for pid in stopped {
+            // SAFETY: as above.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+impl Tree {
+    /// The program and the processes it starts, as the credential agent
+    /// recognises them (#95); `None` when they are not held together.
+    pub(crate) fn members(&self) -> Option<crate::credentials::Members> {
+        #[cfg(windows)]
+        {
+            self.job
+                .as_ref()
+                .map(|job| crate::credentials::Members::Job(std::sync::Arc::downgrade(job)))
+        }
+        #[cfg(unix)]
+        {
+            self._keeper.as_ref()?;
+            libc::pid_t::try_from(self.child.id())
+                .ok()
+                .map(crate::credentials::Members::Group)
+        }
     }
 }
 
@@ -135,7 +253,7 @@ mod windows {
         }
         Ok(Tree {
             child,
-            job: job.ok(),
+            job: job.ok().map(std::sync::Arc::new),
         })
     }
 

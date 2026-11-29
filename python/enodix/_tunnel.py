@@ -27,13 +27,17 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from ._cli import (
+    APPROVAL_OPTION,
     CLI_NAME,
     END_OF_OPTIONS,
     FORMAT,
     CliFailed,
     EnodixError,
+    approval_line,
     compare_version,
     find_cli,
+    in_a_job,
+    keep_approval,
 )
 
 LOG = logging.getLogger("enodix")
@@ -85,15 +89,28 @@ class Tunnels:
         end = args.index(END_OF_OPTIONS) if END_OF_OPTIONS in args else len(args)
         cli = find_cli()
         compare_version(cli)
+        job = in_a_job()
+        command = [str(cli), "tunnel", *args[:end], *named, *args[end:]]
+        if not job:
+            command.insert(1, APPROVAL_OPTION)
         try:
             self._process = subprocess.Popen(
-                [str(cli), "tunnel", *args[:end], *named, *args[end:]],
+                command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
         except OSError as error:
             raise EnodixError(f"cannot start {cli}: {error}") from error
+        if not job:
+            # The approval of the user's earlier yes, on the first line;
+            # stdin then stays open for as long as the tunnels are used.
+            assert self._process.stdin is not None
+            try:
+                self._process.stdin.write(approval_line())
+                self._process.stdin.flush()
+            except OSError:
+                pass
         self.hosts: Dict[str, Dict[str, Any]] = {}
         self._folder: Optional[Path] = None
         assert self._process.stdout is not None and self._process.stderr is not None
@@ -124,6 +141,7 @@ class Tunnels:
                     f"{cli} speaks another format than {FORMAT}: install the package that "
                     "ships with that version of the app"
                 )
+            keep_approval(answer)
             self._take(answer["tunnels"])
         except Exception:
             self.close()

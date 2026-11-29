@@ -34,11 +34,18 @@ use crate::session::{
 };
 use crate::workspace::{Folder, HostId, JumpChainError, Protocol, ResolvedHost, Workspace};
 
+mod access;
 mod agent;
 mod keychain;
 mod secrets;
 mod vault;
 
+pub(crate) use access::Members;
+pub use access::{
+    AgentAccess, AgentApproval, AgentDecision, AgentQuestion, AgentRequest, AgentRequestKind,
+    AgentToken, JobGrant, AGENT_TOKEN_VARIABLE, APPROVAL_LIFETIME, CLI_NAME, MAX_QUESTIONS,
+    MAX_WAITING, QUESTION_TIMEOUT, RECENT_REQUESTS, REFUSALS_BEFORE_DELAY, REFUSAL_DELAY, REFUSED,
+};
 pub use agent::{
     AgentEndpoint, AgentError, AgentServer, AgentStore, HostCredentials, NamedSecret, AGENT_SOCKET,
 };

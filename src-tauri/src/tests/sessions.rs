@@ -274,7 +274,11 @@ fn backspace_and_delete_send_what_the_host_wants_and_only_when_typed() {
 
     // The scripted shell echoes what it receives. Only a typed key changes:
     // the same bytes pasted, or sent as the terminal's reply, do not.
-    session.send(b"\x7f", "pasted");
+    // A paste goes with its plan's token (#116); a DEL asks, so the plan
+    // is approved as the user's yes would.
+    let planned = app.call("paste_plan", json!({ "id": session.id, "text": "\u{7f}" }));
+    app.call("paste_approve", json!({ "token": planned["token"] }));
+    session.send_with(b"\x7f", "pasted", planned["token"].clone());
     session.send(b"\x7f", "reply");
     session.send(b"|", "typed");
     session.output_showing("\x7f\x7f|");
@@ -329,7 +333,7 @@ fn a_reconnect_by_hand_or_after_a_drop_takes_the_keys_the_host_has_now() {
     // reconnecting by hand sends the new key.
     fs::write(root.join("r1.yaml"), file("backspace: control-h\n")).unwrap();
     open(&app, &root);
-    session.send(b"exit\r", "typed");
+    session.type_text("exit\r");
     session.closed();
     session.reconnect().expect("the host reconnects");
     session.connected();
@@ -342,7 +346,7 @@ fn a_reconnect_by_hand_or_after_a_drop_takes_the_keys_the_host_has_now() {
     // interface calls the same command) takes the default again.
     fs::write(root.join("r1.yaml"), file("")).unwrap();
     open(&app, &root);
-    session.send(b"drop\r", "typed");
+    session.type_text("drop\r");
     session.closed();
     session.reconnect().expect("the host reconnects");
     session.connected();

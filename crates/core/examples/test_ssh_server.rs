@@ -2,7 +2,7 @@
 //! tried by hand without a real device:
 //!
 //! ```text
-//! cargo run -p enodix-core --example test_ssh_server -- 2222 [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>]
+//! cargo run -p enodix-core --example test_ssh_server -- 2222 [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>]
 //! ```
 //!
 //! Port 0 (for any of them) takes a free one; the lines printed name it.
@@ -28,7 +28,10 @@
 //! a passphrase; without `--device`, the first server's) and `agent`, and
 //! the secret `netbox-token`. It prints them, secrets included, as one
 //! JSON line after `credential agent: `, for the Python bridge's tests
-//! (`python/tests`). It also prints each server's host key (`host key: `,
+//! (`python/tests`). Its "user" says yes to every question the agent asks,
+//! and writes a line for each into `agent-questions.txt` in the data folder,
+//! so that a test can tell how often the user was asked. It also prints
+//! each server's host key (`host key: `,
 //! `device host key: `), for tests that trust them as the app would. With
 //! `--sftp`, the first server and the `--device` server serve the folder
 //! (created if missing) over SFTP, as `/` (`tests/support/sftp.rs`); without
@@ -46,6 +49,10 @@
 //! its MACs, `support::algorithms::FakeDevice`) listens on the given port:
 //! it sends its key exchange offer and nothing more, so the app's failure
 //! card offers the system's ssh client, which never logs in to it either.
+//! With `--small-group-device`, a server with the same logins that does
+//! only the Diffie-Hellman group exchange and sends a 1024-bit group
+//! listens on the given port: the app refuses the group even with the
+//! legacy-crypto switch on, and its failure card says so (#83).
 //! The shells behind them are
 //! scripted; see `tests/support/mod.rs` and `tests/support/telnet.rs` for
 //! their commands.
@@ -64,7 +71,7 @@ const DEVICE_HOSTNAME: &str = "lab-r1";
 
 fn usage() -> ! {
     eprintln!(
-        "usage: test_ssh_server [port] [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>]"
+        "usage: test_ssh_server [port] [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>]"
     );
     std::process::exit(2);
 }
@@ -81,6 +88,7 @@ async fn main() {
     let mut scp_only = None;
     let mut banner_port = None;
     let mut unsupported_port = None;
+    let mut small_group_port = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--agent" {
@@ -111,6 +119,9 @@ async fn main() {
         } else if arg == "--unsupported-device" {
             let port = args.next().unwrap_or_else(|| usage());
             unsupported_port = Some(port.parse().unwrap_or_else(|_| usage()));
+        } else if arg == "--small-group-device" {
+            let port = args.next().unwrap_or_else(|| usage());
+            small_group_port = Some(port.parse().unwrap_or_else(|_| usage()));
         } else if arg == "--telnet" {
             let port = args.next().unwrap_or_else(|| usage());
             telnet_port = Some(port.parse().unwrap_or_else(|_| usage()));
@@ -163,6 +174,20 @@ async fn main() {
     };
     let unsupported = match unsupported_port {
         Some(port) => Some(support::algorithms::FakeDevice::start_on(port, md5_only()).await),
+        None => None,
+    };
+    let small_group = match small_group_port {
+        Some(port) => {
+            let preferred = russh::Preferred {
+                kex: vec![russh::kex::DH_GEX_SHA256, russh::kex::DH_GEX_SHA1].into(),
+                ..russh::Preferred::default()
+            };
+            let device = support::TestSshServer::start_on_with_algorithms(port, preferred).await;
+            device
+                .quirks()
+                .send_group(russh::kex::dh::groups::DH_GROUP1);
+            Some(device)
+        }
         None => None,
     };
     let telnet = match telnet_port {
@@ -234,6 +259,12 @@ async fn main() {
         println!(
             "device with unsupported algorithms only listening on 127.0.0.1:{}",
             unsupported.port()
+        );
+    }
+    if let Some(small_group) = &small_group {
+        println!(
+            "device with a 1024-bit group exchange listening on 127.0.0.1:{}",
+            small_group.port()
         );
     }
     if let Some(telnet) = &telnet {
@@ -315,6 +346,9 @@ fn serve_credentials(
     let agent = AgentServer::start(
         AgentEndpoint::for_data_folder(folder),
         std::sync::Arc::new(store),
+        // The smoke's binary asks as a program outside a job: this test
+        // server's "user" says yes to it at once.
+        approving(scope, folder),
     )
     .unwrap_or_else(|error| {
         eprintln!("cannot serve credentials for {}: {error}", folder.display());
@@ -328,4 +362,33 @@ fn serve_credentials(
     });
     println!("credential agent: {described}");
     agent
+}
+
+/// What the agent answers a program outside a job (this test) once the
+/// user has said yes: here, the user always says yes at once (#95).
+/// Each question is written as a line of `agent-questions.txt` in
+/// `folder`.
+fn approving(
+    scope: &str,
+    folder: &std::path::Path,
+) -> std::sync::Arc<enodix_core::credentials::AgentAccess> {
+    use std::io::Write;
+
+    let access = enodix_core::credentials::AgentAccess::open_to(scope);
+    let answering = std::sync::Arc::downgrade(&access);
+    let log = folder.join("agent-questions.txt");
+    access.on_question(move |question| {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+        {
+            let _ = writeln!(file, "{} {}", question.id, question.name);
+        }
+        if let Some(access) = answering.upgrade() {
+            access.answer_question(question.id, true);
+        }
+        true
+    });
+    access
 }

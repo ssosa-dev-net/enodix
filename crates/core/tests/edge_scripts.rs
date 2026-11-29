@@ -174,6 +174,7 @@ fn options(python: &FakePython, role: &str, pids: &Path, extra: &[(&str, String)
             interpreter: python.path.clone(),
             cli: None,
             environment,
+            agent: None,
         }),
         ..JobOptions::default()
     }
@@ -538,6 +539,7 @@ async fn a_package_the_script_needs_missing_shows_pythons_words() {
             interpreter: python.executable.clone(),
             cli: None,
             environment: Vec::new(),
+            agent: None,
         }),
         ..JobOptions::default()
     };
