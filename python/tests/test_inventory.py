@@ -154,7 +154,34 @@ class Inventories(BridgeTest):
         self.assertNotIn("bastion.yaml,", warning)
 
 
+HOST_KEY_OPTIONS = {
+    "ssh_strict",
+    "system_host_keys",
+    "alt_host_keys",
+    "alt_key_file",
+    "auth_strict_key",
+    "ssh_known_hosts_file",
+}
+
+
+def login_extras(host: object, library: str) -> dict:
+    """A host's connection extras for a library without the host-key
+    options, which are not what these tests are about."""
+    extras = dict(host.get_connection_parameters(library).extras or {})  # type: ignore[attr-defined]
+    if library == "napalm":
+        extras["optional_args"] = {
+            key: value for key, value in extras["optional_args"].items() if key not in HOST_KEY_OPTIONS
+        }
+        return extras
+    return {key: value for key, value in extras.items() if key not in HOST_KEY_OPTIONS}
+
+
 class Logins(BridgeTest):
+    def setUp(self) -> None:
+        super().setUp()
+        # The login only goes to a host whose key the app trusts.
+        self.trust_device()
+
     def load(self, *hosts: str) -> Inventory:
         return EnodixInventory(str(self.workspace.root), hosts=list(hosts)).load()
 
@@ -195,9 +222,9 @@ class Logins(BridgeTest):
         netmiko = host.get_connection_parameters("netmiko")
         self.assertEqual(netmiko.username, lab["username"])
         self.assertEqual(netmiko.password, lab["auth"]["password"])
-        self.assertEqual(netmiko.extras, {"secret": lab["enable_secret"]})
+        self.assertEqual(login_extras(host, "netmiko"), {"secret": lab["enable_secret"]})
         scrapli = host.get_connection_parameters("scrapli")
-        self.assertEqual(scrapli.extras, {"auth_secondary": lab["enable_secret"]})
+        self.assertEqual(login_extras(host, "scrapli"), {"auth_secondary": lab["enable_secret"]})
         # Secrets stay out of the data, which scripts print.
         self.assertNotIn(lab["auth"]["password"], repr(host.data))
 
@@ -210,15 +237,15 @@ class Logins(BridgeTest):
         key_file = keys["auth"]["key_file"]
         passphrase = keys["auth"]["passphrase"]
         self.assertEqual(
-            host.get_connection_parameters("netmiko").extras,
+            login_extras(host, "netmiko"),
             {"use_keys": True, "key_file": key_file, "passphrase": passphrase},
         )
         self.assertEqual(
-            host.get_connection_parameters("scrapli").extras,
+            login_extras(host, "scrapli"),
             {"auth_private_key": key_file, "auth_private_key_passphrase": passphrase},
         )
         self.assertEqual(
-            host.get_connection_parameters("napalm").extras,
+            login_extras(host, "napalm"),
             {"optional_args": {"use_keys": True, "key_file": key_file, "passphrase": passphrase}},
         )
 
@@ -228,7 +255,7 @@ class Logins(BridgeTest):
         self.assertIsNone(host.password)
         self.assertEqual(host["enodix"]["login"], "agent")
         self.assertEqual(
-            host.get_connection_parameters("netmiko").extras,
+            login_extras(host, "netmiko"),
             {"use_keys": True, "allow_agent": True},
         )
 
@@ -249,7 +276,11 @@ class Logins(BridgeTest):
     def test_one_question_per_profile(self) -> None:
         self.workspace.write("devices/r-pass2.yaml", "address: 127.0.0.2\n")
         with mock.patch("enodix.nornir.credentials", wraps=enodix.credentials) as asked:
-            inventory = self.load("devices/r-pass.yaml", "devices/r-pass2.yaml", "devices/r-key.yaml")
+            inventory = EnodixInventory(
+                str(self.workspace.root),
+                hosts=["devices/r-pass.yaml", "devices/r-pass2.yaml", "devices/r-key.yaml"],
+                allow_unchecked_host_keys=["devices/r-pass2.yaml"],
+            ).load()
         self.assertEqual(asked.call_count, 2)
         first, second, _ = inventory.hosts.values()
         self.assertEqual(first.password, self.server.profile("lab")["auth"]["password"])
@@ -275,6 +306,8 @@ class DashedNames(BridgeTest):
         )
         login = enodix.credentials(root, "-spare.yaml")
         self.assertEqual(login["username"], self.server.profile("lab")["username"])
+        self.trust_device()
+        self.workspace.write("-spare.yaml", f"address: 127.0.0.1\nport: {self.server.device_port}\ncredential_profile: lab\n")
         inventory = EnodixInventory(str(root), hosts=["-spare.yaml"]).load()
         self.assertEqual(inventory.hosts["-spare.yaml"].username, login["username"])
         # A workspace folder given by a relative name that starts with -.

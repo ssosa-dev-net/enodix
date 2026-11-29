@@ -222,8 +222,9 @@ the app trusts when the Python package sets them up: through a tunnel, and
 for a host reached directly too (Netmiko, scrapli, NAPALM's
 Netmiko-based drivers). **Fill in from devices** sends no login to a host
 whose key the app has not trusted yet. The Nornir plugin still connects to
-such a host with its library's own check (Netmiko's accepts any key) and
-names it in a warning; connect to each host once in the app, and trust and
+such a host only when you ask for it by name (`allow_unchecked_host_keys`):
+by default it gets no username, password, key or enable secret, and a
+warning names it. Connect to each host once in the app, and trust and
 remember its key, before a script logs in to it.
 
 ## Every connection the app can make

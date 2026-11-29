@@ -35,6 +35,7 @@ class ScriptJob(BridgeTest):
                 inventory = EnodixInventory(credentials=False).load()
             self.assertEqual(set(inventory.hosts), {"devices/r-pass.yaml", "Madrid/core-r1.yaml"})
             self.assertEqual(set(inventory.groups), {"devices", "Madrid"})
+            self.trust_device()
             limited = EnodixInventory(folder="devices").load()
             self.assertEqual(set(limited.hosts), {"devices/r-pass.yaml"})
             lab = self.server.profile("lab")

@@ -141,11 +141,26 @@ host reached directly against them, as it does a tunnelled one (below): a
 known-hosts file per host with those keys, and checking turned on for
 Netmiko, scrapli and NAPALM's Netmiko-based drivers. A device answering with
 another key is refused. `enodix.host_key_checked` says whether a host's key
-is checked so; a host the app trusts no key for yet (never connected to in
-the app) is not, its library's own check applies (Netmiko's accepts any
-key), and the plugin's warning names it. Connect to such a host once in the
-app and trust and remember its key; `nr.filter(F(enodix__host_key_checked=True))`
-keeps only the checked ones.
+is checked so. A host the app trusts no key for yet (never connected to in
+the app) gets **no login**: no username, password, key or enable secret
+(`enodix.login_withheld` says why, the plugin's warning names it), because
+its library would accept any key and send the password to whoever answered.
+That goes for a host behind jump hosts that could not be tunnelled too.
+Connect to such a host once in the app and trust and remember its key.
+Telnet and serial hosts have no host key and are unchanged.
+
+To send the login to a host whose key is not trusted, on purpose, name it:
+
+```python
+InitNornir(inventory={"plugin": "EnodixInventory", "options": {
+    "workspace": r"C:\Work\inventory",
+    "allow_unchecked_host_keys": ["Madrid/lab-r1.yaml"],  # or True for all
+}})
+```
+
+The library's own check then applies (Netmiko's accepts any key), and a
+warning says each such host receives its password from whoever answers.
+`nr.filter(F(enodix__host_key_checked=True))` keeps only the checked ones.
 
 ### Hosts behind jump hosts
 

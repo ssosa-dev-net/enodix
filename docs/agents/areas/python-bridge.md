@@ -31,7 +31,8 @@ filter=|hosts=)`, `credentials(ws, id)`, `secret(ws, name)` → value;
   `host_key_options` are in `tunnels.md`.
   `enodix.nornir.EnodixInventory` (entry point `nornir.plugins.inventory`
   `EnodixInventory`; options `workspace`, `folder|filter|hosts`,
-  `credentials` (default true), `tunnels`, `tunnel_ports` (#93)),
+  `credentials` (default true), `tunnels`, `tunnel_ports` (#93),
+  `allow_unchecked_host_keys` (#92: see below)),
   `build_inventory(export, logins, tunnelled, tunnel_failure,
 tunnel_ports)`: host
   name = host id, hostname = address, port/platform resolved (platform as
@@ -46,7 +47,23 @@ jump_chain_error, behind_jump_host, withheld, custom`); `tags`/`enodix`
   connection options `netmiko` (`use_keys, key_file, passphrase`),
   `scrapli` (`auth_private_key[_passphrase]`), `napalm` (`optional_args`
   same as netmiko); agent → `use_keys, allow_agent`; enable secret →
-  `secret` / `auth_secondary`. Secrets never go into host data. Hosts
+  `secret` / `auth_secondary`. Secrets never go into host data. **No login to an unchecked host (#92):**
+  an SSH host with no checked key (`enodix.host_key_checked` False: the app
+  trusts no key for it, or it is behind jump hosts and not tunnelled) gets
+  no `username`, `password`, key or secret options and
+  `enodix.login_withheld` (the reason; `None` otherwise), one warning
+  naming them. Option `allow_unchecked_host_keys` (`False`, `True` or host
+  ids; `_allowed` refuses a str, a number or non-str ids with ValueError so
+  a typo cannot turn it off; also an argument of `build_inventory`) gives
+  the login back to those hosts with one loud warning ("man in the middle")
+  and no host-key options. Telnet/serial and `credentials=False` are
+  untouched. Tests: `test_host_keys.py` (every login kind withheld and
+  nothing secret in the data, trusted host kept and not named, named host
+  only, `True`, bad option values, jump host not tunnelled, telnet, a
+  Netmiko task refused with the wrong key from a local server and accepted
+  with the right one); `BridgeTest.trust_device()` for the tests that log
+  in. Not verified: scrapli and NAPALM against a wrong key (their options
+  are asserted, not run). Hosts
   behind jump hosts (`behind_jump_host` = jump hosts or a broken chain, or
   since #127 a telnet host with a jump host: `_tunnel._behind_any`) go
   through tunnels (#60, below); a telnet one gets `tunnel_error` =
