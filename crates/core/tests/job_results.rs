@@ -19,7 +19,7 @@ use enodix_core::job::{
 };
 use enodix_core::workspace::{HostId, Workspace};
 use support::workspaces::files;
-use support::{TestSshServer, PASSWORD, USERNAME, WAIT};
+use support::{EchoStyle, TestSshServer, PASSWORD, USERNAME, WAIT};
 use tempfile::TempDir;
 
 /// A workspace with an id, made of `files` (relative path, text).
@@ -656,4 +656,738 @@ fn a_running_run_is_neither_deleted_nor_exported() {
     assert!(runs.running(ws).is_empty());
     runs.delete(ws, &interrupted).unwrap();
     runs.delete(ws, &running).unwrap();
+}
+
+/// A snippet step answering `answers`.
+fn answering(name: &str, answers: &[(&str, &str)]) -> JobStep {
+    JobStep::Snippet {
+        name: name.into(),
+        answers: answers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    }
+}
+
+#[tokio::test]
+async fn a_kept_run_holds_no_secret_answer_and_its_echo_is_masked() {
+    let r1 = TestSshServer::start_device("r1").await;
+    let temp = TempDir::new().unwrap();
+    let workspace = workspace(
+        &temp,
+        &[
+            ("Site/_folder.yaml", "credential_profile: lab\n".into()),
+            ("Site/r1.yaml", host(r1.port())),
+            (
+                "_snippets.yaml",
+                "pw: configure vlan {{vlan}} pass {{enable_password}}\n".into(),
+            ),
+        ],
+    );
+    let store = store(&workspace);
+    let step = answering("pw", &[("vlan", "42"), ("enable_password", "hunter2xyz")]);
+    let planned = plan(&workspace, &store, &folder("Site"), &step);
+    assert!(planned.ready());
+    let runs = RunStore::new(temp.path().join("jobs"));
+    let mut recorder = runs
+        .begin(id(&workspace), &folder("Site"), &planned)
+        .unwrap();
+    let run_id = recorder.id().to_string();
+    let mut job = job::start(&support::manager(), planned, JobOptions::default()).unwrap();
+    let report = tokio::time::timeout(WAIT * 3, async {
+        loop {
+            let event = job.next().await.expect("the job ended without a report");
+            // What the interface would be shown, too.
+            if let JobEvent::Output { text, .. } = &event {
+                assert!(!text.contains("hunter2xyz"), "{text}");
+            }
+            recorder.record(&event).unwrap();
+            if let JobEvent::Finished(report) = event {
+                return report;
+            }
+        }
+    })
+    .await
+    .expect("the job did not finish");
+
+    let shown = &report.hosts[0].output;
+    assert_eq!(report.hosts[0].state, HostState::Done, "{shown}");
+    assert!(shown.contains("configure vlan 42 pass ********"), "{shown}");
+    // Nothing on disk holds it, in the description or in the output.
+    let folder_of_run = runs.root().join(id(&workspace)).join(&run_id);
+    for file in files(&folder_of_run).iter().filter(|f| !f.ends_with('/')) {
+        let text = fs::read_to_string(folder_of_run.join(file)).unwrap();
+        assert!(!text.contains("hunter2xyz"), "{file}: {text}");
+    }
+    let description = fs::read_to_string(folder_of_run.join(RUN_FILE)).unwrap();
+    assert!(description.contains("vlan"), "{description}");
+    assert!(!description.contains("enable_password"), "{description}");
+
+    // Run again asks for it, and only for it.
+    let kept = runs.run(id(&workspace), &run_id).unwrap();
+    assert_eq!(kept.step, answering("pw", &[("vlan", "42")]));
+    let again = job::plan_again(&workspace, &Profiles::new(&store, &workspace), &kept).unwrap();
+    assert!(!again.ready());
+    assert_eq!(again.missing_variables, ["enable_password"]);
+}
+
+/// Keeps a run in `runs`, then writes its description back as an older
+/// version did, with `step_yaml` for its step: returns the run's folder.
+fn run_kept_by_an_older_version(
+    runs: &RunStore,
+    workspace: &Workspace,
+    planned: &JobPlan,
+    step_yaml: &str,
+) -> std::path::PathBuf {
+    let mut recorder = runs.begin(id(workspace), &folder("Site"), planned).unwrap();
+    record_finished(&mut recorder, planned, &["pass hunter2xyz\n", "two\n"]);
+    let folder = runs.root().join(id(workspace)).join(recorder.id());
+    let text = fs::read_to_string(folder.join(RUN_FILE)).unwrap();
+    let start = text.find("step:").unwrap();
+    let end = text[start..].find("\nstarted:").unwrap() + start + 1;
+    let old = format!("{}step:\n{step_yaml}{}", &text[..start], &text[end..]);
+    fs::write(folder.join(RUN_FILE), old).unwrap();
+    folder
+}
+
+#[test]
+fn old_runs_are_cleaned_once_of_secret_answers_and_nothing_else() {
+    let temp = TempDir::new().unwrap();
+    let (workspace, _store, planned) = site(&temp);
+    let runs = RunStore::new(temp.path().join("jobs"));
+    let with_secrets = "  kind: snippet\n  name: show\n  answers:\n    enable_password: hunter2xyz\n    snmp_community: public123\n    vlan: '42'\n";
+    let dirty = run_kept_by_an_older_version(&runs, &workspace, &planned, with_secrets);
+    let plain = "  kind: snippet\n  name: show\n  answers:\n    vlan: '7'\n";
+    let untouched = run_kept_by_an_older_version(&runs, &workspace, &planned, plain);
+    let script = run_kept_by_an_older_version(
+        &runs,
+        &workspace,
+        &planned,
+        "  kind: script\n  path: tools/key.py\n",
+    );
+    let before: Vec<String> = [&dirty, &untouched, &script]
+        .iter()
+        .map(|f| fs::read_to_string(f.join(RUN_FILE)).unwrap())
+        .collect();
+    let outputs_before = files(&dirty);
+    let output_text = fs::read_to_string(dirty.join("output/Site/r1.txt")).unwrap();
+    // A stale file of an interrupted clean-up is no harm.
+    fs::write(dirty.join("run.yaml.cleaning"), "half").unwrap();
+
+    // Read now, an old run already shows no secret.
+    let ws = id(&workspace);
+    let shown = runs
+        .run(ws, dirty.file_name().unwrap().to_str().unwrap())
+        .unwrap();
+    assert_eq!(shown.step, answering("show", &[("vlan", "42")]));
+
+    let cleaned = runs.clean_secret_answers();
+    assert_eq!((cleaned.runs, cleaned.answers), (1, 2), "{cleaned:?}");
+    assert!(cleaned.failed.is_empty());
+    let after = fs::read_to_string(dirty.join(RUN_FILE)).unwrap();
+    assert!(!after.contains("hunter2xyz") && !after.contains("public123"));
+    assert!(after.contains("vlan") && after.contains("42"), "{after}");
+    // Only those two lines are gone from the description.
+    let expected: Vec<&str> = before[0]
+        .lines()
+        .filter(|l| !l.contains("enable_password") && !l.contains("snmp_community"))
+        .collect();
+    let got: Vec<&str> = after.lines().collect();
+    assert_eq!(got, expected);
+    assert_eq!(
+        fs::read_to_string(untouched.join(RUN_FILE)).unwrap(),
+        before[1]
+    );
+    assert_eq!(
+        fs::read_to_string(script.join(RUN_FILE)).unwrap(),
+        before[2]
+    );
+    assert_eq!(
+        fs::read_to_string(dirty.join("output/Site/r1.txt")).unwrap(),
+        output_text
+    );
+    let mut now = files(&dirty);
+    now.retain(|f| f != "run.yaml.cleaning");
+    let mut was = outputs_before;
+    was.retain(|f| f != "run.yaml.cleaning");
+    assert_eq!(now, was);
+
+    // Twice: nothing more to do, nothing rewritten.
+    assert_eq!(runs.clean_secret_answers(), Default::default());
+    assert_eq!(fs::read_to_string(dirty.join(RUN_FILE)).unwrap(), after);
+}
+
+#[test]
+fn the_clean_up_reports_once_and_leaves_a_damaged_run_as_it_was() {
+    let temp = TempDir::new().unwrap();
+    let (workspace, _store, planned) = site(&temp);
+    let runs = RunStore::new(temp.path().join("jobs"));
+    let dirty = run_kept_by_an_older_version(
+        &runs,
+        &workspace,
+        &planned,
+        "  kind: snippet\n  name: show\n  answers:\n    enable_password: hunter2xyz\n",
+    );
+    let broken = temp
+        .path()
+        .join("jobs")
+        .join(id(&workspace))
+        .join("2020-01-01_00-00-00");
+    fs::create_dir_all(&broken).unwrap();
+    fs::write(broken.join(RUN_FILE), "step: [unclosed\n").unwrap();
+
+    let first = runs.clean_secret_answers_once().expect("the first start");
+    assert_eq!((first.runs, first.answers), (1, 1));
+    assert_eq!(first.failed.len(), 1, "{first:?}");
+    assert_eq!(
+        fs::read_to_string(broken.join(RUN_FILE)).unwrap(),
+        "step: [unclosed\n"
+    );
+    // A failure means it looks again at the next start.
+    let second = runs.clean_secret_answers_once().expect("tried again");
+    assert_eq!((second.runs, second.failed.len()), (0, 1));
+    fs::remove_dir_all(&broken).unwrap();
+    let third = runs.clean_secret_answers_once().expect("last try");
+    assert!(third.failed.is_empty());
+    assert!(runs.clean_secret_answers_once().is_none());
+    assert!(!fs::read_to_string(dirty.join(RUN_FILE))
+        .unwrap()
+        .contains("hunter2xyz"));
+}
+
+#[tokio::test]
+async fn a_failure_reason_that_quotes_the_line_sent_hides_the_secret_answer() {
+    let r1 = TestSshServer::start_device("r1").await;
+    let temp = TempDir::new().unwrap();
+    let workspace = workspace(
+        &temp,
+        &[
+            ("Site/_folder.yaml", "credential_profile: lab\n".into()),
+            ("Site/r1.yaml", host(r1.port())),
+            ("_snippets.yaml", "pw: hang {{snmp_community}}\n".into()),
+        ],
+    );
+    let store = store(&workspace);
+    // Quotes and a backslash: a reason shows the line escaped.
+    let secret = r#"s3cr"et\comm"#;
+    let step = answering("pw", &[("snmp_community", secret)]);
+    let planned = plan(&workspace, &store, &folder("Site"), &step);
+    let runs = RunStore::new(temp.path().join("jobs"));
+    let mut recorder = runs
+        .begin(id(&workspace), &folder("Site"), &planned)
+        .unwrap();
+    let run_id = recorder.id().to_string();
+    let options = JobOptions {
+        command_timeout: std::time::Duration::from_secs(1),
+        command_limit: std::time::Duration::from_secs(2),
+        ..JobOptions::default()
+    };
+    let mut job = job::start(&support::manager(), planned, options).unwrap();
+    let mut seen = Vec::new();
+    let report = tokio::time::timeout(WAIT * 3, async {
+        loop {
+            let event = job.next().await.expect("the job ended without a report");
+            seen.push(format!("{event:?}"));
+            recorder.record(&event).unwrap();
+            if let JobEvent::Finished(report) = event {
+                return report;
+            }
+        }
+    })
+    .await
+    .expect("the job did not finish");
+
+    let HostState::Failed { reason } = &report.hosts[0].state else {
+        panic!("{:?}", report.hosts[0].state);
+    };
+    assert!(
+        reason.starts_with("no prompt after \"hang ********\""),
+        "{reason}"
+    );
+    // Neither an event, nor the report, nor any file holds it, plain or
+    // as the reason quotes it.
+    let escaped = format!("{secret:?}");
+    let escaped = &escaped[1..escaped.len() - 1];
+    for text in &seen {
+        assert!(!text.contains(secret) && !text.contains(escaped), "{text}");
+    }
+    let folder_of_run = runs.root().join(id(&workspace)).join(&run_id);
+    for file in files(&folder_of_run).iter().filter(|f| !f.ends_with('/')) {
+        let text = fs::read_to_string(folder_of_run.join(file)).unwrap();
+        assert!(!text.contains(secret) && !text.contains(escaped), "{text}");
+    }
+    let kept = runs.run(id(&workspace), &run_id).unwrap();
+    assert!(
+        matches!(&kept.hosts[0].state, HostState::Failed { reason } if reason.contains("hang ********")),
+        "{:?}",
+        kept.hosts[0].state
+    );
+}
+
+#[test]
+fn old_failure_reasons_are_cleaned_read_and_exported_without_the_secret() {
+    let temp = TempDir::new().unwrap();
+    let (workspace, _store, planned) = site(&temp);
+    let runs = RunStore::new(temp.path().join("jobs"));
+    let mut recorder = runs
+        .begin(id(&workspace), &folder("Site"), &planned)
+        .unwrap();
+    let host = planned.hosts[0].id.clone();
+    recorder
+        .record(&JobEvent::State {
+            host: host.clone(),
+            state: HostState::Failed {
+                reason:
+                    "no prompt after \"hang s3cr3tcomm\": the device showed nothing more for 1 s"
+                        .into(),
+            },
+        })
+        .unwrap();
+    record_finished(&mut recorder, &planned, &["", ""]);
+    let kept = runs.root().join(id(&workspace)).join(recorder.id());
+    let ws = id(&workspace);
+    let run_id = recorder.id().to_string();
+    // Written as an older version did: the answer in the step, the reason
+    // quoting it, and a host name that holds the same text, which stays.
+    let text = fs::read_to_string(kept.join(RUN_FILE)).unwrap();
+    let start = text.find("step:").unwrap();
+    let end = text[start..].find("\nstarted:").unwrap() + start + 1;
+    let old = format!(
+        "{}step:\n  kind: snippet\n  name: show\n  answers:\n    snmp_community: s3cr3tcomm\n{}",
+        &text[..start],
+        &text[end..]
+    )
+    .replace(
+        "state:\n    kind: done\n  file: output/Site/r1.txt",
+        "state:\n    kind: failed\n    reason: 'no prompt after \"hang s3cr3tcomm\": the device showed nothing more for 1 s'\n  file: output/Site/r1.txt",
+    )
+    .replace("name: r1", "name: s3cr3tcomm-r1");
+    fs::write(kept.join(RUN_FILE), &old).unwrap();
+    assert!(old.contains("reason: 'no prompt after \"hang s3cr3tcomm\""));
+
+    // Read before the clean-up, a run shows no secret.
+    let shown = runs.run(ws, &run_id).unwrap();
+    assert!(
+        matches!(&shown.hosts[0].state, HostState::Failed { reason } if reason.contains("hang ********")),
+        "{:?}",
+        shown.hosts[0].state
+    );
+    // Exported before the clean-up, it is cleaned in the copy only.
+    let out = temp.path().join("out");
+    fs::create_dir_all(&out).unwrap();
+    let copy = runs.export(ws, &run_id, &out).unwrap();
+    let exported = fs::read_to_string(copy.join(RUN_FILE)).unwrap();
+    assert!(!exported.contains("hang s3cr3tcomm") && !exported.contains("snmp_community"));
+    assert_eq!(fs::read_to_string(kept.join(RUN_FILE)).unwrap(), old);
+
+    let cleaned = runs.clean_secret_answers();
+    assert_eq!((cleaned.runs, cleaned.answers), (1, 1), "{cleaned:?}");
+    let after = fs::read_to_string(kept.join(RUN_FILE)).unwrap();
+    assert!(after.contains("hang ********"), "{after}");
+    assert!(!after.contains("hang s3cr3tcomm"), "{after}");
+    // Only the answer and the reason changed: the name that happens to
+    // hold the same text is not rewritten.
+    assert!(after.contains("name: s3cr3tcomm-r1"), "{after}");
+    assert_eq!(runs.clean_secret_answers(), Default::default());
+}
+
+/// Runs `step` of `snippets` on one device with short timeouts and keeps
+/// it: the report and the run's id.
+async fn run_kept(
+    temp: &TempDir,
+    snippets: &str,
+    step: &JobStep,
+) -> (JobReport, RunStore, Workspace, String) {
+    let (report, _, runs, workspace, run_id) =
+        run_kept_echoing(temp, EchoStyle::Normal, snippets, step).await;
+    (report, runs, workspace, run_id)
+}
+
+/// [`run_kept`] on a device that echoes in `echo`'s style; also gives every
+/// event the job sent, as text.
+async fn run_kept_echoing(
+    temp: &TempDir,
+    echo: EchoStyle,
+    snippets: &str,
+    step: &JobStep,
+) -> (JobReport, Vec<String>, RunStore, Workspace, String) {
+    let r1 = TestSshServer::start_device("r1").await;
+    r1.quirks().echo(echo);
+    let workspace = workspace(
+        temp,
+        &[
+            ("Site/_folder.yaml", "credential_profile: lab\n".into()),
+            ("Site/r1.yaml", host(r1.port())),
+            ("_snippets.yaml", snippets.into()),
+        ],
+    );
+    let store = store(&workspace);
+    let planned = plan(&workspace, &store, &folder("Site"), step);
+    let runs = RunStore::new(temp.path().join("jobs"));
+    let mut recorder = runs
+        .begin(id(&workspace), &folder("Site"), &planned)
+        .unwrap();
+    let run_id = recorder.id().to_string();
+    let options = JobOptions {
+        command_timeout: std::time::Duration::from_secs(1),
+        command_limit: std::time::Duration::from_secs(2),
+        ..JobOptions::default()
+    };
+    let mut job = job::start(&support::manager(), planned, options).unwrap();
+    let mut events = Vec::new();
+    let report = tokio::time::timeout(WAIT * 3, async {
+        loop {
+            let event = job.next().await.expect("the job ended without a report");
+            events.push(format!("{event:?}"));
+            recorder.record(&event).unwrap();
+            if let JobEvent::Finished(report) = event {
+                return report;
+            }
+        }
+    })
+    .await
+    .expect("the job did not finish");
+    drop(r1);
+    (report, events, runs, workspace, run_id)
+}
+
+#[tokio::test]
+async fn short_or_common_answers_do_not_turn_ordinary_output_into_asterisks() {
+    let temp = TempDir::new().unwrap();
+    // A one-character answer, one equal to a word the output shows, and one
+    // inside a longer word of it. Each line is printed back by the device.
+    let snippets = "k: |\n  echo 10.1.1.1 a {{key_id}} and a plan\n  echo show interfaces {{psk}} showing\n  echo banana {{token}} bananas\n";
+    let step = answering("k", &[("key_id", "a"), ("psk", "show"), ("token", "an")]);
+    let (report, runs, workspace, run_id) = run_kept(&temp, snippets, &step).await;
+    let shown = &report.hosts[0].output;
+    assert_eq!(report.hosts[0].state, HostState::Done, "{shown}");
+    // What the device printed is the device's: every word is there.
+    for printed in [
+        "10.1.1.1 a a and a plan",
+        "show interfaces show showing",
+        "banana an bananas",
+    ] {
+        assert!(shown.lines().any(|l| l == printed), "{printed}: {shown}");
+    }
+    // Only the echo of what was typed hides the answers.
+    for echoed in [
+        "echo 10.1.1.1 a ******** and a plan",
+        "echo show interfaces ******** showing",
+        "echo banana ******** bananas",
+    ] {
+        assert!(shown.contains(echoed), "{echoed}: {shown}");
+    }
+    assert_eq!(shown.matches("********").count(), 3, "{shown}");
+    // Kept as it was shown, and the run asks again.
+    let kept = runs
+        .output(id(&workspace), &output(&run_id, "Site/r1.yaml"))
+        .unwrap();
+    assert_eq!(&kept, shown);
+}
+
+#[tokio::test]
+async fn a_short_answer_in_a_failure_reason_is_hidden_where_it_was_typed_only() {
+    let temp = TempDir::new().unwrap();
+    // "a" is in "hang", in "after" and in "a" itself.
+    let step = answering("hang", &[("key_id", "a")]);
+    let (report, runs, workspace, run_id) = run_kept(&temp, "hang: hang {{key_id}}\n", &step).await;
+    let HostState::Failed { reason } = &report.hosts[0].state else {
+        panic!("{:?}", report.hosts[0].state);
+    };
+    assert_eq!(
+        reason,
+        "no prompt after \"hang ********\": the device showed nothing more for 1 s"
+    );
+    let kept = runs.run(id(&workspace), &run_id).unwrap();
+    assert_eq!(kept.hosts[0].state, report.hosts[0].state);
+    let shown = &report.hosts[0].output;
+    assert!(shown.contains("hang ********"), "{shown}");
+}
+
+/// An old description whose step answers `answer` to `key_id` and whose
+/// first host failed with `reason`; returns its folder.
+fn old_failure(
+    runs: &RunStore,
+    workspace: &Workspace,
+    planned: &JobPlan,
+    answer: &str,
+    reason: &str,
+) -> std::path::PathBuf {
+    let mut recorder = runs.begin(id(workspace), &folder("Site"), planned).unwrap();
+    record_finished(&mut recorder, planned, &["", ""]);
+    let kept = runs.root().join(id(workspace)).join(recorder.id());
+    let text = fs::read_to_string(kept.join(RUN_FILE)).unwrap();
+    let start = text.find("step:").unwrap();
+    let end = text[start..].find("\nstarted:").unwrap() + start + 1;
+    let old = format!(
+        "{}step:\n  kind: snippet\n  name: show\n  answers:\n    key_id: '{answer}'\n{}",
+        &text[..start],
+        &text[end..]
+    )
+    .replace(
+        "state:\n    kind: done\n  file: output/Site/r1.txt",
+        &format!("state:\n    kind: failed\n    reason: '{reason}'\n  file: output/Site/r1.txt"),
+    );
+    fs::write(kept.join(RUN_FILE), old).unwrap();
+    kept
+}
+
+#[test]
+fn the_clean_up_never_rewrites_text_it_cannot_tell_from_the_answer() {
+    let temp = TempDir::new().unwrap();
+    let (workspace, _store, planned) = site(&temp);
+    let runs = RunStore::new(temp.path().join("jobs"));
+    let tiny_reason = "no prompt after \"key 1\": the device showed nothing more for 10 s";
+    let tiny = old_failure(&runs, &workspace, &planned, "1", tiny_reason);
+    let inside_reason =
+        "no prompt after \"echo banana ban\": the device showed nothing more for 1 s";
+    let inside = old_failure(&runs, &workspace, &planned, "ban", inside_reason);
+    let word_reason =
+        "no prompt after \"show interfaces showing show\": the device showed nothing more for 1 s";
+    let word = old_failure(&runs, &workspace, &planned, "show", word_reason);
+    let sure_reason = "no prompt after \"key s3cr3t\": the device showed nothing more for 1 s";
+    let sure = old_failure(&runs, &workspace, &planned, "s3cr3t", sure_reason);
+
+    let cleaned = runs.clean_secret_answers();
+    assert_eq!((cleaned.runs, cleaned.answers), (4, 4), "{cleaned:?}");
+    let reason_of = |folder: &std::path::PathBuf| {
+        let text = fs::read_to_string(folder.join(RUN_FILE)).unwrap();
+        let line = text
+            .lines()
+            .find(|l| l.trim_start().starts_with("reason:"))
+            .unwrap()
+            .trim();
+        let value = line.strip_prefix("reason: ").unwrap();
+        format!("reason: {}", value.trim_matches(char::from(39)))
+    };
+    // Too short to tell from ordinary text ("1" is in "10"): as it was.
+    assert_eq!(reason_of(&tiny), format!("reason: {tiny_reason}"));
+    assert_eq!(reason_of(&inside), format!("reason: {inside_reason}"));
+    // A whole word is hidden where it was typed, not in a longer word.
+    assert_eq!(
+        reason_of(&word),
+        "reason: no prompt after \"******** interfaces showing ********\": the device showed nothing more for 1 s"
+    );
+    assert_eq!(
+        reason_of(&sure),
+        "reason: no prompt after \"key ********\": the device showed nothing more for 1 s"
+    );
+    // And it says what it left.
+    assert_eq!(cleaned.left.len(), 3, "{:?}", cleaned.left);
+    assert!(cleaned
+        .left
+        .iter()
+        .all(|what| what.contains("the failure reason of Site/r1.yaml")));
+    // The answers themselves are gone from all four.
+    for folder in [&tiny, &inside, &word, &sure] {
+        assert!(!fs::read_to_string(folder.join(RUN_FILE))
+            .unwrap()
+            .contains("key_id"));
+    }
+}
+
+// Where an answer to a secret-looking variable can reach kept text, and
+// the test of each (#94):
+//
+// - the device's echo of the line, in the kept output file, the `Output`
+//   events and the report: `the_echo_is_hidden_whatever_its_blanks_*`,
+//   `an_echo_wrapped_*`, `an_echo_that_arrives_in_two_reads_*`, and
+//   `a_device_that_does_not_echo_*` (nothing is removed);
+// - what a command prints: the device's, kept as printed
+//   (`short_or_common_answers_*`);
+// - failure reasons, in the `State` events, the report and `run.yaml`:
+//   `a_failure_reason_that_quotes_*`, `a_short_answer_in_a_failure_*`,
+//   `a_session_that_ends_*` (the privilege-password question quotes the
+//   same shown line; no test device asks it of a snippet line);
+// - the step in `run.yaml`: `a_kept_run_holds_no_secret_answer_*`;
+// - the cancellation of a run: `a_cancelled_run_keeps_no_secret_answer`;
+// - runs kept before: the clean-up tests, reading and exporting one;
+// - the job log: there is none; a job's text is its events, its report and
+//   the run's files, all covered above.
+
+/// Everything a run of `snippet` (one line holding the answer
+/// `s3cr3tcomm` to `snmp_community`) on a device echoing in `style`
+/// left: the report's output, and nothing anywhere holds the answer.
+async fn the_echo_of(snippet: &str, style: EchoStyle) -> String {
+    let temp = TempDir::new().unwrap();
+    let step = answering("s", &[("snmp_community", "s3cr3tcomm")]);
+    let (report, events, runs, workspace, run_id) =
+        run_kept_echoing(&temp, style, &format!("s: {snippet}\n"), &step).await;
+    let shown = report.hosts[0].output.clone();
+    assert_eq!(report.hosts[0].state, HostState::Done, "{shown}");
+    for text in &events {
+        assert!(!text.contains("s3cr3tcomm"), "{style:?}: {text}");
+    }
+    let folder_of_run = runs.root().join(id(&workspace)).join(&run_id);
+    for file in files(&folder_of_run).iter().filter(|f| !f.ends_with('/')) {
+        let text = fs::read_to_string(folder_of_run.join(file)).unwrap();
+        assert!(!text.contains("s3cr3tcomm"), "{style:?} {file}: {text}");
+    }
+    let kept = runs
+        .output(id(&workspace), &output(&run_id, "Site/r1.yaml"))
+        .unwrap();
+    assert_eq!(kept, shown);
+    shown
+}
+
+#[tokio::test]
+async fn the_echo_is_hidden_whatever_its_blanks_are() {
+    // Trailing spaces and a tab, the echo showing them or not.
+    for style in [EchoStyle::Normal, EchoStyle::TrimBlanks] {
+        let shown = the_echo_of("\"configure set {{snmp_community}}   \\t\"", style).await;
+        assert_eq!(
+            shown.lines().filter(|l| l.contains("********")).count(),
+            1,
+            "{style:?}: {shown}"
+        );
+        assert!(
+            shown
+                .lines()
+                .any(|l| l.starts_with("r1# configure set ********")),
+            "{style:?}: {shown}"
+        );
+    }
+    // Leading blanks.
+    let shown = the_echo_of("\"   configure set {{snmp_community}}\"", EchoStyle::Normal).await;
+    assert!(
+        shown
+            .lines()
+            .any(|l| l.trim_end().ends_with("configure set ********")),
+        "{shown}"
+    );
+    // Several blanks inside the line stay the device's own.
+    let shown = the_echo_of(
+        "\"configure   set\\t{{snmp_community}}\"",
+        EchoStyle::Normal,
+    )
+    .await;
+    assert_eq!(shown.matches("********").count(), 1, "{shown}");
+    assert!(!shown.contains("s3cr3t"), "{shown}");
+}
+
+#[tokio::test]
+async fn an_echo_wrapped_at_the_terminal_width_is_hidden_whole() {
+    // The secret falls across a line break at 20 and at 25 bytes.
+    for width in [20, 25, 7] {
+        let shown = the_echo_of(
+            "\"configure set community {{snmp_community}} ro\"",
+            EchoStyle::WrapAt(width),
+        )
+        .await;
+        assert!(
+            shown.contains("configure set community ********"),
+            "{width}: {shown}"
+        );
+        assert!(!shown.contains("s3cr3"), "{width}: {shown}");
+    }
+}
+
+#[tokio::test]
+async fn an_echo_that_arrives_in_two_reads_is_hidden_whole() {
+    // "r1# " then the line: the pause comes in the middle of the secret.
+    let shown = the_echo_of(
+        "\"configure set {{snmp_community}}\"",
+        EchoStyle::PauseAfter(17, std::time::Duration::from_millis(400)),
+    )
+    .await;
+    assert!(shown.contains("r1# configure set ********"), "{shown}");
+}
+
+#[tokio::test]
+async fn a_device_that_does_not_echo_loses_nothing_from_its_output() {
+    let temp = TempDir::new().unwrap();
+    // The device prints text that holds the answer and the line before it.
+    let step = answering("s", &[("snmp_community", "s3cr3tcomm")]);
+    let snippets = "s: |\n  configure set {{snmp_community}}\n  echo r1# configure set s3cr3tcomm\n  echo show s3cr3tcomm\n";
+    let (report, _, _, _, _) = run_kept_echoing(&temp, EchoStyle::Off, snippets, &step).await;
+    let shown = &report.hosts[0].output;
+    assert_eq!(report.hosts[0].state, HostState::Done, "{shown}");
+    // Nothing was echoed, so nothing is rewritten: those two lines are the
+    // device's output.
+    assert!(!shown.contains("********"), "{shown}");
+    assert!(
+        shown.lines().any(|l| l == "r1# configure set s3cr3tcomm"),
+        "{shown}"
+    );
+    assert!(shown.lines().any(|l| l == "show s3cr3tcomm"), "{shown}");
+}
+
+#[tokio::test]
+async fn a_session_that_ends_before_the_last_line_quotes_the_line_hidden() {
+    let temp = TempDir::new().unwrap();
+    let step = answering("s", &[("snmp_community", "s3cr3tcomm")]);
+    // A line that ends the session with more lines after it.
+    let (report, events, runs, workspace, run_id) = run_kept_echoing(
+        &temp,
+        EchoStyle::Normal,
+        "s: |\n  exit {{snmp_community}}\n  echo done\n",
+        &step,
+    )
+    .await;
+    let HostState::Failed { reason } = &report.hosts[0].state else {
+        panic!("{:?} {}", report.hosts[0].state, report.hosts[0].output);
+    };
+    assert!(reason.contains("\"exit ********\""), "{reason}");
+    for text in &events {
+        assert!(!text.contains("s3cr3tcomm"), "{text}");
+    }
+    let folder_of_run = runs.root().join(id(&workspace)).join(&run_id);
+    for file in files(&folder_of_run).iter().filter(|f| !f.ends_with('/')) {
+        let text = fs::read_to_string(folder_of_run.join(file)).unwrap();
+        assert!(!text.contains("s3cr3tcomm"), "{file}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_run_keeps_no_secret_answer() {
+    let r1 = TestSshServer::start_device("r1").await;
+    let temp = TempDir::new().unwrap();
+    let workspace = workspace(
+        &temp,
+        &[
+            ("Site/_folder.yaml", "credential_profile: lab\n".into()),
+            ("Site/r1.yaml", host(r1.port())),
+            ("_snippets.yaml", "hang: hang {{snmp_community}}\n".into()),
+        ],
+    );
+    let store = store(&workspace);
+    let step = answering("hang", &[("snmp_community", "s3cr3tcomm")]);
+    let planned = plan(&workspace, &store, &folder("Site"), &step);
+    let runs = RunStore::new(temp.path().join("jobs"));
+    let mut recorder = runs
+        .begin(id(&workspace), &folder("Site"), &planned)
+        .unwrap();
+    let run_id = recorder.id().to_string();
+    let mut job = job::start(&support::manager(), planned, JobOptions::default()).unwrap();
+    let mut events = Vec::new();
+    let mut cancelled = false;
+    let report = tokio::time::timeout(WAIT * 3, async {
+        loop {
+            let event = job.next().await.expect("the job ended without a report");
+            events.push(format!("{event:?}"));
+            // The line is typed and the device has gone quiet.
+            if !cancelled
+                && matches!(&event, JobEvent::Output { text, .. } if text.contains("hang"))
+            {
+                cancelled = true;
+                job.cancel();
+            }
+            recorder.record(&event).unwrap();
+            if let JobEvent::Finished(report) = event {
+                return report;
+            }
+        }
+    })
+    .await
+    .expect("the job did not finish");
+    assert!(cancelled);
+    assert_eq!(report.hosts[0].state, HostState::Cancelled);
+    for text in &events {
+        assert!(!text.contains("s3cr3tcomm"), "{text}");
+    }
+    let folder_of_run = runs.root().join(id(&workspace)).join(&run_id);
+    for file in files(&folder_of_run).iter().filter(|f| !f.ends_with('/')) {
+        let text = fs::read_to_string(folder_of_run.join(file)).unwrap();
+        assert!(!text.contains("s3cr3tcomm"), "{file}: {text}");
+    }
 }
