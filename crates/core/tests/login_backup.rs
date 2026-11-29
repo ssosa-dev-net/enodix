@@ -820,6 +820,44 @@ async fn the_first_backup_on_login_of_a_host_asks_and_sends_nothing_before_the_a
     ));
 }
 
+/// "Always" with an approvals file that cannot be read (so is never
+/// overwritten): the answer cannot be kept, which the session says, then
+/// the backup runs this once (re-review of #196).
+#[tokio::test]
+async fn an_answer_that_cannot_be_kept_is_said_and_the_backup_runs_this_once() {
+    let server = TestSshServer::start_device("r1").await;
+    let site = Site::unapproved(&server);
+    let data = site.temp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join(enodix_core::approvals::FILE_NAME), "not json").unwrap();
+    let manager = support::manager();
+    let (id, mut events, mut seen) = opened(&site, &manager, &server).await;
+    question(&mut events, &mut seen).await;
+
+    site.gate.decide(id, LoginBackupDecision::Always).unwrap();
+    let LoginBackupOutcome::NotKept { reason } = next_backup_event(&mut events, &mut seen).await
+    else {
+        panic!("the answer that could not be kept was not said");
+    };
+    assert!(
+        reason.contains(enodix_core::approvals::FILE_NAME),
+        "{reason}"
+    );
+    assert_eq!(
+        next_backup_event(&mut events, &mut seen).await,
+        LoginBackupOutcome::Started
+    );
+    assert!(matches!(
+        backup_outcome(&mut events, &mut seen).await,
+        LoginBackupOutcome::Saved { .. }
+    ));
+    assert!(!site.gate.approvals().login_backup_approved(&site.key()));
+    assert_eq!(
+        fs::read_to_string(data.join(enodix_core::approvals::FILE_NAME)).unwrap(),
+        "not json"
+    );
+}
+
 #[tokio::test]
 async fn not_now_sends_nothing_and_the_next_connection_asks_again() {
     let server = TestSshServer::start_device("r1").await;

@@ -204,6 +204,85 @@ fn a_command_holding_a_line_break_is_an_error_and_the_definition_is_not_used() {
     assert_eq!(matched(&workspace, "cisco_ios"), None);
 }
 
+/// A definition's file folder is put in the device's path over SCP, so it
+/// is held to the SCP path rule (`files::scp_path`, #91) when the
+/// definition is loaded: a folder that rule refuses is a problem of the
+/// workspace file, naming the character, and the definition is not used.
+/// The strict rule applies even where SFTP would take the name, since the
+/// same definition drives both (follows #89 and #91).
+#[test]
+fn a_file_folder_the_scp_path_rule_refuses_is_an_error_and_the_definition_is_not_used() {
+    let (_temp, workspace) = workspace_with(concat!(
+        "amp:\n",
+        "  prompt: x\n",
+        "  file_folder: 'flash:a & b'\n",
+        "dollar:\n",
+        "  prompt: x\n",
+        "  file_folder: '/tmp/x; touch /tmp/pwned #'\n",
+        "quote:\n",
+        "  prompt: x\n",
+        "  file_folder: \"/tmp/it's\"\n",
+        "accent:\n",
+        "  prompt: x\n",
+        "  file_folder: 'flash:größe'\n",
+        "dash:\n",
+        "  prompt: x\n",
+        "  file_folder: '-r'\n",
+        "ios:\n",
+        "  file_folder: 'flash:a|b'\n",
+        "fine:\n",
+        "  prompt: x\n",
+        "  file_folder: 'bootflash:/images'\n",
+        "spaced:\n",
+        "  prompt: x\n",
+        "  file_folder: '/var/tmp/new images'\n",
+    ));
+    for (name, character) in [("amp", "&"), ("quote", "'"), ("accent", "ö"), ("ios", "|")] {
+        let error = listed(&workspace, name).error.clone().unwrap_or_default();
+        assert!(
+            error.contains("file_folder") && error.contains("SCP cannot take this path"),
+            "{name}: {error}"
+        );
+        assert!(error.contains(character), "{name}: {error}");
+        assert_eq!(matched(&workspace, name), None, "{name} is used");
+    }
+    let dash = listed(&workspace, "dash").error.clone().unwrap_or_default();
+    assert!(
+        dash.contains("file_folder") && dash.contains("starts with"),
+        "{dash}"
+    );
+    assert_eq!(matched(&workspace, "dash"), None);
+    // A changed built-in is refused as a whole: its own folder is not used.
+    assert_eq!(matched(&workspace, "cisco_ios"), None);
+    let problems: Vec<&str> = workspace
+        .problems()
+        .iter()
+        .filter(|problem| problem.file == PLATFORMS_FILE)
+        .map(|problem| problem.message.as_str())
+        .collect();
+    assert!(
+        problems
+            .iter()
+            .any(|message| message.contains("`amp`") && message.contains("file_folder")),
+        "{problems:#?}"
+    );
+    // Quoted on the command line, so taken: `;` and `#` are in the rule.
+    for name in ["fine", "spaced", "dollar"] {
+        assert_eq!(listed(&workspace, name).error, None, "{name}");
+        assert!(matched(&workspace, name).is_some(), "{name}");
+    }
+    // The built-in folders pass the rule.
+    for listed in enodix_core::platform::built_in_platforms() {
+        if let Some(folder) = &listed.definition.file_folder {
+            assert!(
+                enodix_core::files::scp_path(folder).is_ok(),
+                "{}: {folder}",
+                listed.definition.name
+            );
+        }
+    }
+}
+
 #[test]
 fn badly_defined_entries_are_problems_and_left_out() {
     let workspace = Workspace::open(fixture("platforms")).unwrap();

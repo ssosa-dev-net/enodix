@@ -641,22 +641,20 @@ async fn a_destination_filled_with_shell_characters_reaches_an_scp_device_as_one
     );
 }
 
+/// A destination SCP cannot take, made from a host's fields, fails its host
+/// and sends nothing. (A definition's file folder SCP cannot take is
+/// refused when the workspace is loaded, so no job uses it:
+/// `platforms.rs`, `a_file_folder_the_scp_path_rule_refuses_...`.)
 #[tokio::test]
-async fn a_file_folder_or_destination_scp_cannot_take_fails_its_host_and_sends_nothing() {
+async fn a_destination_scp_cannot_take_fails_its_host_and_sends_nothing() {
     let temp = TempDir::new().unwrap();
     let local = TempDir::new().unwrap();
     let file = local_file(&local, "image.bin", b"data");
-    let (folder_server, _) = scp_only().await;
     let (field_server, _) = scp_only().await;
     let (option_server, _) = scp_only().await;
     let workspace = workspace(
         &temp,
         &[
-            (
-                "_platforms.yaml",
-                format!("{PLATFORMS}shared:\n  prompt: '#'\n  file_folder: 'flash:x & reboot &'\n"),
-            ),
-            ("folder.yaml", host(&folder_server, "shared", "")),
             (
                 "field.yaml",
                 host(&field_server, "bare", "custom:\n  region: \"a\\nreboot\"\n"),
@@ -673,22 +671,6 @@ async fn a_file_folder_or_destination_scp_cannot_take_fails_its_host_and_sends_n
     );
     let store = store(&workspace);
     let manager = support::manager();
-    let by_folder = run(
-        &manager,
-        plan(
-            &workspace,
-            &store,
-            &JobTarget::Hosts {
-                ids: vec![HostId::new("folder.yaml")],
-            },
-            &send(&file, "", true),
-        ),
-    )
-    .await;
-    assert_eq!(
-        failure(&by_folder.report, "folder.yaml"),
-        "SCP cannot take this path: character 9 is \"&\" (U+0026), and over SCP a path holds only letters and digits (A-Z, a-z, 0-9), spaces and . _ : / - # $ ( ) * + , ; = ? @ [ ] ` { } ~, since a shell on the device could read anything else as part of a command. SFTP would take this name, but the device does not offer SFTP: it refused the SFTP subsystem"
-    );
     let by_field = run(
         &manager,
         plan(
@@ -723,7 +705,7 @@ async fn a_file_folder_or_destination_scp_cannot_take_fails_its_host_and_sends_n
         "{:?}",
         by_option.report
     );
-    for server in [&folder_server, &field_server, &option_server] {
+    for server in [&field_server, &option_server] {
         assert_eq!(server.exec_commands(), Vec::<Vec<u8>>::new());
     }
 }
