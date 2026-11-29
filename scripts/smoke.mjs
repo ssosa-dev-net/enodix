@@ -3649,6 +3649,7 @@ async function main() {
     text,
     status,
     screen,
+    type,
     screenshot,
     step,
   });
@@ -5688,6 +5689,7 @@ async function snippets({
   text,
   status,
   screen,
+  type,
   screenshot,
   step,
 }) {
@@ -5975,8 +5977,241 @@ async function snippets({
     async () => !(await exists("[data-snippet]")),
   );
   step("a snippet written on disk showed in the panel");
+  // Steps, on the session the parts above left open (its host file is
+  // still there, and the test server's shell).
+  await snippetSteps({ evaluate, text, screen, type, screenshot, step });
   rmSync(hostFile);
   await showSideView(evaluate, "hosts");
+}
+
+/**
+ * Snippet steps (#73): a snippet with steps, run on the open session of the
+ * test server's shell (prompt `test-ssh$`; `later <s> <text>` prompts at
+ * once and prints the text <s> seconds later, which keeps a step waiting):
+ * Run asks first with the core's preview, Cancel sends nothing, the run
+ * ends with its bar's final state; a snippet changed after the preview is
+ * refused and nothing is sent; Stop and typing in the terminal end a run,
+ * and the key typed is not sent. Each ending is also checked for the bar
+ * saying so and for no error shown beside it.
+ */
+async function snippetSteps({
+  evaluate,
+  text,
+  screen,
+  type,
+  screenshot,
+  step,
+}) {
+  const json = (value) => JSON.stringify(value);
+  const file = join(workspace, "_snippets.yaml");
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const clickOn = (selector) => mouseClick(evaluate, selector);
+  const snippet = (name) => `[data-snippet=${json(name)}]`;
+  const written = (name, steps) =>
+    writeFileSync(
+      file,
+      `${name}:\n  steps:\n${steps.map((line) => `    - ${line}`).join("\n")}\n`,
+    );
+  const rows = () =>
+    evaluate(
+      `[...document.querySelectorAll("[data-steps-preview] li")].map((li) => li.textContent.trim())`,
+    );
+  const noError = async (what) => {
+    if (await exists("[data-snippet-error]"))
+      fail(`${what}: an error is shown: ${await text("[data-snippet-error]")}`);
+  };
+  const ended = async (kind, name) => {
+    await until(`the bar of ${name} ending as ${kind}`, () =>
+      exists(`[data-steps-ended=${kind}]`),
+    );
+    return text("[data-steps-ended]");
+  };
+  const dismiss = async () => {
+    await clickOn("[data-steps-dismiss]");
+    await until(
+      "the bar dismissed",
+      async () => !(await exists("[data-steps-ended]")),
+    );
+  };
+  // Opens the Run question of a snippet, the session's pane under it.
+  const asked = async (name) => {
+    await showSideView(evaluate, "snippets");
+    await clickOn(snippet(name));
+    await until(`the question to run ${name}`, () =>
+      exists("[data-steps-confirm]"),
+    );
+  };
+
+  // The session's tab on screen: the editor tab of the part before is
+  // shown, and snippets go to the session shown (the picture of the first
+  // CI failure of this part showed "Open a session to send snippets to
+  // it").
+  const sessionTab = await evaluate(`(() => {
+    const tab = [...document.querySelectorAll("[role=tab]")].find(
+      (candidate) =>
+        candidate.querySelector("[data-tab-name]")?.textContent.trim() === "snip-r1",
+    );
+    return tab?.dataset.tab ?? null;
+  })()`);
+  if (sessionTab === null) fail("the session's tab (snip-r1) is not there");
+  await clickOn(`[data-tab-bar] [data-tab="${sessionTab}"]`);
+  await until("the session's tab shown", () =>
+    exists(`.slot[data-tab="${sessionTab}"][data-active]`),
+  );
+
+  // The preview, Cancel, then Run to the bar's end.
+  written("Smoke steps", [
+    '{send: "lines 3", wait: "line 3"}',
+    '{send: "size", wait: "x"}',
+  ]);
+  await showSideView(evaluate, "snippets");
+  await until("the stepped snippet in the panel", () =>
+    exists(`${snippet("Smoke steps")} [data-snippet-steps]`),
+  );
+  await asked("Smoke steps");
+  const count = await evaluate(
+    `document.querySelector("[data-steps-confirm]").dataset.stepsCount`,
+  );
+  const shown = await rows();
+  const expected = [
+    "1. Send “lines 3”, wait for “line 3” (up to 30 s)",
+    "2. Send “size”, wait for “x” (up to 30 s)",
+  ];
+  if (count !== "2" || json(shown) !== json(expected))
+    fail(`the steps' question shows ${count} steps: ${json(shown)}`);
+  if ((await screen()).includes("$ lines 3"))
+    fail("a step was sent before Run was clicked");
+  await clickOn("[data-steps=cancel]");
+  await until(
+    "the question closed by Cancel",
+    async () => !(await exists("[data-steps-confirm]")),
+  );
+  if (
+    (await screen()).includes("$ lines 3") ||
+    (await exists("[data-steps-run]")) ||
+    (await exists("[data-steps-ended]"))
+  )
+    fail("Cancel sent a step or started a run");
+  step("a snippet with steps showed its steps first; Cancel sent nothing");
+
+  await asked("Smoke steps");
+  await clickOn("[data-steps=run]");
+  const done = await ended("finished", "Smoke steps");
+  if (!done.includes("Done: every step ran."))
+    fail(`the finished bar says ${json(done)}`);
+  const shownScreen = await screen();
+  if (
+    !shownScreen.includes("line 3") ||
+    !/\d+x\d+/.test(shownScreen.split("$ size").at(-1) ?? "")
+  )
+    fail(
+      `the steps' output is not on screen: ${json(shownScreen.slice(-200))}`,
+    );
+  await noError("after a run that finished");
+  await screenshot("snippet-steps-done");
+  await dismiss();
+  step(
+    "Run sent each step after the device answered the one before; the bar said it was done, with no error beside it",
+  );
+
+  // Stop, and typing: the run ends, nothing more is sent, the key typed
+  // is not.
+  const longRun = (name, word) =>
+    written(name, [
+      `{send: "later 8 ${word}", wait: "${word}", timeout: 60}`,
+      '"term"',
+    ]);
+  longRun("Smoke stop", "stay-a");
+  await until("the snippet to stop in the panel", () =>
+    exists(snippet("Smoke stop")),
+  );
+  await asked("Smoke stop");
+  await clickOn("[data-steps=run]");
+  await until("the run's bar", () =>
+    exists('[data-steps-run="Smoke stop"][data-steps-step="1"]'),
+  );
+  await until("the first step sent", async () =>
+    (await screen()).includes("$ later 8 stay-a"),
+  );
+  await clickOn("[data-steps-stop]");
+  const stopped = await ended("calledOff", "Smoke stop");
+  if (!stopped.includes("Stopped by you"))
+    fail(`Stop ended it with ${json(stopped)}`);
+  if ((await screen()).includes("$ term")) fail("a step was sent after Stop");
+  await noError("after Stop");
+  await dismiss();
+  step("Stop ended a run at its step, and nothing more was sent");
+
+  longRun("Smoke typing", "stay-b");
+  await until("the snippet to interrupt in the panel", () =>
+    exists(snippet("Smoke typing")),
+  );
+  await asked("Smoke typing");
+  await clickOn("[data-steps=run]");
+  await until("the first step sent", async () =>
+    (await screen()).includes("$ later 8 stay-b"),
+  );
+  await type("x");
+  const typed = await ended("calledOff", "Smoke typing");
+  if (!typed.includes("as you typed in the session (that key was not sent)"))
+    fail(`typing ended it with ${json(typed)}`);
+  const afterTyping = await screen();
+  if (afterTyping.includes("$ x") || afterTyping.includes("$ term"))
+    fail(
+      `a key or a step was sent after typing: ${json(afterTyping.slice(-200))}`,
+    );
+  await noError("after typing");
+  await dismiss();
+  step(
+    "typing in the terminal ended a run; the key typed was not sent, nor any further step",
+  );
+
+  // The snippet changed after the preview: Run is refused, nothing sent.
+  written("Smoke steps", [
+    '{send: "lines 3", wait: "line 3"}',
+    '{send: "size", wait: "x"}',
+  ]);
+  await until("the stepped snippet back in the panel", () =>
+    exists(snippet("Smoke steps")),
+  );
+  await asked("Smoke steps");
+  written("Smoke steps", [
+    '{send: "lines 4", wait: "line 4"}',
+    '{send: "size", wait: "x"}',
+  ]);
+  await until("the changed first line in the panel", async () =>
+    (await text(`${snippet("Smoke steps")} [data-snippet-preview]`)).includes(
+      "lines 4",
+    ),
+  );
+  await clickOn("[data-steps=run]");
+  await until("the refusal shown beside the snippets", () =>
+    exists("[data-snippet-error]"),
+  );
+  const refusal = await text("[data-snippet-error]");
+  if (!refusal.includes("changed since you checked it"))
+    fail(`a changed snippet was refused with ${json(refusal)}`);
+  if (
+    (await screen()).includes("$ lines 4") ||
+    (await exists("[data-steps-run]")) ||
+    (await exists("[data-steps-ended]"))
+  )
+    fail("a step ran although the snippet had changed since the preview");
+  await clickOn("[data-snippet-error] button");
+  await until(
+    "the refusal dismissed",
+    async () => !(await exists("[data-snippet-error]")),
+  );
+  step(
+    "a snippet changed after its steps were shown was refused, shown beside the snippets, and nothing was sent",
+  );
+
+  rmSync(file);
+  await until(
+    "the stepped snippets gone from the panel",
+    async () => !(await exists("[data-snippet]")),
+  );
 }
 
 /**
@@ -8446,9 +8681,32 @@ async function jobs({
     await until("jobs-b1's prompt in a terminal", async () =>
       (await screen()).includes("lab-r1#"),
     );
-    await until(
-      "the backup on login",
-      async () => (await backupMarker()) !== null,
+    // The setting is the workspace's (#89): the first backup on login of
+    // the host asks, naming what it sends, and sends nothing until then.
+    const question = `${SHOWN_SESSION} [data-login-backup-question]`;
+    await until("the backup on login's question", () => exists(question));
+    if ((await backupMarker())?.kind !== "asking") {
+      fail(`the header while the backup asks: ${json(await backupMarker())}`);
+    }
+    const asked = await evaluate(
+      `[...document.querySelectorAll(${json(`${question} [data-login-backup-command]`)})].map((c) => c.textContent)`,
+    );
+    if (!asked.includes("show running-config")) {
+      fail(`the question names ${json(asked)}`);
+    }
+    await screenshot("backup-on-login-question");
+    await clickOn(`${question} [data-login-backup-decision=always]`);
+    await until("the question answered", async () => !(await exists(question)));
+    if (
+      !readFileSync(join(appData, "approvals.json"), "utf8").includes("jobs-b1")
+    ) {
+      fail("the answer was not kept in the data folder");
+    }
+    step(
+      "the first backup on login asked, naming its commands, and the answer was kept on this computer",
+    );
+    await until("the backup on login", async () =>
+      ["saved", "unchanged", "failed"].includes((await backupMarker())?.kind),
     );
     const unchanged = await backupMarker();
     if (unchanged.kind !== "unchanged" || unchanged.version !== third.version) {
@@ -10104,6 +10362,40 @@ async function fileJob({ evaluate, fillForm, screenshot, step }) {
     await screenshot("file-job-preflight");
     step(
       "Send file… on a folder plans the file's name and size, each host's platform file folder, skips the telnet host, asks for production once and starts at 3 hosts at once",
+    );
+
+    // The file folders come from the workspace's own definitions, not
+    // approved on this computer: pre-flight lists each, warns on its host,
+    // and Start stays unavailable even with production confirmed (#89).
+    await clickOn(`${JOB_TAB} [name=job-confirm-production]`);
+    const blocked = await evaluate(`(() => {
+      const d = document.querySelector(${json(JOB_TAB)});
+      return {
+        listed: [...d.querySelectorAll("[data-job-unapproved-platform]")].map((b) => b.dataset.jobUnapprovedPlatform),
+        warned: [...d.querySelectorAll("[data-job-host]")].filter((r) => r.querySelector("[data-job-platform-warning]")).map((r) => r.dataset.jobHost),
+        confirmed: d.querySelector("[name=job-confirm-production]").checked,
+        startDisabled: d.querySelector("[data-job=start]").disabled,
+      };
+    })()`);
+    if (
+      json(blocked.listed) !== json(["smoke-stage-prod", "smoke-stage"]) ||
+      json(blocked.warned) !== json([prod, r1]) ||
+      !blocked.confirmed ||
+      !blocked.startDisabled
+    )
+      fail(
+        `pre-flight must stop the job until its definitions are approved: ${json(blocked)}`,
+      );
+    await screenshot("file-job-unapproved");
+    for (const name of blocked.listed) {
+      const box = `${JOB_TAB} [data-job-unapproved-platform=${json(name)}]`;
+      await clickOn(`${box} [data-platform-approve]`);
+      await until(`${name} approved`, async () => !(await exists(box)));
+    }
+    if (await exists(`${JOB_TAB} [data-job-platform-warning]`))
+      fail("a host still carries the definition's warning once approved");
+    step(
+      "the workspace's definitions whose file folders the job sends to stop it in pre-flight (Start unavailable, each host warned); approving each on this computer clears them",
     );
 
     await confirmAndStart();
@@ -15773,6 +16065,55 @@ async function tabsAndPanes({
   }
   await screenshot("split-panes");
   step("the window split right and down, each pane showing its own session");
+
+  // The divider between panes (#103): keys, the mouse and a double click
+  // move it, and the panes follow. The top-right pane has a least width, so
+  // the split is not asked to be even: only that the panes change.
+  const divider = "[data-divider=right]";
+  const firstPaneWidth = () =>
+    evaluate(
+      `document.querySelector("${divider}").previousElementSibling.getBoundingClientRect().width`,
+    );
+  const dividerRatio = () =>
+    evaluate(
+      `Number(document.querySelector("${divider}").getAttribute("aria-valuenow"))`,
+    );
+  const keyDivider = (key) =>
+    evaluate(
+      `document.querySelector("${divider}").dispatchEvent(new KeyboardEvent("keydown", { key: ${json(key)}, bubbles: true }))`,
+    );
+  const evenWidth = await firstPaneWidth();
+  if ((await dividerRatio()) !== 50) fail("the split did not start even");
+  // One key at a time, each answered by the core before the next.
+  for (let i = 1; i <= 5; i += 1) {
+    await keyDivider("ArrowLeft");
+    await until(`key ${i} moved the divider to ${50 - 2 * i}%`, async () => {
+      return (await dividerRatio()) === 50 - 2 * i;
+    });
+  }
+  await until("the first pane got narrower", async () => {
+    return (await firstPaneWidth()) < evenWidth - 20;
+  });
+  const afterKeys = await firstPaneWidth();
+  await mouseClick(evaluate, divider, { double: true });
+  await until("a double click evened the panes", async () => {
+    return (
+      (await dividerRatio()) === 50 && (await firstPaneWidth()) > afterKeys + 20
+    );
+  });
+  // A drag with the mouse: the first pane follows the pointer, and the core
+  // keeps the ratio.
+  await drag(divider, divider, -120);
+  await until("the divider followed the mouse", async () => {
+    const width = await firstPaneWidth();
+    return width < evenWidth - 80 && (await dividerRatio()) < 45;
+  });
+  const dragged = await dividerRatio();
+  await mouseClick(evaluate, divider, { double: true });
+  await until("evened again", async () => (await dividerRatio()) === 50);
+  step(
+    `the divider between panes moved by the arrow keys and by the mouse (to ${dragged}%), and a double click evened the panes`,
+  );
 
   // The window's buttons (#80) end the top-right pane's bar, cover no tab,
   // and only the bars at the window's top drag it.

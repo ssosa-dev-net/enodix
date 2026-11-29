@@ -173,6 +173,7 @@ fn the_interface_sees_its_windows_layout_with_that_windows_members() {
         json!({
             "root": {
                 "kind": "split",
+                "shares": [0.5, 0.5],
                 "direction": "down",
                 "children": [
                     { "kind": "pane", "id": left.0, "tabs": [a.0], "active": a.0 },

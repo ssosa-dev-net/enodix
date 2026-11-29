@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use enodix_core::app_state::{resolved_path, AppState, KnownWorkspace};
+use enodix_core::approvals::Approvals;
 use enodix_core::configs::{BackedUpHost, ConfigStore, ConfigVersion};
 use enodix_core::credentials::{
     prepare_workspace, vault_file, ActiveStore, AgentEndpoint, AgentServer, HostLogin,
@@ -29,7 +30,8 @@ use enodix_core::import::ImportReport;
 use enodix_core::job::results::{OutputRef, RunList, RunStore, SearchHit, StoredRun};
 use enodix_core::job::{
     self, JobEvent, JobOptions, JobPlan, JobStep, JobTarget, KeptPlan, KeptPlans, LiveJob,
-    LiveJobs, LoginBackup, LoginBackupOutcome, NewLiveJob, PlanId, RunningJobs,
+    LiveJobs, LoginBackup, LoginBackupDecision, LoginBackupGate, LoginBackupOutcome, NewLiveJob,
+    PlanId, RunningJobs,
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::layout::{
@@ -189,6 +191,9 @@ struct CredentialAgent(#[allow(dead_code)] Option<AgentServer>);
 /// Where app-level state lives, the open workspace, and where credential
 /// profiles are kept.
 struct Shell {
+    /// What the user approved on this computer of what a workspace sends
+    /// out of sight (#89): platform definitions, backups on login.
+    approvals: Approvals,
     data_folder: PathBuf,
     /// Held while `state.yaml` is read, changed and written back.
     app_state: Mutex<()>,
@@ -1686,12 +1691,21 @@ fn runs_cleaned(cleaned: State<'_, RunsCleaned>) -> Option<enodix_core::job::res
         .filter(|done| done.runs > 0 || !done.failed.is_empty())
 }
 
-/// Where config backups are kept: per user, outside every workspace.
-struct Configs(ConfigStore);
+/// Where config backups are kept: per user, outside every workspace; and
+/// where backups on login read the user's approvals and wait for the
+/// answers to their questions (#89).
+struct Configs(ConfigStore, LoginBackupGate);
 
 /// Where the data was found at start, what moved and what to tell the user
 /// (#128); holds the running copy's lock on the data folders.
 struct DataMove(data_folders::Settled);
+
+/// The folder named `name` beside `folder` (in the same parent).
+fn beside(folder: &Path, name: &str) -> PathBuf {
+    folder
+        .parent()
+        .map_or_else(|| PathBuf::from(name), |parent| parent.join(name))
+}
 
 /// What the start found about where the data is that the user should be
 /// told (a move that failed or waits, data in both folders); empty when
@@ -1734,6 +1748,7 @@ fn keep_plan(
         let workspace = guard.as_ref().ok_or("no workspace is open")?;
         let mut plan = plan(workspace, &Profiles::new(&*shell.credentials, workspace))?;
         plan.check_host_keys(&manager.known_hosts());
+        plan.check_platforms(&shell.approvals);
         KeptPlan {
             workspace: workspace.id().map(str::to_string),
             plan,
@@ -1963,6 +1978,7 @@ async fn job_start(
         parallel: parallel.unwrap_or(planned.plan.default_parallel),
         configs: Some(configs.0.clone()),
         script,
+        approvals: shell.approvals.clone(),
         ..JobOptions::default()
     };
     // A start that would be refused keeps no run.
@@ -2531,10 +2547,15 @@ fn host_options(
     let workspace = profiles.workspace();
     let host = session.origin.host();
     let when_connected = match session.target.transport() {
-        Transport::Ssh => {
-            LoginBackup::plan(workspace, profiles, host, session.login, configs.0.clone())
-                .map(|backup| Arc::new(backup) as Arc<dyn WhenConnected>)
-        }
+        Transport::Ssh => LoginBackup::plan(
+            workspace,
+            profiles,
+            host,
+            session.login,
+            configs.0.clone(),
+            &configs.1,
+        )
+        .map(|backup| Arc::new(backup) as Arc<dyn WhenConnected>),
         Transport::Telnet | Transport::Serial | Transport::Local => None,
     };
     // The host's port forwards (#21), over its SSH connection.
@@ -2709,7 +2730,15 @@ impl Consumer for Channels {
             SessionEvent::Algorithms(algorithms) => self.algorithms.send(algorithms),
             SessionEvent::LogFailed(failure) => self.log_failure.send(failure.to_string()),
             SessionEvent::Backup(outcome) => {
-                let _ = self.app.emit(CONFIG_SAVED_EVENT, ());
+                // Only an end can have kept a version.
+                if !matches!(
+                    outcome,
+                    LoginBackupOutcome::Asking { .. }
+                        | LoginBackupOutcome::Declined
+                        | LoginBackupOutcome::Started
+                ) {
+                    let _ = self.app.emit(CONFIG_SAVED_EVENT, ());
+                }
                 self.backup.send(outcome)
             }
             // Read back with `session_forwards` / `forwards_list`.
@@ -3016,6 +3045,13 @@ enum LayoutEdit {
     ClosePane {
         pane: PaneId,
     },
+    /// Moves the divider on the `direction` edge of the pane's branch (#103);
+    /// no `ratio` evens the two parts beside it.
+    SetDivider {
+        pane: PaneId,
+        direction: Split,
+        ratio: Option<f64>,
+    },
     /// `confirmed`: the user answered the join question (#123); a
     /// production session joins only then.
     JoinGroup {
@@ -3167,6 +3203,11 @@ fn apply_layout_edit(
         }
         LayoutEdit::Split { pane, direction } => Some(layout.split(pane, direction)?.0),
         LayoutEdit::ClosePane { pane } => layout.close_pane(pane).map(|()| None)?,
+        LayoutEdit::SetDivider {
+            pane,
+            direction,
+            ratio,
+        } => layout.set_divider(pane, direction, ratio).map(|_| None)?,
         LayoutEdit::JoinGroup { .. }
         | LayoutEdit::JoinPane { .. }
         | LayoutEdit::LeaveGroup { .. }
@@ -3212,6 +3253,33 @@ fn session_decide_agent_forwarding(
 ) -> Result<(), String> {
     manager
         .decide_agent_forwarding(SessionId(id), decision)
+        .map_err(|error| error.to_string())
+}
+
+/// Answers whether the backup on login of session `id` runs, as it asked
+/// (#89; the approvals and their keying live in the core).
+#[tauri::command]
+fn session_decide_login_backup(
+    configs: State<'_, Configs>,
+    id: u64,
+    decision: LoginBackupDecision,
+) -> Result<(), String> {
+    configs
+        .1
+        .decide(SessionId(id), decision)
+        .map_err(|error| error.to_string())
+}
+
+/// Approves on this computer the open workspace's platform definition
+/// called `name`, as the user was shown it: refused if its digest is no
+/// longer `digest` (it changed since), or it is built in as shipped (#89).
+#[tauri::command]
+fn platform_approve(shell: State<'_, Shell>, name: String, digest: String) -> Result<(), String> {
+    let guard = shell.workspace();
+    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    shell
+        .approvals
+        .approve_shown(workspace, &name, &digest)
         .map_err(|error| error.to_string())
 }
 
@@ -3851,28 +3919,91 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
     } = start;
     builder
         .setup(move |app| {
-            let (data_folder, local_folder, log_folder) = match data_folder {
-                Some(folder) => {
-                    let logs = folder.join("logs");
-                    (folder.clone(), folder, logs)
-                }
-                // Logs, config backups, job results and the Python
-                // environment stay on this computer (#128): on Windows
-                // the local app data, not the roaming one. Elsewhere
-                // the app has one data folder.
-                None => (
-                    app.path().app_data_dir()?,
-                    if cfg!(windows) {
-                        app.path().app_local_data_dir()?
-                    } else {
-                        app.path().app_data_dir()?
-                    },
-                    app.path().app_log_dir()?,
-                ),
-            };
+            // The app's identifier, defined once (`tauri.conf.json`): its
+            // data folders and its keychain entries are named after it.
+            let identifier = app.config().identifier.clone();
+            let keychain_wanted = credential_store.is_none() && KeychainStore::is_supported();
+            let (data_folder, local_folder, log_folder, keychain_prefix, renamed) =
+                match data_folder {
+                    Some(folder) => {
+                        let logs = folder.join("logs");
+                        (folder.clone(), folder, logs, identifier, None)
+                    }
+                    // Logs, config backups, job results and the Python
+                    // environment stay on this computer (#128): on Windows
+                    // the local app data, not the roaming one. Elsewhere
+                    // the app has one data folder.
+                    None => {
+                        let settings = app.path().app_data_dir()?;
+                        let current = data_folders::NameFolders {
+                            local: if cfg!(windows) {
+                                app.path().app_local_data_dir()?
+                            } else {
+                                settings.clone()
+                            },
+                            settings,
+                        };
+                        let formers: Vec<data_folders::NameFolders> =
+                            data_folders::FORMER_IDENTIFIERS
+                                .iter()
+                                .map(|name| data_folders::NameFolders {
+                                    settings: beside(&current.settings, name),
+                                    local: beside(&current.local, name),
+                                })
+                                .collect();
+                        // Before anything reads it, and before the window
+                        // (WebView2's folder is in the local one): what is
+                        // under a former identifier moves (#185).
+                        let product = app.package_info().name.clone();
+                        let version = app.package_info().version.to_string();
+                        let taken = data_folders::take_over(data_folders::Takeover {
+                            formers: formers
+                                .iter()
+                                .zip(data_folders::FORMER_IDENTIFIERS)
+                                .map(|(folders, name)| data_folders::Former {
+                                    folders: folders.clone(),
+                                    keychain: keychain_wanted.then(|| KeychainStore::new(*name)),
+                                })
+                                .collect(),
+                            current: current.clone(),
+                            keychain: keychain_wanted
+                                .then(|| KeychainStore::new(identifier.clone())),
+                            product: &product,
+                            version: &version,
+                            watch: &mut |_| {},
+                        });
+                        if taken.moved {
+                            eprintln!("moved the data under a former name to {identifier}");
+                        }
+                        match taken.in_use {
+                            data_folders::NameInUse::Current => (
+                                current.settings,
+                                current.local,
+                                app.path().app_log_dir()?,
+                                identifier,
+                                Some(taken),
+                            ),
+                            data_folders::NameInUse::Former(index) => {
+                                let former = formers[index].clone();
+                                (
+                                    former.settings,
+                                    former.local.clone(),
+                                    former.local.join("logs"),
+                                    data_folders::FORMER_IDENTIFIERS[index].to_owned(),
+                                    Some(taken),
+                                )
+                            }
+                        }
+                    }
+                };
             // Before anything reads them: what an older version kept in
             // the roaming folder moves to the local one, once (#128).
-            let settled = data_folders::settle(&data_folder, &local_folder);
+            let mut settled = data_folders::settle(&data_folder, &local_folder);
+            // The move of the name is over, or it is waiting: its lock
+            // goes now that this copy holds the folders in use.
+            if let Some(taken) = renamed {
+                settled.notices.splice(0..0, taken.notices);
+            }
             for what in &settled.moved {
                 eprintln!("moved {what} to {}", local_folder.display());
             }
@@ -3888,12 +4019,12 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             let credentials = Arc::new(match credential_store.as_deref() {
                 Some("memory") => ActiveStore::new(Box::new(MemoryStore::new()), vault),
                 Some("none") => ActiveStore::without_keychain(vault),
-                // Entries are named after the app's identifier, which
-                // stays put if the product is renamed.
-                _ if KeychainStore::is_supported() => ActiveStore::new(
-                    Box::new(KeychainStore::new(app.config().identifier.clone())),
-                    vault,
-                ),
+                // Entries are named after the app's identifier (the former
+                // one while the data is still under it), which stays put if
+                // the product is renamed.
+                _ if KeychainStore::is_supported() => {
+                    ActiveStore::new(Box::new(KeychainStore::new(keychain_prefix)), vault)
+                }
                 _ => ActiveStore::without_keychain(vault),
             });
             // Scripts get credentials from the running app over a pipe only
@@ -3943,7 +4074,13 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(RunsCleaned(Mutex::new(runs.clean_secret_answers_once())));
             app.manage(Runs(runs));
             // Config backups likewise.
-            app.manage(Configs(ConfigStore::new(folders.configs.clone())));
+            // What the user approved of what a workspace sends out of
+            // sight (#89): per user, never in a workspace.
+            let approvals = Approvals::in_data_folder(&data_folder);
+            app.manage(Configs(
+                ConfigStore::new(folders.configs.clone()),
+                LoginBackupGate::new(approvals.clone()),
+            ));
             // Holds the running copy's lock on the data folders for the
             // app's life.
             app.manage(DataMove(settled));
@@ -3983,6 +4120,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 updater_plugin,
             });
             app.manage(Shell {
+                approvals,
                 data_folder,
                 app_state: Mutex::new(()),
                 logs: LogFolder::new(log_folder),
@@ -4164,6 +4302,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_answer,
             session_decide_host_key,
             session_decide_agent_forwarding,
+            session_decide_login_backup,
+            platform_approve,
             session_acknowledge,
             session_resize,
             session_close,

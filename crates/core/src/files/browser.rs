@@ -794,6 +794,10 @@ impl Connect for Asking {
     fn connect(&self) -> Connecting<'_> {
         Box::pin(self.attended())
     }
+
+    fn no_sftp(&self) -> Option<super::NoSftp> {
+        Some(self.scp.no_sftp())
+    }
 }
 
 /// The question a transfer's connection has open: when it goes without an

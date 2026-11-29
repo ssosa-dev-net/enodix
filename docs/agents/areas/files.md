@@ -214,12 +214,83 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
     channel that closes without an answer gives what was left unread, then
     stderr, then `(exit status N)` (`sh: scp: not found (exit status
     127)`), or `ConnectionLost` when the connection itself ended. An exec
-    `Failure` is "it would not run scp". Paths are passed on as given
-    (`flash:x`, `/var/tmp/x`). Each wait (a message, a write taking window)
+    `Failure` is "it would not run scp". Each wait (a message, a write taking window)
     is bounded by the stall limit, three connect timeouts:
     `ScpError::TimedOut`. Also `Busy` (the one channel is taken),
     `Connection(reason)` (the channel did not open), `Local(reason)` (the
     local file), `Connect(ConnectError)` (from `Scp`'s own connection).
+  - The path on the command line (#91): `scp -t` and `scp -f` are the
+    only command lines the app sends for files (no `mkdir`, `ls`, `rm`,
+    checksum or space command; listing, rename, delete and make folder are
+    SFTP, or `TransferOnly` over SCP). Both are built by `scp_command`
+    from `pub fn scp_path(path) -> Result<Cow<str>, UnsafePath>` (public
+    with `UnsafePath`, `RefusedPath`, `SCP_PATH_MAX` = 4096 and
+    `SCP_QUOTED`): bare when every character is `A-Z a-z 0-9 . _ : / -`
+    (whatever the prefix: `flash:`, `bootflash:`, `disk0:`, `nvram:`, a
+    leading `/`); in single quotes, with nothing escaped, when the others
+    are all in `SCP_QUOTED` (a space and `` # $ ( ) * + , ; = ? @ [ ] ` { } ~ ``);
+    refused for anything else (`UnsafePath::Empty`, `Option` for a leading
+    `-`, `TooLong { bytes }`, `Character { character, position }` from 1,
+    the first such character). Never fixed up. Why the quoted set and not
+    more (the review of #206): inside single quotes those characters are
+    literal to POSIX `sh` (dash, bash, ksh, zsh), fish, PowerShell and csh,
+    and `cmd.exe`, which reads no single quotes, needs `& | < > ^ % "` or
+    a line break for a second command. Refused on purpose: `'` (`'\''` is
+    `sh`'s escape; PowerShell reads `\` as a word and the next `'` opens a
+    new string, so `/'; id; echo '` ran `id` under PowerShell 5.1 and 7),
+    `\` (fish escapes `\'` and `\\` inside single quotes), `!` (history
+    inside single quotes to csh/tcsh and to an interactive bash or zsh),
+    `" & | < > ^ %` (`cmd.exe`), and everything outside ASCII (control and
+    invisible characters, typographic quotes PowerShell takes for quotes,
+    full-width forms that Windows' best-fit mapping turns into ASCII
+    quotes in a program reading its command line in the ANSI code page,
+    plain accented letters with them: no rule tells them apart safely).
+    `ScpError::Path(RefusedPath { why, no_sftp })` carries the refusal;
+    its text names the character and its code point, and when `no_sftp`
+    is set (after a fall back: `Scp::send` / `fetch`, and the engine
+    through `Connect::no_sftp`, which `Scp` and the browser's `Asking`
+    give) adds "SFTP would take this name, but the device does not offer
+    SFTP: <why>". The check runs before any SCP connection, at three
+    layers, so no caller can skip it: `scp_send` / `scp_fetch_announcing`
+    (before the channel), `Scp::send` / `Scp::fetch` (before connecting)
+    and the engine's `scp_upload` / `scp_download` (before
+    `Connect::connect`, as `TransferError::Scp(ScpError::Path)`,
+    `Partial::Nothing`). Every source therefore gets the same rule: the
+    Files tab's form, a folder upload's local names, a platform's
+    `file_folder`, a file job's filled destination (host and custom
+    fields), a definition approved under #89 (approval does not make a
+    path safe). SFTP is untouched: its paths are protocol fields, every
+    name works, and a fall back from SFTP to SCP meets the same check. The
+    device's header name on a fetch is ignored (the local path is the
+    caller's), so a name the device reports goes nowhere. Tests:
+    `tests/scp_paths.rs` (the exact exec bytes, each payload read back by
+    the support's shell reader, refusals before any exec or login with the
+    fall back's SFTP sentence, the engine, device-reported names, SFTP
+    unrestricted), `tests/scp_shells.rs` (the review's attacks: the exact
+    exec bytes of every accepted path, each `SCP_QUOTED` character among
+    them, run under each real shell present, `sh`, `dash`, `bash`,
+    `powershell`, `pwsh`, and `cmd.exe` with `scp` swapped for `echo` and
+    an `id.bat`, with stand-ins for `scp` and `id`; a shell that is
+    missing is skipped and named, a POSIX one must run; on this Windows
+    machine all six ran) and two in `tests/file_jobs.rs` (a filled
+    destination quoted; a `file_folder`, a field with a line break and a
+    leading `-` refused with no exec). zsh, fish and csh are not run
+    (installed nowhere the tests run); they rest on their documented
+    quoting. Support: the test server records every exec request's bytes
+    (`exec_commands()`), reads the SCP command as `sh -c` would
+    (`support::scp::shell_words`: an unquoted operator, expansion, glob,
+    comment or tilde is not SCP and is refused), and
+    `scp_header_name(name)` makes a fetch's header name the file as a
+    device likes. The lab's SCP round also sends `enodix lab check.bin`
+    (quoted) and reports whether the device took it or refused it in its
+    words. On the lab (2026-11-29) csr1 (IOS-XE) took
+    `flash:enodix lab check.bin` and gave it back. Known limits: a device
+    that reads no quotes refuses any quoted name (over SCP only IOS-XE and
+    the test server were tried); names with `'`, `\`, `!` or non-ASCII
+    letters cannot go over SCP at all; `~` is not expanded once quoted.
+    Owed: the issue's second point, `PlatformDefinition::check` refusing
+    control characters in `file_folder`, waits for #196, which changes
+    `platform.rs`.
   - Hints, apart from the device's words: `ScpError::hint()` is
     `Some` only for a refusal containing `Administratively disabled`
     ("turn it on with ip scp server enable"); `Scp::hint()` only when the

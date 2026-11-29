@@ -25,6 +25,7 @@ use super::{
     HostResult, HostState, JobEvent, JobPlan, JobReport, PlannedFile, PlannedHost, SentFile,
     PROGRESS_EVERY,
 };
+use crate::approvals::Approvals;
 use crate::files::{
     hash_file, Done, FileConnection, Files, Hashes, Link, Outcome, Partial, Presence, Status,
     Transfer, Transfers,
@@ -42,6 +43,7 @@ pub(super) fn spawn(
     overwrite: bool,
     parallel: usize,
     known_hosts: KnownHosts,
+    approvals: Approvals,
     events: mpsc::UnboundedSender<JobEvent>,
     cancel: watch::Receiver<bool>,
 ) {
@@ -78,6 +80,7 @@ pub(super) fn spawn(
                 reference: reference.clone(),
                 overwrite,
                 output: String::new(),
+                approvals: approvals.clone(),
             };
             (
                 named,
@@ -211,6 +214,8 @@ struct Sender {
     overwrite: bool,
     /// What happened, for the user: the host's output.
     output: String,
+    /// What the user approved on this computer (#89).
+    approvals: Approvals,
 }
 
 /// A host connected and ready to send to.
@@ -228,6 +233,15 @@ impl Sender {
         room: Arc<Semaphore>,
         mut cancel: watch::Receiver<bool>,
     ) -> HostResult {
+        // Read as the host starts, as for the other jobs (#89): a
+        // destination taken from a definition from the workspace that is
+        // not approved is never written to.
+        if let Some(platform) = &host.work.platform {
+            if !self.approvals.trusts(platform) {
+                let reason = super::platform_not_approved(platform, "nothing was sent to it");
+                return self.finish(host, HostState::Failed { reason }, None);
+            }
+        }
         let permit = tokio::select! {
             permit = room.acquire_owned() => permit.ok(),
             () = cancelled(&mut cancel) => None,
