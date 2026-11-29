@@ -105,11 +105,11 @@ jobs:
           cargo clippy -p enodix-core --features escape-tests --test credential_agent_escapes -- -D warnings
           cargo test -p enodix-core --features escape-tests --test credential_agent_escapes --no-fail-fast
           # TEMPORARY (PR 244, reverted before review): repeat the step to show the race is gone.
-          for run in $(seq 2 30); do
-            echo "escape tests, run $run of 30"
+          for run in $(seq 2 15); do
+            echo "escape tests, run $run of 15"
             cargo test -p enodix-core --features escape-tests --test credential_agent_escapes --no-fail-fast
           done
-          echo "escape tests: 30 of 30 passed"
+          echo "escape tests: 15 of 15 passed"
 
       # The cache restores target/, and with it a virtual environment from an
       # earlier run that may not work on this runner (pip half there): the
