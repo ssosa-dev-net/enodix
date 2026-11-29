@@ -104,5 +104,6 @@ These need hardware, devices or setups the project does not have.
 - ncclient cannot negotiate with a device for which the app trusts only an
   RSA key that it offers as `rsa-sha2-*` only (an ncclient limit).
 - The Nornir plugin checks a directly reached host's key only when the app
-  already trusts one for it; it warns, naming the others.
+  already trusts one for it; it gives the others no login (unless named in
+  `allow_unchecked_host_keys`) and warns, naming them.
 - A main window that hangs is not noticed (session windows are).
