@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use crate::names;
 use crate::workspace::import::{HostWrite, ImportedValues, WriteOutcome};
-use crate::workspace::{CustomField, HostId, Workspace};
+use crate::workspace::{CustomField, HostId, Settings, Workspace};
 
 pub mod csv;
 pub mod nornir;
@@ -39,6 +39,20 @@ pub struct ImportReport {
     /// The hosts were written but the workspace could not be reloaded
     /// afterwards: why.
     pub reload_error: Option<String>,
+    /// Credential profiles the written hosts name that still have to be set
+    /// up (an import stores no password, so it creates none).
+    pub profiles: Vec<ProfileToSetUp>,
+}
+
+/// A credential profile an import named on hosts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileToSetUp {
+    pub name: String,
+    /// The username the file gave for it.
+    pub username: String,
+    /// How many written hosts use it.
+    pub hosts: usize,
 }
 
 /// One line of an [`ImportReport`].
@@ -85,6 +99,10 @@ pub struct ImportedHost {
     pub port: Option<u16>,
     /// The jump host setting (a host id), if the entry gives one.
     pub jump_host: Option<String>,
+    /// The other settings the entry gives (protocol, credential profile,
+    /// environment, legacy crypto, terminal type, logging, serial line);
+    /// what is not set is left as it is.
+    pub settings: Settings,
     pub tags: Vec<String>,
     /// Custom fields with a value.
     pub custom: Vec<CustomField>,
@@ -282,6 +300,7 @@ fn values(host: &ImportedHost) -> ImportedValues {
             .collect(),
         port: host.port,
         jump_host: host.jump_host.clone(),
+        settings: host.settings.clone(),
         tags: (!host.tags.is_empty()).then(|| host.tags.clone()),
         custom: host
             .custom

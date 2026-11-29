@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 
-use serde_norway::Mapping;
+use serde_norway::{Mapping, Value};
 
 use super::{
     check_name, io_error, join, updated_document, write_mapping, yaml_stem, CustomField, EditError,
@@ -24,6 +24,10 @@ pub(crate) struct ImportedValues {
     pub port: Option<u16>,
     /// The jump host setting (a host id); `None` leaves it as it is.
     pub jump_host: Option<String>,
+    /// Other settings an entry gives (protocol, credential profile,
+    /// environment, legacy crypto, terminal type, logging, serial line);
+    /// only what is set is applied.
+    pub settings: Settings,
     pub tags: Option<Vec<String>>,
     /// Custom fields by key; blank values remove the field.
     pub custom: Vec<(String, String)>,
@@ -105,6 +109,54 @@ impl Entries {
             .get(&format!("{lower}.{HOST_EXTENSION}"))
             .cloned()
     }
+}
+
+/// How the text of a setting is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextKind {
+    /// One of a fixed list, in any case.
+    Choice,
+    /// `true`/`false`, `yes`/`no`, `on`/`off` or `1`/`0`.
+    Flag,
+    Number,
+    Text,
+}
+
+/// The settings that the one setting at `path` (`["port"]`, or
+/// `["serial", "baud_rate"]`) set to `text` gives: read as a host file
+/// would be, so a value the app would refuse is refused with its words.
+pub(crate) fn settings_from_text(
+    path: &[&str],
+    kind: TextKind,
+    text: &str,
+) -> Result<Settings, String> {
+    let text = text.trim();
+    let value = match kind {
+        TextKind::Choice => Value::String(text.to_lowercase()),
+        TextKind::Flag => match text.to_lowercase().as_str() {
+            "true" | "yes" | "y" | "on" | "1" => Value::Bool(true),
+            "false" | "no" | "n" | "off" | "0" => Value::Bool(false),
+            _ => Value::String(text.to_string()),
+        },
+        TextKind::Number => text.parse::<u64>().map_or_else(
+            |_| Value::String(text.to_string()),
+            |n| Value::Number(n.into()),
+        ),
+        TextKind::Text => Value::String(text.to_string()),
+    };
+    let mut document = Mapping::new();
+    match path {
+        [key] => {
+            document.insert((*key).into(), value);
+        }
+        [outer, key] => {
+            let mut inner = Mapping::new();
+            inner.insert((*key).into(), value);
+            document.insert((*outer).into(), Value::Mapping(inner));
+        }
+        _ => unreachable!("a setting is one or two keys deep"),
+    }
+    super::settings::settings_from_document(&document)
 }
 
 /// Checks a host or folder name an import would create.
@@ -328,6 +380,7 @@ fn apply(host: &mut Host, values: &ImportedValues) {
     if let Some(jump_host) = &values.jump_host {
         host.settings.jump_host = Some(jump_host.clone());
     }
+    overlay(&mut host.settings, &values.settings);
     if let Some(tags) = &values.tags {
         host.tags = tags.clone();
     }
@@ -342,4 +395,25 @@ fn apply(host: &mut Host, values: &ImportedValues) {
             (None, false) => host.custom.push(CustomField::new(key, value)),
         }
     }
+}
+
+/// Sets what `from` sets of the settings imports fill, leaving the rest.
+pub(crate) fn overlay(into: &mut Settings, from: &Settings) {
+    fn set<T: Clone>(into: &mut Option<T>, from: &Option<T>) {
+        if from.is_some() {
+            into.clone_from(from);
+        }
+    }
+    set(&mut into.protocol, &from.protocol);
+    set(&mut into.credential_profile, &from.credential_profile);
+    set(&mut into.legacy_crypto, &from.legacy_crypto);
+    set(&mut into.logging, &from.logging);
+    set(&mut into.environment, &from.environment);
+    set(&mut into.terminal_type, &from.terminal_type);
+    set(&mut into.serial.port, &from.serial.port);
+    set(&mut into.serial.baud_rate, &from.serial.baud_rate);
+    set(&mut into.serial.data_bits, &from.serial.data_bits);
+    set(&mut into.serial.parity, &from.serial.parity);
+    set(&mut into.serial.stop_bits, &from.serial.stop_bits);
+    set(&mut into.serial.flow_control, &from.serial.flow_control);
 }

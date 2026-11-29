@@ -691,13 +691,55 @@ export type HostField =
   | "role"
   | "description";
 
+/** The settings a CSV column can fill (#142). */
+export type ImportSetting =
+  | "protocol"
+  | "port"
+  | "credential_profile"
+  | "jump_host"
+  | "environment"
+  | "legacy_crypto"
+  | "terminal_type"
+  | "logging"
+  | "serial_port"
+  | "baud_rate"
+  | "data_bits"
+  | "parity"
+  | "stop_bits"
+  | "flow_control";
+
 /** What a CSV column fills. */
 export type ColumnTarget =
   | { kind: "field"; field: HostField }
   | { kind: "custom"; key: string }
   | { kind: "tags" }
   | { kind: "folderPath" }
+  | { kind: "setting"; setting: ImportSetting }
+  /** The username: proposes credential profiles, one per username. */
+  | { kind: "username" }
   | { kind: "ignore" };
+
+/** The name the user gave the credential profile of a username. */
+export interface ProfileChoice {
+  username: string;
+  name: string;
+}
+
+/** A credential profile the username column proposes. */
+export interface ProposedProfile {
+  username: string;
+  suggestedName: string;
+  /** How many rows give this username. */
+  rows: number;
+}
+
+/** A credential profile an import named on hosts, still to set up. */
+export interface ProfileToSetUp {
+  name: string;
+  username: string;
+  /** How many written hosts use it. */
+  hosts: number;
+}
 
 /** A CSV file as read, before mapping. */
 export interface CsvFileView {
@@ -734,6 +776,8 @@ export interface ImportedHost {
   port: number | null;
   /** The jump host setting (a host id), if the import gives one. */
   jumpHost: string | null;
+  /** The other settings the import gives (null or empty: none). */
+  settings: Settings;
   tags: string[];
   custom: CustomField[];
 }
@@ -743,6 +787,8 @@ export interface PreviewRow {
   name: string;
   outcome: PreviewOutcome;
   host: ImportedHost | null;
+  /** The username the row gives, when a column is mapped to it. */
+  username: string | null;
 }
 
 export interface ImportPreview {
@@ -751,6 +797,8 @@ export interface ImportPreview {
   newFolders: string[];
   /** Columns that are never written (passwords). */
   skippedColumns: ReportEntry[];
+  /** The profiles the username column proposes (CSV only). */
+  proposedProfiles: ProposedProfile[];
 }
 
 export interface ImportReport {
@@ -762,6 +810,9 @@ export interface ImportReport {
   createdFolders: string[];
   /** Written, but the workspace could not be reloaded afterwards: why. */
   reloadError: string | null;
+  /** Credential profiles the written hosts name that are still to be set
+   * up: an import stores no password, so it creates none. */
+  profiles: ProfileToSetUp[];
 }
 
 /** What importing a Nornir inventory would do. */
@@ -884,8 +935,18 @@ export function readCsv(path: string) {
 }
 
 /** What importing the CSV file read last would do; writes nothing. */
-export function previewCsv(mapping: ColumnTarget[], target: string) {
-  return invoke<ImportPreview>("csv_import_preview", { mapping, target });
+export function previewCsv(
+  mapping: ColumnTarget[],
+  target: string,
+  splitPort: boolean,
+  profiles: ProfileChoice[],
+) {
+  return invoke<ImportPreview>("csv_import_preview", {
+    mapping,
+    target,
+    splitPort,
+    profiles,
+  });
 }
 
 /** One of the fields filling in from devices sets. */
@@ -954,11 +1015,15 @@ export function applyEnrich(run: string, replace: string[]) {
 export function importCsv(
   mapping: ColumnTarget[],
   target: string,
+  splitPort: boolean,
+  profiles: ProfileChoice[],
   replace: string[],
 ) {
   return invoke<Edited<ImportReport>>("csv_import_run", {
     mapping,
     target,
+    splitPort,
+    profiles,
     replace,
   });
 }

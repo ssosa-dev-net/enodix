@@ -30,7 +30,9 @@ use super::{
 };
 use crate::names;
 use crate::workspace::import::check_import_name;
-use crate::workspace::{bad_address, join, BadAddress, HostId, Workspace, HOST_EXTENSION};
+use crate::workspace::{
+    bad_address, join, BadAddress, HostId, Settings, Workspace, HOST_EXTENSION,
+};
 
 /// A config file that cannot be read.
 #[derive(Debug, thiserror::Error)]
@@ -502,6 +504,7 @@ fn imported_host(
         fields: Vec::new(),
         port,
         jump_host: None,
+        settings: Settings::default(),
         tags: Vec::new(),
         custom: Vec::new(),
     })

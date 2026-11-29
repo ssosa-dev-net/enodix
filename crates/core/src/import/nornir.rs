@@ -35,7 +35,7 @@ use super::{
 use crate::names;
 use crate::workspace::import::check_import_name;
 use crate::workspace::{bad_address, BadAddress};
-use crate::workspace::{join, CustomField, HostId, Workspace, HOST_EXTENSION};
+use crate::workspace::{join, CustomField, HostId, Settings, Workspace, HOST_EXTENSION};
 
 /// One of the files of a simple inventory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -509,6 +509,7 @@ impl<'a> Resolver<'a> {
             fields,
             port,
             jump_host: None,
+            settings: Settings::default(),
             tags: groups,
             custom,
         })

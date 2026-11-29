@@ -21,7 +21,7 @@ use enodix_core::enrich::{self, EnrichPreview, EnrichReport};
 use enodix_core::highlight::{HighlightRule, Highlighter, ListedRule, Span};
 use enodix_core::history::{self, LeftHistory};
 use enodix_core::import::csv::{
-    suggest_mapping, ColumnTarget, CsvImport, CsvTable, ImportPreview, Separator,
+    suggest_mapping, ColumnTarget, CsvImport, CsvTable, ImportPreview, ProfileChoice, Separator,
 };
 use enodix_core::import::nornir::{NornirImport, NornirInventory, NornirPreview};
 use enodix_core::import::ssh_config::{SshConfig, SshConfigImport, SshConfigPreview};
@@ -1491,12 +1491,14 @@ fn csv_import(
     file: &CsvFile,
     mapping: Vec<ColumnTarget>,
     target: String,
+    split_port: bool,
+    profiles: Vec<ProfileChoice>,
 ) -> Result<CsvImport, String> {
     let table = file.lock().clone().ok_or("no CSV file has been read")?;
     Ok(CsvImport {
-        table,
-        mapping,
-        target,
+        split_port,
+        profiles,
+        ..CsvImport::new(table, mapping, target)
     })
 }
 
@@ -1507,8 +1509,10 @@ fn csv_import_preview(
     file: State<'_, CsvFile>,
     mapping: Vec<ColumnTarget>,
     target: String,
+    split_port: bool,
+    profiles: Vec<ProfileChoice>,
 ) -> Result<ImportPreview, String> {
-    let import = csv_import(&file, mapping, target)?;
+    let import = csv_import(&file, mapping, target, split_port, profiles)?;
     read(&shell, |workspace| import.preview(workspace))?.map_err(|error| error.to_string())
 }
 
@@ -1520,9 +1524,11 @@ fn csv_import_run(
     file: State<'_, CsvFile>,
     mapping: Vec<ColumnTarget>,
     target: String,
+    split_port: bool,
+    profiles: Vec<ProfileChoice>,
     replace: Vec<HostId>,
 ) -> Result<Edited<ImportReport>, String> {
-    let import = csv_import(&file, mapping, target)?;
+    let import = csv_import(&file, mapping, target, split_port, profiles)?;
     let mut guard = shell.workspace();
     let workspace = guard.as_mut().ok_or("no workspace is open")?;
     let report = import

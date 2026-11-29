@@ -42,8 +42,7 @@ line, name, outcome: Create|Exists|Skip|Fail, host }` + `new_folders`;
   are recognised by name only (since #27 `is_secret_name` also takes
   token, key(s), psk, community, credential(s), bearer, `*apikey`,
   `*privatekey`, `*token`: such columns are left out too; a secret under
-  a harmless name is imported); no built-in settings (port, protocol)
-  as mapping targets yet. Shared by importers in `import.rs` (#27):
+  a harmless name is imported). Shared by importers in `import.rs` (#27):
   `PreviewOutcome`, `ImportedHost` (now with `port`, also in
   `ImportedValues`), `FieldValue` (re-exported from `import::csv`),
   `existing_hosts(ws, folder)`, `write_planned(ws, &[Planned], replace,
@@ -196,3 +195,48 @@ cancel]`, rows `[data-preview-host][data-outcome]`, `[data-replace]`,
   host that inherits it, a secret-named custom field), Madrid/Lab (a
   missing jump host), a root web link with a login, and `broken.yaml`.
   Tests: `tests/inventory_export.rs`.
+- CSV settings, port, profiles, jump host (#142, `import/csv.rs`).
+  `ColumnTarget::Setting { setting: ImportSetting }` (`protocol`, `port`,
+  `credential_profile`, `jump_host`, `environment`, `legacy_crypto`,
+  `terminal_type`, `logging`, `serial_port`, `baud_rate`, `data_bits`,
+  `parity`, `stop_bits`, `flow_control`; each once: `SettingTwice`) and
+  `ColumnTarget::Username` (once: `UsernameTwice`; not with a credential
+  profile column: `UsernameAndProfile`). `suggest_mapping` also suggests
+  them from headers (first column only); a header such as "Credential
+  profile" is exempt from `is_secret_name` (a profile name is no secret) when
+  mapped to that setting. A cell is read as a host file would read it
+  (`workspace::import::settings_from_text` builds a one-key mapping and runs
+  the file reader, so the errors are the file's words; choices in any case,
+  flags `yes/no/true/false/on/off/1/0`); a refusal fails the row as
+  `column <header>: <reason>`. `ImportedHost.settings` (a `Settings` overlay;
+  `port` and `jump_host` stay their own fields) is applied by
+  `workspace::import::overlay` (only the settings imports fill). Jump host
+  (`Planner::settle_jump_hosts`, after every row is planned): an id of the
+  workspace, an id of the hosts of the file, a name of the hosts of the file
+  (one only), then a name of the workspace (`Workspace::host_named`, one
+  only); the host itself or none found fails the row. `CsvImport::new(table,
+  mapping, target)`, `split_port` (the address's `host:port` becomes `Port`; a
+  Port column must agree; else the row fails as before, the reason now saying
+  to split or set Port) and `profiles: Vec<ProfileChoice { username, name }>`.
+  `ImportPreview.proposed_profiles` (one per distinct username of the rows
+  that would be written, `suggested_name` = the username, `rows`);
+  `PreviewRow.username`. A chosen name goes to the `credential_profile` of the
+  row; no entry or a blank name gives none. The import creates **no profile**
+  (a profile needs a secret and the import has none):
+  `ImportReport.profiles: Vec<ProfileToSetUp { name, username, hosts }>`
+  (written hosts only) tells the user what to set up in Credentials; the
+  hosts name a profile that is "missing" until then. New folders are noted as
+  rows are planned and trimmed after the jump hosts settle, so a row that
+  fails there leaves none. Shell: `csv_import_preview` and `csv_import_run`
+  take `split_port` and `profiles`. Interface: `CsvImport.svelte`: optgroup
+  "Setting" and a "Username" option in `csv-column-<i>`, checkbox
+  `[data-csv-split-port]`, on the preview `[data-proposed-profiles]` with
+  `[data-proposed-profile=<username>]` and inputs `csv-profile-<i>` (a first
+  preview adds the suggested names and previews again; a change previews
+  again), on the report `[data-report-profiles]` with
+  `[data-report-profile=<name>]`. Tests: `csv_import.rs` (settings
+  suggested, every setting in the file, serial, refused values, split port,
+  usernames and profiles, profile column, jump host, confirmed update,
+  mapping errors). Smoke: `csvImport` (a settings file at its end). Not done:
+  the Nornir and SSH config imports give no such settings (their own
+  tickets); the shell commands are not covered by a shell test.

@@ -378,11 +378,32 @@ Right-click a folder, or use the **+** menu, to import into it.
 **Import from CSV…** reads a spreadsheet exported as CSV. Commas or semicolons both work, quoted values are fine, and files saved by Excel open as they are.
 
 1. Choose the file and the folder to import into, then **Next**.
-2. Map each column. enodix suggests a mapping from the header (`hostname`, `ip address`, `manufacturer`…). A column can fill a host field, a custom field, tags (separated by `,`, `;` or `|`), or a **Folder path** such as `Europe/Madrid`, created under the target folder. Choose ignore for what you do not need.
+2. Map each column. enodix suggests a mapping from the header (`hostname`, `ip address`, `manufacturer`…). A column can fill a host field, a **setting**, a custom field, tags (separated by `,`, `;` or `|`), or a **Folder path** such as `Europe/Madrid`, created under the target folder. Choose ignore for what you do not need.
 3. **Preview** shows what would happen to every row: new, already in the workspace, empty or in error. Nothing is written yet.
 4. **Import**.
 
 A host that already exists (same folder and name) is never overwritten unless you tick **Replace** for it. An address column is required, and the name defaults to the address when no name is mapped. Columns that look like passwords are never imported.
+
+#### Settings, ports, profiles and jump hosts
+
+How to connect can come from the file too. These columns are suggested from headers such as `protocol`, `port`, `jump host`, `environment`, `legacy crypto`, `terminal type`, `logging`, `serial port`, `baud rate`, `data bits`, `parity`, `stop bits`, `flow control`, `username` and `credential profile`:
+
+| Column | Takes |
+| --- | --- |
+| Protocol | `ssh`, `telnet` or `serial` (any case) |
+| Port | a number from 1 to 65535 |
+| Credential profile | the name of a profile |
+| Jump host | the id (`Core/bastion.yaml`) or the name of a host of the workspace or of the file; a name must belong to one host only |
+| Environment | `production`, `staging` or `lab` |
+| Legacy crypto, Logging | `yes`/`no`, `true`/`false`, `on`/`off`, `1`/`0` |
+| Terminal type | `xterm-256color`, `xterm`, `vt100`, `ansi` or `linux` |
+| Serial port, baud rate, data bits, parity, stop bits, flow control | as in the serial settings of a host |
+
+An empty cell sets nothing. A value the app would refuse (a port of 70000, a protocol of `ftp`) fails its own row, with the column named; the other rows import.
+
+**Split a port written after the address** (a checkbox on the mapping step) turns `10.0.0.1:2222` into the address `10.0.0.1` and the port `2222`. With a Port column too, the two must agree. Without the box, such a row fails, as New host refuses it.
+
+A **Username** column proposes credential profiles, one per distinct username. On the preview you name the profile each username logs in with (it starts as the username; empty means none), and the hosts get that profile name. enodix never imports a password: the report lists the profiles to set up in **Credentials**, each with its username and how many hosts use it.
 
 ### From a Nornir inventory
 

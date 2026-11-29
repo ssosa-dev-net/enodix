@@ -24,15 +24,15 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    existing_hosts, is_secret_name, write_planned, ImportReport, Planned, ReportEntry,
-    PASSWORDS_SKIPPED,
+    existing_hosts, is_secret_name, write_planned, ImportReport, Planned, ProfileToSetUp,
+    ReportEntry, PASSWORDS_SKIPPED,
 };
 pub use super::{FieldValue, ImportedHost, PreviewOutcome};
 use crate::names;
-use crate::workspace::bad_address;
-use crate::workspace::import::check_import_name;
+use crate::workspace::import::{check_import_name, overlay, settings_from_text, TextKind};
+use crate::workspace::{bad_address, BadAddress};
 use crate::workspace::{join, HOST_EXTENSION};
-use crate::workspace::{CustomField, HostId, Workspace};
+use crate::workspace::{CustomField, HostId, Settings, Workspace};
 
 /// What separates the values of a CSV file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -364,15 +364,160 @@ pub enum ColumnTarget {
     /// The folder below the target folder, `/` or `\` between names; at
     /// most one column. Missing folders are created.
     FolderPath,
+    /// A setting of the host (#142); each at most once.
+    Setting {
+        setting: ImportSetting,
+    },
+    /// The username to log in with; at most one column. Not stored on the
+    /// host: the import proposes one credential profile per distinct
+    /// username, named by the user ([`CsvImport::profiles`]).
+    Username,
     Ignore,
 }
 
-/// A mapping for `headers`: the built-in field a header names (first column
-/// only), tags, folder path, nothing for passwords and empty headers, else a
-/// custom field named after the header.
+/// The settings a column can fill (#142). A value is read as the host file
+/// would read it, so one the app would refuse fails its row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportSetting {
+    /// `ssh`, `telnet` or `serial`.
+    Protocol,
+    Port,
+    /// The name of a credential profile (never a secret).
+    CredentialProfile,
+    /// The id or the name of another host: one of the workspace, or one of
+    /// the file.
+    JumpHost,
+    Environment,
+    LegacyCrypto,
+    TerminalType,
+    Logging,
+    SerialPort,
+    BaudRate,
+    DataBits,
+    Parity,
+    StopBits,
+    FlowControl,
+}
+
+impl ImportSetting {
+    pub const ALL: [ImportSetting; 14] = [
+        Self::Protocol,
+        Self::Port,
+        Self::CredentialProfile,
+        Self::JumpHost,
+        Self::Environment,
+        Self::LegacyCrypto,
+        Self::TerminalType,
+        Self::Logging,
+        Self::SerialPort,
+        Self::BaudRate,
+        Self::DataBits,
+        Self::Parity,
+        Self::StopBits,
+        Self::FlowControl,
+    ];
+
+    /// The setting's key in a host file (`serial.baud_rate` is inside
+    /// `serial`).
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Protocol => "protocol",
+            Self::Port => "port",
+            Self::CredentialProfile => "credential_profile",
+            Self::JumpHost => "jump_host",
+            Self::Environment => "environment",
+            Self::LegacyCrypto => "legacy_crypto",
+            Self::TerminalType => "terminal_type",
+            Self::Logging => "logging",
+            Self::SerialPort => "serial.port",
+            Self::BaudRate => "serial.baud_rate",
+            Self::DataBits => "serial.data_bits",
+            Self::Parity => "serial.parity",
+            Self::StopBits => "serial.stop_bits",
+            Self::FlowControl => "serial.flow_control",
+        }
+    }
+
+    fn kind(self) -> TextKind {
+        match self {
+            Self::Protocol
+            | Self::Environment
+            | Self::TerminalType
+            | Self::Parity
+            | Self::FlowControl => TextKind::Choice,
+            Self::LegacyCrypto | Self::Logging => TextKind::Flag,
+            Self::Port | Self::BaudRate | Self::DataBits | Self::StopBits => TextKind::Number,
+            Self::CredentialProfile | Self::JumpHost | Self::SerialPort => TextKind::Text,
+        }
+    }
+
+    /// Headers (lower case, words separated by one space) that suggest the
+    /// setting.
+    fn headers(self) -> &'static [&'static str] {
+        match self {
+            Self::Protocol => &[
+                "protocol",
+                "connection protocol",
+                "connection type",
+                "transport",
+            ],
+            Self::Port => &["port", "ssh port", "tcp port", "telnet port"],
+            Self::CredentialProfile => &["credential profile", "credentials profile", "profile"],
+            Self::JumpHost => &[
+                "jump host",
+                "jumphost",
+                "jump",
+                "jump server",
+                "bastion",
+                "proxy jump",
+                "proxyjump",
+            ],
+            Self::Environment => &["environment", "env"],
+            Self::LegacyCrypto => &["legacy crypto", "legacy"],
+            Self::TerminalType => &["terminal type", "term"],
+            Self::Logging => &["logging", "session logging"],
+            Self::SerialPort => &["serial port", "com port"],
+            Self::BaudRate => &["baud", "baud rate", "speed"],
+            Self::DataBits => &["data bits"],
+            Self::Parity => &["parity"],
+            Self::StopBits => &["stop bits"],
+            Self::FlowControl => &["flow control", "flow"],
+        }
+    }
+}
+
+impl fmt::Display for ImportSetting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.key())
+    }
+}
+
+/// Headers that name the username column.
+const USERNAME_HEADERS: [&str; 7] = [
+    "username",
+    "user",
+    "user name",
+    "login",
+    "login name",
+    "userid",
+    "user id",
+];
+
+/// A header that names a credential profile (a profile's name is not a
+/// secret, whatever the word "credential" suggests).
+fn is_profile_header(normal: &str) -> bool {
+    ImportSetting::CredentialProfile.headers().contains(&normal)
+}
+
+/// A mapping for `headers`: the built-in field or setting a header names
+/// (first column only), the username, tags, folder path, nothing for
+/// passwords and empty headers, else a custom field named after the header.
 pub fn suggest_mapping(headers: &[String]) -> Vec<ColumnTarget> {
     let mut taken = Vec::new();
+    let mut settings_taken = Vec::new();
     let mut folder_taken = false;
+    let mut username_taken = false;
     headers
         .iter()
         .map(|header| {
@@ -383,11 +528,19 @@ pub fn suggest_mapping(headers: &[String]) -> Vec<ColumnTarget> {
                 .map(str::to_string)
                 .collect();
             let normal = words.join(" ");
-            if normal.is_empty() || is_secret_name(header) {
+            if normal.is_empty() {
+                return ColumnTarget::Ignore;
+            }
+            let profile = is_profile_header(&normal);
+            if is_secret_name(header) && !profile {
                 return ColumnTarget::Ignore;
             }
             if matches!(normal.as_str(), "tags" | "tag" | "labels") {
                 return ColumnTarget::Tags;
+            }
+            if USERNAME_HEADERS.contains(&normal.as_str()) && !username_taken {
+                username_taken = true;
+                return ColumnTarget::Username;
             }
             if matches!(
                 normal.as_str(),
@@ -403,6 +556,11 @@ pub fn suggest_mapping(headers: &[String]) -> Vec<ColumnTarget> {
             {
                 taken.push(field);
                 return ColumnTarget::Field { field };
+            } else if let Some(setting) = ImportSetting::ALL.into_iter().find(|setting| {
+                !settings_taken.contains(setting) && setting.headers().contains(&normal.as_str())
+            }) {
+                settings_taken.push(setting);
+                return ColumnTarget::Setting { setting };
             }
             ColumnTarget::Custom {
                 key: header.trim().to_string(),
@@ -430,6 +588,14 @@ pub enum MappingError {
     FieldTwice(HostField),
     #[error("more than one column is mapped to the folder path")]
     FolderPathTwice,
+    #[error("more than one column is mapped to {0}")]
+    SettingTwice(ImportSetting),
+    #[error("more than one column is mapped to the username")]
+    UsernameTwice,
+    #[error(
+        "a column is mapped to the username and another to the credential profile:          choose one, as the username column proposes the profiles"
+    )]
+    UsernameAndProfile,
     #[error("more than one column is mapped to the custom field `{0}`")]
     CustomTwice(String),
     #[error("a column is mapped to a custom field without a name")]
@@ -447,6 +613,32 @@ pub struct CsvImport {
     /// The workspace folder the hosts (and the folder path column's folders)
     /// go to; empty for the root.
     pub target: String,
+    /// Whether a port written after the address (`10.0.0.1:2222`) is split
+    /// off and becomes the host's Port setting; else such a row fails.
+    pub split_port: bool,
+    /// The credential profile the user named for each username of the
+    /// username column. A username with no entry (or a blank name) gives its
+    /// hosts no profile.
+    pub profiles: Vec<ProfileChoice>,
+}
+
+/// The name the user gave the credential profile of a username.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileChoice {
+    pub username: String,
+    pub name: String,
+}
+
+/// A credential profile the username column proposes: one per distinct
+/// username, in the order of the file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposedProfile {
+    pub username: String,
+    /// What to call it unless the user says otherwise: the username.
+    pub suggested_name: String,
+    /// How many rows give it.
+    pub rows: usize,
 }
 
 /// What [`CsvImport::run`] would do.
@@ -459,6 +651,8 @@ pub struct ImportPreview {
     pub new_folders: Vec<String>,
     /// Columns whose values would not be written (passwords).
     pub skipped_columns: Vec<ReportEntry>,
+    /// The credential profiles the username column proposes.
+    pub proposed_profiles: Vec<ProposedProfile>,
 }
 
 /// What would become of one row.
@@ -471,11 +665,25 @@ pub struct PreviewRow {
     pub outcome: PreviewOutcome,
     /// The values the host would get; `None` when the row fails or is empty.
     pub host: Option<ImportedHost>,
+    /// The username the row gives, when a column is mapped to it.
+    pub username: Option<String>,
 }
 
 const EMPTY_ROW: &str = "the row has nothing to import";
 
 impl CsvImport {
+    /// An import of `table` with `mapping` into `target`, splitting no port
+    /// and naming no profile.
+    pub fn new(table: CsvTable, mapping: Vec<ColumnTarget>, target: impl Into<String>) -> Self {
+        Self {
+            table,
+            mapping,
+            target: target.into(),
+            split_port: false,
+            profiles: Vec::new(),
+        }
+    }
+
     /// What importing would do, row by row. Writes nothing.
     pub fn preview(&self, workspace: &Workspace) -> Result<ImportPreview, MappingError> {
         Planner::new(self, workspace)?.plan()
@@ -506,8 +714,109 @@ impl CsvImport {
             })
             .collect();
         write_planned(workspace, &planned, replace, &mut report);
+        report.profiles = profiles_to_set_up(&preview, &report);
         Ok(report)
     }
+}
+
+/// The credential profiles the written hosts name, with the username each
+/// was proposed for.
+fn profiles_to_set_up(preview: &ImportPreview, report: &ImportReport) -> Vec<ProfileToSetUp> {
+    let written: Vec<usize> = report
+        .created
+        .iter()
+        .chain(&report.updated)
+        .filter_map(|entry| entry.line)
+        .collect();
+    let mut profiles: Vec<ProfileToSetUp> = Vec::new();
+    for row in preview
+        .rows
+        .iter()
+        .filter(|row| written.contains(&row.line))
+    {
+        let (Some(username), Some(name)) = (
+            row.username.as_ref(),
+            row.host
+                .as_ref()
+                .and_then(|host| host.settings.credential_profile.as_ref()),
+        ) else {
+            continue;
+        };
+        match profiles
+            .iter_mut()
+            .find(|profile| names::same_name(&profile.name, name) && profile.username == *username)
+        {
+            Some(profile) => profile.hosts += 1,
+            None => profiles.push(ProfileToSetUp {
+                name: name.clone(),
+                username: username.clone(),
+                hosts: 1,
+            }),
+        }
+    }
+    profiles
+}
+
+/// The file keys of a setting as the path into a host file.
+fn path_of(setting: ImportSetting) -> Vec<&'static str> {
+    setting.key().split('.').collect()
+}
+
+/// A credential profile name as the Credentials view takes one: not blank,
+/// no control characters, at most [`crate::credentials::MAX_PROFILE_NAME`]
+/// characters.
+fn check_profile_name(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        Err("a profile needs a name".into())
+    } else if name.chars().any(char::is_control) {
+        Err("a profile name cannot hold control characters".into())
+    } else if name.chars().count() > crate::credentials::MAX_PROFILE_NAME {
+        Err(format!(
+            "a profile name can have at most {} characters",
+            crate::credentials::MAX_PROFILE_NAME
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// The distinct usernames of the rows that would be imported, in order.
+fn proposed_profiles(rows: &[PreviewRow]) -> Vec<ProposedProfile> {
+    let mut proposed: Vec<ProposedProfile> = Vec::new();
+    for username in rows
+        .iter()
+        .filter(|row| row.host.is_some())
+        .filter_map(|row| row.username.as_deref())
+    {
+        match proposed.iter_mut().find(|p| p.username == username) {
+            Some(profile) => profile.rows += 1,
+            None => proposed.push(ProposedProfile {
+                username: username.to_string(),
+                suggested_name: username.to_string(),
+                rows: 1,
+            }),
+        }
+    }
+    proposed
+}
+
+/// The lower-case words of a header, one space between them.
+fn normal(header: &str) -> String {
+    header
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// What a row asks of the host beyond its values, settled once every row
+/// has been planned.
+#[derive(Default)]
+struct Wants {
+    /// The jump host as written.
+    jump_host: Option<String>,
 }
 
 /// Works out what becomes of each row.
@@ -523,6 +832,10 @@ struct Planner<'a> {
     planned: HashMap<String, usize>,
     /// Existing hosts by folder path, then lower-case file stem.
     existing: HashMap<String, HashMap<String, HostId>>,
+    /// The profile name chosen for each username.
+    profile_names: HashMap<String, String>,
+    /// What each planned row wants settled later, by row.
+    wants: Vec<Wants>,
 }
 
 impl<'a> Planner<'a> {
@@ -538,8 +851,16 @@ impl<'a> Planner<'a> {
         let mut fields = Vec::new();
         let mut custom: Vec<String> = Vec::new();
         let mut folder_path = false;
+        let mut settings: Vec<ImportSetting> = Vec::new();
+        let mut username = false;
         for target in mapping {
             match target {
+                ColumnTarget::Setting { setting } if settings.contains(setting) => {
+                    return Err(MappingError::SettingTwice(*setting))
+                }
+                ColumnTarget::Setting { setting } => settings.push(*setting),
+                ColumnTarget::Username if username => return Err(MappingError::UsernameTwice),
+                ColumnTarget::Username => username = true,
                 ColumnTarget::Field { field } if fields.contains(field) => {
                     return Err(MappingError::FieldTwice(*field))
                 }
@@ -561,6 +882,9 @@ impl<'a> Planner<'a> {
                 ColumnTarget::Tags | ColumnTarget::Ignore => {}
             }
         }
+        if username && settings.contains(&ImportSetting::CredentialProfile) {
+            return Err(MappingError::UsernameAndProfile);
+        }
         if !fields.contains(&HostField::Address) {
             return Err(MappingError::NoAddress {
                 first_row_is_a_device: headers
@@ -576,8 +900,25 @@ impl<'a> Planner<'a> {
             .iter()
             .zip(mapping)
             .map(|(header, target)| {
-                is_secret_name(header)
+                let profile = matches!(
+                    target,
+                    ColumnTarget::Setting {
+                        setting: ImportSetting::CredentialProfile
+                    }
+                ) && is_profile_header(&normal(header));
+                (is_secret_name(header) && !profile)
                     || matches!(target, ColumnTarget::Custom { key } if is_secret_name(key))
+            })
+            .collect();
+        let profile_names = import
+            .profiles
+            .iter()
+            .filter(|choice| !choice.name.trim().is_empty())
+            .map(|choice| {
+                (
+                    choice.username.trim().to_string(),
+                    choice.name.trim().to_string(),
+                )
             })
             .collect();
         Ok(Self {
@@ -588,6 +929,8 @@ impl<'a> Planner<'a> {
             new_folder_order: Vec::new(),
             planned: HashMap::new(),
             existing: HashMap::new(),
+            profile_names,
+            wants: Vec::new(),
         })
     }
 
@@ -613,26 +956,43 @@ impl<'a> Planner<'a> {
                 reason: Some(PASSWORDS_SKIPPED.into()),
             })
             .collect();
-        let rows = table.rows.iter().map(|row| self.plan_row(row)).collect();
+        let mut rows: Vec<PreviewRow> = table.rows.iter().map(|row| self.plan_row(row)).collect();
+        self.settle_jump_hosts(&mut rows);
+        // Only the folders the rows that will be written need (a row that
+        // failed to find its jump host has none).
+        let written: Vec<String> = rows
+            .iter()
+            .filter_map(|row| match (&row.outcome, &row.host) {
+                (PreviewOutcome::Create { .. }, Some(host)) => Some(names::folded(&host.folder)),
+                _ => None,
+            })
+            .collect();
+        self.new_folder_order.retain(|folder| {
+            let folder = names::folded(folder);
+            written
+                .iter()
+                .any(|path| *path == folder || path.starts_with(&format!("{folder}/")))
+        });
+        let proposed_profiles = proposed_profiles(&rows);
         Ok(ImportPreview {
             rows,
             new_folders: self.new_folder_order,
             skipped_columns,
+            proposed_profiles,
         })
     }
 
     fn plan_row(&mut self, row: &CsvRow) -> PreviewRow {
+        let mut wants = Wants::default();
+        let planned = self.plan_one(row, &mut wants);
+        self.wants.push(wants);
+        planned
+    }
+
+    fn plan_one(&mut self, row: &CsvRow, wants: &mut Wants) -> PreviewRow {
         let line = row.line;
         let columns = self.import.table.headers.len();
         let cell = |column: usize| row.values.get(column).map_or("", |v| v.trim());
-        let preview = |name: String, outcome, host| PreviewRow {
-            line,
-            name,
-            outcome,
-            host,
-        };
-        let fail =
-            |name: String, reason: String| preview(name, PreviewOutcome::Fail { reason }, None);
 
         let mut name = String::new();
         let mut address = String::new();
@@ -640,6 +1000,11 @@ impl<'a> Planner<'a> {
         let mut tags = Vec::new();
         let mut custom = Vec::new();
         let mut folder_path = String::new();
+        let mut settings = Settings::default();
+        let mut port: Option<u16> = None;
+        let mut username: Option<String> = None;
+        // The first value of a column the app would refuse.
+        let mut refused: Option<String> = None;
         let mut empty = true;
         for (column, target) in self.import.mapping.iter().enumerate() {
             let value = cell(column);
@@ -667,12 +1032,47 @@ impl<'a> Planner<'a> {
                         .map(str::to_string),
                 ),
                 ColumnTarget::FolderPath => folder_path = value.to_string(),
+                ColumnTarget::Username => username = Some(value.to_string()),
+                ColumnTarget::Setting { setting } => {
+                    let header = &self.import.table.headers[column];
+                    let read = match setting {
+                        ImportSetting::JumpHost => {
+                            wants.jump_host = Some(value.to_string());
+                            Ok(())
+                        }
+                        ImportSetting::CredentialProfile => check_profile_name(value).map(|()| {
+                            settings.credential_profile = Some(value.to_string());
+                        }),
+                        _ => settings_from_text(&path_of(*setting), setting.kind(), value).map(
+                            |parsed| {
+                                if *setting == ImportSetting::Port {
+                                    port = parsed.port;
+                                } else {
+                                    overlay(&mut settings, &parsed);
+                                }
+                            },
+                        ),
+                    };
+                    if let Err(reason) = read {
+                        refused.get_or_insert(format!("column {header}: {reason}"));
+                    }
+                }
             }
             empty = false;
         }
         if name.is_empty() {
             name = address.clone();
         }
+        let preview = |name: String, outcome, host, username| PreviewRow {
+            line,
+            name,
+            outcome,
+            host,
+            username,
+        };
+        let fail = |name: String, reason: String| {
+            preview(name, PreviewOutcome::Fail { reason }, None, None)
+        };
 
         let extra = row.values.iter().skip(columns);
         if extra.clone().any(|value| !value.trim().is_empty()) {
@@ -689,21 +1089,61 @@ impl<'a> Planner<'a> {
                     reason: EMPTY_ROW.into(),
                 },
                 None,
+                None,
             );
         }
         if address.is_empty() {
             return fail(name, "the row has no management address".into());
         }
-        // As New host checks it (#131). There is no port column to take a
-        // port into.
+        // As New host checks it (#131); a port after the address is split
+        // off when the user asked for it (#142).
         if let Some(bad) = bad_address(&address) {
-            let reason = bad.reason(&address, |port| {
-                format!(
-                    "; a CSV import has no port column, so set Port to {port} in the host's \
-                     details or on its folder"
-                )
-            });
+            let split = match &bad {
+                BadAddress::Port { host, port } if self.import.split_port => {
+                    Some((host.to_string(), port.to_string()))
+                }
+                _ => None,
+            };
+            let Some((host, written)) = split else {
+                let reason = bad.reason(&address, |port| {
+                    format!(
+                        "; choose to split the port off the address, or set Port to {port} in \
+                         the host's details or on its folder"
+                    )
+                });
+                return fail(name, reason);
+            };
+            let Some(from_address) = written.parse::<u16>().ok().filter(|port| *port != 0) else {
+                return fail(
+                    name,
+                    format!("{written}, after the address {address}, is not a port (1 to 65535)"),
+                );
+            };
+            if let Some(column) = port.filter(|column| *column != from_address) {
+                return fail(
+                    name,
+                    format!(
+                        "the address {address} has port {from_address} after it, but the Port \
+                         column says {column}"
+                    ),
+                );
+            }
+            port = Some(from_address);
+            if name == address {
+                name = host.clone();
+            }
+            address = host;
+        }
+        if let Some(reason) = refused {
             return fail(name, reason);
+        }
+        if let Some(username) = &username {
+            if let Some(chosen) = self.profile_names.get(username.trim()) {
+                if let Err(reason) = check_profile_name(chosen) {
+                    return fail(name, format!("the profile for user {username}: {reason}"));
+                }
+                settings.credential_profile = Some(chosen.clone());
+            }
         }
         let host_name = match check_import_name(&name) {
             Ok(checked) => checked.to_string(),
@@ -727,8 +1167,9 @@ impl<'a> Planner<'a> {
             address,
             folder: folder.clone(),
             fields,
-            port: None,
+            port,
             jump_host: None,
+            settings,
             tags,
             custom,
         };
@@ -741,7 +1182,85 @@ impl<'a> Planner<'a> {
                 }
             }
         };
-        preview(host_name, outcome, Some(host))
+        preview(host_name, outcome, Some(host), username)
+    }
+
+    /// Gives each row its jump host: the id or name written, looked up in
+    /// the workspace and in the file's own hosts. A row that names none that
+    /// exists fails.
+    fn settle_jump_hosts(&self, rows: &mut [PreviewRow]) {
+        let mut by_name: HashMap<String, Vec<HostId>> = HashMap::new();
+        let mut by_id: HashMap<String, HostId> = HashMap::new();
+        for row in rows.iter() {
+            if let (Some(_), PreviewOutcome::Create { id } | PreviewOutcome::Exists { id }) =
+                (&row.host, &row.outcome)
+            {
+                by_name
+                    .entry(names::folded(&row.name))
+                    .or_default()
+                    .push(id.clone());
+                by_id.insert(names::folded(id.as_str()), id.clone());
+            }
+        }
+        for (row, wants) in rows.iter_mut().zip(&self.wants) {
+            let Some(written) = &wants.jump_host else {
+                continue;
+            };
+            let (PreviewOutcome::Create { id } | PreviewOutcome::Exists { id }) = &row.outcome
+            else {
+                continue;
+            };
+            match self.jump_host(written, id, &by_name, &by_id) {
+                Ok(jump) => {
+                    if let Some(host) = &mut row.host {
+                        host.jump_host = Some(jump.to_string());
+                    }
+                }
+                Err(reason) => {
+                    row.outcome = PreviewOutcome::Fail { reason };
+                    row.host = None;
+                    row.username = None;
+                }
+            }
+        }
+    }
+
+    /// The host `written` names as the jump host of the host `own`: an id
+    /// of the workspace or the file, else a name (of the file first, then
+    /// of the workspace) that only one host has.
+    fn jump_host(
+        &self,
+        written: &str,
+        own: &HostId,
+        by_name: &HashMap<String, Vec<HostId>>,
+        by_id: &HashMap<String, HostId>,
+    ) -> Result<HostId, String> {
+        let written = written.trim();
+        let id = if let Some(id) = self.workspace.find_host_id(written) {
+            id
+        } else if let Some(id) = by_id.get(&names::folded(written)) {
+            id.clone()
+        } else {
+            match by_name.get(&names::folded(written)).map(Vec::as_slice) {
+                Some([one]) => one.clone(),
+                Some(_) => {
+                    return Err(format!(
+                        "several hosts of the file are called {written}: write the id of the \
+                         jump host (its folder and file name)"
+                    ))
+                }
+                None => self.workspace.host_named(written).ok_or_else(|| {
+                    format!(
+                        "jump host {written}: no host of this workspace or of the file has \
+                         that id, or is the only one with that name"
+                    )
+                })?,
+            }
+        };
+        if id == *own {
+            return Err(format!("the jump host {written} is the host itself"));
+        }
+        Ok(id)
     }
 
     /// The workspace path of the folder `path` names below the target: each
