@@ -639,45 +639,73 @@ fn a_save_gives_up_when_another_copy_holds_the_lock_too_long() {
 /// The default lock wait is one normal contention never reaches: four
 /// copies saving without a pause while a fifth reads a host already known.
 /// The reader never sees it as unknown (the Windows rename window) and
-/// never gets an error, and no save gives up.
+/// never gets an error, no save gives up, and no save is lost: each copy
+/// saves hosts of its own, so the file ends with every one of them. The
+/// file stays small (a few hundred lines), so the test is quick. A copy
+/// whose save fails counts as done (`Done` on drop), and the reader stops
+/// at a deadline, so a broken lock fails the test instead of hanging it.
 #[test]
 fn a_reader_never_sees_a_known_host_as_unknown_while_others_save() {
+    const COPIES: usize = 4;
+    const SAVES: usize = 60;
+    const DEADLINE: Duration = Duration::from_secs(120);
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Counts a copy as done when it ends, by a panic too.
+    struct Done<'a>(&'a AtomicUsize);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
     let data = TempDir::new().unwrap();
     let key = random_key();
     KnownHosts::in_data_folder(data.path())
         .remember("steady.lab", 22, &key)
         .unwrap();
-    let stop = std::sync::atomic::AtomicBool::new(false);
+    let saving = AtomicUsize::new(COPIES);
+    let started = Instant::now();
     std::thread::scope(|scope| {
-        for copy in 0..4 {
-            let (folder, key, stop) = (data.path(), &key, &stop);
+        for copy in 0..COPIES {
+            let (folder, key, saving) = (data.path(), &key, &saving);
             scope.spawn(move || {
+                let _done = Done(saving);
                 let known_hosts = KnownHosts::in_data_folder(folder);
-                let mut n = 0;
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                for n in 0..SAVES {
                     known_hosts
                         .remember(&format!("w{copy}-{n}"), 22, key)
                         .unwrap();
-                    n += 1;
                 }
             });
         }
         let reader = KnownHosts::in_data_folder(data.path());
         let mut bad = Vec::new();
-        for _ in 0..3000 {
+        let mut reads = 0;
+        while saving.load(Ordering::SeqCst) > 0 {
+            assert!(
+                started.elapsed() < DEADLINE,
+                "the copies were still saving after {DEADLINE:?}"
+            );
             match reader.check("steady.lab", 22, &key) {
                 Ok(HostKeyStatus::Trusted) => {}
                 other => bad.push(format!("{other:?}")),
             }
+            reads += 1;
         }
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(
             bad.is_empty(),
-            "{} bad reads, first {:?}",
+            "{} bad reads of {reads}, first {:?}",
             bad.len(),
             bad.first()
         );
     });
+    let known_hosts = KnownHosts::in_data_folder(data.path());
+    let lost: Vec<String> = (0..COPIES)
+        .flat_map(|copy| (0..SAVES).map(move |n| format!("w{copy}-{n}")))
+        .filter(|host| known_hosts.check(host, 22, &key).unwrap() != HostKeyStatus::Trusted)
+        .collect();
+    assert!(lost.is_empty(), "lost: {lost:?}");
 }
 
 /// `[a]:2222` at port 22 would be written as the entry of `a` at port

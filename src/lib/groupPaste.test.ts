@@ -12,8 +12,12 @@ import {
 } from "./groupPaste";
 import { fakeShell, pending, settle, type FakeShell } from "../test/shell";
 
-const SAFE = { environment: null, lineDelayMs: 0 };
-const PRODUCTION = { environment: "production", lineDelayMs: 50 } as const;
+const SAFE = { environment: null, lineDelayMs: 0, encoding: "utf-8" };
+const PRODUCTION = {
+  environment: "production",
+  lineDelayMs: 50,
+  encoding: "utf-8",
+} as const;
 
 function member(tab: number, session: number, name: string): GroupMember {
   return {
@@ -49,6 +53,8 @@ beforeEach(() => {
         shown: text,
         controls: false,
         markerRemoved: false,
+        unencodable: "",
+        unencodableShown: "",
       })),
       confirm: true,
       environment: "production",
@@ -209,6 +215,8 @@ describe("a group paste", () => {
         shown: "reload\n",
         controls: false,
         markerRemoved: false,
+        unencodable: "",
+        unencodableShown: "",
       })),
       confirm: true,
       environment: "production",
@@ -245,6 +253,8 @@ describe("a group paste", () => {
           shown: "show ver^M\nreload",
           controls: true,
           markerRemoved: false,
+          unencodable: "",
+          unencodableShown: "",
         })),
         confirm: true,
         environment: "production",
@@ -259,6 +269,37 @@ describe("a group paste", () => {
     expect(
       questions[0].question.members.every((member) => member.text === null),
     ).toBe(true);
+  });
+
+  test("a member whose encoding lacks a character gets nothing, nor does any other", async () => {
+    // The core names the characters its device cannot hold (it would send
+    // each as `?`, the help key): the paste is refused whole.
+    shell.answer("paste_plan_group", (args) => {
+      const members = args.members as { text: string; safety: typeof SAFE }[];
+      return {
+        members: members.map(({ text }, index) => ({
+          lines: text.split(/(?<=\n)/),
+          confirm: false,
+          lineDelayMs: 0,
+          shown: text,
+          controls: false,
+          markerRemoved: false,
+          unencodable: index === 1 ? "200b" : "",
+          unencodableShown: index === 1 ? "U+200B" : "",
+        })),
+        confirm: false,
+        environment: null,
+      };
+    });
+    const { paste, questions, failures } = pastingWindow();
+    paste.paste(1, "description \u20ac\u65e5\n");
+    await settle();
+    expect(questions).toEqual([]);
+    expect(shell.called("group_paste_send")).toEqual([]);
+    expect(failures).toHaveLength(1);
+    expect(String(failures[0])).toContain("core-1");
+    expect(String(failures[0])).toContain("U+200B");
+    expect(String(failures[0])).not.toContain("​");
   });
 
   test("pastes go one at a time, in order", async () => {

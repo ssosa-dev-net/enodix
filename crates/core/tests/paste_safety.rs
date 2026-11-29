@@ -16,6 +16,7 @@ fn safety(environment: Option<Environment>) -> PasteSafety {
     PasteSafety {
         environment,
         line_delay_ms: 0,
+        ..PasteSafety::default()
     }
 }
 
@@ -158,7 +159,8 @@ fn the_confirmation_can_be_turned_off_except_for_production() {
     );
     assert!(PasteSafety {
         environment: Some(Environment::Production),
-        line_delay_ms: 0
+        line_delay_ms: 0,
+        ..PasteSafety::default()
     }
     .always_confirms());
     assert!(!safety(Some(Environment::Staging)).always_confirms());
@@ -169,6 +171,7 @@ fn the_plan_carries_the_line_delay_within_its_limit() {
     let slow = PasteSafety {
         environment: None,
         line_delay_ms: 250,
+        ..PasteSafety::default()
     };
     assert_eq!(
         plan_paste("a\nb\n", &slow, PasteRules::default()).line_delay_ms,
@@ -177,6 +180,7 @@ fn the_plan_carries_the_line_delay_within_its_limit() {
     let too_slow = PasteSafety {
         environment: None,
         line_delay_ms: 1_000_000,
+        ..PasteSafety::default()
     };
     assert_eq!(
         plan_paste("a\nb\n", &too_slow, PasteRules::default()).line_delay_ms,
@@ -295,6 +299,7 @@ fn each_host_has_the_environment_and_delay_its_sessions_use() {
     let production = |line_delay_ms| PasteSafety {
         environment: Some(Environment::Production),
         line_delay_ms,
+        ..PasteSafety::default()
     };
     assert_eq!(of("Prod/Old/sw1.yaml"), Some(production(200)));
     assert_eq!(of("Prod/Old/sw2.yaml"), Some(production(0)));
@@ -305,6 +310,7 @@ fn each_host_has_the_environment_and_delay_its_sessions_use() {
         Some(PasteSafety {
             environment: Some(Environment::Lab),
             line_delay_ms: 200,
+            ..PasteSafety::default()
         })
     );
     assert_eq!(of("lab-r1.yaml"), Some(PasteSafety::default()));
@@ -546,4 +552,83 @@ fn controls_are_marked_one_by_one() {
         assert!(plan.confirm && plan.controls, "{text:?}");
         assert_eq!(plan.shown, shown);
     }
+}
+
+#[test]
+fn characters_the_devices_encoding_lacks_are_named_in_the_plan() {
+    use enodix_core::workspace::Encoding;
+    let on = |encoding| PasteSafety {
+        encoding,
+        ..PasteSafety::default()
+    };
+    // `?` is the help key on most network command lines: a character the
+    // encoding cannot hold must not be sent as one.
+    let text = "description café €uro 日本 日\n";
+    for (encoding, lacking) in [
+        (Encoding::Utf8, ""),
+        (Encoding::Iso8859_1, "€日本"),
+        (Encoding::Windows1252, "日本"),
+        (Encoding::Cp437, "€日本"),
+    ] {
+        let plan = plan_paste(text, &on(encoding), PasteRules::OFF);
+        assert_eq!(plan.unencodable, lacking, "{encoding:?}");
+    }
+    // Plain ASCII is never in question.
+    let plan = plan_paste("show version\n", &on(Encoding::Cp437), PasteRules::OFF);
+    assert_eq!(plan.unencodable, "");
+}
+
+#[test]
+fn a_hosts_encoding_is_in_its_paste_safety() {
+    use enodix_core::workspace::Encoding;
+    let temp = TempDir::new().unwrap();
+    fs::write(
+        temp.path().join("old.yaml"),
+        "address: 10.0.0.1
+encoding: iso-8859-1
+",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("new.yaml"),
+        "address: 10.0.0.2
+",
+    )
+    .unwrap();
+    let workspace = Workspace::open(temp.path()).unwrap();
+    let safety = workspace.host_paste_safety();
+    assert_eq!(
+        safety[&HostId::new("old.yaml")].encoding,
+        Encoding::Iso8859_1
+    );
+    assert_eq!(safety[&HostId::new("new.yaml")].encoding, Encoding::Utf8);
+}
+
+#[test]
+fn the_refused_characters_are_named_by_code_never_drawn() {
+    use enodix_core::workspace::Encoding;
+    let safety = PasteSafety {
+        encoding: Encoding::Cp437,
+        ..PasteSafety::default()
+    };
+    // A zero-width space, a right-to-left override and a C1 control (OSC to
+    // a terminal) are outside the encoding, and each of them is invisible
+    // or would act on a terminal that showed it.
+    let plan = plan_paste(
+        "a\u{200b}\u{202e}\u{9d}\u{65e5}b\n",
+        &safety,
+        PasteRules::OFF,
+    );
+    assert_eq!(plan.unencodable, "\u{200b}\u{202e}\u{9d}\u{65e5}");
+    assert_eq!(
+        plan.unencodable_shown,
+        "U+200B U+202E U+009D \u{65e5} (U+65E5)"
+    );
+    assert!(!plan
+        .unencodable_shown
+        .chars()
+        .any(|c| matches!(c, '\u{200b}' | '\u{202e}' | '\u{9d}')));
+    // Nothing to name, nothing said.
+    let plan = plan_paste("show run\n", &safety, PasteRules::OFF);
+    assert_eq!(plan.unencodable_shown, "");
 }

@@ -99,6 +99,20 @@ class Plugins(BridgeTest):
         [loud] = [line for line in logged.output if "man in the middle" in line]
         self.assertIn("devices/j.yaml (napalm)", loud)
 
+    def test_a_netmiko_login_on_a_napalm_driver_that_does_not_check_is_said_once(self) -> None:
+        for name in ("devices/j.yaml", "devices/k.yaml"):
+            self.workspace.write(
+                name, "address: 127.0.0.1\nplatform: junos\ncredential_profile: lab\n"
+            )
+        with self.assertLogs("enodix", "WARNING") as logged:
+            inventory = self.load(["devices/j.yaml", "devices/k.yaml", "devices/r-pass.yaml"])
+        self.assertNotIn("napalm", inventory.hosts["devices/j.yaml"].connection_options)
+        [warning] = [line for line in logged.output if "NAPALM driver" in line]
+        self.assertIn("devices/j.yaml (junos)", warning)
+        self.assertIn("devices/k.yaml (junos)", warning)
+        self.assertNotIn("r-pass", warning)
+        self.assertIn("['napalm']", warning)
+
     def test_a_mistyped_host_id_is_reported(self) -> None:
         with self.assertLogs("enodix", "WARNING") as logged:
             inventory = self.load(allow_unchecked_host_keys=["devices/r-pasz.yaml"])
@@ -187,6 +201,18 @@ class Scrapli(BridgeTest):
                 )["known_hosts"]
             )
             self.assertIsNotNone(known.lookup(address), address)
+
+    def test_scrapli_keeps_one_key_per_host_name_the_last_line_wins(self) -> None:
+        rsa = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7vbqajDhA"
+        path = direct_host_keys(
+            {
+                "address": "10.1.0.1",
+                "settings": {"port": 22},
+                "host_keys": [self.server.device_key, rsa],
+            }
+        )["known_hosts"]
+        found = SSHKnownHosts(path).lookup("10.1.0.1")
+        self.assertEqual(found["key_type"], "ssh-rsa")
 
     def connect(self) -> None:
         host = EnodixInventory(

@@ -489,25 +489,34 @@ pty` could not be opened; `tests/serial_pty.rs`, Unix: bytes both ways,
 
   | From | To | When | Test |
   | --- | --- | --- | --- |
+  | any | as it is, data used where found | the current local folder's moving lock cannot be taken: `NotMoved` when that is a former name | `the_moving_lock_that_cannot_be_taken_moves_nothing` |
   | idle | idle | the former holds no data (`holds_data`: anything but the two locks, the marker, `agent.sock`, `EBWebView`; a note is a file) and no logins; or it is the current name | `nothing_under_the_former_name_changes_nothing`, `the_current_name_among_the_former_ones_is_left_as_it_is` |
   | idle | idle, both hold | the current **folders** hold data (logins alone under the current name do not count): nothing touched, current used, `BothHold` (never says to delete) | `both_names_holding_data_are_left_alone`, `the_released_name_wins_over_the_unreleased_one` |
   | idle | idle, former used | a former folder is a link (`symlink_metadata().is_symlink()`: a junction or a symlink): `NotMoved`, says how to move it by hand | `a_former_folder_that_is_a_link_stays_in_use` |
   | idle | idle, former used | an older copy runs (`alone`: its local folder's moving and running locks, each `try_lock` for 1 s; on Unix its agent answering on `<settings>/agent.sock`): `OtherCopyRunning` | `an_older_copy_running_keeps_the_data_where_it_is`, `an_older_copy_s_agent_answering_keeps_the_data_where_it_is` (Unix) |
   | idle | idle, former used | the former logins cannot be read: `NotMoved` | none (needs a keychain that fails) |
+  | idle | idle, former used | the `moving` marker cannot be written (`<marker>.new`, then renamed): `NotMoved`, nothing touched | `a_moving_marker_that_cannot_be_written_moves_nothing` |
   | idle | moving | `moving` marker (`Started`) | `a_rename_cut_short_anywhere_is_finished_at_the_next_start` (`started`) |
   | moving | committed | logins copied, each read back (`CopiedEntries`), each entry renamed (`Moved`), `committed` marker (`Committed`) | the same (`moved settings known_hosts`, `moved local configs`), `saved_logins_cut_short_anywhere_are_moved_at_the_next_start` (`copied entries`) |
-  | moving | idle, former used | a step failed and `put_back` put everything back: `remove_copies_of`, every moved entry renamed back; marker removed, `NotMoved` | `a_file_that_cannot_move_undoes_the_move`, `another_drive_loses_nothing_and_says_what_to_do` (with `ENODIX_TEST_OTHER_VOLUME`) |
+  | moving | moving, current used | everything moved, but the `committed` marker cannot be written: `LeftBehind`; the next start finds the former folders empty and commits | `a_committed_marker_that_cannot_be_written_waits_for_the_next_start` |
+  | moving | idle, former used | a step failed and `put_back` put everything back: `remove_copies_of`, every moved entry renamed back; marker removed, `NotMoved` | `a_file_that_cannot_move_undoes_the_move`, `another_drive_loses_nothing_and_says_what_to_do` (with `ENODIX_TEST_OTHER_VOLUME`), `a_put_back_cut_short_is_finished_at_the_next_start` (killed at the first `PutBack`) |
   | moving | stuck, former used | `put_back` could not put everything back (a name in both, kept in both; a file held): `stuck` marker, `NotMoved` | `a_name_in_both_folders_is_never_written_over`, `a_resumed_move_that_meets_the_vault_twice_loses_neither` |
+  | moving | moving, former used | not everything could be put back and the `stuck` marker cannot be written either: the app uses the former name, but `name_in_use` (`enodix-cli`) takes `moving` for a move about to finish and names the current one until a start can record it; the notice says so plainly | `a_put_back_that_cannot_be_recorded_says_where_the_cli_looks` |
   | stuck | as moving | the next start tries again: forward, then put back | `a_name_in_both_folders_is_never_written_over` (third start) |
-  | committed | idle | forward only: what an older copy left under the former name moved where its name is free, logins copied again and `remove_copied_from` (`RemovedEntries`), the Python choice pointed, each emptied former folder replaced by its note (`LeftNote`), marker removed | the kill tests (`committed`, `left note`, `removed entries`) |
+  | committed | idle | forward only: what an older copy left under the former name moved where its name is free (a WebView2 cache, `EBWebView` in the **local** folder only, under both names: the former one deleted, a link in its place removed itself, never followed; of that name in the settings folder it is data, moved or kept, never deleted), logins copied again and `remove_copied_from` (`RemovedEntries`), the Python choice pointed, each emptied former folder replaced by its note (`Noted` per folder, then `LeftNote`), marker removed | the kill tests (`committed`, `left note`, `removed entries`), `the_notes_cut_short_between_the_folders_are_finished` (`noted settings`), `a_cache_left_under_the_former_name_after_the_commit_is_deleted`, `a_folder_named_like_the_cache_in_the_settings_folder_is_data`, `a_junction_in_the_cache_s_place_is_removed_itself` (Windows), `a_half_written_marker_in_a_former_folder_does_not_block_its_note` |
+  | committed | committed | an older copy runs on the former folders (its locks; on Unix its agent): `OtherCopyRunning`, current used, nothing more done | `an_older_copy_running_after_the_commit_waits_for_the_next_start` |
   | committed | committed | a step of that failed, or a name in both (kept in both): `LeftBehind`, current used | `after_the_commit_a_start_only_goes_forward`, `a_note_that_cannot_be_left_keeps_the_data_and_the_logins_together` (Windows) |
-  | unknown | unknown | a marker this version did not write: nothing moves, `NotMoved`, `name_in_use`'s name used | `a_marker_naming_no_former_folder_moves_nothing` |
+  | unknown | unknown | a marker this version did not write: nothing moves, `NotMoved`, `name_in_use`'s name used; the notice names every folder that holds data (part of a cut-short move may be there). On Windows a marker naming its folder in other letters is that folder's (`same_folder`) | `a_marker_naming_no_former_folder_moves_nothing`, `a_marker_naming_the_folder_in_other_letters_goes_on` (Windows) |
 
   Rules every step keeps: no rename replaces anything (`rename_new`:
   `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`; `renameat2` with
-  `RENAME_NOREPLACE`, looked at first and then `rename` where the file
-  system lacks it; elsewhere looked at first); the only file replaced is
-  the marker. After `committed` nothing is put back and the former name is
+  `RENAME_NOREPLACE`; where that is missing (a Linux file system without
+  it, another Unix) a file is hard-linked to its new name, which fails if
+  the name is taken whoever takes it, then unlinked (a name that is
+  already the same file, after a kill between the two, is just unlinked),
+  a folder is renamed after a look, and a rename can only replace an
+  empty folder; a file system without hard links refuses the move and
+  says so); the only file replaced is the marker. After `committed` nothing is put back and the former name is
   never used again. From `alone` until the notes are in place the former
   local folder's two locks are held, opened with delete sharing on Windows
   so that `leave_note` can delete them while held (it deletes the locks,
@@ -578,7 +587,11 @@ pty` could not be opened; `tests/serial_pty.rs`, Unix: bytes both ways,
   both, kept); a former folder held open at the commit (the note waits
   for the next start, and an older version started before then finds an
   emptied folder; what it writes there is kept beside the moved data and
-  reported, never used); the move of a running older copy's agent
+  reported, never used; `install.md` tells the user, and the notice
+  names what is in the way: what is left in the folder, or that it is
+  empty and something has it open); the no-replace fall back (hard link,
+  then unlink) on a file system without `RENAME_NOREPLACE`: written for
+  it, run on none; the move of a running older copy's agent
   socket is no longer possible on Linux (the socket answering stops the
   move; a stale one is deleted with the folder, never moved); a
   `dev.enodix` folder holding a marker of an interrupted move from

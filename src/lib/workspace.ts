@@ -37,6 +37,8 @@ export interface PasteSafety {
   environment: Environment | null;
   /** Milliseconds to wait between pasted lines. */
   lineDelayMs: number;
+  /** How the device takes characters ("utf-8", "iso-8859-1", ...). */
+  encoding: string;
 }
 
 /** The core's limit on `paste_line_delay`, in milliseconds. */

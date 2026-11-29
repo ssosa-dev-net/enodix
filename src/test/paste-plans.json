@@ -1,146 +1,261 @@
 [
   {
+    "encoding": "utf-8",
     "environment": null,
     "plan": {
       "confirm": false,
       "controls": false,
       "lineDelayMs": 0,
-      "lines": ["show version"],
+      "lines": [
+        "show version"
+      ],
       "markerRemoved": false,
-      "shown": "show version"
+      "shown": "show version",
+      "unencodable": "",
+      "unencodableShown": ""
     },
     "text": "show version"
   },
   {
+    "encoding": "utf-8",
     "environment": "production",
     "plan": {
       "confirm": false,
       "controls": false,
       "lineDelayMs": 0,
-      "lines": ["show version"],
+      "lines": [
+        "show version"
+      ],
       "markerRemoved": false,
-      "shown": "show version"
+      "shown": "show version",
+      "unencodable": "",
+      "unencodableShown": ""
     },
     "text": "show version"
   },
   {
+    "encoding": "utf-8",
     "environment": null,
     "plan": {
       "confirm": true,
       "controls": false,
       "lineDelayMs": 0,
-      "lines": ["show version\n", "show clock\n"],
+      "lines": [
+        "show version\n",
+        "show clock\n"
+      ],
       "markerRemoved": false,
-      "shown": "show version\nshow clock\n"
+      "shown": "show version\nshow clock\n",
+      "unencodable": "",
+      "unencodableShown": ""
     },
     "text": "show version\nshow clock\n"
   },
   {
+    "encoding": "utf-8",
     "environment": null,
     "plan": {
       "confirm": true,
       "controls": false,
       "lineDelayMs": 0,
-      "lines": ["conf t\n", "end\n"],
+      "lines": [
+        "conf t\n",
+        "end\n"
+      ],
       "markerRemoved": false,
-      "shown": "conf t\nend\n"
+      "shown": "conf t\nend\n",
+      "unencodable": "",
+      "unencodableShown": ""
     },
     "text": "conf t\nend\n"
   },
   {
+    "encoding": "utf-8",
     "environment": null,
     "plan": {
       "confirm": false,
       "controls": false,
       "lineDelayMs": 0,
-      "lines": ["show run\n"],
+      "lines": [
+        "show run\n"
+      ],
       "markerRemoved": false,
-      "shown": "show run\n"
+      "shown": "show run\n",
+      "unencodable": "",
+      "unencodableShown": ""
     },
     "text": "show run\n"
   },
   {
+    "encoding": "utf-8",
     "environment": null,
     "plan": {
       "confirm": false,
       "controls": false,
       "lineDelayMs": 0,
-      "lines": ["reload\n"],
+      "lines": [
+        "reload\n"
+      ],
       "markerRemoved": false,
-      "shown": "reload\n"
+      "shown": "reload\n",
+      "unencodable": "",
+      "unencodableShown": ""
     },
     "text": "reload\n"
   },
   {
+    "encoding": "utf-8",
     "environment": "production",
     "plan": {
       "confirm": true,
       "controls": false,
       "lineDelayMs": 0,
-      "lines": ["reload\n"],
+      "lines": [
+        "reload\n"
+      ],
       "markerRemoved": false,
-      "shown": "reload\n"
+      "shown": "reload\n",
+      "unencodable": "",
+      "unencodableShown": ""
     },
     "text": "reload\n"
   },
   {
+    "encoding": "utf-8",
     "environment": "production",
     "plan": {
       "confirm": true,
       "controls": true,
       "lineDelayMs": 0,
-      "lines": ["reload\r"],
+      "lines": [
+        "reload\r"
+      ],
       "markerRemoved": false,
-      "shown": "reload^M\n"
+      "shown": "reload^M\n",
+      "unencodable": "",
+      "unencodableShown": ""
     },
     "text": "reload\r"
   },
   {
+    "encoding": "utf-8",
     "environment": null,
     "plan": {
       "confirm": true,
       "controls": true,
       "lineDelayMs": 0,
-      "lines": ["show version\u001b[2K\b\b\b"],
+      "lines": [
+        "show version\u001b[2K\b\b\b"
+      ],
       "markerRemoved": false,
-      "shown": "show version^[[2K^H^H^H"
+      "shown": "show version^[[2K^H^H^H",
+      "unencodable": "",
+      "unencodableShown": ""
     },
     "text": "show version\u001b[2K\b\b\b"
   },
   {
+    "encoding": "utf-8",
     "environment": null,
     "plan": {
       "confirm": true,
       "controls": true,
       "lineDelayMs": 0,
-      "lines": ["show ver\r", "reload"],
+      "lines": [
+        "show ver\r",
+        "reload"
+      ],
       "markerRemoved": false,
-      "shown": "show ver^M\nreload"
+      "shown": "show ver^M\nreload",
+      "unencodable": "",
+      "unencodableShown": ""
     },
     "text": "show ver\rreload"
   },
   {
+    "encoding": "utf-8",
     "environment": null,
     "plan": {
       "confirm": true,
       "controls": true,
       "lineDelayMs": 0,
-      "lines": ["show ver‮sion"],
+      "lines": [
+        "show ver‮sion"
+      ],
       "markerRemoved": false,
-      "shown": "show ver\\u{202e}sion"
+      "shown": "show ver\\u{202e}sion",
+      "unencodable": "",
+      "unencodableShown": ""
     },
     "text": "show ver‮sion"
   },
   {
+    "encoding": "utf-8",
     "environment": "production",
     "plan": {
       "confirm": true,
       "controls": true,
       "lineDelayMs": 0,
-      "lines": ["ok\n", "reload\n"],
+      "lines": [
+        "ok\n",
+        "reload\n"
+      ],
       "markerRemoved": true,
-      "shown": "ok\nreload\n"
+      "shown": "ok\nreload\n",
+      "unencodable": "",
+      "unencodableShown": ""
     },
     "text": "ok\u001b[201~\nreload\n"
+  },
+  {
+    "encoding": "iso-8859-1",
+    "environment": null,
+    "plan": {
+      "confirm": false,
+      "controls": false,
+      "lineDelayMs": 0,
+      "lines": [
+        "show run\n"
+      ],
+      "markerRemoved": false,
+      "shown": "show run\n",
+      "unencodable": "",
+      "unencodableShown": ""
+    },
+    "text": "show run\n"
+  },
+  {
+    "encoding": "cp437",
+    "environment": null,
+    "plan": {
+      "confirm": true,
+      "controls": true,
+      "lineDelayMs": 0,
+      "lines": [
+        "x​‮y\n"
+      ],
+      "markerRemoved": false,
+      "shown": "x\\u{200b}\\u{202e}\\u{9d}y\n",
+      "unencodable": "​‮",
+      "unencodableShown": "U+200B U+202E U+009D"
+    },
+    "text": "x​‮y\n"
+  },
+  {
+    "encoding": "iso-8859-1",
+    "environment": null,
+    "plan": {
+      "confirm": false,
+      "controls": false,
+      "lineDelayMs": 0,
+      "lines": [
+        "description café € 日\n"
+      ],
+      "markerRemoved": false,
+      "shown": "description café € 日\n",
+      "unencodable": "€日",
+      "unencodableShown": "€ (U+20AC) 日 (U+65E5)"
+    },
+    "text": "description café € 日\n"
   }
 ]
