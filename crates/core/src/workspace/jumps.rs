@@ -46,6 +46,29 @@ fn loop_path(ids: &[HostId]) -> String {
 }
 
 impl Workspace {
+    /// The hosts a connection to which touches a production host (#104):
+    /// the host is production by its settings as inherited now, or a jump
+    /// host it is reached through is. A chain that cannot be worked out
+    /// (a jump host the workspace lacks) counts for what the host itself is.
+    pub fn production_hosts(&self) -> std::collections::BTreeSet<HostId> {
+        let own: std::collections::BTreeSet<HostId> = self
+            .host_paste_safety()
+            .into_iter()
+            .filter(|(_, safety)| safety.always_confirms())
+            .map(|(id, _)| id)
+            .collect();
+        self.host_paste_safety()
+            .into_keys()
+            .filter(|id| {
+                own.contains(id)
+                    || self
+                        .resolve_host(id)
+                        .and_then(|host| self.jump_chain(&host).ok())
+                        .is_some_and(|chain| chain.iter().any(|jump| own.contains(&jump.host.id)))
+            })
+            .collect()
+    }
+
     /// The jump hosts `host` is reached through, in the order they are
     /// connected: the first directly, each next one through the one before,
     /// and `host` through the last. Empty when it is reached directly.
