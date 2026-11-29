@@ -820,7 +820,19 @@ block 1 as a NAK, as `sx` does; `VirtualDevice::line()`), the engine's unit
   tests (CRC, names), and `tests/serial_lrzsz.rs` (Unix, `#[ignore]`:
   `sx`/`sb`/`rx`/`rb` of lrzsz through the real driver on a `socat` pty
   pair; `cargo test -p enodix-core --test serial_lrzsz -- --ignored`,
-  passed on Linux in the cloud for #47). Not verified: a real device's
+  passed on Linux in the cloud for #47; the Linux CI job installs lrzsz and
+  socat and runs it on every pull request (#75); it also covers a cancel
+  from either side, `Stop::Here`/`Stop::There`, the latter the cancel bytes written to the pty (lrzsz
+  cannot be made to cancel itself every time: after SIGINT it stalled the
+  engine into retries in some runs), files of 1, 127, 128, 129, 1024 and 1025 bytes, YMODEM both ways with an
+  empty file, one block, a file of 0x1A bytes only and one ending in them
+  (kept exactly: the size is sent), and XMODEM's end-of-file bytes: a
+  receive cuts those at the end of the *last block* only (the protocol cannot
+  tell them from padding), so ones reaching back over a block boundary stay
+  in the earlier block; the CI step checks that 8 tests ran. A line-noise
+  fault like #63's needs `serial_transfer.rs`'s faulty device, not lrzsz; it opens the pty's own
+  `/dev/pts/<n>` name, as the port name rule of #90 refuses a link: the test
+  had gone stale unseen until CI ran it). Not verified: a real device's
   boot loader over a USB adapter, Windows' driver for it (the engine is
   the same), the smoke test (no part for it).
 - Session logging (#20, `src/logging.rs`). `LogFolder::new(root)`:
