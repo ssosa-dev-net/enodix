@@ -533,11 +533,6 @@ export function viewThrough(name: string | null) {
   if (name === null && !inventory.query.trim()) inventory.filterView = null;
 }
 
-/** How long typing in the filter must pause before the words are matched:
- * each match is a request to the core and a new tree, which on a large
- * workspace should not come for every key of a word (#146). */
-export const FILTER_PAUSE_MS = 120;
-
 /** The folders that were open before a filter opened those it shows: put
  * back as they were when the filter is cleared (#146). */
 let expandedBeforeFilter: Record<string, boolean> | null = null;
@@ -545,10 +540,10 @@ let expandedBeforeFilter: Record<string, boolean> | null = null;
 /**
  * Keeps the view of the active filter and the typed words up to date as the
  * workspace changes (the core matches both: the words as a `text`
- * condition), and expands the folders they show when they change; changed
- * words are matched once typing pauses (`FILTER_PAUSE_MS`). Clearing the
- * filter puts the folders back as they were before it, the selected item
- * kept in view. Call during component setup.
+ * condition), and expands the folders they show when they change; words
+ * typed while a match is with the core wait for it, the last of them
+ * matched then. Clearing the filter puts the folders back as they were
+ * before it, the selected item kept in view. Call during component setup.
  */
 export function trackFilterView() {
   let expandedFor: string | null = null;
@@ -578,7 +573,8 @@ export function trackFilterView() {
     });
     const shown = `${filter?.name ?? ""}|${words}`;
     let stale = false;
-    const match = () =>
+    const match = () => {
+      matching = true;
       api
         .applyFilter({ name: filter?.name ?? "", conditions })
         .then((view: FilterView) => {
@@ -594,17 +590,33 @@ export function trackFilterView() {
         })
         .catch((error) => {
           if (!stale) inventory.editError = String(error);
+        })
+        .finally(() => {
+          matching = false;
+          const next = waiting;
+          waiting = null;
+          next?.();
         });
-    // Words being typed wait for a pause; a saved filter applied, or the
-    // workspace changed under the same words, is matched at once.
-    const pause = typed && words ? setTimeout(match, FILTER_PAUSE_MS) : null;
-    if (pause === null) void match();
+    };
+    // Words typed while the core is still matching earlier ones wait for
+    // it, and only the last of them are matched then: on a large workspace
+    // a match is not asked for every key of a word, and on a small one,
+    // whose matches return at once, nothing waits (#146). A saved filter
+    // applied, or the workspace changed under the same words, is matched
+    // at once.
+    if (typed && words && matching) waiting = match;
+    else match();
     return () => {
       stale = true;
-      if (pause !== null) clearTimeout(pause);
+      if (waiting === match) waiting = null;
     };
   });
 }
+
+/** A match of the filter view is with the core (`trackFilterView`). */
+let matching = false;
+/** The match to ask for once that one returns: the words typed since. */
+let waiting: (() => void) | null = null;
 
 /** Puts back the folders open before the filter, with the selected item's
  * folders opened so that it stays in view. */

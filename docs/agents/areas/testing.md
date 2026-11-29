@@ -153,7 +153,9 @@ The core's integration tests and their support, the interface tests, the contain
   from other windows), `HostTree.test.ts` (#146: a tree of 5,100 rows
   puts a screenful in the page and the scrolled-to rows when scrolled, a
   host selected far below is scrolled to, a small tree keeps every row,
-  the filter asks the core once typing pauses, clearing it puts the
+  rows say their place among all (`aria-posinset`/`aria-setsize`), words
+  typed while the core matches wait and only the last are asked, clearing
+  it puts the
   folders back; `src/test/HostTreeHost.svelte` gives the scroller the
   height and scroll position jsdom lacks). Not covered here: App's own snippet routing (view,
   palette and bound key all call the tab's `sendText`; App is not
@@ -832,11 +834,25 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   reading 20,000 files, not changed: "same") and the scroll's longest
   frame. The display ran at 160-180 frames a second under that load; an
   earlier run at 78-83% load gave 234 fps scrolling (display 240) and the
-  same other figures. "To drawn" includes the filter's 120 ms pause.
-  `saveHostMs` is still 292 ms: the save itself reads one file, and the
-  rest is the whole `WorkspaceView` sent back and the page taking it
-  (#146 left that as it was). The baseline file was not remade (the
-  machine was never quiet).
+  same other figures. "To drawn" then included a 120 ms pause before the
+  filter was matched; `saveHostMs` is the save reading one file plus the
+  whole `WorkspaceView` sent back and the page taking it (#146 left that
+  as it was). The baseline file was not remade (the machine was never
+  quiet).
+  **The review's judged run at 5,000 hosts** found that pause worse there:
+  `keystrokeSettleMs` 43.7 ms on main against 75 ms (ranges 34-47 and
+  73-77). The pause was replaced: words typed while a match is with the
+  core wait for it, the last of them matched then. Judged again (both
+  against main's build of 422282c, 5 runs each, in turns):
+
+  | Keystroke: to drawn (`keystrokeSettleMs`) | main            | #146            |
+  | ----------------------------------------- | --------------- | --------------- |
+  | 5,000 hosts (32-42% busy, judged)         | 26.6 (19-30) ms | 10.7 (9-12) ms  |
+  | 20,000 hosts (59-84% busy, judged)        | 233 (155-297) ms | 21.7 (18-26) ms |
+
+  Nothing else came out worse in either; at 5,000 hosts the filter showing
+  every host took 30 ms (main 553), scrolling 239 fps (181), a save 49 ms
+  (1,046); at 20,000 hosts 83 ms (3,607), 224 fps (48), 346 ms (6,137).
 - Windows Sandbox (#139, `scripts/sandbox.mjs`, `scripts/sandbox-inside.ps1`,
   `scripts/sandbox-installer.ps1`). `npm run smoke:sandbox [-- --no-network]
   [-- --vgpu]` and `npm run test:installer:sandbox -- --old <setup.exe>

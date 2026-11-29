@@ -76,8 +76,10 @@ changed]`, buttons `[data-decision=…]`; Cancel has focus on a changed key)
   that must take focus from the terminal need an explicit `.focus()`;
   `autofocus` alone did not. The tree's saved-filter view is
   `inventory.activeFilter`/`filterView` (`trackFilterView` refetches after
-  edits; typed words wait for a `FILTER_PAUSE_MS` (120 ms) pause, a saved
-  filter or a workspace change is matched at once; the folders open
+  edits; words typed while a match is with the core wait for it, and only
+  the last of them are matched then (`matching`/`waiting`), so nothing
+  waits on a small workspace whose matches return at once; a saved filter
+  or a workspace change is matched at once; the folders open
   before a filter are kept (`expandedBeforeFilter`, rebased by `moved`,
   dropped by `setWorkspace`) and put back when it is cleared, with the
   selected item's folders opened, #146); the selected item always stays

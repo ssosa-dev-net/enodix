@@ -129,13 +129,25 @@ WatchOptions, on_change)` (the `notify` crate, recursive) calls
   `read_dir` triggers them, which looped). Dropping the watcher stops it.
   The owner then calls `Workspace::refresh()` → `true` only if the
   tree/roles/filters/problems differ, so the app's own edits (already
-  reloaded) cause no update. Before that, `Workspace::agrees_with_disk(
-  &changes.files)` (#146) tells a batch that is only host files reading as
-  they are loaded (the app's own save): the shell's `reload_from_disk`
-  then reads nothing more; an empty batch, a folder, any file not a
-  loaded host's (new, settings, `_*.yaml`), or one changed, removed or
-  unreadable → false, the full reload as before (only the named files are
-  read; under the workspace lock, no other lock taken). Checked on the
+  reloaded) cause no update. Before that, `Workspace::note_changes(
+  &changes.files)` (#146, under the workspace lock) tells a batch that is
+  only host files reading as they are loaded (`agrees_with_disk`: the
+  app's own save): the shell's `reload_from_disk` then reads nothing
+  more; an empty batch, a folder, any file not a loaded host's (new,
+  settings, `_*.yaml`), one changed, removed or unreadable, or more than
+  16 files (not read: a checkout or formatter would be read under the
+  lock) → the full reload as before. A batch that needs the reload is
+  noted (`awaits_reload`) until the workspace is read again
+  (`refresh_with`, or any edit's full reload); meanwhile `write_host`
+  reads everything too, so a save made while the shell loads the folder
+  without the lock cannot leave the batch's changes out (its returned view
+  has them). The shell drops a load that an edit overtook, and loads again
+  if `awaits_reload` still holds. Without a watcher (`set_unwatched`, set
+  by `Shell::open` when it fails to start) every save reads everything, as
+  before #146. Tested in `tests/host_save.rs` by replaying the shell's
+  steps with a save between its load and its taking the workspace (another
+  host's change, the saved host's own file, the folder settings it
+  inherits). Checked on the
   system's real watch: a save's batch is just its file on Windows
   (`tests/workspace_watch.rs`
   `the_batch_of_the_apps_own_save_agrees_with_disk_and_a_change_from_outside_does_not`). The shell (`Shell::open`) starts a watcher

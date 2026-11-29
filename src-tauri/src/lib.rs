@@ -254,11 +254,14 @@ impl Shell {
         let watcher = watcher
             .inspect_err(|error| eprintln!("changes from outside will not show: {error}"))
             .ok();
+        let unwatched = watcher.is_none();
         // The previous watcher stops here.
         *self.watcher.lock().unwrap_or_else(PoisonError::into_inner) = watcher;
 
         let mut guard = self.workspace();
         let workspace = guard.as_mut().expect("the workspace was just opened");
+        // Without a watcher, a save reads every change from outside itself.
+        workspace.set_unwatched(unwatched);
         // What changed between loading and watching would otherwise only
         // show with the next change.
         if let Err(error) = workspace.refresh() {
@@ -332,29 +335,39 @@ impl Shell {
     /// be reached, or is another workspace now). The app's own edits are
     /// already loaded, so they send nothing; a batch of `changed` files that
     /// is only a host the app just saved, as it is loaded, is not even read
-    /// again in full (`Workspace::agrees_with_disk`, #146).
+    /// again in full (`Workspace::note_changes`, #146).
     ///
     /// The folder is loaded without holding the workspace (20 000 hosts
     /// take seconds, during which every workspace command would wait);
-    /// only taking it is done holding it, and a load that an edit's own
-    /// reload overtook meanwhile is dropped.
+    /// only taking it is done holding it. A load that an edit overtook
+    /// meanwhile is dropped, and loaded again if that edit did not read the
+    /// changes noted (`Workspace::awaits_reload`).
     fn reload_from_disk(&self, app: &AppHandle, root: &std::path::Path, changed: &[String]) {
-        let Some(revision) = self
+        let Some(mut revision) = self
             .workspace()
-            .as_ref()
-            .filter(|w| w.root() == root && !w.agrees_with_disk(changed))
-            .map(Workspace::revision)
-        else {
-            return;
-        };
-        let fresh = Workspace::open(root);
-        let mut guard = self.workspace();
-        let Some(workspace) = guard
             .as_mut()
-            .filter(|w| w.root() == root && w.revision() == revision)
+            .filter(|w| w.root() == root)
+            .and_then(|w| w.note_changes(changed).then(|| w.revision()))
         else {
             return;
         };
+        let (mut guard, fresh) = loop {
+            let fresh = Workspace::open(root);
+            let guard = self.workspace();
+            let Some(workspace) = guard.as_ref().filter(|w| w.root() == root) else {
+                return;
+            };
+            if workspace.revision() == revision {
+                break (guard, fresh);
+            }
+            // An edit came first. It read the changes noted unless it only
+            // took in its own file; then they are loaded again.
+            if !workspace.awaits_reload() {
+                return;
+            }
+            revision = workspace.revision();
+        };
+        let workspace = guard.as_mut().expect("checked just above");
         let result = workspace.refresh_with(fresh);
         let view = (workspace.revision() != revision).then(|| WorkspaceView::from(&*workspace));
         let unreachable = matches!(

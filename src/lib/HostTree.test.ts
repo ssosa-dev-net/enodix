@@ -1,14 +1,13 @@
 // The Hosts view's tree with thousands of hosts (#146): only the rows on
 // screen are in the page, scrolling and selecting bring the right ones in,
-// typing in the filter asks the core once typing pauses, and clearing the
-// filter puts the folders back as they were.
+// words typed while the core matches earlier ones wait for it, and
+// clearing the filter puts the folders back as they were.
 
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import HostTreeHost from "../test/HostTreeHost.svelte";
-import { fakeShell, type FakeShell } from "../test/shell";
+import { fakeShell, pending, type FakeShell } from "../test/shell";
 import { inventory, setWorkspace } from "./inventory.svelte";
-import { FILTER_PAUSE_MS } from "./inventory.svelte";
 import { VIRTUAL_FROM } from "./treeRows";
 import type { Folder, Host } from "./workspace";
 
@@ -109,7 +108,12 @@ function scrollTo(top: number) {
   flushSync();
 }
 
-const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
+/** Lets the answers already given reach the page. */
+const settle = async () => {
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  await new Promise((done) => setTimeout(done, 0));
+  flushSync();
+};
 
 describe("a large tree", () => {
   test("puts only the rows on screen in the page, standing in for the rest", () => {
@@ -138,6 +142,10 @@ describe("a large tree", () => {
     expect(drawnHosts()).toContain("site-051/h02501.yaml");
     expect(drawnHosts()).not.toContain("site-001/h00001.yaml");
     expect(rowsInPage()).toBeLessThan(60);
+    // Each row drawn says its place among all 5,100.
+    const item = folder!.closest("li")!;
+    expect(item.getAttribute("aria-posinset")).toBe("2551");
+    expect(item.getAttribute("aria-setsize")).toBe("5100");
   });
 
   test("scrolls a host selected far below into the page", () => {
@@ -187,21 +195,44 @@ describe("the filter", () => {
     shell.answer("filter_apply", () => ({ folders, hosts }));
   }
 
-  test("asks the core once typing pauses, with the last words", async () => {
+  const typed = (call: { args: Record<string, unknown> }) =>
+    (call.args.filter as { conditions: { value: string }[] }).conditions[0]
+      .value;
+
+  test("asks the core at once for words typed while it is not matching", async () => {
     answerFilter([], []);
+    show(tree(3, 3));
+    inventory.query = "h0";
+    flushSync();
+    expect(shell.called("filter_apply").map(typed)).toEqual(["h0"]);
+    await settle();
+    inventory.query = "h00";
+    flushSync();
+    expect(shell.called("filter_apply").map(typed)).toEqual(["h0", "h00"]);
+  });
+
+  test("words typed while the core matches wait for it, only the last asked", async () => {
+    const answers: ReturnType<typeof pending<unknown>>[] = [];
+    shell.answer("filter_apply", () => {
+      const answer = pending<unknown>();
+      answers.push(answer);
+      return answer.promise;
+    });
     show(tree(3, 3));
     for (const words of ["h", "h0", "h00", "h000"]) {
       inventory.query = words;
       flushSync();
-      await pause(FILTER_PAUSE_MS / 4);
     }
-    expect(shell.called("filter_apply")).toHaveLength(0);
-    await pause(FILTER_PAUSE_MS * 2);
-    const asked = shell.called("filter_apply");
-    expect(asked).toHaveLength(1);
-    expect(asked[0].args).toMatchObject({
-      filter: { conditions: [{ field: "text", value: "h000" }] },
+    expect(shell.called("filter_apply").map(typed)).toEqual(["h"]);
+    answers[0].resolve({ folders: [], hosts: [] });
+    await settle();
+    expect(shell.called("filter_apply").map(typed)).toEqual(["h", "h000"]);
+    answers[1].resolve({
+      folders: ["site-001"],
+      hosts: ["site-001/h00001.yaml"],
     });
+    await settle();
+    expect(drawnHosts()).toEqual(["site-001/h00001.yaml"]);
   });
 
   test("cleared, puts back the folders open before it", async () => {
@@ -212,8 +243,7 @@ describe("the filter", () => {
     answerFilter(["site-003", "site-004"], ["site-003/h00005.yaml"]);
     inventory.query = "h00005";
     flushSync();
-    await pause(FILTER_PAUSE_MS * 2);
-    flushSync();
+    await settle();
     expect(inventory.expanded["site-003"]).toBe(true);
     // Closed while the filter shows.
     inventory.expanded["site-001"] = false;
@@ -233,8 +263,7 @@ describe("the filter", () => {
     answerFilter(["site-004"], ["site-004/h00008.yaml"]);
     inventory.query = "h00008";
     flushSync();
-    await pause(FILTER_PAUSE_MS * 2);
-    flushSync();
+    await settle();
     inventory.selected = { kind: "host", id: "site-004/h00008.yaml" };
     inventory.query = "";
     flushSync();

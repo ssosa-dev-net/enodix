@@ -160,7 +160,10 @@
 <!-- Rows carry data-item (what is dragged or acted on) and data-drop (the
      folder something dropped on them goes into); HostsView handles
      dragging and the context menu for the whole tree. Under a filter, only
-     its hosts and the folders holding them show. -->
+     its hosts and the folders holding them show. Each row says where it is
+     among all of them (aria-setsize, aria-posinset), drawn or not, so that
+     a screen reader tells the place in the list as with every row in the
+     page. -->
 <ul
   bind:this={list}
   data-tree-rows={rows.length}
@@ -170,10 +173,14 @@
     ? `${(rows.length - shown.end) * rowHeight}px`
     : undefined}
 >
-  {#each rows.slice(shown.start, shown.end) as row (rowPath(row))}
+  {#each rows.slice(shown.start, shown.end) as row, i (rowPath(row))}
     {#if row.kind === "folder"}
       {@const child = row.folder}
-      <li style:height={virtual ? `${rowHeight}px` : undefined}>
+      <li
+        style:height={virtual ? `${rowHeight}px` : undefined}
+        aria-setsize={rows.length}
+        aria-posinset={shown.start + i + 1}
+      >
         <button
           class="folder"
           class:selected={folderSelected(child.path)}
@@ -205,7 +212,11 @@
       {@const role = hostRole(host.id)}
       {@const environment = hostSafety(host.id)?.environment ?? null}
       {@const selected = isHostSelected(host.id)}
-      <li style:height={virtual ? `${rowHeight}px` : undefined}>
+      <li
+        style:height={virtual ? `${rowHeight}px` : undefined}
+        aria-setsize={rows.length}
+        aria-posinset={shown.start + i + 1}
+      >
         <button
           class="host"
           aria-pressed={selected}

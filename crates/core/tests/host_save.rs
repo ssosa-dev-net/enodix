@@ -229,3 +229,175 @@ fn a_host_at_the_top_and_a_host_whose_role_is_dropped_are_saved_as_read() {
     assert_eq!(workspace.search("spine", 10).total, 0);
     assert_as_on_disk(&mut workspace, root);
 }
+
+/// The shell's live reload of a batch of `changed` files
+/// (`reload_from_disk` in `src-tauri`), step by step through the public
+/// API, with `meanwhile` done by another command between its load of the
+/// folder, made without the workspace held, and its taking the workspace
+/// again.
+fn reload_from_disk(
+    workspace: &mut Workspace,
+    changed: &[&str],
+    meanwhile: impl FnOnce(&mut Workspace),
+) {
+    let changed: Vec<String> = changed.iter().map(|file| file.to_string()).collect();
+    let mut meanwhile = Some(meanwhile);
+    if !workspace.note_changes(&changed) {
+        if let Some(meanwhile) = meanwhile.take() {
+            meanwhile(workspace);
+        }
+        return;
+    }
+    let mut revision = workspace.revision();
+    loop {
+        let fresh = Workspace::open(workspace.root());
+        if let Some(meanwhile) = meanwhile.take() {
+            meanwhile(workspace);
+        }
+        if workspace.revision() == revision {
+            workspace.refresh_with(fresh).unwrap();
+            return;
+        }
+        if !workspace.awaits_reload() {
+            return;
+        }
+        revision = workspace.revision();
+    }
+}
+
+/// Saves `id` with a new description, as the host editor does.
+fn save(workspace: &mut Workspace, id: &str) -> Result<(), EditError> {
+    let mut host = workspace.host(&HostId::new(id)).unwrap().clone();
+    host.description = Some("set in the app".into());
+    workspace.write_host(&host)
+}
+
+#[test]
+fn a_save_during_the_reload_of_another_hosts_change_keeps_that_change() {
+    let temp = workspace();
+    let root = temp.path();
+    let mut workspace = open(root);
+    let other = HostId::new("Paris/edge-r1.yaml");
+    fs::write(root.join(other.as_str()), "address: 10.1.0.99\n").unwrap();
+
+    reload_from_disk(&mut workspace, &[other.as_str()], |workspace| {
+        save(workspace, "Madrid/core-r1.yaml").unwrap();
+        // What the save sends back to the window has the change already.
+        assert_eq!(workspace.host(&other).unwrap().address, "10.1.0.99");
+    });
+    // Then the save's own batch.
+    reload_from_disk(&mut workspace, &["Madrid/core-r1.yaml"], |_| {});
+
+    assert_eq!(workspace.host(&other).unwrap().address, "10.1.0.99");
+    assert!(!workspace.awaits_reload());
+    assert_as_on_disk(&mut workspace, root);
+    // A later save of that host is not refused as changed outside.
+    save(&mut workspace, other.as_str()).unwrap();
+    assert_as_on_disk(&mut workspace, root);
+}
+
+#[test]
+fn a_save_during_the_reload_of_its_own_file_changed_outside_is_refused_and_the_change_shows() {
+    let temp = workspace();
+    let root = temp.path();
+    let mut workspace = open(root);
+    let id = "Madrid/core-r2.yaml";
+    fs::write(root.join(id), "address: 10.0.0.22\n").unwrap();
+
+    reload_from_disk(&mut workspace, &[id], |workspace| {
+        let refused = save(workspace, id);
+        assert!(
+            matches!(refused, Err(EditError::ChangedOutside { .. })),
+            "{refused:?}"
+        );
+    });
+
+    assert_eq!(
+        workspace.host(&HostId::new(id)).unwrap().address,
+        "10.0.0.22"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(id)).unwrap(),
+        "address: 10.0.0.22\n"
+    );
+    assert_as_on_disk(&mut workspace, root);
+}
+
+#[test]
+fn a_save_during_the_reload_of_its_folders_settings_takes_in_what_it_now_inherits() {
+    let temp = workspace();
+    let root = temp.path();
+    let mut workspace = open(root);
+    let settings = "Madrid/_folder.yaml";
+    fs::write(
+        root.join(settings),
+        "tags: [spain, iberia]\nplatform: cisco_ios\n",
+    )
+    .unwrap();
+
+    reload_from_disk(&mut workspace, &[settings], |workspace| {
+        save(workspace, "Madrid/core-r1.yaml").unwrap();
+    });
+    reload_from_disk(&mut workspace, &["Madrid/core-r1.yaml"], |_| {});
+
+    let hits = workspace.search("iberia set in the app", 10);
+    assert_eq!(hits.total, 1, "{hits:?}");
+    assert_eq!(hits.hits[0].id, HostId::new("Madrid/core-r1.yaml"));
+    assert_as_on_disk(&mut workspace, root);
+}
+
+#[test]
+fn a_save_and_its_own_batch_alone_read_nothing_else() {
+    let temp = workspace();
+    let root = temp.path();
+    let mut workspace = open(root);
+    let other = HostId::new("Paris/edge-r1.yaml");
+
+    save(&mut workspace, "Madrid/core-r1.yaml").unwrap();
+    // Changed after the save, reported in a batch of its own later.
+    fs::write(root.join(other.as_str()), "address: 10.1.0.99\n").unwrap();
+    assert!(!workspace.note_changes(&["Madrid/core-r1.yaml".to_string()]));
+    assert!(!workspace.awaits_reload());
+    assert_eq!(workspace.host(&other).unwrap().address, "10.1.0.1");
+
+    reload_from_disk(&mut workspace, &[other.as_str()], |_| {});
+    assert_eq!(workspace.host(&other).unwrap().address, "10.1.0.99");
+    assert_as_on_disk(&mut workspace, root);
+}
+
+#[test]
+fn without_a_watcher_a_save_takes_in_every_change_from_outside() {
+    let temp = workspace();
+    let root = temp.path();
+    let mut workspace = open(root);
+    workspace.set_unwatched(true);
+    let other = HostId::new("Paris/edge-r1.yaml");
+    fs::write(root.join(other.as_str()), "address: 10.1.0.99\n").unwrap();
+
+    save(&mut workspace, "Madrid/core-r1.yaml").unwrap();
+
+    assert_eq!(workspace.host(&other).unwrap().address, "10.1.0.99");
+    assert_as_on_disk(&mut workspace, root);
+    // Still so after that save's reload.
+    fs::write(root.join(other.as_str()), "address: 10.1.0.98\n").unwrap();
+    save(&mut workspace, "Madrid/core-r2.yaml").unwrap();
+    assert_eq!(workspace.host(&other).unwrap().address, "10.1.0.98");
+}
+
+#[test]
+fn a_batch_of_many_files_is_taken_for_a_change_without_reading_them() {
+    let temp = workspace();
+    let root = temp.path();
+    for n in 0..17 {
+        fs::write(root.join(format!("bulk-{n}.yaml")), "address: 10.2.0.1\n").unwrap();
+    }
+    let mut workspace = open(root);
+    let few: Vec<String> = (0..16).map(|n| format!("bulk-{n}.yaml")).collect();
+    let many: Vec<String> = (0..17).map(|n| format!("bulk-{n}.yaml")).collect();
+    assert!(workspace.agrees_with_disk(&few));
+    assert!(!workspace.agrees_with_disk(&many));
+    assert!(workspace.note_changes(&many));
+    assert!(workspace.awaits_reload());
+    workspace.refresh().unwrap();
+    assert!(!workspace.awaits_reload());
+}
