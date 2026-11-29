@@ -1110,12 +1110,29 @@ fn present(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
+/// Removes `path`: a folder with what is in it, a file, or a link itself
+/// (never what it points to).
 fn remove_all(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
+        Ok(meta) if meta.file_type().is_symlink() => remove_link(path),
         Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
         Ok(_) => fs::remove_file(path),
+    }
+}
+
+/// Removes the link `path` itself. On Windows a directory junction or a
+/// directory symbolic link is removed as a folder (`remove_file` refuses
+/// it), a file symbolic link as a file; neither follows the link.
+fn remove_link(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        fs::remove_dir(path).or_else(|_| fs::remove_file(path))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::remove_file(path)
     }
 }
 

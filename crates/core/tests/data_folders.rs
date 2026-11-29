@@ -2347,3 +2347,27 @@ fn a_folder_named_like_the_cache_in_the_settings_folder_is_data() {
     assert_eq!(fs::read_to_string(again.join("mine.txt")).unwrap(), "old");
     assert_eq!(fs::read_to_string(current.join("mine.txt")).unwrap(), "new");
 }
+
+/// Windows: a junction standing where the former cache was, after the
+/// commit, is removed itself, never followed: what it points to is
+/// untouched, and the move finishes.
+#[cfg(windows)]
+#[test]
+fn a_junction_in_the_cache_s_place_is_removed_itself() {
+    let names = Names::new().with_former_data();
+    let expected = expected_after(&names);
+    names.cut_at("committed");
+    let outside = names.current.settings.parent().unwrap().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), "not ours").unwrap();
+    link_folder(&names.former.local.join(WEBVIEW_FOLDER), &outside);
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current);
+    assert!(taken.notices.is_empty(), "{:?}", taken.notices);
+    drop(taken);
+    names.check_moved(&expected);
+    assert_eq!(
+        fs::read_to_string(outside.join("keep.txt")).unwrap(),
+        "not ours"
+    );
+}
