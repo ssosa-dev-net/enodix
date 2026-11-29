@@ -414,3 +414,43 @@ async fn an_open_session_survives_its_host_file_being_deleted() {
     let expected = [b"size\r\n80x24\r\n".as_slice(), PROMPT].concat();
     assert_eq!(output_ending_with(&mut events, PROMPT).await, expected);
 }
+
+#[test]
+fn the_batch_of_the_apps_own_save_agrees_with_disk_and_a_change_from_outside_does_not() {
+    // The owner skips reading the whole workspace again for a batch that
+    // only reports what the app itself just saved (#146): on this system's
+    // real watch, a save's batch must say so, and every other must not.
+    let mut w = watched();
+    let id = HostId::new("Core/core-r1.yaml");
+    let mut host = w.workspace.host(&id).unwrap().clone();
+    host.description = Some("set in the app".into());
+    w.workspace.write_host(&host).unwrap();
+    let own = w.next_change();
+    assert!(
+        w.workspace.agrees_with_disk(&own.files),
+        "the save's own batch {:?} reads as changed",
+        own.files
+    );
+    assert!(!w.workspace.refresh().unwrap());
+
+    // An edit made outside to the same host, then to another one.
+    write(
+        &w.path("Core/core-r1.yaml"),
+        "name: core-r1\naddress: 10.0.0.77\n",
+    );
+    let outside = w.next_change();
+    assert!(!w.workspace.agrees_with_disk(&outside.files), "{outside:?}");
+    w.reload_with(outside, &["Core/core-r1.yaml"]);
+    write(&w.path("Access/sw1.yaml"), "address: 10.0.2.99\n");
+    let outside = w.next_change();
+    assert!(!w.workspace.agrees_with_disk(&outside.files), "{outside:?}");
+
+    // A new host file, a removed one and the system losing track are
+    // never taken as agreeing.
+    let ids = |files: &[&str]| files.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+    assert!(!w.workspace.agrees_with_disk(&ids(&["Core/new.yaml"])));
+    assert!(!w.workspace.agrees_with_disk(&ids(&["Core"])));
+    assert!(!w.workspace.agrees_with_disk(&[]));
+    fs::remove_file(w.path("Core/core-r2.yml")).unwrap();
+    assert!(!w.workspace.agrees_with_disk(&ids(&["Core/core-r2.yml"])));
+}
