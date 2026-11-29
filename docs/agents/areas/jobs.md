@@ -317,6 +317,68 @@ confirmedProduction, parallel?, label }` checks `ready` before and after
   started with no confirmation or with the lab host's, then it runs
   `echo prod-plan` on jobs-r1 only; the lab tab runs `echo lab-plan` on
   its host only; the started plan cannot start again.
+- Approved platform definitions (#89, `src/approvals.rs`, `job.rs`
+  `JobPlan::check_platforms`, `run.rs` `HostRunner::run`). A definition
+  from the workspace (`PlatformSource::Changed | Workspace`,
+  `from_workspace()`) drives nothing sent out of sight until approved on
+  this computer. `runnable` (snippet and config backup only: the steps
+  that send the definition's commands) puts `PlatformInUse { definition,
+  source, digest }` (`platform.rs`, from `Workspace::host_platform_listed`)
+  in `HostWork.platform` and `PlannedHost.platform_in_use` (camelCase
+  `platformInUse`, skipped when none: script, enrich and file jobs send no
+  definition commands, so they carry none and are not gated; a file job
+  carries it when its destination is the definition's `file_folder`,
+  none for a typed destination, and `file.rs` `Sender::run` refuses it
+  before taking a room, as `HostRunner::run` does (`file::spawn` takes
+  `options.approvals`); #166's checksum command will have to set it for
+  every file job that runs it). `PlatformInUse.built_in` (camelCase
+  `builtIn`, skipped when none) is the shipped definition for a
+  `Changed` one, outside the digest, so `PlatformReview` can show each
+  changed value beside the built-in one (`[data-platform-field=<key>]
+  [data-platform-changed]`, `[data-platform-built-in]`), cleared ones
+  too; it writes invisible and bidi characters out (`src/lib/visible.ts`,
+  the same set as `platform::invisible`). `Approvals::approve_shown(&ws,
+  name, digest) -> Result<(), ApproveError>` (NoSuchPlatform, BuiltIn,
+  Changed, Store) is what `platform_approve` calls. `plan` stays
+  store-free (as for host keys); `plan.check_platforms(&Approvals)` (the
+  shell's `keep_plan`, beside `check_host_keys`) sets
+  `PlannedHost.platform_warning` ("its platform definition eos is a
+  built-in one the workspace changes and is not approved on this
+  computer, so the job cannot start with this host: read its commands
+  and patterns in the job's pre-flight and approve it there") and
+  `JobPlan.unapproved_platforms` (each once, by digest, hosts' order).
+  Start decides first: `job::check` (so `job::start`, and the shell's
+  `job_start` before it keeps a run) refuses
+  `StartError::NotApproved(names)` while a planned host's
+  `HostWork.platform` is not trusted by `JobOptions.approvals` (default
+  `Approvals::in_memory()`, none: only built-in definitions run; the shell
+  passes the data folder's), and `JobTab`'s `ready` (Start) waits for
+  `unapprovedPlatforms` to be empty, as for missing variables (second
+  review of #196: a file job used to start and fail the host). The run
+  checks again as each host starts, before it takes a room (an approval
+  taken back after the start, by deleting its entry); an untrusted one
+  fails `HostState::Failed` with "... so nothing was sent to it ..." and
+  no connection. `Approvals::trusts` works the digest out
+  again from the definition (a `PlatformInUse.digest` is for show) and
+  counts `BuiltIn` only when the definition equals the shipped one. Shell:
+  `Shell.approvals` (`Approvals::in_data_folder`, the same store as the
+  backup on login gate's), `platform_approve { name, digest }` (wiring
+  over `approve_shown`).
+  Interface: `JobTab` details "Platform eos (changed by the workspace)" /
+  "(the workspace's)", `[data-job-platform-warning]`, one
+  `[data-job-unapproved-platform=<name>]` box per definition with
+  `PlatformReview.svelte` (`[data-platform-review][data-platform-source]`,
+  every command and pattern) and `[data-platform-approve=<name>]`, which
+  approves and plans again. Tests: `tests/platform_approvals.rs` (digest,
+  the store, forged built-ins, an unreadable file, pre-flight sources and
+  warnings, the start refused with no connection then running once
+  approved or without those hosts, a definition changed after approval
+  refused again, an approval taken back after the start refusing the host
+  at its turn, for command and file jobs); `src/lib/JobTab.test.ts`
+  (Start disabled until Approve, for a snippet and a file job). The smoke
+  test's file job step checks Start is disabled, approves both
+  definitions, then sends. Not in
+  the smoke yet: the smoke's jobs use built-in definitions.
 - Host keys at pre-flight (#129, `job.rs` `JobPlan::check_host_keys`,
   `HostKeyWarning`, `UntrustedKey`, private `KeyPlace` in `HostWork.keys`).
   A job refuses a host whose key is not trusted yet (a session's

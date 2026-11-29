@@ -11,6 +11,7 @@ use tokio::time::Instant;
 
 use super::script::{self, ScriptOptions};
 use super::{file, BackupWork, EnableSecret, JobPlan, JobStep, PlannedHost};
+use crate::approvals::Approvals;
 use crate::configs::{ConfigStore, SaveOutcome};
 use crate::enrich::CollectedFacts;
 use crate::files::Hashes;
@@ -85,6 +86,11 @@ pub struct JobOptions {
     /// How a script step runs its script (the interpreter, the headless
     /// binary); a script job cannot start without it.
     pub script: Option<ScriptOptions>,
+    /// What the user has approved on this computer: a host driven by a
+    /// platform definition from the workspace that is not approved here
+    /// fails without being connected to (#89). None by default, so only
+    /// built-in definitions run.
+    pub approvals: Approvals,
 }
 
 impl Default for JobOptions {
@@ -96,6 +102,7 @@ impl Default for JobOptions {
             output_limit: DEFAULT_OUTPUT_LIMIT,
             configs: None,
             script: None,
+            approvals: Approvals::in_memory(),
         }
     }
 }
@@ -226,6 +233,14 @@ pub enum StartError {
     /// A script step with no [`JobOptions::script`]: no usable Python.
     #[error("no Python interpreter is set up to run the script")]
     NoPython,
+    /// Hosts driven by these platform definitions of the workspace, not
+    /// approved on this computer ([`JobOptions::approvals`]): the run would
+    /// refuse them, so it does not start (#89).
+    #[error(
+        "the workspace's platform definition {} is not approved on this computer: read it in pre-flight and approve it there",
+        .0.join(", ")
+    )]
+    NotApproved(Vec<String>),
 }
 
 /// A running job: its events, and a way to cancel it. Dropping it does not
@@ -286,6 +301,18 @@ pub fn check(plan: &JobPlan, options: &JobOptions) -> Result<(), StartError> {
     if plan.step.runs_script() && options.script.is_none() {
         return Err(StartError::NoPython);
     }
+    let mut unapproved: Vec<String> = Vec::new();
+    for host in &plan.hosts {
+        if let Some(platform) = &host.work.platform {
+            let name = &platform.definition.name;
+            if !unapproved.contains(name) && !options.approvals.trusts(platform) {
+                unapproved.push(name.clone());
+            }
+        }
+    }
+    if !unapproved.is_empty() {
+        return Err(StartError::NotApproved(unapproved));
+    }
     Ok(())
 }
 
@@ -325,6 +352,7 @@ pub fn start(
             overwrite,
             options.parallel,
             manager.known_hosts(),
+            options.approvals.clone(),
             events_tx,
             cancel,
         );
@@ -591,6 +619,14 @@ impl HostRunner {
         // `parallel` connections are ever open.
         let mut permit = None;
         let mut session: Opened = None;
+        // Read as the host starts: an approval given since pre-flight
+        // counts, one taken back does too.
+        if let Some(platform) = &host.work.platform {
+            if !self.options.approvals.trusts(platform) {
+                let reason = super::platform_not_approved(platform, "nothing was sent to it");
+                return self.finish(host, session, failed(reason)).await;
+            }
+        }
         let state = tokio::select! {
             state = async {
                 match room.acquire_owned().await {

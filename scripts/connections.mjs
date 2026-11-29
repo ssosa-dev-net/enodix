@@ -213,6 +213,13 @@ export async function watchConnections({ ports = [], intervalMs = 50 } = {}) {
     }
     if (event.remoteWatched || event.remoteTest) return null;
     if (allowed.has(event.remotePort)) return null;
+    // The test's own client of a server the app runs for it (the DevTools
+    // port): the app's end is the one connected to, and the client's row can
+    // be gone from the table before this sample reads it, so its owner cannot
+    // be told (#73; seen after a window crashed, when the test opened and
+    // closed a DevTools connection of its own). An outbound connection never
+    // has one of these as its local port.
+    if (allowed.has(event.localPort)) return null;
     const owner = event.remotePid
       ? `${event.remoteName} (pid ${event.remotePid})`
       : "nobody the test knows";

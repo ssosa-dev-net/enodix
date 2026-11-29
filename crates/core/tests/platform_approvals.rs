@@ -1,0 +1,590 @@
+//! A shared workspace cannot have commands, or the enable secret, sent out
+//! of sight on its own (#89): a platform definition it defines or changes
+//! drives a job only once the user has approved it on this computer, by its
+//! digest, and pre-flight says which definition drives each host and
+//! whether it is the workspace's. (The backup on login's question is in
+//! `login_backup.rs`.)
+
+mod support;
+
+use std::fs;
+use std::time::Duration;
+
+use enodix_core::approvals::{Approvals, ApproveError, LoginBackupKey, FILE_NAME};
+use enodix_core::configs::ConfigStore;
+use enodix_core::credentials::{CredentialProfile, MemoryStore, Profiles};
+use enodix_core::job::{
+    self, HostState, JobOptions, JobStep, JobTarget, LoginBackup, LoginBackupGate, SessionLogin,
+    StartError,
+};
+use enodix_core::platform::{built_in_platform, PlatformDefinition, PlatformInUse, PlatformSource};
+use enodix_core::workspace::{HostId, Workspace};
+use support::jobs::{folder, host, profile, run, snippet, Lab};
+use support::{TestSshServer, USERNAME};
+use tempfile::TempDir;
+
+const RUN_WITHIN: Duration = Duration::from_secs(20);
+
+/// The built-in EOS with another ignored-lines pattern: changed by the
+/// workspace, and still driving the test device as before.
+const CHANGED_EOS: &str = "eos:\n  ignored_lines: '^! (Command|Time|device|Startup):'\n";
+
+/// The workspace's own definition, driving the test device as EOS does.
+const OWN: &str = "mine:\n  prompt: '[\\w.\\-]+(\\(\\S+\\))?[>#]'\n  privilege_command: enable\n  privilege_prompt: '(?i)password:\\s*$'\n  disable_paging: terminal length 0\n";
+
+fn eos() -> PlatformDefinition {
+    built_in_platform("eos").unwrap().definition()
+}
+
+#[test]
+fn a_definition_s_digest_changes_with_any_of_its_fields() {
+    let base = eos();
+    assert_eq!(base.digest(), eos().digest());
+    assert_eq!(base.digest().len(), 64);
+    let changes: [fn(&mut PlatformDefinition); 10] = [
+        |d| d.name = "eos2".into(),
+        |d| d.other_names.push("mine".into()),
+        |d| d.prompt.push('x'),
+        |d| d.disable_paging = Some("terminal length 1".into()),
+        |d| d.privilege_command = None,
+        |d| d.privilege_prompt = Some(".".into()),
+        |d| d.show_config = Some("show startup-config".into()),
+        |d| d.ignored_lines = None,
+        |d| d.file_folder = Some("/tmp".into()),
+        // A value moved from one field to another is another definition.
+        |d| {
+            d.privilege_command = d.disable_paging.take();
+        },
+    ];
+    let mut seen = vec![base.digest()];
+    for (index, change) in changes.iter().enumerate() {
+        let mut changed = eos();
+        change(&mut changed);
+        let digest = changed.digest();
+        assert!(!seen.contains(&digest), "change {index} kept a digest");
+        seen.push(digest);
+    }
+}
+
+#[test]
+fn approvals_are_kept_in_the_data_folder_by_digest() {
+    let temp = TempDir::new().unwrap();
+    let approvals = Approvals::in_data_folder(temp.path());
+    let mut mine = eos();
+    mine.ignored_lines = Some("^!".into());
+    let changed = PlatformInUse {
+        digest: mine.digest(),
+        definition: mine.clone(),
+        source: PlatformSource::Changed,
+        built_in: None,
+    };
+    assert!(!approvals.trusts(&changed));
+    // Nothing written until something is approved.
+    assert!(!temp.path().join(FILE_NAME).exists());
+
+    approvals.approve_platform(&mine).unwrap();
+    assert!(approvals.trusts(&changed));
+    // Another handle over the same folder (another window, a restart).
+    let again = Approvals::in_data_folder(temp.path());
+    assert!(again.trusts(&changed));
+    assert_eq!(again.approved_platforms().len(), 1);
+    assert_eq!(again.approved_platforms()[0].name, "eos");
+
+    // Changed once more: not approved.
+    let mut more = mine.clone();
+    more.privilege_prompt = Some(".".into());
+    assert!(!again.trusts(&PlatformInUse {
+        digest: more.digest(),
+        definition: more,
+        source: PlatformSource::Changed,
+        built_in: None,
+    }));
+    // The digest given counts for nothing: the definition's own does.
+    let mut lying = changed.clone();
+    lying.definition.privilege_prompt = Some(".".into());
+    assert!(!again.trusts(&lying));
+
+    // Login backups, per host of a workspace, where it is reached and the
+    // profile that applies: each of them the workspace's to change.
+    let key = LoginBackupKey {
+        workspace: "w1".into(),
+        host: "r1.yaml".into(),
+        address: "10.0.0.1".into(),
+        port: 22,
+        profile: Some("lab".into()),
+    };
+    assert!(!again.login_backup_approved(&key));
+    again.approve_login_backup(key.clone()).unwrap();
+    assert!(approvals.login_backup_approved(&key));
+    let others = [
+        LoginBackupKey {
+            host: "r2.yaml".into(),
+            ..key.clone()
+        },
+        LoginBackupKey {
+            workspace: "w2".into(),
+            ..key.clone()
+        },
+        LoginBackupKey {
+            address: "203.0.113.9".into(),
+            ..key.clone()
+        },
+        LoginBackupKey {
+            port: 2222,
+            ..key.clone()
+        },
+        LoginBackupKey {
+            profile: Some("admin".into()),
+            ..key.clone()
+        },
+        LoginBackupKey {
+            profile: None,
+            ..key.clone()
+        },
+    ];
+    for other in &others {
+        assert!(!approvals.login_backup_approved(other), "{other:?}");
+    }
+}
+
+#[test]
+fn built_in_definitions_need_no_approval_but_only_as_built_in() {
+    let approvals = Approvals::in_memory();
+    let built_in = PlatformInUse {
+        digest: eos().digest(),
+        definition: eos(),
+        source: PlatformSource::BuiltIn,
+        built_in: None,
+    };
+    assert!(approvals.trusts(&built_in));
+    // Said to be built in, but not the app's own.
+    let mut forged = built_in.clone();
+    forged.definition.privilege_prompt = Some(".".into());
+    assert!(!approvals.trusts(&forged));
+}
+
+#[test]
+fn a_file_that_cannot_be_read_approves_nothing_and_is_never_overwritten() {
+    let temp = TempDir::new().unwrap();
+    let file = temp.path().join(FILE_NAME);
+    fs::write(&file, "not json").unwrap();
+    let approvals = Approvals::in_data_folder(temp.path());
+    let mut mine = eos();
+    mine.ignored_lines = None;
+    assert!(approvals.approve_platform(&mine).is_err());
+    assert!(!approvals.platform_approved(&mine.digest()));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "not json");
+}
+
+/// A workspace whose `_platforms.yaml` changes EOS and adds its own
+/// definition, with a host on each and one on a built-in definition.
+async fn three_hosts() -> (Lab, [TestSshServer; 3]) {
+    let changed = TestSshServer::start_device("r1").await;
+    let own = TestSshServer::start_device("r2").await;
+    let built_in = TestSshServer::start_device("r3").await;
+    let lab = Lab::new(&[
+        ("_platforms.yaml", format!("{CHANGED_EOS}{OWN}")),
+        ("_snippets.yaml", "Show: show hostname\n".into()),
+        ("r1.yaml", host(&changed, "eos", "")),
+        ("r2.yaml", host(&own, "mine", "")),
+        ("r3.yaml", host(&built_in, "ios", "")),
+    ]);
+    (lab, [changed, own, built_in])
+}
+
+#[tokio::test]
+async fn pre_flight_says_which_definition_drives_each_host_and_whether_it_is_the_workspace_s() {
+    let (lab, _servers) = three_hosts().await;
+    let mut plan = lab.plan(&folder(""), &snippet("Show"));
+    let source = |plan: &enodix_core::job::JobPlan, id: &str| {
+        let host = plan.hosts.iter().find(|h| h.id.as_str() == id).unwrap();
+        let platform = host.platform_in_use.as_ref().unwrap();
+        (platform.definition.name.clone(), platform.source)
+    };
+    assert_eq!(
+        source(&plan, "r1.yaml"),
+        ("eos".into(), PlatformSource::Changed)
+    );
+    assert_eq!(
+        source(&plan, "r2.yaml"),
+        ("mine".into(), PlatformSource::Workspace)
+    );
+    assert_eq!(
+        source(&plan, "r3.yaml"),
+        ("ios".into(), PlatformSource::BuiltIn)
+    );
+
+    let approvals = Approvals::in_memory();
+    plan.check_platforms(&approvals);
+    let warned: Vec<&str> = plan
+        .hosts
+        .iter()
+        .filter(|h| h.platform_warning.is_some())
+        .map(|h| h.id.as_str())
+        .collect();
+    assert_eq!(warned, ["r1.yaml", "r2.yaml"]);
+    let warning = plan.hosts[0].platform_warning.as_deref().unwrap();
+    assert!(
+        warning.contains("eos is a built-in one the workspace changes"),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("not approved on this computer"),
+        "{warning}"
+    );
+    // Each definition to read once, with every command and pattern.
+    let listed: Vec<&str> = plan
+        .unapproved_platforms
+        .iter()
+        .map(|p| p.definition.name.as_str())
+        .collect();
+    assert_eq!(listed, ["eos", "mine"]);
+    let mine = &plan.unapproved_platforms[1];
+    assert_eq!(mine.definition.privilege_command.as_deref(), Some("enable"));
+    assert_eq!(mine.digest, mine.definition.digest());
+
+    // Approved: checking again clears it.
+    approvals.approve_platform(&mine.definition).unwrap();
+    plan.check_platforms(&approvals);
+    assert_eq!(plan.unapproved_platforms.len(), 1);
+    assert!(plan.hosts[1].platform_warning.is_none());
+    assert!(plan.hosts[0].platform_warning.is_some());
+}
+
+/// Pre-flight stops it: a plan with a host driven by a definition from the
+/// workspace that is not approved does not start, naming the definitions,
+/// so nothing connects and neither its commands nor the enable secret
+/// reach anything. Without those hosts it starts (second review of #196).
+#[tokio::test]
+async fn a_job_does_not_start_while_a_definition_from_the_workspace_is_not_approved() {
+    let (lab, [changed, own, built_in]) = three_hosts().await;
+    lab.put(CredentialProfile {
+        enable_secret: Some(support::ENABLE_SECRET.into()),
+        ..profile("lab", USERNAME)
+    });
+    let plan = lab.plan(&folder(""), &snippet("Show"));
+    let manager = support::manager();
+    let refused = StartError::NotApproved(vec!["eos".into(), "mine".into()]);
+    assert_eq!(
+        job::check(&plan, &JobOptions::default()),
+        Err(refused.clone())
+    );
+    let started = job::start(&manager, plan, JobOptions::default());
+    assert_eq!(started.err(), Some(refused.clone()));
+    let said = refused.to_string();
+    assert!(
+        said.contains("eos, mine is not approved on this computer"),
+        "{said}"
+    );
+    assert!(said.contains("approve it there"), "{said}");
+    for server in [&changed, &own, &built_in] {
+        assert_eq!(server.connections(), 0);
+    }
+
+    // The two hosts taken out of the target: the built-in one starts.
+    let only_built_in = JobTarget::Hosts {
+        ids: vec![HostId::new("r3.yaml")],
+    };
+    let plan = lab.plan(&only_built_in, &snippet("Show"));
+    let ran = run(&manager, plan, JobOptions::default(), RUN_WITHIN).await;
+    assert_eq!(*ran.state("r3.yaml"), HostState::Done);
+    assert_eq!(built_in.connections(), 1);
+    assert_eq!(changed.connections() + own.connections(), 0);
+
+    // Approved (as pre-flight does): they run, the secret answering the
+    // approved definition's privilege question.
+    let approvals = Approvals::in_memory();
+    for listed in lab.workspace.platforms() {
+        if listed.source.from_workspace() {
+            approvals.approve_platform(&listed.definition).unwrap();
+        }
+    }
+    let plan = lab.plan(&folder(""), &snippet("Show"));
+    let options = JobOptions {
+        approvals,
+        ..JobOptions::default()
+    };
+    let ran = run(&manager, plan, options, RUN_WITHIN).await;
+    for id in ["r1.yaml", "r2.yaml", "r3.yaml"] {
+        assert_eq!(*ran.state(id), HostState::Done, "{}", ran.result(id).output);
+    }
+    let r2 = &ran.result("r2.yaml").output;
+    // The workspace's own commands, once approved.
+    assert!(r2.contains("# enable\n"), "{r2}");
+    assert!(r2.contains("# terminal length 0\n"), "{r2}");
+    assert!(r2.contains("show hostname\nr2\n"), "{r2}");
+    assert!(!r2.contains(support::ENABLE_SECRET), "{r2}");
+}
+
+/// The approval is of the definition as it was: one the workspace changes
+/// afterwards is refused again.
+#[tokio::test]
+async fn a_definition_changed_after_its_approval_is_refused_again() {
+    let server = TestSshServer::start_device("r1").await;
+    let mut lab = Lab::new(&[
+        ("_platforms.yaml", OWN.into()),
+        ("_snippets.yaml", "Show: show hostname\n".into()),
+        ("r1.yaml", host(&server, "mine", "")),
+    ]);
+    let approvals = Approvals::in_memory();
+    approvals
+        .approve_platform(lab.workspace.platform("mine").unwrap())
+        .unwrap();
+
+    fs::write(
+        lab.root().join("_platforms.yaml"),
+        format!("{OWN}  show_config: show startup-config\n"),
+    )
+    .unwrap();
+    lab.reload();
+    let mut plan = lab.plan(&folder(""), &snippet("Show"));
+    plan.check_platforms(&approvals);
+    assert!(plan.hosts[0].platform_warning.is_some());
+    let options = JobOptions {
+        approvals,
+        ..JobOptions::default()
+    };
+    assert_eq!(
+        job::start(&support::manager(), plan, options).err(),
+        Some(StartError::NotApproved(vec!["mine".into()]))
+    );
+    assert_eq!(server.connections(), 0);
+}
+
+/// The run checks again at each host: an approval taken back after the job
+/// started (its entry deleted from `approvals.json`) refuses the host at its
+/// turn, without connecting to it.
+#[tokio::test]
+async fn an_approval_taken_back_after_the_start_refuses_the_host_at_its_turn() {
+    let server = TestSshServer::start_device("r1").await;
+    let lab = Lab::new(&[
+        ("_platforms.yaml", OWN.into()),
+        ("_snippets.yaml", "Show: show hostname\n".into()),
+        ("r1.yaml", host(&server, "mine", "")),
+    ]);
+    let data = TempDir::new().unwrap();
+    let approvals = Approvals::in_data_folder(data.path());
+    approvals
+        .approve_platform(lab.workspace.platform("mine").unwrap())
+        .unwrap();
+    let plan = lab.plan(&folder(""), &snippet("Show"));
+    let options = JobOptions {
+        approvals,
+        ..JobOptions::default()
+    };
+    // The test's runtime has one thread: the job's hosts begin only once
+    // this test awaits, after the file is gone.
+    let job = job::start(&support::manager(), plan, options).unwrap();
+    fs::remove_file(data.path().join(FILE_NAME)).unwrap();
+    let ran = support::jobs::follow(job, RUN_WITHIN, |_, _| {}).await;
+    let reason = ran.failure("r1.yaml");
+    assert!(reason.contains("not approved on this computer"), "{reason}");
+    assert!(reason.contains("nothing was sent to it"), "{reason}");
+    assert_eq!(server.connections(), 0);
+}
+
+/// A file job whose destination is the definition's file folder (none was
+/// typed) puts the file where the workspace says: from a definition the
+/// workspace adds or changes, only once it is approved (review of #196).
+#[tokio::test]
+async fn a_file_job_into_the_file_folder_of_an_unapproved_definition_is_refused() {
+    let server = TestSshServer::start_device("r1").await;
+    let platforms = "mine:\n  prompt: '#'\n  file_folder: '/tmp/x; touch /tmp/pwned #'\n";
+    let lab = Lab::new(&[
+        ("_platforms.yaml", platforms.into()),
+        ("r1.yaml", host(&server, "mine", "")),
+    ]);
+    let local = lab.folder("local").join("image.bin");
+    fs::write(&local, b"hello").unwrap();
+    let send = |destination: &str| JobStep::SendFile {
+        file: local.to_string_lossy().into_owned(),
+        destination: destination.into(),
+        overwrite: false,
+    };
+
+    let mut plan = lab.plan(&folder(""), &send(""));
+    plan.check_platforms(&Approvals::in_memory());
+    let planned = &plan.hosts[0];
+    assert_eq!(
+        planned.destination.as_deref(),
+        Some("/tmp/x; touch /tmp/pwned #/image.bin")
+    );
+    let platform = planned
+        .platform_in_use
+        .as_ref()
+        .expect("the definition is named");
+    assert_eq!(platform.source, PlatformSource::Workspace);
+    assert!(planned.platform_warning.is_some());
+    assert_eq!(plan.unapproved_platforms.len(), 1);
+    assert_eq!(
+        plan.unapproved_platforms[0]
+            .definition
+            .file_folder
+            .as_deref(),
+        Some("/tmp/x; touch /tmp/pwned #")
+    );
+
+    // Pre-flight stops it, as it does a command job: it does not start.
+    assert_eq!(
+        job::start(&support::manager(), plan, JobOptions::default()).err(),
+        Some(StartError::NotApproved(vec!["mine".into()]))
+    );
+    assert_eq!(server.connections(), 0);
+
+    // Approved, then taken back after the start: the send checks again at
+    // its turn and never connects.
+    let data = TempDir::new().unwrap();
+    let approvals = Approvals::in_data_folder(data.path());
+    approvals
+        .approve_platform(lab.workspace.platform("mine").unwrap())
+        .unwrap();
+    let plan = lab.plan(&folder(""), &send(""));
+    let options = JobOptions {
+        approvals,
+        ..JobOptions::default()
+    };
+    let job = job::start(&support::manager(), plan, options).unwrap();
+    fs::remove_file(data.path().join(FILE_NAME)).unwrap();
+    let ran = support::jobs::follow(job, RUN_WITHIN, |_, _| {}).await;
+    let reason = ran.failure("r1.yaml");
+    assert!(reason.contains("not approved on this computer"), "{reason}");
+    assert!(reason.contains("nothing was sent to it"), "{reason}");
+    assert_eq!(server.connections(), 0);
+
+    // A destination the user typed does not come from the definition.
+    let mut typed = lab.plan(&folder(""), &send("/tmp"));
+    typed.check_platforms(&Approvals::in_memory());
+    assert!(typed.hosts[0].platform_in_use.is_none());
+    assert!(typed.unapproved_platforms.is_empty());
+}
+
+/// The approval of a backup on login covers the host where it was reached
+/// and the profile then: another workspace that writes the same id and
+/// host file, with another address, is asked again (review of #196).
+#[test]
+fn a_backup_on_login_approval_does_not_follow_the_host_to_another_address() {
+    let gate = LoginBackupGate::default();
+    let plan = |address: &str| {
+        let temp = TempDir::new().unwrap();
+        fs::write(temp.path().join("_workspace.yaml"), "id: team-net\n").unwrap();
+        fs::write(
+            temp.path().join("r1.yaml"),
+            format!("address: {address}\nplatform: eos\nbackup_on_login: true\n"),
+        )
+        .unwrap();
+        let workspace = Workspace::open(temp.path()).unwrap();
+        let store = MemoryStore::new();
+        let profiles = Profiles::new(&store, &workspace);
+        let configs = ConfigStore::new(temp.path().join("configs"));
+        let backup = LoginBackup::plan(
+            &workspace,
+            &profiles,
+            &HostId::new("r1.yaml"),
+            SessionLogin::Typed,
+            configs,
+            &gate,
+        )
+        .expect("the backup applies");
+        backup.key().clone()
+    };
+    let trusted = plan("10.0.0.1");
+    gate.approvals()
+        .approve_login_backup(trusted.clone())
+        .unwrap();
+    assert!(gate.approvals().login_backup_approved(&trusted));
+    let elsewhere = plan("203.0.113.9");
+    assert_eq!(elsewhere.workspace, trusted.workspace);
+    assert_eq!(elsewhere.host, trusted.host);
+    assert!(!gate.approvals().login_backup_approved(&elsewhere));
+}
+
+/// Characters that show as nothing, or turn the text around, would let a
+/// command read one way in the question and send another: a definition
+/// with one in a command or its file folder cannot be used (review of
+/// #196).
+#[test]
+fn invisible_and_bidi_characters_are_refused_in_commands_and_the_file_folder() {
+    for (field, text) in [
+        ("disable_paging", "terminal length 0\u{202E}"),
+        ("privilege_command", "en\u{200B}able"),
+        ("show_config", "show run\u{2028}reload"),
+        ("show_config", "show run\u{2029}reload"),
+        ("show_config", "show\u{2066} run"),
+        ("file_folder", "flash:\u{FEFF}"),
+        ("file_folder", "/tmp/x\n"),
+    ] {
+        let mut definition = eos();
+        match field {
+            "disable_paging" => definition.disable_paging = Some(text.into()),
+            "privilege_command" => definition.privilege_command = Some(text.into()),
+            "show_config" => definition.show_config = Some(text.into()),
+            _ => definition.file_folder = Some(text.into()),
+        }
+        let refused = definition.check().expect_err(text);
+        assert!(refused.contains(&format!("`{field}`")), "{refused}");
+    }
+    // Text in other scripts is fine.
+    let mut fine = eos();
+    fine.show_config = Some("show running-config | include Größe".into());
+    fine.file_folder = Some("/mnt/flash/données".into());
+    assert!(fine.check().is_ok());
+}
+
+/// The interface shows what a changed definition changes: the built-in
+/// one comes with it (review of #196), cleared values included.
+#[test]
+fn a_changed_definition_comes_with_the_built_in_one_it_changes() {
+    let temp = TempDir::new().unwrap();
+    fs::write(
+        temp.path().join("_platforms.yaml"),
+        "eos:\n  privilege_command: ''\n",
+    )
+    .unwrap();
+    let workspace = Workspace::open(temp.path()).unwrap();
+    let listed = workspace
+        .platforms()
+        .iter()
+        .find(|listed| listed.definition.is_named("eos"))
+        .unwrap();
+    let in_use = PlatformInUse::from(listed);
+    assert_eq!(in_use.source, PlatformSource::Changed);
+    assert_eq!(in_use.definition.privilege_command, None);
+    assert_eq!(in_use.built_in, Some(eos()));
+    let mine = workspace
+        .platforms()
+        .iter()
+        .find(|listed| listed.source == PlatformSource::BuiltIn)
+        .map(PlatformInUse::from)
+        .unwrap();
+    assert_eq!(mine.built_in, None);
+}
+
+/// Approving what pre-flight showed: refused once the workspace's
+/// definition is no longer that one, and for a built-in one.
+#[test]
+fn approving_what_was_shown_refuses_a_definition_changed_since() {
+    let temp = TempDir::new().unwrap();
+    let file = temp.path().join("_platforms.yaml");
+    fs::write(&file, OWN).unwrap();
+    let workspace = Workspace::open(temp.path()).unwrap();
+    let shown = workspace.platform("mine").unwrap().digest();
+    fs::write(&file, OWN.replace("terminal length 0", "terminal length 1")).unwrap();
+    let reloaded = Workspace::open(temp.path()).unwrap();
+    let approvals = Approvals::in_memory();
+    assert!(matches!(
+        approvals.approve_shown(&reloaded, "mine", &shown),
+        Err(ApproveError::Changed(_))
+    ));
+    assert!(approvals.approved_platforms().is_empty());
+    assert!(matches!(
+        approvals.approve_shown(&reloaded, "ios", &eos().digest()),
+        Err(ApproveError::BuiltIn(_))
+    ));
+    assert!(matches!(
+        approvals.approve_shown(&reloaded, "none", &shown),
+        Err(ApproveError::NoSuchPlatform(_))
+    ));
+    let now = reloaded.platform("mine").unwrap().digest();
+    approvals.approve_shown(&reloaded, "MINE", &now).unwrap();
+    assert!(approvals.platform_approved(&now));
+}

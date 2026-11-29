@@ -352,6 +352,27 @@ export interface PlatformDefinition {
   fileFolder: string | null;
 }
 
+/**
+ * The platform definition that drives a host, where it comes from and its
+ * digest (#89): what the user reads, and approves, before a definition
+ * from the workspace is used for anything sent out of sight.
+ */
+export interface PlatformInUse {
+  definition: PlatformDefinition;
+  source: "builtIn" | "changed" | "workspace";
+  digest: string;
+  /** For a built-in definition the workspace changes: the built-in one. */
+  builtIn?: PlatformDefinition;
+}
+
+/**
+ * Approves on this computer the open workspace's platform definition
+ * `name` as it was shown (`digest`); refused if it changed since.
+ */
+export function approvePlatform(name: string, digest: string) {
+  return invoke<void>("platform_approve", { name, digest });
+}
+
 /** A platform definition as the workspace lists it. */
 export interface ListedPlatform {
   definition: PlatformDefinition;
