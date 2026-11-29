@@ -899,6 +899,8 @@ struct Entry {
     /// The number of its latest connection: each open and reconnect gets a
     /// new one (#116: a paste planned before a reconnect is not sent after).
     connection: u64,
+    /// What its latest connection writes in ([`SessionManager::encoding`]).
+    encoding: Encoding,
 }
 
 /// What a duplicate keeps of the session it copies.
@@ -1158,6 +1160,7 @@ impl SessionManager {
                 channel_agent,
                 open: None,
                 connection: 0,
+                encoding: Encoding::Utf8,
             },
         );
         let entry = sessions.get_mut(&id).expect("just added");
@@ -1337,6 +1340,7 @@ impl SessionManager {
         } else {
             entry.options.encoding
         };
+        entry.encoding = encoding;
         let forward_options = if channel {
             Vec::new()
         } else {
@@ -1634,6 +1638,15 @@ impl SessionManager {
     /// session.
     pub fn connection(&self, id: SessionId) -> Option<u64> {
         self.inner.sessions().get(&id).map(|entry| entry.connection)
+    }
+
+    /// The encoding the session `id`'s latest connection writes in, as
+    /// it was when it connected (a later edit of its host waits for the
+    /// next connection): UTF-8 for a local session and a second channel,
+    /// else its options' [`OpenOptions::encoding`]. What a paste is planned
+    /// and checked in (#116). `None`: no such session.
+    pub fn encoding(&self, id: SessionId) -> Option<Encoding> {
+        self.inner.sessions().get(&id).map(|entry| entry.encoding)
     }
 
     /// Whether the session `id` is open and connected.

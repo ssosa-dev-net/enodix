@@ -253,3 +253,101 @@ fn other_kinds_of_wrong_paste_send_nothing() {
     }
     session.close();
 }
+
+// --- The second review's cases (#215) ---
+
+/// The reviewer's `s3`: the host is windows-1252 when the session opens,
+/// then edited to utf-8 and the workspace reloaded with the session still
+/// open. The session still writes windows-1252, where `›` is 0x9B (CSI):
+/// the paste still asks, and nothing is sent before the yes.
+#[test]
+fn a_paste_after_the_hosts_encoding_is_edited_is_planned_in_the_sessions() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "encoding: windows-1252\n");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+    let before = plan(&app, session.id, "c1mark \u{203a}\n", Value::Null);
+    assert_eq!(before["controls"], true, "{before}");
+    assert_eq!(before["confirm"], true, "{before}");
+    app.call("paste_forget", json!({ "token": before["token"] }));
+
+    fs::write(
+        root.join("r1.yaml"),
+        host_file(&server, "encoding: utf-8\n"),
+    )
+    .unwrap();
+    app.open_workspace(&root);
+    let after = plan(&app, session.id, "c1mark \u{203a}\n", Value::Null);
+    assert_eq!(after["controls"], true, "{after}");
+    assert_eq!(after["confirm"], true, "{after}");
+    session.send_with(
+        "c1mark \u{203a}\r".as_bytes(),
+        "pasted",
+        after["token"].clone(),
+    );
+    let shown = after_marker(&mut session, "marker-s3");
+    assert!(!shown.contains("c1mark"), "{shown}");
+    session.close();
+}
+
+/// The reviewer's `b7`, through the shell: the host is edited to
+/// ISO-8859-1 while its session writes UTF-8. A plan for `show ?` is not
+/// good for `show 漢`, though both are `show ?` in ISO-8859-1.
+#[test]
+fn a_planned_line_is_checked_in_the_encoding_the_session_writes() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+    fs::write(
+        root.join("r1.yaml"),
+        host_file(&server, "encoding: iso-8859-1\n"),
+    )
+    .unwrap();
+    app.open_workspace(&root);
+    let planned = plan(&app, session.id, "digest-mark ?\n", Value::Null);
+    assert_eq!(planned["confirm"], false, "{planned}");
+    session.send_with(
+        "digest-mark \u{6f22}\r".as_bytes(),
+        "pasted",
+        planned["token"].clone(),
+    );
+    let shown = after_marker(&mut session, "marker-b7");
+    assert!(!shown.contains("digest-mark"), "{shown}");
+    session.close();
+}
+
+/// The system's ssh client to a windows-1252 host is a local session with
+/// that host's record: it writes UTF-8, so `›` is no control there.
+#[test]
+fn a_local_session_to_a_host_pastes_in_utf_8() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "encoding: windows-1252\n");
+    let app = TestApp::start();
+    app.open_workspace(&root);
+    let session = app.open_session(json!({ "kind": "systemSsh", "id": "r1.yaml" }));
+    assert_eq!(session.opened["transport"], "local");
+    let planned = plan(&app, session.id, "c1mark \u{203a}\n", Value::Null);
+    assert_eq!(planned["controls"], false, "{planned}");
+    assert_eq!(planned["unencodable"], "", "{planned}");
+    app.workspace_answers();
+    session.close();
+}
+
+/// The second review's note: an old-style (X10) mouse report at column
+/// 162, row 101 holds the two bytes of NEL. It is mouse input, not a line:
+/// sent, through either command.
+#[test]
+fn an_x10_mouse_report_that_reads_as_nel_is_sent() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+    let report: &[u8] = b"\x1b[M\x20\xc2\x85";
+    session.send(report, "mouse");
+    let written = app.invoke("session_write", json!({ "id": session.id, "data": report }));
+    assert!(written.is_ok(), "{written:?}");
+    let shown = after_marker(&mut session, "marker-mouse");
+    assert_eq!(shown.matches('\u{85}').count(), 2, "{shown:?}");
+    session.close();
+}

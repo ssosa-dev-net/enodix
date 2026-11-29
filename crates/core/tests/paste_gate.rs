@@ -8,8 +8,8 @@
 use std::sync::Arc;
 
 use enodix_core::paste::{
-    is_typing, PasteGate, PasteRefused, PasteRules, PasteSafety, PasteToken, SessionNow,
-    MAX_TYPED_BYTES,
+    is_mouse_report, is_typing, PasteGate, PasteRefused, PasteRules, PasteSafety, PasteToken,
+    SessionNow, MAX_TYPED_BYTES,
 };
 use enodix_core::session::SessionId;
 use enodix_core::workspace::{Encoding, Environment};
@@ -445,4 +445,26 @@ fn a_character_that_becomes_a_c1_control_once_encoded_asks() {
     // In UTF-8 it is only a character.
     let planned = gate.plan(R1, "show run › file", lab(), PasteRules::OFF);
     assert!(!planned.plan.confirm);
+}
+
+/// The second review of #215: an old-style (X10) mouse report at column
+/// 162, row 101 is `ESC [ M`, then `0x20 0xC2 0x85`, whose last two bytes
+/// read as NEL. It is no typing, but it is a mouse report, which the shell
+/// lets through as mouse input; nothing else passes for one.
+#[test]
+fn an_x10_mouse_report_whose_bytes_read_as_nel_is_a_mouse_report() {
+    let report = b"\x1b[M\x20\xc2\x85";
+    assert!(!is_typing(report));
+    assert!(is_mouse_report(report));
+    assert!(is_mouse_report(b"\x1b[M\x20\xc2\x85\x1b[M\x23\xc2\x85"));
+    // Not one: a short or broken report, a line break, text with NEL.
+    assert!(!is_mouse_report(b""));
+    assert!(!is_mouse_report(b"\x1b[M\x20\xc2"));
+    assert!(!is_mouse_report(b"\x1b[M\x20\r\n"));
+    assert!(!is_mouse_report(b"\x1b[Mab\x1b[M"));
+    assert!(!is_mouse_report("reload\u{85}".as_bytes()));
+    assert!(!is_mouse_report(b"reload\x1bOM"));
+    assert!(!is_mouse_report(
+        "\x1b[M\x20\x20".repeat(MAX_TYPED_BYTES / 6 + 1).as_bytes()
+    ));
 }

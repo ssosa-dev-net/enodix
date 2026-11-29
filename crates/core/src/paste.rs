@@ -24,8 +24,9 @@ use crate::workspace::{EffectiveSettings, Encoding, Environment};
 mod gate;
 
 pub use gate::{
-    is_typing, sent_as_pasted, sent_as_pasted_in, GatedGroupPastePlan, GatedPastePlan, PasteGate,
-    PasteRefused, PasteToken, SessionNow, MAX_TYPED_BYTES, PASTE_TOKEN_LIFETIME,
+    is_mouse_report, is_typing, sent_as_pasted, sent_as_pasted_in, GatedGroupPastePlan,
+    GatedPastePlan, PasteGate, PasteRefused, PasteToken, SessionNow, MAX_TYPED_BYTES,
+    PASTE_TOKEN_LIFETIME,
 };
 
 /// The longest delay between pasted lines, in milliseconds.

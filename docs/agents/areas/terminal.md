@@ -314,7 +314,14 @@ SessionManager::connection(id) }` (a number each open and reconnect
   planned line as xterm.js pastes it (`sent_as_pasted`: `\r\n` and `\n` as
   `\r`, bare or inside `ESC[200~` … `ESC[201~`), compared once both are
   in the session's encoding (`sent_as_pasted_in`, the bytes that go
-  out). A plan with `unencodable` characters (any member's, for a group)
+  out). That encoding is the open session's, not the host's in the
+  workspace now: `SessionNow::of(manager, records, session, workspace)`
+  takes the environment and line delay from `SessionRecords::paste_safety`
+  and the encoding from `SessionManager::encoding` (what the latest
+  connection writes in: its options' encoding, UTF-8 for a local session,
+  the system's ssh client included, and for a second channel), so a host
+  edited while its session is open plans in the encoding the device still
+  gets (second review of #215). A plan with `unencodable` characters (any member's, for a group)
   is never approved (`approve` answers `false`), so none of its lines
   goes out whatever the window does; a character that becomes a C1
   control byte once encoded (`›` is 0x9B in windows-1252) sets
@@ -323,16 +330,25 @@ SessionManager::connection(id) }` (a number each open and reconnect
   session's terminal shows as a dim "not sent" line. Every other origin,
   and `session_write`, must pass `is_typing` (#187): at most
   `MAX_TYPED_BYTES` (1024), and a line break (CR, LF, keypad Enter
-  `ESC O M`, NEL `U+0085`) only alone or after Escape. Known limit, what
+  `ESC O M`, NEL `U+0085`) only alone or after Escape. A mouse report
+  (origin `mouse`, and `session_write`) may instead be old-style X10
+  reports (`is_mouse_report`: `ESC [ M` and three bytes from `0x20`),
+  whose column and row bytes can read as NEL (column 162, row 101 is
+  `0xC2 0x85`). Known limit, what
   typing is assumed to be: the core cannot tell typing from a paste a
   window types a line and Enter at a time, and the yes is the window's
   `paste_approve`, so the gate holds against a faulty window, not a
-  compromised one (`docs/trust.md`). Tests: `tests/paste_gate.rs` (with
+  compromised one (`docs/trust.md`). Tests: `tests/paste_session_encoding.rs`
+  (`SessionNow::of` with real sessions: a host edited while open, the
+  digest, a second channel, a local session), `tests/paste_gate.rs` (with
   the review's attacks: replay, threads, other text, a host turned
   production, a reconnect, a member left out), `src-tauri/src/tests/
 paste.rs` (no token, a made-up one, a spent one; production asks
   whatever the window claims; Cancel; a host turned production; a
-  reconnect; another session's token; typed, mouse, long typed, reply and
+  reconnect; another session's token; a host's encoding edited while its
+  session is open, and a digest in the session's encoding (the second
+  review); a local session to a windows-1252 host plans in UTF-8; an X10
+  mouse report that reads as NEL is sent; typed, mouse, long typed, reply and
   `session_write` lines). The shell harness's `type_text` sends a key at
   a time. Interface: `pasteText` in `TerminalSession`
   queues pastes, plans, shows `PasteConfirm.svelte`
@@ -477,8 +493,11 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   line break it types as before. Any typed input that is not
   `isTyping` (`terminalInput.ts`, the core's rule mirrored: an IME commit of
   several lines through `compositionend`, a commit longer than
-  `MAX_TYPED_BYTES`) also goes to `pasteText` from the input callback. The
-  routes were simulated in the interface tests (`insertText`, composition
+  `MAX_TYPED_BYTES`) also goes to `pasteText` from the input callback. Such
+  a commit is then a paste in every way: it is sent inside the
+  bracketed-paste markers when the device's application has turned them
+  on, and in the multi-send group it goes out as a group paste, not as
+  typing. The routes were simulated in the interface tests (`insertText`, composition
   events), not tried with the platform's features: which of Win+V, Win+H,
   the emoji panel, IMEs, IBus and Fcitx deliver several lines this way is
   #218.

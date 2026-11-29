@@ -2,9 +2,10 @@
 //! the core planned it, with the token the core gave for that plan.
 //!
 //! Planning a paste ([`PasteGate::plan`], [`PasteGate::plan_group`]) uses
-//! the core's own record of each session ([`SessionNow`]: the safety
-//! [`crate::session::SessionRecords::paste_safety`] gives, never what the
-//! window shows, and the session's connection) and hands back a
+//! the core's own record of each session ([`SessionNow::of`]: the
+//! environment and line delay [`crate::session::SessionRecords::paste_safety`]
+//! gives, the encoding the open session writes in, never what the window
+//! shows, and the session's connection) and hands back a
 //! [`PasteToken`] with the plan. The token names the exact lines each
 //! session is to receive, the sessions as they were, and for a group paste
 //! the group's revision and its members as the core has them. A plan that
@@ -39,8 +40,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::{plan_group_paste, plan_paste, GroupPastePlan, PastePlan, PasteRules, PasteSafety};
-use crate::session::Encoding;
-use crate::session::SessionId;
+use crate::session::{Encoding, SessionId, SessionManager, SessionRecords};
+use crate::workspace::Workspace;
 
 /// How long a plan's token lives: a paste whose question is left open, or
 /// that is cut short, is forgotten after this.
@@ -91,6 +92,31 @@ pub struct SessionNow {
     pub safety: PasteSafety,
     /// [`crate::session::SessionManager::connection`].
     pub connection: Option<u64>,
+}
+
+impl SessionNow {
+    /// The session `session` now: its host's environment and line delay
+    /// from `records` (as the open `workspace` sets them), and the encoding
+    /// its connection writes in from `manager`, not the host's encoding in
+    /// the workspace, which an edit changes while the session keeps writing
+    /// in the one it connected with (a local session and a second channel
+    /// always write UTF-8). A paste is planned, and its lines checked, in
+    /// the bytes that really go out.
+    pub fn of(
+        manager: &SessionManager,
+        records: &SessionRecords,
+        session: SessionId,
+        workspace: Option<&Workspace>,
+    ) -> Self {
+        let mut safety = records.paste_safety(session, workspace);
+        if let Some(encoding) = manager.encoding(session) {
+            safety.encoding = encoding;
+        }
+        Self {
+            safety,
+            connection: manager.connection(session),
+        }
+    }
 }
 
 /// A paste's plan and its token.
@@ -427,4 +453,18 @@ pub fn is_typing(data: &[u8]) -> bool {
     let nel = data.windows(2).any(|pair| pair == [0xc2, 0x85]);
     let keypad_enter = data.windows(3).any(|three| three == b"\x1bOM");
     !(nel || keypad_enter || data.iter().any(|byte| matches!(byte, b'\r' | b'\n')))
+}
+
+/// Whether `data` is one or more old-style (X10) mouse reports, as the
+/// terminal sends them in binary: `ESC [ M` and three bytes, each at least
+/// a space. Its column and row bytes can be anything from `0x20` up, so two
+/// of them can read as NEL in UTF-8 (`0xC2 0x85`: column 162, row 101):
+/// such a report is no line break, and is not held to [`is_typing`].
+pub fn is_mouse_report(data: &[u8]) -> bool {
+    !data.is_empty()
+        && data.len() <= MAX_TYPED_BYTES
+        && data.len().is_multiple_of(6)
+        && data
+            .chunks(6)
+            .all(|report| report.starts_with(b"\x1b[M") && report[3..].iter().all(|&b| b >= 0x20))
 }

@@ -40,8 +40,8 @@ use enodix_core::layout::{
 };
 use enodix_core::logging::{LogFolder, SessionLog};
 use enodix_core::paste::{
-    confirm_joining, is_typing, GatedGroupPastePlan, GatedPastePlan, PasteGate, PasteRefused,
-    PasteSafety, PasteToken, SessionNow,
+    confirm_joining, is_mouse_report, is_typing, GatedGroupPastePlan, GatedPastePlan, PasteGate,
+    PasteRefused, PasteSafety, PasteToken, SessionNow,
 };
 use enodix_core::platform::{ListedPlatform, PlatformDefinition, PlatformName};
 use enodix_core::preferences::{FontZoom, Preferences, Theme};
@@ -3543,9 +3543,13 @@ fn session_input(
     // A paste goes out only as the core planned it, with its token, while
     // the session is as it was planned (#116); text marked typed that
     // holds several lines, or is longer than typing, is no typing (#187).
-    let now = |id: u64| SessionNow {
-        safety: records.paste_safety(SessionId(id), shell.workspace().as_ref()),
-        connection: manager.connection(SessionId(id)),
+    let now = |id: u64| {
+        SessionNow::of(
+            &manager,
+            &records,
+            SessionId(id),
+            shell.workspace().as_ref(),
+        )
     };
     let admitted = match origin {
         InputOrigin::Pasted => gate.pasted(token.as_ref(), SessionId(id), &data, None, now(id)),
@@ -3559,6 +3563,8 @@ fn session_input(
                 now(id),
             )
         }
+        // An X10 mouse report's coordinates can read as NEL: no line.
+        InputOrigin::Mouse if is_mouse_report(&data) => Ok(()),
         _ if is_typing(&data) => Ok(()),
         _ => Err(PasteRefused::NotTyping),
     };
@@ -3613,7 +3619,7 @@ struct PasteNotSent {
 fn session_write(manager: State<'_, SessionManager>, id: u64, data: Vec<u8>) -> Result<(), String> {
     // Replies and mouse reports hold no lines: several lines are a paste,
     // which goes through `session_input` with its plan (#116, #187).
-    if !is_typing(&data) {
+    if !is_typing(&data) && !is_mouse_report(&data) {
         return Err("several lines are sent only as a planned paste".into());
     }
     manager
@@ -3840,10 +3846,12 @@ fn paste_plan(
     text: String,
 ) -> GatedPastePlan {
     let rules = preferred.lock().paste_rules();
-    let now = SessionNow {
-        safety: records.paste_safety(SessionId(id), shell.workspace().as_ref()),
-        connection: manager.connection(SessionId(id)),
-    };
+    let now = SessionNow::of(
+        &manager,
+        &records,
+        SessionId(id),
+        shell.workspace().as_ref(),
+    );
     gate.plan(SessionId(id), &text, now, rules)
 }
 
@@ -3885,10 +3893,7 @@ fn paste_plan_group(
         group
             .members
             .iter()
-            .map(|(_, session)| SessionNow {
-                safety: records.paste_safety(*session, workspace.as_ref()),
-                connection: manager.connection(*session),
-            })
+            .map(|(_, session)| SessionNow::of(&manager, &records, *session, workspace.as_ref()))
             .collect()
     };
     let planned: Vec<(SessionId, Option<&str>, SessionNow)> = group
