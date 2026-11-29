@@ -41,6 +41,7 @@ fn preferences_are_remembered_across_restarts() {
         confirm_multi_line_paste: false,
         confirm_line_break_paste: true,
         check_for_updates: false,
+        reconnect_restored_tabs: true,
         ..Preferences::default()
     };
 
@@ -413,6 +414,7 @@ right_panel_hidden: true
             confirm_multi_line_paste: false,
             confirm_line_break_paste: false,
             check_for_updates: false,
+            reconnect_restored_tabs: false,
             left_panel_width: 512,
             left_panel_hidden: true,
             side_view: SideView::Hosts,

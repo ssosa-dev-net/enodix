@@ -242,8 +242,7 @@ async fn connect(
 ) -> Result<(Reader, Writer, Option<JumpConnections>), OpenError> {
     if target.jump_hosts.is_empty() {
         let socket = tcp::connect(&target.host, target.port, target.connect_timeout).await?;
-        // Keystrokes go out at once, not gathered (Nagle).
-        let _ = socket.set_nodelay(true);
+        // Keystrokes go out at once: `tcp::connect` turned Nagle off.
         // For a link that drops packets, if the probe cannot be used.
         let _ = tcp::keep_alive(&socket, target.connect_timeout);
         let (reader, writer) = socket.into_split();

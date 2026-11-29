@@ -14,5 +14,6 @@ mod support;
 
 mod agent;
 mod app;
+mod layouts;
 mod sessions;
 mod workspace_lock;

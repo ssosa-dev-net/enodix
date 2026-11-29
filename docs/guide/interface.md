@@ -82,7 +82,10 @@ it, and the terminals in tabs and split panes.
   button of a pane reaches a local shell too). In a narrow pane at the window's top-right, the pane's
   buttons (new connection, multi-send, split right and down, close pane)
   fold into a "…" button that lists them. The divider between two panes
-  drags, moves with the arrow keys, and a double click evens the two.
+  drags, moves with the arrow keys, and a double click evens the two. A
+  restored layout (see Sessions) shows each tab closed, with one button to
+  connect it, and a card with **Connect all** that leaves production hosts to
+  their own tabs.
 - **View tabs**: job (pre-flight, running, result), past run, config
   history (one per host), Preferences, CSV import, Nornir import, SSH config import, platform
   definitions, highlight rules, fill-in review, Python setup and Files
@@ -243,7 +246,8 @@ it, and the terminals in tabs and split panes.
 - **Imports and addresses**: the CSV and Nornir imports refuse an
   address with a space in it, as New host does, and report the row with
   the others left out; a CSV address with its port (`10.0.0.1:2222`) is
-  refused the same way, saying where the port goes, while a Nornir
+  refused the same way unless "Split a port written after the address" is
+  ticked (then it is the Port setting), while a Nornir
   `hostname` with its port gives the host that port. "Import 0 hosts" is
   off until a new host is found or an existing one ticked.
 - **Login banner**: the notice a device sends before the login

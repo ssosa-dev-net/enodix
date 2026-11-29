@@ -22,7 +22,14 @@ line, name, outcome: Create|Exists|Skip|Fail, host }` + `new_folders`;
   `run(&mut ws, replace: &[HostId])`. Existing = same folder and the name
   (file stem or `name:`) ignoring case; only ids in `replace` are written,
   taking the row's non-empty values (tags replaced if the row has any),
-  the rest kept, name/file unchanged. Folder path: `/` or `\`, matched to
+  the rest kept, name/file unchanged. A replace is refused like any save
+  (#149): `Workspace::write_update` (shared by the three imports) checks
+  `unchanged_on_disk` first, so a file edited, broken or removed outside the
+  app since the workspace was loaded (between the preview and the import,
+  before the watcher reloaded) is not written over; the row is in
+  `report.failed` with `ChangedOutside`'s text (`tests/csv_import.rs`:
+  `a_host_edited_after_the_preview_is_not_replaced_and_is_named_in_the_report`,
+  `a_host_removed_after_the_preview_is_not_written_back_by_replace`). Folder path: `/` or `\`, matched to
   existing folders ignoring case. Name defaults to the address. Shell:
   `CsvFile` state keeps the table read by `csv_import_read` (→ headers,
   sample, suggested), `csv_import_preview`, `csv_import_run` (→
@@ -42,8 +49,7 @@ line, name, outcome: Create|Exists|Skip|Fail, host }` + `new_folders`;
   are recognised by name only (since #27 `is_secret_name` also takes
   token, key(s), psk, community, credential(s), bearer, `*apikey`,
   `*privatekey`, `*token`: such columns are left out too; a secret under
-  a harmless name is imported); no built-in settings (port, protocol)
-  as mapping targets yet. Shared by importers in `import.rs` (#27):
+  a harmless name is imported). Shared by importers in `import.rs` (#27):
   `PreviewOutcome`, `ImportedHost` (now with `port`, also in
   `ImportedValues`), `FieldValue` (re-exported from `import::csv`),
   `existing_hosts(ws, folder)`, `write_planned(ws, &[Planned], replace,
@@ -196,3 +202,74 @@ cancel]`, rows `[data-preview-host][data-outcome]`, `[data-replace]`,
   host that inherits it, a secret-named custom field), Madrid/Lab (a
   missing jump host), a root web link with a login, and `broken.yaml`.
   Tests: `tests/inventory_export.rs`.
+- CSV settings, port, profiles, jump host (#142, `import/csv.rs`).
+  `ColumnTarget::Setting { setting: ImportSetting }` (`protocol`, `port`,
+  `credential_profile`, `jump_host`, `environment`, `legacy_crypto`,
+  `terminal_type`, `logging`, `serial_port`, `baud_rate`, `data_bits`,
+  `parity`, `stop_bits`, `flow_control`; each once: `SettingTwice`) and
+  `ColumnTarget::Username` (once: `UsernameTwice`; not with a credential
+  profile column: `UsernameAndProfile`). `suggest_mapping` also suggests
+  them from headers (first column only); a header such as "Credential
+  profile" is exempt from `is_secret_name` (a profile name is no secret) when
+  mapped to that setting. A cell is read as a host file would read it
+  (`workspace::import::settings_from_text` builds a one-key mapping and runs
+  the file reader, so the errors are the file's words; choices in any case,
+  flags `yes/no/true/false/on/off/1/0`); a refusal fails the row as
+  `column <header>: <reason>`. `ImportedHost.settings` (a `Settings` overlay:
+  the one place for the port and the jump host too, since the review of
+  #204) is applied by `workspace::import::overlay` (only the settings imports
+  fill, port and jump host included). Rules shared by every importer, in
+  `import.rs`: `settle_jump_hosts` over `JumpEntry`s, linear in the rows
+  (names resolved through maps built once, each chain followed once with a
+  mark on every entry; the preview is planned under the workspace read lock,
+  so a few thousand rows must not stall the app: tested at 4000 rows in a
+  chain, a loop and a tree). A reason never lists other rows: a loop is named
+  once by its length and its first four hosts ("a loop of 20000 hosts: a → b →
+  c → d and 19996 more"), and `cap_reason` cuts any reason to `MAX_REASON` (300)
+  characters, so the preview and the report grow with the rows and no faster
+  (tested at 20000 rows in a loop, by the size of the JSON sent) (an id of the
+  workspace, an id of the hosts of the file, a name of the hosts of the file
+  (one only), then a name of the workspace (`Workspace::host_named`, one
+  only); the host itself, none found, a host of the file that itself fails
+  (settled again until nothing changes) or a loop among the file's hosts
+  fails the row, so a host is never written with a jump host that does not
+  exist), and `plan_profiles` with `ProfileChoice`, `ExistingProfile`,
+  `ProposedProfile { username, suggested_name, rows, exists, problem }` and
+  `check_profile_name`. A profile name is one name ignoring case and Unicode
+  form: suggestions are made distinct (`admin`, `Admin-2`) and clear of
+  existing profiles of other usernames; two usernames choosing one name, or a
+  name that is an existing profile of another username, is a `problem` that
+  fails those usernames' rows until the user chooses again; an existing
+  profile of the same username is `exists`, used as it is and left out of the
+  report's list. `CsvImport::new(table, mapping, target)`, `split_port` (the
+  address's `host:port`, or `[ipv6]:port`, becomes `Port`; a Port column must
+  agree; else the row fails as before, the reason saying to split or set
+  Port), `profiles: Vec<ProfileChoice { username, name }>` and
+  `existing_profiles` (names and usernames of the store: the shell fills them
+  from `Profiles::list`, none when the store cannot be listed, a locked
+  vault, and then the check against existing profiles is skipped).
+  `ImportPreview.proposed_profiles` (one per distinct username of the rows
+  that would be written); `PreviewRow.username`. A chosen name goes to the
+  `credential_profile` of the row; no entry or a blank name gives none. The
+  import creates **no profile** (a profile needs a secret and the import has
+  none): `ImportReport.profiles: Vec<ProfileToSetUp { name, username, hosts
+  }>` (written hosts, not the existing profiles) tells the user what to set
+  up in Credentials; the hosts name a profile that is "missing" until then.
+  New folders are noted as rows are planned and trimmed after the rows
+  settle, so a row that fails there leaves none. `suggest_mapping` suggests
+  the username or the profile column, not both. Shell: `csv_import_preview`
+  and `csv_import_run` take `split_port` and `profiles`. Interface:
+  `CsvImport.svelte`: optgroup "Setting" and a "Username" option in
+  `csv-column-<i>`, checkbox `[data-csv-split-port]`, on the preview
+  `[data-proposed-profiles]` with `[data-proposed-profile=<username>]`,
+  inputs `csv-profile-<i>`, `[data-proposed-problem]` and
+  `[data-proposed-exists]` (a first preview adds the suggested names and
+  previews again; a change previews again), on the report
+  `[data-report-profiles]` with `[data-report-profile=<name>]`. Tests:
+  `csv_import.rs` (settings suggested, every setting in the file, serial,
+  refused values, split port and bracketed IPv6, usernames and profiles,
+  name collisions and existing profiles, profile column, jump hosts that
+  fail or loop, confirmed update, mapping errors). Smoke: `csvImport` (a
+  settings file at its end; the collisions are not in the smoke). Not done:
+  the Nornir and SSH config imports give no such settings (their own
+  tickets); the shell commands are not covered by a shell test.
