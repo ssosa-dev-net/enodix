@@ -1677,6 +1677,20 @@ struct ShownPlan {
 /// Where job runs are kept: per user, outside every workspace.
 struct Runs(RunStore);
 
+/// What the one-time clean-up of kept runs did at this start (#94), until
+/// the interface has been told.
+struct RunsCleaned(Mutex<Option<enodix_core::job::results::CleanedRuns>>);
+
+/// What the start's one-time clean-up of kept runs removed (answers to
+/// secret-looking variables), once; `None` when it did nothing to tell
+/// (not the first start, or no run held such an answer and none failed).
+#[tauri::command]
+fn runs_cleaned(cleaned: State<'_, RunsCleaned>) -> Option<enodix_core::job::results::CleanedRuns> {
+    let mut held = cleaned.0.lock().unwrap_or_else(|e| e.into_inner());
+    held.take()
+        .filter(|done| done.runs > 0 || !done.failed.is_empty())
+}
+
 /// Where config backups are kept: per user, outside every workspace; and
 /// where backups on login read the user's approvals and wait for the
 /// answers to their questions (#89).
@@ -3972,7 +3986,11 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(EnrichPreviews(Mutex::new(None)));
             // Job runs are per user, in the local data folder, keyed by
             // workspace id.
-            app.manage(Runs(RunStore::new(folders.jobs.clone())));
+            let runs = RunStore::new(folders.jobs.clone());
+            // Runs kept before secret answers were left out are cleaned
+            // of them, once (#94).
+            app.manage(RunsCleaned(Mutex::new(runs.clean_secret_answers_once())));
+            app.manage(Runs(runs));
             // Config backups likewise.
             // What the user approved of what a workspace sends out of
             // sight (#89): per user, never in a workspace.
@@ -4084,6 +4102,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             files::files_delete,
             files::files_make_folder,
             data_notices,
+            runs_cleaned,
             enrich_preview,
             workspace_current,
             window_detach_run,

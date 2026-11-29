@@ -438,6 +438,10 @@ struct HostRunner {
     /// The enable secret once it has been typed, never shown in the
     /// output (a device that echoes it would put it there).
     typed_secret: Option<EnableSecret>,
+    /// The line being sent, if it holds an answer to a secret-looking
+    /// variable (#94): the device's echo of it is kept as the line shown
+    /// (the answer as [`HIDDEN_SECRET`]). See [`Echo`].
+    echo: Option<Echo>,
     /// The prompt line the device last came back to (trimmed): the one the
     /// next line is typed at. `None` before the first prompt.
     at: Option<String>,
@@ -593,6 +597,7 @@ impl HostRunner {
             text: PlainText::new(),
             backup: None,
             typed_secret: None,
+            echo: None,
             at: None,
             whole_lines: false,
         }
@@ -649,6 +654,7 @@ impl HostRunner {
         }
         let rest = self.text.finish();
         self.add_output(rest);
+        self.end_echo();
         self.state(state.clone());
         HostResult {
             id: host.id,
@@ -750,20 +756,29 @@ impl HostRunner {
         let start = self.at.clone();
         let count = work.lines.len();
         for (index, line) in work.lines.iter().enumerate() {
+            // What a failure and the kept echo say of the line: the answers
+            // hidden (and the whole line, if there is nothing to go by).
+            let shown = work
+                .shown_lines
+                .get(index)
+                .map_or(HIDDEN_SECRET, String::as_str);
+            self.echo = (shown != line.as_str()).then(|| Echo::of(line, shown));
             let expect = if self.at != start || changes_prompt(line) {
                 Expect::Change
             } else {
                 Expect::Same
             };
-            match self.send(id, events, line, &patterns, expect).await {
+            let sent = self.send(id, events, line, &patterns, expect).await;
+            self.end_echo();
+            match sent {
                 Ok(Shown::Prompt) => {}
                 // A job never types into a password question.
-                Ok(Shown::PrivilegePrompt) => return failed(asked_for_password(line)),
+                Ok(Shown::PrivilegePrompt) => return failed(asked_for_password(shown)),
                 // A snippet may end by logging out.
                 Err(NoPrompt::Closed(CloseReason::RemoteExited { .. })) if index + 1 == count => {
                     return HostState::Done
                 }
-                Err(error) => return failed(self.no_prompt_after(&quoted(line), error)),
+                Err(error) => return failed(self.no_prompt_after(&quoted(shown), error)),
             }
         }
         if let Some(backup) = &work.backup {
@@ -1230,6 +1245,9 @@ impl HostRunner {
                 text = text.replace(&secret.0, HIDDEN_SECRET);
             }
         }
+        if self.echo.is_some() {
+            text = self.hide_echo(text);
+        }
         let Some(text) = self.output.add(text) else {
             return;
         };
@@ -1237,6 +1255,55 @@ impl HostRunner {
             host: self.id.clone(),
             text,
         });
+    }
+
+    /// `text` (whole lines) with the device's echo of the line being sent
+    /// kept as the line shown (#94). The echo is found by position and
+    /// shape, never by the answer: the first output after the line was
+    /// sent that is the prompt it was typed at followed by the line, apart
+    /// from blanks (a device may wrap it, drop trailing blanks, show a tab
+    /// as spaces). A line that starts like the echo is held back until the
+    /// next one says whether it was (an echo wrapped over several lines).
+    /// Whatever else the device prints, the answer's text included, is the
+    /// device's and stays as it is; so is everything if the device does not
+    /// echo.
+    fn hide_echo(&mut self, text: String) -> String {
+        let at = self.at.clone().unwrap_or_default();
+        let mut out = String::with_capacity(text.len());
+        for line in text.split_inclusive('\n') {
+            let Some(echo) = self.echo.as_mut() else {
+                out.push_str(line);
+                continue;
+            };
+            match echo.take_line(&at, line) {
+                EchoStep::Pass(passed) => out.push_str(&passed),
+                EchoStep::Held => {}
+                EchoStep::Done(shown) => {
+                    out.push_str(&shown);
+                    self.echo = None;
+                }
+            }
+        }
+        out
+    }
+
+    /// The line being sent is over: a held start of an echo that never
+    /// completed (the device stopped, or cut it short) is kept as the
+    /// line shown too, never as typed.
+    fn end_echo(&mut self) {
+        let at = self.at.clone().unwrap_or_default();
+        let Some(echo) = self.echo.take() else {
+            return;
+        };
+        if let Some(shown) = echo.cut_short(&at) {
+            let Some(text) = self.output.add(shown) else {
+                return;
+            };
+            let _ = self.events.send(JobEvent::Output {
+                host: self.id.clone(),
+                text,
+            });
+        }
     }
 
     fn state(&self, state: HostState) {
@@ -1249,6 +1316,111 @@ impl HostRunner {
 
 /// What a job shows in place of the enable secret, should a device echo it.
 pub const HIDDEN_SECRET: &str = "********";
+
+/// The device's echo of one line sent with an answer to a secret-looking
+/// variable in it (#94), being looked for in the output that follows.
+#[derive(Debug)]
+struct Echo {
+    /// The line sent without its blanks.
+    target: String,
+    /// The line shown in its place, trimmed.
+    shown: String,
+    /// The lines that start like the echo so far, as the device sent them.
+    held: Vec<String>,
+}
+
+/// What [`Echo::take_line`] says of a line.
+enum EchoStep {
+    /// Not part of the echo (yet): keep it as it is.
+    Pass(String),
+    /// Possibly the start of the echo: wait for the next line.
+    Held,
+    /// The echo is complete: this replaces the lines it took.
+    Done(String),
+}
+
+/// `text` without any whitespace.
+fn without_blanks(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// How many lines the echo may be wrapped over at most.
+const ECHO_LINES: usize = 12;
+
+impl Echo {
+    fn of(sent: &str, shown: &str) -> Self {
+        Self {
+            target: without_blanks(sent),
+            shown: shown.trim().to_string(),
+            held: Vec::new(),
+        }
+    }
+
+    /// Looks at `line` (which ends with its line break, if it has one),
+    /// typed after the prompt `at`.
+    fn take_line(&mut self, at: &str, line: &str) -> EchoStep {
+        let at = without_blanks(at);
+        let mut seen = String::new();
+        for held in &self.held {
+            seen.push_str(&without_blanks(held));
+        }
+        seen.push_str(&without_blanks(line));
+        let echoed = seen
+            .strip_prefix(&at)
+            .filter(|rest| !rest.is_empty() || !self.held.is_empty());
+        match echoed {
+            Some(rest) if rest == self.target => {
+                self.held.push(line.to_string());
+                EchoStep::Done(self.rewritten(&at))
+            }
+            Some(rest)
+                if !rest.is_empty()
+                    && self.target.starts_with(rest)
+                    && self.held.len() < ECHO_LINES =>
+            {
+                self.held.push(line.to_string());
+                EchoStep::Held
+            }
+            _ => {
+                let mut passed: String = self.held.drain(..).collect();
+                passed.push_str(line);
+                EchoStep::Pass(passed)
+            }
+        }
+    }
+
+    /// What the held lines are kept as: the prompt as the device showed
+    /// it, then the line shown, and the last line break.
+    fn rewritten(&mut self, at: &str) -> String {
+        let held: Vec<String> = std::mem::take(&mut self.held);
+        let first = held.first().map_or("", String::as_str);
+        let body = first.trim_end();
+        // The shortest start of the line that is the prompt.
+        let split = body
+            .char_indices()
+            .map(|(index, _)| index)
+            .chain(std::iter::once(body.len()))
+            .find(|&index| without_blanks(&body[..index]) == at)
+            .unwrap_or(0);
+        let blanks: String = body[split..]
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .collect();
+        let last = held.last().map_or("", String::as_str);
+        let end = &last[last.trim_end().len()..];
+        format!("{}{blanks}{}{end}", &body[..split], self.shown)
+    }
+
+    /// The held start of an echo that was never completed, as the line
+    /// shown; `None` when nothing is held.
+    fn cut_short(mut self, at: &str) -> Option<String> {
+        if self.held.is_empty() {
+            return None;
+        }
+        let at = without_blanks(at);
+        Some(self.rewritten(&at))
+    }
+}
 
 /// The configuration in `shown`, the plain-text output of `command` typed
 /// at `prompt`: without the echo (the first line, if it is the prompt and

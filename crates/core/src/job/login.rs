@@ -259,6 +259,7 @@ impl LoginBackup {
             privilege_prompt: given(&definition.privilege_prompt),
             disable_paging: given(&definition.disable_paging),
             lines: Vec::new(),
+            shown_lines: Vec::new(),
             backup: Some(BackupWork {
                 command,
                 ignored_lines: given(&definition.ignored_lines),
