@@ -16,7 +16,7 @@
   import Upload from "@lucide/svelte/icons/upload";
   import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
   import X from "@lucide/svelte/icons/x";
-  import TreeFolder from "./TreeFolder.svelte";
+  import HostTree from "./HostTree.svelte";
   import { openView } from "./views";
   import {
     canMoveInto,
@@ -74,6 +74,8 @@
 
   /** Whether the list of workspace problems is open. */
   let problemsOpen = $state(false);
+  /** The tree's scrolling element, which the tree draws its rows in. */
+  let treeScroller = $state<HTMLElement>();
 
   /** The item under the pointer while the button is held. */
   let pressed: { item: Item; label: string; x: number; y: number } | null =
@@ -736,6 +738,7 @@
          and key events. -->
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <nav
+      bind:this={treeScroller}
       class="tree"
       class:drop-target={inventory.dropTarget === ""}
       aria-label="Inventory"
@@ -744,9 +747,9 @@
       {oncontextmenu}
       onkeydown={ontreekeydown}
     >
-      <TreeFolder
-        folder={workspace.tree}
-        depth={0}
+      <HostTree
+        tree={workspace.tree}
+        scroller={treeScroller}
         onconnect={(host) => onconnect(host)}
         {ondetails}
       />

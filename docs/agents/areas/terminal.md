@@ -807,3 +807,54 @@ plan asks), environment (strictest: production > staging > lab) }`;
   Not done, as they are features and not faults: dragging a tab between
   windows, and a local shell of the user's own choosing (ROADMAP, Later).
   Not covered by the smoke test: nothing on a screen changed.
+
+- Input order (#220). `session.ts` sends a session's `session_input` and
+  `session_write` through `sendInOrder`: one call in flight per session id
+  (the next waits for the shell's answer to the one before; with none in
+  flight a call goes at once), whatever the origin, so keys typed while the
+  session opens (kept in `unsent`, sent when `openSession` resolves),
+  replies, pasted lines and a group's typed line keep the order they were
+  made in. Before, each was its own fire-and-forget `invoke`; the stand-in
+  shell's tests (`input keeps its order`) answer later calls first and fail
+  without it. Whether the real shell reorders requests is not known (they
+  are separate IPC requests; Tauri gives no promise); the smoke step after
+  "Dock back" types a line while the session opens and checks the listing
+  it prints. A shell that never answers a call would hold back the input
+  after it; Tauri always answers or rejects.
+
+  The queue has an end, and what ends a connection waits for it (review of
+  #230): a paste with no line delay is done in `pasteEach` once its lines
+  are queued, so `giveUp` first awaits `session.drained()`: a dock or a move
+  waits until everything this window sent has been answered, then releases
+  (it is not a `moveRefusal`: a shortcut pressed right after typing must
+  still move the session, the smoke test's Ctrl+Shift+N does). `close` and `discard` go out after the
+  queue (`sendAfterInput`). `reconnect` counts a new connection
+  (`connections`): calls still queued for the old one are dropped, never
+  sent to the new, and the one in flight is answered first. Tests:
+  `queued input and what would end its connection`. Not done: a timeout on
+  the chain, and `session_break` and `session_resize` are still outside the
+  order.
+
+  How long a move waits: until the queue is answered, one shell round trip
+  per queued call (milliseconds each; a 2,000-line paste with no line delay
+  is 2,000 of them, a line delay above 0 keeps the queue at one call), at
+  most `MOVE_WAIT_MS` (10 s). While it waits `movePending` is set: the
+  status line says "Connected, moving once its input is sent…", and
+  `moveRefusal` answers "Already moving once its input is sent", so a second
+  press of the move key (or Open in window) does nothing and the session is
+  given up once. A move ends without moving, with its reason in a banner
+  (`data-move-ended`, dismissable), when the queue has not drained in time
+  or the session closes meanwhile; the session stays here. A call the shell
+  never answers still holds back the session's later input (no timeout on
+  the chain itself, known). Tests: `queued input and what would end its
+  connection`.
+
+  With #215's paste token (#220 merged with it): a pasted line queued in
+  `sendInOrder` carries its `token` as given when the call was made, so it
+  reaches the shell behind earlier typed input unchanged; the core's
+  refusal (`paste-refused`) is an event from the shell, so it still shows
+  as the "not sent" line for a queued line. A reconnect drops the lines
+  still queued for the old connection (never sent to the new one) and says
+  so in its note ("N pasted lines were not sent: the connection they were
+  for ended"). Tests: `a pasted line queued behind typed input keeps its
+  token and its place` and the reconnect one above.

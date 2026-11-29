@@ -6,7 +6,21 @@ The workspace folder format and everything read from it (`crates/core/src/worksp
   and edits it: `create/rename/move/delete_folder`, `set_folder_description`,
   `create/rename/move/delete_host`, `write_host` (saves fields). Every edit
   writes the files, then reloads the tree in memory; a refused edit
-  (`EditError`) touches no file. Format: directories are folders; each
+  (`EditError`) touches no file. Except `write_host` (#146): it writes the
+  host's file, reads that one file back and puts the host it reads in
+  place (`take_in_written_host`: the same `host_from_document` parsing as
+  `open`, its search entry rebuilt with `SearchIndex::replace` from its
+  folders' tags and platform, `revision` + 1), so memory holds what is on
+  disk without reading the rest. It falls back to the full reload when
+  that file does not read as a host, or the saved `name` differs (the
+  host's place among its folder's hosts, and which of two names in two
+  Unicode forms comes first, depend on it). Another file changed outside
+  meanwhile is not taken in by the save: the watcher's refresh does that,
+  as for any outside change. Tests: `tests/host_save.rs` (after each save
+  the tree, problems, roles, searches and filters equal a fresh
+  `Workspace::open` and `refresh()` finds nothing; a second save is not
+  refused as changed outside; an outside change after a save still is;
+  another file's outside change is left to the refresh; a new name). Format: directories are folders; each
   `*.yaml`/`*.yml` file is a host (`name` (defaults to the file stem),
   `address` = management address (required), `vendor`, `platform`,
   `model`, `serial_number`, `site`, `building`, `room`, `rack`,
@@ -90,7 +104,8 @@ origin: Default | Host | Folder{path} }`. Defaults: ssh, logging on,
   in `RoleIcon.svelte` (add a shape there when adding a `RoleIcon`).
   No UI edits `_roles.yaml` yet.
 - `src/workspace/search.rs` — the search index, built in `Workspace::open`
-  (so every edit's reload rebuilds it). `Workspace::search(query, limit)`:
+  (so every edit's reload rebuilds it; `write_host` rebuilds only its
+  host's entry, `SearchIndex::replace`). `Workspace::search(query, limit)`:
   every whitespace word must be part of some field, ignoring case (name,
   address, tags incl. inherited, built-in fields, role id and name, custom
   values); ranked by summed per-word score (field weight × 4 + match kind:
@@ -114,7 +129,28 @@ WatchOptions, on_change)` (the `notify` crate, recursive) calls
   `read_dir` triggers them, which looped). Dropping the watcher stops it.
   The owner then calls `Workspace::refresh()` → `true` only if the
   tree/roles/filters/problems differ, so the app's own edits (already
-  reloaded) cause no update. The shell (`Shell::open`) starts a watcher
+  reloaded) cause no update. Before that, `Workspace::note_changes(
+  &changes.files)` (#146, under the workspace lock) tells a batch that is
+  only host files reading as they are loaded (`agrees_with_disk`: the
+  app's own save): the shell's `reload_from_disk` then reads nothing
+  more; an empty batch, a folder, any file not a loaded host's (new,
+  settings, `_*.yaml`), one changed, removed or unreadable, or more than
+  16 files (not read: a checkout or formatter would be read under the
+  lock) → the full reload as before. A batch that needs the reload is
+  noted (`awaits_reload`) until the workspace is read again
+  (`refresh_with`, or any edit's full reload); meanwhile `write_host`
+  reads everything too, so a save made while the shell loads the folder
+  without the lock cannot leave the batch's changes out (its returned view
+  has them). The shell drops a load that an edit overtook, and loads again
+  if `awaits_reload` still holds. Without a watcher (`set_unwatched`, set
+  by `Shell::open` when it fails to start) every save reads everything, as
+  before #146. Tested in `tests/host_save.rs` by replaying the shell's
+  steps with a save between its load and its taking the workspace (another
+  host's change, the saved host's own file, the folder settings it
+  inherits). Checked on the
+  system's real watch: a save's batch is just its file on Windows
+  (`tests/workspace_watch.rs`
+  `the_batch_of_the_apps_own_save_agrees_with_disk_and_a_change_from_outside_does_not`). The shell (`Shell::open`) starts a watcher
   per opened workspace (then refreshes once, for changes made before it
   started) and emits `workspace-changed` with a `WorkspaceView`. Each
   view carries `Workspace::revision()` (+1 per reload that wrote or found

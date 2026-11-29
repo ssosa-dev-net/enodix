@@ -5,7 +5,7 @@
 // says, and the terminal's input is not lost while the session opens.
 
 import { flushSync, mount, unmount } from "svelte";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import TerminalSession from "./TerminalSession.svelte";
 import { preferences } from "./preferences.svelte";
 import type { PasteSafety } from "./workspace";
@@ -95,6 +95,8 @@ afterEach(() => {
 interface Terminal {
   sendText(text: string): boolean;
   sessionId(): number | null;
+  moveRefusal(): string | null;
+  handOver(): Promise<{ id: number; snapshot: string } | null>;
 }
 
 /**
@@ -1091,5 +1093,278 @@ describe("terminal input faults", () => {
     expect(question()).toBeNull();
     expect(pasted()).toEqual([]);
     expect(screen(tab)).toContain("Paste not sent: the session closed");
+  });
+});
+
+// #220: what the user types reaches the device in order, whenever the shell
+// happens to be quick or slow with a call. The stand-in shell takes longer
+// over earlier calls (the way concurrent requests can finish out of order),
+// and records what it handled in the order it finished.
+describe("input keeps its order", () => {
+  const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+  /** Every input and write handled, in the order the shell finished. */
+  function slowShell() {
+    const handled: string[] = [];
+    let calls = 0;
+    const handle = (args: Record<string, unknown>) => {
+      // Earlier calls are slower: 8 ms, 7 ms, ... 0 ms.
+      const delay = Math.max(0, 8 - calls++);
+      return wait(delay).then(() => {
+        handled.push(sentText({ command: "session_input", args }));
+      });
+    };
+    shell.answer("session_input", handle);
+    shell.answer("session_write", handle);
+    return handled;
+  }
+
+  const type = (tab: Awaited<ReturnType<typeof openTab>>, text: string) => {
+    for (const char of text)
+      tab.press({
+        key: char,
+        code: `Key${char.toUpperCase()}`,
+        keyCode: char.toUpperCase().charCodeAt(0),
+      });
+  };
+
+  test("keys typed while the session opens arrive in order", async () => {
+    const handled = slowShell();
+    const tab = await openTab();
+    type(tab, "lines");
+    tab.press({ key: "Enter", code: "Enter", keyCode: 13 });
+    await tab.answerOpen();
+    await wait(150);
+    expect(handled.join("")).toBe("lines\r");
+  });
+
+  test("keys typed once the session is connected arrive in order", async () => {
+    const handled = slowShell();
+    const tab = await openTab();
+    await tab.connect();
+    type(tab, "lines");
+    tab.press({ key: "Enter", code: "Enter", keyCode: 13 });
+    await wait(150);
+    expect(handled.join("")).toBe("lines\r");
+  });
+
+  test("replies and typed keys share one order", async () => {
+    const handled = slowShell();
+    const tab = await openTab();
+    await tab.connect();
+    type(tab, "ab");
+    // The device asks for the cursor position: the terminal's reply goes
+    // out between the keys typed before and after it.
+    await tab.output("\x1b[6n");
+    type(tab, "cd");
+    await wait(150);
+    expect(handled.join("")).toBe("ab\x1b[1;1Rcd");
+  });
+});
+
+describe("queued input and what would end its connection", () => {
+  const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+  // A text the stand-in shell has a plan for: two lines.
+  const LINES = "show version\nshow clock\n";
+
+  /** A shell that takes 150 ms for each input, so a paste with no line
+   * delay is still queued when the test looks. */
+  function slowShell() {
+    const handled: string[] = [];
+    shell.answer("session_input", (args) =>
+      wait(150).then(() => {
+        handled.push(sentText({ command: "session_input", args }));
+      }),
+    );
+    return handled;
+  }
+
+  test("a move waits for the pasted lines still queued", async () => {
+    const handled = slowShell();
+    shell.answer("session_release", () => 0);
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(LINES);
+    await settle();
+    await answerQuestion("send");
+    expect(handled.length).toBeLessThan(2);
+    const moving = tab.terminal.handOver();
+    await wait(60);
+    // Nothing was given up while a line waits to be sent.
+    expect(shell.called("session_release")).toEqual([]);
+    await moving;
+    expect(handled).toHaveLength(2);
+    expect(shell.called("session_release")).toHaveLength(1);
+  });
+
+  test("docking back waits for them too", async () => {
+    const handled = slowShell();
+    shell.answer("session_release", () => 0);
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(LINES);
+    await settle();
+    await answerQuestion("send");
+    const docking = tab.terminal.handOver();
+    await settle();
+    expect(shell.called("session_release")).toEqual([]);
+    await docking;
+    // The release was after the last line, so nothing queued is left here.
+    const order = shell.calls.map((call) => call.command);
+    expect(order.lastIndexOf("session_input")).toBeLessThan(
+      order.indexOf("session_release"),
+    );
+    expect(handled).toHaveLength(2);
+  });
+
+  test("a pasted line queued behind typed input keeps its token and its place", async () => {
+    slowShell();
+    const tab = await openTab();
+    await tab.connect();
+    tab.press({ key: "a", code: "KeyA", keyCode: 65 });
+    tab.terminal.sendText(LINES);
+    await settle();
+    await answerQuestion("send");
+    tab.press({ key: "b", code: "KeyB", keyCode: 66 });
+    await wait(900);
+    const inputs = shell.called("session_input").map((call) => call.args);
+    expect(inputs.map((args) => args.origin)).toEqual([
+      "typed",
+      "pasted",
+      "pasted",
+      "typed",
+    ]);
+    const tokens = inputs.filter((args) => args.origin === "pasted");
+    expect(tokens).toHaveLength(2);
+    // The plan's token goes with each queued line, the same for both.
+    expect(typeof tokens[0].token).toBe("string");
+    expect(tokens[0].token).toBe(tokens[1].token);
+    expect(inputs[0].token).toBeNull();
+  });
+
+  test("a second press while a move waits is ignored, and the wait is shown", async () => {
+    slowShell();
+    shell.answer("session_release", () => 0);
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(LINES);
+    await settle();
+    await answerQuestion("send");
+    const first = tab.terminal.handOver();
+    await settle();
+    expect(tab.terminal.moveRefusal()).toBe(
+      "Already moving once its input is sent",
+    );
+    expect(document.querySelector(".status")?.textContent).toContain(
+      "moving once its input is sent",
+    );
+    // The second press gives nothing, nor does it release the session.
+    expect(await tab.terminal.handOver()).toBeNull();
+    expect(await first).not.toBeNull();
+    expect(shell.called("session_release")).toHaveLength(1);
+    expect(document.querySelector(".status")?.textContent).not.toContain(
+      "moving",
+    );
+  });
+
+  /** A shell that never answers an input: the queue never drains. */
+  async function stuckTab() {
+    // (Answered at the end of the test: a queue is kept per session id.)
+    shell.answer(
+      "session_input",
+      () => new Promise<void>((resolve) => unstick.push(resolve)),
+    );
+    shell.answer("session_release", () => 0);
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(LINES);
+    await settle();
+    await answerQuestion("send");
+    return tab;
+  }
+  const unstick: (() => void)[] = [];
+  afterEach(async () => {
+    // A call answered starts the next: answer those too.
+    for (let round = 0; round < 5; round++) {
+      unstick.splice(0).forEach((resolve) => resolve());
+      await settle();
+    }
+  });
+  const ended = () =>
+    document.querySelector("[data-move-ended]")?.textContent ?? "";
+
+  test("a move whose input does not drain ends with its reason", async () => {
+    const tab = await stuckTab();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const moving = tab.terminal.handOver();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await moving).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+    await settle();
+    expect(ended()).toContain("not sent within 10 seconds");
+    expect(shell.called("session_release")).toEqual([]);
+    // Free to try again.
+    expect(tab.terminal.moveRefusal()).toBeNull();
+  });
+
+  test("a move ends with its reason when the session closes first", async () => {
+    const tab = await stuckTab();
+    const moving = tab.terminal.handOver();
+    await settle();
+    tab.events.closed();
+    expect(await moving).toBeNull();
+    await settle();
+    expect(ended()).toContain("session closed");
+    expect(shell.called("session_release")).toEqual([]);
+  });
+
+  test("closing a tab waits for the lines queued before it", async () => {
+    const handled = slowShell();
+    shell.answer("session_discard", () => {});
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(LINES);
+    await settle();
+    await answerQuestion("send");
+    unmount(component!);
+    component = null;
+    await wait(60);
+    expect(shell.called("session_discard")).toEqual([]);
+    await wait(600);
+    expect(handled).toHaveLength(2);
+    expect(shell.called("session_discard")).toHaveLength(1);
+    const order = shell.calls.map((call) => call.command);
+    expect(order.lastIndexOf("session_input")).toBeLessThan(
+      order.indexOf("session_discard"),
+    );
+  });
+
+  test("a reconnect never sends the old connection's queued lines to the new one", async () => {
+    slowShell();
+    shell.answer("session_reconnect", () => ({ consumer: 2, note: null }));
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(LINES);
+    await settle();
+    await answerQuestion("send");
+    tab.events.closed();
+    await settle();
+    tab.press({ key: "Enter", code: "Enter", keyCode: 13 });
+    await wait(600);
+    const order = shell.calls.map((call) => call.command);
+    const at = order.indexOf("session_reconnect");
+    expect(at).toBeGreaterThan(-1);
+    expect(order.slice(at)).not.toContain("session_input");
+    // The lines that were dropped are said, not lost silently.
+    expect(document.body.textContent).toMatch(
+      /pasted lines? (was|were) not sent/,
+    );
+    // Some of the lines were sent before it: not all.
+    expect(
+      order.slice(0, at).filter((c) => c === "session_input").length,
+    ).toBeLessThan(2);
   });
 });
