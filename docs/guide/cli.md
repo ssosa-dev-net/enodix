@@ -66,8 +66,8 @@ certificate through a tunnel; the script decides how to.
 
 `enodix-cli clear-keychain --yes` removes every saved login (credential
 profiles and named secrets, of every workspace) enodix keeps in Windows
-Credential Manager, under its name and under the name it had up to 0.8.1,
-and says how many. Without `--yes` it only says how many
+Credential Manager, under its name, under the name it had up to 0.8.1 and
+under the one only test builds had, and says how many. Without `--yes` it only says how many
 it would remove, and removes nothing. The vault is not touched. The
 uninstaller runs it when you tick the data box (see [Uninstall](install.md#uninstall)).
 

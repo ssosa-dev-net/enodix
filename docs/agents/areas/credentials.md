@@ -19,7 +19,8 @@ Credential profiles, named secrets, the vault, the credential agent and the Cred
   `copy_entries_from(former)` → `CopiedEntries { copied, already, kept,
   unreadable }` (each written and read back, the former untouched),
   `remove_copied_from(former)` (former entries whose copy reads the same)
-  and `remove_copies_of(former)` (the undo). `enodix-cli
+  and `remove_copies_of(former)` (the put back; the move's states and
+  transitions, each with its test, are in `release-linux.md`). `enodix-cli
   clear-keychain` calls them (`--yes` removes; the uninstaller, data box
   ticked); since #125 the app's start over does too, through the trait
   method `CredentialStore::remove_everything` (default: `contents()` then
