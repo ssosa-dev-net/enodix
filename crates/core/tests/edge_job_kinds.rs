@@ -455,6 +455,12 @@ async fn closing_the_app_while_a_file_is_sent_ends_it_and_says_what_was_left() {
             followed.record(event).unwrap();
             if let JobEvent::Progress { done, .. } = event {
                 if *done > 0 && closing.is_none() {
+                    // The close is issued (every job told to cancel, with
+                    // no wait) before the device goes on, here and not in
+                    // a thread that may start late: on a loaded machine
+                    // the rest of the file went through first and there
+                    // was nothing left to cancel (#221).
+                    ending.end_all(APP_CLOSED, Duration::ZERO);
                     let ending = ending.clone();
                     closing = Some(std::thread::spawn(move || {
                         ending.end_all(APP_CLOSED, APP_CLOSE_WAIT)
