@@ -161,6 +161,25 @@ pub const KEY_THEN_PASSWORD_USERNAME: &str = "engineer-key-pw";
 /// A user whose keyboard-interactive login asks [`THREE_QUESTIONS`], one
 /// round each, in a row; the answers are [`THREE_ANSWERS`].
 pub const THREE_QUESTIONS_USERNAME: &str = "engineer-3q";
+/// A user whose password method always refuses, while keyboard-interactive
+/// asks [`PASSWORD_QUESTION`] and then [`CODE_QUESTION`], as a device whose
+/// authentication server answers only over keyboard-interactive (a RADIUS
+/// or PAM challenge) does.
+pub const INTERACTIVE_ONLY_USERNAME: &str = "engineer-challenge";
+/// A user whose password has expired: the password method refuses it, and
+/// keyboard-interactive asks [`PASSWORD_QUESTION`] and then
+/// [`NEW_PASSWORD_QUESTION`], as PAM does; [`NEW_PASSWORD`] logs in.
+pub const EXPIRED_USERNAME: &str = "engineer-expired";
+pub const NEW_PASSWORD_QUESTION: &str = "New password: ";
+/// The title and instructions of the expired password's round.
+pub const EXPIRED_NAME: &str = "Password expired";
+pub const EXPIRED_INSTRUCTIONS: &str = "Your password has expired. Choose a new one.";
+pub const NEW_PASSWORD: &str = "battery staple";
+/// A user whose password method always refuses, while keyboard-interactive
+/// asks one question that [`ServerQuirks::ask_first`] sets (by default a
+/// hidden [`PASSWORD_QUESTION`]) and logs in on [`PASSWORD`];
+/// [`ServerQuirks::interactive_answers`] keeps what was answered.
+pub const ASKED_USERNAME: &str = "engineer-asked";
 pub const THREE_QUESTIONS: [&str; 3] = ["Site: ", "Password: ", "Token: "];
 pub const THREE_ANSWERS: [&str; 3] = ["madrid", PASSWORD, ONE_TIME_CODE];
 pub const ONE_TIME_CODE: &str = "424242";
@@ -424,9 +443,37 @@ pub struct ServerQuirks {
     shell_banner: Mutex<Option<Vec<u8>>>,
     input_delay: Mutex<Option<Duration>>,
     refuse_forwarding: AtomicBool,
+    /// Login attempts by the password method, and keyboard-interactive
+    /// logins started, over all connections.
+    password_attempts: AtomicUsize,
+    interactive_attempts: AtomicUsize,
+    /// [`ASKED_USERNAME`]'s question, and every answer given to it.
+    first_question: Mutex<Option<(String, bool)>>,
+    interactive_answers: Mutex<Vec<String>>,
 }
 
 impl ServerQuirks {
+    /// How many times a client tried the password method.
+    pub fn password_attempts(&self) -> usize {
+        self.password_attempts.load(Ordering::SeqCst)
+    }
+
+    /// How many keyboard-interactive logins clients started.
+    pub fn interactive_attempts(&self) -> usize {
+        self.interactive_attempts.load(Ordering::SeqCst)
+    }
+
+    /// From now on, [`ASKED_USERNAME`]'s keyboard-interactive login asks
+    /// `question` alone, hidden unless `echo`.
+    pub fn ask_first(&self, question: &str, echo: bool) {
+        *self.first_question.lock().unwrap() = Some((question.to_owned(), echo));
+    }
+
+    /// The answers [`ASKED_USERNAME`]'s question got, oldest first; taken.
+    pub fn interactive_answers(&self) -> Vec<String> {
+        std::mem::take(&mut *self.interactive_answers.lock().unwrap())
+    }
+
     /// From now on, shells echo what is typed in this style.
     pub fn echo(&self, style: EchoStyle) {
         *self.echo.lock().unwrap() = style;
@@ -1479,6 +1526,8 @@ enum Interactive {
     PasswordAccepted,
     AskedPassword,
     AskedCode,
+    /// [`EXPIRED_USERNAME`]'s old password was given.
+    AskedNewPassword,
 }
 
 fn ask(name: &'static str, instructions: &'static str, question: &'static str, echo: bool) -> Auth {
@@ -2143,6 +2192,7 @@ impl Handler for ScriptedShell {
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         self.quirks.at(Stage::Login).await?;
+        self.quirks.password_attempts.fetch_add(1, Ordering::SeqCst);
         if user == STALLING_USERNAME {
             return std::future::pending().await;
         }
@@ -2173,20 +2223,64 @@ impl Handler for ScriptedShell {
         response: Option<Response<'a>>,
     ) -> Result<Auth, Self::Error> {
         self.quirks.at(Stage::Login).await?;
+        if response.is_none() {
+            self.quirks
+                .interactive_attempts
+                .fetch_add(1, Ordering::SeqCst);
+        }
         if user == THREE_QUESTIONS_USERNAME {
             return Ok(self.three_questions(response));
         }
-        if user != OTP_USERNAME {
+        if user == ASKED_USERNAME {
+            let Some(answers) = response else {
+                let (question, echo) = self
+                    .quirks
+                    .first_question
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or((PASSWORD_QUESTION.into(), false));
+                return Ok(Auth::Partial {
+                    name: String::new().into(),
+                    instructions: String::new().into(),
+                    prompts: vec![(question.into(), echo)].into(),
+                });
+            };
+            let answers: Vec<String> = answers
+                .map(|answer| String::from_utf8_lossy(&answer).into_owned())
+                .collect();
+            let right = answers == [PASSWORD];
+            self.quirks
+                .interactive_answers
+                .lock()
+                .unwrap()
+                .extend(answers);
+            return Ok(if right { Auth::Accept } else { Auth::reject() });
+        }
+        if ![OTP_USERNAME, INTERACTIVE_ONLY_USERNAME, EXPIRED_USERNAME].contains(&user) {
             return Ok(Auth::reject());
         }
         let answer = response
             .and_then(|mut answers| answers.next())
             .map(|answer| String::from_utf8_lossy(&answer).into_owned());
+        let expired = user == EXPIRED_USERNAME;
         let (next, auth) = match (self.interactive, answer.as_deref()) {
             (Interactive::Start, None) => (
                 Interactive::AskedPassword,
                 ask("", "", PASSWORD_QUESTION, false),
             ),
+            (Interactive::AskedPassword, Some(PASSWORD)) if expired => (
+                Interactive::AskedNewPassword,
+                ask(
+                    EXPIRED_NAME,
+                    EXPIRED_INSTRUCTIONS,
+                    NEW_PASSWORD_QUESTION,
+                    false,
+                ),
+            ),
+            (Interactive::AskedNewPassword, Some(NEW_PASSWORD)) => {
+                (Interactive::Start, Auth::Accept)
+            }
             (Interactive::PasswordAccepted, None) => (Interactive::AskedCode, ask_code()),
             (Interactive::AskedPassword, Some(PASSWORD)) => (Interactive::AskedCode, ask_code()),
             (Interactive::AskedCode, Some(ONE_TIME_CODE)) => (Interactive::Start, Auth::Accept),

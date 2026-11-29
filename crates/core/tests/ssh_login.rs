@@ -6,16 +6,19 @@
 mod support;
 
 use enodix_core::session::{
-    AgentError, CloseReason, LoginPrompt, LoginQuestion, OpenError, SessionEvents, SessionId,
-    SessionManager, SessionState, SessionTarget, SshAgent, SshAuth, SshTarget, TerminalSize,
+    AgentError, CloseReason, LoginPrompt, LoginQuestion, OpenError, SessionEvent, SessionEvents,
+    SessionId, SessionManager, SessionState, SessionTarget, SshAgent, SshAuth, SshTarget,
+    TerminalSize,
 };
 use russh::keys::{Algorithm, PrivateKey};
 use russh::MethodKind;
 use support::agent::TestAgent;
 use support::{
-    next_prompt, next_state, output_ending_with, rsa_client_key, TestSshServer, CERT_USERNAME,
-    CODE_INSTRUCTIONS, CODE_NAME, CODE_QUESTION, KEY_THEN_PASSWORD_USERNAME, ONE_TIME_CODE,
-    OTP_USERNAME, PASSWORD, PASSWORD_QUESTION, PROMPT, USERNAME,
+    next_prompt, next_state, output_ending_with, rsa_client_key, TestSshServer, ASKED_USERNAME,
+    CERT_USERNAME, CODE_INSTRUCTIONS, CODE_NAME, CODE_QUESTION, EXPIRED_INSTRUCTIONS, EXPIRED_NAME,
+    EXPIRED_USERNAME, INTERACTIVE_ONLY_USERNAME, KEY_THEN_PASSWORD_USERNAME, NEW_PASSWORD,
+    NEW_PASSWORD_QUESTION, ONE_TIME_CODE, OTP_USERNAME, PASSWORD, PASSWORD_QUESTION, PROMPT,
+    USERNAME,
 };
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
@@ -187,6 +190,9 @@ async fn a_refused_agent_is_reported_even_where_the_server_could_ask_questions()
 
 #[tokio::test]
 async fn a_wrong_password_fails_without_turning_into_a_question() {
+    // Keyboard-interactive is tried after the refusal, but its only
+    // question is the password again: the stored one answers it, the user
+    // is asked nothing, and each method is tried once.
     let server = TestSshServer::start().await;
 
     let state =
@@ -196,6 +202,87 @@ async fn a_wrong_password_fails_without_turning_into_a_question() {
         state,
         SessionState::Closed(CloseReason::Failed(OpenError::AuthenticationFailed))
     );
+    assert_eq!(server.quirks().password_attempts(), 1);
+    assert!(server.quirks().interactive_attempts() <= 1);
+}
+
+#[tokio::test]
+async fn a_refused_password_goes_on_to_keyboard_interactive() {
+    // The password method always refuses this user; keyboard-interactive
+    // asks for the password, which the stored one answers, and then a
+    // code, which only the user can give.
+    let server = TestSshServer::start().await;
+    let manager = support::manager();
+    let (id, mut events) = open(
+        &manager,
+        &server,
+        INTERACTIVE_ONLY_USERNAME,
+        SshAuth::Password(PASSWORD.into()),
+    );
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+
+    assert_eq!(next_prompt(&mut events).await, code_prompt());
+    manager.answer(id, vec![ONE_TIME_CODE.into()]).unwrap();
+
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    output_ending_with(&mut events, PROMPT).await;
+    assert_eq!(server.quirks().password_attempts(), 1);
+    assert_eq!(server.quirks().interactive_attempts(), 1);
+}
+
+#[tokio::test]
+async fn a_wrong_password_is_tried_once_by_each_method() {
+    // Refused by both: one attempt each, never a second password one, and
+    // no question for the user, since only the password was asked.
+    let server = TestSshServer::start().await;
+
+    let state = state_after_connecting(
+        &server,
+        INTERACTIVE_ONLY_USERNAME,
+        SshAuth::Password("wrong".into()),
+    )
+    .await;
+
+    assert_eq!(
+        state,
+        SessionState::Closed(CloseReason::Failed(OpenError::AuthenticationFailed))
+    );
+    assert_eq!(server.quirks().password_attempts(), 1);
+    assert_eq!(server.quirks().interactive_attempts(), 1);
+}
+
+#[tokio::test]
+async fn an_expired_password_is_shown_as_that_and_a_new_one_answers() {
+    // The password method refuses an expired password; over
+    // keyboard-interactive the server says so and asks for a new one,
+    // which the stored password cannot answer: the user is asked.
+    let server = TestSshServer::start().await;
+    let manager = support::manager();
+    let (id, mut events) = open(
+        &manager,
+        &server,
+        EXPIRED_USERNAME,
+        SshAuth::Password(PASSWORD.into()),
+    );
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+
+    assert_eq!(
+        next_prompt(&mut events).await,
+        LoginPrompt {
+            name: EXPIRED_NAME.into(),
+            instructions: EXPIRED_INSTRUCTIONS.into(),
+            questions: vec![LoginQuestion {
+                text: NEW_PASSWORD_QUESTION.into(),
+                echo: false,
+            }],
+        }
+    );
+    manager.answer(id, vec![NEW_PASSWORD.into()]).unwrap();
+
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    output_ending_with(&mut events, PROMPT).await;
+    assert_eq!(server.quirks().password_attempts(), 1);
+    assert_eq!(server.quirks().interactive_attempts(), 1);
 }
 
 #[tokio::test]
@@ -585,4 +672,144 @@ async fn a_security_key_is_not_taken_for_the_plain_key() {
         state_after_connecting(&server, support::SECURITY_KEY_USERNAME, agent_at(&agent)).await;
 
     assert_eq!(state, agent_failure(AgentError::KeysRefused));
+}
+
+/// Whether the stored password answered `question` on its own (the login
+/// then connects with no card), rather than the question going to the user
+/// as a card. The server's password method refuses first.
+async fn stored_password_answers(server: &TestSshServer, question: &str, echo: bool) -> bool {
+    server.quirks().ask_first(question, echo);
+    let manager = support::manager();
+    let (id, mut events) = open(
+        &manager,
+        server,
+        ASKED_USERNAME,
+        SshAuth::Password(PASSWORD.into()),
+    );
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let event = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match events.next().await {
+                Some(SessionEvent::Prompt(prompt)) => break Some(SessionEvent::Prompt(prompt)),
+                Some(SessionEvent::State(state)) => break Some(SessionEvent::State(state)),
+                None => break None,
+                Some(_) => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for the login");
+    match event {
+        Some(SessionEvent::Prompt(prompt)) => {
+            assert_eq!(prompt.questions.len(), 1, "{question:?}");
+            assert_eq!(prompt.questions[0].text, question);
+            assert_eq!(prompt.questions[0].echo, echo);
+            manager.close(id).unwrap();
+            assert!(
+                server.quirks().interactive_answers().is_empty(),
+                "{question:?} got an answer before the user was asked"
+            );
+            false
+        }
+        Some(SessionEvent::State(SessionState::Connected)) => {
+            assert_eq!(server.quirks().interactive_answers(), [PASSWORD]);
+            true
+        }
+        other => panic!("{question:?}: expected a card or a login, got {other:?}"),
+    }
+}
+
+/// The questions for the login's own password, in the shapes devices and
+/// PAM ask them, in English and other common languages: the stored
+/// password answers each, without a card.
+#[tokio::test]
+async fn the_stored_password_answers_a_question_for_the_logins_own_password() {
+    let server = TestSshServer::start().await;
+    for question in [
+        "Password: ",
+        "Password:",
+        "password",
+        "PASSWORD: ",
+        "  Password :  ",
+        "Enter password: ",
+        "Enter your password: ",
+        "engineer-asked's password: ",
+        "Engineer-Asked's Password:",
+        "engineer-asked@router1's password: ",
+        "engineer-asked@10.0.0.1's password: ",
+        "Password for engineer-asked: ",
+        "Password for engineer-asked@router1: ",
+        "Passwort: ",
+        "Kennwort: ",
+        "Mot de passe : ",
+        "Contraseña: ",
+        "Senha: ",
+        "Wachtwoord: ",
+        "Пароль: ",
+        "Hasło: ",
+        "Lösenord: ",
+        "Parola: ",
+        "パスワード: ",
+        "密码：",
+    ] {
+        assert!(
+            stored_password_answers(&server, question, false).await,
+            "{question:?} went to the user"
+        );
+    }
+}
+
+/// Every other question goes to the user as a card, and the stored
+/// password is never sent: questions for another secret (a one-time
+/// password, a new or the current password, the enable password, a code),
+/// for another user's or host's password, a password question with echo
+/// on, and anything in doubt.
+#[tokio::test]
+async fn any_other_question_goes_to_the_user_and_gets_no_stored_password() {
+    let server = TestSshServer::start().await;
+    for (question, echo) in [
+        // From the review of #214, each once answered with the password.
+        ("One-time password: ", false),
+        ("Enter your OTP password: ", false),
+        ("New password: ", false),
+        ("Enable password: ", false),
+        ("Password for jump01: ", false),
+        // pam_oath's only question.
+        ("One-time password (OATH) for `engineer-asked': ", false),
+        ("Current password: ", false),
+        ("(current) UNIX password: ", false),
+        ("Old password: ", false),
+        ("Retype new password: ", false),
+        ("Confirm password: ", false),
+        ("Password again: ", false),
+        ("Repeat password: ", false),
+        ("jump01's password: ", false),
+        ("admin@router1's password: ", false),
+        ("Password for admin: ", false),
+        ("Password for engineer-asked@: ", false),
+        ("Password for engineer-asked@two words: ", false),
+        ("engineer-asked-2's password: ", false),
+        ("Enter PASSCODE: ", false),
+        ("RSA SecurID passcode: ", false),
+        ("PIN: ", false),
+        ("Token: ", false),
+        ("Verification code: ", false),
+        ("Password + token: ", false),
+        ("Password and OTP: ", false),
+        ("Passwort für enable: ", false),
+        ("Neues Passwort: ", false),
+        ("Nouveau mot de passe : ", false),
+        ("Nueva contraseña: ", false),
+        ("Новый пароль: ", false),
+        ("Enter new password: ", false),
+        ("Enter the password: ", false),
+        ("Password: ", true),
+        ("Username: ", true),
+        ("", false),
+    ] {
+        assert!(
+            !stored_password_answers(&server, question, echo).await,
+            "the stored password answered {question:?}"
+        );
+    }
 }

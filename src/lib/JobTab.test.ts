@@ -101,6 +101,18 @@ for (const [kind, step] of [
     const box = document.querySelector("[data-job-unapproved-platform=mine]");
     expect(box).not.toBe(null);
     expect(box?.textContent).toContain("cannot start until you");
+    // What it says the definition is used for: a file job sends no command
+    // (second re-review of #196).
+    if (kind === "file") {
+      expect(box?.textContent).toContain("sends the file into its file folder");
+      expect(
+        box?.querySelector("[data-job-unapproved-folder]")?.textContent,
+      ).toBe("/stage");
+      expect(box?.textContent).not.toContain("enable secret");
+    } else {
+      expect(box?.textContent).toContain("sends its commands");
+      expect(box?.querySelector("[data-job-unapproved-folder]")).toBe(null);
+    }
     expect(document.querySelector("[data-job-platform-warning]")).not.toBe(
       null,
     );

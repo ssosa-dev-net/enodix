@@ -8,7 +8,9 @@ Security
   either, so a man in the middle no longer receives the password. Connect to
   the host once in the app and trust its key, or name the host or plugin in
   the new option `allow_unchecked_host_keys`, which gives the login on purpose
-  with a warning every time [92].
+  with a warning every time. A script that reads `host.username` or
+  `host.password` itself now gets `None` for SSH hosts: read them with
+  `host.get_connection_parameters("netmiko")` [92].
 
 Fixed
 

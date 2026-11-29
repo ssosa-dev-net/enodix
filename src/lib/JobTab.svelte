@@ -25,6 +25,7 @@
   import { jobDrafts, showPlan, started } from "./jobTabs.svelte";
   import { inventory } from "./inventory.svelte";
   import PlatformReview from "./PlatformReview.svelte";
+  import { visible } from "./visible";
   import SaveJobForm from "./SaveJobForm.svelte";
   import { approvePlatform, type PlatformInUse } from "./workspace";
   import { openView } from "./views";
@@ -600,10 +601,18 @@
           The workspace's definition of <strong
             >{platform.definition.name}</strong
           >
-          drives some of these hosts and is not approved on this computer: the job
-          sends its commands, and types the enable secret when its privilege question
-          matches. Read it before you approve it: the job cannot start until you do,
-          or until you go back and plan it without those hosts.
+          drives some of these hosts and is not approved on this computer:
+          {#if sending}
+            the job sends the file into its file folder, <code
+              data-job-unapproved-folder
+              >{visible(platform.definition.fileFolder ?? "")}</code
+            >, on those hosts.
+          {:else}
+            the job sends its commands, and types the enable secret when its
+            privilege question matches.
+          {/if}
+          Read it before you approve it: the job cannot start until you do, or until
+          you go back and plan it without those hosts.
         </p>
         <PlatformReview {platform} />
         <div class="approve-row">

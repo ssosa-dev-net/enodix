@@ -627,15 +627,20 @@ check imports nothing before it has taken that folder off Python's path.
   `` # $ ( ) * + , ; = ? @ [ ] ` { } ~ ``, and refused before connecting for
   any other character (`'`, `\`, `!`, `" & | < > ^ %`, a line break,
   anything outside ASCII, a leading `-`: see
-  [Files on a device](guide/files.md#a-device-with-scp-only)). The command
+  [Files on a device](guide/files.md#a-device-with-scp-only)). A
+  platform's file folder is held to that rule when the workspace is
+  loaded: a definition whose folder breaks it is not used at all. The command
   lines were run under `sh`, `dash`, `bash`, Windows PowerShell,
   PowerShell 7 and `cmd.exe` without running a second command; zsh, fish
   and csh were checked against their documented quoting rules only. Its
   hosts' addresses decide where your logins go. Its serial ports are only
   ever port names (`COM3`, `\\.\COM3`, or a terminal device under
-  `/dev/tty*`, `/dev/cu*`, `/dev/pts/` or `/dev/serial/`): a network path
-  or any other file is refused, as Windows would otherwise sign in to the
-  server a network path names. Read a workspace you did not write before
+  `/dev/tty*`, `/dev/cu*`, `/dev/pts/` or `/dev/serial/`, at most 256
+  bytes): a network path or any other file is refused, as Windows would
+  otherwise sign in to the server a network path names. So are the
+  terminals that are no serial ports: `/dev/tty` (the terminal the app was
+  started from), the virtual consoles `/dev/tty0`, `/dev/tty1` and so on,
+  and `/dev/pts/ptmx`. Read a workspace you did not write before
   you use it, as you would a script.
 - **Files from a device.** A file is downloaded under the name the device
   gives it, so a name that could leave the folder you chose (`..\`, a

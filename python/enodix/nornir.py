@@ -161,6 +161,9 @@ LOGIN_LIBRARIES = SSH_PORT_LIBRARIES
 #: accepts any key; ``iosxr_netconf``; ``eos`` and ``nxos`` over HTTPS...)
 #: gets no login unless named.
 NAPALM_CHECKED_DRIVERS = ("ios", "nxos_ssh")
+#: NAPALM drivers that do not check it (a host on one of these platforms gets
+#: no NAPALM login by default, and a warning says so).
+NAPALM_UNCHECKED_DRIVERS = ("junos", "iosxr", "iosxr_netconf", "eos", "nxos")
 #: What ``True`` and a list of host ids stand for in ``allow_unchecked_host_keys``:
 #: the plugins that can check a key (see ``_host``). Other plugins, and NAPALM on
 #: another driver, are named in a mapping.
@@ -336,6 +339,7 @@ def build_inventory(
     refused: List[str] = []
     unchecked: List[str] = []
     allowed: List[str] = []
+    napalm_withheld: List[str] = []
     for named in sorted(set(allow) - {"*"} - {host["id"] for host in exported["hosts"]}):
         LOG.warning(
             "allow_unchecked_host_keys names %s, which is not a host of this inventory "
@@ -364,6 +368,13 @@ def build_inventory(
             refused.append(f"{host.name} ({error})")
         if host.data["enodix"]["login_withheld"]:
             unchecked.append(host.name)
+        data = host.data["enodix"]
+        if (
+            data["login_plugins"]
+            and "napalm" not in data["login_plugins"]
+            and exported_host["settings"].get("platform") in NAPALM_UNCHECKED_DRIVERS
+        ):
+            napalm_withheld.append(f"{host.name} ({exported_host['settings']['platform']})")
         if host.data["enodix"]["unchecked_plugins"]:
             allowed.append(f"{host.name} ({', '.join(host.data['enodix']['unchecked_plugins'])})")
     for problem in exported.get("problems", []):
@@ -385,6 +396,15 @@ def build_inventory(
             "man in the middle included) receives the password: %s",
             len(allowed),
             ", ".join(allowed),
+        )
+    if napalm_withheld:
+        LOG.warning(
+            "%d host(s) are on a NAPALM driver that does not check the host key against the "
+            "app's, so NAPALM was given NO login for them and a NAPALM task fails to "
+            "authenticate: name the plugin for the host to accept that, as in "
+            "allow_unchecked_host_keys={'<host id>': ['napalm']}: %s",
+            len(napalm_withheld),
+            ", ".join(napalm_withheld),
         )
     if refused:
         LOG.warning(

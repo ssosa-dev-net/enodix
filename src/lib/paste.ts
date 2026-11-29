@@ -19,10 +19,20 @@ export interface PastePlan {
   controls: boolean;
   /** The bracketed-paste end marker was in it and is not sent. */
   markerRemoved: boolean;
+  /** The characters the device's encoding cannot hold (each would be sent
+   * as `?`), each once; the paste is then refused whole. */
+  unencodable: string;
+  /** Those characters as the user can read them (`€ (U+20AC)`, `U+200B`):
+   * an invisible or right-to-left one is named by its code, never drawn. */
+  unencodableShown: string;
 }
 
 /** For sessions without an inventory host (quick connect). */
-export const NO_SAFETY: PasteSafety = { environment: null, lineDelayMs: 0 };
+export const NO_SAFETY: PasteSafety = {
+  environment: null,
+  lineDelayMs: 0,
+  encoding: "utf-8",
+};
 
 export const ENVIRONMENT_NAMES: Record<Environment, string> = {
   production: "Production",
