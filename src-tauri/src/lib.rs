@@ -618,6 +618,9 @@ struct NegotiationMessage {
     legacy_crypto_would_help: bool,
     /// The kind nothing would be in common for even with the switch on.
     unsupported: Option<AlgorithmKind>,
+    /// The size in bits of a group-exchange group the session refused
+    /// (#83); `None` for a failure of another kind.
+    refused_group_size: Option<u32>,
 }
 
 impl From<SessionState> for StateMessage {
@@ -638,6 +641,7 @@ impl From<SessionState> for StateMessage {
                         legacy_crypto: failure.legacy_crypto,
                         legacy_crypto_would_help: failure.legacy_crypto_would_help(),
                         unsupported: failure.unsupported_even_with_legacy_crypto(),
+                        refused_group_size: failure.refused_group_size,
                     }
                 }),
                 advice: reason.advice(),

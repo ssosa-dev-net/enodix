@@ -15,6 +15,7 @@
 
 use std::fmt;
 
+use russh::client::GexParams;
 use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PublicKey};
 use russh::{cipher, kex, mac, Preferred};
 
@@ -207,6 +208,32 @@ pub(super) fn preferred(legacy_crypto: bool) -> Preferred {
     }
 }
 
+/// The smallest group the SSH library lets a client take in a
+/// Diffie-Hellman group exchange, and the size asked for with the
+/// legacy-crypto switch on (#83).
+const LEGACY_GROUP_MIN: usize = 2048;
+const LEGACY_GROUP_PREFERRED: usize = 3072;
+
+/// The group sizes, in bits, a session asks for in a Diffie-Hellman group
+/// exchange (#83). With the switch off, the SSH library's: 3072 to 8192,
+/// preferably 8192. With it on, 2048 to 8192, preferably 3072: old devices
+/// often have only 2048-bit moduli, and an old processor asked for 8192
+/// bits can take longer than the connect timeout. 2048 is the library's
+/// floor: a smaller group is refused even then.
+pub(super) fn group_exchange(legacy_crypto: bool) -> GexParams {
+    if !legacy_crypto {
+        return GexParams::default();
+    }
+    let max = GexParams::default().max_group_size();
+    GexParams::new(LEGACY_GROUP_MIN, LEGACY_GROUP_PREFERRED, max).unwrap_or_default()
+}
+
+/// Whether a session takes a group of `size` bits.
+fn takes_group(legacy_crypto: bool, size: usize) -> bool {
+    let sizes = group_exchange(legacy_crypto);
+    (sizes.min_group_size()..=sizes.max_group_size()).contains(&size)
+}
+
 /// Puts the host-key algorithms of the types in `stored` (the keys trusted
 /// for the device) ahead of the others, each group in its own order, as
 /// OpenSSH does: a device that gains a key type (an Ed25519 key added in an
@@ -302,6 +329,10 @@ pub struct NegotiationFailure {
     pub offered: AlgorithmLists,
     /// Whether the session had the legacy-crypto switch on.
     pub legacy_crypto: bool,
+    /// The size in bits of the Diffie-Hellman group the device sent in a
+    /// group exchange, when the session refused it as too small or too
+    /// large ([`group_exchange`]); `None` for a failure of another kind.
+    pub refused_group_size: Option<u32>,
 }
 
 impl NegotiationFailure {
@@ -310,6 +341,7 @@ impl NegotiationFailure {
             kind,
             offered,
             legacy_crypto,
+            refused_group_size: None,
         }
     }
 
@@ -317,6 +349,9 @@ impl NegotiationFailure {
     /// legacy-crypto switch on (the device offers only algorithms that are
     /// not supported); `None` if the switch makes every kind work.
     pub fn unsupported_even_with_legacy_crypto(&self) -> Option<AlgorithmKind> {
+        if let Some(size) = self.refused_group_bits() {
+            return (!takes_group(true, size)).then_some(AlgorithmKind::KeyExchange);
+        }
         first_mismatch(&offered_algorithms(true), &self.offered)
     }
 
@@ -329,6 +364,48 @@ impl NegotiationFailure {
 
 impl fmt::Display for NegotiationFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(size) = self.refused_group_bits() {
+            self.fmt_refused_group(f, size)?;
+        } else {
+            self.fmt_no_common_algorithm(f)?;
+        }
+        self.fmt_offered(f)
+    }
+}
+
+impl NegotiationFailure {
+    /// [`Self::refused_group_size`], as the SSH library counts sizes.
+    fn refused_group_bits(&self) -> Option<usize> {
+        self.refused_group_size
+            .map(|size| usize::try_from(size).unwrap_or(usize::MAX))
+    }
+
+    fn fmt_refused_group(&self, f: &mut fmt::Formatter<'_>, size: usize) -> fmt::Result {
+        let sizes = group_exchange(self.legacy_crypto);
+        write!(
+            f,
+            "the device sent a {size}-bit group for the key exchange, and the session takes \
+             groups of "
+        )?;
+        if size < sizes.min_group_size() {
+            write!(f, "at least {} bits", sizes.min_group_size())?;
+        } else {
+            write!(f, "at most {} bits", sizes.max_group_size())?;
+        }
+        if self.legacy_crypto_would_help() {
+            write!(
+                f,
+                "; turning on legacy crypto for this host would help (it takes groups of \
+                 {LEGACY_GROUP_MIN} bits)"
+            )
+        } else if self.legacy_crypto {
+            f.write_str(", even with legacy crypto on")
+        } else {
+            f.write_str("; legacy crypto would not help")
+        }
+    }
+
+    fn fmt_no_common_algorithm(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "no {} algorithm in common with the device", self.kind)?;
         if self.legacy_crypto_would_help() {
             f.write_str("; turning on legacy crypto for this host would help")?;
@@ -340,6 +417,10 @@ impl fmt::Display for NegotiationFailure {
             }
             write!(f, " (none of the device's {kind} algorithms is supported)")?;
         }
+        Ok(())
+    }
+
+    fn fmt_offered(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let list = |names: &[String]| {
             if names.is_empty() {
                 "(unknown)".to_owned()
@@ -409,25 +490,81 @@ impl NegotiatedAlgorithms {
     }
 }
 
-/// The device's offer, read from the start of what it sent: its version
-/// line, then its key-exchange init. `None` if that is not all there.
-pub(super) fn parse_offer(bytes: &[u8]) -> Option<AlgorithmLists> {
-    // Lines before the version line are allowed; the version line ends the
-    // text part.
+/// What follows the device's version line in what it sent (lines before
+/// the version line are allowed; the version line ends the text part).
+fn after_version_line(bytes: &[u8]) -> Option<&[u8]> {
     let mut rest = bytes;
     loop {
         let end = rest.iter().position(|&b| b == b'\n')?;
         let line = &rest[..end];
         rest = &rest[end + 1..];
         if line.starts_with(b"SSH-") {
-            break;
+            return Some(rest);
         }
     }
-    let length = usize::try_from(u32::from_be_bytes(rest.get(..4)?.try_into().ok()?)).ok()?;
-    let packet = rest.get(4..4 + length)?;
+}
+
+/// The payload of the unencrypted packet at the start of `bytes`, and what
+/// follows it; `None` if it is not all there.
+fn packet(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let length = usize::try_from(u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?)).ok()?;
+    let end = length.checked_add(4)?;
+    let packet = bytes.get(4..end)?;
     let padding = usize::from(*packet.first()?);
     let payload = packet.get(1..length.checked_sub(padding)?)?;
-    const KEXINIT: u8 = 20;
+    Some((payload, &bytes[end..]))
+}
+
+/// The message numbers of the key exchange's start and end, and of the
+/// group a group exchange sends (RFC 4419).
+const KEXINIT: u8 = 20;
+const NEWKEYS: u8 = 21;
+const KEX_DH_GEX_GROUP: u8 = 31;
+
+/// The failure of a group exchange whose group the session refused (#83):
+/// the session (with the legacy-crypto switch as given) and the device's
+/// offer agreed on a group exchange, and the device then sent a group of a
+/// size the session does not take. Read from what the device sent first,
+/// which is unencrypted until the key exchange ends; `None` otherwise. The
+/// SSH library ends such an exchange with a bare "key exchange init
+/// failed".
+pub(super) fn refused_group(bytes: &[u8], legacy_crypto: bool) -> Option<NegotiationFailure> {
+    let offered = parse_offer(bytes)?;
+    // The client's first choice that the device offers, as SSH chooses.
+    let agreed = offered_algorithms(legacy_crypto)
+        .key_exchange
+        .into_iter()
+        .find(|name| offered.key_exchange.contains(name))?;
+    if !agreed.starts_with("diffie-hellman-group-exchange-") {
+        return None;
+    }
+    let (_key_exchange_init, mut rest) = packet(after_version_line(bytes)?)?;
+    let group = loop {
+        let (payload, next) = packet(rest)?;
+        match *payload.first()? {
+            KEX_DH_GEX_GROUP => break payload,
+            NEWKEYS => return None,
+            _ => rest = next,
+        }
+    };
+    // The prime comes first, an mpint. Its size as the library counts it:
+    // in whole bytes, leading zeros left out.
+    let length = usize::try_from(u32::from_be_bytes(group.get(1..5)?.try_into().ok()?)).ok()?;
+    let prime = group.get(5..length.checked_add(5)?)?;
+    let size = prime.iter().skip_while(|&&byte| byte == 0).count() * 8;
+    if takes_group(legacy_crypto, size) {
+        return None;
+    }
+    Some(NegotiationFailure {
+        refused_group_size: Some(u32::try_from(size).unwrap_or(u32::MAX)),
+        ..NegotiationFailure::new(AlgorithmKind::KeyExchange, offered, legacy_crypto)
+    })
+}
+
+/// The device's offer, read from the start of what it sent: its version
+/// line, then its key-exchange init. `None` if that is not all there.
+pub(super) fn parse_offer(bytes: &[u8]) -> Option<AlgorithmLists> {
+    let (payload, _) = packet(after_version_line(bytes)?)?;
     if payload.first() != Some(&KEXINIT) {
         return None;
     }

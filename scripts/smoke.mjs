@@ -83,6 +83,9 @@ const BANNER_PORT = 22727;
 // A stand-in device offering only algorithms the app lacks (MD5 MACs), whose
 // failure card offers the system's ssh client.
 const UNSUPPORTED_PORT = 22728;
+// A device whose group exchange sends a 1024-bit group (#83), refused even
+// with legacy crypto on.
+const SMALL_GROUP_PORT = 22730;
 // Where a workspace host's local port forward listens (the test's own).
 const FORWARD_PORT = 22729;
 const DEVTOOLS_PORT = 9333;
@@ -1671,6 +1674,8 @@ function startServer() {
       String(BANNER_PORT),
       "--unsupported-device",
       String(UNSUPPORTED_PORT),
+      "--small-group-device",
+      String(SMALL_GROUP_PORT),
     ],
     { stdio: ["ignore", "pipe", "inherit"] },
   );
@@ -2625,6 +2630,7 @@ async function main() {
       SCP_PORT,
       BANNER_PORT,
       UNSUPPORTED_PORT,
+      SMALL_GROUP_PORT,
       FORWARD_PORT,
       DEVTOOLS_PORT,
       CLOSED_PORT,
@@ -14800,6 +14806,43 @@ async function screensOf080({
   await until(
     "ancient-sw gone from the tree",
     async () => !(await exists(ancientRow)),
+  );
+
+  // ---- A group exchange whose group is too small (#83): the card names
+  // the size the device sent, and offers the system's ssh client.
+  const smallGroup = join(workspace, "Lab", "small-group-sw.yaml");
+  writeFileSync(
+    smallGroup,
+    `name: small-group-sw\naddress: 127.0.0.1\nport: ${SMALL_GROUP_PORT}\nlegacy_crypto: true\ncredential_profile: agent-login\n`,
+  );
+  const smallGroupRow = 'nav [data-host="Lab/small-group-sw.yaml"]';
+  await until("small-group-sw in the tree", () => exists(smallGroupRow));
+  await doubleClick(smallGroupRow);
+  const groupCard = shown("[data-negotiation-failure=unsupported]");
+  await until("the refused group", () =>
+    exists(`${groupCard} [data-refused-group="1024"]`),
+  );
+  const groupText = await text(groupCard);
+  for (const expected of [
+    "The device sent a 1024-bit key-exchange group",
+    "Even with legacy crypto on, groups smaller than 2048 bits are refused",
+  ]) {
+    if (!groupText.includes(expected)) {
+      fail(`the refused-group card does not say "${expected}": ${groupText}`);
+    }
+  }
+  if (!(await exists(`${groupCard} [data-system-ssh]`))) {
+    fail("the refused-group card does not offer the system ssh");
+  }
+  await screenshot("refused-group");
+  step(
+    "a 1024-bit key-exchange group was refused, named on the card with the system ssh offered",
+  );
+  await closeShown();
+  rmSync(smallGroup);
+  await until(
+    "small-group-sw gone from the tree",
+    async () => !(await exists(smallGroupRow)),
   );
 }
 

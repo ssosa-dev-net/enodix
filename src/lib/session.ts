@@ -144,6 +144,9 @@ export interface NegotiationFailure {
   legacyCryptoWouldHelp: boolean;
   /** The kind nothing is supported for even with the switch on. */
   unsupported: AlgorithmKind | null;
+  /** The size in bits of the group-exchange group the device sent and the
+   * session refused (#83); null for a failure of another kind. */
+  refusedGroupSize: number | null;
 }
 
 /** The algorithms one connection of a session agreed on. */

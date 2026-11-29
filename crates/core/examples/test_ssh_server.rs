@@ -2,7 +2,7 @@
 //! tried by hand without a real device:
 //!
 //! ```text
-//! cargo run -p enodix-core --example test_ssh_server -- 2222 [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>]
+//! cargo run -p enodix-core --example test_ssh_server -- 2222 [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>]
 //! ```
 //!
 //! Port 0 (for any of them) takes a free one; the lines printed name it.
@@ -46,6 +46,10 @@
 //! its MACs, `support::algorithms::FakeDevice`) listens on the given port:
 //! it sends its key exchange offer and nothing more, so the app's failure
 //! card offers the system's ssh client, which never logs in to it either.
+//! With `--small-group-device`, a server with the same logins that does
+//! only the Diffie-Hellman group exchange and sends a 1024-bit group
+//! listens on the given port: the app refuses the group even with the
+//! legacy-crypto switch on, and its failure card says so (#83).
 //! The shells behind them are
 //! scripted; see `tests/support/mod.rs` and `tests/support/telnet.rs` for
 //! their commands.
@@ -64,7 +68,7 @@ const DEVICE_HOSTNAME: &str = "lab-r1";
 
 fn usage() -> ! {
     eprintln!(
-        "usage: test_ssh_server [port] [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>]"
+        "usage: test_ssh_server [port] [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>]"
     );
     std::process::exit(2);
 }
@@ -81,6 +85,7 @@ async fn main() {
     let mut scp_only = None;
     let mut banner_port = None;
     let mut unsupported_port = None;
+    let mut small_group_port = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--agent" {
@@ -111,6 +116,9 @@ async fn main() {
         } else if arg == "--unsupported-device" {
             let port = args.next().unwrap_or_else(|| usage());
             unsupported_port = Some(port.parse().unwrap_or_else(|_| usage()));
+        } else if arg == "--small-group-device" {
+            let port = args.next().unwrap_or_else(|| usage());
+            small_group_port = Some(port.parse().unwrap_or_else(|_| usage()));
         } else if arg == "--telnet" {
             let port = args.next().unwrap_or_else(|| usage());
             telnet_port = Some(port.parse().unwrap_or_else(|_| usage()));
@@ -163,6 +171,20 @@ async fn main() {
     };
     let unsupported = match unsupported_port {
         Some(port) => Some(support::algorithms::FakeDevice::start_on(port, md5_only()).await),
+        None => None,
+    };
+    let small_group = match small_group_port {
+        Some(port) => {
+            let preferred = russh::Preferred {
+                kex: vec![russh::kex::DH_GEX_SHA256, russh::kex::DH_GEX_SHA1].into(),
+                ..russh::Preferred::default()
+            };
+            let device = support::TestSshServer::start_on_with_algorithms(port, preferred).await;
+            device
+                .quirks()
+                .send_group(russh::kex::dh::groups::DH_GROUP1);
+            Some(device)
+        }
         None => None,
     };
     let telnet = match telnet_port {
@@ -234,6 +256,12 @@ async fn main() {
         println!(
             "device with unsupported algorithms only listening on 127.0.0.1:{}",
             unsupported.port()
+        );
+    }
+    if let Some(small_group) = &small_group {
+        println!(
+            "device with a 1024-bit group exchange listening on 127.0.0.1:{}",
+            small_group.port()
         );
     }
     if let Some(telnet) = &telnet {
