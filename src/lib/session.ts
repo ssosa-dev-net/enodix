@@ -543,6 +543,37 @@ function send(id: number, command: string, args: Record<string, unknown>) {
   invoke(command, { id, ...args }).catch(() => {});
 }
 
+/** The last call of each session's input still in flight (#220). */
+const writing = new Map<number, Promise<void>>();
+
+/**
+ * Sends input to the session `id` (`session_input`, `session_write`) one
+ * call at a time: the next goes only when the shell has answered the one
+ * before. A call per key, each its own request to the shell, can be handled
+ * out of the order they were made in, and on a device that is `l0i0n0es`
+ * for `lines`. The calls of one session keep the order they were made in,
+ * whatever their origin, so the multi-send group's members too get a typed
+ * line in order.
+ */
+function sendInOrder(
+  id: number,
+  command: string,
+  args: Record<string, unknown>,
+) {
+  const start = () => invoke(command, { id, ...args });
+  // Nothing in flight: the call goes at once.
+  const previous = writing.get(id);
+  const call = (previous ? previous.then(start) : start())
+    .then(
+      () => {},
+      () => {},
+    )
+    .finally(() => {
+      if (writing.get(id) === call) writing.delete(id);
+    });
+  writing.set(id, call);
+}
+
 /** A session just opened, as the shell returns it. */
 interface Opened {
   id: number;
@@ -619,12 +650,13 @@ export async function openSession(
       current = (await attach(id, handlers)).current;
     },
     input: (data, origin, paste) =>
-      send(id, "session_input", {
+      sendInOrder(id, "session_input", {
         data: Array.from(data),
         origin,
         paste: paste ?? null,
       }),
-    write: (data) => send(id, "session_write", { data: Array.from(data) }),
+    write: (data) =>
+      sendInOrder(id, "session_write", { data: Array.from(data) }),
     sendBreak: () => send(id, "session_break", {}),
     answer: (answers) => send(id, "session_answer", { answers }),
     decideHostKey: (decision) =>

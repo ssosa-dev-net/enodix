@@ -905,3 +905,69 @@ describe("terminal input faults", () => {
     expect(screen(tab)).toContain("Paste not sent: the session closed");
   });
 });
+
+// #220: what the user types reaches the device in order, whenever the shell
+// happens to be quick or slow with a call. The stand-in shell takes longer
+// over earlier calls (the way concurrent requests can finish out of order),
+// and records what it handled in the order it finished.
+describe("input keeps its order", () => {
+  const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+  /** Every input and write handled, in the order the shell finished. */
+  function slowShell() {
+    const handled: string[] = [];
+    let calls = 0;
+    const handle = (args: Record<string, unknown>) => {
+      // Earlier calls are slower: 8 ms, 7 ms, ... 0 ms.
+      const delay = Math.max(0, 8 - calls++);
+      return wait(delay).then(() => {
+        handled.push(sentText({ command: "session_input", args }));
+      });
+    };
+    shell.answer("session_input", handle);
+    shell.answer("session_write", handle);
+    return handled;
+  }
+
+  const type = (tab: Awaited<ReturnType<typeof openTab>>, text: string) => {
+    for (const char of text)
+      tab.press({
+        key: char,
+        code: `Key${char.toUpperCase()}`,
+        keyCode: char.toUpperCase().charCodeAt(0),
+      });
+  };
+
+  test("keys typed while the session opens arrive in order", async () => {
+    const handled = slowShell();
+    const tab = await openTab();
+    type(tab, "lines");
+    tab.press({ key: "Enter", code: "Enter", keyCode: 13 });
+    await tab.answerOpen();
+    await wait(150);
+    expect(handled.join("")).toBe("lines\r");
+  });
+
+  test("keys typed once the session is connected arrive in order", async () => {
+    const handled = slowShell();
+    const tab = await openTab();
+    await tab.connect();
+    type(tab, "lines");
+    tab.press({ key: "Enter", code: "Enter", keyCode: 13 });
+    await wait(150);
+    expect(handled.join("")).toBe("lines\r");
+  });
+
+  test("replies and typed keys share one order", async () => {
+    const handled = slowShell();
+    const tab = await openTab();
+    await tab.connect();
+    type(tab, "ab");
+    // The device asks for the cursor position: the terminal's reply goes
+    // out between the keys typed before and after it.
+    await tab.output("\x1b[6n");
+    type(tab, "cd");
+    await wait(150);
+    expect(handled.join("")).toBe("ab\x1b[1;1Rcd");
+  });
+});

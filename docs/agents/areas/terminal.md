@@ -733,3 +733,17 @@ plan asks), environment (strictest: production > staging > lab) }`;
   Not done, as they are features and not faults: dragging a tab between
   windows, and a local shell of the user's own choosing (ROADMAP, Later).
   Not covered by the smoke test: nothing on a screen changed.
+
+- Input order (#220). `session.ts` sends a session's `session_input` and
+  `session_write` through `sendInOrder`: one call in flight per session id
+  (the next waits for the shell's answer to the one before; with none in
+  flight a call goes at once), whatever the origin, so keys typed while the
+  session opens (kept in `unsent`, sent when `openSession` resolves),
+  replies, pasted lines and a group's typed line keep the order they were
+  made in. Before, each was its own fire-and-forget `invoke`; the stand-in
+  shell's tests (`input keeps its order`) answer later calls first and fail
+  without it. Whether the real shell reorders requests is not known (they
+  are separate IPC requests; Tauri gives no promise); the smoke step after
+  "Dock back" types a line while the session opens and checks the listing
+  it prints. A shell that never answers a call would hold back the input
+  after it; Tauri always answers or rejects.

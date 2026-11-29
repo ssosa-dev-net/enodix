@@ -17422,15 +17422,36 @@ async function sessionWindows({ evaluate, devtools, screenshot, step }) {
   await show(back.id);
   if (!(await ranAnywhere(evaluate, slot(back.id), "winmoved")))
     fail("Dock back lost the scrollback");
+  // A line typed while the docked session is still opening reaches the
+  // device whole and in order: the keys wait for the session and then go
+  // one call at a time (#220; a key each, unordered, once reached the
+  // device as `l0i0n0es`). Whether this typing falls in the opening or just
+  // after it, what the device got must be the whole line.
+  await focusTerminal(evaluate, slot(back.id));
+  await main.type("lines 12\r");
   // The shortcut below moves the session only when the pane says it may
   // (`moveRefusal`: not while it is connecting, a question is open, ...);
-  // a refused one gives no sign, which is how "the window session-2" once
-  // never came (#205, no picture). So wait for the state the app asks for.
+  // a refused one gives no sign. (The step once failed at random with "the
+  // window session-2" never coming; the picture showed keys typed while the
+  // session opened arriving out of order, `l0i0n0es`: the cause was #220,
+  // not this refusal.) So wait for the state the app asks for.
   await until(
     "the docked session connected",
     async () =>
       (await tabs()).find((tab) => tab.id === back.id)?.state === "connected",
   );
+  await until("the line typed while it opened, whole", async () =>
+    (await lines(evaluate, slot(back.id))).includes("line 12"),
+  );
+  const typedWhileOpening = (await lines(evaluate, slot(back.id)))
+    .map((line) => /^line (\d+)$/.exec(line))
+    .filter(Boolean)
+    .map((match) => Number(match[1]));
+  const typedRun = typedWhileOpening.slice(typedWhileOpening.lastIndexOf(1));
+  if (typedRun.length !== 12 || typedRun.some((n, index) => n !== index + 1))
+    fail(
+      `a line typed while the session opened did not arrive whole: ${JSON.stringify(typedRun)}`,
+    );
   step("Dock back returned it to a tab here, with its scrollback");
 
   // By the shortcut, while a listing arrives: unbroken in the window.
