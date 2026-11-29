@@ -194,7 +194,7 @@ vault-repeat`, `[data-vault-differ]`, `[data-vault-warning]`,
   (its `local_folder()`, or `ENODIX_DATA_DIR`); an app answering
   `VaultStatus::Missing` is refused the same way. Shell: `vault_older_file`,
   `vault_accept_file`, `vault_forget_missing`, `VaultFailure` kind
-  `missing`. Interface: `VaultNotice.svelte` (bottom right; never blocks:
+  `missing`. Interface: `VaultNotice.svelte` (bottom centre, clear of the restore bar of #219; never blocks:
   `[data-vault-notice=missing|older]`, buttons `look-again`, `turn-off`,
   `accept`, `dismiss`; "look again" finding the file back locks the vault
   and the unlock screen shows without reopening the workspace), the status

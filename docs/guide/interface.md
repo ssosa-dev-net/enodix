@@ -202,7 +202,7 @@ it, and the terminals in tabs and split panes.
   session's header opens the details sheet in the main window.
 - **Status line** (foot of the window): the vault's state and the active
   session's size.
-- **Vault card** (bottom right, over the status line): when the vault is on
+- **Vault card** (bottom centre, over the status line): when the vault is on
   but its file is gone (**Look again**, **Turn the vault off**), or when
   the vault file just unlocked is older than the one last saved on this
   computer (**Use this file as it is**, **Not now**). It blocks nothing;

@@ -130,8 +130,11 @@
 <style>
   .notice {
     position: fixed;
-    right: 1rem;
-    bottom: 2.5rem; /* above the status line; the data card is at the top */
+    /* Bottom centre, above the status line: the data card is at the top
+       right, the restore bar (#219) at the bottom right. */
+    left: 50%;
+    transform: translateX(-50%);
+    bottom: 2.5rem;
     z-index: 12;
     width: min(26rem, calc(100% - 2rem));
     max-height: calc(100% - 6rem);
