@@ -19,7 +19,7 @@ use enodix_core::job::{
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::{SessionManager, SessionState, SessionTarget, TerminalSize};
 use enodix_core::workspace::HostId;
-use support::jobs::{closes, folder, follow, host, host_at, profile, run, snippet, Lab};
+use support::jobs::{approving, closes, folder, follow, host, host_at, profile, run, snippet, Lab};
 use support::{
     next_state, output_ending_with, SilentServer, TestSshServer, ENABLE_SECRET, HALT_REST,
     OTP_USERNAME, PASSWORD, STALLING_USERNAME, USERNAME, WAIT,
@@ -154,7 +154,11 @@ async fn hosts_failing_in_every_way_at_once_each_end_with_their_own_reason() {
     assert_eq!(hosts + plan.skipped.len(), 19, "every host is counted once");
 
     let manager = SessionManager::new(known_hosts);
-    let ran = run(&manager, plan, quick(), Duration::from_secs(60)).await;
+    let options = JobOptions {
+        approvals: approving(&plan),
+        ..quick()
+    };
+    let ran = run(&manager, plan, options, Duration::from_secs(60)).await;
 
     let reason = |id: &str| ran.failure(id);
     assert_eq!(*ran.state("ok.yaml"), HostState::Done);
@@ -300,6 +304,7 @@ async fn cancelling_with_hosts_at_every_stage_ends_them_all_and_can_be_run_again
     let manager = support::manager();
     let options = JobOptions {
         parallel: 4,
+        approvals: approving(&plan),
         ..JobOptions::default()
     };
     let job = job::start(&manager, plan, options).unwrap();
@@ -402,7 +407,11 @@ async fn cancelling_with_hosts_at_every_stage_ends_them_all_and_can_be_run_again
     )
     .unwrap();
     assert_eq!(again.hosts.len(), 6);
-    let job = job::start(&manager, again, JobOptions::default()).unwrap();
+    let options = JobOptions {
+        approvals: approving(&again),
+        ..JobOptions::default()
+    };
+    let job = job::start(&manager, again, options).unwrap();
     job.cancel();
     let ran = follow(job, Duration::from_secs(30), |_, _| {}).await;
     assert!(ran

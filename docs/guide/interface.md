@@ -65,7 +65,7 @@ it, and the terminals in tabs and split panes.
   protocol, markers, status) and a menu with its actions; the same menu is
   the tab's context menu. While an SSH session forwards ports, its header
   shows **Forwarding n**; clicking it lists every open forward of every
-  session, each with **Stop** (see [Port forwards](sessions.md#port-forwards)). An empty pane offers the palette and quick
+  session, each with **Stop** (see [Port forwards](sessions.md#port-forwards)). With back up on login, the header says **Back up?** while the backup asks its first question (a bar under the terminal names the lines it would send), **Backing up** while it runs out of sight, then **Backed up** or **Not backed up** (see [Back up on login](config-backups.md#back-up-on-login)). An empty pane offers the palette and quick
   connect (SSH, serial or a local shell on your own computer; so the **+**
   button of a pane reaches a local shell too). In a narrow pane at the window's top-right, the pane's
   buttons (new connection, multi-send, split right and down, close pane)
@@ -87,7 +87,12 @@ it, and the terminals in tabs and split panes.
   and remember) trusts the key", and the summary counts such hosts. It
   is advice: the keys are looked up again when the job runs. A key that
   has changed is not seen here (that needs a connection): the run
-  refuses it.
+  refuses it. Each host's details name its platform, with "(changed by
+  the workspace)" or "(the workspace's)" when the definition is not the
+  built-in one; a definition from the workspace not approved on this
+  computer is shown above the list, every command and pattern of it, with
+  **Approve on this computer**, and its hosts warn that the job will
+  refuse them until then.
 - **Save as job** (job tab pre-flight, run tab) keeps the snippet's
   variable answers in `_jobs.yaml`, which the team shares, except for
   variables whose names look like secrets (password, secret, key, token,

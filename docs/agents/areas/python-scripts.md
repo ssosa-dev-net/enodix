@@ -377,6 +377,6 @@ cancel|close]`, `[data-enrich-report=filled|unchanged|skipped|failed]
   Netmiko drivers either way; pre-flight (`job.rs`, Enrich) now records the
   device's own key place for a direct host ("Fill in from devices will
   refuse this host"). The Nornir plugin applies them to direct SSH hosts
-  too, sets `enodix.host_key_checked`, and warns naming the unchecked ones
-  (it does not refuse them: a decision left open). The cli tests give
+  too, sets `enodix.host_key_checked`, and since #92 gives an unchecked SSH host
+  no login (see `python-bridge.md`). The cli tests give
   `ENODIX_DATA_DIR` an empty folder (`run`, `run_with_data`).

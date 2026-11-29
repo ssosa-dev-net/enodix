@@ -8,7 +8,7 @@
 // succeeds. It builds `enodix-cli` and the `test_ssh_server` example
 // (debug), builds the wheel (scripts/build-wheel.mjs), installs it into a
 // virtual environment in `target/python-test/venv-<version>` together with Nornir and
-// nornir_netmiko and ncclient (from the package index the first time, so that needs the
+// nornir_netmiko, ncclient and scrapli (from the package index the first time, so that needs the
 // network), and runs the tests with that environment's Python.
 
 import { spawnSync } from "node:child_process";
@@ -27,6 +27,7 @@ const LIBRARIES = [
   "nornir>=3.3,<4",
   "nornir-netmiko>=1,<2",
   "ncclient>=0.6,<1",
+  "scrapli>=2023,<2026.2.21",
 ];
 
 function fail(message) {
@@ -97,7 +98,7 @@ if (!existsSync(venvPython)) run(python, ["-m", "venv", VENV]);
 const pip = [venvPython, "-m", "pip", "--disable-pip-version-check"];
 const imports = spawnSync(venvPython, [
   "-c",
-  "import nornir, nornir_netmiko, ncclient",
+  "import nornir, nornir_netmiko, ncclient, scrapli",
 ]);
 if (imports.status !== 0)
   run(pip[0], [...pip.slice(1), "install", "--quiet", ...LIBRARIES]);

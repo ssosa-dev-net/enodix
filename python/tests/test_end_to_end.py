@@ -14,6 +14,7 @@ from support import DEVICE_HOSTNAME, BridgeTest
 
 class NornirTask(BridgeTest):
     def test_a_task_logs_in_with_each_profile_s_credentials(self) -> None:
+        self.trust_device()
         nr = InitNornir(
             runner={"plugin": "threaded", "options": {"num_workers": 2}},
             inventory={

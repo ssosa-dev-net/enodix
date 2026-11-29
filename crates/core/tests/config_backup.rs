@@ -97,7 +97,12 @@ fn options(configs: &ConfigStore) -> JobOptions {
 /// Runs `plan` to the end, keeping configurations in `configs`; the
 /// report, after checking that every `Backup` event matches it.
 async fn back_up(plan: JobPlan, configs: &ConfigStore) -> JobReport {
-    let mut job = job::start(&support::manager(), plan, options(configs)).unwrap();
+    // The tests' own definitions, approved as in pre-flight (#89).
+    let options = JobOptions {
+        approvals: support::jobs::approving(&plan),
+        ..options(configs)
+    };
+    let mut job = job::start(&support::manager(), plan, options).unwrap();
     let mut outcomes = Vec::new();
     let report = tokio::time::timeout(WAIT * 3, async {
         loop {

@@ -211,6 +211,7 @@ readable by anyone who can read your files:
 | Config backups and their history          | `<local folder>\configs`                              | No                                      |
 | The workspace (hosts, folders, snippets, web links, jobs) | the folder you chose                  | No                                      |
 | Trusted host keys                         | `<data folder>\known_hosts`                           | No (public keys)                        |
+| The lock that saves of trusted keys take  | `<data folder>\known_hosts.lock`                      | No (it holds nothing)                   |
 | Preferences, the list of workspaces       | `<data folder>\preferences.yaml`, `state.yaml`        | No                                      |
 | The Python environment and its choice     | `<local folder>\python`, `<data folder>\python.yaml`  | No                                      |
 | Files you download from devices           | where you save them                                   | No                                      |
@@ -279,8 +280,14 @@ the app trusts when the Python package sets them up: through a tunnel, and
 for a host reached directly too (Netmiko, scrapli, NAPALM's
 Netmiko-based drivers). **Fill in from devices** sends no login to a host
 whose key the app has not trusted yet. The Nornir plugin still connects to
-such a host with its library's own check (Netmiko's accepts any key) and
-names it in a warning; connect to each host once in the app, and trust and
+such a host only when you ask for it by name (`allow_unchecked_host_keys`):
+by default it gets no username, password, key or enable secret, and a
+warning names it. Even a host with a trusted key gives its login only to
+the plugins that check the key against the app's: Netmiko, scrapli and
+NAPALM's `ios` and `nxos_ssh` drivers. `nornir_paramiko` (which accepts any
+new key), NAPALM's `junos`, `iosxr_netconf`, `eos` and `nxos`, and
+`nornir_netconf` (your own `~/.ssh/known_hosts`) get none unless you name
+them for that host, with a warning each time it loads. Connect to each host once in the app, and trust and
 remember its key, before a script logs in to it.
 
 ## Every connection the app can make
@@ -586,16 +593,39 @@ check imports nothing before it has taken that folder off Python's path.
   only asks: a session to such a host asks you before the login whether to
   forward your SSH agent, and nothing is forwarded unless you say so on
   this computer (an "always" is kept in the app's data folder, never in the
-  workspace, and covers that workspace, host, address and port only). Its scripts are code that runs as you, and its
-  platform definitions say what is sent at login (paging off, privileged
-  mode, the show command of back up on login; each must be one line, and a
-  definition whose command holds a line break is refused). Its hosts'
-  addresses decide where your logins go. Its serial ports are only ever
-  port names (`COM3`, `\\.\COM3`, or a terminal device under `/dev/tty*`,
-  `/dev/cu*`, `/dev/pts/` or `/dev/serial/`): a network path or any other
-  file is refused, as Windows would otherwise sign in to the server a
-  network path names. Read a workspace you did not
-  write before you use it, as you would a script.
+  workspace, and covers that workspace, host, address and port only). Its scripts are code that runs as you. Its
+  platform definitions say what a job and a backup on login send (paging
+  off, privileged mode, the show command) and when your enable secret is
+  typed (the privilege password pattern); each command must be one line,
+  and a definition whose command holds a line break is refused. A
+  definition the workspace adds or changes is used for neither until you
+  have read and approved it on this computer: a job's pre-flight shows it
+  and the job does not start until you approve it, and a backup on login
+  asks first; so does a file job that would put the file in the
+  definition's file folder. Its **Back up on login** setting only asks too:
+  the first backup of a host on this computer names the lines it would send
+  and sends nothing until you say so, and asks again if the host's address,
+  port or credential profile changes. What it does not gate, because you
+  see it happen: a snippet with steps waits on the definition's prompt
+  pattern in the session you are watching, after its preview, and the
+  Files tab starts in the definition's file folder (SFTP lists it; over SCP
+  it is the path the form offers you). These approvals are kept in the
+  app's data folder (`approvals.json`), never in the workspace; a
+  definition's covers it exactly as you read it, by a digest of every
+  command, pattern and name, so a changed definition asks again. A
+  command or file folder holding a character that shows as nothing or
+  turns the text around is refused, and what is shown for approval
+  writes such characters out. The app has no list of approvals yet: to
+  take them back, delete `approvals.json` or an entry in it. What a
+  workspace can still cause: the snippets you choose to run send what
+  they say, and a built-in definition's commands are sent to a host whose
+  backup on login you approved. Its hosts' addresses decide where your
+  logins go. Its serial ports are only ever port names (`COM3`,
+  `\\.\COM3`, or a terminal device under `/dev/tty*`, `/dev/cu*`,
+  `/dev/pts/` or `/dev/serial/`): a network path or any other file is
+  refused, as Windows would otherwise sign in to the server a network path
+  names. Read a workspace you did not write before you use it, as you
+  would a script.
 - **Files from a device.** A file is downloaded under the name the device
   gives it, so a name that could leave the folder you chose (`..\`, a
   drive, `\\server`) or that Windows cannot hold is refused: rename it on
@@ -610,7 +640,11 @@ check imports nothing before it has taken that folder off Python's path.
   signs for the hosts its patterns name: anyone holding its private key can
   stand in for those hosts. A `@revoked` line refuses its key (a host key,
   a certificate's key or an authority) for the hosts it names, and the keys
-  the app gives to scripts leave it out too.
+  the app gives to scripts leave it out too. Entries copied from
+  `~/.ssh/known_hosts` count whether their names are plain or hashed
+  (`|1|…`, as `HashKnownHosts yes` writes them). When a device has keys of
+  several types, the app asks for the type it already trusts first, as
+  OpenSSH does, so a key type added in an upgrade is not shown as a change.
 - **TLS through a tunnel.** The app checks no TLS certificate of a device;
   a script that calls an HTTPS API through a tunnel must check it itself.
 - **A forgotten master password.** There is no recovery.

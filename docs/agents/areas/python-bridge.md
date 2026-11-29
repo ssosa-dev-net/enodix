@@ -31,9 +31,10 @@ filter=|hosts=)`, `credentials(ws, id)`, `secret(ws, name)` → value;
   `host_key_options` are in `tunnels.md`.
   `enodix.nornir.EnodixInventory` (entry point `nornir.plugins.inventory`
   `EnodixInventory`; options `workspace`, `folder|filter|hosts`,
-  `credentials` (default true), `tunnels`, `tunnel_ports` (#93)),
+  `credentials` (default true), `tunnels`, `tunnel_ports` (#93),
+  `allow_unchecked_host_keys` (#92: see below)),
   `build_inventory(export, logins, tunnelled, tunnel_failure,
-tunnel_ports)`: host
+tunnel_ports, allow_unchecked_host_keys)`: host
   name = host id, hostname = address, port/platform resolved (platform as
   written); groups = folder paths with the parent folder as parent group,
   group data `tags` (own) + `description`; host data = custom fields, then
@@ -46,7 +47,41 @@ jump_chain_error, behind_jump_host, withheld, custom`); `tags`/`enodix`
   connection options `netmiko` (`use_keys, key_file, passphrase`),
   `scrapli` (`auth_private_key[_passphrase]`), `napalm` (`optional_args`
   same as netmiko); agent → `use_keys, allow_agent`; enable secret →
-  `secret` / `auth_secondary`. Secrets never go into host data. Hosts
+  `secret` / `auth_secondary`. Secrets never go into host data. **Login only where the key is checked (#92):**
+  an SSH login goes into the connection options (`username`, `password`,
+  extras) of `netmiko`, `scrapli` and, on `NAPALM_CHECKED_DRIVERS` (`ios`,
+  `nxos_ssh`: Netmiko-based, `netmiko_args` passes `optional_args` on),
+  `napalm`, always with `host_key_options`, and only for a host whose key is
+  checked (`enodix.host_key_checked`: a tunnel, or `direct_host_keys`).
+  `Host.username`/`password` are `None` for SSH hosts (nornir_paramiko,
+  which hard-codes `AutoAddPolicy`, NAPALM junos (PyEZ `hostkey_verify=False`),
+  `iosxr_netconf` and nornir_netconf, which uses `~/.ssh/known_hosts`, would
+  all read them). No checked key (no trusted key, only a `@cert-authority`
+  line, behind jump hosts and not tunnelled, a cli older than 0.7.0 with no
+  `host_keys`) = no login at all and `enodix.login_withheld` (reason from
+  `_withheld_reason`), one warning. `enodix.login_plugins` /
+  `unchecked_plugins`. Telnet/serial keep the login on the host as before.
+  Option `allow_unchecked_host_keys` (`_allowed`: `False`; `True` or host
+  ids = the sentinel `@checkable`, expanded per host to netmiko, scrapli and
+  napalm on a Netmiko driver; a mapping of host id or `*` to plugin names,
+  e.g. `paramiko`, `netconf`; a str, a number, or a str of plugin names raise
+  ValueError so a typo cannot turn it off; an id not in the inventory is
+  warned about) puts the login (username and password; a key or agent login
+  only the username for plugins other than the three) into those plugins
+  without host-key options when they cannot check, and one warning, every
+  load, names each `host (plugins)` as a man in the middle risk, a host that
+  was not tunnelled too. `direct_host_keys` writes each name as given and in
+  lower case, bare (scrapli looks the bare address up) and `[name]:port` off
+  port 22 (paramiko). Tests: `test_host_keys.py`, `test_host_key_plugins.py`
+  (plugins and drivers, naming, mistyped ids, bad values, old cli, CA,
+  known-hosts lines read by paramiko and by scrapli, a scrapli session with
+  the right key off port 22 and refused with a wrong one: skipped when
+  scrapli is not installed, `npm run test:python` installs it); a Netmiko
+  task refused with the wrong key and accepted with the right one;
+  `BridgeTest.trust_device()`. Not verified: NAPALM `nxos_ssh` (read in
+  source), `junos`, `iosxr_netconf`, nornir_paramiko and nornir_netconf
+  against a server (their behaviour is from their source), IPv6 and hashed
+  entries end to end, scrapli 2026.x (the rewrite uses other option names). Hosts
   behind jump hosts (`behind_jump_host` = jump hosts or a broken chain, or
   since #127 a telnet host with a jump host: `_tunnel._behind_any`) go
   through tunnels (#60, below); a telnet one gets `tunnel_error` =
