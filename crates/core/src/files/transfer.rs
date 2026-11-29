@@ -42,8 +42,9 @@ use sha2::Digest;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
 
+use super::scp::checked;
 use super::sftp::file_error;
-use super::{FileConnection, FileError, Files, Lost, Protocol, Scp, ScpError, Sftp};
+use super::{FileConnection, FileError, Files, Lost, NoSftp, Protocol, Scp, ScpError, Sftp};
 
 /// How much of a file is read (or written) at a time, locally.
 const BUFFER_SIZE: usize = 256 * 1024;
@@ -295,9 +296,19 @@ impl From<String> for ConnectFailure {
 pub trait Connect: Send + Sync + 'static {
     /// A new logged-in connection, or why there is none.
     fn connect(&self) -> Connecting<'_>;
+
+    /// Why the host's files are reached over SCP, when SFTP was tried
+    /// first: a path SCP refuses says so, since SFTP would take it.
+    fn no_sftp(&self) -> Option<NoSftp> {
+        None
+    }
 }
 
 impl Connect for Scp {
+    fn no_sftp(&self) -> Option<NoSftp> {
+        Some(Scp::no_sftp(self))
+    }
+
     fn connect(&self) -> Connecting<'_> {
         Box::pin(async move {
             self.connect_unattended()
@@ -1100,6 +1111,10 @@ async fn scp_upload(
         error,
         partial: Partial::Nothing,
     };
+    // Before the file is opened or a connection made (#91).
+    if let Err(refused) = checked(remote, connect.no_sftp()) {
+        return failed(TransferError::Scp(refused));
+    }
     let file = match tokio::fs::File::open(local).await {
         Ok(file) => file,
         Err(error) => return failed(local_error("open", local, error)),
@@ -1153,6 +1168,13 @@ async fn scp_download(
     progress: &Progress<'_>,
     cancel: watch::Receiver<bool>,
 ) -> Outcome {
+    // Before a connection is made (#91).
+    if let Err(refused) = checked(remote, connect.no_sftp()) {
+        return Outcome::Failed {
+            error: TransferError::Scp(refused),
+            partial: Partial::Nothing,
+        };
+    }
     let connection = match scp_connection(connect, progress, cancel.clone()).await {
         None => {
             return Outcome::Cancelled {

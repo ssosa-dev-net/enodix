@@ -2024,7 +2024,18 @@ async function captureFailure(folder) {
           text: shorten(element),
         }));
         const middle = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+        const tabs = [...document.querySelectorAll("[role=tab]")].map((tab) => ({
+          id: tab.dataset.tab,
+          name: tab.querySelector("[data-tab-name]")?.textContent?.trim() ?? shorten(tab),
+          state: tab.dataset.tabState ?? null,
+          selected: tab.getAttribute("aria-selected"),
+        }));
+        const statuses = [...document.querySelectorAll("[role=status], [role=alert]")].map(
+          (element) => ({ role: element.getAttribute("role"), text: shorten(element) }),
+        );
         return {
+          tabs,
+          statuses,
           label,
           title: document.title,
           size: [innerWidth, innerHeight],
@@ -5990,6 +6001,12 @@ async function snippets({
   await fillForm({ "snippet-name": "Smoke renamed" }, "[data-snippet-form]");
   await until("the renamed snippet in the workspace", () =>
     fileText().startsWith("Smoke renamed:\n  group: Smoke\n"),
+  );
+  // The panel lists the new name once the workspace's reload reached it,
+  // which is after the file was written (main failed here once: "is not
+  // on screen").
+  await until("the renamed snippet in the panel", () =>
+    exists('[data-snippet-delete="Smoke renamed"]'),
   );
   await clickOn('[data-snippet-delete="Smoke renamed"]');
   await until("the delete confirmation", () =>
@@ -16592,6 +16609,55 @@ async function multiSend({
     "a disconnected member was marked and skipped, and received again after reconnecting",
   );
 
+  // A member that reconnects while a line is being typed waits for the next
+  // line, and its header says so (#118): it never gets the tail of a
+  // command (`ip route` for `no ip route`).
+  await show(a);
+  await sessionAction(evaluate, "disconnect", slot(a));
+  await until(
+    "the member disconnected before the line",
+    async () => (await tabOf(a)).member === "not-receiving",
+  );
+  await show(b);
+  await type("multisend4");
+  await show(a);
+  await type("\r");
+  await until(
+    "the member reconnected in the middle of the line",
+    async () => (await tabOf(a)).member === "receiving",
+  );
+  await show(b);
+  await type("Z");
+  await show(a);
+  await until("the waiting-for-the-next-line note", () =>
+    exists(`${slot(a)} [data-waiting-for-line]`),
+  );
+  await screenshot("multi-send-waiting-for-line");
+  await show(b);
+  await type("\r");
+  await until("the line run in the member that began it", () =>
+    ran(b, "multisend4Z"),
+  );
+  await show(a);
+  await sleep(500);
+  if (await ran(a, "multisend4Z")) fail("the member got the tail of a line");
+  await until(
+    "the note gone once the line is over",
+    async () => !(await exists(`${slot(a)} [data-waiting-for-line]`)),
+  );
+  await until("the reconnected member's prompt", async () =>
+    /test-ssh\$ *$/.test((await screenOfTab(a)).trimEnd()),
+  );
+  await type("multisend5\r");
+  await until("the next line in the member that waited", () =>
+    ran(a, "multisend5"),
+  );
+  await show(b);
+  await until("the next line in the other member", () => ran(b, "multisend5"));
+  step(
+    "a member that reconnected mid-line said it waited for the next line, got none of the tail, and received the next line",
+  );
+
   // A production session asks before it joins, with Cancel focused; so
   // does adding its pane, naming it.
   const prodFile = join(workspace, "ms-prod.yaml");
@@ -17398,6 +17464,15 @@ async function sessionWindows({ evaluate, devtools, screenshot, step }) {
   await show(back.id);
   if (!(await ranAnywhere(evaluate, slot(back.id), "winmoved")))
     fail("Dock back lost the scrollback");
+  // The shortcut below moves the session only when the pane says it may
+  // (`moveRefusal`: not while it is connecting, a question is open, ...);
+  // a refused one gives no sign, which is how "the window session-2" once
+  // never came (#205, no picture). So wait for the state the app asks for.
+  await until(
+    "the docked session connected",
+    async () =>
+      (await tabs()).find((tab) => tab.id === back.id)?.state === "connected",
+  );
   step("Dock back returned it to a tab here, with its scrollback");
 
   // By the shortcut, while a listing arrives: unbroken in the window.

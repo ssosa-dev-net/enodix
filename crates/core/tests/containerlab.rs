@@ -641,8 +641,17 @@ async fn the_files_check_falls_back_to_scp_on_a_device_without_sftp() {
     for said in ["no SFTP", "SCP", "flash:", "fetched"] {
         assert!(note.contains(said), "{note}");
     }
-    // SCP cannot delete: the one small file stays, under a fixed name.
-    assert_eq!(names_in(files.path()), [lab::files::NAME]);
+    // The test server reads the command as a shell does: the quoted name
+    // with a space goes and comes back.
+    assert!(
+        note.contains("enodix lab check.bin (sent quoted) went and came back"),
+        "{note}"
+    );
+    // SCP cannot delete: the small files stay, under fixed names.
+    assert_eq!(
+        names_in(files.path()),
+        [lab::files::SPACED, lab::files::NAME]
+    );
     let kept = std::fs::metadata(files.path().join(lab::files::NAME)).unwrap();
     assert_eq!(kept.len(), lab::files::SIZE as u64);
 }

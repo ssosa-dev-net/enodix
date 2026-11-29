@@ -56,6 +56,9 @@ const OUTPUT_FORMAT: u32 = 1;
 #[cfg(windows)]
 const BUSY_WAIT: Duration = Duration::from_secs(5);
 
+/// The agent's socket in the data folder, outside Windows.
+pub const AGENT_SOCKET: &str = "agent.sock";
+
 /// Where the agent of one data folder listens: a named pipe on Windows
 /// (named after the folder, so another data folder, as the smoke and the
 /// tests use, has its own), a Unix socket in the folder elsewhere.
@@ -88,7 +91,7 @@ impl AgentEndpoint {
     #[cfg(not(windows))]
     fn at_folder(folder: &Path) -> Self {
         Self {
-            path: folder.join("agent.sock"),
+            path: folder.join(AGENT_SOCKET),
         }
     }
 

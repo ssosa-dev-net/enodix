@@ -16,9 +16,19 @@
 //! - a fetch's header is not compared with the path asked for: IOS names
 //!   the file without its folder (`ten.bin` for `bootflash:ten.bin`).
 //!
-//! Paths are the device's own (`flash:name`, `/var/tmp/name`) and passed on
-//! as given.
+//! Paths are the device's own (`flash:name`, `/var/tmp/name`). They go on a
+//! command line, which the far end may hand to a shell (Linux, FRR, a
+//! bastion, the shells of EOS and Junos, a Windows server's `cmd.exe` or
+//! PowerShell) or to its own parser (IOS), and the app cannot tell which
+//! (#91). [`scp_path`] decides how a path goes: bare when every character
+//! is one of `A-Z a-z 0-9 . _ : / -`, so that it means the same to a shell
+//! and to a device; in single quotes when it also holds characters of
+//! [`SCP_QUOTED`], each shown literal inside them to every shell; refused
+//! otherwise, naming the character. The check comes before any connection
+//! for SCP is made, and wherever the path came from: typed, a platform's
+//! file folder, a job's filled destination, a local file's name.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::time::Duration;
 
@@ -92,6 +102,147 @@ pub enum ScpError {
     /// The connection carries a channel already.
     #[error("the connection already carries a channel; close it first")]
     Busy,
+    /// The path cannot go on SCP's command line ([`scp_path`]); nothing
+    /// was sent and no connection made for it.
+    #[error("{0}")]
+    Path(RefusedPath),
+}
+
+/// The longest path SCP takes, in bytes (a POSIX `PATH_MAX`).
+pub const SCP_PATH_MAX: usize = 4096;
+
+/// The characters a path may hold over SCP beyond the bare ones, and only
+/// inside single quotes. Each is literal inside single quotes to POSIX `sh`
+/// (dash, bash, ksh, zsh), fish, PowerShell and csh, and none is an
+/// operator, expansion or escape to `cmd.exe`, which does not read single
+/// quotes at all: there a second command needs `& | < > ^ % "` or a line
+/// break, all refused. Not among them: `'` (it would end the quotes; `'\''`
+/// works for `sh` and lets PowerShell out), `\` (an escape inside single
+/// quotes to fish), `!` (history inside single quotes to csh and tcsh, and
+/// to an interactive bash or zsh), `" & | < > ^ %` (`cmd.exe`).
+pub const SCP_QUOTED: &str = " #$()*+,;=?@[]`{}~";
+
+/// Why a path cannot go on SCP's command line ([`scp_path`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UnsafePath {
+    #[error("SCP needs a path")]
+    Empty,
+    /// It starts with `-`, which `scp` on the device would read as one of
+    /// its options, quoted or not.
+    #[error(
+        "SCP cannot take a path that starts with \"-\": scp would read it as an option (write ./ in front of it)"
+    )]
+    Option,
+    #[error("SCP cannot take a path of {bytes} bytes: at most {SCP_PATH_MAX}")]
+    TooLong { bytes: usize },
+    /// The `position`th character (from 1) is `character`, which is neither
+    /// bare nor in [`SCP_QUOTED`].
+    #[error(
+        "SCP cannot take this path: character {position} is {}, and over SCP a path holds only letters and digits (A-Z, a-z, 0-9), spaces and {SCP_SHOWN}, since a shell on the device could read anything else as part of a command",
+        described(*.character)
+    )]
+    Character { character: char, position: usize },
+}
+
+/// The characters a path may hold besides letters, digits and spaces, as
+/// the refusal lists them.
+const SCP_SHOWN: &str = ". _ : / - # $ ( ) * + , ; = ? @ [ ] ` { } ~";
+
+/// A refused path, and why SFTP, which takes any name, was not used when
+/// the refusal comes after a fall back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedPath {
+    pub why: UnsafePath,
+    /// Why the device's files are reached over SCP; `None` when the caller
+    /// asked for SCP itself.
+    pub no_sftp: Option<NoSftp>,
+}
+
+impl std::fmt::Display for RefusedPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.why)?;
+        match self.no_sftp {
+            Some(no_sftp) => write!(
+                f,
+                ". SFTP would take this name, but the device does not offer SFTP: {no_sftp}"
+            ),
+            None => Ok(()),
+        }
+    }
+}
+
+/// `character` as the refusal names it: what it is, and its code point.
+fn described(character: char) -> String {
+    let what = match character {
+        '\n' => "a line break".to_owned(),
+        '\r' => "a carriage return".to_owned(),
+        '\0' => "a NUL byte".to_owned(),
+        '\t' => "a tab".to_owned(),
+        c if c.is_control() => "a control character".to_owned(),
+        c if c.is_ascii() => format!("\"{c}\""),
+        c if c.is_alphanumeric() => format!("the letter \"{c}\", which is not ASCII"),
+        _ => "a character that is not ASCII".to_owned(),
+    };
+    format!("{what} (U+{:04X})", character as u32)
+}
+
+/// Characters a path is sent with as it is: they mean the same to a POSIX
+/// shell, `cmd.exe`, PowerShell and a device's own parser.
+fn bare(character: char) -> bool {
+    character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | ':' | '/' | '-')
+}
+
+/// How `path` goes on SCP's command line: as it is when every character is
+/// one of `A-Z a-z 0-9 . _ : / -` (`flash:image.bin`, `bootflash:/x`,
+/// `/var/tmp/x`); in single quotes when it also holds characters of
+/// [`SCP_QUOTED`] (a space, `;`, `$`...), which every shell then reads as
+/// part of the one word, and a device that does not read quotes refuses
+/// in its own words. Refused, never changed: an empty path, one over
+/// [`SCP_PATH_MAX`] bytes, one starting with `-`, and one holding any other
+/// character ([`UnsafePath::Character`], the first one): a control
+/// character, `' \ ! " & | < > ^ %`, and any character outside ASCII (an
+/// invisible one, a typographic quote, a full-width form Windows may map to
+/// an ASCII quote, a letter with an accent).
+///
+/// SFTP takes paths as data, not as a command line: none of this applies
+/// to it.
+pub fn scp_path(path: &str) -> Result<Cow<'_, str>, UnsafePath> {
+    if path.is_empty() {
+        return Err(UnsafePath::Empty);
+    }
+    if path.len() > SCP_PATH_MAX {
+        return Err(UnsafePath::TooLong { bytes: path.len() });
+    }
+    let refused = path
+        .chars()
+        .enumerate()
+        .find(|&(_, c)| !bare(c) && !SCP_QUOTED.contains(c));
+    if let Some((index, character)) = refused {
+        return Err(UnsafePath::Character {
+            character,
+            position: index + 1,
+        });
+    }
+    if path.starts_with('-') {
+        return Err(UnsafePath::Option);
+    }
+    if path.chars().all(bare) {
+        return Ok(Cow::Borrowed(path));
+    }
+    Ok(Cow::Owned(format!("'{path}'")))
+}
+
+/// `path` as SCP sends it, or its refusal, saying why SFTP was not used
+/// (`no_sftp`) when there is a reason.
+pub(crate) fn checked(path: &str, no_sftp: Option<NoSftp>) -> Result<Cow<'_, str>, ScpError> {
+    scp_path(path).map_err(|why| ScpError::Path(RefusedPath { why, no_sftp }))
+}
+
+/// The command line that sends (`scp -t`) or fetches (`scp -f`) `path`.
+fn scp_command(sending: bool, path: &str) -> Result<String, ScpError> {
+    let flag = if sending { "-t" } else { "-f" };
+    let path = checked(path, None)?;
+    Ok(format!("scp {flag} {path}"))
 }
 
 impl ScpError {
@@ -291,8 +442,9 @@ impl FileConnection {
         mut source: impl AsyncRead + Unpin,
         cancelled: impl Future<Output = ()>,
     ) -> Result<(), ScpError> {
+        let command = scp_command(true, path)?;
         let _channel = self.channel_permit().ok_or(ScpError::Busy)?;
-        let (mut answers, write) = self.scp_channel(&format!("scp -t {path}")).await?;
+        let (mut answers, write) = self.scp_channel(&command).await?;
         let timeout = answers.timeout;
         let write = &write;
         let send = |bytes: Vec<u8>| put(write, timeout, bytes);
@@ -358,8 +510,9 @@ impl FileConnection {
         mut destination: impl AsyncWrite + Unpin,
         announced: impl FnOnce(u64),
     ) -> Result<u64, ScpError> {
+        let command = scp_command(false, path)?;
         let _channel = self.channel_permit().ok_or(ScpError::Busy)?;
-        let (mut answers, write) = self.scp_channel(&format!("scp -f {path}")).await?;
+        let (mut answers, write) = self.scp_channel(&command).await?;
         let timeout = answers.timeout;
         let send = |bytes: Vec<u8>| put(&write, timeout, bytes);
         if send(vec![0]).await.is_err() {
@@ -523,7 +676,8 @@ impl Scp {
     }
 
     /// [`FileConnection::scp_send`] on a connection of its own, opened
-    /// unattended and closed afterwards.
+    /// unattended and closed afterwards. A path [`scp_path`] refuses is
+    /// refused before connecting.
     pub async fn send(
         &self,
         path: &str,
@@ -531,6 +685,7 @@ impl Scp {
         source: impl AsyncRead + Unpin,
         cancelled: impl Future<Output = ()>,
     ) -> Result<(), ScpError> {
+        checked(path, Some(self.no_sftp))?;
         let connection = self.connect_unattended().await.map_err(ScpError::Connect)?;
         let sent = connection.scp_send(path, size, source, cancelled).await;
         connection.close().await;
@@ -538,12 +693,14 @@ impl Scp {
     }
 
     /// [`FileConnection::scp_fetch`] on a connection of its own, opened
-    /// unattended and closed afterwards.
+    /// unattended and closed afterwards. A path [`scp_path`] refuses is
+    /// refused before connecting.
     pub async fn fetch(
         &self,
         path: &str,
         destination: impl AsyncWrite + Unpin,
     ) -> Result<u64, ScpError> {
+        checked(path, Some(self.no_sftp))?;
         let connection = self.connect_unattended().await.map_err(ScpError::Connect)?;
         let fetched = connection.scp_fetch(path, destination).await;
         connection.close().await;

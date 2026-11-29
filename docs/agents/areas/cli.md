@@ -65,7 +65,10 @@ secret <ws> <name>` prints `NamedSecret`, both pretty JSON, exit 1 with
   `QUESTION_TIMEOUT`, and the cli tests answer yes through an
   `on_question` of their own, `approving`). Source: the running app's agent (endpoint of the
   data folder: `ENODIX_DATA_DIR`, else `%APPDATA%` / XDG data / macOS
-  Application Support + the identifier; since #128 the settings folder,
+  Application Support + the identifier, or the former identifier while
+  `data_folders::name_in_use` says the data is still under it (#185: the
+  binary never moves it; the keychain prefix follows); since #128 the
+  settings folder,
   which keeps the vault, the agent's endpoint and the known hosts on
   Windows too: the binary reads nothing of what moved to
   `%LOCALAPPDATA%`, so it works the same on a folder an older version
@@ -119,7 +122,10 @@ secret <ws> <name>` prints `NamedSecret`, both pretty JSON, exit 1 with
   profile(s) and <m> named secret(s) from the keychain, of every
   workspace; nothing was removed: run it with --yes to remove them"
   (`KeychainStore::count_all`); with it `KeychainStore::remove_all` under
-  the identifier (or `ENODIX_KEYCHAIN_PREFIX`) and prints `removed <n>
+  the identifier and each former one, `data_folders::FORMER_IDENTIFIERS`
+  (#185; or `ENODIX_KEYCHAIN_PREFIX` and, if set,
+  `ENODIX_FORMER_KEYCHAIN_PREFIXES`, separated by commas),
+  the counts summed, and prints `removed <n>
   credential profile(s) and <m> named secret(s) from the keychain`; off
   Windows "keeps nothing in a keychain on this system: nothing removed",
   exit 0, either way. Asks neither the running app nor the vault (the vault
