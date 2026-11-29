@@ -15696,11 +15696,15 @@ async function tabsAndPanes({
     );
   const evenWidth = await firstPaneWidth();
   if ((await dividerRatio()) !== 50) fail("the split did not start even");
-  for (let i = 0; i < 5; i += 1) await keyDivider("ArrowLeft");
-  await until("the divider moved left by keys", async () => {
-    return (
-      (await dividerRatio()) === 40 && (await firstPaneWidth()) < evenWidth - 20
-    );
+  // One key at a time, each answered by the core before the next.
+  for (let i = 1; i <= 5; i += 1) {
+    await keyDivider("ArrowLeft");
+    await until(`key ${i} moved the divider to ${50 - 2 * i}%`, async () => {
+      return (await dividerRatio()) === 50 - 2 * i;
+    });
+  }
+  await until("the first pane got narrower", async () => {
+    return (await firstPaneWidth()) < evenWidth - 20;
   });
   const afterKeys = await firstPaneWidth();
   await mouseClick(evaluate, divider, { double: true });

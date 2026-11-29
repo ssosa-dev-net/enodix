@@ -23,8 +23,8 @@
   // Keys pressed faster than the core answers add up from the last one sent.
   let sent: number | null = null;
   $effect(() => {
-    void ratio;
-    sent = null;
+    // Answers to earlier keys arrive on the way: only the last clears it.
+    if (sent === null || Math.abs(ratio - sent) < 1e-6) sent = null;
   });
 
   const clamp = (value: number) => Math.min(Math.max(value, MIN), 1 - MIN);
