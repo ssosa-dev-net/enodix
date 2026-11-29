@@ -21,7 +21,7 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 
 use super::filters::{Condition, SavedFilter, CUSTOM_PREFIX, TAG, TEXT};
-use super::{Folder, HostId, ADDRESS, NAME, PLATFORM};
+use super::{Folder, Host, HostId, ADDRESS, NAME, PLATFORM};
 use crate::names;
 
 /// What a search found: the best hits, up to the limit asked for, and how
@@ -217,6 +217,66 @@ fn glob(pattern: &str, text: &str) -> bool {
     pattern[p..].iter().all(|&c| c == '*')
 }
 
+/// The tags and platform `folder` passes down to its hosts and folders: its
+/// own over those it was given.
+fn passed_down<'a>(
+    folder: &'a Folder,
+    inherited: &[String],
+    inherited_platform: Option<&'a str>,
+) -> (Vec<String>, Option<&'a str>) {
+    let platform = folder.settings.platform.as_deref().or(inherited_platform);
+    let mut tags = inherited.to_vec();
+    for tag in &folder.tags {
+        if !tags.contains(tag) {
+            tags.push(tag.clone());
+        }
+    }
+    (tags, platform)
+}
+
+/// What the index keeps of `host`, with its folders' `tags` and `platform`.
+fn entry_of(
+    host: &Host,
+    tags: &[String],
+    platform: Option<&str>,
+    role_name: &impl Fn(&str) -> Option<String>,
+) -> Entry {
+    let mut entry = Entry {
+        id: host.id.clone(),
+        name: host.name.clone(),
+        address: host.address.clone(),
+        sort_key: host.name.to_lowercase(),
+        fields: Vec::new(),
+    };
+    entry.push(NAME, &host.name, NAME_WEIGHT);
+    entry.push(ADDRESS, &host.address, ADDRESS_WEIGHT);
+    for tag in host.tags.iter().chain(tags) {
+        entry.push(TAG, tag, TAG_WEIGHT);
+    }
+    // The role's name before its id, so that a word matching both shows
+    // the name.
+    if let Some(name) = host.role.as_deref().and_then(role_name) {
+        entry.push(super::ROLE, &name, FIELD_WEIGHT);
+    }
+    // The platform that applies: the host's own, else its folders'.
+    if let Some(platform) = host.settings.platform.as_deref().or(platform) {
+        entry.push(PLATFORM, platform, FIELD_WEIGHT);
+    }
+    for (key, value) in host.text_fields() {
+        if let Some(value) = value {
+            entry.push(key, value, FIELD_WEIGHT);
+        }
+    }
+    for field in &host.custom {
+        entry.push(
+            format!("{CUSTOM_PREFIX}{}", field.key),
+            &field.value,
+            FIELD_WEIGHT,
+        );
+    }
+    entry
+}
+
 impl SearchIndex {
     /// Indexes every host of `tree`. `role_name` gives the name of a role
     /// by id, when the workspace defines it.
@@ -233,52 +293,53 @@ impl SearchIndex {
         inherited_platform: Option<&str>,
         role_name: &impl Fn(&str) -> Option<String>,
     ) {
-        let platform = folder.settings.platform.as_deref().or(inherited_platform);
-        let mut tags = inherited.to_vec();
-        for tag in &folder.tags {
-            if !tags.contains(tag) {
-                tags.push(tag.clone());
-            }
-        }
+        let (tags, platform) = passed_down(folder, inherited, inherited_platform);
         for host in &folder.hosts {
-            let mut entry = Entry {
-                id: host.id.clone(),
-                name: host.name.clone(),
-                address: host.address.clone(),
-                sort_key: host.name.to_lowercase(),
-                fields: Vec::new(),
-            };
-            entry.push(NAME, &host.name, NAME_WEIGHT);
-            entry.push(ADDRESS, &host.address, ADDRESS_WEIGHT);
-            for tag in host.tags.iter().chain(&tags) {
-                entry.push(TAG, tag, TAG_WEIGHT);
-            }
-            // The role's name before its id, so that a word matching both
-            // shows the name.
-            if let Some(name) = host.role.as_deref().and_then(role_name) {
-                entry.push(super::ROLE, &name, FIELD_WEIGHT);
-            }
-            // The platform that applies: the host's own, else its folders'.
-            if let Some(platform) = host.settings.platform.as_deref().or(platform) {
-                entry.push(PLATFORM, platform, FIELD_WEIGHT);
-            }
-            for (key, value) in host.text_fields() {
-                if let Some(value) = value {
-                    entry.push(key, value, FIELD_WEIGHT);
-                }
-            }
-            for field in &host.custom {
-                entry.push(
-                    format!("{CUSTOM_PREFIX}{}", field.key),
-                    &field.value,
-                    FIELD_WEIGHT,
-                );
-            }
-            self.entries.push(entry);
+            self.entries
+                .push(entry_of(host, &tags, platform, role_name));
         }
         for child in &folder.folders {
             self.add(child, &tags, platform, role_name);
         }
+    }
+
+    /// Indexes the host `id` of `tree` again, in its place: after its file
+    /// was written, when nothing else changed (its folders' tags and
+    /// platform are read from `tree` as [`Self::build`] reads them). Returns
+    /// false, changing nothing, if `tree` or the index has no such host.
+    pub(super) fn replace(
+        &mut self,
+        tree: &Folder,
+        id: &HostId,
+        role_name: impl Fn(&str) -> Option<String>,
+    ) -> bool {
+        let (folder_path, _) = id.split();
+        let mut folder = tree;
+        let (mut tags, mut platform) = passed_down(tree, &[], None);
+        if !folder_path.is_empty() {
+            let mut path = String::new();
+            for segment in folder_path.split('/') {
+                if !path.is_empty() {
+                    path.push('/');
+                }
+                path.push_str(segment);
+                let Some(child) = folder.folders.iter().find(|child| child.path == path) else {
+                    return false;
+                };
+                folder = child;
+                let (next_tags, next_platform) = passed_down(folder, &tags, platform);
+                tags = next_tags;
+                platform = next_platform;
+            }
+        }
+        let Some(host) = folder.hosts.iter().find(|host| host.id == *id) else {
+            return false;
+        };
+        let Some(slot) = self.entries.iter_mut().find(|entry| entry.id == *id) else {
+            return false;
+        };
+        *slot = entry_of(host, &tags, platform, &role_name);
+        true
     }
 
     /// The hosts matching every word of `query`, best first, at most

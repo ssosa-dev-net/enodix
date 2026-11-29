@@ -5,7 +5,7 @@
 // says, and the terminal's input is not lost while the session opens.
 
 import { flushSync, mount, unmount } from "svelte";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import TerminalSession from "./TerminalSession.svelte";
 import { preferences } from "./preferences.svelte";
 import type { PasteSafety } from "./workspace";
@@ -42,11 +42,15 @@ const PRODUCTION: PasteSafety = {
 
 let shell: FakeShell;
 let component: ReturnType<typeof mount> | null = null;
+/** How many pastes the fake core planned: each gets its own token. */
+let planned = 0;
 /** What the clipboard holds, as the webview reads it. */
 let clipboard: string;
 
 beforeEach(() => {
   shell = fakeShell();
+  // The core takes the yes for a plan it still has (#116).
+  shell.answer("paste_approve", () => true);
   // The core's plan, from `src/test/paste-plans.json`: the Rust test
   // `paste_plan_fixtures` fails when that file is not what the core plans,
   // so this fake cannot drift from the rule. A text it does not have is an
@@ -64,7 +68,12 @@ beforeEach(() => {
       throw new Error(
         `no planned paste for ${JSON.stringify(text)} on ${safety.environment}: add it to paste_plan_fixtures.rs`,
       );
-    return { ...found.plan, lineDelayMs: safety.lineDelayMs };
+    planned += 1;
+    return {
+      ...found.plan,
+      lineDelayMs: safety.lineDelayMs,
+      token: `token-${planned}`,
+    };
   });
   clipboard = "";
   Object.defineProperty(navigator, "clipboard", {
@@ -86,6 +95,8 @@ afterEach(() => {
 interface Terminal {
   sendText(text: string): boolean;
   sessionId(): number | null;
+  moveRefusal(): string | null;
+  handOver(): Promise<{ id: number; snapshot: string } | null>;
 }
 
 /**
@@ -326,7 +337,7 @@ describe("every paste goes through the paste path", () => {
       start(tab);
       await settle();
       expect(shell.called("paste_plan").map((call) => call.args)).toEqual([
-        { text: TWO_LINES, safety: SAFE },
+        { id: ID, text: TWO_LINES, safety: SAFE },
       ]);
       expect(question()).not.toBeNull();
       expect(pasted()).toEqual([]);
@@ -341,6 +352,17 @@ describe("every paste goes through the paste path", () => {
       const ids = shell.called("session_input").map((call) => call.args.paste);
       expect(new Set(ids).size).toBe(1);
       expect(ids[0]).not.toBeNull();
+      // Every line with the plan's token, approved by the yes (#116).
+      const token = shell.called("session_input")[0].args.token;
+      expect(token).toMatch(/^token-/);
+      expect(
+        shell
+          .called("session_input")
+          .every((call) => call.args.token === token),
+      ).toBe(true);
+      expect(shell.called("paste_approve").map((call) => call.args)).toEqual([
+        { token },
+      ]);
     });
   }
 
@@ -352,12 +374,15 @@ describe("every paste goes through the paste path", () => {
       start(tab);
       await settle();
       expect(shell.called("paste_plan").map((call) => call.args)).toEqual([
-        { text: RELOAD, safety: PRODUCTION },
+        { id: ID, text: RELOAD, safety: PRODUCTION },
       ]);
       expect(question()?.getAttribute("data-paste-confirm")).toBe("production");
       expect(pasted()).toEqual([]);
       await answerQuestion("cancel");
       expect(pasted()).toEqual([]);
+      // The core forgets the plan: its token is good for nothing (#116).
+      expect(shell.called("paste_forget")).toHaveLength(1);
+      expect(shell.called("paste_approve")).toEqual([]);
     });
 
     test(`${name}: control characters are shown as marks, and asked about`, async () => {
@@ -744,6 +769,131 @@ describe("the card shows what is sent", () => {
   });
 });
 
+describe("text the system enters into the terminal (#187)", () => {
+  /** As an input method, dictation or clipboard history delivers it. */
+  const enter = (data: string) =>
+    document.querySelector("textarea")?.dispatchEvent(
+      new InputEvent("input", {
+        bubbles: true,
+        cancelable: true,
+        data,
+        inputType: "insertText",
+      }),
+    );
+
+  test("several lines are a paste: planned, asked about, never sent as typed", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    enter("show version\nshow clock\n");
+    await settle();
+    expect(shell.called("paste_plan").map((call) => call.args)).toEqual([
+      { id: ID, text: "show version\nshow clock\n", safety: SAFE },
+    ]);
+    expect(question()).not.toBeNull();
+    expect(
+      shell
+        .called("session_input")
+        .filter((call) => call.args.origin === "typed"),
+    ).toEqual([]);
+    await answerQuestion("send");
+    expect(pasted().map((each) => each.text)).toEqual([
+      "show version\r",
+      "show clock\r",
+    ]);
+  });
+
+  test("a composed word with no line break types as before", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    enter("café");
+    await settle();
+    expect(shell.called("paste_plan")).toEqual([]);
+    // And it was sent, as typed.
+    expect(
+      sent()
+        .filter((each) => each.origin === "typed")
+        .map((each) => each.text),
+    ).toEqual(["café"]);
+  });
+});
+
+// The review of #215: entered text through every route the browser has.
+describe("entered text, as the review tried it (#187)", () => {
+  const area = () => document.querySelector("textarea")!;
+  const enter = (data: string, inputType = "insertText") =>
+    area().dispatchEvent(
+      new InputEvent("input", {
+        bubbles: true,
+        cancelable: true,
+        data,
+        inputType,
+      }),
+    );
+  const typed = () =>
+    sent()
+      .filter((each) => each.origin === "typed")
+      .map((each) => each.text);
+  const compose = async (update: string, end: string) => {
+    const box = area();
+    box.dispatchEvent(new CompositionEvent("compositionstart", { data: "" }));
+    box.value = update;
+    box.dispatchEvent(
+      new CompositionEvent("compositionupdate", { data: update }),
+    );
+    box.value = end;
+    box.dispatchEvent(new CompositionEvent("compositionend", { data: end }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await settle();
+  };
+
+  test("a word, an emoji and an accented letter are typed with no plan", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    enter("café");
+    enter("😀");
+    enter("é");
+    await settle();
+    expect(shell.called("paste_plan")).toEqual([]);
+    expect(typed()).toEqual(["café", "😀", "é"]);
+  });
+
+  test("an IME composition commits as typed with no plan", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await compose("にほんご", "日本語");
+    expect(shell.called("paste_plan")).toEqual([]);
+    expect(typed()).toEqual(["日本語"]);
+  });
+
+  test("a dead key sequence is typed", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await compose("´", "é");
+    expect(shell.called("paste_plan")).toEqual([]);
+    expect(typed()).toEqual(["é"]);
+  });
+
+  test("a composition that commits several lines is a paste, asked about", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await compose("x", "show version\nshow clock\n");
+    expect(shell.called("paste_plan").map((call) => call.args.text)).toEqual([
+      "show version\nshow clock\n",
+    ]);
+    expect(question()).not.toBeNull();
+    expect(typed()).toEqual([]);
+  });
+
+  test("a line break only at the very end is a paste, not typed", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    enter("show run\n");
+    await settle();
+    expect(shell.called("paste_plan")).toHaveLength(1);
+    expect(typed()).toEqual([]);
+  });
+});
+
 // Ctrl+Shift+6 is Cisco's escape (Ctrl-^): xterm.js sends nothing for it
 // (#99), so the terminal sends the byte itself, as typed input.
 describe("Ctrl+Shift+6 sends the Ctrl-^ byte", () => {
@@ -943,5 +1093,278 @@ describe("terminal input faults", () => {
     expect(question()).toBeNull();
     expect(pasted()).toEqual([]);
     expect(screen(tab)).toContain("Paste not sent: the session closed");
+  });
+});
+
+// #220: what the user types reaches the device in order, whenever the shell
+// happens to be quick or slow with a call. The stand-in shell takes longer
+// over earlier calls (the way concurrent requests can finish out of order),
+// and records what it handled in the order it finished.
+describe("input keeps its order", () => {
+  const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+  /** Every input and write handled, in the order the shell finished. */
+  function slowShell() {
+    const handled: string[] = [];
+    let calls = 0;
+    const handle = (args: Record<string, unknown>) => {
+      // Earlier calls are slower: 8 ms, 7 ms, ... 0 ms.
+      const delay = Math.max(0, 8 - calls++);
+      return wait(delay).then(() => {
+        handled.push(sentText({ command: "session_input", args }));
+      });
+    };
+    shell.answer("session_input", handle);
+    shell.answer("session_write", handle);
+    return handled;
+  }
+
+  const type = (tab: Awaited<ReturnType<typeof openTab>>, text: string) => {
+    for (const char of text)
+      tab.press({
+        key: char,
+        code: `Key${char.toUpperCase()}`,
+        keyCode: char.toUpperCase().charCodeAt(0),
+      });
+  };
+
+  test("keys typed while the session opens arrive in order", async () => {
+    const handled = slowShell();
+    const tab = await openTab();
+    type(tab, "lines");
+    tab.press({ key: "Enter", code: "Enter", keyCode: 13 });
+    await tab.answerOpen();
+    await wait(150);
+    expect(handled.join("")).toBe("lines\r");
+  });
+
+  test("keys typed once the session is connected arrive in order", async () => {
+    const handled = slowShell();
+    const tab = await openTab();
+    await tab.connect();
+    type(tab, "lines");
+    tab.press({ key: "Enter", code: "Enter", keyCode: 13 });
+    await wait(150);
+    expect(handled.join("")).toBe("lines\r");
+  });
+
+  test("replies and typed keys share one order", async () => {
+    const handled = slowShell();
+    const tab = await openTab();
+    await tab.connect();
+    type(tab, "ab");
+    // The device asks for the cursor position: the terminal's reply goes
+    // out between the keys typed before and after it.
+    await tab.output("\x1b[6n");
+    type(tab, "cd");
+    await wait(150);
+    expect(handled.join("")).toBe("ab\x1b[1;1Rcd");
+  });
+});
+
+describe("queued input and what would end its connection", () => {
+  const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+  // A text the stand-in shell has a plan for: two lines.
+  const LINES = "show version\nshow clock\n";
+
+  /** A shell that takes 150 ms for each input, so a paste with no line
+   * delay is still queued when the test looks. */
+  function slowShell() {
+    const handled: string[] = [];
+    shell.answer("session_input", (args) =>
+      wait(150).then(() => {
+        handled.push(sentText({ command: "session_input", args }));
+      }),
+    );
+    return handled;
+  }
+
+  test("a move waits for the pasted lines still queued", async () => {
+    const handled = slowShell();
+    shell.answer("session_release", () => 0);
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(LINES);
+    await settle();
+    await answerQuestion("send");
+    expect(handled.length).toBeLessThan(2);
+    const moving = tab.terminal.handOver();
+    await wait(60);
+    // Nothing was given up while a line waits to be sent.
+    expect(shell.called("session_release")).toEqual([]);
+    await moving;
+    expect(handled).toHaveLength(2);
+    expect(shell.called("session_release")).toHaveLength(1);
+  });
+
+  test("docking back waits for them too", async () => {
+    const handled = slowShell();
+    shell.answer("session_release", () => 0);
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(LINES);
+    await settle();
+    await answerQuestion("send");
+    const docking = tab.terminal.handOver();
+    await settle();
+    expect(shell.called("session_release")).toEqual([]);
+    await docking;
+    // The release was after the last line, so nothing queued is left here.
+    const order = shell.calls.map((call) => call.command);
+    expect(order.lastIndexOf("session_input")).toBeLessThan(
+      order.indexOf("session_release"),
+    );
+    expect(handled).toHaveLength(2);
+  });
+
+  test("a pasted line queued behind typed input keeps its token and its place", async () => {
+    slowShell();
+    const tab = await openTab();
+    await tab.connect();
+    tab.press({ key: "a", code: "KeyA", keyCode: 65 });
+    tab.terminal.sendText(LINES);
+    await settle();
+    await answerQuestion("send");
+    tab.press({ key: "b", code: "KeyB", keyCode: 66 });
+    await wait(900);
+    const inputs = shell.called("session_input").map((call) => call.args);
+    expect(inputs.map((args) => args.origin)).toEqual([
+      "typed",
+      "pasted",
+      "pasted",
+      "typed",
+    ]);
+    const tokens = inputs.filter((args) => args.origin === "pasted");
+    expect(tokens).toHaveLength(2);
+    // The plan's token goes with each queued line, the same for both.
+    expect(typeof tokens[0].token).toBe("string");
+    expect(tokens[0].token).toBe(tokens[1].token);
+    expect(inputs[0].token).toBeNull();
+  });
+
+  test("a second press while a move waits is ignored, and the wait is shown", async () => {
+    slowShell();
+    shell.answer("session_release", () => 0);
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(LINES);
+    await settle();
+    await answerQuestion("send");
+    const first = tab.terminal.handOver();
+    await settle();
+    expect(tab.terminal.moveRefusal()).toBe(
+      "Already moving once its input is sent",
+    );
+    expect(document.querySelector(".status")?.textContent).toContain(
+      "moving once its input is sent",
+    );
+    // The second press gives nothing, nor does it release the session.
+    expect(await tab.terminal.handOver()).toBeNull();
+    expect(await first).not.toBeNull();
+    expect(shell.called("session_release")).toHaveLength(1);
+    expect(document.querySelector(".status")?.textContent).not.toContain(
+      "moving",
+    );
+  });
+
+  /** A shell that never answers an input: the queue never drains. */
+  async function stuckTab() {
+    // (Answered at the end of the test: a queue is kept per session id.)
+    shell.answer(
+      "session_input",
+      () => new Promise<void>((resolve) => unstick.push(resolve)),
+    );
+    shell.answer("session_release", () => 0);
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(LINES);
+    await settle();
+    await answerQuestion("send");
+    return tab;
+  }
+  const unstick: (() => void)[] = [];
+  afterEach(async () => {
+    // A call answered starts the next: answer those too.
+    for (let round = 0; round < 5; round++) {
+      unstick.splice(0).forEach((resolve) => resolve());
+      await settle();
+    }
+  });
+  const ended = () =>
+    document.querySelector("[data-move-ended]")?.textContent ?? "";
+
+  test("a move whose input does not drain ends with its reason", async () => {
+    const tab = await stuckTab();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const moving = tab.terminal.handOver();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await moving).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+    await settle();
+    expect(ended()).toContain("not sent within 10 seconds");
+    expect(shell.called("session_release")).toEqual([]);
+    // Free to try again.
+    expect(tab.terminal.moveRefusal()).toBeNull();
+  });
+
+  test("a move ends with its reason when the session closes first", async () => {
+    const tab = await stuckTab();
+    const moving = tab.terminal.handOver();
+    await settle();
+    tab.events.closed();
+    expect(await moving).toBeNull();
+    await settle();
+    expect(ended()).toContain("session closed");
+    expect(shell.called("session_release")).toEqual([]);
+  });
+
+  test("closing a tab waits for the lines queued before it", async () => {
+    const handled = slowShell();
+    shell.answer("session_discard", () => {});
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(LINES);
+    await settle();
+    await answerQuestion("send");
+    unmount(component!);
+    component = null;
+    await wait(60);
+    expect(shell.called("session_discard")).toEqual([]);
+    await wait(600);
+    expect(handled).toHaveLength(2);
+    expect(shell.called("session_discard")).toHaveLength(1);
+    const order = shell.calls.map((call) => call.command);
+    expect(order.lastIndexOf("session_input")).toBeLessThan(
+      order.indexOf("session_discard"),
+    );
+  });
+
+  test("a reconnect never sends the old connection's queued lines to the new one", async () => {
+    slowShell();
+    shell.answer("session_reconnect", () => ({ consumer: 2, note: null }));
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(LINES);
+    await settle();
+    await answerQuestion("send");
+    tab.events.closed();
+    await settle();
+    tab.press({ key: "Enter", code: "Enter", keyCode: 13 });
+    await wait(600);
+    const order = shell.calls.map((call) => call.command);
+    const at = order.indexOf("session_reconnect");
+    expect(at).toBeGreaterThan(-1);
+    expect(order.slice(at)).not.toContain("session_input");
+    // The lines that were dropped are said, not lost silently.
+    expect(document.body.textContent).toMatch(
+      /pasted lines? (was|were) not sent/,
+    );
+    // Some of the lines were sent before it: not all.
+    expect(
+      order.slice(0, at).filter((c) => c === "session_input").length,
+    ).toBeLessThan(2);
   });
 });
