@@ -1726,3 +1726,85 @@ fn a_bracketed_ipv6_address_with_a_port_is_split_when_asked() {
     );
     assert_eq!(read(&root, "Empty/plain.yaml"), "address: 2001:db8::2\n");
 }
+
+// --- A large file does not stall the app (the workspace lock is held while
+// the preview is planned) -------------------------------------------------
+
+/// Jump hosts and profiles of thousands of rows are planned in time that
+/// grows with the rows: a chain that ends at a missing host (every row
+/// fails, one pass each when it was repeated), a loop, a tree under one
+/// bastion, and a username for each row. The bound is generous (a debug
+/// build on a slow machine takes about a tenth of it).
+#[test]
+fn thousands_of_rows_with_jump_hosts_and_usernames_are_planned_quickly() {
+    use std::time::{Duration, Instant};
+
+    const ROWS: usize = 4000;
+    let (_temp, _root, workspace) = workspace();
+    let mapping = || {
+        vec![
+            field(HostField::Name),
+            field(HostField::Address),
+            setting(ImportSetting::JumpHost),
+            ColumnTarget::Username,
+        ]
+    };
+    let file = |jump: &dyn Fn(usize) -> String| {
+        let mut csv = String::from("name,address,jump host,user\n");
+        for row in 0..ROWS {
+            csv.push_str(&format!(
+                "h{row},10.{}.{}.{},{},user{row}\n",
+                row / 65536,
+                (row / 256) % 256,
+                row % 256,
+                jump(row)
+            ));
+        }
+        csv
+    };
+    let timed = |csv: String| {
+        let started = Instant::now();
+        let preview = import(&csv, mapping(), "Empty")
+            .preview(&workspace)
+            .unwrap();
+        (preview, started.elapsed())
+    };
+    let bound = Duration::from_secs(20);
+
+    // h0 -> h1 -> ... -> missing: every row fails.
+    let (preview, took) = timed(file(&|row| {
+        if row + 1 < ROWS {
+            format!("h{}", row + 1)
+        } else {
+            "missing".into()
+        }
+    }));
+    assert!(took < bound, "a chain took {took:?}");
+    assert!(preview
+        .rows
+        .iter()
+        .all(|row| matches!(row.outcome, PreviewOutcome::Fail { .. })));
+
+    // One loop through every row.
+    let (preview, took) = timed(file(&|row| format!("h{}", (row + 1) % ROWS)));
+    assert!(took < bound, "a loop took {took:?}");
+    assert!(preview
+        .rows
+        .iter()
+        .all(|row| matches!(row.outcome, PreviewOutcome::Fail { .. })));
+
+    // A bastion and everything else behind it, or behind the host before it
+    // (chains of any length that end well).
+    let (preview, took) = timed(file(&|row| match row {
+        0 => String::new(),
+        row if row % 2 == 0 => "h0".into(),
+        row => format!("h{}", row - 1),
+    }));
+    assert!(took < bound, "a tree took {took:?}");
+    assert_eq!(preview.rows.len(), ROWS);
+    assert!(preview
+        .rows
+        .iter()
+        .all(|row| matches!(row.outcome, PreviewOutcome::Create { .. })));
+    assert_eq!(preview.proposed_profiles.len(), ROWS);
+}

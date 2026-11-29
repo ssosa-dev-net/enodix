@@ -739,41 +739,47 @@ impl CsvImport {
 /// The credential profiles the written hosts name, with the username each
 /// was proposed for.
 fn profiles_to_set_up(preview: &ImportPreview, report: &ImportReport) -> Vec<ProfileToSetUp> {
-    let written: Vec<usize> = report
+    use std::collections::HashSet;
+    let written: HashSet<usize> = report
         .created
         .iter()
         .chain(&report.updated)
         .filter_map(|entry| entry.line)
         .collect();
+    // The usernames whose chosen name is a profile that exists already.
+    let existing: HashSet<&str> = preview
+        .proposed_profiles
+        .iter()
+        .filter(|proposed| proposed.exists)
+        .map(|proposed| proposed.username.as_str())
+        .collect();
     let mut profiles: Vec<ProfileToSetUp> = Vec::new();
+    let mut index_of: HashMap<(String, String), usize> = HashMap::new();
     for row in preview
         .rows
         .iter()
         .filter(|row| written.contains(&row.line))
     {
         let (Some(username), Some(name)) = (
-            row.username.as_ref().filter(|username| {
-                !preview
-                    .proposed_profiles
-                    .iter()
-                    .any(|proposed| proposed.username == username.trim() && proposed.exists)
-            }),
+            row.username
+                .as_ref()
+                .filter(|username| !existing.contains(username.trim())),
             row.host
                 .as_ref()
                 .and_then(|host| host.settings.credential_profile.as_ref()),
         ) else {
             continue;
         };
-        match profiles
-            .iter_mut()
-            .find(|profile| names::same_name(&profile.name, name) && profile.username == *username)
-        {
-            Some(profile) => profile.hosts += 1,
-            None => profiles.push(ProfileToSetUp {
-                name: name.clone(),
-                username: username.clone(),
-                hosts: 1,
-            }),
+        match index_of.get(&(names::folded(name), username.clone())) {
+            Some(index) => profiles[*index].hosts += 1,
+            None => {
+                index_of.insert((names::folded(name), username.clone()), profiles.len());
+                profiles.push(ProfileToSetUp {
+                    name: name.clone(),
+                    username: username.clone(),
+                    hosts: 1,
+                });
+            }
         }
     }
     profiles
@@ -930,19 +936,19 @@ impl<'a> Planner<'a> {
         let proposed_profiles = self.settle(&mut rows);
         // Only the folders the rows that will be written need (a row that
         // failed to find its jump host has none).
-        let written: Vec<String> = rows
-            .iter()
-            .filter_map(|row| match (&row.outcome, &row.host) {
-                (PreviewOutcome::Create { .. }, Some(host)) => Some(names::folded(&host.folder)),
-                _ => None,
-            })
-            .collect();
-        self.new_folder_order.retain(|folder| {
-            let folder = names::folded(folder);
-            written
-                .iter()
-                .any(|path| *path == folder || path.starts_with(&format!("{folder}/")))
-        });
+        let mut needed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for row in &rows {
+            if let (PreviewOutcome::Create { .. }, Some(host)) = (&row.outcome, &row.host) {
+                // The folder and every folder above it.
+                let mut path = String::new();
+                for name in host.folder.split('/').filter(|name| !name.is_empty()) {
+                    path = join(&path, name);
+                    needed.insert(names::folded(&path));
+                }
+            }
+        }
+        self.new_folder_order
+            .retain(|folder| needed.contains(&names::folded(folder)));
         Ok(ImportPreview {
             rows,
             new_folders: self.new_folder_order,

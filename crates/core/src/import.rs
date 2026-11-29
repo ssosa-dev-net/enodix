@@ -347,6 +347,8 @@ pub(crate) struct ProfilePlan {
     pub proposed: Vec<ProposedProfile>,
     /// The chosen name of each username that has one and no problem.
     names: HashMap<String, String>,
+    /// Why the rows of a username fail.
+    problems: HashMap<String, String>,
 }
 
 impl ProfilePlan {
@@ -357,90 +359,102 @@ impl ProfilePlan {
 
     /// Why the rows of `username` fail, if they do.
     pub fn problem_for(&self, username: &str) -> Option<&str> {
-        self.proposed
-            .iter()
-            .find(|proposed| proposed.username == username.trim())
-            .and_then(|proposed| proposed.problem.as_deref())
+        self.problems.get(username.trim()).map(String::as_str)
     }
 }
 
 /// Proposes a credential profile for each distinct username of
 /// `usernames` (one per row that would be written) and checks the names the
-/// user chose: a name is one profile ignoring case and Unicode form, so no
+/// user chose: a name is one name ignoring case and Unicode form, so no
 /// two usernames may share one, and none may take the name of an existing
-/// profile that logs in as someone else.
+/// profile that logs in as someone else. Linear in the rows and profiles.
 pub(crate) fn plan_profiles<'a>(
     usernames: impl Iterator<Item = &'a str>,
     choices: &[ProfileChoice],
     existing: &[ExistingProfile],
 ) -> ProfilePlan {
     let mut proposed: Vec<ProposedProfile> = Vec::new();
+    let mut index_of: HashMap<&str, usize> = HashMap::new();
     for username in usernames.map(str::trim).filter(|name| !name.is_empty()) {
-        match proposed.iter_mut().find(|p| p.username == username) {
-            Some(profile) => profile.rows += 1,
-            None => proposed.push(ProposedProfile {
-                username: username.to_string(),
-                suggested_name: String::new(),
-                rows: 1,
-                exists: false,
-                problem: None,
-            }),
+        match index_of.get(username) {
+            Some(index) => proposed[*index].rows += 1,
+            None => {
+                index_of.insert(username, proposed.len());
+                proposed.push(ProposedProfile {
+                    username: username.to_string(),
+                    suggested_name: String::new(),
+                    rows: 1,
+                    exists: false,
+                    problem: None,
+                });
+            }
         }
     }
+    // The profile that has each name (ignoring case), with its username.
+    let mut stored: HashMap<String, &ExistingProfile> = HashMap::new();
+    for profile in existing {
+        stored
+            .entry(names::folded(&profile.name))
+            .or_insert(profile);
+    }
     let taken_by_other = |name: &str, username: &str| {
-        existing
-            .iter()
-            .find(|profile| names::same_name(&profile.name, name))
+        stored
+            .get(&names::folded(name))
+            .copied()
             .filter(|profile| profile.username != username)
     };
     // Suggestions: the username, kept apart from every other suggestion and
     // from profiles of other usernames.
-    let mut suggested: Vec<String> = Vec::new();
+    let mut suggested: std::collections::HashSet<String> = std::collections::HashSet::new();
     for profile in &mut proposed {
         let mut name = profile.username.clone();
         let mut number = 1;
-        while suggested.iter().any(|other| names::same_name(other, &name))
+        while suggested.contains(&names::folded(&name))
             || taken_by_other(&name, &profile.username).is_some()
         {
             number += 1;
             name = format!("{}-{number}", profile.username);
         }
-        suggested.push(name.clone());
+        suggested.insert(names::folded(&name));
         profile.suggested_name = name;
     }
     // The choices, checked against each other and the store.
-    let chosen: Vec<Option<String>> = proposed
-        .iter()
-        .map(|profile| {
-            choices
-                .iter()
-                .find(|choice| choice.username.trim() == profile.username)
-                .map(|choice| choice.name.trim().to_string())
-                .filter(|name| !name.is_empty())
-        })
-        .collect();
+    let chosen: Vec<Option<String>> = {
+        let by_username: HashMap<&str, &str> = choices
+            .iter()
+            .map(|choice| (choice.username.trim(), choice.name.trim()))
+            .collect();
+        proposed
+            .iter()
+            .map(|profile| {
+                by_username
+                    .get(profile.username.as_str())
+                    .filter(|name| !name.is_empty())
+                    .map(|name| (*name).to_string())
+            })
+            .collect()
+    };
+    let mut sharing: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, name) in chosen.iter().enumerate() {
+        if let Some(name) = name {
+            sharing.entry(names::folded(name)).or_default().push(index);
+        }
+    }
     let mut names_ok = HashMap::new();
+    let mut problems = HashMap::new();
     for (index, name) in chosen.iter().enumerate() {
         let Some(name) = name else { continue };
         let username = proposed[index].username.clone();
         let problem = if let Err(reason) = check_profile_name(name) {
             Some(reason)
-        } else if let Some(other) =
-            proposed
-                .iter()
-                .zip(&chosen)
-                .enumerate()
-                .find_map(|(other, (profile, chosen))| {
-                    (other != index
-                        && chosen
-                            .as_deref()
-                            .is_some_and(|chosen| names::same_name(chosen, name)))
-                    .then(|| profile.username.clone())
-                })
+        } else if let Some(other) = sharing[&names::folded(name)]
+            .iter()
+            .find(|other| **other != index)
         {
             Some(format!(
-                "the profile name {name} is also chosen for user {other}: a profile has one \
-                 username, so give each username its own name"
+                "the profile name {name} is also chosen for user {}: a profile has one \
+                 username, so give each username its own name",
+                proposed[*other].username
             ))
         } else {
             taken_by_other(name, &username).map(|profile| {
@@ -453,11 +467,14 @@ pub(crate) fn plan_profiles<'a>(
         };
         let profile = &mut proposed[index];
         match problem {
-            Some(problem) => profile.problem = Some(problem),
+            Some(problem) => {
+                problems.insert(username, problem.clone());
+                profile.problem = Some(problem);
+            }
             None => {
-                profile.exists = existing.iter().any(|existing| {
-                    names::same_name(&existing.name, name) && existing.username == username
-                });
+                profile.exists = stored
+                    .get(&names::folded(name))
+                    .is_some_and(|existing| existing.username == username);
                 names_ok.insert(username, name.clone());
             }
         }
@@ -465,6 +482,7 @@ pub(crate) fn plan_profiles<'a>(
     ProfilePlan {
         proposed,
         names: names_ok,
+        problems,
     }
 }
 
@@ -499,131 +517,207 @@ pub(crate) trait JumpEntry {
     fn fail(&mut self, reason: String);
 }
 
+/// Where the jump host of an entry is.
+#[derive(Clone)]
+enum Jump {
+    /// The entry names none.
+    None,
+    /// A host of the workspace.
+    Workspace(HostId),
+    /// Another entry.
+    Entry(usize),
+    /// It cannot be used.
+    Refused(String),
+}
+
 /// Gives each entry its jump host, written in `written` (one per entry): the
 /// id of a host of the workspace or of the entries, else a name that only one
 /// host (of the entries first, then of the workspace) has. An entry that
 /// names none that is imported, itself, or a loop of entries fails, and
-/// so do the entries that name it, until nothing changes: a host is never
-/// written with a jump host that does not exist.
+/// so do the entries that lead to it: a host is never written with a jump
+/// host that does not exist.
+///
+/// Linear in the entries: names are resolved through maps built once, and
+/// each chain of jump hosts is followed once, with a mark on every entry
+/// seen. A file of many thousand rows settles in milliseconds.
 pub(crate) fn settle_jump_hosts<E: JumpEntry>(
     workspace: &Workspace,
     entries: &mut [E],
     written: &[Option<String>],
 ) {
-    let mut failed: Vec<String> = Vec::new();
-    loop {
-        let mut changed = false;
-        let mut by_name: HashMap<String, Vec<HostId>> = HashMap::new();
-        let mut by_id: HashMap<String, (usize, HostId)> = HashMap::new();
-        for (index, entry) in entries.iter().enumerate() {
-            if let Some(id) = entry.id() {
+    let count = entries.len();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut not_imported: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let own: Vec<Option<HostId>> = entries.iter().map(JumpEntry::id).collect();
+    for (index, id) in own.iter().enumerate() {
+        match id {
+            Some(id) => {
+                by_id.insert(names::folded(id.as_str()), index);
                 by_name
-                    .entry(names::folded(entry.name()))
+                    .entry(names::folded(entries[index].name()))
                     .or_default()
-                    .push(id.clone());
-                by_id.insert(names::folded(id.as_str()), (index, id));
+                    .push(index);
             }
+            None if !entries[index].name().is_empty() => {
+                not_imported.insert(names::folded(entries[index].name()));
+            }
+            None => {}
         }
-        // The entry each entry's jump host is, when it is one of them.
-        let mut next: Vec<Option<usize>> = vec![None; entries.len()];
-        for index in 0..entries.len() {
-            let (Some(own), Some(written)) = (entries[index].id(), &written[index]) else {
-                continue;
-            };
-            match resolve_jump_host(workspace, written, &own, &by_name, &by_id, &failed) {
-                Ok(jump) => {
-                    next[index] = by_id
-                        .get(&names::folded(jump.as_str()))
-                        .map(|(index, _)| *index);
-                    if let Some(setting) = entries[index].jump_host() {
-                        *setting = Some(jump.to_string());
+    }
+    // The workspace's hosts by name, built when a name needs it.
+    let mut workspace_names: Option<HashMap<String, Vec<HostId>>> = None;
+
+    // 1. Where each entry's jump host is, resolved once.
+    let mut jump: Vec<Jump> = vec![Jump::None; count];
+    for index in 0..count {
+        let (Some(_), Some(text)) = (&own[index], &written[index]) else {
+            continue;
+        };
+        let text = text.trim();
+        let folded = names::folded(text);
+        let resolved = if let Some(id) = workspace.find_host_id(text) {
+            Jump::Workspace(id)
+        } else if let Some(target) = by_id.get(&folded) {
+            Jump::Entry(*target)
+        } else {
+            match by_name.get(&folded).map(Vec::as_slice) {
+                Some([one]) => Jump::Entry(*one),
+                Some(_) => Jump::Refused(format!(
+                    "several hosts of the file are called {text}: write the id of the jump \
+                     host (its folder and file name)"
+                )),
+                None if not_imported.contains(&folded) => Jump::Refused(format!(
+                    "jump host {text} is a host of the file that is not imported: fix its row \
+                     first"
+                )),
+                None => {
+                    let names =
+                        workspace_names.get_or_insert_with(|| workspace_host_names(workspace));
+                    match names.get(&folded).map(Vec::as_slice) {
+                        Some([one]) => Jump::Workspace(one.clone()),
+                        _ => Jump::Refused(format!(
+                            "jump host {text}: no host of this workspace or of the file has \
+                             that id, or is the only one with that name"
+                        )),
                     }
                 }
-                Err(reason) => {
-                    failed.push(names::folded(entries[index].name()));
-                    failed.push(names::folded(own.as_str()));
-                    entries[index].fail(reason);
-                    changed = true;
-                }
             }
+        };
+        jump[index] = match resolved {
+            Jump::Entry(target) if target == index => {
+                Jump::Refused(format!("the jump host {text} is the host itself"))
+            }
+            Jump::Workspace(id) if own[index].as_ref() == Some(&id) => {
+                Jump::Refused(format!("the jump host {text} is the host itself"))
+            }
+            other => other,
+        };
+    }
+
+    // 2. Follow each chain once. `state`: 0 not seen, 1 on the path being
+    // followed, 2 settled well, 3 failed (with its reason in `failure`).
+    let mut state = vec![0u8; count];
+    let mut failure: Vec<Option<String>> = vec![None; count];
+    let mut path: Vec<usize> = Vec::new();
+    for start in 0..count {
+        if state[start] != 0 || own[start].is_none() {
+            continue;
         }
-        // A loop among the entries.
-        for start in 0..entries.len() {
-            if entries[start].id().is_none() {
-                continue;
-            }
-            let mut path = vec![start];
-            let mut at = start;
-            while let Some(to) = next[at] {
-                if to == start {
-                    let route: Vec<&str> = path
+        path.clear();
+        let mut at = start;
+        // Whether the chain ends well; the entries left on `path` follow it.
+        let ends_well = loop {
+            match state[at] {
+                2 => break true,
+                3 => break false,
+                1 => {
+                    // Back on the path: the entries from `at` on form a loop.
+                    let from = path.iter().position(|index| *index == at).unwrap_or(0);
+                    let mut route: Vec<&str> = path[from..]
                         .iter()
                         .map(|index| entries[*index].name())
-                        .chain([entries[start].name()])
                         .collect();
+                    route.push(entries[at].name());
                     let reason = format!("the jump hosts form a loop: {}", route.join(" → "));
-                    for index in path {
-                        failed.push(names::folded(entries[index].name()));
-                        if let Some(id) = entries[index].id() {
-                            failed.push(names::folded(id.as_str()));
-                        }
-                        entries[index].fail(reason.clone());
+                    for index in path.split_off(from) {
+                        state[index] = 3;
+                        failure[index] = Some(reason.clone());
                     }
-                    changed = true;
-                    break;
+                    break false;
                 }
-                if path.contains(&to) || entries[to].id().is_none() {
-                    break;
+                _ => {}
+            }
+            match &jump[at] {
+                Jump::None | Jump::Workspace(_) => {
+                    state[at] = 1;
+                    path.push(at);
+                    break true;
                 }
-                path.push(to);
-                at = to;
+                Jump::Refused(reason) => {
+                    state[at] = 3;
+                    failure[at] = Some(reason.clone());
+                    break false;
+                }
+                Jump::Entry(next) => {
+                    state[at] = 1;
+                    path.push(at);
+                    at = *next;
+                }
+            }
+        };
+        for index in path.drain(..) {
+            if ends_well {
+                state[index] = 2;
+            } else {
+                state[index] = 3;
+                failure[index] = Some(format!(
+                    "jump host {} is a host of the file that is not imported: fix its row first",
+                    written[index].as_deref().unwrap_or_default().trim()
+                ));
             }
         }
-        if !changed {
-            break;
+    }
+
+    // 3. Apply.
+    for index in 0..count {
+        if own[index].is_none() {
+            continue;
+        }
+        if state[index] == 3 {
+            let reason = failure[index].take().unwrap_or_default();
+            entries[index].fail(reason);
+            continue;
+        }
+        let id = match &jump[index] {
+            Jump::Workspace(id) => Some(id.to_string()),
+            Jump::Entry(target) => own[*target].as_ref().map(ToString::to_string),
+            _ => None,
+        };
+        if let (Some(id), Some(setting)) = (id, entries[index].jump_host()) {
+            *setting = Some(id);
         }
     }
 }
 
-fn resolve_jump_host(
-    workspace: &Workspace,
-    written: &str,
-    own: &HostId,
-    by_name: &HashMap<String, Vec<HostId>>,
-    by_id: &HashMap<String, (usize, HostId)>,
-    failed: &[String],
-) -> Result<HostId, String> {
-    let written = written.trim();
-    let folded = names::folded(written);
-    let id = if let Some(id) = workspace.find_host_id(written) {
-        id
-    } else if let Some((_, id)) = by_id.get(&folded) {
-        id.clone()
-    } else {
-        match by_name.get(&folded).map(Vec::as_slice) {
-            Some([one]) => one.clone(),
-            Some(_) => {
-                return Err(format!(
-                    "several hosts of the file are called {written}: write the id of the jump \
-                     host (its folder and file name)"
-                ))
-            }
-            None if failed.contains(&folded) => {
-                return Err(format!(
-                    "jump host {written} is a host of the file that is not imported: fix its \
-                     row first"
-                ))
-            }
-            None => workspace.host_named(written).ok_or_else(|| {
-                format!(
-                    "jump host {written}: no host of this workspace or of the file has that id, \
-                     or is the only one with that name"
-                )
-            })?,
+/// The hosts of the workspace by lower-case name, each name with the ids of
+/// the hosts that have it.
+fn workspace_host_names(workspace: &Workspace) -> HashMap<String, Vec<HostId>> {
+    fn collect(workspace: &Workspace, folder: &str, found: &mut HashMap<String, Vec<HostId>>) {
+        let Some(folder) = workspace.folder(folder) else {
+            return;
+        };
+        for host in &folder.hosts {
+            found
+                .entry(names::folded(&host.name))
+                .or_default()
+                .push(host.id.clone());
         }
-    };
-    if id == *own {
-        return Err(format!("the jump host {written} is the host itself"));
+        for child in &folder.folders {
+            collect(workspace, &child.path, found);
+        }
     }
-    Ok(id)
+    let mut found = HashMap::new();
+    collect(workspace, "", &mut found);
+    found
 }

@@ -212,7 +212,11 @@ cancel]`, rows `[data-preview-host][data-outcome]`, `[data-replace]`,
   the one place for the port and the jump host too, since the review of
   #204) is applied by `workspace::import::overlay` (only the settings imports
   fill, port and jump host included). Rules shared by every importer, in
-  `import.rs`: `settle_jump_hosts` over `JumpEntry`s (an id of the
+  `import.rs`: `settle_jump_hosts` over `JumpEntry`s, linear in the rows
+  (names resolved through maps built once, each chain followed once with a
+  mark on every entry; the preview is planned under the workspace read lock,
+  so a few thousand rows must not stall the app: tested at 4000 rows in a
+  chain, a loop and a tree) (an id of the
   workspace, an id of the hosts of the file, a name of the hosts of the file
   (one only), then a name of the workspace (`Workspace::host_named`, one
   only); the host itself, none found, a host of the file that itself fails
