@@ -3233,7 +3233,7 @@ async function main() {
       `document.querySelectorAll("[role=tab]")[${index}]`,
       `tab ${index}`,
     );
-  // From the tab's context menu: the header's actions, then Close tab.
+  // From the tab's context menu: the header's actions, Rename tab (#106), then Close tab.
   await mouseClick(evaluate, "[role=tab][aria-selected=true]", {
     button: "right",
   });
@@ -3241,7 +3241,7 @@ async function main() {
   const tabEntries = await menuEntries(evaluate);
   if (
     JSON.stringify(tabEntries) !==
-    JSON.stringify([...headerEntries, "close-tab"])
+    JSON.stringify([...headerEntries, "rename-tab", "close-tab"])
   ) {
     fail(`the tab's context menu offers ${JSON.stringify(tabEntries)}`);
   }
