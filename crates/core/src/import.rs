@@ -16,6 +16,8 @@ use crate::workspace::{CustomField, HostId, Settings, Workspace};
 
 pub mod csv;
 pub mod nornir;
+pub mod securecrt;
+pub mod sessions;
 pub mod ssh_config;
 
 use csv::HostField;
@@ -340,6 +342,119 @@ pub struct ProposedProfile {
     /// a profile of another username, or not a name): the rows of this
     /// username fail until the user chooses another.
     pub problem: Option<String>,
+}
+
+/// An entry that can be settled with its jump host and its profile: what
+/// [`settle_entries`] needs of one.
+pub(crate) trait SettleEntry: JumpEntry {
+    /// The username the entry gives.
+    fn username(&self) -> Option<&str>;
+    /// Whether the entry is still going to be written.
+    fn imported(&self) -> bool;
+    /// The entry's host logs in with the profile `name`.
+    fn set_profile(&mut self, name: &str);
+    /// The entry fails for its profile (keeping its username, so that the
+    /// proposal still shows the problem).
+    fn fail_profile(&mut self, reason: String);
+}
+
+/// Settles what depends on other entries: the jump hosts and the profiles
+/// of usernames, until no entry fails any more (an entry that fails takes
+/// with it the entries that lead to it). Returns the profiles proposed.
+pub(crate) fn settle_entries<E: SettleEntry>(
+    workspace: &Workspace,
+    entries: &mut [E],
+    jump_hosts: &[Option<String>],
+    choices: &[ProfileChoice],
+    existing: &[ExistingProfile],
+) -> Vec<ProposedProfile> {
+    // Entries that fail for their profile keep taking part in the plan, so
+    // that the proposal shows the problem that failed them.
+    let mut by_profile = vec![false; entries.len()];
+    loop {
+        settle_jump_hosts(workspace, entries, jump_hosts);
+        let plan = plan_profiles(
+            entries
+                .iter()
+                .enumerate()
+                .filter(|(index, entry)| entry.imported() || by_profile[*index])
+                .filter_map(|(_, entry)| entry.username()),
+            choices,
+            existing,
+        );
+        let mut failed_now = false;
+        for (index, entry) in entries.iter_mut().enumerate() {
+            let Some(username) = entry.username().map(str::to_string) else {
+                continue;
+            };
+            if !entry.imported() && !by_profile[index] {
+                continue;
+            }
+            match plan.problem_for(&username) {
+                Some(problem) if !by_profile[index] => {
+                    by_profile[index] = true;
+                    failed_now = true;
+                    entry.fail_profile(cap_reason(&format!(
+                        "the profile for user {username}: {problem}"
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    if let (true, Some(name)) = (entry.imported(), plan.name_for(&username)) {
+                        entry.set_profile(name);
+                    }
+                }
+            }
+        }
+        if !failed_now {
+            return plan.proposed;
+        }
+    }
+}
+
+/// The profiles the written entries name, with the username each was
+/// proposed for: `entries` gives each entry's line, username and profile.
+/// A profile that exists already (`proposed.exists`) is left out.
+pub(crate) fn profiles_to_set_up<'a>(
+    entries: impl Iterator<Item = (Option<usize>, Option<&'a str>, Option<&'a str>)>,
+    proposed: &[ProposedProfile],
+    report: &ImportReport,
+) -> Vec<ProfileToSetUp> {
+    use std::collections::HashSet;
+    let written: HashSet<usize> = report
+        .created
+        .iter()
+        .chain(&report.updated)
+        .filter_map(|entry| entry.line)
+        .collect();
+    let existing: HashSet<&str> = proposed
+        .iter()
+        .filter(|proposed| proposed.exists)
+        .map(|proposed| proposed.username.as_str())
+        .collect();
+    let mut profiles: Vec<ProfileToSetUp> = Vec::new();
+    let mut index_of: HashMap<(String, String), usize> = HashMap::new();
+    for (line, username, name) in entries {
+        let (Some(line), Some(username), Some(name)) = (line, username, name) else {
+            continue;
+        };
+        if !written.contains(&line) || existing.contains(username.trim()) {
+            continue;
+        }
+        let key = (names::folded(name), username.to_string());
+        match index_of.get(&key) {
+            Some(index) => profiles[*index].hosts += 1,
+            None => {
+                index_of.insert(key, profiles.len());
+                profiles.push(ProfileToSetUp {
+                    name: name.to_string(),
+                    username: username.to_string(),
+                    hosts: 1,
+                });
+            }
+        }
+    }
+    profiles
 }
 
 /// What [`plan_profiles`] decided.

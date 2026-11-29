@@ -3,6 +3,7 @@
 // and the delay between its lines.
 
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type { TabId } from "./layout";
 import type { Environment, PasteSafety } from "./workspace";
 
@@ -25,6 +26,9 @@ export interface PastePlan {
   /** Those characters as the user can read them (`€ (U+20AC)`, `U+200B`):
    * an invisible or right-to-left one is named by its code, never drawn. */
   unencodableShown: string;
+  /** What every line goes out with: the core sends no pasted line without
+   * its plan's token, nor before the yes when the plan asks (#116). */
+  token: string;
 }
 
 /** For sessions without an inventory host (quick connect). */
@@ -43,18 +47,48 @@ export const ENVIRONMENT_NAMES: Record<Environment, string> = {
 /** How one paste goes out to the multi-send group's members. */
 export interface GroupPastePlan {
   /** Each member's own plan, in the order the members were given. */
-  members: PastePlan[];
+  members: Omit<PastePlan, "token">[];
   /** Whether the user confirms it once, before any member gets a line. */
   confirm: boolean;
   /** The strictest member environment, for how the question looks. */
   environment: Environment | null;
+  /** What every member's lines go out with (#116). */
+  token: string;
 }
 
-/** How a paste goes out to the group: each member's text and safety. */
+/** How a paste in this window's tab `tab` goes out to the group: each
+ * member's session and text. The core plans for the group's members and
+ * revision as it has them (a member left out still counts for the
+ * question) and takes each session's safety from its own record. */
 export function planGroupPaste(
-  members: { text: string; safety: PasteSafety }[],
+  tab: number,
+  members: { session: number; text: string }[],
 ): Promise<GroupPastePlan> {
-  return invoke<GroupPastePlan>("paste_plan_group", { members });
+  return invoke<GroupPastePlan>("paste_plan_group", { tab, members });
+}
+
+/** Input the core did not send to a session (#116), and why. */
+export interface InputRefused {
+  id: number;
+  reason: string;
+}
+
+/** Calls `refused` with each input the core did not send; resolves to
+ * the function that stops listening. */
+export function onInputRefused(refused: (input: InputRefused) => void) {
+  return listen<InputRefused>("paste-refused", (event) =>
+    refused(event.payload),
+  );
+}
+
+/** The user said yes to the paste of `token`: its lines may go out. */
+export function approvePaste(token: string) {
+  return invoke<boolean>("paste_approve", { token });
+}
+
+/** The paste of `token` is not sent (cancelled). */
+export function forgetPaste(token: string) {
+  return invoke<void>("paste_forget", { token });
 }
 
 /**
@@ -67,10 +101,12 @@ export function joinConfirmations(
   return invoke<TabId[]>("group_join_check", { joining });
 }
 
-/** How `text` is pasted into a session with `safety`. */
+/** How `text` is pasted into the session `id` (the core takes its safety
+ * from its own record of the host; `safety` is what the window shows). */
 export function planPaste(
   text: string,
   safety: PasteSafety,
+  id: number,
 ): Promise<PastePlan> {
-  return invoke<PastePlan>("paste_plan", { text, safety });
+  return invoke<PastePlan>("paste_plan", { id, text, safety });
 }

@@ -46,6 +46,25 @@ and MAC). It also says whether turning on Legacy crypto would help. When
 the device offers only unsupported algorithms, it says that the switch
 would not help.
 
+### Group exchange sizes
+
+With the Diffie-Hellman group exchange
+(`diffie-hellman-group-exchange-sha256`, and `-sha1` with the switch on),
+the device picks a group of a size the session asks for:
+
+| Legacy crypto | Smallest group taken | Asked for | Largest |
+| ------------- | -------------------- | --------- | ------- |
+| Off           | 3072 bits            | 8192 bits | 8192    |
+| On            | 2048 bits            | 3072 bits | 8192    |
+
+When the device sends a group outside that range, the session closes and
+its message names the size the device sent, such as "The device sent a
+2048-bit key-exchange group". For 2048 bits with the switch off, it says
+that turning on Legacy crypto would help. A group smaller than 2048 bits
+(a 1024-bit one on old equipment) is refused even with the switch on: the
+message then offers the system's ssh client, as for unsupported
+algorithms below.
+
 ## Limits
 
 Support is best effort. It covers what the SSH library (`russh`) provides;
@@ -59,6 +78,10 @@ of a kind cannot be reached:
 - Ciphers: `arcfour`, `arcfour128`, `arcfour256` (RC4), `blowfish-cbc`,
   `cast128-cbc`, `rijndael-cbc@lysator.liu.se`.
 - Key exchange: GSS-API (`gss-*`) and RSA key exchange (`rsa1024-sha1`).
+  A group exchange that sends a group smaller than 2048 bits. The session
+  asks for the group exchange before the fixed groups, so a device with
+  only 1024-bit groups for it is not reached even when it also offers
+  `diffie-hellman-group14-sha1`.
 - Host keys: X.509 certificates (`x509v3-sign-rsa`, `x509v3-sign-dss`).
 - SSH protocol 1.
 
@@ -106,7 +129,9 @@ In order of preference:
    | Host key | `ssh-rsa`; `ssh-dss` with 9.5 | `ssh-dss` with 10.6 |
 
    So a switch whose oldest offer is CBC with SHA-1 or MD5 and a 1024-bit
-   group is still reached. A device that offers only Blowfish, CAST or RC4
+   fixed group (`diffie-hellman-group1-sha1`) is still reached. OpenSSH
+   too refuses a group exchange group smaller than 2048 bits: it reaches
+   such a device only when the key exchange it picks is a fixed group. A device that offers only Blowfish, CAST or RC4
    ciphers, only a RIPEMD MAC, only a DSA host key (with a 10.6 client) or
    SSH-1 is not: use an older OpenSSH client (a build from before these were
    removed, run by hand), telnet or the console port. "Known to the client"

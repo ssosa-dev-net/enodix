@@ -337,7 +337,7 @@ See [sessions.md](sessions.md) and [multi-send.md](multi-send.md) for how this p
 
 ## Find hosts
 
-**Filter box.** The **Filter hosts** box at the top of the **Hosts** view narrows the tree as you type. Every word you type must be found in some field of the host: its name, address, tags (inherited ones included), vendor, model, platform, role, site, any other detail or a custom field value. Press **Escape** to clear it.
+**Filter box.** The **Filter hosts** box at the top of the **Hosts** view narrows the tree as you type. Every word you type must be found in some field of the host: its name, address, tags (inherited ones included), vendor, model, platform, role, site, any other detail or a custom field value. Press **Escape** to clear it: the folders go back to how they were open before you typed (the host you selected meanwhile stays in view). The tree stays quick with tens of thousands of hosts: while it is still finding the hosts for what you typed, the keys you type meanwhile are taken together.
 
 **Saved filters.** The chips under the box show the filters of `_filters.yaml`. Click one to show only its hosts (click again to show everything). While a filter is applied you can run a snippet or script, send a file or back up configs on exactly the hosts it shows, or delete the filter.
 
@@ -430,6 +430,22 @@ As with CSV, you see a preview first, and existing hosts are replaced only if yo
 - `User` and `IdentityFile` are not imported: set up a credential profile with that username and key file, and name it on the folder. `Match` blocks, `Include` and other keywords are not imported either. The preview lists each one once.
 
 As with the other imports, you see a preview first, and existing hosts are replaced only if you tick them.
+
+### From SecureCRT
+
+**Import from SecureCRT…** reads SecureCRT's XML export (**Tools, Export Settings**) or its `Sessions` folder of `.ini` files, so that someone with hundreds of saved sessions does not retype them.
+
+- Folders become folders, below the folder you import into. A session becomes a host named after it.
+- The host name is the address and the port the port (`[SSH2] Port`, or `Port` for Telnet). The protocol is SSH2, Telnet or Serial, with its line settings (port, baud rate, data bits, parity and stop bits). SSH1 and every other protocol are listed as not supported. The flow control of a serial line is not imported: set it in the host's serial settings.
+- The emulation becomes the terminal type when there is an equivalent (Xterm, VT100, ANSI, Linux); the others are listed. The description becomes the host's description.
+- **Algorithms and Legacy crypto.** SecureCRT's algorithm lists are not imported, and **Legacy crypto is never turned on for you**: its default lists hold old algorithms next to modern ones, and turning it on from them would weaken every host. When a session's list holds only old algorithms, the preview says so, and you turn Legacy crypto on in that host's settings if the device needs it. Logon scripts and send strings are listed as left out and never read.
+- A firewall of the kind `Session:<path>` that names another session of the file becomes the **jump host**. Any other firewall is listed as left out.
+- The **username** of each session proposes a credential profile, one per username, as in the CSV import: you name them on the preview, and a name that is taken by another username, or is a profile for another username, is refused.
+- **A stored password or passphrase is never read.** Its obfuscated value is dropped as the file is read, never decoded and never written, shown or logged; the preview says, for each session that had one, that the stored login was left behind. The report lists the credential profiles to set up in **Credentials**.
+
+As with the other imports, you see a preview first, and existing hosts are replaced only if you tick them.
+
+**Not verified against a real SecureCRT export.** The reader was written from the documented shape of SecureCRT's files (the XML export and the `.ini` session files, in UTF-8 or UTF-16) and tested with made-up files of that shape. Until it has been run on a real export, check the preview with care, above all the ports and serial line settings, and report what a real file does differently.
 
 Every import finishes with a report of what was created, replaced, skipped and what failed. A host whose file was changed or removed in another program after the preview is not replaced: it is listed as failed, and your edit stays.
 

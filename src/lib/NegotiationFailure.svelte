@@ -23,13 +23,28 @@
   const who = $derived(
     failure.jumpHost ? `the jump host ${failure.jumpHost}` : "the device",
   );
+  const group = $derived(failure.refusedGroupSize ?? null);
+  const heading = $derived(
+    group === null
+      ? `No ${nameOf(failure.kind)} algorithm in common with ${who}`
+      : `${who.charAt(0).toUpperCase()}${who.slice(1)} sent a ${group}-bit key-exchange group`,
+  );
+  const reachAnyway =
+    "To reach it anyway, use telnet or serial, or the system's ssh client in a local shell (insecure: it is not checked or logged by the app).";
+  const unsupportedWhy = $derived(
+    group === null
+      ? `none of the ${nameOf(failure.unsupported ?? failure.kind)} algorithms it offers is supported`
+      : group < 2048
+        ? "groups smaller than 2048 bits are refused"
+        : "groups larger than 8192 bits are refused",
+  );
   const advice = $derived(
     failure.legacyCryptoWouldHelp
-      ? `Turning on Legacy crypto would help: set it in the settings of ${
+      ? `${group === null ? "" : "The session takes groups of 3072 bits or more; with Legacy crypto on, 2048 too. "}Turning on Legacy crypto would help: set it in the settings of ${
           failure.jumpHost ? `the jump host ${failure.jumpHost}` : "this host"
         } (or of its folder) and connect again.`
       : failure.unsupported
-        ? `${failure.legacyCrypto ? "Even with legacy crypto on, none" : "Legacy crypto would not help: none"} of the ${nameOf(failure.unsupported)} algorithms it offers is supported. To reach it anyway, use telnet or serial, or the system's ssh client in a local shell (insecure: it is not checked or logged by the app).`
+        ? `${failure.legacyCrypto ? "Even with legacy crypto on, " : "Legacy crypto would not help: "}${unsupportedWhy}. ${reachAnyway}`
         : "",
   );
 </script>
@@ -44,9 +59,7 @@
         ? "unsupported"
         : "no-advice"}
   >
-    <h2>
-      No {nameOf(failure.kind)} algorithm in common with {who}
-    </h2>
+    <h2 data-refused-group={group ?? undefined}>{heading}</h2>
     {#if advice}
       <p data-advice>{advice}</p>
     {/if}

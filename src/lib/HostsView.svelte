@@ -16,7 +16,7 @@
   import Upload from "@lucide/svelte/icons/upload";
   import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
   import X from "@lucide/svelte/icons/x";
-  import TreeFolder from "./TreeFolder.svelte";
+  import HostTree from "./HostTree.svelte";
   import { openView } from "./views";
   import {
     canMoveInto,
@@ -36,6 +36,7 @@
     openScript,
     openSendFile,
     openNornirImport,
+    openSessionImport,
     openSshConfigImport,
     openConfigHistory,
     openFiles,
@@ -74,6 +75,8 @@
 
   /** Whether the list of workspace problems is open. */
   let problemsOpen = $state(false);
+  /** The tree's scrolling element, which the tree draws its rows in. */
+  let treeScroller = $state<HTMLElement>();
 
   /** The item under the pointer while the button is held. */
   let pressed: { item: Item; label: string; x: number; y: number } | null =
@@ -116,6 +119,11 @@
       "ssh-config",
       "Import from SSH config…",
       () => openSshConfigImport(targetFolder()),
+    ],
+    [
+      "securecrt",
+      "Import from SecureCRT…",
+      () => openSessionImport("securecrt", targetFolder()),
     ],
   ];
 
@@ -430,6 +438,11 @@
         action: () => openSshConfigImport(item.path),
       },
       {
+        id: "import-securecrt",
+        label: "Import SecureCRT sessions…",
+        action: () => openSessionImport("securecrt", item.path),
+      },
+      {
         id: "run-snippet",
         label: "Run snippet…",
         action: () => openJob(target, label),
@@ -736,6 +749,7 @@
          and key events. -->
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <nav
+      bind:this={treeScroller}
       class="tree"
       class:drop-target={inventory.dropTarget === ""}
       aria-label="Inventory"
@@ -744,9 +758,9 @@
       {oncontextmenu}
       onkeydown={ontreekeydown}
     >
-      <TreeFolder
-        folder={workspace.tree}
-        depth={0}
+      <HostTree
+        tree={workspace.tree}
+        scroller={treeScroller}
         onconnect={(host) => onconnect(host)}
         {ondetails}
       />
@@ -825,6 +839,7 @@
         data-open-csv-import={kind === "csv" || undefined}
         data-open-nornir-import={kind === "nornir" || undefined}
         data-open-ssh-config-import={kind === "ssh-config" || undefined}
+        data-open-securecrt-import={kind === "securecrt" || undefined}
         onclick={() => {
           adding = null;
           action();

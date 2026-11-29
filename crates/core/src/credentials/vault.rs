@@ -78,14 +78,24 @@ const ALGORITHM: &str = "argon2id";
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
 const MIN_SALT_LEN: usize = 16;
-/// The most memory a header may ask the key derivation for (4 GiB): a
-/// damaged or hostile header must not exhaust the machine.
-const MAX_MEMORY_KIB: u32 = 4 * 1024 * 1024;
+/// The most memory a header may ask the key derivation for (1 GiB, 16
+/// times the default): a damaged or hostile header must not exhaust the
+/// machine (#98; it was 4 GiB).
+const MAX_MEMORY_KIB: u32 = 1024 * 1024;
 /// The most passes and lanes a header may ask for (the default asks 3 and
 /// 4): without a bound, a file someone altered could make unlocking run
-/// for ever.
-const MAX_ITERATIONS: u32 = 16;
-const MAX_PARALLELISM: u32 = 16;
+/// for ever. With the memory's bound, an unlock costs at most seconds
+/// (#98; they were 16 and 16).
+const MAX_ITERATIONS: u32 = 10;
+const MAX_PARALLELISM: u32 = 8;
+/// The largest vault file (32 MiB), read or written (#98). Most vaults
+/// hold kilobytes; one entry of the largest size Credential Manager takes
+/// (2,560 bytes) is about 5.5 KB sealed (hex doubles it), so this holds
+/// some 6,000 of them. A larger file is refused before it is read, so that
+/// a file someone put in its place cannot make unlocking take long or use
+/// much memory; and the app refuses to write one, so that it never writes
+/// a vault it would then refuse.
+const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// The shortest new master password.
 const MIN_PASSWORD_CHARS: usize = 8;
 /// A temporary file of the vault's older than this was left by a write that
@@ -317,6 +327,9 @@ impl Vault {
         // Held as a body first, so its secrets are wiped on any failure.
         let body = Body::from_contents(contents);
         usable_password(password)?;
+        within_limits(&kdf).map_err(|_| {
+            VaultError::Invalid("these key parameters are beyond the app's limits".into())
+        })?;
         if Self::exists(path) {
             return Err(VaultError::AlreadyExists);
         }
@@ -462,6 +475,10 @@ impl Vault {
         sealed.checksum = sealed.digest();
         let file = serde_json::to_vec_pretty(&sealed)
             .map_err(|error| VaultError::Io(format!("cannot encode the file: {error}")))?;
+        // Before anything is written: the file on the disk stays as it was.
+        if file.len() as u64 > MAX_FILE_BYTES {
+            return Err(VaultError::Invalid(too_large(body, file.len())));
+        }
         write_atomically(&self.path, &file).map_err(|error| VaultError::Io(error.to_string()))
     }
 }
@@ -525,21 +542,66 @@ fn store_error(error: VaultError) -> StoreError {
     StoreError(error.to_string())
 }
 
+/// Why contents that would seal to `size` bytes are not saved: the bound,
+/// and the largest secret (or how many entries there are).
+fn too_large(body: &Body, size: usize) -> String {
+    let mib = |bytes: f64| bytes / (1024.0 * 1024.0);
+    let largest = body
+        .secrets
+        .iter()
+        .map(|((scope, _), (name, value))| (value.expose().len(), scope, name))
+        .max_by_key(|(len, _, _)| *len);
+    let what = match largest {
+        Some((len, scope, name)) if len >= 64 * 1024 => format!(
+            "its largest secret, {name:?} of workspace {scope}, is {:.1} MiB",
+            mib(len as f64)
+        ),
+        _ => format!(
+            "it holds {} profiles and {} secrets",
+            body.profiles.len(),
+            body.secrets.len()
+        ),
+    };
+    format!(
+        "the vault would be {:.1} MiB, more than the {} MiB a vault may be ({what}); this change \
+         was not saved, and the vault is as it was",
+        mib(size as f64),
+        MAX_FILE_BYTES / (1024 * 1024)
+    )
+}
+
+/// Whether a key derivation's cost is within what the app ever asks for;
+/// `Err` says what is beyond it.
+fn within_limits(kdf: &KdfParams) -> Result<(), &'static str> {
+    if kdf.memory_kib > MAX_MEMORY_KIB {
+        return Err("its key parameters ask for too much memory");
+    }
+    if kdf.iterations > MAX_ITERATIONS || kdf.parallelism > MAX_PARALLELISM {
+        return Err("its key parameters ask for more passes or lanes than the app ever writes");
+    }
+    Ok(())
+}
+
+/// The file at `path`, read whole if it is no larger than
+/// [`MAX_FILE_BYTES`]; `None` if it is larger (looked at before reading,
+/// and read no further than one byte past the bound, should it grow).
+fn read_bounded(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let file = fs::File::open(path)?;
+    if file.metadata()?.len() > MAX_FILE_BYTES {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= MAX_FILE_BYTES).then_some(bytes))
+}
+
 fn derive_key(
     password: &str,
     kdf: &KdfParams,
     salt: &[u8],
 ) -> Result<Zeroizing<[u8; 32]>, VaultError> {
-    if kdf.memory_kib > MAX_MEMORY_KIB {
-        return Err(VaultError::Damaged(
-            "its key parameters ask for too much memory".into(),
-        ));
-    }
-    if kdf.iterations > MAX_ITERATIONS || kdf.parallelism > MAX_PARALLELISM {
-        return Err(VaultError::Damaged(
-            "its key parameters ask for more passes or lanes than the app ever writes".into(),
-        ));
-    }
+    within_limits(kdf).map_err(|why| VaultError::Damaged(why.into()))?;
     let params = Params::new(kdf.memory_kib, kdf.iterations, kdf.parallelism, Some(32))
         .map_err(|error| VaultError::Damaged(format!("its key parameters are invalid: {error}")))?;
     let mut key = Zeroizing::new([0u8; 32]);
@@ -671,20 +733,27 @@ fn wait_for_writer(vault: &Path) {
 /// found missing (or refused) is read again once a writer is done.
 fn read_sealed(path: &Path, held: Option<&WriteLock>) -> Result<(Sealed, Vec<u8>), VaultError> {
     use std::io::ErrorKind::{NotFound, PermissionDenied};
-    let bytes = match (fs::read(path), held) {
+    let bytes = match (read_bounded(path), held) {
         // Windows, while another copy renames over the file: the name
         // missing, or the old file going away ("access denied") for a
         // moment.
         (Err(error), None) if matches!(error.kind(), NotFound | PermissionDenied) => {
             wait_for_writer(path);
-            fs::read(path)
+            read_bounded(path)
         }
         (read, _) => read,
     };
-    let bytes = bytes.map_err(|error| match error.kind() {
-        NotFound => VaultError::NoVault,
-        _ => VaultError::Io(error.to_string()),
-    })?;
+    let bytes = bytes
+        .map_err(|error| match error.kind() {
+            NotFound => VaultError::NoVault,
+            _ => VaultError::Io(error.to_string()),
+        })?
+        .ok_or_else(|| {
+            VaultError::Damaged(format!(
+                "it is larger than any vault ({} MiB at most)",
+                MAX_FILE_BYTES / (1024 * 1024)
+            ))
+        })?;
     let sealed: Sealed = serde_json::from_slice(&bytes).map_err(|_| {
         VaultError::Damaged("it cannot be read (cut short, or not a vault file)".into())
     })?;
@@ -702,6 +771,11 @@ fn read_sealed(path: &Path, held: Option<&WriteLock>) -> Result<(Sealed, Vec<u8>
             "it names an unknown key derivation ({})",
             sealed.kdf.algorithm
         )));
+    }
+    // Before any work: `check` (and so `enodix-cli`, before it asks for the
+    // password), `unlock` and every reread refuse the same costs.
+    if let Err(why) = within_limits(&sealed.kdf.params) {
+        return Err(VaultError::Damaged(why.into()));
     }
     if sealed.digest() != sealed.checksum {
         return Err(VaultError::Damaged(

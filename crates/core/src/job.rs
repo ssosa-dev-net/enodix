@@ -215,6 +215,11 @@ struct PlannedScript {
     root: PathBuf,
     /// What the interpreter runs.
     run: ScriptRun,
+    /// The workspace's credential scope: what the job's token is for (#95).
+    scope: String,
+    /// The credential profiles the job's token gives out: its hosts' and
+    /// their jump hosts' (#95).
+    profiles: Vec<String>,
 }
 
 /// What the interpreter of a script step runs.
@@ -742,10 +747,14 @@ pub fn plan(
         JobStep::Script { path } => Some(PlannedScript {
             root: workspace.root().to_path_buf(),
             run: ScriptRun::File(workspace.script_file(path)?),
+            scope: workspace.credential_scope(),
+            profiles: Vec::new(),
         }),
         JobStep::Enrich => Some(PlannedScript {
             root: workspace.root().to_path_buf(),
             run: ScriptRun::Module(crate::enrich::ENRICH_MODULE),
+            scope: workspace.credential_scope(),
+            profiles: Vec::new(),
         }),
         _ => None,
     };
@@ -815,6 +824,10 @@ pub fn plan(
                 reason,
             }),
         }
+    }
+
+    if let Some(script) = &mut plan.script {
+        script.profiles = script_profiles(workspace, &plan.hosts);
     }
 
     let JobStep::Snippet { name, answers } = step else {
@@ -1291,6 +1304,26 @@ fn tunnelled(
             Ok(KeyPlace::of(&target))
         }
     }
+}
+
+/// The credential profiles a script job's hosts log in with, and their
+/// jump hosts: all its token gives out (#95).
+fn script_profiles(workspace: &Workspace, hosts: &[PlannedHost]) -> Vec<String> {
+    let mut profiles = Vec::new();
+    for planned in hosts {
+        let Some(host) = workspace.resolve_host(&planned.id) else {
+            continue;
+        };
+        let chain = workspace.jump_chain(&host).unwrap_or_default();
+        for each in std::iter::once(&host).chain(chain.iter()) {
+            if let Some(profile) = &each.settings.credential_profile {
+                if !profiles.contains(&profile.value) {
+                    profiles.push(profile.value.clone());
+                }
+            }
+        }
+    }
+    profiles
 }
 
 fn skip(error: ProfileError) -> SkipReason {

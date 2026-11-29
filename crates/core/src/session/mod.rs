@@ -839,6 +839,9 @@ pub struct SessionManager {
 
 struct Inner {
     next_id: AtomicU64,
+    /// The number the next connection of any session gets
+    /// ([`SessionManager::connection`]).
+    next_connection: AtomicU64,
     output: OutputOptions,
     /// The host keys SSH sessions trust without asking.
     known_hosts: KnownHosts,
@@ -893,6 +896,11 @@ struct Entry {
     channel_agent: bool,
     /// `None` once the session has closed.
     open: Option<SessionHandle>,
+    /// The number of its latest connection: each open and reconnect gets a
+    /// new one (#116: a paste planned before a reconnect is not sent after).
+    connection: u64,
+    /// What its latest connection writes in ([`SessionManager::encoding`]).
+    encoding: Encoding,
 }
 
 /// What a duplicate keeps of the session it copies.
@@ -959,6 +967,7 @@ impl SessionManager {
         Self {
             inner: Arc::new(Inner {
                 next_id: AtomicU64::new(0),
+                next_connection: AtomicU64::new(1),
                 output: options,
                 known_hosts,
                 serial_ports,
@@ -1150,6 +1159,8 @@ impl SessionManager {
                 agent_live: Arc::new(AtomicBool::new(false)),
                 channel_agent,
                 open: None,
+                connection: 0,
+                encoding: Encoding::Utf8,
             },
         );
         let entry = sessions.get_mut(&id).expect("just added");
@@ -1297,6 +1308,7 @@ impl SessionManager {
         size: TerminalSize,
         parent: Option<mpsc::UnboundedSender<Command>>,
     ) -> SessionEvents {
+        entry.connection = self.inner.next_connection.fetch_add(1, Ordering::Relaxed);
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         // Unbounded, so the transport never waits on the consumer and keeps
         // taking commands; flow control bounds the output queued here.
@@ -1328,6 +1340,7 @@ impl SessionManager {
         } else {
             entry.options.encoding
         };
+        entry.encoding = encoding;
         let forward_options = if channel {
             Vec::new()
         } else {
@@ -1618,6 +1631,22 @@ impl SessionManager {
             return Err(SessionError::NotConnected);
         }
         Ok(session.watchers.watch())
+    }
+
+    /// The number of the session `id`'s latest connection: another after
+    /// each reconnect, never one an earlier connection had. `None`: no such
+    /// session.
+    pub fn connection(&self, id: SessionId) -> Option<u64> {
+        self.inner.sessions().get(&id).map(|entry| entry.connection)
+    }
+
+    /// The encoding the session `id`'s latest connection writes in, as
+    /// it was when it connected (a later edit of its host waits for the
+    /// next connection): UTF-8 for a local session and a second channel,
+    /// else its options' [`OpenOptions::encoding`]. What a paste is planned
+    /// and checked in (#116). `None`: no such session.
+    pub fn encoding(&self, id: SessionId) -> Option<Encoding> {
+        self.inner.sessions().get(&id).map(|entry| entry.encoding)
     }
 
     /// Whether the session `id` is open and connected.

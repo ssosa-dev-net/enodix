@@ -31,6 +31,22 @@ The core's integration tests and their support, the interface tests, the contain
   containerlab suite and the installer checks (they need the lab, Windows
   Sandbox). The smoke test is, since #72: see "Smoke test in CI" below.
 
+- The credential agent's escape tests, opt-in at build time (#95):
+  `crates/core/tests/credential_agent_escapes.rs` is built only with the
+  `escape-tests` feature of `enodix-core` (`required-features` on its
+  `[[test]]` entry), so `cargo test --workspace`, `npm test` and
+  `npm run check` neither build nor run it. Why: that test binary starts
+  processes through WMI and starts one naming a false parent
+  (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`), which is what malware does, and
+  antivirus programs (Bitdefender here) quarantine it. Its spoofing and WMI
+  helpers stay inside that file, never in `tests/support`, which every test
+  binary links. CI runs it on both runners as its own step, "Credential
+  agent escape tests (opt-in)": clippy on that target, then `cargo test -p
+  enodix-core --features escape-tests --test credential_agent_escapes`. Run
+  it by hand the same way, on a machine whose antivirus allows it. Tests
+  that need no escape helper are in the default suite
+  (`credential_agent.rs`, `credential_agent_jobs.rs`).
+
 - The shell's tests (#70, `src-tauri/src/tests/`, `cargo test -p
   enodix`; part of `npm test` and of CI on Linux and Windows). The app as
   `run` builds it (`with_app`: its state, its main window, every command)
@@ -150,7 +166,14 @@ The core's integration tests and their support, the interface tests, the contain
   `keyBindings.test.ts` (`typedLetter`, `chordsOf`, `bindingOf` on QWERTY,
   AZERTY, Dvorak and Russian), `groupPaste.test.ts` (the group changing
   while asked, before asking, or unseen by the window sends nothing; lines
-  from other windows). Not covered here: App's own snippet routing (view,
+  from other windows), `HostTree.test.ts` (#146: a tree of 5,100 rows
+  puts a screenful in the page and the scrolled-to rows when scrolled, a
+  host selected far below is scrolled to, a small tree keeps every row,
+  rows say their place among all (`aria-posinset`/`aria-setsize`), words
+  typed while the core matches wait and only the last are asked, clearing
+  it puts the
+  folders back; `src/test/HostTreeHost.svelte` gives the scroller the
+  height and scroll position jsdom lacks). Not covered here: App's own snippet routing (view,
   palette and bound key all call the tab's `sendText`; App is not
   mounted), mouse reports, real layout and the WebGL renderer (the smoke
   test has those).
@@ -555,6 +578,11 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   `legacy_crypto.rs`: it sends its KEXINIT and nothing more, so the app's
   failure card is `unsupported` and offers the system's ssh client, which
   hangs in its key exchange (the smoke's 22728, in `screensOf080`).
+  `--small-group-device <port>` runs a server with the same logins that
+  does only the group exchange (`diffie-hellman-group-exchange-sha256`
+  and `-sha1`) and sends a 1024-bit group (`ServerQuirks::send_group`,
+  #83): the app refuses it even with legacy crypto on (the smoke's 22730,
+  in `screensOf080`).
 - `scripts/linux-desktop-check.mjs` (`npm run test:linux-desktop`, #114) —
   drives the installed Linux app (or an AppImage) over WebDriver
   (`tauri-driver` + `WebKitWebDriver`) through docs/linux.md's desktop
@@ -805,6 +833,47 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   and nothing fails. Not established: whether the 13.8 MB/s is the app's
   limit or the test server's (one connection, the in-process russh
   server).
+  **#146, judged against main** (2026-11-29, `--against` main's build of
+  422282c, 20,000 hosts in 200 folders, 5 runs each, both builds in turns
+  on a machine 78-96% busy with other builds, calibrations within 10%:
+  judged; `saveHostMs` added to the script in the same pull request):
+
+  | 20,000 hosts / 200 folders     | main (422282c) | #146    |
+  | ------------------------------ | -------------- | ------- |
+  | Filter showing every host      | 4,089 ms       | 208 ms  |
+  | its longest frame              | 4,067 ms       | 63 ms   |
+  | DOM nodes then                 | 202,571        | 512     |
+  | Keystroke: longest frame       | 212 ms         | 18 ms   |
+  | Keystroke: worst of eight      | 1,964 ms       | 33 ms   |
+  | Keystroke: to drawn            | 264 ms         | 152 ms  |
+  | Scrolling every host           | 36 fps         | 160 fps |
+  | Heap after 7 filter changes    | 393 MB         | 32 MB   |
+  | Saving one host (`host_save`)  | 6,727 ms       | 292 ms  |
+  | Start to the tree              | 14.0 s         | 13.4 s  |
+
+  All "better" beyond margin and spread except the start (the core
+  reading 20,000 files, not changed: "same") and the scroll's longest
+  frame. The display ran at 160-180 frames a second under that load; an
+  earlier run at 78-83% load gave 234 fps scrolling (display 240) and the
+  same other figures. "To drawn" then included a 120 ms pause before the
+  filter was matched; `saveHostMs` is the save reading one file plus the
+  whole `WorkspaceView` sent back and the page taking it (#146 left that
+  as it was). The baseline file was not remade (the machine was never
+  quiet).
+  **The review's judged run at 5,000 hosts** found that pause worse there:
+  `keystrokeSettleMs` 43.7 ms on main against 75 ms (ranges 34-47 and
+  73-77). The pause was replaced: words typed while a match is with the
+  core wait for it, the last of them matched then. Judged again (both
+  against main's build of 422282c, 5 runs each, in turns):
+
+  | Keystroke: to drawn (`keystrokeSettleMs`) | main            | #146            |
+  | ----------------------------------------- | --------------- | --------------- |
+  | 5,000 hosts (32-42% busy, judged)         | 26.6 (19-30) ms | 10.7 (9-12) ms  |
+  | 20,000 hosts (59-84% busy, judged)        | 233 (155-297) ms | 21.7 (18-26) ms |
+
+  Nothing else came out worse in either; at 5,000 hosts the filter showing
+  every host took 30 ms (main 553), scrolling 239 fps (181), a save 49 ms
+  (1,046); at 20,000 hosts 83 ms (3,607), 224 fps (48), 346 ms (6,137).
 - Windows Sandbox (#139, `scripts/sandbox.mjs`, `scripts/sandbox-inside.ps1`,
   `scripts/sandbox-installer.ps1`). `npm run smoke:sandbox [-- --no-network]
   [-- --vgpu]` and `npm run test:installer:sandbox -- --old <setup.exe>
@@ -955,7 +1024,10 @@ isolate` taken out, the run fails on the host-key question's Trust once
   moved shortcut, a refused key, a snippet key sending once) and the
   Dracula colour scheme read from the xterm theme; and the
   `--unsupported-device` stand-in's card, **Open with the system ssh
-  (insecure)** and the **Insecure** tab. It leaves nothing behind (hosts,
+  (insecure)** and the **Insecure** tab; and the `--small-group-device`
+  card for a refused 1024-bit key-exchange group, with its system ssh
+  offer (#83; written without being run, the smoke is not run locally).
+  It leaves nothing behind (hosts,
   snippets file, preferences reset). The serial file transfer is not in
   it: the smoke test has no serial port (a virtual one needs a driver
   the runner cannot install, or a test seam in the core: #73 is open for

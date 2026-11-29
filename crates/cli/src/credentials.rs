@@ -6,13 +6,23 @@
 //! nobody attends cannot open it.
 //!
 //! Secrets go to stdout only, and the buffers that held them are wiped.
+//!
+//! The user's yes to the running app (#95) is proven by an approval the app
+//! hands out with it. Run with [`APPROVAL_OPTION`], the binary reads the
+//! approval it was given from the first line of its standard input and
+//! prints the one the app hands out, if any, as the JSON's `approval`: the
+//! Python package keeps it in memory and gives it to the next run. Without
+//! it (by hand), every run is asked again.
 
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use enodix_core::app_state::resolved_path;
 use enodix_core::credentials::{
-    vault_file, AgentEndpoint, AgentStore, CredentialStore, HostCredentials, KeychainStore,
-    NamedSecret, Profiles, RemovedEntries, Secrets, StoreError, Vault, VaultError, VaultStatus,
+    vault_file, AgentApproval, AgentEndpoint, AgentStore, CredentialStore, HostCredentials,
+    KeychainStore, NamedSecret, Profiles, RemovedEntries, Secrets, StoreError, Vault, VaultError,
+    VaultStatus,
 };
 use enodix_core::data_folders::{name_in_use, NameFolders, NameInUse, FORMER_IDENTIFIERS};
 use enodix_core::job::script::ScriptTargets;
@@ -20,6 +30,59 @@ use enodix_core::workspace::{HostId, Workspace};
 use zeroize::Zeroize;
 
 use crate::{print, unknown_option, Failure, END_OF_OPTIONS};
+
+/// The option, before the command, that reads the approval from standard
+/// input and prints the one handed out (see the module).
+pub const APPROVAL_OPTION: &str = "--approval-from-stdin";
+
+/// The longest approval line read.
+const MOST_APPROVAL: u64 = 4096;
+
+/// What [`APPROVAL_OPTION`] read (`Some(None)`: the option, no approval
+/// yet); unset without it.
+static GIVEN_APPROVAL: OnceLock<Option<AgentApproval>> = OnceLock::new();
+
+/// Reads the approval this run was given: the first line of standard
+/// input (empty: none).
+pub(crate) fn read_approval() -> Result<(), Failure> {
+    let mut line = String::new();
+    std::io::Read::take(std::io::stdin().lock(), MOST_APPROVAL)
+        .read_line(&mut line)
+        .map_err(|error| Failure::Error(format!("cannot read the approval: {error}")))?;
+    let text = line.trim();
+    let approval = (!text.is_empty()).then(|| AgentApproval::from_text(text));
+    line.zeroize();
+    GIVEN_APPROVAL
+        .set(approval)
+        .map_err(|_| Failure::Usage(format!("{APPROVAL_OPTION} given twice")))
+}
+
+/// The approval to print: the one the app handed out, if the run was asked
+/// for it ([`APPROVAL_OPTION`]).
+pub(crate) fn approval_to_print(store: &Opened) -> Option<AgentApproval> {
+    GIVEN_APPROVAL.get()?;
+    match store {
+        Opened::Agent(agent) => agent.received_approval(),
+        Opened::Here(_) => None,
+    }
+}
+
+/// Where a command reads credentials from ([`open_store`]).
+pub(crate) enum Opened {
+    /// The running app.
+    Agent(AgentStore),
+    /// The keychain or the vault, read here.
+    Here(Box<dyn CredentialStore>),
+}
+
+impl Opened {
+    pub(crate) fn store(&self) -> &dyn CredentialStore {
+        match self {
+            Self::Agent(agent) => agent,
+            Self::Here(store) => store.as_ref(),
+        }
+    }
+}
 
 /// The app's user-visible name, for messages.
 pub const PRODUCT: &str = env!("ENODIX_PRODUCT_NAME");
@@ -52,10 +115,13 @@ pub fn host(args: &[String]) -> Result<(), Failure> {
         )));
     }
     let store = open_store()?;
-    let profile = Profiles::new(store.as_ref(), &workspace)
+    let profile = Profiles::new(store.store(), &workspace)
         .host_profile(&id)
         .map_err(|error| Failure::Error(error.to_string()))?;
-    print_secret(&HostCredentials::new(id, profile))
+    print_secret(
+        &HostCredentials::new(id, profile),
+        approval_to_print(&store),
+    )
 }
 
 /// `secret <workspace> <name>`.
@@ -65,11 +131,11 @@ pub fn secret(args: &[String]) -> Result<(), Failure> {
     let workspace = open_workspace(root)?;
     crate::job_scope(&workspace)?;
     let store = open_store()?;
-    let value = Secrets::new(store.as_ref(), &workspace)
+    let value = Secrets::new(store.store(), &workspace)
         .get(name)
         .map_err(|error| Failure::Error(error.to_string()))?
         .ok_or_else(|| Failure::Error(format!("there is no secret called {name}")))?;
-    print_secret(&NamedSecret::new(name, value))
+    print_secret(&NamedSecret::new(name, value), approval_to_print(&store))
 }
 
 /// `clear-keychain --yes`: removes every credential profile and named
@@ -206,13 +272,29 @@ fn open_workspace(root: &str) -> Result<Workspace, Failure> {
         .map_err(|error| Failure::Error(error.to_string()))
 }
 
-fn print_secret(value: &impl serde::Serialize) -> Result<(), Failure> {
-    let mut json = serde_json::to_string_pretty(value)
+fn print_secret(
+    value: &impl serde::Serialize,
+    approval: Option<AgentApproval>,
+) -> Result<(), Failure> {
+    let printed = WithApproval {
+        value,
+        approval: approval.as_ref().map(AgentApproval::as_str),
+    };
+    let mut json = serde_json::to_string_pretty(&printed)
         .map_err(|error| Failure::Error(format!("cannot write the answer: {error}")))?;
     json.push('\n');
     let printed = print(&json);
     json.zeroize();
     printed
+}
+
+/// What a command prints, with the approval handed out, if any.
+#[derive(serde::Serialize)]
+pub(crate) struct WithApproval<'a, T: serde::Serialize> {
+    #[serde(flatten)]
+    pub(crate) value: &'a T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) approval: Option<&'a str>,
 }
 
 /// The app's per-user data folder: as the app finds it (Tauri's app data
@@ -277,7 +359,7 @@ fn platform_data_folder() -> Option<PathBuf> {
 
 /// Where the credentials are read from: the running app if it can answer,
 /// else the store itself.
-pub(crate) fn open_store() -> Result<Box<dyn CredentialStore>, Failure> {
+pub(crate) fn open_store() -> Result<Opened, Failure> {
     let data = data_folder()?;
     let mut app_locked = false;
     let agent = AgentStore::connect(&AgentEndpoint::for_data_folder(&data))
@@ -288,19 +370,22 @@ pub(crate) fn open_store() -> Result<Box<dyn CredentialStore>, Failure> {
             .map_err(|error| Failure::Error(error.to_string()))?
         {
             VaultStatus::Locked => app_locked = true,
-            VaultStatus::Off | VaultStatus::Unlocked => return Ok(Box::new(agent)),
+            VaultStatus::Off | VaultStatus::Unlocked => {
+                let given = GIVEN_APPROVAL.get().cloned().flatten();
+                return Ok(Opened::Agent(agent.with_approval(given)));
+            }
         }
     }
     let vault = vault_file(&data);
     if Vault::exists(&vault) {
-        return Ok(Box::new(unlock(&vault, app_locked)?));
+        return Ok(Opened::Here(Box::new(unlock(&vault, app_locked)?)));
     }
     if !KeychainStore::is_supported() {
         return Err(Failure::Error(format!(
             "no credentials are stored: on this system {PRODUCT} keeps them only in its vault, which is not turned on (Preferences, Security)"
         )));
     }
-    Ok(Box::new(keychain()))
+    Ok(Opened::Here(Box::new(keychain())))
 }
 
 /// Opens the vault with the master password, asked on the terminal (up to

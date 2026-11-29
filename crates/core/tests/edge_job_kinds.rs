@@ -489,6 +489,11 @@ async fn closing_the_app_while_a_file_is_sent_ends_it_and_says_what_was_left() {
                 "{output}"
             );
             assert!(!partial.exists(), "the partial file stayed on the device");
+            // Nor under its temporary name (#168).
+            let left: Vec<_> = fs::read_dir(served.path().join("images"))
+                .map(|d| d.map(|e| e.unwrap().file_name()).collect())
+                .unwrap_or_default();
+            assert!(left.is_empty(), "left on the device: {left:?}");
         } else {
             assert!(output.contains("Cancelled:"), "{output}");
             assert!(!output.contains("was removed"), "{output}");

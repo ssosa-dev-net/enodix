@@ -12,14 +12,14 @@ use std::fs;
 use std::hash::BuildHasher;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use enodix_core::credentials::{
-    vault_file, ActiveStore, AgentEndpoint, AgentServer, CredentialProfile, CredentialStore,
-    KdfParams, MemoryStore, ProfileAuth, ScopedProfile, ScopedSecret, SecretValue, StoreContents,
-    Vault,
+    vault_file, ActiveStore, AgentAccess, AgentEndpoint, AgentServer, CredentialProfile,
+    CredentialStore, KdfParams, MemoryStore, ProfileAuth, ScopedProfile, ScopedSecret, SecretValue,
+    StoreContents, Vault,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -95,7 +95,31 @@ impl Setup {
     }
 
     fn serve(&self, store: Arc<dyn CredentialStore>) -> AgentServer {
-        AgentServer::start(AgentEndpoint::for_data_folder(&self.data), store).unwrap()
+        AgentServer::start(
+            AgentEndpoint::for_data_folder(&self.data),
+            store,
+            approving(SCOPE),
+        )
+        .unwrap()
+    }
+
+    /// Runs the binary with no terminal, `stdin` on its standard input.
+    fn run_with_input(&self, args: &[&str], stdin: &str) -> Output {
+        let mut command = self.command(args);
+        without_terminal(&mut command);
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the binary starts");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
     }
 
     fn create_vault(&self) {
@@ -780,6 +804,20 @@ fn files(folder: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     found
 }
 
+/// What the agent answers a program outside a job (this test) once the
+/// user has said yes: here, the user always says yes at once (#95).
+fn approving(scope: &str) -> std::sync::Arc<AgentAccess> {
+    let access = AgentAccess::open_to(scope);
+    let answering = std::sync::Arc::downgrade(&access);
+    access.on_question(move |question| {
+        if let Some(access) = answering.upgrade() {
+            access.answer_question(question.id, true);
+        }
+        true
+    });
+    access
+}
+
 /// `clear-keychain` removes the entries under the app's identifier and
 /// under each former one (#185; here this test's own prefixes, the former
 /// ones the current with a part after it), and nothing under another
@@ -993,4 +1031,93 @@ fn identifier() -> String {
     let config: Value = serde_json::from_str(include_str!("../../../src-tauri/tauri.conf.json"))
         .expect("tauri.conf.json is JSON");
     config["identifier"].as_str().unwrap().to_owned()
+}
+
+// --- The approval of the user's yes (#95, R5-1) ---
+
+/// An agent whose user says yes to every question, counting them.
+fn counting(setup: &Setup) -> (AgentServer, Arc<Mutex<usize>>) {
+    let access = AgentAccess::open_to(SCOPE);
+    let asked = Arc::new(Mutex::new(0usize));
+    let counting = asked.clone();
+    let answering = Arc::downgrade(&access);
+    access.on_question(move |question| {
+        *counting.lock().unwrap() += 1;
+        if let Some(access) = answering.upgrade() {
+            access.answer_question(question.id, true);
+        }
+        true
+    });
+    let agent = AgentServer::start(
+        AgentEndpoint::for_data_folder(&setup.data),
+        memory_store(),
+        access,
+    )
+    .unwrap();
+    (agent, asked)
+}
+
+/// With `--approval-from-stdin` the binary reads the approval on stdin and
+/// prints the one handed out: the next run that shows it is not asked.
+/// Without it (by hand), every run is asked, and no approval is printed.
+#[test]
+fn an_approval_given_on_stdin_answers_without_asking_and_by_hand_each_run_asks() {
+    let setup = Setup::new();
+    let (_app, asked) = counting(&setup);
+    let ws = setup.ws();
+    let args = ["--approval-from-stdin", "credentials", ws, "site/r1.yaml"];
+
+    // None yet: asked, and the approval is printed with the login.
+    let first = setup.run_with_input(&args, "\n");
+    let mut printed = answered(&first);
+    let approval = printed["approval"].as_str().unwrap().to_string();
+    assert_eq!(approval.len(), 64);
+    printed.as_object_mut().unwrap().remove("approval");
+    assert_eq!(printed, r1_credentials());
+    assert_eq!(*asked.lock().unwrap(), 1);
+    assert!(!stderr(&first).contains(&approval));
+
+    // Shown: not asked, nothing new printed; a secret too.
+    let shown = setup.run_with_input(&args, &format!("{approval}\n"));
+    assert_eq!(answered(&shown), r1_credentials());
+    let secret = setup.run_with_input(
+        &["--approval-from-stdin", "secret", ws, "netbox-token"],
+        &format!("{approval}\r\n"),
+    );
+    assert_eq!(answered(&secret), netbox_token());
+    assert_eq!(*asked.lock().unwrap(), 1);
+
+    // A wrong one: asked again, and a new one printed.
+    let wrong = setup.run_with_input(&args, &format!("{}\n", "f".repeat(64)));
+    let other = answered(&wrong)["approval"].as_str().unwrap().to_string();
+    assert_ne!(other, approval);
+    assert_eq!(*asked.lock().unwrap(), 2);
+
+    // By hand: each run asks, and prints no approval.
+    for count in 3..5 {
+        let by_hand = answered(&setup.run(&["credentials", ws, "site/r1.yaml"]));
+        assert_eq!(by_hand, r1_credentials());
+        assert_eq!(*asked.lock().unwrap(), count);
+    }
+    // Nothing on stdin at all: as none.
+    let empty = setup.run_with_input(&args, "");
+    assert!(answered(&empty)["approval"].is_string());
+}
+
+#[test]
+fn the_approval_option_goes_before_the_command_once() {
+    let setup = Setup::new();
+    let twice = setup.run_with_input(
+        &[
+            "--approval-from-stdin",
+            "--approval-from-stdin",
+            "secret",
+            setup.ws(),
+            "x",
+        ],
+        "\n\n",
+    );
+    assert_eq!(twice.status.code(), Some(2), "{}", stderr(&twice));
+    let after = setup.run_with_input(&["secret", setup.ws(), "x", "--approval-from-stdin"], "\n");
+    assert_eq!(after.status.code(), Some(2), "{}", stderr(&after));
 }

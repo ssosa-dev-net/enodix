@@ -60,7 +60,7 @@ import os from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
-// Ports of its own: the smoke test's are 22722-22729 and 9333.
+// Ports of its own: the smoke test's are 22722-22730 and 9333.
 const SSH_PORT = 22922;
 const DEVTOOLS_PORT = 9533;
 const USERNAME = "engineer";
@@ -723,6 +723,24 @@ async function measureHosts(workspace, size) {
     await settled(client, 500, 180_000);
   }
   const heapAfterFiltersMB = await heapMB(client);
+
+  // Saving one host, as the host editor's Save does (host_save, the
+  // workspace view sent back included), three times 2.5 s apart (the live
+  // reload after each runs meanwhile); the median.
+  const saveHostMs = await client.evaluate(`(async () => {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    const view = await invoke("workspace_current");
+    const host = view.tree.folders[0].hosts[0];
+    const times = [];
+    for (let i = 0; i < 3; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+      const start = performance.now();
+      await invoke("host_save", { host: { ...host, description: "measured " + i } });
+      times.push(performance.now() - start);
+    }
+    times.sort((a, b) => a - b);
+    return times[1];
+  })()`);
   const window = await client.evaluate(
     `[innerWidth, innerHeight, devicePixelRatio]`,
   );
@@ -744,6 +762,7 @@ async function measureHosts(workspace, size) {
       [`${p}scrollLongestFrameMs`]: scroll.longest,
       [`${p}heapStartMB`]: heapStartMB,
       [`${p}heapAfterFiltersMB`]: heapAfterFiltersMB,
+      [`${p}saveHostMs`]: saveHostMs,
       displayFps: display.fps,
     },
     window,

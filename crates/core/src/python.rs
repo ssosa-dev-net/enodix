@@ -917,7 +917,8 @@ pub fn create_environment(
         all.extend(args.iter().map(|arg| arg.to_os_string()));
         all
     };
-    let mut steps: Vec<(String, &OsStr, Vec<OsString>)> = vec![(
+    // The third part says whether pip installs from the index, pinned.
+    let mut steps: Vec<(String, &OsStr, Vec<OsString>, bool)> = vec![(
         format!(
             "{} the environment in {} with Python {}",
             if plan.existing {
@@ -930,6 +931,7 @@ pub fn create_environment(
         ),
         plan.base.executable.as_os_str(),
         vec!["-m".into(), "venv".into(), plan.environment.clone().into()],
+        false,
     )];
     for install in &plan.installs {
         match &install.source {
@@ -942,6 +944,7 @@ pub fn create_environment(
                     OsStr::new("--no-deps"),
                     path.as_os_str(),
                 ]),
+                false,
             )),
             InstallSource::Index => {}
         }
@@ -962,9 +965,10 @@ pub fn create_environment(
             format!("installing {} from the package index", names.join(", ")),
             interpreter,
             pip(&args),
+            true,
         ));
     }
-    for (step, program, args) in steps {
+    for (step, program, mut args, pinned) in steps {
         progress(SetupProgress::Step {
             description: capitalised(&step),
         });
@@ -972,6 +976,24 @@ pub fn create_environment(
             step: step.clone(),
             reason: format!("no private folder to run it in could be made: {error}"),
         })?;
+        if pinned {
+            // Every library and what it needs at the version of
+            // `python/constraints.txt` (#98), and only from wheels: a
+            // release without wheels for this Python fails at once instead
+            // of being compiled. pyeapi (NAPALM's) has never had a wheel and
+            // is pure Python.
+            let constraints = folder.path().join("constraints.txt");
+            fs::write(&constraints, CONSTRAINTS).map_err(|error| SetupError::Failed {
+                step: step.clone(),
+                reason: format!("the library versions could not be written: {error}"),
+            })?;
+            args.extend([
+                OsString::from("--constraint"),
+                constraints.into_os_string(),
+                OsString::from("--only-binary=:all:"),
+                OsString::from("--no-binary=pyeapi"),
+            ]);
+        }
         let mut command = quiet_command(program, folder.path());
         command.args(&args).env("PIP_NO_INPUT", "1");
         let mut lines = Vec::new();
@@ -1075,6 +1097,11 @@ pub(crate) fn leave_the_bundle(command: &mut Command) {
 /// if the name is taken, so it is never a folder someone else made; on
 /// Unix it is made for its owner alone (0700). On Windows the temp folder
 /// is the user's own, and the new folder inherits its access.
+/// The exact version of every library the setup installs, and of what
+/// they need (`python/constraints.txt`, made by `npm run python:pins`;
+/// #98). The tests install with the same file.
+pub const CONSTRAINTS: &str = include_str!("../../../python/constraints.txt");
+
 pub(crate) struct RunFolder(PathBuf);
 
 impl RunFolder {

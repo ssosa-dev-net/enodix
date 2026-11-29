@@ -1,0 +1,437 @@
+//! The planner the importers of other terminals' session lists share
+//! (SecureCRT #138, MobaXterm #140, PuTTY #139).
+//!
+//! An importer reads its tool's files into [`Session`]s: a name, the folders
+//! above it, an address, the settings the tool gives, the username it logs
+//! in with, the session it is reached through and what was left out. This
+//! module does what every such import does the same way: it checks the
+//! values as New host does, maps the folders (creating the missing ones),
+//! finds out which hosts exist already, settles the jump hosts and proposes
+//! a credential profile for each username (see [`super`]), and writes what
+//! the user confirmed. Nothing here reads a password: a session carries
+//! none, and the importers drop them when they read.
+
+use std::collections::{HashMap, HashSet};
+
+use serde::Serialize;
+
+use super::csv::HostField;
+use super::{
+    cap_reason, existing_hosts, profiles_to_set_up, settle_entries, write_planned, ExistingProfile,
+    FieldValue, ImportReport, ImportedHost, JumpEntry, Planned, PreviewOutcome, ProfileChoice,
+    ProposedProfile, ReportEntry, SettleEntry,
+};
+use crate::names;
+use crate::workspace::import::check_import_name;
+use crate::workspace::{bad_address, join, HostId, Settings, Workspace, HOST_EXTENSION};
+
+/// One saved session of another tool.
+#[derive(Debug, Clone, Default)]
+pub struct Session {
+    /// Where it is in the tool's own list, for the preview (`Lab/r1`).
+    pub source: String,
+    /// The line it starts on in its file, when the file has lines.
+    pub line: Option<usize>,
+    /// The folders above it, outermost first, as the tool names them.
+    pub folders: Vec<String>,
+    /// The session's name: it names the host.
+    pub name: String,
+    /// The host name or address to connect to.
+    pub address: String,
+    /// Other built-in fields (the description).
+    pub fields: Vec<FieldValue>,
+    /// The settings the session gives (protocol, port, terminal type, legacy
+    /// crypto, the serial line).
+    pub settings: Settings,
+    /// The username it logs in with: a credential profile is proposed for
+    /// each one.
+    pub username: Option<String>,
+    /// What other sessions name this one by: lower case, the folders and the
+    /// name joined by `/`.
+    pub key: String,
+    /// The `key` of the session this one is reached through.
+    pub jump: Option<String>,
+    /// What the importer left out of this session, one thing each.
+    pub left_out: Vec<String>,
+    /// Why the session cannot be imported at all.
+    pub unsupported: Option<String>,
+}
+
+/// An import that cannot run.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionImportError {
+    #[error("the target folder {0} is not in this workspace")]
+    NoSuchFolder(String),
+}
+
+/// Sessions, the folder their hosts go to and what the user chose.
+#[derive(Debug, Clone, Default)]
+pub struct SessionImport {
+    pub sessions: Vec<Session>,
+    /// The workspace folder the hosts (and the tool's folders) go to; empty
+    /// for the root.
+    pub target: String,
+    /// The profile the user named for each username.
+    pub profiles: Vec<ProfileChoice>,
+    /// The profiles that exist already (names and usernames).
+    pub existing_profiles: Vec<ExistingProfile>,
+}
+
+/// What [`SessionImport::run`] would do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPreview {
+    /// One per session, in the order of the file.
+    pub hosts: Vec<SessionPreviewHost>,
+    /// What was left out of the sessions that would be imported.
+    pub skipped: Vec<ReportEntry>,
+    /// The folders it would create, parents first.
+    pub new_folders: Vec<String>,
+    /// The credential profiles the usernames propose.
+    pub proposed_profiles: Vec<ProposedProfile>,
+}
+
+/// What would become of one session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPreviewHost {
+    /// The row of the session: its line, or its place in the list.
+    pub line: usize,
+    /// Where it is in the tool's list.
+    pub source: String,
+    pub name: String,
+    pub outcome: PreviewOutcome,
+    pub host: Option<ImportedHost>,
+    pub username: Option<String>,
+}
+
+impl JumpEntry for SessionPreviewHost {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn id(&self) -> Option<HostId> {
+        match (&self.outcome, &self.host) {
+            (PreviewOutcome::Create { id } | PreviewOutcome::Exists { id }, Some(_)) => {
+                Some(id.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn jump_host(&mut self) -> Option<&mut Option<String>> {
+        self.host.as_mut().map(|host| &mut host.settings.jump_host)
+    }
+
+    fn fail(&mut self, reason: String) {
+        self.outcome = PreviewOutcome::Fail { reason };
+        self.host = None;
+    }
+}
+
+impl SettleEntry for SessionPreviewHost {
+    fn username(&self) -> Option<&str> {
+        self.username.as_deref()
+    }
+
+    fn imported(&self) -> bool {
+        self.host.is_some()
+    }
+
+    fn set_profile(&mut self, name: &str) {
+        if let Some(host) = &mut self.host {
+            host.settings.credential_profile = Some(name.to_string());
+        }
+    }
+
+    fn fail_profile(&mut self, reason: String) {
+        self.outcome = PreviewOutcome::Fail { reason };
+        self.host = None;
+    }
+}
+
+impl SessionImport {
+    /// What importing would do, session by session. Writes nothing.
+    pub fn preview(&self, workspace: &Workspace) -> Result<SessionPreview, SessionImportError> {
+        if workspace.folder(&self.target).is_none() {
+            return Err(SessionImportError::NoSuchFolder(self.target.clone()));
+        }
+        let mut folders = Folders::default();
+        let mut existing: HashMap<String, HashMap<String, HostId>> = HashMap::new();
+        let mut planned: HashMap<String, usize> = HashMap::new();
+        let mut hosts: Vec<SessionPreviewHost> = Vec::with_capacity(self.sessions.len());
+        for (index, session) in self.sessions.iter().enumerate() {
+            let row = session.line.unwrap_or(index + 1);
+            let outcome = self.plan_one(
+                workspace,
+                session,
+                row,
+                &mut folders,
+                &mut existing,
+                &mut planned,
+            );
+            hosts.push(outcome);
+        }
+
+        // The jump hosts, by the key the sessions are named by.
+        let mut by_key: HashMap<String, usize> = HashMap::new();
+        for (index, session) in self.sessions.iter().enumerate() {
+            by_key.entry(names::folded(&session.key)).or_insert(index);
+        }
+        let jump_hosts: Vec<Option<String>> = self
+            .sessions
+            .iter()
+            .map(|session| {
+                let key = session.jump.as_deref()?;
+                Some(match by_key.get(&names::folded(key)) {
+                    // The id of the host it becomes, else its name (which
+                    // says it is not imported).
+                    Some(target) => hosts[*target]
+                        .id()
+                        .map_or_else(|| hosts[*target].name.clone(), |id| id.to_string()),
+                    None => key.to_string(),
+                })
+            })
+            .collect();
+        let proposed_profiles = settle_entries(
+            workspace,
+            &mut hosts,
+            &jump_hosts,
+            &self.profiles,
+            &self.existing_profiles,
+        );
+
+        // Only the folders the hosts that will be written need.
+        let mut needed: HashSet<String> = HashSet::new();
+        for host in &hosts {
+            if let (PreviewOutcome::Create { .. }, Some(imported)) = (&host.outcome, &host.host) {
+                let mut path = String::new();
+                for name in imported.folder.split('/').filter(|name| !name.is_empty()) {
+                    path = join(&path, name);
+                    needed.insert(names::folded(&path));
+                }
+            }
+        }
+        let new_folders = folders
+            .order
+            .into_iter()
+            .filter(|folder| needed.contains(&names::folded(folder)))
+            .collect();
+
+        // What was left out of each session that is imported.
+        let mut skipped = Vec::new();
+        for (session, host) in self.sessions.iter().zip(&hosts) {
+            if host.host.is_none() {
+                continue;
+            }
+            for reason in &session.left_out {
+                skipped.push(ReportEntry {
+                    line: Some(host.line),
+                    name: session.source.clone(),
+                    host: None,
+                    reason: Some(cap_reason(reason)),
+                });
+            }
+        }
+        Ok(SessionPreview {
+            hosts,
+            skipped,
+            new_folders,
+            proposed_profiles,
+        })
+    }
+
+    /// Imports what the preview shows. Hosts that exist already are skipped
+    /// unless their id is in `replace`. The workspace is reloaded once at
+    /// the end, if anything was written.
+    pub fn run(
+        &self,
+        workspace: &mut Workspace,
+        replace: &[HostId],
+    ) -> Result<ImportReport, SessionImportError> {
+        let preview = self.preview(workspace)?;
+        let mut report = ImportReport {
+            skipped: preview.skipped.clone(),
+            ..ImportReport::default()
+        };
+        let planned: Vec<Planned<'_>> = preview
+            .hosts
+            .iter()
+            .map(|host| Planned {
+                line: Some(host.line),
+                name: &host.name,
+                outcome: &host.outcome,
+                host: host.host.as_ref(),
+            })
+            .collect();
+        write_planned(workspace, &planned, replace, &mut report);
+        report.profiles = profiles_to_set_up(
+            preview.hosts.iter().map(|host| {
+                (
+                    Some(host.line),
+                    host.username.as_deref(),
+                    host.host
+                        .as_ref()
+                        .and_then(|host| host.settings.credential_profile.as_deref()),
+                )
+            }),
+            &preview.proposed_profiles,
+            &report,
+        );
+        Ok(report)
+    }
+
+    fn plan_one(
+        &self,
+        workspace: &Workspace,
+        session: &Session,
+        row: usize,
+        folders: &mut Folders,
+        existing: &mut HashMap<String, HashMap<String, HostId>>,
+        planned: &mut HashMap<String, usize>,
+    ) -> SessionPreviewHost {
+        let result = |outcome, host, username| SessionPreviewHost {
+            line: row,
+            source: session.source.clone(),
+            name: session.name.clone(),
+            outcome,
+            host,
+            username,
+        };
+        let fail = |reason: String| {
+            result(
+                PreviewOutcome::Fail {
+                    reason: cap_reason(&reason),
+                },
+                None,
+                None,
+            )
+        };
+        if let Some(reason) = &session.unsupported {
+            return result(
+                PreviewOutcome::Skip {
+                    reason: cap_reason(reason),
+                },
+                None,
+                None,
+            );
+        }
+        let address = session.address.trim();
+        if address.is_empty() {
+            return fail("the session has no host name".into());
+        }
+        // As New host checks it (#131).
+        if let Some(bad) = bad_address(address) {
+            return fail(bad.reason(address, |port| {
+                format!("; set Port to {port} in the host's details instead")
+            }));
+        }
+        let name = match check_import_name(&session.name) {
+            Ok(name) => name.to_string(),
+            Err(reason) => return fail(reason),
+        };
+        let folder = match folders.resolve(workspace, &self.target, &session.folders) {
+            Ok(folder) => folder,
+            Err(reason) => return fail(format!("folder {}: {reason}", session.folders.join("/"))),
+        };
+        let key = format!("{}/{}", names::folded(&folder), names::folded(&name));
+        if let Some(first) = planned.get(&key) {
+            return fail(format!(
+                "row {first} already imports {name} into this folder"
+            ));
+        }
+        planned.insert(key, row);
+        let host = ImportedHost {
+            name: name.clone(),
+            address: address.to_string(),
+            folder: folder.clone(),
+            fields: session.fields.clone(),
+            settings: session.settings.clone(),
+            tags: Vec::new(),
+            custom: Vec::new(),
+        };
+        let clash = existing
+            .entry(folder.clone())
+            .or_insert_with(|| existing_hosts(workspace, &folder))
+            .get(&names::folded(&name))
+            .cloned();
+        let outcome = match clash {
+            Some(id) => PreviewOutcome::Exists { id },
+            None => {
+                folders.note_new(workspace, &folder);
+                PreviewOutcome::Create {
+                    id: HostId::new(join(&folder, &format!("{name}.{HOST_EXTENSION}"))),
+                }
+            }
+        };
+        result(outcome, Some(host), session.username.clone())
+    }
+}
+
+/// The folders of an import: matched to existing ones ignoring case, new
+/// ones kept in the spelling first met.
+#[derive(Default)]
+struct Folders {
+    /// New folders by lower-case path, as first written.
+    new: HashMap<String, String>,
+    /// The new folders, parents first.
+    order: Vec<String>,
+}
+
+impl Folders {
+    /// The workspace path of the folder `path` names below `target`.
+    fn resolve(
+        &self,
+        workspace: &Workspace,
+        target: &str,
+        path: &[String],
+    ) -> Result<String, String> {
+        let mut current = target.to_string();
+        let mut existing = workspace.folder(&current);
+        for name in path
+            .iter()
+            .map(|name| name.trim())
+            .filter(|n| !n.is_empty())
+        {
+            let name = check_import_name(name)?;
+            let child = existing.and_then(|folder| {
+                folder
+                    .folders
+                    .iter()
+                    .find(|child| names::same_name(&child.name, name))
+            });
+            current = match child {
+                Some(child) => child.path.clone(),
+                None => {
+                    let path = join(&current, name);
+                    self.new.get(&names::folded(&path)).cloned().unwrap_or(path)
+                }
+            };
+            existing = child;
+        }
+        Ok(current)
+    }
+
+    /// Records the folders of `folder` that do not exist yet.
+    fn note_new(&mut self, workspace: &Workspace, folder: &str) {
+        let mut current = String::new();
+        for name in folder.split('/').filter(|name| !name.is_empty()) {
+            current = join(&current, name);
+            if workspace.folder(&current).is_none()
+                && !self.new.contains_key(&names::folded(&current))
+            {
+                self.new.insert(names::folded(&current), current.clone());
+                self.order.push(current.clone());
+            }
+        }
+    }
+}
+
+/// A description field for a session.
+pub(crate) fn description(text: &str) -> Option<FieldValue> {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!text.is_empty()).then_some(FieldValue {
+        field: HostField::Description,
+        value: text,
+    })
+}

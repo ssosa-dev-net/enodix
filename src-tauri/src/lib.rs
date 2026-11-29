@@ -12,9 +12,9 @@ use enodix_core::app_state::{resolved_path, AppState, KnownWorkspace};
 use enodix_core::approvals::Approvals;
 use enodix_core::configs::{BackedUpHost, ConfigStore, ConfigVersion};
 use enodix_core::credentials::{
-    prepare_workspace, vault_file, ActiveStore, AgentEndpoint, AgentServer, HostLogin,
-    KeychainStore, MemoryStore, ProfileDraft, ProfileError, ProfileSummary, Profiles, Secrets,
-    VaultError, VaultStatus,
+    prepare_workspace, vault_file, ActiveStore, AgentAccess, AgentDecision, AgentEndpoint,
+    AgentQuestion, AgentRequest, AgentServer, HostLogin, KeychainStore, MemoryStore, ProfileDraft,
+    ProfileError, ProfileSummary, Profiles, Secrets, VaultError, VaultStatus,
 };
 use enodix_core::data_folders;
 use enodix_core::diff::DiffLine;
@@ -26,6 +26,8 @@ use enodix_core::import::csv::{
     ProfileChoice, Separator,
 };
 use enodix_core::import::nornir::{NornirImport, NornirInventory, NornirPreview};
+use enodix_core::import::securecrt::SecureCrt;
+use enodix_core::import::sessions::{Session, SessionImport, SessionPreview};
 use enodix_core::import::ssh_config::{SshConfig, SshConfigImport, SshConfigPreview};
 use enodix_core::import::ImportReport;
 use enodix_core::job::results::{OutputRef, RunList, RunStore, SearchHit, StoredRun};
@@ -41,7 +43,8 @@ use enodix_core::layout::{
 };
 use enodix_core::logging::{LogFolder, SessionLog};
 use enodix_core::paste::{
-    confirm_joining, plan_group_paste, plan_paste, GroupPastePlan, PastePlan, PasteSafety,
+    confirm_joining, is_mouse_report, is_typing, GatedGroupPastePlan, GatedPastePlan, PasteGate,
+    PasteRefused, PasteSafety, PasteToken, SessionNow,
 };
 use enodix_core::platform::{ListedPlatform, PlatformDefinition, PlatformName};
 use enodix_core::preferences::{FontZoom, Preferences, Theme};
@@ -190,6 +193,30 @@ const CONFIG_WINDOW_PREFIX: &str = "config-";
 /// The credential agent, kept for as long as the app runs.
 struct CredentialAgent(#[allow(dead_code)] Option<AgentServer>);
 
+/// Who the credential agent answers (#95): the open workspace, and each
+/// script job with its own token. Kept even when the agent did not start.
+struct AgentRequests(Arc<AgentAccess>);
+
+/// Sent to every window for each request the credential agent was asked
+/// (an [`AgentRequest`]): one from outside a job is shown as a notice.
+const AGENT_REQUEST_EVENT: &str = "credential-agent-request";
+
+/// Sent to the main window for each question about a program outside every
+/// job (an [`AgentQuestion`]), answered by `credential_agent_answer`.
+const AGENT_QUESTION_EVENT: &str = "credential-agent-question";
+
+/// Sent to the main window with a question's id when it closed unanswered
+/// (its time passed): the window takes it away.
+const AGENT_QUESTION_CLOSED_EVENT: &str = "credential-agent-question-closed";
+
+/// Tells the agent which workspace a program outside a job is answered
+/// for: the open one's credential scope.
+fn answer_for(app: &AppHandle, workspace: &Workspace) {
+    if let Some(requests) = app.try_state::<AgentRequests>() {
+        requests.0.set_open_scopes([workspace.credential_scope()]);
+    }
+}
+
 /// Where app-level state lives, the open workspace, and where credential
 /// profiles are kept.
 struct Shell {
@@ -244,6 +271,7 @@ impl Shell {
             .map(|configs| configs.0.claim_history(&workspace))
             .unwrap_or_default();
         let root = workspace.root().to_path_buf();
+        answer_for(app, &workspace);
         *self.workspace() = Some(workspace);
         // The plans on screen were the other workspace's (#121).
         if let Some(plans) = app.try_state::<JobPlans>() {
@@ -251,17 +279,21 @@ impl Shell {
         }
         let app = app.clone();
         let watched = root.clone();
-        let watcher = WorkspaceWatcher::start(&root, WatchOptions::default(), move |_| {
-            app.state::<Shell>().reload_from_disk(&app, &watched);
+        let watcher = WorkspaceWatcher::start(&root, WatchOptions::default(), move |changes| {
+            app.state::<Shell>()
+                .reload_from_disk(&app, &watched, &changes.files);
         });
         let watcher = watcher
             .inspect_err(|error| eprintln!("changes from outside will not show: {error}"))
             .ok();
+        let unwatched = watcher.is_none();
         // The previous watcher stops here.
         *self.watcher.lock().unwrap_or_else(PoisonError::into_inner) = watcher;
 
         let mut guard = self.workspace();
         let workspace = guard.as_mut().expect("the workspace was just opened");
+        // Without a watcher, a save reads every change from outside itself.
+        workspace.set_unwatched(unwatched);
         // What changed between loading and watching would otherwise only
         // show with the next change.
         if let Err(error) = workspace.refresh() {
@@ -333,30 +365,44 @@ impl Shell {
     /// Reloads the workspace at `root`, if it is still the open one, and
     /// sends it to the interface if anything differs (or it can no longer
     /// be reached, or is another workspace now). The app's own edits are
-    /// already loaded, so they send nothing.
+    /// already loaded, so they send nothing; a batch of `changed` files that
+    /// is only a host the app just saved, as it is loaded, is not even read
+    /// again in full (`Workspace::note_changes`, #146).
     ///
     /// The folder is loaded without holding the workspace (20 000 hosts
     /// take seconds, during which every workspace command would wait);
-    /// only taking it is done holding it, and a load that an edit's own
-    /// reload overtook meanwhile is dropped.
-    fn reload_from_disk(&self, app: &AppHandle, root: &std::path::Path) {
-        let Some(revision) = self
+    /// only taking it is done holding it. A load that an edit overtook
+    /// meanwhile is dropped, and loaded again if that edit did not read the
+    /// changes noted (`Workspace::awaits_reload`).
+    fn reload_from_disk(&self, app: &AppHandle, root: &std::path::Path, changed: &[String]) {
+        let Some(mut revision) = self
             .workspace()
-            .as_ref()
-            .filter(|w| w.root() == root)
-            .map(Workspace::revision)
-        else {
-            return;
-        };
-        let fresh = Workspace::open(root);
-        let mut guard = self.workspace();
-        let Some(workspace) = guard
             .as_mut()
-            .filter(|w| w.root() == root && w.revision() == revision)
+            .filter(|w| w.root() == root)
+            .and_then(|w| w.note_changes(changed).then(|| w.revision()))
         else {
             return;
         };
+        let (mut guard, fresh) = loop {
+            let fresh = Workspace::open(root);
+            let guard = self.workspace();
+            let Some(workspace) = guard.as_ref().filter(|w| w.root() == root) else {
+                return;
+            };
+            if workspace.revision() == revision {
+                break (guard, fresh);
+            }
+            // An edit came first. It read the changes noted unless it only
+            // took in its own file; then they are loaded again.
+            if !workspace.awaits_reload() {
+                return;
+            }
+            revision = workspace.revision();
+        };
+        let workspace = guard.as_mut().expect("checked just above");
         let result = workspace.refresh_with(fresh);
+        // Its id may have changed with `_workspace.yaml`.
+        answer_for(app, workspace);
         let view = (workspace.revision() != revision).then(|| WorkspaceView::from(&*workspace));
         let unreachable = matches!(
             workspace.unavailable(),
@@ -622,6 +668,9 @@ struct NegotiationMessage {
     legacy_crypto_would_help: bool,
     /// The kind nothing would be in common for even with the switch on.
     unsupported: Option<AlgorithmKind>,
+    /// The size in bits of a group-exchange group the session refused
+    /// (#83); `None` for a failure of another kind.
+    refused_group_size: Option<u32>,
 }
 
 impl From<SessionState> for StateMessage {
@@ -642,6 +691,7 @@ impl From<SessionState> for StateMessage {
                         legacy_crypto: failure.legacy_crypto,
                         legacy_crypto_would_help: failure.legacy_crypto_would_help(),
                         unsupported: failure.unsupported_even_with_legacy_crypto(),
+                        refused_group_size: failure.refused_group_size,
                     }
                 }),
                 advice: reason.advice(),
@@ -1031,6 +1081,37 @@ impl From<VaultError> for VaultFailure {
 #[tauri::command]
 fn vault_status(shell: State<'_, Shell>) -> VaultStatus {
     shell.credentials.status()
+}
+
+/// What the credential agent was asked lately, newest first (#95).
+#[tauri::command]
+fn credential_agent_requests(agent: State<'_, AgentRequests>) -> Vec<AgentRequest> {
+    agent.0.recent()
+}
+
+/// The questions about programs outside every job waiting for the user.
+#[tauri::command]
+fn credential_agent_questions(agent: State<'_, AgentRequests>) -> Vec<AgentQuestion> {
+    agent.0.questions()
+}
+
+/// The user's answer to the question `id`: whether its calling program
+/// may have the open workspace's logins while it runs.
+#[tauri::command]
+fn credential_agent_answer(agent: State<'_, AgentRequests>, id: u64, allow: bool) -> bool {
+    agent.0.answer_question(id, allow)
+}
+
+/// The user's answers that still hold, each for a program still running.
+#[tauri::command]
+fn credential_agent_decisions(agent: State<'_, AgentRequests>) -> Vec<AgentDecision> {
+    agent.0.decisions()
+}
+
+/// Takes back the answer `id`: its program is asked again.
+#[tauri::command]
+fn credential_agent_forget(agent: State<'_, AgentRequests>, id: u64) -> bool {
+    agent.0.forget_decision(id)
 }
 
 /// Whether the system has a keychain the app keeps credentials in while
@@ -1631,6 +1712,96 @@ fn ssh_config_import_run(
     })
 }
 
+/// The sessions of another terminal's files last read (SecureCRT, #138): the
+/// preview and the import use them, so a profile name typed in between does
+/// not read the files again.
+struct SessionFiles(Mutex<Option<Vec<Session>>>);
+
+impl SessionFiles {
+    fn lock(&self) -> MutexGuard<'_, Option<Vec<Session>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Reads the sessions of another tool's files (`tool` names it: `securecrt`;
+/// `path` is its export or its sessions folder) and keeps them; returns how
+/// many there are. Writes nothing.
+#[tauri::command]
+fn session_import_read(
+    files: State<'_, SessionFiles>,
+    tool: String,
+    path: PathBuf,
+) -> Result<usize, String> {
+    let sessions = match tool.as_str() {
+        "securecrt" => {
+            SecureCrt::read(&path)
+                .map_err(|error| error.to_string())?
+                .sessions
+        }
+        other => return Err(format!("{other} files cannot be imported")),
+    };
+    let count = sessions.len();
+    *files.lock() = Some(sessions);
+    Ok(count)
+}
+
+fn session_import(
+    files: &SessionFiles,
+    target: String,
+    profiles: Vec<ProfileChoice>,
+) -> Result<SessionImport, String> {
+    let sessions = files
+        .lock()
+        .clone()
+        .ok_or("no session file has been read")?;
+    Ok(SessionImport {
+        sessions,
+        target,
+        profiles,
+        existing_profiles: Vec::new(),
+    })
+}
+
+/// What importing the sessions read last into `target` would do; writes
+/// nothing.
+#[tauri::command]
+fn session_import_preview(
+    shell: State<'_, Shell>,
+    files: State<'_, SessionFiles>,
+    target: String,
+    profiles: Vec<ProfileChoice>,
+) -> Result<SessionPreview, String> {
+    let mut import = session_import(&files, target, profiles)?;
+    read(&shell, |workspace| {
+        import.existing_profiles = existing_profiles(&shell, workspace);
+        import.preview(workspace)
+    })?
+    .map_err(|error| error.to_string())
+}
+
+/// Imports the sessions read last. Existing hosts are only written if
+/// listed in `replace` (the user confirmed them).
+#[tauri::command]
+fn session_import_run(
+    shell: State<'_, Shell>,
+    files: State<'_, SessionFiles>,
+    target: String,
+    profiles: Vec<ProfileChoice>,
+    replace: Vec<HostId>,
+) -> Result<Edited<ImportReport>, String> {
+    let mut import = session_import(&files, target, profiles)?;
+    let mut guard = shell.workspace();
+    let workspace = guard.as_mut().ok_or("no workspace is open")?;
+    import.existing_profiles = existing_profiles(&shell, workspace);
+    let report = import
+        .run(workspace, &replace)
+        .map_err(|error| error.to_string())?;
+    Ok(Edited {
+        workspace: WorkspaceView::from(&*workspace),
+        result: report,
+    })
+}
+
 /// The Nornir import last previewed (its inventory as read, and its target):
 /// the import does what the preview showed, even if the files change
 /// meanwhile.
@@ -1971,6 +2142,7 @@ async fn job_start(
     jobs: State<'_, RunningJobs>,
     live: State<'_, Arc<Live>>,
     python: State<'_, Arc<python::PythonSetup>>,
+    agent: State<'_, AgentRequests>,
     plan: PlanId,
     confirmed_production: Vec<HostId>,
     parallel: Option<usize>,
@@ -1992,11 +2164,12 @@ async fn job_start(
     let script = match peeked.step {
         ref step if step.runs_script() => {
             let python = python.inner().clone();
-            Some(
-                tauri::async_runtime::spawn_blocking(move || python.script_options())
-                    .await
-                    .map_err(|error| error.to_string())??,
-            )
+            let mut options = tauri::async_runtime::spawn_blocking(move || python.script_options())
+                .await
+                .map_err(|error| error.to_string())??;
+            // The job's processes get its token for its hosts' logins.
+            options.agent = Some(agent.0.clone());
+            Some(options)
         }
         _ => None,
     };
@@ -3558,15 +3731,57 @@ fn session_decide_host_key(
 #[allow(clippy::too_many_arguments)]
 fn session_input(
     app: AppHandle,
+    shell: State<'_, Shell>,
     manager: State<'_, SessionManager>,
     tabs: State<'_, Tabs>,
     runs: State<'_, StepRuns>,
     records: State<'_, SessionRecords>,
+    gate: State<'_, PasteGate>,
     id: u64,
     data: Vec<u8>,
     origin: InputOrigin,
     paste: Option<u64>,
+    token: Option<PasteToken>,
 ) {
+    // A paste goes out only as the core planned it, with its token, while
+    // the session is as it was planned (#116); text marked typed that
+    // holds several lines, or is longer than typing, is no typing (#187).
+    let now = |id: u64| {
+        SessionNow::of(
+            &manager,
+            &records,
+            SessionId(id),
+            shell.workspace().as_ref(),
+        )
+    };
+    let admitted = match origin {
+        InputOrigin::Pasted => gate.pasted(token.as_ref(), SessionId(id), &data, None, now(id)),
+        InputOrigin::GroupPaste => {
+            let revision = tabs.lock().group_revision();
+            gate.pasted(
+                token.as_ref(),
+                SessionId(id),
+                &data,
+                Some(revision),
+                now(id),
+            )
+        }
+        // An X10 mouse report's coordinates can read as NEL: no line.
+        InputOrigin::Mouse if is_mouse_report(&data) => Ok(()),
+        _ if is_typing(&data) => Ok(()),
+        _ => Err(PasteRefused::NotTyping),
+    };
+    if let Err(refused) = admitted {
+        // Said to the user in the session's terminal, not only logged.
+        let _ = app.emit(
+            PASTE_REFUSED_EVENT,
+            PasteNotSent {
+                id,
+                reason: refused.to_string(),
+            },
+        );
+        return;
+    }
     let targets = tabs.lock().input_targets(SessionId(id), origin);
     // The user's input stops a snippet's steps running on a target, which
     // then does not get it (#23).
@@ -3590,10 +3805,26 @@ fn session_input(
     }
 }
 
+/// Sent to every window when input for a session was not sent (#116): a
+/// paste that was not planned or approved, whose session changed, or text
+/// that is no typing. The session's terminal says so.
+const PASTE_REFUSED_EVENT: &str = "paste-refused";
+
+#[derive(Clone, Serialize)]
+struct PasteNotSent {
+    id: u64,
+    reason: String,
+}
+
 /// Input for the session `id` alone: the terminal's own replies to the
 /// device and mouse reports, which are never shared.
 #[tauri::command]
 fn session_write(manager: State<'_, SessionManager>, id: u64, data: Vec<u8>) -> Result<(), String> {
+    // Replies and mouse reports hold no lines: several lines are a paste,
+    // which goes through `session_input` with its plan (#116, #187).
+    if !is_typing(&data) && !is_mouse_report(&data) {
+        return Err("several lines are sent only as a planned paste".into());
+    }
     manager
         .write(SessionId(id), data)
         .map_err(|error| error.to_string())
@@ -3804,39 +4035,95 @@ fn preferences_zoom(
     adopt_preferences(&app, &shell, &mut current, next)
 }
 
-/// How `text` is pasted into a session with `safety` (its host's, from
-/// the workspace view): its lines, and whether the user confirms it first.
+/// How `text` is pasted into the session `id`: its lines, whether the user
+/// confirms it first, and the token its lines go out with (#116). The
+/// safety is the core's record of the session's host, not the window's.
 #[tauri::command]
 fn paste_plan(
+    shell: State<'_, Shell>,
     preferred: State<'_, UserPreferences>,
+    records: State<'_, SessionRecords>,
+    manager: State<'_, SessionManager>,
+    gate: State<'_, PasteGate>,
+    id: u64,
     text: String,
-    safety: PasteSafety,
-) -> PastePlan {
+) -> GatedPastePlan {
     let rules = preferred.lock().paste_rules();
-    plan_paste(&text, &safety, rules)
+    let now = SessionNow::of(
+        &manager,
+        &records,
+        SessionId(id),
+        shell.workspace().as_ref(),
+    );
+    gate.plan(SessionId(id), &text, now, rules)
 }
 
-/// One member of the multi-send group a paste goes to: the text it is to
-/// receive and its safety, as the interface shows them.
+/// One member's text of a paste to the multi-send group: its session and
+/// the text it is to receive.
 #[derive(Deserialize)]
 struct GroupPasteMember {
+    session: u64,
     text: String,
-    safety: PasteSafety,
 }
 
-/// How a paste goes out to the multi-send group's members (#36): one
-/// confirmation for all, each member its own lines and delay.
+/// How a paste in the calling window's tab `tab` goes out to the
+/// multi-send group (#36): to the group's members and at its revision as
+/// the core has them now (#116), each the text the window gives it (a
+/// member it gives none still counts for the question); one confirmation
+/// for all, one token for all their lines. Refused if the tab is no
+/// longer a member.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn paste_plan_group(
+    window: WebviewWindow,
+    shell: State<'_, Shell>,
     preferred: State<'_, UserPreferences>,
+    records: State<'_, SessionRecords>,
+    manager: State<'_, SessionManager>,
+    tabs: State<'_, Tabs>,
+    gate: State<'_, PasteGate>,
+    tab: TabId,
     members: Vec<GroupPasteMember>,
-) -> GroupPastePlan {
+) -> Result<GatedGroupPastePlan, String> {
     let rules = preferred.lock().paste_rules();
-    let members: Vec<(&str, PasteSafety)> = members
+    let calling = calling_window(&window)?;
+    let group = tabs
+        .lock()
+        .group_paste_members(calling, tab)
+        .map_err(|refused| refused.to_string())?;
+    let nows: Vec<SessionNow> = {
+        let workspace = shell.workspace();
+        group
+            .members
+            .iter()
+            .map(|(_, session)| SessionNow::of(&manager, &records, *session, workspace.as_ref()))
+            .collect()
+    };
+    let planned: Vec<(SessionId, Option<&str>, SessionNow)> = group
+        .members
         .iter()
-        .map(|member| (member.text.as_str(), member.safety))
+        .zip(nows)
+        .map(|((_, session), now)| {
+            let text = members
+                .iter()
+                .find(|member| SessionId(member.session) == *session)
+                .map(|member| member.text.as_str());
+            (*session, text, now)
+        })
         .collect();
-    plan_group_paste(&members, rules)
+    Ok(gate.plan_group(&planned, rules, group.revision))
+}
+
+/// The user said yes to the paste of `token` (#116): its lines may go out.
+#[tauri::command]
+fn paste_approve(gate: State<'_, PasteGate>, token: PasteToken) -> bool {
+    gate.approve(&token)
+}
+
+/// The paste of `token` is not sent (cancelled): forgotten.
+#[tauri::command]
+fn paste_forget(gate: State<'_, PasteGate>, token: PasteToken) {
+    gate.forget(&token);
 }
 
 /// A tab about to join the multi-send group, with its session's safety.
@@ -4133,12 +4420,17 @@ pub fn run() {
     // installs updates (`InstallKind::detect`): elsewhere the address is
     // used for the check alone, and the plugin is left out.
     let updater_config = context.config().plugins.0.get("updater").cloned();
-    let updater_plugin = cfg!(windows) && updater_config.is_some();
+    let updater = if cfg!(windows) {
+        updater_plugin(updater_config.as_ref())
+    } else {
+        None
+    };
+    let updater_plugin = updater.is_some();
     let mut builder = tauri::Builder::<Runtime>::new()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init());
-    if updater_plugin {
-        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    if let Some(updater) = updater {
+        builder = builder.plugin(updater);
     }
     let start = Start {
         data_folder: std::env::var_os(DATA_DIR_VARIABLE).map(PathBuf::from),
@@ -4155,6 +4447,26 @@ pub fn run() {
                 end_with_the_app(app);
             }
         });
+}
+
+/// The updater plugin for a build whose updater configuration is `config`
+/// (#98): only when the core finds that it may install
+/// (`update::updater_config_installs`: the release key, the signature made
+/// to name the version, no downgrade and no `dangerous` setting). With
+/// that, the plugin refuses an installer whose signature names another
+/// version than the release server announces, or none. Without a
+/// configuration, or with one that may not install, there is no plugin
+/// and the build only announces updates.
+fn updater_plugin<R: tauri::Runtime>(
+    config: Option<&serde_json::Value>,
+) -> Option<tauri::plugin::TauriPlugin<R, tauri_plugin_updater::Config>> {
+    match enodix_core::update::updater_config_installs(config?) {
+        Ok(()) => Some(tauri_plugin_updater::Builder::new().build()),
+        Err(error) => {
+            eprintln!("the updater is off: its configuration {error}");
+            None
+        }
+    }
 }
 
 /// What `run` reads from the environment and the app's configuration
@@ -4297,9 +4609,40 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             // this user can open (the headless binary asks there first).
             // Without it (another instance serves already) they read the
             // store themselves.
+            let access = AgentAccess::new();
+            let emitter = app.handle().clone();
+            access.on_request(move |request| {
+                if let Err(error) = emitter.emit(AGENT_REQUEST_EVENT, request) {
+                    eprintln!("cannot report a credential request: {error}");
+                }
+            });
+            // A program outside every job gets nothing before the user's
+            // yes (#95): the question goes to the main window, if it is
+            // there to be seen (shown, not minimised, the vault not
+            // locked); else the core refuses at once.
+            let asking = app.handle().clone();
+            access.on_question(move |question| {
+                let Some(main) = asking.get_webview_window(MAIN_WINDOW) else {
+                    return false;
+                };
+                let seen = main.is_visible().unwrap_or(false)
+                    && !main.is_minimized().unwrap_or(true)
+                    && asking
+                        .try_state::<Shell>()
+                        .is_some_and(|shell| shell.credentials.status() != VaultStatus::Locked);
+                seen && asking
+                    .emit_to(MAIN_WINDOW, AGENT_QUESTION_EVENT, question)
+                    .is_ok()
+            });
+            let closing = app.handle().clone();
+            access.on_question_closed(move |id| {
+                let _ = closing.emit_to(MAIN_WINDOW, AGENT_QUESTION_CLOSED_EVENT, id);
+            });
+            app.manage(AgentRequests(access.clone()));
             let agent = AgentServer::start(
                 AgentEndpoint::for_data_folder(&data_folder),
                 credentials.clone(),
+                access,
             )
             .inspect_err(|error| eprintln!("scripts cannot ask for credentials: {error}"))
             .ok();
@@ -4323,6 +4666,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 known_hosts,
             });
             app.manage(Tabs::new());
+            // The paste plans given out and not yet sent (#116).
+            app.manage(PasteGate::new());
             app.manage(group::GroupWaiting::default());
             app.manage(SessionRelays::new());
             app.manage(SessionRecords::new());
@@ -4331,6 +4676,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(CsvFile(Mutex::new(None)));
             app.manage(NornirFiles(Mutex::new(None)));
             app.manage(SshConfigFiles(Mutex::new(None)));
+            app.manage(SessionFiles(Mutex::new(None)));
             app.manage(JobPlans::default());
             app.manage(EnrichPreviews(Mutex::new(None)));
             // Job runs are per user, in the local data folder, keyed by
@@ -4443,6 +4789,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             files::files_upload,
             files::files_download,
             files::files_send,
+            files::files_send_in_place,
             files::files_fetch,
             files::files_present,
             files::files_existing_locally,
@@ -4490,6 +4837,11 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_auto_reconnect_restart,
             app_quit,
             vault_status,
+            credential_agent_requests,
+            credential_agent_questions,
+            credential_agent_answer,
+            credential_agent_decisions,
+            credential_agent_forget,
             vault_keychain,
             vault_unlock,
             vault_turn_on,
@@ -4555,6 +4907,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             ssh_config_default_path,
             ssh_config_import_preview,
             ssh_config_import_run,
+            session_import_read,
+            session_import_preview,
+            session_import_run,
             profiles_list,
             profile_save,
             profile_delete,
@@ -4609,6 +4964,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             preferences_zoom,
             paste_plan,
             paste_plan_group,
+            paste_approve,
+            paste_forget,
             group_join_check,
             group::group_members,
             group::group_paste_send,

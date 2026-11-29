@@ -189,6 +189,10 @@ struct Shared {
     session: SftpSession,
     ended: watch::Receiver<Option<Lost>>,
     timeout: Duration,
+    /// Set once a rename of an upload's file went through on this
+    /// connection: the device renames, so the next upload need not ask
+    /// (#168).
+    renames: AtomicBool,
     /// The connection's channel, held while SFTP is open.
     _channel: OwnedSemaphorePermit,
 }
@@ -240,6 +244,7 @@ impl FileConnection {
                     session,
                     ended: self.ended(),
                     timeout,
+                    renames: AtomicBool::new(false),
                     _channel: permit,
                 }),
             }),
@@ -400,6 +405,51 @@ impl Sftp {
             shared.failed(error, path, || format!("read the details of {path}"))
         })?;
         Ok(RemoteEntry::new(last_part(path), &metadata))
+    }
+
+    /// Whether a rename went through on this connection.
+    pub(crate) fn renames_known(&self) -> bool {
+        self.shared.renames.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn note_renames(&self) {
+        self.shared.renames.store(true, Ordering::Relaxed);
+    }
+
+    /// The permission bits of `path` (what a link points to): `Ok(None)`
+    /// when the device does not say them.
+    pub(crate) async fn mode(&self, path: &str) -> Result<Option<u32>, FileError> {
+        let shared = &self.shared;
+        let metadata = shared.session.metadata(path).await.map_err(|error| {
+            shared.failed(error, path, || format!("read the details of {path}"))
+        })?;
+        Ok(metadata.permissions.map(|mode| mode & 0o7777))
+    }
+
+    /// The bytes free to this login in the file system of `path`, where the
+    /// device says (the OpenSSH statvfs extension).
+    pub(crate) async fn free_bytes(&self, path: &str) -> Result<Option<u64>, FileError> {
+        let shared = &self.shared;
+        let info = shared.session.fs_info(path).await.map_err(|error| {
+            shared.failed(error, path, || format!("ask the free space of {path}"))
+        })?;
+        Ok(info.map(|info| info.blocks_avail.saturating_mul(info.fragment_size)))
+    }
+
+    /// Sets the permission bits of `path`.
+    pub(crate) async fn set_mode(&self, path: &str, mode: u32) -> Result<(), FileError> {
+        let shared = &self.shared;
+        let metadata = Metadata {
+            permissions: Some(mode & 0o7777),
+            ..Metadata::default()
+        };
+        shared
+            .session
+            .set_metadata(path, metadata)
+            .await
+            .map_err(|error| {
+                shared.failed(error, path, || format!("set the permissions of {path}"))
+            })
     }
 
     /// Whether `path` exists (for telling what a bare failure meant).

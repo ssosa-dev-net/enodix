@@ -384,8 +384,9 @@ SHA-256>`, else `<dir>/agent.sock` (so the smoke's and tests' data folders each 
 agent), enable_secret }`, `NamedSecret { format, name, value }`. Shell:
   `Shell.credentials` is `Arc<ActiveStore>`; setup starts the agent on the
   data folder (`CredentialAgent` state; a failure is logged and the app
-  goes on; a squatted name thus only disables the agent). Trusts every
-  process of the same user (as an SSH agent), for every scope. Tests:
+  goes on; a squatted name thus only disables the agent). Since #95 it
+  no longer trusts every process of the user for every scope: see the
+  next entry. Tests:
   `tests/credential_agent.rs` (memory store, unlocked vault, locked then
   unlocked `ActiveStore`, read-only, two clients, second server refused,
   the DACL / socket mode; refused cases since #127: Windows
@@ -397,6 +398,178 @@ agent), enable_secret }`, `NamedSecret { format, name, value }`. Shell:
   (mode 0666, a file, a symlink to another agent's socket). Not playable:
   a real other user, so neither the pipe server SID check nor the Unix
   owner and peer checks are refused in a test).
+- Who the agent answers (#95, `src/credentials/access.rs`).
+  `AgentServer::start(endpoint, store, Arc<AgentAccess>)`. `AgentAccess`:
+  `new()` (answers nothing), `open_to(scope)`, `set_open_scopes(..)` (the
+  shell's `answer_for`, in `Shell::open` and after a reload: the open
+  workspace's `credential_scope()`), `grant(job, scope, profiles)` →
+  `JobGrant` (token: 32 bytes of `getrandom` 0.3 as 64 hex, `Debug` hides
+  it; dropped = revoked), `JobGrant::admit(Option<Members>)` (crate) once
+  the job's `Tree` runs: `process::Tree::members()` is a `Weak` of the
+  Windows job object (the tree's `Arc` stays the one strong handle, so
+  kill-on-close still works) or the Unix process group the keeper holds;
+  `None` (`Held::Unheld`) refuses the token saying the processes could not
+  be held together. `recent()`: newest first, ordered by a turn counter
+  (not the clock), up to `RECENT_REQUESTS` (100) that handed something out
+  and 100 that did not, kept apart so the second never pushes out the
+  first. `on_request(fn)`: told only of new entries (the shell emits
+  `credential-agent-request` with the `AgentRequest`).
+  `AgentRequest { at_ms, kind, scope, name, program, process, job,
+outside, refused, found, count }`: `outside` = the asker is no job's
+  process (also for a job's token shown from outside it), `found` =
+  something was handed out (an answer of nothing is not), `count` =
+  requests that handed nothing out, the same in every field but the
+  time, folded into one.
+  Protocol: a `token` field on `profile` / `secret` requests, answer
+  `refused {message}` (`AgentStore` → `StoreError("the app refused to give
+it out: …")`). `answer` asks `AgentAccess::check` (→ `Verdict` or the
+  refusal, recorded at once), then the store, then records with
+  `answered(.., found)`. `serve_connection` waits `REFUSAL_DELAY` (25 ms)
+  before each answer of nothing (refused, or `None` from the store) after
+  `REFUSALS_BEFORE_DELAY` (20) on one connection.
+  The asker of each connection: Windows `GetNamedPipeClientProcessId`, the
+  process opened at accept (`PROCESS_QUERY_LIMITED_INFORMATION`),
+  `QueryFullProcessImageNameW`, membership `IsProcessInJob`; Unix
+  `peer_cred().pid()`, `/proc/<pid>/exe` (Linux only; elsewhere no program
+  name), membership `getpgid(pid) == group`.
+  Rules (`decide`): first the grant whose members the asker is
+  (`Grant::has`): a job's process gets that grant whatever it shows (no
+  token: the same; another job's token: refused, "not one of the job's
+  processes"), only its hosts' and their jump hosts' profiles (folded
+  names) and its scope's secrets. Otherwise a token is refused (unknown or
+  ended, not started, unheld, or shown from outside its job), never
+  downgraded to no token; no token: the open scopes only, and only after
+  the user's yes (`Decision::Ask`). Refusals never say whether a profile
+  exists; one outside every job (no job named) tells the asker only
+  `REFUSED` ("refused"), the reason staying in the record.
+  The question (`ask`, `wait_for_answer`): an `AgentQuestion { id,
+program, process, caller, caller_process, scope, kind, name, at_ms }`
+  per request (no joining of waiting requests). `caller` is shown only,
+  never trusted (review round 5, R5-1: on Windows a starter names any
+  process of the user as the parent, `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`):
+  the asker, or, when its file is `CLI_NAME` (`enodix-cli`, any folder,
+  `.exe` or not), the nearest ancestor that is not; read at connect by
+  `peer::ancestry` (Windows: a Toolhelp snapshot for parents,
+  `GetProcessTimes` for the start, `QueryFullProcessImageNameW`; Linux:
+  `/proc/<pid>/stat` field 4 and 22, `/proc/<pid>/exe`; elsewhere
+  nothing), walking up while each parent started before its child, at
+  most 16 deep, the ancestors kept (Windows: opened) for
+  `descends_from_job`. A yes is proven by an `AgentApproval` (32 random
+  bytes, hex; `Debug` hides it): `answer_question(id, true)` makes one,
+  keeps it in `approvals` with an `AgentDecision { id, program, process,
+caller, scope, at_ms, until_ms }` and `APPROVAL_LIFETIME` (8 h,
+  `set_approval_lifetime`), and the requests waiting on the question get
+  it in `Verdict.approval`; the agent's answer carries it
+  (`Answer::Profile/Secret/Locked { approval }`). A request shows one in
+  `Request::{Profile, Secret}.approval`; `decide` allows a tokenless asker
+  outside every job with a live one for its open scope (`approved`), else
+  asks. A job's member is decided by its grant first: an approval is
+  never looked at and never handed out there. A no is not kept. Client:
+  `AgentStore::with_approval`, `received_approval()` (the one handed to
+  this connection, which it then shows on its later requests). No asker
+  path (macOS): refused, nobody asked. An asker
+  whose ancestor is one of a live grant's members (`descends_from_job`)
+  is refused with no question. The request waits on a `Condvar` until
+  `answer_question(id, allow)` or `QUESTION_TIMEOUT` (60 s,
+  `set_question_timeout`); at the timeout the question closes and frees
+  its place (`close`, `on_question_closed(fn(u64))`, the shell emits
+  `credential-agent-question-closed`). `decisions()` /
+  `forget_decision(id)`; shell `credential_agent_decisions`,
+  `credential_agent_forget { id }`; interface `AgentDecisions.svelte` in
+  the Credentials view (`[data-agent-decisions]`,
+  `[data-agent-decision=<id>]`, `[data-agent-decision-forget]`). The card
+  writes paths and names out with `visible()` (`platform::invisible`'s
+  set) in an isolated left-to-right run, and its body scrolls under a
+  maximum height so the buttons stay (`[data-agent-question-caller]`,
+  `[data-agent-question-covers]`). Tests:
+  `tests/credential_agent_escapes.rs`, built only with the `escape-tests`
+  feature (off by default: it starts processes through WMI and names a
+  false parent, and antivirus programs quarantine it; run it with `cargo
+  test -p enodix-core --features escape-tests --test
+  credential_agent_escapes`, as CI does on both runners; `testing.md`) (a
+  copy of the test binary named
+  `enodix-cli`: a script that hands its approval to its next run on stdin
+  is asked once, a second script asks again with its own; after a yes by
+  hand the same file started for a job by WMI asks again, by `setsid` is
+  refused with no question; the reviewer's case, a binary a WMI-started
+  process starts naming the approved script as its parent, asks again; a
+  no is not kept), `tests/credential_agent_jobs.rs` (a job's process
+  showing a valid approval gets only its job's profiles, is never asked,
+  and is handed none), the ancestry unit tests in
+  `access.rs`, `credential_agent.rs` (a wrong, made-up, token-shaped,
+  taken-back or expired approval asks again; it holds only in its own
+  open workspace; it is in no record, question, decision list or `Debug`;
+  timed-out questions close and leave room), the card's tests (a
+  `U+202E` path written out). At most `MAX_WAITING` (8)
+  requests wait at once and `MAX_QUESTIONS` (4) questions are open;
+  beyond, refused at once. `questions()` lists the open ones. The shell's
+  questioner emits `credential-agent-question` to the main window only
+  when it is visible, not minimised and the vault is not locked;
+  `credential_agent_questions`, `credential_agent_answer { id, allow }`.
+  Interface `AgentQuestionCard.svelte` (main window only:
+  `[data-agent-question=<id>]`, `[data-agent-question-program]`,
+  `[data-agent-question-allow]`, `[data-agent-question-refuse]`; no focus,
+  no key answers it). Smoke: `vault` starts `enodix-cli credentials`
+  without waiting, waits for the card, checks it names `enodix-cli.exe`,
+  clicks Allow, then checks the login. `AgentStore::connect` asks with
+  `AgentToken::from_environment()` (`AGENT_TOKEN_VARIABLE`),
+  `connect_with(endpoint, token)` explicitly.
+  Script jobs: `ScriptOptions.agent: Option<Arc<AgentAccess>>` (the
+  shell's `job_start` sets it); the plan's `PlannedScript { scope,
+profiles }` (`job::script_profiles`, made when planned: a kept plan run
+  later uses the profile names of then); `execute` removes any inherited
+  token, sets the grant's after `options.environment`, admits after
+  `process::start`.
+  Interface: `AgentRequestNotice.svelte` (requests with `outside`; what
+  was handed out stays until dismissed, the rest counted:
+  `[data-agent-notice]`, `[data-agent-notice-item=given|stolen|refused]`,
+  `[data-agent-notice-more=given|stolen]`, `[data-agent-notice-dismiss]`),
+  the Credentials view's **Asked by programs** (`[data-agent-requests=
+given|nothing]`, `[data-agent-request=<name>]`,
+  `[data-agent-request-found]`, `[data-agent-request-refused]`; reloaded
+  from `credential_agent_requests` on each event).
+  Tests: `tests/credential_agent.rs` (no token: nothing without a yes,
+  nobody to ask, no answer in time, yes and no kept per program, one
+  question for a flood and few waiting, the question names the program;
+  a forged token; a grant before start and after drop; a
+  flood of refusals and of names not there never pushes out what was
+  handed out, folds, is slowed), `tests/credential_agent_jobs.rs` (this
+  test binary as the asker inside a script job: its hosts' and jump
+  host's profiles and nothing else, with or without its token; the token
+  refused to the test process while the job runs and marked `outside`,
+  after the job ended, to another running job's process; odd tokens; a
+  token in the given environment replaced), the unit test of the unheld
+  refusal, `tests/credential_agent_escapes.rs` (`escape-tests` only; the job's script starts
+  the asker outside its job, `setsid` on Unix and WMI on Windows: nothing
+  without a yes, the login after one; Linux: cancel ends a process that
+  left the group), `src-tauri/src/tests/agent.rs` (the app asks; yes and
+  no), `src/lib/AgentRequestNotice.test.ts`,
+  `src/lib/AgentQuestionCard.test.ts`. Cancel on Linux:
+  `process::linux::end_descendants` (stops then kills the script's
+  descendants found through `/proc/*/stat` parents, whatever their group)
+  before the group is killed.
+  Known limits: a process a script has started outside its job (Windows:
+  WMI, the task scheduler, a service, a program already running; Unix:
+  `setsid`, a daemon) is any program outside a job: it gets nothing
+  without the user's yes, and the question names its file; cancel cannot
+  end it on Windows, on macOS, or on Linux once its parent has ended
+  (`docs/trust.md`); the keychain read directly; the slowing is per
+  connection. A review's test that seemed to show a job
+  that never ended had overwritten the job's own interpreter batch file
+  (`asker.cmd`) while cmd.exe ran it, so the interpreter itself started
+  the waiting helper; with another name the job ends at once.
+  For later issues: #159 (jobs without the window): the endpoint comes
+  only from the data folder, so a headless runner beside a running app
+  gets `InUse`; it needs an endpoint of its own given to the job, or a way
+  to ask the running app for a grant, and under a schedule nobody sees
+  the notice or the question, so it answers tokens only
+  (`AgentAccess::new()` with no `on_question`: every tokenless request is
+  refused).
+  #161 (sessions offered to scripts): grants are tied to jobs
+  (`JobGrant`, profiles, `AgentRequestKind` Profile|Secret); sessions need
+  a kind of their own and a grant a session's script can hold, and the
+  tokenless path for the open workspace must never extend to driving a
+  live session.
 - Credentials view (#66). `CredentialsView.svelte` replaces the profiles
   dialog (gone, with `profiles.dialog`): `[data-credentials][data-mode=
 list|edit|secret|delete|deleteSecret]`, header `[data-profile-new]`;
@@ -430,9 +603,26 @@ profile|secret]` (`[data-profile-action=delete]` /
 
 - Security review (2026-11-22): new master passwords need 8 characters
   (`MIN_PASSWORD_CHARS`, create, turn on, change; unlocking an older short
-  one still works); `derive_key` refuses more than 16 passes or lanes
-  (`MAX_ITERATIONS`, `MAX_PARALLELISM`) besides 4 GiB; `WrongPassword`
-  says the file may have been altered. On Unix the `private` module makes
+  one still works). A key derivation may cost at most 1 GiB, 10 passes
+  and 8 lanes (`MAX_MEMORY_KIB`, `MAX_ITERATIONS`, `MAX_PARALLELISM`,
+  `within_limits`; until #98 they were 4 GiB, 16 and 16). `read_sealed`
+  checks the header against them before anything else is derived, so
+  `Vault::check` (and `enodix-cli`, before it asks for the password),
+  `unlock` and every reread refuse such a file as `Damaged`; `derive_key`
+  checks again, and `create_with` refuses such parameters as `Invalid`.
+  A vault file over 32 MiB (`MAX_FILE_BYTES`) is refused as `Damaged`
+  before it is read (`read_bounded`), and `Vault::write` refuses to write
+  one: `Invalid` (`too_large`: the size, the bound, the largest secret
+  over 64 KiB or the counts), before anything is written, so the file and
+  the store's contents stay as they were. 32 MiB: an entry of the largest
+  size Credential Manager takes is about 5.5 KB sealed, some 6,000 of
+  them. The dev profile optimises `chacha20` and `poly1305`, as the tests
+  seal tens of megabytes. Tests: `edge_vault.rs`
+  `a_header_asking_more_work_than_the_app_ever_writes_is_refused_at_once`,
+  `a_vault_file_larger_than_any_vault_is_refused_before_it_is_read`,
+  `a_vault_is_written_up_to_the_size_it_may_be_read_and_not_beyond` (at
+  the bound and one byte over), `a_vault_growing_over_the_bound_keeps_its_last_file`.
+  `WrongPassword` says the file may have been altered. On Unix the `private` module makes
   the vault, its temporary files and its lock 0600 and its folder 0700,
   and tightens existing ones at unlock and at `make_folder`. The Linux
   agent trusts `geteuid()`, no longer the socket file's owner read after
