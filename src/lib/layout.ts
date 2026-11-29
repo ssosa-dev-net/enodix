@@ -76,8 +76,100 @@ export interface Layout {
   revision: number;
 }
 
+/** What a tab was, as a kept layout holds it (#104): never a login. */
+export type SavedTab =
+  | {
+      kind: "host";
+      host: string;
+      /** "own": the host's own protocol. */
+      protocol: "own" | "telnet" | "serial";
+      name: string;
+    }
+  | { kind: "local"; shell: string | null }
+  | { kind: "view"; view: string; subject: string | null };
+
+/** What the app offers to bring back at a start. */
+export interface OfferedLayout {
+  tabs: number;
+  panes: number;
+  /** The hosts' names, in reading order. */
+  names: string[];
+}
+
+/** A session tab made by a restore: closed until the user connects it. */
+export interface RestoredTab {
+  tab: TabId;
+  saved: SavedTab;
+  /** Whether its host was production when the layout came back: what the
+   * closed tab shows. The core decides again when it connects. */
+  production: boolean;
+}
+
+export interface RestoredLayout {
+  layout: Layout;
+  tabs: RestoredTab[];
+  /** What may connect at once: none, unless the user chose that, and then
+   * never a production host. The core decides. */
+  released: TabId[];
+  /** Tabs left out, their host no longer in the workspace. */
+  dropped: number;
+}
+
+/** What the core let connect (#104). */
+export interface ReleasedTabs {
+  released: TabId[];
+  /** Production tabs it left closed: each connects from its own button. */
+  leftProduction: number;
+}
+
+/**
+ * Asks the core to let restored tabs connect. It decides from the workspace
+ * as it is now: a production host (its own setting, its folder's, or a
+ * production jump host) is released only when `restored` is that one tab
+ * and `named` is it, the press of its own button. A tab not released here
+ * cannot open a session.
+ */
+export function connectRestored(
+  restored: TabId[],
+  named: TabId | null,
+): Promise<ReleasedTabs> {
+  return invoke<ReleasedTabs>("layout_connect_restored", { restored, named });
+}
+
+export type LayoutSource = { kind: "last" } | { kind: "named"; name: string };
+
+/** What the last run left, to offer; null: nothing (#104). */
+export function layoutOffer(): Promise<OfferedLayout | null> {
+  return invoke<OfferedLayout | null>("layout_offer");
+}
+
+/** Declines the offered layout. */
+export function dismissLayoutOffer(): Promise<void> {
+  return invoke<void>("layout_dismiss_offer");
+}
+
+/** Replaces the window's layout with a kept one, its tabs closed. */
+export function restoreLayout(source: LayoutSource): Promise<RestoredLayout> {
+  return invoke<RestoredLayout>("layout_restore", { source });
+}
+
+/** The layouts saved by name for the open workspace. */
+export function layoutNames(): Promise<string[]> {
+  return invoke<string[]>("layout_names");
+}
+
+export function saveLayoutNamed(name: string): Promise<void> {
+  return invoke<void>("layout_save_named", { name });
+}
+
+export function deleteLayoutNamed(name: string): Promise<void> {
+  return invoke<void>("layout_delete_named", { name });
+}
+
 export type LayoutEdit =
-  | { kind: "openTab" }
+  /** `saved`: what the tab connects to, for a layout kept for later; none
+   * for a session that cannot be kept (a quick connection, #104). */
+  | { kind: "openTab"; saved?: SavedTab }
   /** Shows the view's tab if it is open, else opens one. */
   | { kind: "openView"; view: ViewName; subject: string | null }
   /** The view about `from` is about `to` now (its host moved, #99). */

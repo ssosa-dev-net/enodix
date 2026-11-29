@@ -3749,6 +3749,16 @@ async function main() {
     step,
   });
 
+  await keptLayouts({
+    evaluate,
+    fillForm,
+    doubleClick,
+    screen,
+    type,
+    screenshot,
+    step,
+  });
+
   await fileJob({ evaluate, fillForm, screenshot, step });
 
   await workspaces({
@@ -9510,6 +9520,205 @@ async function filesTab({
     else writeFileSync(platformsFile, savedPlatforms);
     rmSync(folder, { recursive: true, force: true });
     rmSync(typedFile, { force: true });
+  }
+}
+
+/**
+ * A layout kept for later (#104), after `filesTab` (its `files-login`
+ * profile stays): two sessions, one to a production host, saved from the
+ * palette under a name; closed; the layout opened again from the palette.
+ * Every tab comes back closed and nothing connects by itself; "Connect all"
+ * connects the host that is not production, and the production host only
+ * by its own tab's button, which names it.
+ */
+async function keptLayouts({
+  evaluate,
+  fillForm,
+  doubleClick,
+  screen,
+  type,
+  screenshot,
+  step,
+}) {
+  const json = (value) => JSON.stringify(value);
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const clickOn = (selector) => mouseClick(evaluate, selector);
+  const devtools = evaluate.devtools;
+  const key = async (spec) => {
+    await devtools.send("Input.dispatchKeyEvent", { type: "keyDown", ...spec });
+    await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...spec });
+  };
+  const ctrlK = {
+    key: "k",
+    code: "KeyK",
+    windowsVirtualKeyCode: 75,
+    modifiers: 2,
+  };
+  const palette = "[role=dialog][aria-label='Search hosts']";
+  const folder = join(workspace, "Kept");
+  const layoutsFile = join(appData, "layouts.json");
+  const name = "Smoke routers";
+  const tabs = () =>
+    evaluate(`[...document.querySelectorAll("[role=tab][data-tab]")].map((tab) => ({
+      id: Number(tab.dataset.tab),
+      state: tab.dataset.tabState ?? null,
+    }))`);
+  const row = (host) => `nav [data-host="${host}"]`;
+  const runPalette = async (id, query) => {
+    await evaluate(`document.activeElement?.blur()`);
+    await key(ctrlK);
+    await until("the palette", () => exists(`${palette} input`));
+    await until("the palette's input focused", () =>
+      evaluate(`document.activeElement?.name === "palette-query"`),
+    );
+    await type(query);
+    const action = `[data-palette-command=${json(id)}]`;
+    await until(`the action ${id}`, () => exists(action));
+    await mouseClick(evaluate, action);
+    await until("the palette closed", async () => !(await exists(palette)));
+  };
+
+  // Closes the tab `id`, answering the question a live session asks.
+  const closeTab = async (id) => {
+    await clickOn(`[role=tab][data-tab="${id}"] [data-tab-close]`);
+    await until(
+      "the tab closed or its question",
+      async () =>
+        (await exists("[data-confirm-close]")) ||
+        (await tabs()).every((tab) => tab.id !== id),
+    );
+    if (await exists("[data-confirm-close]")) {
+      await clickOn("[data-confirm=close]");
+    }
+    await until("the tab closed", async () =>
+      (await tabs()).every((tab) => tab.id !== id),
+    );
+  };
+
+  // Start from no tabs.
+  for (let open = await tabs(); open.length > 0; open = await tabs()) {
+    await closeTab(open[0].id);
+  }
+
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(
+    join(folder, "_folder.yaml"),
+    `credential_profile: files-login\nport: ${SSH_PORT}\n`,
+  );
+  writeFileSync(join(folder, "kept-r1.yaml"), "address: 127.0.0.1\n");
+  writeFileSync(
+    join(folder, "kept-prod.yaml"),
+    "address: 127.0.0.1\nenvironment: production\n",
+  );
+  try {
+    const folderRow = 'nav button[data-item=folder][data-path="Kept"]';
+    await until("the Kept folder in the tree", () => exists(folderRow));
+    await expandFolder(evaluate, folderRow);
+    await until(
+      "the kept hosts in the tree",
+      async () =>
+        (await exists(row("Kept/kept-r1.yaml"))) &&
+        (await exists(row("Kept/kept-prod.yaml"))),
+    );
+    await doubleClick(row("Kept/kept-r1.yaml"));
+    await until("kept-r1 connected", async () =>
+      (await tabs()).some((tab) => tab.state === "connected"),
+    );
+    await doubleClick(row("Kept/kept-prod.yaml"));
+    await until(
+      "both hosts connected",
+      async () =>
+        (await tabs()).filter((tab) => tab.state === "connected").length === 2,
+    );
+    await until("the production prompt", async () =>
+      (await screen()).includes("test-ssh$"),
+    );
+
+    // Saved from the palette, under a name.
+    await runPalette("layout-save", "layout");
+    await until("the name asked", () => exists("[data-save-layout]"));
+    // Filling the form submits it.
+    await fillForm({ "layout-name": name }, "[data-save-layout] form");
+    await until(
+      "the name dialog closed",
+      async () => !(await exists("[data-save-layout]")),
+    );
+    await until(
+      "the layout written",
+      () =>
+        existsSync(layoutsFile) &&
+        readFileSync(layoutsFile, "utf8").includes(name),
+    );
+    const written = readFileSync(layoutsFile, "utf8");
+    if (written.includes(PASSWORD) || written.includes("password")) {
+      fail("the kept layouts file holds a password");
+    }
+    step("a layout was saved from the palette under a name");
+
+    // Opening it needs the sessions closed: they end with their tabs.
+    for (let open = await tabs(); open.length > 0; open = await tabs()) {
+      await closeTab(open[0].id);
+    }
+    await runPalette(`layout-open-${name}`, "Open layout");
+    await until("the tabs came back", async () => (await tabs()).length === 2);
+    const restored = await tabs();
+    if (restored.some((tab) => tab.state !== "disconnected")) {
+      fail(`a restored tab is not closed: ${json(restored)}`);
+    }
+    // The shown tab is the production host's: its closed bar names it.
+    await until("the production host's closed bar", () =>
+      evaluate(`(() => {
+        const button = document.querySelector("${SHOWN_SESSION} [data-closed-connect]");
+        return !!button && button.textContent.includes("(production)");
+      })()`),
+    );
+    await until("the closed tabs said", () => exists("[data-closed-tabs]"));
+    // Nothing connected by itself: give a connection time to show.
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    if ((await tabs()).some((tab) => tab.state !== "disconnected")) {
+      fail("a restored tab connected by itself");
+    }
+    await screenshot("restored-layout");
+    step(
+      "the layout opened again with every tab closed, the production host's button naming it, and nothing connected by itself",
+    );
+
+    // One action connects all but the production host.
+    await clickOn("[data-connect-all]");
+    await until(
+      "the other host connected",
+      async () =>
+        (await tabs()).filter((tab) => tab.state === "connected").length === 1,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const afterAll = await tabs();
+    if (
+      afterAll.filter((tab) => tab.state === "connected").length !== 1 ||
+      !(await exists("[data-closed-connect]")) ||
+      (await exists("[data-connect-all]"))
+    ) {
+      fail(`Connect all left the tabs as ${json(afterAll)}`);
+    }
+    step(
+      "Connect all connected the host that is not production, and the production host stayed closed",
+    );
+
+    // The production host connects from its own tab.
+    await clickOn("[data-closed-connect]");
+    await until("the production host connected", async () =>
+      (await tabs()).every((tab) => tab.state === "connected"),
+    );
+    step("the production host connected from its own tab's button");
+
+    // Deleted from the palette.
+    await runPalette(`layout-delete-${name}`, "Delete layout");
+    await until(
+      "the layout forgotten",
+      () => !readFileSync(layoutsFile, "utf8").includes(name),
+    );
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
   }
 }
 
