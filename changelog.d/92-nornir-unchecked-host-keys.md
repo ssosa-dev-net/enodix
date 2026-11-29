@@ -1,7 +1,17 @@
 Security
 
-- The Nornir plugin no longer sends a login to an SSH host whose key the app
-  has not trusted: it gets no username, password, key or enable secret (and a
-  warning names it) until you connect to it once in the app and trust its key,
-  or name it in the new option `allow_unchecked_host_keys`, which brings back
-  the old behaviour on purpose, with a warning [92].
+- The Nornir plugin now gives an SSH login only to the connection plugins that
+  check the device's host key against the keys the app trusts (Netmiko,
+  scrapli, NAPALM's `ios` and `nxos_ssh` drivers), and nowhere else. A host the
+  app has not trusted a key for gets no login at all, and `nornir_paramiko`,
+  NAPALM's other drivers and `nornir_netconf`, which cannot check, get none
+  either, so a man in the middle no longer receives the password. Connect to
+  the host once in the app and trust its key, or name the host or plugin in
+  the new option `allow_unchecked_host_keys`, which gives the login on purpose
+  with a warning every time [92].
+
+Fixed
+
+- The Nornir plugin's host key check no longer refuses a trusted host whose
+  address has capital letters, and scrapli accepts a trusted host on a port
+  other than 22 [92].

@@ -39,7 +39,10 @@ class ScriptJob(BridgeTest):
             limited = EnodixInventory(folder="devices").load()
             self.assertEqual(set(limited.hosts), {"devices/r-pass.yaml"})
             lab = self.server.profile("lab")
-            self.assertEqual(limited.hosts["devices/r-pass.yaml"].username, lab["username"])
+            self.assertEqual(
+                limited.hosts["devices/r-pass.yaml"].get_connection_parameters("netmiko").username,
+                lab["username"],
+            )
 
     def test_other_hosts_logins_are_refused(self) -> None:
         with self.job(["devices/r-pass.yaml"]):

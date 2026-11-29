@@ -26,6 +26,7 @@ class UncheckedHosts(BridgeTest):
     def assert_no_login(self, host: Any) -> None:
         self.assertIsNone(host.username, host.name)
         self.assertIsNone(host.password, host.name)
+        self.assertEqual(host.connection_options, {}, host.name)
         for library in LIBRARIES:
             self.assertEqual(host.get_connection_parameters(library).extras, {}, (host.name, library))
         self.assertFalse(host["enodix"]["host_key_checked"])
@@ -56,7 +57,9 @@ class UncheckedHosts(BridgeTest):
         with self.assertLogs("enodix", "WARNING") as logged:
             inventory = self.load(["devices/r-pass.yaml", "devices/new.yaml"])
         trusted = inventory.hosts["devices/r-pass.yaml"]
-        self.assertEqual(trusted.username, self.server.profile("lab")["username"])
+        self.assertEqual(
+            trusted.get_connection_parameters("netmiko").username, self.server.profile("lab")["username"]
+        )
         self.assertIsNone(trusted["enodix"]["login_withheld"])
         self.assert_no_login(inventory.hosts["devices/new.yaml"])
         [warning] = [line for line in logged.output if "NO login" in line]
@@ -66,7 +69,9 @@ class UncheckedHosts(BridgeTest):
         with self.assertLogs("enodix", "WARNING") as logged:
             inventory = self.load(allow_unchecked_host_keys=["devices/r-pass.yaml"])
         named = inventory.hosts["devices/r-pass.yaml"]
-        self.assertEqual(named.password, self.server.profile("lab")["auth"]["password"])
+        self.assertEqual(
+            named.get_connection_parameters("netmiko").password, self.server.profile("lab")["auth"]["password"]
+        )
         self.assertIsNone(named["enodix"]["login_withheld"])
         self.assertFalse(named["enodix"]["host_key_checked"])
         self.assert_no_login(inventory.hosts["devices/r-key.yaml"])
@@ -81,7 +86,10 @@ class UncheckedHosts(BridgeTest):
         with self.assertLogs("enodix", "WARNING") as logged:
             inventory = self.load(allow_unchecked_host_keys=True)
         for name in DEVICES:
-            self.assertEqual(inventory.hosts[name].username, self.server.profile("lab")["username"])
+            self.assertEqual(
+                inventory.hosts[name].get_connection_parameters("netmiko").username,
+                self.server.profile("lab")["username"],
+            )
         [loud] = [line for line in logged.output if "man in the middle" in line]
         for name in DEVICES:
             self.assertIn(name, loud)
@@ -107,10 +115,16 @@ class UncheckedHosts(BridgeTest):
         self.assertIn("tunnels off", host["enodix"]["tunnel_error"])
         self.assertIsNone(host.password)
         self.assertEqual(host.get_connection_parameters("netmiko").extras, {})
-        self.assertIn("no login", " ".join(logged.output))
-        with self.assertLogs("enodix", "WARNING"):
+        self.assertIn("NO login", " ".join(logged.output))
+        with self.assertLogs("enodix", "WARNING") as loud_logged:
             named = self.load(["behind/r1.yaml"], tunnels=False, allow_unchecked_host_keys=["behind/r1.yaml"])
-        self.assertEqual(named.hosts["behind/r1.yaml"].username, self.server.profile("lab")["username"])
+        self.assertEqual(
+            named.hosts["behind/r1.yaml"].get_connection_parameters("netmiko").password,
+            self.server.profile("lab")["auth"]["password"],
+        )
+        # Every use of the opt-out warns, a host that was not tunnelled too.
+        [loud] = [line for line in loud_logged.output if "man in the middle" in line]
+        self.assertIn("behind/r1.yaml", loud)
 
     def test_a_telnet_host_has_no_host_key_and_is_left_as_it_was(self) -> None:
         self.workspace.write("devices/t.yaml", "address: 192.0.2.7\nprotocol: telnet\ncredential_profile: lab\n")

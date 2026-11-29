@@ -133,34 +133,63 @@ without the running app unlocked, a vault is refused at once, saying so:
 unattended runs against a vault that is not unlocked in the running app are
 deliberately impossible.
 
-### Host keys of the hosts reached directly
+### Host keys and who gets the login
 
 The headless binary gives each host the keys the app trusts for its address
-and port (`host_keys` in `enodix.inventory()`), and the plugin checks an SSH
-host reached directly against them, as it does a tunnelled one (below): a
-known-hosts file per host with those keys, and checking turned on for
-Netmiko, scrapli and NAPALM's Netmiko-based drivers. A device answering with
-another key is refused. `enodix.host_key_checked` says whether a host's key
-is checked so. A host the app trusts no key for yet (never connected to in
-the app) gets **no login**: no username, password, key or enable secret
-(`enodix.login_withheld` says why, the plugin's warning names it), because
-its library would accept any key and send the password to whoever answered.
-That goes for a host behind jump hosts that could not be tunnelled too.
-Connect to such a host once in the app and trust and remember its key.
-Telnet and serial hosts have no host key and are unchanged.
+and port (`host_keys` in `enodix.inventory()`), and the plugin makes the
+libraries check an SSH host's key against them, reached directly or through a
+tunnel (below): a known-hosts file per host with those keys. A device
+answering with another key is refused. `enodix.host_key_checked` says whether
+a host's key is checked so.
 
-To send the login to a host whose key is not trusted, on purpose, name it:
+The login (username, password, key, enable secret) goes into the connection
+options of the plugins that check, and nowhere else: `host.username` and
+`host.password` are `None`, because every connection plugin reads those.
+
+| Plugin                                           | Checks the app's keys? | Login by default |
+| ------------------------------------------------ | ---------------------- | ---------------- |
+| `nornir_netmiko`                                 | yes                    | yes              |
+| `nornir_scrapli` (scrapli up to 2026.2.20)       | yes                    | yes              |
+| `nornir_napalm`, drivers `ios` and `nxos_ssh`    | yes (through Netmiko)  | yes              |
+| `nornir_napalm`, `junos` (PyEZ turns it off)     | no                     | no               |
+| `nornir_napalm`, `iosxr_netconf`                 | no                     | no               |
+| `nornir_napalm`, `eos` and `nxos` (HTTPS)        | no (no TLS check)      | no               |
+| `nornir_paramiko` (always accepts a new key)     | no                     | no               |
+| `nornir_netconf` (your own `~/.ssh/known_hosts`) | no                     | no               |
+
+A plugin that is not in the table is treated as one that does not check. A
+host the app trusts no key for gets **no login at all**: no username,
+password, key or enable secret (`enodix.login_withheld` says why, the plugin's
+warning names it). That is a host never connected to in the app, a host
+trusted only through a certificate authority (the plugin cannot hand that to a
+library), a host behind jump hosts that could not be tunnelled, and any host
+when `enodix-cli` is older than 0.7.0 (it reports no keys; install the
+matching version). Connect to the host once in the app and trust and remember
+its key. Telnet and serial hosts have no host key and keep their login as
+before.
+
+To give the login to a host with no trusted key, or to a plugin that does not
+check, on purpose, name it in `allow_unchecked_host_keys`: a list of host ids
+(or `True`) for Netmiko, scrapli and NAPALM's Netmiko drivers, or a mapping of
+host id (or `"*"`) to plugin names:
 
 ```python
 InitNornir(inventory={"plugin": "EnodixInventory", "options": {
     "workspace": r"C:\Work\inventory",
-    "allow_unchecked_host_keys": ["Madrid/lab-r1.yaml"],  # or True for all
+    "allow_unchecked_host_keys": {
+        "Madrid/lab-r1.yaml": ["netmiko", "paramiko"],
+    },
 }})
 ```
 
-The library's own check then applies (Netmiko's accepts any key), and a
-warning says each such host receives its password from whoever answers.
-`nr.filter(F(enodix__host_key_checked=True))` keeps only the checked ones.
+Such a plugin is given the username and password (for a key or agent login,
+the username only: the plugin finds its key itself). Every host and plugin
+that gets a login this way is named in a warning that says whoever answers at
+its address, a man in the middle included, receives the password, each time
+the inventory is loaded; `enodix.unchecked_plugins` lists them, and
+`enodix.login_plugins` every plugin given a login. A host id that is not in
+the inventory is reported. `nr.filter(F(enodix__host_key_checked=True))` keeps
+only the checked hosts.
 
 ### Hosts behind jump hosts
 
