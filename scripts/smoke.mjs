@@ -6043,6 +6043,23 @@ async function snippetSteps({
     );
   };
 
+  // The session's tab on screen: the editor tab of the part before is
+  // shown, and snippets go to the session shown (the picture of the first
+  // CI failure of this part showed "Open a session to send snippets to
+  // it").
+  const sessionTab = await evaluate(`(() => {
+    const tab = [...document.querySelectorAll("[role=tab]")].find(
+      (candidate) =>
+        candidate.querySelector("[data-tab-name]")?.textContent.trim() === "snip-r1",
+    );
+    return tab?.dataset.tab ?? null;
+  })()`);
+  if (sessionTab === null) fail("the session's tab (snip-r1) is not there");
+  await clickOn(`[data-tab-bar] [data-tab="${sessionTab}"]`);
+  await until("the session's tab shown", () =>
+    exists(`.slot[data-tab="${sessionTab}"][data-active]`),
+  );
+
   // The preview, Cancel, then Run to the bar's end.
   written("Smoke steps", [
     '{send: "lines 3", wait: "line 3"}',
