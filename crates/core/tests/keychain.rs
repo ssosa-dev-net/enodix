@@ -488,16 +488,16 @@ fn a_test_entry_is_named_after_its_prefix_and_nothing_else_is_one() {
         prefix_of("enodix-test-0a1bx:ws:core"),
         Some("enodix-test-0a1bx")
     );
-    for other in [
-        "dev.enodix.app:ws:core",
-        "dev.enodix.app.secret:ws:token",
-        "dev.enodix:ws:core",
-        "dev.enodix.secret:ws:token",
+    let app_names = enodix_core::data_folders::FORMER_IDENTIFIERS
+        .iter()
+        .flat_map(|name| [format!("{name}:ws:core"), format!("{name}.secret:ws:token")])
+        .collect::<Vec<_>>();
+    for other in app_names.iter().map(String::as_str).chain([
         "ENODIX-TEST-0a1b:ws:core",
         "enodix-test-:ws:core",
         "enodix-test-no-colon",
         "x-enodix-test-0a1b:ws:core",
-    ] {
+    ]) {
         assert_eq!(prefix_of(other), None, "{other}");
     }
 }
@@ -749,6 +749,10 @@ fn several_processes_using_the_keychain_at_once_each_read_back_what_they_wrote_u
 // move to the current one. Both names are test prefixes, the former one
 // the current one with `.app` after it, as the app's are.
 
+/// The current name's folders, in a temporary folder (the app's current
+/// identifier is the shell's; the core never needs to know it).
+const CURRENT_NAME: &str = "enodix-current";
+
 /// A test keychain under a fresh prefix, and one under the same prefix
 /// with `.app` after it (as the app's former name is its current one with
 /// `.app`).
@@ -883,20 +887,29 @@ fn a_move_given_up_removes_only_its_copies() {
 /// with the folders: after it, every login is under the current name only.
 #[test]
 fn the_move_of_the_name_takes_the_saved_logins_along() {
-    use enodix_core::data_folders::{take_over, NameFolders, NameInUse, Takeover};
+    use enodix_core::data_folders::{
+        take_over, Former, NameFolders, NameInUse, Takeover, FORMER_IDENTIFIERS,
+    };
     let (former, current) = renamed_keychains();
     put_logins(&former.store);
     let before = logins_of(&former.store);
     let temp = tempfile::TempDir::new().unwrap();
     let (roaming, local) = (temp.path().join("Roaming"), temp.path().join("Local"));
     let names = |identifier| NameFolders::named(&roaming, &local, identifier);
-    std::fs::create_dir_all(names("dev.enodix.app").settings).unwrap();
-    std::fs::write(names("dev.enodix.app").settings.join("known_hosts"), "k\n").unwrap();
+    std::fs::create_dir_all(names(FORMER_IDENTIFIERS[0]).settings).unwrap();
+    std::fs::write(
+        names(FORMER_IDENTIFIERS[0]).settings.join("known_hosts"),
+        "k\n",
+    )
+    .unwrap();
 
     let taken = take_over(Takeover {
-        former: names("dev.enodix.app"),
-        current: names("dev.enodix"),
-        keychains: Some((former.store.clone(), current.store.clone())),
+        formers: vec![Former {
+            folders: names(FORMER_IDENTIFIERS[0]),
+            keychain: Some(former.store.clone()),
+        }],
+        current: names(CURRENT_NAME),
+        keychain: Some(current.store.clone()),
         product: "enodix",
         version: "0.9.0",
         watch: &mut |_| {},
@@ -906,7 +919,7 @@ fn the_move_of_the_name_takes_the_saved_logins_along() {
     assert_eq!(logins_of(&current.store), before);
     assert_eq!(former.store.count_all().unwrap(), RemovedEntries::default());
     assert_eq!(
-        std::fs::read_to_string(names("dev.enodix").settings.join("known_hosts")).unwrap(),
+        std::fs::read_to_string(names(CURRENT_NAME).settings.join("known_hosts")).unwrap(),
         "k\n"
     );
 }
@@ -915,16 +928,21 @@ fn the_move_of_the_name_takes_the_saved_logins_along() {
 /// move too.
 #[test]
 fn saved_logins_alone_move_too() {
-    use enodix_core::data_folders::{take_over, NameFolders, NameInUse, Takeover};
+    use enodix_core::data_folders::{
+        take_over, Former, NameFolders, NameInUse, Takeover, FORMER_IDENTIFIERS,
+    };
     let (former, current) = renamed_keychains();
     put_logins(&former.store);
     let before = logins_of(&former.store);
     let temp = tempfile::TempDir::new().unwrap();
     let names = |identifier| NameFolders::named(temp.path(), temp.path(), identifier);
     let taken = take_over(Takeover {
-        former: names("dev.enodix.app"),
-        current: names("dev.enodix"),
-        keychains: Some((former.store.clone(), current.store.clone())),
+        formers: vec![Former {
+            folders: names(FORMER_IDENTIFIERS[0]),
+            keychain: Some(former.store.clone()),
+        }],
+        current: names(CURRENT_NAME),
+        keychain: Some(current.store.clone()),
         product: "enodix",
         version: "0.9.0",
         watch: &mut |_| {},

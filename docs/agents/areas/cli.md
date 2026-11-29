@@ -117,8 +117,9 @@ secret <ws> <name>` prints `NamedSecret`, both pretty JSON, exit 1 with
   profile(s) and <m> named secret(s) from the keychain, of every
   workspace; nothing was removed: run it with --yes to remove them"
   (`KeychainStore::count_all`); with it `KeychainStore::remove_all` under
-  the identifier and the former one, `dev.enodix.app` (#185; or
-  `ENODIX_KEYCHAIN_PREFIX` and, if set, `ENODIX_FORMER_KEYCHAIN_PREFIX`),
+  the identifier and each former one, `data_folders::FORMER_IDENTIFIERS`
+  (#185; or `ENODIX_KEYCHAIN_PREFIX` and, if set,
+  `ENODIX_FORMER_KEYCHAIN_PREFIXES`, separated by commas),
   the counts summed, and prints `removed <n>
   credential profile(s) and <m> named secret(s) from the keychain`; off
   Windows "keeps nothing in a keychain on this system: nothing removed",

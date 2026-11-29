@@ -21,8 +21,8 @@ use enodix_core::configs::ConfigStore;
 use enodix_core::credentials::KeychainStore;
 use enodix_core::data_folders::{
     name_in_use, remove_left_environment, settle, settle_with, stub_text, take_over, DataFolders,
-    NameFolders, NameInUse, NameStep, NoticeKind, SettleOptions, Step, TakenOver, Takeover,
-    CONFIGS, FOLDERS, JOBS, MARKER, MOVED, MOVING_LOCK, PYTHON, RUNNING_LOCK,
+    Former, NameFolders, NameInUse, NameStep, NoticeKind, SettleOptions, Step, TakenOver, Takeover,
+    CONFIGS, FOLDERS, FORMER_IDENTIFIERS, JOBS, MARKER, MOVED, MOVING_LOCK, PYTHON, RUNNING_LOCK,
 };
 use enodix_core::job::results::RunStore;
 use enodix_core::python::{environment_interpreter, PythonChoice, Setup};
@@ -113,8 +113,8 @@ struct Folders {
 impl Folders {
     fn new() -> Self {
         let temp = TempDir::new().unwrap();
-        let settings = temp.path().join("Roaming").join("dev.enodix");
-        let local = temp.path().join("Local").join("dev.enodix");
+        let settings = temp.path().join("Roaming").join(CURRENT_NAME);
+        let local = temp.path().join("Local").join(CURRENT_NAME);
         fs::create_dir_all(&settings).unwrap();
         fs::create_dir_all(local.join("logs")).unwrap();
         fs::write(local.join("logs").join("session.log"), "a session\n").unwrap();
@@ -866,6 +866,7 @@ fn play_take_over() -> ! {
     let folder = |name| PathBuf::from(std::env::var_os(name).expect("the helper is told"));
     let names = Names {
         _temp: None,
+        before: Vec::new(),
         former: NameFolders {
             settings: folder(FORMER_SETTINGS_VARIABLE),
             local: folder(FORMER_LOCAL_VARIABLE),
@@ -893,15 +894,20 @@ fn play_take_over() -> ! {
     std::process::exit(0)
 }
 
-/// The two names' folders in a temporary folder of the test's own, laid
-/// out as Windows has them (a roaming settings folder and a local one); the
-/// former ones hold what a 0.11 left.
+/// The names' folders in a temporary folder of the test's own, laid out as
+/// Windows has them (a roaming settings folder and a local one); the former
+/// ones hold what a 0.11 left.
 struct Names {
     _temp: Option<TempDir>,
+    /// Former names older than `former`, given to the move before it.
+    before: Vec<NameFolders>,
     former: NameFolders,
     current: NameFolders,
 }
 
+/// The current name in these tests: the app's own is the shell's, which
+/// the core never needs to know.
+const CURRENT_NAME: &str = "enodix-current";
 const PRODUCT: &str = "enodix";
 const VERSION: &str = "0.9.0";
 
@@ -911,8 +917,9 @@ impl Names {
         let roaming = temp.path().join("Roaming");
         let local = temp.path().join("Local");
         Self {
-            former: NameFolders::named(&roaming, &local, "dev.enodix.app"),
-            current: NameFolders::named(&roaming, &local, "dev.enodix"),
+            before: Vec::new(),
+            former: NameFolders::named(&roaming, &local, FORMER_IDENTIFIERS[0]),
+            current: NameFolders::named(&roaming, &local, CURRENT_NAME),
             _temp: Some(temp),
         }
     }
@@ -922,8 +929,9 @@ impl Names {
         let temp = TempDir::new().unwrap();
         let share = temp.path().join("share");
         Self {
-            former: NameFolders::named(&share, &share, "dev.enodix.app"),
-            current: NameFolders::named(&share, &share, "dev.enodix"),
+            before: Vec::new(),
+            former: NameFolders::named(&share, &share, FORMER_IDENTIFIERS[0]),
+            current: NameFolders::named(&share, &share, CURRENT_NAME),
             _temp: Some(temp),
         }
     }
@@ -979,10 +987,23 @@ impl Names {
         keychains: Option<(KeychainStore, KeychainStore)>,
         watch: &mut dyn FnMut(&NameStep),
     ) -> TakenOver {
+        let (former_keychain, keychain) = keychains.unzip();
+        let mut formers: Vec<Former> = self
+            .before
+            .iter()
+            .map(|folders| Former {
+                folders: folders.clone(),
+                keychain: None,
+            })
+            .collect();
+        formers.push(Former {
+            folders: self.former.clone(),
+            keychain: former_keychain,
+        });
         take_over(Takeover {
-            former: self.former.clone(),
+            formers,
             current: self.current.clone(),
-            keychains,
+            keychain,
             product: PRODUCT,
             version: VERSION,
             watch,
@@ -991,6 +1012,13 @@ impl Names {
 
     fn take_over(&self) -> TakenOver {
         self.take_over_with(None, &mut |_| {})
+    }
+
+    /// Every former name's folders, oldest first.
+    fn formers(&self) -> Vec<NameFolders> {
+        let mut formers = self.before.clone();
+        formers.push(self.former.clone());
+        formers
     }
 
     /// Both names' trees: the former settings and local folders, then the
@@ -1107,7 +1135,7 @@ fn the_data_under_the_former_name_moves_to_the_current_one() {
     assert!(settled.notices.is_empty(), "{:?}", settled.notices);
     assert_eq!(settled.folders.configs, names.current.local.join(CONFIGS));
     assert_eq!(
-        name_in_use(&names.former, &names.current),
+        name_in_use(&names.formers(), &names.current),
         NameInUse::Current
     );
 }
@@ -1224,7 +1252,7 @@ fn an_older_copy_running_keeps_the_data_where_it_is() {
     let untouched = names.trees();
     let older = settle(&names.former.settings, &names.former.local);
     let taken = names.take_over();
-    assert_eq!(taken.in_use, NameInUse::Former);
+    assert_eq!(taken.in_use, NameInUse::Former(0));
     let kinds: Vec<_> = taken.notices.iter().map(|n| (n.what, n.kind)).collect();
     assert_eq!(kinds, [(FOLDERS, NoticeKind::OtherCopyRunning)]);
     assert_eq!(names.trees()[..2], untouched[..2]);
@@ -1252,7 +1280,7 @@ fn a_file_that_cannot_move_undoes_the_move() {
     };
     let taken = names.take_over();
     release();
-    assert_eq!(taken.in_use, NameInUse::Former);
+    assert_eq!(taken.in_use, NameInUse::Former(0));
     let kinds: Vec<_> = taken.notices.iter().map(|n| (n.what, n.kind)).collect();
     assert_eq!(
         kinds,
@@ -1337,14 +1365,146 @@ fn both_names_holding_data_are_left_alone() {
 fn the_name_in_use_follows_the_move() {
     let names = Names::new().with_former_data();
     assert_eq!(
-        name_in_use(&names.former, &names.current),
-        NameInUse::Former
+        name_in_use(&names.formers(), &names.current),
+        NameInUse::Former(0)
     );
     drop(names.take_over());
     assert_eq!(
-        name_in_use(&names.former, &names.current),
+        name_in_use(&names.formers(), &names.current),
         NameInUse::Current
     );
+}
+
+// Several former names (#185): a build of the first rename (never
+// released) moved the data of 0.8 to a second name, which is a former name
+// in its turn.
+
+impl Names {
+    /// The second former name holds what a 0.11 left, moved there by a
+    /// build of the first rename; the first one is that build's notes.
+    fn chained() -> Self {
+        let mut names = Self::new();
+        let first = names.former.clone();
+        let roaming = first.settings.parent().unwrap().to_path_buf();
+        let local = first.local.parent().unwrap().to_path_buf();
+        names.former = NameFolders::named(&roaming, &local, FORMER_IDENTIFIERS[1]);
+        let note = stub_text(PRODUCT, "0.9.0-first-rename", &names.former);
+        for folder in [&first.settings, &first.local] {
+            fs::create_dir_all(folder.parent().unwrap()).unwrap();
+            fs::write(folder, &note).unwrap();
+        }
+        names.before.push(first);
+        names
+    }
+}
+
+/// The data under a later former name moves to the current one as from the
+/// first, and the notes under the older name say where it is now.
+#[test]
+fn the_data_under_a_later_former_name_moves_and_every_note_follows() {
+    let names = Names::chained().with_former_data();
+    let expected = expected_after(&names);
+    assert_eq!(
+        name_in_use(&names.formers(), &names.current),
+        NameInUse::Former(1)
+    );
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current);
+    assert!(taken.moved);
+    assert!(taken.notices.is_empty(), "{:?}", taken.notices);
+    names.check_moved(&expected);
+    let first = &names.before[0];
+    for folder in [&first.settings, &first.local] {
+        assert_eq!(
+            fs::read_to_string(folder).unwrap(),
+            stub_text(PRODUCT, VERSION, &names.current),
+            "{}",
+            folder.display()
+        );
+    }
+    drop(taken);
+    assert_eq!(
+        name_in_use(&names.formers(), &names.current),
+        NameInUse::Current
+    );
+}
+
+/// A move cut short goes on from the former name its marker names, before
+/// any other: data an older version left under the oldest name meanwhile is
+/// not mixed into it, only reported.
+#[test]
+fn a_move_cut_short_goes_on_from_the_former_name_it_was_moving() {
+    let names = Names::chained().with_former_data();
+    let expected = expected_after(&names);
+    let stop = "moved local configs";
+    let mut child = names.helper(stop, None);
+    let stopped = line_from(&mut child, STOPPED, Duration::from_secs(60));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(stopped.is_some(), "the helper never reached {stop:?}");
+    // An older version, its note removed, kept something under the oldest
+    // name again.
+    let first = names.before[0].clone();
+    for folder in [&first.settings, &first.local] {
+        fs::remove_file(folder).unwrap();
+        fs::create_dir_all(folder).unwrap();
+    }
+    fs::write(first.settings.join("preferences.yaml"), "theme: light\n").unwrap();
+    let oldest = [tree(&first.settings), tree(&first.local)];
+
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current);
+    let kinds: Vec<_> = taken.notices.iter().map(|n| (n.what, n.kind)).collect();
+    assert_eq!(
+        kinds,
+        [(FOLDERS, NoticeKind::BothHold)],
+        "{:?}",
+        taken.notices
+    );
+    assert!(taken.notices[0]
+        .message
+        .contains(&first.settings.display().to_string()));
+    names.check_moved(&expected);
+    assert_eq!([tree(&first.settings), tree(&first.local)], oldest);
+}
+
+/// A marker that names no former folder (not this app's) moves nothing: the
+/// data is used where it is, and the start says so.
+#[test]
+fn a_marker_naming_no_former_folder_moves_nothing() {
+    let names = Names::new().with_former_data();
+    fs::create_dir_all(&names.current.local).unwrap();
+    fs::write(names.current.local.join(MARKER), "elsewhere").unwrap();
+    let before = names.trees();
+    assert_eq!(
+        name_in_use(&names.formers(), &names.current),
+        NameInUse::Former(0)
+    );
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Former(0));
+    let kinds: Vec<_> = taken.notices.iter().map(|n| (n.what, n.kind)).collect();
+    assert_eq!(kinds, [(FOLDERS, NoticeKind::NotMoved)]);
+    assert!(taken.notices[0].message.contains("elsewhere"));
+    drop(taken);
+    assert_eq!(names.trees(), before);
+}
+
+/// The current name given among the former ones (a build made before it
+/// was taken out of the list) is never moved onto itself.
+#[test]
+fn the_current_name_among_the_former_ones_is_left_as_it_is() {
+    let mut names = Names::new().with_former_data();
+    names.before.push(names.current.clone());
+    let expected = expected_after(&names);
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current);
+    assert!(taken.notices.is_empty(), "{:?}", taken.notices);
+    names.check_moved(&expected);
+    drop(taken);
+    let again = names.take_over();
+    assert_eq!(again.in_use, NameInUse::Current);
+    assert!(again.notices.is_empty(), "{:?}", again.notices);
+    assert!(names.current.settings.is_dir() && names.current.local.is_dir());
 }
 
 /// The saved logins move with the folders, and a move cut short at any

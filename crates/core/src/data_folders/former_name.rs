@@ -1,15 +1,17 @@
-//! The app's former identifier (#185), and the one-time move of what was
-//! kept under it.
+//! The app's former identifiers (#185), and the one-time move of what was
+//! kept under them.
 //!
-//! Up to 0.8.1 the app's identifier was [`FORMER_IDENTIFIER`]: its data
-//! folders were named after it (on Windows `%APPDATA%\<identifier>` and
-//! `%LOCALAPPDATA%\<identifier>`, elsewhere one folder) and so were its
-//! Windows Credential Manager entries (`<identifier>:...` and
-//! `<identifier>.secret:...`). The identifier is now the shell's
-//! (`tauri.conf.json`, given to the core as a [`KeychainStore`] prefix and
-//! as the folders it names); [`take_over`], run at start before
-//! [`settle`](super::settle) and before anything reads the data, moves
-//! what is under the former name to the current one:
+//! Up to 0.8.1 the app's identifier was `dev.enodix.app`, and builds of
+//! the change that first renamed it (never released) used `dev.enodix`:
+//! [`FORMER_IDENTIFIERS`]. The data folders were named after it (on
+//! Windows `%APPDATA%\<identifier>` and `%LOCALAPPDATA%\<identifier>`,
+//! elsewhere one folder) and so were its Windows Credential Manager entries
+//! (`<identifier>:...` and `<identifier>.secret:...`). The identifier is
+//! now the shell's (`tauri.conf.json`, given to the core as a
+//! [`KeychainStore`] prefix and as the folders it names); [`take_over`],
+//! run at start before [`settle`](super::settle) and before anything reads
+//! the data, moves what is under a former name to the current one, each
+//! former name in turn, oldest first:
 //!
 //! 1. The keychain entries are copied, each written under the current
 //!    name and read back; the former ones stay for now.
@@ -28,8 +30,10 @@
 //!    it never begins again with no settings, logins and host keys.
 //!
 //! A marker, [`MARKER`] in the current local folder, is written (and
-//! synced) before step 1 and removed after step 3: a start that finds it
-//! goes on with the move where it was cut short, whatever cut it. A move
+//! synced) before step 1 and removed after step 3; it names the former
+//! local folder being moved. A start that finds it goes on with that move
+//! where it was cut short, whatever cut it, before it looks at any other
+//! former name. A move
 //! that fails before the commit (a file held open, a full keychain) is
 //! undone: the moved entries renamed back, the copied keychain entries
 //! removed, and the start uses the former name, saying so ([`Notice`]);
@@ -42,9 +46,10 @@
 //! 0.5.0 does on Windows); that start uses the former name.
 //!
 //! When the current name holds data already (an older version was run
-//! after the move and the file in its place had been removed, or a copy
-//! was put back), nothing is moved: the current name is used, and what is
-//! under the former one is reported at every start, never merged.
+//! after the move and the file in its place had been removed, a copy was
+//! put back, or two former names held data and the first has moved),
+//! nothing more is moved: the current name is used, and what is under a
+//! former one is reported at every start, never merged.
 
 use std::fs::{self, File};
 use std::io;
@@ -56,9 +61,12 @@ use crate::python::{PythonChoice, ENVIRONMENT_FOLDER};
 
 use super::{Notice, NoticeKind, MOVING_LOCK, RUNNING_LOCK};
 
-/// The app's identifier up to 0.8.1: the name of its data folders and the
-/// prefix of its keychain entries.
-pub const FORMER_IDENTIFIER: &str = "dev.enodix.app";
+/// The app's identifiers before the current one, oldest first: the names of
+/// its data folders and the prefixes of its keychain entries.
+/// `dev.enodix.app` up to 0.8.1; `dev.enodix` in builds of the change that
+/// first renamed it (#185, never released: CI's and developers' machines),
+/// whose data moves the same way.
+pub const FORMER_IDENTIFIERS: &[&str] = &["dev.enodix.app", "dev.enodix"];
 
 /// In the current local folder while a move from the former name is under
 /// way.
@@ -101,14 +109,16 @@ impl NameFolders {
     }
 }
 
-/// Which name the data is under for this start.
+/// Which name the data is under for this start: the current one, or the
+/// former one at this index of [`Takeover::formers`] (of the list given to
+/// [`name_in_use`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameInUse {
     Current,
-    Former,
+    Former(usize),
 }
 
-/// Where a move from the former name stands (for a watcher; the tests stop
+/// Where a move from a former name stands (for a watcher; the tests stop
 /// the process at each of them).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NameStep {
@@ -127,13 +137,20 @@ pub enum NameStep {
     LeftNote,
 }
 
+/// One former name: its folders and, where the system has one (and
+/// [`Takeover::keychain`] is given), its keychain entries.
+pub struct Former {
+    pub folders: NameFolders,
+    pub keychain: Option<KeychainStore>,
+}
+
 /// What [`take_over`] needs.
 pub struct Takeover<'a> {
-    pub former: NameFolders,
+    /// The former names, oldest first ([`FORMER_IDENTIFIERS`]).
+    pub formers: Vec<Former>,
     pub current: NameFolders,
-    /// The keychain under the former name and under the current one, where
-    /// the system has one.
-    pub keychains: Option<(KeychainStore, KeychainStore)>,
+    /// The keychain under the current name, where the system has one.
+    pub keychain: Option<KeychainStore>,
     /// The app's name and version, for the file left in place of a former
     /// folder.
     pub product: &'a str,
@@ -142,7 +159,7 @@ pub struct Takeover<'a> {
 }
 
 /// What a start found. Keep it until [`settle`](super::settle) has run on
-/// the folders in use: when they are the former ones, it holds the current
+/// the folders in use: when they are a former name's, it holds the current
 /// folder's moving lock so that no other copy moves them in between.
 #[derive(Debug)]
 pub struct TakenOver {
@@ -164,18 +181,34 @@ impl TakenOver {
     }
 }
 
-/// Moves what is under the former name to the current one (module
+/// What became of one former name.
+enum Outcome {
+    /// It holds nothing.
+    Nothing,
+    /// Its data is under the current name now.
+    Moved,
+    /// The current name holds data already: it was left, and reported.
+    BothHold,
+    /// It stays in use for this start (reported).
+    InUse,
+    /// Its move stopped half-way and could not be undone: the current name
+    /// is used, and the next start goes on.
+    StoppedHalfway,
+}
+
+/// Moves what is under the former names to the current one (module
 /// documentation) and says which name this start uses.
 pub fn take_over(options: Takeover<'_>) -> TakenOver {
     let Takeover {
-        former,
+        formers,
         current,
-        keychains,
+        keychain,
         product,
         version,
         watch,
     } = options;
     let mut notices = Vec::new();
+    let former_folders: Vec<NameFolders> = formers.iter().map(|f| f.folders.clone()).collect();
     let moving = match fs::create_dir_all(&current.local)
         .and_then(|()| open_lock(&current.local.join(MOVING_LOCK)))
         .and_then(|lock| lock.lock().map(|()| lock))
@@ -184,10 +217,10 @@ pub fn take_over(options: Takeover<'_>) -> TakenOver {
         Err(error) => {
             // Without the lock nothing is moved; the data is used where
             // it is found.
-            let in_use = name_in_use(&former, &current);
-            if in_use == NameInUse::Former {
+            let in_use = name_in_use(&former_folders, &current);
+            if let NameInUse::Former(index) = in_use {
                 notices.push(not_moved(
-                    &former,
+                    &former_folders[index],
                     &current,
                     &format!("{} cannot be used ({error})", current.local.display()),
                 ));
@@ -196,161 +229,262 @@ pub fn take_over(options: Takeover<'_>) -> TakenOver {
         }
     };
     let marker = current.local.join(MARKER);
-    let resuming = present(&marker);
-    // Older copies starting meanwhile wait for these until the move is over.
-    let mut held = Vec::new();
-    if !resuming {
-        let former_keychain = keychains
-            .as_ref()
-            .map(|(former, _)| entries_of(former))
-            .unwrap_or(Ok(0));
-        let former_has_data = former.each().iter().any(|(_, folder)| holds_data(folder));
-        let former_keychain = match former_keychain {
-            Ok(count) => count,
-            Err(error) => {
-                if former_has_data {
-                    notices.push(not_moved(
-                        &former,
-                        &current,
-                        &format!("the keychain cannot be read ({error})"),
-                    ));
-                    return fall_back(moving, notices);
-                }
-                0
-            }
-        };
-        if !former_has_data && former_keychain == 0 {
-            return TakenOver::with(NameInUse::Current, false, notices);
-        }
-        let current_keychain = keychains
-            .as_ref()
-            .map(|(_, current)| entries_of(current).unwrap_or(0))
-            .unwrap_or(0);
-        if current.each().iter().any(|(_, folder)| holds_data(folder)) || current_keychain > 0 {
-            notices.push(both_hold(&former, &current, former_has_data));
-            return TakenOver::with(NameInUse::Current, false, notices);
-        }
-        match alone(&former) {
-            Ok(locks) => held = locks,
-            Err(reason) => {
-                notices.push(Notice {
-                    what: FOLDERS,
-                    kind: NoticeKind::OtherCopyRunning,
-                    message: format!(
-                        "the data stays in {} for now: {reason}; it moves to {} at a start \
-                         while none runs",
-                        shown(&former),
-                        shown(&current)
-                    ),
-                });
-                return fall_back(moving, notices);
-            }
-        }
-        if let Err(error) = write_marker(&marker) {
-            notices.push(not_moved(
-                &former,
-                &current,
-                &format!("{} could not be written ({error})", marker.display()),
-            ));
-            return fall_back(moving, notices);
-        }
-        watch(&NameStep::Started);
-    }
-    let copied = match move_all(&former, &current, keychains.as_ref(), watch) {
-        Ok(copied) => copied,
-        Err(reason) => {
-            drop(held);
-            let undone = undo(&former, &current, keychains.as_ref());
-            match undone.and_then(|()| fs::remove_file(&marker).map_err(|e| e.to_string())) {
-                Ok(()) => {
-                    notices.push(not_moved(&former, &current, &reason));
-                    return fall_back(moving, notices);
-                }
-                Err(undo_error) => {
-                    // Part of it moved and cannot go back: the current name
-                    // is used, and the next start goes on with the move.
-                    notices.push(Notice {
-                        what: FOLDERS,
-                        kind: NoticeKind::NotMoved,
-                        message: format!(
-                            "the move of the data from {} to {} stopped half-way ({reason}) \
-                             and could not be undone ({undo_error}); what is still in the \
-                             first is moved at the next start: close the program that holds \
-                             it, then start the app again",
-                            shown(&former),
-                            shown(&current)
-                        ),
-                    });
-                    return TakenOver::with(NameInUse::Current, true, notices);
-                }
-            }
+    // A move cut short goes on first: the marker names its former folder.
+    let resumed = match marked(&marker, &former_folders) {
+        Marked::None => None,
+        Marked::Moving(index) => Some(index),
+        Marked::Unknown(named) => {
+            // Not this app's: nothing is moved, and the data is used where
+            // it is.
+            let in_use = name_in_use(&former_folders, &current);
+            notices.push(Notice {
+                what: FOLDERS,
+                kind: NoticeKind::NotMoved,
+                message: format!(
+                    "{} says a move of the data is under way, from {named:?}, which is not a \
+                     folder the app kept its data in; nothing was moved: look at the folders it \
+                     names, then remove the file",
+                    marker.display()
+                ),
+            });
+            return match in_use {
+                NameInUse::Current => TakenOver::with(in_use, false, notices),
+                NameInUse::Former(_) => TakenOver {
+                    in_use,
+                    moved: false,
+                    notices,
+                    _holding: Some(moving),
+                },
+            };
         }
     };
-    drop(held);
-    watch(&NameStep::Committed);
-    point_choice_at_moved_environment(&former, &current);
-    let mut finished = true;
-    if let Some((former_keychain, current_keychain)) = &keychains {
-        match current_keychain.remove_copied_from(former_keychain) {
-            Ok(_) => watch(&NameStep::RemovedEntries),
-            Err(error) => {
+    let mut run = Run {
+        current: &current,
+        keychain: keychain.as_ref(),
+        formers: &former_folders,
+        marker: &marker,
+        product,
+        version,
+        watch,
+        notices: &mut notices,
+    };
+    let order = resumed
+        .into_iter()
+        .chain((0..formers.len()).filter(|&index| Some(index) != resumed));
+    let mut moved = false;
+    for index in order {
+        match run.one(&formers[index], Some(index) == resumed) {
+            Outcome::Nothing | Outcome::BothHold => {}
+            Outcome::Moved => moved = true,
+            Outcome::StoppedHalfway => return TakenOver::with(NameInUse::Current, true, notices),
+            Outcome::InUse => {
+                return TakenOver {
+                    in_use: NameInUse::Former(index),
+                    moved,
+                    notices,
+                    _holding: Some(moving),
+                };
+            }
+        }
+    }
+    drop(moving);
+    TakenOver::with(NameInUse::Current, moved, notices)
+}
+
+/// One start's move, under the current folder's moving lock.
+struct Run<'a, 'w> {
+    current: &'a NameFolders,
+    keychain: Option<&'a KeychainStore>,
+    /// Every former name's folders, for the notes.
+    formers: &'a [NameFolders],
+    marker: &'a Path,
+    product: &'a str,
+    version: &'a str,
+    watch: &'a mut (dyn FnMut(&NameStep) + 'w),
+    notices: &'a mut Vec<Notice>,
+}
+
+impl Run<'_, '_> {
+    /// Moves one former name's data, or goes on with its move (`resuming`).
+    fn one(&mut self, former_name: &Former, resuming: bool) -> Outcome {
+        let former = &former_name.folders;
+        let current = self.current;
+        if former == current {
+            // The current name is in the list (a build made before it was
+            // taken out): there is nothing to move.
+            return Outcome::Nothing;
+        }
+        let keychains = former_name.keychain.as_ref().zip(self.keychain);
+        // Older copies starting meanwhile wait for these until the move is
+        // over.
+        let mut held = Vec::new();
+        if !resuming {
+            let former_keychain = keychains
+                .map(|(former, _)| entries_of(former))
+                .unwrap_or(Ok(0));
+            let former_has_data = former.each().iter().any(|(_, folder)| holds_data(folder));
+            let former_keychain = match former_keychain {
+                Ok(count) => count,
+                Err(error) => {
+                    if former_has_data {
+                        self.notices.push(not_moved(
+                            former,
+                            current,
+                            &format!("the keychain cannot be read ({error})"),
+                        ));
+                        return Outcome::InUse;
+                    }
+                    0
+                }
+            };
+            if !former_has_data && former_keychain == 0 {
+                return Outcome::Nothing;
+            }
+            let current_keychain = self
+                .keychain
+                .map(|current| entries_of(current).unwrap_or(0))
+                .unwrap_or(0);
+            if current.each().iter().any(|(_, folder)| holds_data(folder)) || current_keychain > 0 {
+                self.notices
+                    .push(both_hold(former, current, former_has_data));
+                return Outcome::BothHold;
+            }
+            match alone(former) {
+                Ok(locks) => held = locks,
+                Err(reason) => {
+                    self.notices.push(Notice {
+                        what: FOLDERS,
+                        kind: NoticeKind::OtherCopyRunning,
+                        message: format!(
+                            "the data stays in {} for now: {reason}; it moves to {} at a start \
+                             while none runs",
+                            shown(former),
+                            shown(current)
+                        ),
+                    });
+                    return Outcome::InUse;
+                }
+            }
+            if let Err(error) = write_marker(self.marker, &marker_text(former)) {
+                self.notices.push(not_moved(
+                    former,
+                    current,
+                    &format!("{} could not be written ({error})", self.marker.display()),
+                ));
+                return Outcome::InUse;
+            }
+            (self.watch)(&NameStep::Started);
+        }
+        let copied = match move_all(former, current, keychains, self.watch) {
+            Ok(copied) => copied,
+            Err(reason) => {
+                drop(held);
+                let undone = undo(former, current, keychains);
+                match undone.and_then(|()| fs::remove_file(self.marker).map_err(|e| e.to_string()))
+                {
+                    Ok(()) => {
+                        self.notices.push(not_moved(former, current, &reason));
+                        return Outcome::InUse;
+                    }
+                    Err(undo_error) => {
+                        self.notices.push(Notice {
+                            what: FOLDERS,
+                            kind: NoticeKind::NotMoved,
+                            message: format!(
+                                "the move of the data from {} to {} stopped half-way ({reason}) \
+                                 and could not be undone ({undo_error}); what is still in the \
+                                 first is moved at the next start: close the program that holds \
+                                 it, then start the app again",
+                                shown(former),
+                                shown(current)
+                            ),
+                        });
+                        return Outcome::StoppedHalfway;
+                    }
+                }
+            }
+        };
+        drop(held);
+        (self.watch)(&NameStep::Committed);
+        point_choice_at_moved_environment(former, current);
+        let mut finished = true;
+        if let Some((former_keychain, current_keychain)) = keychains {
+            match current_keychain.remove_copied_from(former_keychain) {
+                Ok(_) => (self.watch)(&NameStep::RemovedEntries),
+                Err(error) => {
+                    finished = false;
+                    self.notices.push(left_behind(
+                        KEYCHAIN,
+                        &format!(
+                            "the saved logins were copied under the name {}, but those under {} \
+                             could not be removed ({error}); it is tried again at the next start",
+                            current_keychain.prefix(),
+                            former_keychain.prefix()
+                        ),
+                    ));
+                }
+            }
+        }
+        for name in copied.kept.iter().chain(&copied.unreadable) {
+            self.notices.push(left_behind(
+                KEYCHAIN,
+                &format!(
+                    "the Windows credential {name} was left as it is: it is not one the app can \
+                     move, or one under the new name holds another value; look at it in \
+                     Credential Manager"
+                ),
+            ));
+        }
+        let note = stub_text(self.product, self.version, current);
+        for (_, from) in former.each() {
+            if let Err(error) = leave_note(from, &note) {
                 finished = false;
-                notices.push(left_behind(
-                    KEYCHAIN,
+                self.notices.push(left_behind(
+                    FOLDERS,
                     &format!(
-                        "the saved logins were copied under the name {}, but those under {} \
-                         could not be removed ({error}); it is tried again at the next start",
-                        current_keychain.prefix(),
-                        former_keychain.prefix()
+                        "the data moved to {}, but {} could not be replaced with a note \
+                         ({error}); it is tried again at the next start",
+                        shown(current),
+                        from.display()
                     ),
                 ));
             }
         }
-    }
-    for name in copied.kept.iter().chain(&copied.unreadable) {
-        notices.push(left_behind(
-            KEYCHAIN,
-            &format!(
-                "the Windows credential {name} was left as it is: it is not one the app can \
-                 move, or one under the new name holds another value; look at it in Credential \
-                 Manager"
-            ),
-        ));
-    }
-    let note = stub_text(product, version, &current);
-    for ((_, from), (_, _)) in former.each().into_iter().zip(current.each()) {
-        if let Err(error) = leave_note(from, &note) {
-            finished = false;
-            notices.push(left_behind(
-                FOLDERS,
-                &format!(
-                    "the data moved to {}, but {} could not be replaced with a note ({error}); \
-                     it is tried again at the next start",
-                    shown(&current),
-                    from.display()
-                ),
-            ));
+        // The notes an earlier move left under older names say where the
+        // data is now.
+        for other in self.formers.iter().filter(|other| *other != former) {
+            for (_, folder) in other.each() {
+                if fs::symlink_metadata(folder).is_ok_and(|meta| meta.is_file()) {
+                    let _ = leave_note(folder, &note);
+                }
+            }
         }
+        if finished {
+            (self.watch)(&NameStep::LeftNote);
+            let _ = fs::remove_file(self.marker);
+        }
+        Outcome::Moved
     }
-    if finished {
-        watch(&NameStep::LeftNote);
-        let _ = fs::remove_file(&marker);
-    }
-    drop(moving);
-    TakenOver::with(NameInUse::Current, true, notices)
 }
 
 /// Which name holds the data, looking only (`enodix-cli`, which never
-/// moves it): the former one while it holds data, no move is under way and
-/// the current one holds none.
-pub fn name_in_use(former: &NameFolders, current: &NameFolders) -> NameInUse {
-    let former_has_data = former.each().iter().any(|(_, folder)| holds_data(folder));
+/// moves it): the oldest former one that holds data while no move is under
+/// way and the current one holds none.
+pub fn name_in_use(formers: &[NameFolders], current: &NameFolders) -> NameInUse {
     let current_has_data = current.each().iter().any(|(_, folder)| holds_data(folder));
-    if former_has_data && !current_has_data && !present(&current.local.join(MARKER)) {
-        NameInUse::Former
-    } else {
-        NameInUse::Current
+    let moving = matches!(
+        marked(&current.local.join(MARKER), formers),
+        Marked::Moving(_)
+    );
+    if current_has_data || moving {
+        return NameInUse::Current;
     }
+    formers
+        .iter()
+        .position(|former| {
+            former != current && former.each().iter().any(|(_, folder)| holds_data(folder))
+        })
+        .map_or(NameInUse::Current, NameInUse::Former)
 }
 
 /// The words of the file left where a former folder was.
@@ -376,7 +510,7 @@ pub fn stub_text(product: &str, version: &str, current: &NameFolders) -> String 
 fn move_all(
     former: &NameFolders,
     current: &NameFolders,
-    keychains: Option<&(KeychainStore, KeychainStore)>,
+    keychains: Option<(&KeychainStore, &KeychainStore)>,
     watch: &mut dyn FnMut(&NameStep),
 ) -> Result<CopiedEntries, String> {
     let mut copied = CopiedEntries::default();
@@ -403,7 +537,9 @@ fn move_all(
             let entry =
                 entry.map_err(|error| format!("{} cannot be read ({error})", from.display()))?;
             let name = entry.file_name();
-            if is_lock(&name) {
+            if is_lock(&name) || name == MARKER {
+                // A marker here is that of a move into this former name
+                // that was cut short: it goes with the folder.
                 continue;
             }
             let target = to.join(&name);
@@ -462,7 +598,7 @@ fn owners_too(permissions: fs::Permissions) -> fs::Permissions {
 fn undo(
     former: &NameFolders,
     current: &NameFolders,
-    keychains: Option<&(KeychainStore, KeychainStore)>,
+    keychains: Option<(&KeychainStore, &KeychainStore)>,
 ) -> Result<(), String> {
     let mut failed = None;
     for ((_, from), (_, to)) in former.each().into_iter().zip(current.each()) {
@@ -495,14 +631,14 @@ fn undo(
 }
 
 /// Replaces the emptied former folder `folder` with the note (already a
-/// file: left as it is).
+/// note: rewritten, to say where the data is now).
 fn leave_note(folder: &Path, note: &str) -> io::Result<()> {
     match fs::symlink_metadata(folder) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
-        Ok(meta) if !meta.is_dir() => return Ok(()),
+        Ok(meta) if !meta.is_dir() => {}
         Ok(_) => {
-            for lock in [MOVING_LOCK, RUNNING_LOCK] {
+            for lock in [MOVING_LOCK, RUNNING_LOCK, MARKER] {
                 match fs::remove_file(folder.join(lock)) {
                     Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
                     _ => {}
@@ -552,15 +688,6 @@ fn alone(former: &NameFolders) -> Result<Vec<File>, String> {
         }
     }
     Ok(held)
-}
-
-fn fall_back(moving: File, notices: Vec<Notice>) -> TakenOver {
-    TakenOver {
-        in_use: NameInUse::Former,
-        moved: false,
-        notices,
-        _holding: Some(moving),
-    }
 }
 
 /// Points the Python choice at the environment in the current folder when
@@ -680,6 +807,34 @@ fn open_lock(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-fn write_marker(path: &Path) -> io::Result<()> {
-    File::create(path)?.sync_all()
+/// What the marker in the current local folder says.
+enum Marked {
+    /// There is none.
+    None,
+    /// A move from the former name at this index is under way.
+    Moving(usize),
+    /// It names no former local folder (its text).
+    Unknown(String),
+}
+
+fn marked(marker: &Path, formers: &[NameFolders]) -> Marked {
+    if !present(marker) {
+        return Marked::None;
+    }
+    let named = fs::read_to_string(marker).unwrap_or_default();
+    formers
+        .iter()
+        .position(|former| marker_text(former) == named)
+        .map_or(Marked::Unknown(named), Marked::Moving)
+}
+
+/// What the marker says: the former local folder being moved.
+fn marker_text(former: &NameFolders) -> String {
+    former.local.to_string_lossy().into_owned()
+}
+
+fn write_marker(path: &Path, text: &str) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    io::Write::write_all(&mut file, text.as_bytes())?;
+    file.sync_all()
 }

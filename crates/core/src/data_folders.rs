@@ -67,8 +67,8 @@ use crate::python::{self, PythonChoice};
 
 mod former_name;
 pub use former_name::{
-    name_in_use, stub_text, take_over, NameFolders, NameInUse, NameStep, TakenOver, Takeover,
-    FOLDERS, FORMER_IDENTIFIER, KEYCHAIN, MARKER, WEBVIEW_FOLDER,
+    name_in_use, stub_text, take_over, Former, NameFolders, NameInUse, NameStep, TakenOver,
+    Takeover, FOLDERS, FORMER_IDENTIFIERS, KEYCHAIN, MARKER, WEBVIEW_FOLDER,
 };
 
 /// Config backups, under both folders.

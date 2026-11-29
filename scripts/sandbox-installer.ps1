@@ -31,14 +31,17 @@ $tauri = Get-Content (Join-Path $root "src-tauri\tauri.conf.json") -Raw | Conver
 $product = $tauri.productName
 $publisher = $tauri.bundle.publisher
 $identifier = $tauri.identifier
-# The identifier up to 0.8.1 (#185), as the core defines it: what an older
-# release keeps is under it.
-$former = [regex]::Match((Get-Content (Join-Path $root "crates\core\src\data_folders\former_name.rs") -Raw), 'pub const FORMER_IDENTIFIER: &str = "([^"]+)";').Groups[1].Value
-if (-not $former) { throw "the core defines no FORMER_IDENTIFIER" }
+# The former identifiers (#185), oldest first, as the core defines them;
+# what a release keeps is under the oldest (the newer ones were never
+# released).
+$formerList = [regex]::Match((Get-Content (Join-Path $root "crates\core\src\data_folders\former_name.rs") -Raw), 'pub const FORMER_IDENTIFIERS: &\[&str\] = &\[([^\]]*)\];').Groups[1].Value
+$formers = @([regex]::Matches($formerList, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
+if ($formers.Count -eq 0) { throw "the core defines no FORMER_IDENTIFIERS" }
+$former = $formers[0]
 $install = Join-Path $env:LOCALAPPDATA $product
 $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$product"
-$vendorKeys = @("HKCU:\Software\$publisher", "HKCU:\Software\$($identifier.Split('.')[1])") | Select-Object -Unique
-$dataFolders = @($identifier, $former | ForEach-Object { (Join-Path $env:APPDATA $_), (Join-Path $env:LOCALAPPDATA $_) })
+$vendorKeys = @("HKCU:\Software\$publisher", "HKCU:\Software\$($former.Split('.')[1])") | Select-Object -Unique
+$dataFolders = @(@($identifier) + $formers | ForEach-Object { (Join-Path $env:APPDATA $_), (Join-Path $env:LOCALAPPDATA $_) })
 $problems = New-Object System.Collections.Generic.List[string]
 
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes

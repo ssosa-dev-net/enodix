@@ -8,10 +8,12 @@ app can make and why, and what the app does not protect you from.
 
 Everything here was checked against the source code of the version it
 ships with. The paths are those of Windows unless a Linux path is given.
-`<data folder>` is `%APPDATA%\dev.enodix` and `<local folder>` is
-`%LOCALAPPDATA%\dev.enodix`; on Linux both are
-`~/.local/share/dev.enodix`. Up to 0.8.1 they were named `dev.enodix.app`;
-see [The move from the former name](#the-move-from-the-former-name).
+`<identifier>` is the app's identifier, `dev.enodix`; `<data folder>` is
+`%APPDATA%\<identifier>` and `<local folder>` is
+`%LOCALAPPDATA%\<identifier>`; on Linux both are
+`~/.local/share/<identifier>`. Up to 0.8.1 they were named
+`dev.enodix.app`; see [The move from the former
+name](#the-move-from-the-former-name).
 
 ## In short
 
@@ -60,8 +62,8 @@ copy of the key.
 ### Windows Credential Manager (the default)
 
 Each profile is one generic credential named
-`dev.enodix:<workspace id>:<profile name in lower case>`, and each
-named secret one named `dev.enodix.secret:<workspace id>:<secret name in
+`<identifier>:<workspace id>:<profile name in lower case>`, and each
+named secret one named `<identifier>.secret:<workspace id>:<secret name in
 lower case>`. The credential's secret is the profile (or the secret) as
 JSON, passwords included. You can see the entries under **Control Panel,
 Credential Manager, Windows Credentials**.
@@ -80,17 +82,19 @@ reported saved. Another program writing Credential Manager at the same
 moment can still undo a change a moment later, and the app cannot see
 or prevent that.
 
-`enodix-cli clear-keychain` removes every entry named `dev.enodix:*` or
-`dev.enodix.secret:*`, and those of the former name, `dev.enodix.app:*`
-or `dev.enodix.app.secret:*`; the uninstaller runs it when you tick its
+`enodix-cli clear-keychain` removes every entry named `<identifier>:*`
+or `<identifier>.secret:*`, and those of the former names, `dev.enodix.app`
+(up to 0.8.1) and the `dev.enodix` of test builds that were never
+released, named the same way; the uninstaller runs it when you tick its
 data box.
 
 ### The move from the former name
 
 Up to 0.8.1 the app's identifier was `dev.enodix.app`, and its data
 folders and Credential Manager entries were named after it. The first
-start of a later version moves them to `dev.enodix`, before anything
-reads them and before the window opens:
+start of a later version moves them to `<identifier>`, before anything
+reads them and before the window opens (and the same from `dev.enodix`, a
+name only test builds of that change used):
 
 1. Each saved login is written under the new name and read back; the old
    entries stay for now.
@@ -169,7 +173,7 @@ or off.
 The app has no Linux keychain support yet: the vault is the only store, so
 it must be turned on before any profile can be saved. The vault and its
 lock file are made readable by you alone (mode 0600) and the data folder
-`~/.local/share/dev.enodix` yours alone (0700); a vault made by an
+`~/.local/share/<identifier>` yours alone (0700); a vault made by an
 earlier version is tightened so when it is unlocked. Linux is a supported
 platform; see `docs/guide/linux.md` for what that rests on.
 

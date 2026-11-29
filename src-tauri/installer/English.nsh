@@ -33,4 +33,4 @@ LangString webview2InstallError ${LANG_ENGLISH} "Error: Installing WebView2 fail
 LangString webview2InstallSuccess ${LANG_ENGLISH} "WebView2 installed successfully"
 LangString deleteAppData ${LANG_ENGLISH} "Also delete settings, saved logins and the vault, config backups, kept job results, session logs and the Python environment"
 LangString enodixClearKeychain ${LANG_ENGLISH} "Removing the saved logins from Windows Credential Manager..."
-LangString enodixKeychainNotCleared ${LANG_ENGLISH} "The saved logins could not be removed from Windows Credential Manager. Remove the entries whose names start with ${BUNDLEID} or ${ENODIX_FORMER_IDENTIFIER} there."
+LangString enodixKeychainNotCleared ${LANG_ENGLISH} "The saved logins could not be removed from Windows Credential Manager. Remove the entries whose names start with ${BUNDLEID} or ${ENODIX_FORMER_IDENTIFIERS} there."

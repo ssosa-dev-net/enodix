@@ -25,7 +25,7 @@ NoPython | TooOld`. `SetupOffer::find(candidates, data, wheel_folder,
 app_version)` (Python looked for first, then the wheel `enodix-<v>-py3-none-any.whl` must exist:
   `OfferError::NoWheel`; since #128 its second argument is the
   environment's folder itself, `DataFolders::python_environment`: on
-  Windows `%LOCALAPPDATA%\dev.enodix\python`, while `python.yaml`
+  Windows `%LOCALAPPDATA%\<identifier>\python`, while `python.yaml`
   stays in the settings folder; the move, and an environment left on
   another drive, in `release-linux.md` "The data folders"; `existing`) →
   `plan(&[Library])` (`Nornir` = `nornir>=3.3,<4`, `Netmiko`, `Scrapli`,

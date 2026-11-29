@@ -9,8 +9,11 @@
 ;                        (the identifier's second part, Tauri's default)
 ;   ENODIX_CLI          the headless binary beside the app
 ;   ENODIX_WHEEL        this version's Python wheel, in python\
-;   ENODIX_FORMER_IDENTIFIER  the identifier up to 0.8.1 (#185), which the
-;                        data folders and saved logins were named after
+;   ENODIX_FORMER_IDENTIFIERS  the former identifiers (#185), which the
+;                        data folders and saved logins were named after,
+;                        as the uninstaller's message names them
+;   ENODIX_REMOVE_FORMER_FOLDERS  a macro: removes what is left in the
+;                        user's two data folders under each former name
 ;
 ; Tauri includes this file before its own defines and variables, so what is
 ; here runs only inside its sections (the four hook macros) or uses none of
@@ -82,7 +85,7 @@ VIAddVersionKey "Comments" "${ENODIX_DESCRIPTION}"
 ; or on an update, which show no such box), the saved logins are removed
 ; from Windows Credential Manager while the headless binary is still here
 ; (`--yes`: without it, the binary only says what it would remove), under
-; the identifier and under the former one (#185).
+; the identifier and under the former ones (#185).
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${ENODIX_CLI}" "${ENODIX_CLI}"
@@ -94,7 +97,7 @@ VIAddVersionKey "Comments" "${ENODIX_DESCRIPTION}"
     ; uninstall would empty another program's saved logins. It is taken out
     ; of the environment the binary inherits, so only the app's go.
     System::Call 'kernel32::SetEnvironmentVariable(t "ENODIX_KEYCHAIN_PREFIX", p 0)'
-    System::Call 'kernel32::SetEnvironmentVariable(t "ENODIX_FORMER_KEYCHAIN_PREFIX", p 0)'
+    System::Call 'kernel32::SetEnvironmentVariable(t "ENODIX_FORMER_KEYCHAIN_PREFIXES", p 0)'
     nsExec::ExecToLog '"$INSTDIR\${ENODIX_CLI}" clear-keychain --yes'
     Pop $0
     ${If} $0 != "0"
@@ -108,15 +111,12 @@ VIAddVersionKey "Comments" "${ENODIX_DESCRIPTION}"
 ; python\ (only those: other files there are not touched), then the folder,
 ; then the install folder if it is empty. With "Delete the application
 ; data" ticked (never on an update), what is left under the former
-; identifier goes too (#185): the note the app leaves in place of each
+; identifiers goes too (#185): the note the app leaves in place of each
 ; former folder, or a folder an older version made after the move.
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $DeleteAppDataCheckboxState = 1
   ${AndIf} $UpdateMode <> 1
-    Delete "$APPDATA\${ENODIX_FORMER_IDENTIFIER}"
-    RMDir /r "$APPDATA\${ENODIX_FORMER_IDENTIFIER}"
-    Delete "$LOCALAPPDATA\${ENODIX_FORMER_IDENTIFIER}"
-    RMDir /r "$LOCALAPPDATA\${ENODIX_FORMER_IDENTIFIER}"
+    !insertmacro ENODIX_REMOVE_FORMER_FOLDERS
   ${EndIf}
   FindFirst $R8 $R9 "$INSTDIR\python\${ENODIX_PRODUCT}-*-py3-none-any.whl"
   ${DoWhile} $R9 != ""

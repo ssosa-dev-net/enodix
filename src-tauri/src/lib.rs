@@ -3858,34 +3858,37 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                             },
                             settings,
                         };
-                        let former = data_folders::NameFolders {
-                            settings: beside(&current.settings, data_folders::FORMER_IDENTIFIER),
-                            local: beside(&current.local, data_folders::FORMER_IDENTIFIER),
-                        };
+                        let formers: Vec<data_folders::NameFolders> =
+                            data_folders::FORMER_IDENTIFIERS
+                                .iter()
+                                .map(|name| data_folders::NameFolders {
+                                    settings: beside(&current.settings, name),
+                                    local: beside(&current.local, name),
+                                })
+                                .collect();
                         // Before anything reads it, and before the window
                         // (WebView2's folder is in the local one): what is
-                        // under the former identifier moves (#185).
+                        // under a former identifier moves (#185).
                         let product = app.package_info().name.clone();
                         let version = app.package_info().version.to_string();
                         let taken = data_folders::take_over(data_folders::Takeover {
-                            former: former.clone(),
+                            formers: formers
+                                .iter()
+                                .zip(data_folders::FORMER_IDENTIFIERS)
+                                .map(|(folders, name)| data_folders::Former {
+                                    folders: folders.clone(),
+                                    keychain: keychain_wanted.then(|| KeychainStore::new(*name)),
+                                })
+                                .collect(),
                             current: current.clone(),
-                            keychains: keychain_wanted.then(|| {
-                                (
-                                    KeychainStore::new(data_folders::FORMER_IDENTIFIER),
-                                    KeychainStore::new(identifier.clone()),
-                                )
-                            }),
+                            keychain: keychain_wanted
+                                .then(|| KeychainStore::new(identifier.clone())),
                             product: &product,
                             version: &version,
                             watch: &mut |_| {},
                         });
                         if taken.moved {
-                            eprintln!(
-                                "moved the data under {} to {}",
-                                data_folders::FORMER_IDENTIFIER,
-                                identifier
-                            );
+                            eprintln!("moved the data under a former name to {identifier}");
                         }
                         match taken.in_use {
                             data_folders::NameInUse::Current => (
@@ -3895,13 +3898,16 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                                 identifier,
                                 Some(taken),
                             ),
-                            data_folders::NameInUse::Former => (
-                                former.settings,
-                                former.local.clone(),
-                                former.local.join("logs"),
-                                data_folders::FORMER_IDENTIFIER.to_owned(),
-                                Some(taken),
-                            ),
+                            data_folders::NameInUse::Former(index) => {
+                                let former = formers[index].clone();
+                                (
+                                    former.settings,
+                                    former.local.clone(),
+                                    former.local.join("logs"),
+                                    data_folders::FORMER_IDENTIFIERS[index].to_owned(),
+                                    Some(taken),
+                                )
+                            }
                         }
                     }
                 };
