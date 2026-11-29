@@ -305,10 +305,103 @@ variables, none of which holds a secret: `ENODIX_WORKSPACE` (the workspace
 folder), `ENODIX_CLI` (where `enodix-cli` is), `ENODIX_DATA_DIR` (so
 `enodix-cli` finds this app's agent), `ENODIX_JOB_TARGETS` (a temporary
 file listing the job's hosts, removed when the job ends) and, for **Fill in
-from devices**, `ENODIX_FACTS_FILE`. `enodix-cli` then hands out only the
-logins of the job's hosts. That limit guards against mistakes; it is not a
-sandbox: a script can drop the variable, and any program running as you
-can ask the agent for any login of any workspace while the app runs.
+from devices**, `ENODIX_FACTS_FILE`, and `ENODIX_AGENT_TOKEN`, a random token the app
+made for that job.
+
+The app, not the script, decides what the agent gives out:
+
+- A program that asks with a job's token gets only the logins of that
+  job's hosts (their credential profiles and their jump hosts'), and that
+  job's workspace's named secrets. The token is refused once the job has
+  ended, and refused to a program that is not one of the job's processes
+  (on Windows, not in the job object the app holds the script in; on Linux
+  and macOS, not in the job's process group): any program running as you
+  can read a process's environment, so the token alone is not enough.
+- A job's process that asks without its token (a script can drop the
+  variable) gets the same as with it, never more: the app recognises the
+  job's processes by the job object or process group, not by the token.
+- A program that asks without a token from outside every job, such as
+  `enodix-cli` or a Nornir script you run from a terminal, gets nothing
+  until you say yes. The app asks first, in a card at the top right of
+  its window: it names the program by the file the system says it runs
+  (not a name the program gives), with any invisible or direction-changing
+  character in it written out (`\u{202E}`), its process number, the
+  program that started it as the system reports it, and what it asks for
+  of the open workspace. What started it is shown for your information
+  only: on Windows a program can name any other program of yours as the
+  parent of a process it starts, so the app decides nothing on it.
+- What a yes covers: a secret. With the yes, the app hands the asking
+  program a random approval, and whoever shows it later is answered with
+  no question, for what a yes gives and no more: the workspace the yes was
+  given in, while it is open. It holds until you take it back
+  (**Take back** in the Credentials view), the app closes, or 8 hours
+  pass. The Python package keeps it in its own memory for as long as your
+  script runs, and gives it to each `enodix-cli` it starts on that
+  program's standard input: never in the environment, an argument or a
+  file, so it shows in no process list and in no `/proc/<pid>/environ`.
+  So a script is asked once. `enodix-cli` run by hand has nowhere to keep
+  it, so each run asks. Any program without it is asked: a second script,
+  and a program a job starts outside its job, whatever it names as its
+  parent. **Refuse** answers that request only; the next one is asked
+  again. A job's processes never get an approval, and one they show is not
+  looked at: their job's token decides. While the card waits, the request
+  waits, for at most a minute, and is then refused and the card closes.
+  With nobody to ask (the window hidden or minimised, the vault locked, or
+  the app not running and `enodix-cli` alone), it is refused, never
+  allowed. The program is told only that it was refused, never why. Even
+  with your yes it gets only the open workspace's logins and secrets,
+  never another workspace's. A flood of requests makes at most four cards
+  at once (the rest are refused at once), and only a click answers one: no
+  key does, and nothing on it has the focus.
+- Each request from outside a job is also shown in a notice, naming the
+  program and what it got, and the Credentials view lists under **Asked
+  by programs** what was asked lately. What was handed out stays listed
+  however many requests that got nothing follow (they are kept apart, the
+  same one counted once, and a connection that keeps getting nothing is
+  slowed down). A job's token shown from outside its job is shown too.
+
+A script can still start a process outside its job: on Windows by having
+something else start it (WMI, the task scheduler, a service, a program
+already running), on Linux and macOS with `setsid`, `setpgid`, a double
+fork or a daemon, `systemd-run --user`, `at` or cron. On Linux such a
+process, while the job runs, still has the job's processes among its
+ancestors, and the app refuses it without asking. Otherwise it is any
+program of yours outside a job: it gets nothing without your yes, and the
+card names it and what the system says started it (WMI's `WmiPrvSE.exe`,
+say, or whatever program it named as its parent). If you did not start
+the program the card names, refuse. On Linux a process whose parent has
+ended is reparented, often to `systemd --user`, and the card then names
+that as what started it. A job whose processes the app could not hold together (no
+job object could be made, or no process group) is the same: its token is
+refused, and its processes count as programs outside a job.
+
+Cancelling a job ends the script and every process it started that is
+still in its job object (Windows) or process group (Linux and macOS). On
+Linux it also ends the processes the script started that left the group,
+found by their parents while the script still runs. It cannot end a
+process whose parent has already ended (a daemon that double-forked), one
+the system started for the script (the task scheduler, a service, WMI on
+Windows), or, on macOS, one that left the group.
+
+What the question cannot stop:
+
+- A program running as you can read another program's memory: the app's,
+  or your script's, and so the approval your script holds. This is the
+  same limit as any secret a program of yours holds.
+- A program running as you that replaces the `enodix-cli` your scripts
+  find, or sets `ENODIX_CLI` for them, would be handed the approval by
+  your next script.
+- A program running as you can drive the app's window: send it clicks, or
+  press its buttons through the system's accessibility interface (UI
+  Automation on Windows). It can answer its own question that way.
+- With the vault off on Windows, your logins are in Credential Manager,
+  and any program running as you can read them there without the app:
+  Credential Manager keeps no list of which program may read an entry.
+  The app's own `enodix-cli` does it when it finds no app to ask, for
+  example `ENODIX_DATA_DIR=<an empty folder> enodix-cli credentials
+  <workspace> <host>`, with no question. So the question is a real barrier
+  only with the vault on, and unlocked only in the app; on Linux the vault
+  is the only store, so there it always is.
 
 A script's own connections check the device's host key against the keys
 the app trusts when the Python package sets them up: through a tunnel, and

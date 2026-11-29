@@ -60,7 +60,7 @@ import os from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
-// Ports of its own: the smoke test's are 22722-22729 and 9333.
+// Ports of its own: the smoke test's are 22722-22730 and 9333.
 const SSH_PORT = 22922;
 const DEVTOOLS_PORT = 9533;
 const USERNAME = "engineer";

@@ -348,6 +348,37 @@ legacy_crypto })` with `legacy_crypto_would_help()` /
   puts a `negotiation` object in the closed state; `TerminalSession` shows
   the `[data-legacy-crypto]` header marker and `NegotiationFailure.svelte`
   (`[data-negotiation-failure=legacy-would-help|unsupported|no-advice]`).
+- Diffie-Hellman group exchange sizes (#83). `algorithms::group_exchange`
+  gives `client::Config::gex`: with the switch off, russh's defaults
+  (3072 to 8192 bits, preferably 8192); with it on, 2048 (russh's floor,
+  `GexParams::new` refuses less), preferably 3072, at most 8192. russh
+  ends an exchange whose group is outside the range with a bare
+  `Error::KexInit`; `ssh.rs` then calls `algorithms::refused_group` on the
+  recorded bytes (the key exchange is unencrypted until `NEWKEYS`): when
+  the client's first key exchange the device offers is a group exchange
+  and the device's `KEX_DH_GEX_GROUP` (31) prime is of a size not taken
+  (in whole bytes, as russh counts), it is `OpenError::Negotiation` with
+  `NegotiationFailure::refused_group_size: Some(bits)`. 2048 to 8192 with
+  the switch off: `legacy_crypto_would_help()`; below 2048 (or above
+  8192): `unsupported_even_with_legacy_crypto() == Some(KeyExchange)`, so
+  the card offers the system ssh. Any other `KexInit` stays
+  `OpenError::Protocol`. The shell passes `refusedGroupSize`; the card's
+  heading is then "The device sent a N-bit key-exchange group"
+  (`[data-refused-group=N]`). Tests: `tests/group_exchange.rs` (support:
+  `ServerQuirks::send_group(DhGroup)` makes the server's
+  `lookup_dh_gex_group` send that group, `asked_group_sizes()` records the
+  client's request; `russh::kex::dh::groups::DH_GROUP1` is 1024 bits,
+  `DH_GROUP14` 2048), `src/lib/NegotiationFailure.test.ts`; smoke in
+  `screensOf080` (`--small-group-device`, 22730). Checked against russh
+  0.65.1 and 0.65.4: `client/kex.rs`'s size check, `GexParams` and its
+  defaults are the same in both. Known limits: the client still prefers
+  the group exchange over a fixed group the device also offers, so a
+  device with only 1024-bit moduli that offers `diffie-hellman-group14-sha1`
+  too is not reached (a retry without the group exchange would be a
+  follow-up); and the system's OpenSSH also refuses a group exchange
+  group under 2048 bits, so its tab reaches such a device only if it
+  picks a fixed group (one the device offers and the group exchange does
+  not come first for it).
 - Connection failures and reconnecting (#15). `SshTarget.connect_timeout`
   (`ResolvedHost::ssh_target_with` copies the `connect_timeout` setting;
   quick connect uses the default) bounds each wait on the network while

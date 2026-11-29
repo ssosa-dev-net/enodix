@@ -26,6 +26,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::mpsc as std_mpsc;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::run::{HostResult, HostState, JobEvent, JobReport, KeptOutput};
 use super::{JobPlan, JobStep, PlannedScript, ScriptRun};
+use crate::credentials::{AgentAccess, AGENT_TOKEN_VARIABLE};
 use crate::enrich::{CollectedFacts, ENRICH_TITLE, FACTS_VARIABLE};
 use crate::logging::PlainText;
 use crate::process;
@@ -53,7 +55,7 @@ pub use crate::session::{CLI_VARIABLE, WORKSPACE_VARIABLE};
 pub const TARGETS_FORMAT: u32 = 1;
 
 /// How a script job runs its script.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ScriptOptions {
     /// The Python interpreter (the user's choice, checked by the caller).
     pub interpreter: PathBuf,
@@ -63,6 +65,10 @@ pub struct ScriptOptions {
     /// More environment variables for the script (the app's data folder,
     /// say, so that the binary asks this app for credentials).
     pub environment: Vec<(OsString, OsString)>,
+    /// The running app's credential agent: the job gets a token from it
+    /// for its own hosts' logins (#95). `None`: no token, and the agent
+    /// (if one runs) answers the script as any other program.
+    pub agent: Option<Arc<AgentAccess>>,
 }
 
 /// The hosts a script job may see: the file [`TARGETS_VARIABLE`] names.
@@ -294,6 +300,8 @@ impl Runner {
         if let Some(facts) = &self.facts {
             command.env(FACTS_VARIABLE, facts);
         }
+        // Only this job's token (#95): never one this process was given.
+        command.env_remove(AGENT_TOKEN_VARIABLE);
         command
             .current_dir(folder)
             .stdin(Stdio::null())
@@ -305,6 +313,13 @@ impl Runner {
         }
         for (name, value) in &options.environment {
             command.env(name, value);
+        }
+        let grant = options
+            .agent
+            .as_ref()
+            .map(|agent| agent.grant(&self.name, &script.scope, script.profiles.iter().cloned()));
+        if let Some(grant) = &grant {
+            command.env(AGENT_TOKEN_VARIABLE, grant.token().as_str());
         }
         let not_started = |error: io::Error| {
             format!(
@@ -325,6 +340,11 @@ impl Runner {
         // closed theirs.
         drop(command);
         let mut tree = started.map_err(not_started)?;
+        // Its processes, and only they, may ask with the token from now
+        // until the grant is dropped as this returns.
+        if let Some(grant) = &grant {
+            grant.admit(tree.members());
+        }
         self.state(HostState::Running);
 
         // Bounded: a script writing faster than its output is taken waits

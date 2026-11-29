@@ -7,13 +7,18 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use enodix_core::credentials::Profiles;
 use enodix_core::credentials::{
-    vault_file, ActiveStore, AgentEndpoint, AgentError, AgentServer, AgentStore, CredentialProfile,
-    CredentialStore, HostCredentials, KdfParams, MemoryStore, NamedSecret, ProfileAuth,
-    ProfileError, ScopedProfile, ScopedSecret, SecretValue, Secrets, StoreContents, Vault,
-    VaultStatus,
+    vault_file, ActiveStore, AgentAccess, AgentApproval, AgentEndpoint, AgentError, AgentServer,
+    AgentStore, AgentToken, CredentialProfile, CredentialStore, HostCredentials, KdfParams,
+    MemoryStore, NamedSecret, ProfileAuth, ProfileError, ScopedProfile, ScopedSecret, SecretValue,
+    Secrets, StoreContents, Vault, VaultStatus,
+};
+use enodix_core::credentials::{
+    AgentQuestion, AgentRequestKind, MAX_QUESTIONS, MAX_WAITING, RECENT_REQUESTS,
+    REFUSALS_BEFORE_DELAY, REFUSAL_DELAY, REFUSED,
 };
 use enodix_core::workspace::{HostId, Workspace};
 use tempfile::TempDir;
@@ -91,7 +96,12 @@ fn data_folder(temp: &TempDir) -> PathBuf {
 }
 
 fn serve(folder: &Path, store: Arc<dyn CredentialStore>) -> AgentServer {
-    AgentServer::start(AgentEndpoint::for_data_folder(folder), store).expect("the agent starts")
+    AgentServer::start(
+        AgentEndpoint::for_data_folder(folder),
+        store,
+        approving(SCOPE),
+    )
+    .expect("the agent starts")
 }
 
 fn client(folder: &Path) -> AgentStore {
@@ -231,7 +241,11 @@ fn a_second_agent_for_the_same_data_folder_is_refused() {
     let temp = TempDir::new().unwrap();
     let folder = data_folder(&temp);
     let _first = serve(&folder, memory_store());
-    let second = AgentServer::start(AgentEndpoint::for_data_folder(&folder), memory_store());
+    let second = AgentServer::start(
+        AgentEndpoint::for_data_folder(&folder),
+        memory_store(),
+        AgentAccess::new(),
+    );
     assert!(matches!(second, Err(AgentError::InUse(_))), "{second:?}");
 }
 
@@ -631,4 +645,517 @@ fn a_socket_others_can_open_or_a_path_that_is_no_socket_is_not_asked() {
     let other = serve(&elsewhere, memory_store());
     std::os::unix::fs::symlink(other.endpoint().path(), endpoint.path()).unwrap();
     not_used(&endpoint, "is not a socket");
+}
+
+// --- What a program outside a job is answered (#95) ---
+
+const ELSEWHERE: &str = "another-workspace";
+
+fn two_workspaces() -> Arc<MemoryStore> {
+    let store = memory_store();
+    store.put(ELSEWHERE, &lab_profile()).unwrap();
+    store
+        .put_secret(ELSEWHERE, "netbox-token", &SecretValue::new("other"))
+        .unwrap();
+    store
+}
+
+fn serve_with(folder: &Path, access: Arc<AgentAccess>) -> AgentServer {
+    AgentServer::start(
+        AgentEndpoint::for_data_folder(folder),
+        two_workspaces(),
+        access,
+    )
+    .expect("the agent starts")
+}
+
+/// What was recorded as the reason of the newest request.
+fn last_reason(access: &AgentAccess) -> String {
+    access.recent()[0].refused.clone().unwrap_or_default()
+}
+
+/// The questions put to the user, kept by the test as its "user" sees
+/// them; each is answered with `answer` (`None`: never answered).
+fn questioned(
+    access: &Arc<AgentAccess>,
+    answer: Option<bool>,
+) -> Arc<std::sync::Mutex<Vec<AgentQuestion>>> {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keeping = asked.clone();
+    let answering = Arc::downgrade(access);
+    access.on_question(move |question| {
+        keeping.lock().unwrap().push(question.clone());
+        if let (Some(allow), Some(access)) = (answer, answering.upgrade()) {
+            access.answer_question(question.id, allow);
+        }
+        true
+    });
+    asked
+}
+
+#[test]
+fn without_a_token_nothing_is_given_without_a_yes() {
+    let temp = TempDir::new().unwrap();
+    let folder = data_folder(&temp);
+    // Nobody to ask (the headless binary alone, no window): refused.
+    let access = AgentAccess::open_to(SCOPE);
+    let _agent = serve_with(&folder, access.clone());
+    let agent = client(&folder);
+    let error = agent.get(SCOPE, "lab").unwrap_err();
+    // The asker is told nothing of why.
+    assert!(error.to_string().ends_with(REFUSED), "{error}");
+    assert!(last_reason(&access).contains("nobody could be asked"));
+    let error = agent.get_secret(SCOPE, "netbox-token").unwrap_err();
+    assert!(error.to_string().ends_with(REFUSED), "{error}");
+    assert!(access.questions().is_empty());
+}
+
+#[test]
+fn a_question_nobody_answers_is_refused_after_its_time_and_closes() {
+    let temp = TempDir::new().unwrap();
+    let folder = data_folder(&temp);
+    let access = AgentAccess::open_to(SCOPE);
+    access.set_question_timeout(Duration::from_millis(300));
+    let asked = questioned(&access, None);
+    let closed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let closing = closed.clone();
+    access.on_question_closed(move |id| closing.lock().unwrap().push(id));
+    let _agent = serve_with(&folder, access.clone());
+    let agent = client(&folder);
+    let started = std::time::Instant::now();
+    let error = agent.get(SCOPE, "lab").unwrap_err();
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    assert!(error.to_string().ends_with(REFUSED), "{error}");
+    assert!(last_reason(&access).contains("did not answer in time"));
+    // The question closed and freed its place; the window was told.
+    let first = asked.lock().unwrap()[0].id;
+    assert!(access.questions().is_empty());
+    assert_eq!(*closed.lock().unwrap(), [first]);
+    assert!(!access.answer_question(first, true));
+    // The next request asks again.
+    assert!(agent.get(SCOPE, "lab").is_err());
+    assert_eq!(asked.lock().unwrap().len(), 2);
+}
+
+/// Timed-out questions do not keep the place of the next program's
+/// (review round 4): more programs than `MAX_QUESTIONS` each get their
+/// question once the earlier ones have timed out.
+#[test]
+fn timed_out_questions_leave_room_for_more() {
+    let temp = TempDir::new().unwrap();
+    let folder = data_folder(&temp);
+    let access = AgentAccess::open_to(SCOPE);
+    access.set_question_timeout(Duration::from_millis(100));
+    let asked = questioned(&access, None);
+    let _agent = serve_with(&folder, access.clone());
+    for _ in 0..(MAX_QUESTIONS + 2) {
+        assert!(client(&folder).get(SCOPE, "lab").is_err());
+        assert!(
+            !last_reason(&access).contains("too many questions"),
+            "{}",
+            last_reason(&access)
+        );
+    }
+    assert_eq!(asked.lock().unwrap().len(), MAX_QUESTIONS + 2);
+}
+
+#[test]
+fn the_question_names_the_program_the_system_says_and_what_is_asked() {
+    let temp = TempDir::new().unwrap();
+    let folder = data_folder(&temp);
+    let access = AgentAccess::open_to(SCOPE);
+    let asked = questioned(&access, Some(true));
+    let _agent = serve_with(&folder, access.clone());
+    let agent = client(&folder);
+    assert_eq!(agent.get(SCOPE, "lab").unwrap(), Some(lab_profile()));
+    let question = asked.lock().unwrap()[0].clone();
+    assert_eq!(question.scope, SCOPE);
+    assert_eq!(question.name, "lab");
+    assert_eq!(question.kind, AgentRequestKind::Profile);
+    assert_eq!(question.process, Some(std::process::id()));
+    let this = std::env::current_exe().unwrap();
+    assert_eq!(
+        Path::new(&question.program).file_name(),
+        this.file_name(),
+        "{}",
+        question.program
+    );
+}
+
+/// A client that shows `approval`.
+fn approved_client(folder: &Path, approval: Option<AgentApproval>) -> AgentStore {
+    client(folder).with_approval(approval)
+}
+
+/// The review's round 5 (R5-1): a yes is proven by the approval it handed
+/// out, never by who asks. Whoever shows it is answered with no question;
+/// another connection without it is asked again, and a no is not kept.
+#[test]
+fn a_yes_holds_for_whoever_shows_its_approval_and_a_no_is_not_kept() {
+    let temp = TempDir::new().unwrap();
+    let folder = data_folder(&temp);
+    let access = AgentAccess::open_to(SCOPE);
+    let asked = questioned(&access, Some(true));
+    let _agent = serve_with(&folder, access.clone());
+    let first = client(&folder);
+    assert_eq!(first.get(SCOPE, "lab").unwrap(), Some(lab_profile()));
+    let approval = first
+        .received_approval()
+        .expect("the yes hands out an approval");
+    assert_eq!(approval.as_str().len(), 64);
+    // The same connection goes on with it: no new question.
+    assert!(first.get_secret(SCOPE, "netbox-token").unwrap().is_some());
+    assert_eq!(asked.lock().unwrap().len(), 1);
+    // A later run that shows it: no question, and nothing new handed out.
+    for _ in 0..3 {
+        let later = approved_client(&folder, Some(approval.clone()));
+        assert_eq!(later.get(SCOPE, "lab").unwrap(), Some(lab_profile()));
+        assert_eq!(later.received_approval(), None);
+    }
+    assert_eq!(asked.lock().unwrap().len(), 1);
+    // One that does not show it (another script): asked, and its own.
+    let other = client(&folder);
+    assert!(other.get(SCOPE, "lab").unwrap().is_some());
+    assert_eq!(asked.lock().unwrap().len(), 2);
+    let own = other.received_approval().unwrap();
+    assert_ne!(own, approval);
+    // Still only for the open workspace, approval or not.
+    assert!(approved_client(&folder, Some(approval))
+        .get(ELSEWHERE, "lab")
+        .is_err());
+    assert!(last_reason(&access).contains("only the workspace open"));
+
+    // No: refused, and the next request is asked again.
+    let other = TempDir::new().unwrap();
+    let folder = data_folder(&other);
+    let access = AgentAccess::open_to(SCOPE);
+    let asked = questioned(&access, Some(false));
+    let _agent = serve_with(&folder, access.clone());
+    let agent = client(&folder);
+    for _ in 0..3 {
+        let error = agent.get(SCOPE, "lab").unwrap_err();
+        assert!(error.to_string().ends_with(REFUSED), "{error}");
+        assert_eq!(agent.received_approval(), None);
+    }
+    assert!(last_reason(&access).contains("said no"));
+    assert_eq!(asked.lock().unwrap().len(), 3);
+    assert!(access.decisions().is_empty());
+}
+
+#[test]
+fn a_wrong_expired_or_taken_back_approval_asks_again() {
+    let temp = TempDir::new().unwrap();
+    let folder = data_folder(&temp);
+    let access = AgentAccess::open_to(SCOPE);
+    let asked = questioned(&access, Some(true));
+    let _agent = serve_with(&folder, access.clone());
+    let count = || asked.lock().unwrap().len();
+
+    // Made up.
+    let forged = approved_client(&folder, Some(AgentApproval::from_text("0".repeat(64))));
+    assert!(forged.get(SCOPE, "lab").unwrap().is_some());
+    assert_eq!(count(), 1);
+    // A job's token is no approval, nor the other way round.
+    let grant = access.grant("scripts/x.py", SCOPE, ["lab".to_string()]);
+    let token_as_approval = approved_client(
+        &folder,
+        Some(AgentApproval::from_text(grant.token().as_str())),
+    );
+    assert!(token_as_approval.get(SCOPE, "lab").unwrap().is_some());
+    assert_eq!(count(), 2);
+    drop(grant);
+
+    // Taken back.
+    let approval = forged.received_approval().unwrap();
+    let decisions = access.decisions();
+    let decision = decisions
+        .iter()
+        .find(|decision| decision.id == asked.lock().unwrap()[0].id)
+        .expect("the yes is listed")
+        .clone();
+    assert_eq!(decision.scope, SCOPE);
+    assert!(decision.until_ms > decision.at_ms);
+    assert!(access.forget_decision(decision.id));
+    assert!(!access.forget_decision(decision.id));
+    let taken_back = approved_client(&folder, Some(approval));
+    assert!(taken_back.get(SCOPE, "lab").unwrap().is_some());
+    assert_eq!(count(), 3);
+
+    // Expired.
+    access.set_approval_lifetime(Duration::from_millis(200));
+    let short = client(&folder);
+    assert!(short.get(SCOPE, "lab").unwrap().is_some());
+    assert_eq!(count(), 4);
+    let approval = short.received_approval().unwrap();
+    assert!(approved_client(&folder, Some(approval.clone()))
+        .get(SCOPE, "lab")
+        .unwrap()
+        .is_some());
+    assert_eq!(count(), 4);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(approved_client(&folder, Some(approval))
+        .get(SCOPE, "lab")
+        .unwrap()
+        .is_some());
+    assert_eq!(count(), 5);
+    // An expired yes is no longer listed.
+    let expired = asked.lock().unwrap()[3].id;
+    assert!(access
+        .decisions()
+        .iter()
+        .all(|decision| decision.id != expired));
+}
+
+/// The approval goes only to the asker: never into what the app records,
+/// shows or lists.
+#[test]
+fn the_approval_is_in_no_record_question_or_list() {
+    let temp = TempDir::new().unwrap();
+    let folder = data_folder(&temp);
+    let access = AgentAccess::open_to(SCOPE);
+    let asked = questioned(&access, Some(true));
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hearing = heard.clone();
+    access.on_request(move |request| hearing.lock().unwrap().push(request.clone()));
+    let _agent = serve_with(&folder, access.clone());
+    let agent = client(&folder);
+    assert!(agent.get(SCOPE, "lab").unwrap().is_some());
+    let approval = agent.received_approval().unwrap();
+    assert!(approved_client(&folder, Some(approval.clone()))
+        .get_secret(SCOPE, "netbox-token")
+        .unwrap()
+        .is_some());
+    let secret = approval.as_str();
+    for text in [
+        format!("{:?}", access.recent()),
+        format!("{:?}", heard.lock().unwrap()),
+        format!("{:?}", asked.lock().unwrap()),
+        format!("{:?}", access.decisions()),
+        serde_json::to_string(&access.recent()).unwrap(),
+        serde_json::to_string(&access.decisions()).unwrap(),
+        format!("{approval:?}"),
+        format!("{agent:?}"),
+    ] {
+        assert!(!text.contains(secret), "{text}");
+    }
+}
+
+/// An approval holds in the workspace it was given in, not in another one
+/// opened since.
+#[test]
+fn an_approval_holds_only_in_its_own_workspace() {
+    let temp = TempDir::new().unwrap();
+    let folder = data_folder(&temp);
+    let access = AgentAccess::new();
+    access.set_open_scopes([SCOPE.to_string(), ELSEWHERE.to_string()]);
+    let asked = questioned(&access, Some(true));
+    let _agent = serve_with(&folder, access.clone());
+    let agent = client(&folder);
+    assert!(agent.get(SCOPE, "lab").unwrap().is_some());
+    let approval = agent.received_approval().unwrap();
+    assert!(approved_client(&folder, Some(approval.clone()))
+        .get(ELSEWHERE, "lab")
+        .unwrap()
+        .is_some());
+    assert_eq!(asked.lock().unwrap().len(), 2);
+    // Its workspace closed: nothing, approval or not.
+    access.set_open_scopes([ELSEWHERE.to_string()]);
+    assert!(approved_client(&folder, Some(approval))
+        .get(SCOPE, "lab")
+        .is_err());
+    assert!(last_reason(&access).contains("only the workspace open"));
+}
+
+#[test]
+fn a_flood_of_requests_makes_a_few_questions_and_ties_up_no_more_than_a_few() {
+    let temp = TempDir::new().unwrap();
+    let folder = data_folder(&temp);
+    let access = AgentAccess::open_to(SCOPE);
+    access.set_question_timeout(Duration::from_millis(500));
+    let asked = questioned(&access, None);
+    let _agent = serve_with(&folder, access.clone());
+    let askers: Vec<_> = (0..(MAX_WAITING + 8))
+        .map(|_| {
+            let folder = folder.clone();
+            std::thread::spawn(move || client(&folder).get(SCOPE, "lab").is_err())
+        })
+        .collect();
+    for asker in askers {
+        assert!(asker.join().unwrap(), "something was given without a yes");
+    }
+    assert!(asked.lock().unwrap().len() <= MAX_QUESTIONS);
+    assert!(access.recent().iter().any(|request| request
+        .refused
+        .as_deref()
+        .is_some_and(|why| why.contains("too many"))));
+}
+
+#[test]
+fn another_workspace_opened_moves_what_is_answered() {
+    let temp = TempDir::new().unwrap();
+    let folder = data_folder(&temp);
+    let access = AgentAccess::new();
+    questioned(&access, Some(true));
+    let _agent = serve_with(&folder, access.clone());
+    let agent = client(&folder);
+    // Nothing open: nothing answered, nobody asked.
+    assert!(agent.get(SCOPE, "lab").is_err());
+    access.set_open_scopes([ELSEWHERE.to_string()]);
+    assert!(agent.get(SCOPE, "lab").is_err());
+    assert_eq!(agent.get(ELSEWHERE, "lab").unwrap(), Some(lab_profile()));
+}
+
+#[test]
+fn a_token_no_job_was_given_is_refused_even_for_the_open_workspace() {
+    let temp = TempDir::new().unwrap();
+    let folder = data_folder(&temp);
+    let access = approving(SCOPE);
+    let _agent = serve_with(&folder, access.clone());
+    let forged = AgentStore::connect_with(
+        &AgentEndpoint::for_data_folder(&folder),
+        Some(AgentToken::from_text("0123456789abcdef0123456789abcdef")),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(forged.get(SCOPE, "lab").is_err());
+    assert!(last_reason(&access).contains("not known"));
+    assert!(forged.get_secret(SCOPE, "netbox-token").is_err());
+    assert!(last_reason(&access).contains("not known"));
+}
+
+#[test]
+fn a_grant_answers_nothing_before_its_job_runs_nor_once_dropped() {
+    let temp = TempDir::new().unwrap();
+    let folder = data_folder(&temp);
+    let access = AgentAccess::new();
+    let _agent = serve_with(&folder, access.clone());
+    let grant = access.grant("scripts/x.py", SCOPE, ["lab".to_string()]);
+    let asking = AgentStore::connect_with(
+        &AgentEndpoint::for_data_folder(&folder),
+        Some(grant.token().clone()),
+    )
+    .unwrap()
+    .unwrap();
+    let error = asking.get(SCOPE, "lab").unwrap_err();
+    assert!(error.to_string().contains("has not started"), "{error}");
+    drop(grant);
+    assert!(asking.get(SCOPE, "lab").is_err());
+    assert!(last_reason(&access).contains("not known"));
+}
+
+// --- The record cannot be wiped by the asker (#95, the review's B2) ---
+
+#[test]
+fn a_flood_of_refusals_leaves_what_was_given_on_record_and_is_slowed_down() {
+    let temp = TempDir::new().unwrap();
+    let folder = data_folder(&temp);
+    let access = approving(SCOPE);
+    let heard = Arc::new(std::sync::Mutex::new(0usize));
+    let hearing = heard.clone();
+    access.on_request(move |_| *hearing.lock().unwrap() += 1);
+    let _agent = serve_with(&folder, access.clone());
+    let endpoint = AgentEndpoint::for_data_folder(&folder);
+    let taker = AgentStore::connect_with(&endpoint, None).unwrap().unwrap();
+    assert!(taker.get(SCOPE, "lab").unwrap().is_some());
+
+    // The same refusal again and again: one entry, counted; heard once.
+    let guesser = AgentStore::connect_with(&endpoint, Some(AgentToken::from_text("0".repeat(64))))
+        .unwrap()
+        .unwrap();
+    let tries = REFUSALS_BEFORE_DELAY + 10;
+    let started = std::time::Instant::now();
+    for _ in 0..tries {
+        assert!(guesser.get(SCOPE, "lab").is_err());
+    }
+    // The refusals after the first few each waited.
+    assert!(
+        started.elapsed() >= REFUSAL_DELAY * 10,
+        "{:?}",
+        started.elapsed()
+    );
+    let recent = access.recent();
+    assert_eq!(recent.len(), 2, "{recent:?}");
+    assert_eq!(recent[0].count, tries);
+    assert_eq!(recent[1].refused, None);
+    assert_eq!(*heard.lock().unwrap(), 2);
+
+    // Refusals that differ each time fill only the refused half.
+    for round in 0..(RECENT_REQUESTS + 20) {
+        let other = AgentStore::connect_with(&endpoint, None).unwrap().unwrap();
+        assert!(other.get(ELSEWHERE, &format!("guess-{round}")).is_err());
+    }
+    let recent = access.recent();
+    let given: Vec<_> = recent.iter().filter(|r| r.found).collect();
+    assert_eq!(given.len(), 1, "the given request was pushed out");
+    assert_eq!(given[0].name, "lab");
+    assert_eq!(
+        recent.iter().filter(|r| r.refused.is_some()).count(),
+        RECENT_REQUESTS
+    );
+}
+
+/// The review's round 2 (R2-1): asking for names that are not there is
+/// answered with nothing, and such answers never push out what was handed
+/// out, are folded and slowed like refusals, and are not called given.
+#[test]
+fn answers_of_nothing_never_push_out_what_was_handed_out() {
+    let temp = TempDir::new().unwrap();
+    let folder = data_folder(&temp);
+    let access = approving(SCOPE);
+    let _agent = serve_with(&folder, access.clone());
+    let endpoint = AgentEndpoint::for_data_folder(&folder);
+    let taker = AgentStore::connect_with(&endpoint, None).unwrap().unwrap();
+    assert!(taker.get(SCOPE, "lab").unwrap().is_some());
+    for index in 0..(RECENT_REQUESTS + 50) {
+        // A fresh connection each time, as a flood would.
+        let asker = AgentStore::connect_with(&endpoint, None).unwrap().unwrap();
+        assert!(asker
+            .get(SCOPE, &format!("nothing-{index}"))
+            .unwrap()
+            .is_none());
+    }
+    let recent = access.recent();
+    let given: Vec<_> = recent.iter().filter(|r| r.found).collect();
+    assert_eq!(given.len(), 1, "what was handed out was pushed out");
+    assert_eq!(given[0].name, "lab");
+    let empty: Vec<_> = recent.iter().filter(|r| !r.found).collect();
+    assert_eq!(empty.len(), RECENT_REQUESTS);
+    assert!(empty.iter().all(|r| r.refused.is_none()));
+
+    // The same empty answer again: one entry, counted.
+    for _ in 0..5 {
+        assert!(taker.get_secret(SCOPE, "not-there").unwrap().is_none());
+    }
+    let recent = access.recent();
+    assert_eq!(recent[0].name, "not-there");
+    assert_eq!(recent[0].count, 5);
+    assert!(!recent[0].found);
+
+    // Slowed like refusals on one connection.
+    let started = std::time::Instant::now();
+    for index in 0..(REFUSALS_BEFORE_DELAY + 10) {
+        assert!(taker
+            .get(SCOPE, &format!("slow-{index}"))
+            .unwrap()
+            .is_none());
+    }
+    assert!(
+        started.elapsed() >= REFUSAL_DELAY * 10,
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// What the agent answers a program outside a job (this test) once the
+/// user has said yes: here, the user always says yes at once (#95).
+fn approving(scope: &str) -> std::sync::Arc<AgentAccess> {
+    let access = AgentAccess::open_to(scope);
+    let answering = std::sync::Arc::downgrade(&access);
+    access.on_question(move |question| {
+        if let Some(access) = answering.upgrade() {
+            access.answer_question(question.id, true);
+        }
+        true
+    });
+    access
 }

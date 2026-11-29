@@ -12,9 +12,10 @@ use enodix_core::app_state::{resolved_path, AppState, KnownWorkspace};
 use enodix_core::approvals::Approvals;
 use enodix_core::configs::{BackedUpHost, ConfigStore, ConfigVersion};
 use enodix_core::credentials::{
-    prepare_workspace, vault_file, vault_record_file, ActiveStore, AgentEndpoint, AgentServer,
-    HostLogin, KeychainStore, MemoryStore, OlderVaultFile, ProfileDraft, ProfileError,
-    ProfileSummary, Profiles, Secrets, VaultError, VaultStatus,
+    prepare_workspace, vault_file, vault_record_file, ActiveStore, AgentAccess, AgentDecision,
+    AgentEndpoint, AgentQuestion, AgentRequest, AgentServer, HostLogin, KeychainStore, MemoryStore,
+    OlderVaultFile, ProfileDraft, ProfileError, ProfileSummary, Profiles, Secrets, VaultError,
+    VaultStatus,
 };
 use enodix_core::data_folders;
 use enodix_core::diff::DiffLine;
@@ -190,6 +191,30 @@ const CONFIG_WINDOW_PREFIX: &str = "config-";
 /// The credential agent, kept for as long as the app runs.
 struct CredentialAgent(#[allow(dead_code)] Option<AgentServer>);
 
+/// Who the credential agent answers (#95): the open workspace, and each
+/// script job with its own token. Kept even when the agent did not start.
+struct AgentRequests(Arc<AgentAccess>);
+
+/// Sent to every window for each request the credential agent was asked
+/// (an [`AgentRequest`]): one from outside a job is shown as a notice.
+const AGENT_REQUEST_EVENT: &str = "credential-agent-request";
+
+/// Sent to the main window for each question about a program outside every
+/// job (an [`AgentQuestion`]), answered by `credential_agent_answer`.
+const AGENT_QUESTION_EVENT: &str = "credential-agent-question";
+
+/// Sent to the main window with a question's id when it closed unanswered
+/// (its time passed): the window takes it away.
+const AGENT_QUESTION_CLOSED_EVENT: &str = "credential-agent-question-closed";
+
+/// Tells the agent which workspace a program outside a job is answered
+/// for: the open one's credential scope.
+fn answer_for(app: &AppHandle, workspace: &Workspace) {
+    if let Some(requests) = app.try_state::<AgentRequests>() {
+        requests.0.set_open_scopes([workspace.credential_scope()]);
+    }
+}
+
 /// Where app-level state lives, the open workspace, and where credential
 /// profiles are kept.
 struct Shell {
@@ -244,6 +269,7 @@ impl Shell {
             .map(|configs| configs.0.claim_history(&workspace))
             .unwrap_or_default();
         let root = workspace.root().to_path_buf();
+        answer_for(app, &workspace);
         *self.workspace() = Some(workspace);
         // The plans on screen were the other workspace's (#121).
         if let Some(plans) = app.try_state::<JobPlans>() {
@@ -357,6 +383,8 @@ impl Shell {
             return;
         };
         let result = workspace.refresh_with(fresh);
+        // Its id may have changed with `_workspace.yaml`.
+        answer_for(app, workspace);
         let view = (workspace.revision() != revision).then(|| WorkspaceView::from(&*workspace));
         let unreachable = matches!(
             workspace.unavailable(),
@@ -622,6 +650,9 @@ struct NegotiationMessage {
     legacy_crypto_would_help: bool,
     /// The kind nothing would be in common for even with the switch on.
     unsupported: Option<AlgorithmKind>,
+    /// The size in bits of a group-exchange group the session refused
+    /// (#83); `None` for a failure of another kind.
+    refused_group_size: Option<u32>,
 }
 
 impl From<SessionState> for StateMessage {
@@ -642,6 +673,7 @@ impl From<SessionState> for StateMessage {
                         legacy_crypto: failure.legacy_crypto,
                         legacy_crypto_would_help: failure.legacy_crypto_would_help(),
                         unsupported: failure.unsupported_even_with_legacy_crypto(),
+                        refused_group_size: failure.refused_group_size,
                     }
                 }),
                 advice: reason.advice(),
@@ -1032,6 +1064,37 @@ impl From<VaultError> for VaultFailure {
 #[tauri::command]
 fn vault_status(shell: State<'_, Shell>) -> VaultStatus {
     shell.credentials.status()
+}
+
+/// What the credential agent was asked lately, newest first (#95).
+#[tauri::command]
+fn credential_agent_requests(agent: State<'_, AgentRequests>) -> Vec<AgentRequest> {
+    agent.0.recent()
+}
+
+/// The questions about programs outside every job waiting for the user.
+#[tauri::command]
+fn credential_agent_questions(agent: State<'_, AgentRequests>) -> Vec<AgentQuestion> {
+    agent.0.questions()
+}
+
+/// The user's answer to the question `id`: whether its calling program
+/// may have the open workspace's logins while it runs.
+#[tauri::command]
+fn credential_agent_answer(agent: State<'_, AgentRequests>, id: u64, allow: bool) -> bool {
+    agent.0.answer_question(id, allow)
+}
+
+/// The user's answers that still hold, each for a program still running.
+#[tauri::command]
+fn credential_agent_decisions(agent: State<'_, AgentRequests>) -> Vec<AgentDecision> {
+    agent.0.decisions()
+}
+
+/// Takes back the answer `id`: its program is asked again.
+#[tauri::command]
+fn credential_agent_forget(agent: State<'_, AgentRequests>, id: u64) -> bool {
+    agent.0.forget_decision(id)
 }
 
 /// Whether the system has a keychain the app keeps credentials in while
@@ -1993,6 +2056,7 @@ async fn job_start(
     jobs: State<'_, RunningJobs>,
     live: State<'_, Arc<Live>>,
     python: State<'_, Arc<python::PythonSetup>>,
+    agent: State<'_, AgentRequests>,
     plan: PlanId,
     confirmed_production: Vec<HostId>,
     parallel: Option<usize>,
@@ -2014,11 +2078,12 @@ async fn job_start(
     let script = match peeked.step {
         ref step if step.runs_script() => {
             let python = python.inner().clone();
-            Some(
-                tauri::async_runtime::spawn_blocking(move || python.script_options())
-                    .await
-                    .map_err(|error| error.to_string())??,
-            )
+            let mut options = tauri::async_runtime::spawn_blocking(move || python.script_options())
+                .await
+                .map_err(|error| error.to_string())??;
+            // The job's processes get its token for its hosts' logins.
+            options.agent = Some(agent.0.clone());
+            Some(options)
         }
         _ => None,
     };
@@ -4349,9 +4414,40 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             // this user can open (the headless binary asks there first).
             // Without it (another instance serves already) they read the
             // store themselves.
+            let access = AgentAccess::new();
+            let emitter = app.handle().clone();
+            access.on_request(move |request| {
+                if let Err(error) = emitter.emit(AGENT_REQUEST_EVENT, request) {
+                    eprintln!("cannot report a credential request: {error}");
+                }
+            });
+            // A program outside every job gets nothing before the user's
+            // yes (#95): the question goes to the main window, if it is
+            // there to be seen (shown, not minimised, the vault not
+            // locked); else the core refuses at once.
+            let asking = app.handle().clone();
+            access.on_question(move |question| {
+                let Some(main) = asking.get_webview_window(MAIN_WINDOW) else {
+                    return false;
+                };
+                let seen = main.is_visible().unwrap_or(false)
+                    && !main.is_minimized().unwrap_or(true)
+                    && asking
+                        .try_state::<Shell>()
+                        .is_some_and(|shell| shell.credentials.status() != VaultStatus::Locked);
+                seen && asking
+                    .emit_to(MAIN_WINDOW, AGENT_QUESTION_EVENT, question)
+                    .is_ok()
+            });
+            let closing = app.handle().clone();
+            access.on_question_closed(move |id| {
+                let _ = closing.emit_to(MAIN_WINDOW, AGENT_QUESTION_CLOSED_EVENT, id);
+            });
+            app.manage(AgentRequests(access.clone()));
             let agent = AgentServer::start(
                 AgentEndpoint::for_data_folder(&data_folder),
                 credentials.clone(),
+                access,
             )
             .inspect_err(|error| eprintln!("scripts cannot ask for credentials: {error}"))
             .ok();
@@ -4542,6 +4638,11 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_auto_reconnect_restart,
             app_quit,
             vault_status,
+            credential_agent_requests,
+            credential_agent_questions,
+            credential_agent_answer,
+            credential_agent_decisions,
+            credential_agent_forget,
             vault_keychain,
             vault_unlock,
             vault_turn_on,

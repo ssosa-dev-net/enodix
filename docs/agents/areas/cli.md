@@ -58,7 +58,23 @@
   Credentials (#49, `src/credentials.rs`): `enodix-cli credentials <ws>
 <host id>` (`\` accepted in ids) prints `HostCredentials`, `enodix-cli
 secret <ws> <name>` prints `NamedSecret`, both pretty JSON, exit 1 with
-  the reason otherwise. Source: the running app's agent (endpoint of the
+  the reason otherwise (#95: the agent asks with `ENODIX_AGENT_TOKEN`
+  when the job gave one, see `credentials.md`; a refusal reads "the app
+  refused to give it out: …", outside a job only "…: refused"; outside a
+  job the request waits for the user's answer in the app, up to
+  `QUESTION_TIMEOUT`, and the cli tests answer yes through an
+  `on_question` of their own, `approving`). The user's yes (#95, R5-1):
+  `--approval-from-stdin` before the command (`APPROVAL_OPTION`, `run`
+  in `main.rs`; once, else status 2) reads the first line of stdin (at
+  most 4 KiB; empty: none) into `GIVEN_APPROVAL`, `open_store` connects
+  with `AgentStore::with_approval`, and `print_secret` / the tunnel's JSON
+  line add `"approval"` (`WithApproval`, flattened) when the agent handed
+  one out (`approval_to_print`: only with the option). Without the option
+  (by hand) nothing is kept and every run asks; no approval is ever an
+  argument, a variable or a file. `open_store` returns `Opened::Agent` /
+  `Opened::Here` (`store()`). Test:
+  `an_approval_given_on_stdin_answers_without_asking_and_by_hand_each_run_asks`,
+  `the_approval_option_goes_before_the_command_once`. Source: the running app's agent (endpoint of the
   data folder: `ENODIX_DATA_DIR`, else `%APPDATA%` / XDG data / macOS
   Application Support + the identifier, or the former identifier while
   `data_folders::name_in_use` says the data is still under it (#185: the

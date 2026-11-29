@@ -61,6 +61,8 @@ tokio = { workspace = true, features = ["fs"] }
 unicode-normalization = "0.1"
 # Checking web links before they are opened (http and https only).
 url = "2"
+# The credential agent's job tokens: random bytes from the system (#95).
+getrandom = "0.3"
 # Workspace identifiers (random, so that two workspaces never share one).
 uuid = { version = "1", features = ["v4"] }
 
@@ -72,6 +74,17 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 # Ending a Python process with the processes it started (its process group).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[features]
+# Builds the credential agent's escape tests (`tests/credential_agent_escapes.rs`),
+# off by default: that test binary starts processes through WMI and names a
+# false parent for one, which antivirus programs take for malware. CI runs
+# them: `cargo test -p enodix-core --features escape-tests --test credential_agent_escapes`.
+escape-tests = []
+
+[[test]]
+name = "credential_agent_escapes"
+required-features = ["escape-tests"]
 
 [dev-dependencies]
 # Streams of connections for the in-process SSH agent (tests/support).
