@@ -198,6 +198,13 @@ config backups and Python environment. Nothing needs doing on your side.
   start again with no settings; use this version or a later one. Delete
   the file once no older version is used (the uninstaller does, with its
   data box ticked).
+- If a window or a shell has an old folder open at that moment, the file
+  cannot take its place yet, and the app says so. Until its next start
+  the old folder stays there, empty: an older version started meanwhile
+  would open with no settings. Close what has the folder open and start
+  this version again before you run an older one. Nothing is lost either
+  way: what an older version writes there is kept beside your data and
+  reported.
 - If both names hold data (the file was removed and an older version run
   again), neither is changed: the app uses the new one and says where the
   other is.

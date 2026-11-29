@@ -580,7 +580,11 @@ pty` could not be opened; `tests/serial_pty.rs`, Unix: bytes both ways,
   both, kept); a former folder held open at the commit (the note waits
   for the next start, and an older version started before then finds an
   emptied folder; what it writes there is kept beside the moved data and
-  reported, never used); the move of a running older copy's agent
+  reported, never used; `install.md` tells the user, and the notice
+  names what is in the way: what is left in the folder, or that it is
+  empty and something has it open); the no-replace fall back (hard link,
+  then unlink) on a file system without `RENAME_NOREPLACE`: written for
+  it, run on none; the move of a running older copy's agent
   socket is no longer possible on Linux (the socket answering stops the
   move; a stale one is deleted with the folder, never moved); a
   `dev.enodix` folder holding a marker of an interrupted move from
