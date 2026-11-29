@@ -8,8 +8,11 @@
 //! - SFTP: list the platform's file folder (else the login's), upload a
 //!   small file, download it and compare, rename it, delete it.
 //! - SCP, on a device without SFTP: send the file to the platform's file
-//!   folder, fetch it and compare. SCP cannot delete, so the file stays on
-//!   the device, under one fixed name that each run replaces.
+//!   folder, fetch it and compare; then the same under a name with a
+//!   space, which goes quoted (#91): a device that does not read quotes
+//!   refuses it in its own words, and the note says which. SCP cannot
+//!   delete, so the files stay on the device, under fixed names that each
+//!   run replaces.
 //!
 //! Two lab devices need settings pasted after each deploy
 //! (`lab/configs/csr1-files.cfg`, `lab/configs/cjunos1-files.set`). A
@@ -25,8 +28,8 @@ use std::future::Future;
 use std::time::Duration;
 
 use enodix_core::files::{
-    join_path, FileConnection, Files, Link, Outcome as Ended, Protocol, Scp, Sftp, SizeCheck,
-    Transfer, TransferError, Transfers,
+    join_path, FileConnection, Files, Link, Outcome as Ended, Protocol, Scp, ScpError, Sftp,
+    SizeCheck, Transfer, TransferError, Transfers,
 };
 use tempfile::TempDir;
 
@@ -36,6 +39,8 @@ use super::{Device, LabRun, Outcome, Platform};
 pub const NAME: &str = "enodix-lab-check.bin";
 /// Its name once renamed (SFTP).
 pub const RENAMED: &str = "enodix-lab-check-renamed.bin";
+/// A name with a space, which SCP sends quoted (#91).
+pub const SPACED: &str = "enodix lab check.bin";
 /// Its size: more than the engine's 256 KiB buffer, so more than one step.
 pub const SIZE: usize = 300 * 1024;
 
@@ -303,8 +308,8 @@ async fn over_scp(
     // Without a file folder the name alone: the login's folder.
     let in_folder =
         |folder: Option<String>| folder.map_or_else(|| NAME.to_owned(), |f| join_path(&f, NAME));
-    let file = in_folder(folder);
-    let fetched = in_folder(fetch_folder);
+    let file = in_folder(folder.clone());
+    let fetched = in_folder(fetch_folder.clone());
     let transfers = Transfers::new();
     transfers.connect(HOST, Link::scp(scp));
     let sent = round.up(&transfers, &file).await;
@@ -332,6 +337,33 @@ async fn over_scp(
         }
     }
     round.down_and_compare(&transfers, &fetched).await?;
+    // A name with a space goes quoted for a POSIX shell (#91): a device
+    // that reads quotes takes it, one that does not refuses it in its own
+    // words. Either is reported; anything else fails.
+    let spaced = |folder: Option<String>| {
+        folder.map_or_else(|| SPACED.to_owned(), |f| join_path(&f, SPACED))
+    };
+    let (spaced_file, spaced_fetched) = (spaced(folder), spaced(fetch_folder));
+    let spaced_sent = round.up(&transfers, &spaced_file).await;
+    let quoted = if round.sent(&spaced_sent).is_some() {
+        round.down_and_compare(&transfers, &spaced_fetched).await?;
+        format!("; {spaced_file} (sent quoted) went and came back")
+    } else {
+        match &spaced_sent {
+            Ended::Failed {
+                error: TransferError::Scp(ScpError::Refused { message, .. }),
+                ..
+            } => {
+                format!("; the device refused {spaced_file}, sent quoted, in its words: {message}")
+            }
+            other => {
+                return Err(Stop::Failed(format!(
+                    "the send to {spaced_file} ended {}",
+                    ending(other)
+                )))
+            }
+        }
+    };
     transfers.close(HOST);
     let from = if fetched == file {
         String::new()
@@ -340,7 +372,7 @@ async fn over_scp(
     };
     Ok(format!(
         "SCP: sent {} KiB to {file}, fetched{from} and compared (the file stays: SCP cannot \
-         delete)",
+         delete){quoted}",
         SIZE / 1024
     ))
 }

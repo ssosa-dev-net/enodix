@@ -619,13 +619,24 @@ check imports nothing before it has taken that folder off Python's path.
   take them back, delete `approvals.json` or an entry in it. What a
   workspace can still cause: the snippets you choose to run send what
   they say, and a built-in definition's commands are sent to a host whose
-  backup on login you approved. Its hosts' addresses decide where your
-  logins go. Its serial ports are only ever port names (`COM3`,
-  `\\.\COM3`, or a terminal device under `/dev/tty*`, `/dev/cu*`,
-  `/dev/pts/` or `/dev/serial/`): a network path or any other file is
-  refused, as Windows would otherwise sign in to the server a network path
-  names. Read a workspace you did not write before you use it, as you
-  would a script.
+  backup on login you approved. Its platforms' file folders, approved or
+  not, and the host fields a file job's destination is filled from,
+  become paths on SCP's command line for a device without SFTP: a path is
+  sent bare only when it is made of `A-Z a-z 0-9 . _ : / -`, in single
+  quotes when it also holds a space or one of
+  `` # $ ( ) * + , ; = ? @ [ ] ` { } ~ ``, and refused before connecting for
+  any other character (`'`, `\`, `!`, `" & | < > ^ %`, a line break,
+  anything outside ASCII, a leading `-`: see
+  [Files on a device](guide/files.md#a-device-with-scp-only)). The command
+  lines were run under `sh`, `dash`, `bash`, Windows PowerShell,
+  PowerShell 7 and `cmd.exe` without running a second command; zsh, fish
+  and csh were checked against their documented quoting rules only. Its
+  hosts' addresses decide where your logins go. Its serial ports are only
+  ever port names (`COM3`, `\\.\COM3`, or a terminal device under
+  `/dev/tty*`, `/dev/cu*`, `/dev/pts/` or `/dev/serial/`): a network path
+  or any other file is refused, as Windows would otherwise sign in to the
+  server a network path names. Read a workspace you did not write before
+  you use it, as you would a script.
 - **Files from a device.** A file is downloaded under the name the device
   gives it, so a name that could leave the folder you chose (`..\`, a
   drive, `\\server`) or that Windows cannot hold is refused: rename it on
