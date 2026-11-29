@@ -25,8 +25,9 @@ in the project's tracker.
 
 ### Changed
 
-- The app's identifier is now `dev.enodix` (it was `dev.enodix.app`, a name
-  macOS reserves for app bundles). The first start of this version moves
+- The app's identifier is now `dev.enodix.enodix` (it was `dev.enodix.app`,
+  an ending macOS reserves for app bundles; the new one ends in a part of
+  its own, as Flatpak and D-Bus names want). The first start of this version moves
   your data folders and your saved logins in Windows Credential Manager to
   the new name, before it shows anything: settings, the vault, known host
   keys, workspaces, logs, job results, config backups and the Python

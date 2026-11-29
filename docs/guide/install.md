@@ -127,12 +127,12 @@ Your data stays, so a later install finds it again, unless you tick
 **Also delete settings, saved logins and the vault, ...** on the uninstall
 page. That deletes:
 
-- `%APPDATA%\dev.enodix`: settings, the vault, known host keys, the
+- `%APPDATA%\dev.enodix.enodix`: settings, the vault, known host keys, the
   list of workspaces and the Python choice;
-- `%LOCALAPPDATA%\dev.enodix`: session logs, config backups, kept job
+- `%LOCALAPPDATA%\dev.enodix.enodix`: session logs, config backups, kept job
   results, the Python environment and the window's web view data;
 - the saved logins (credential profiles and named secrets) in Windows
-  Credential Manager, the entries whose names start with `dev.enodix`;
+  Credential Manager, the entries whose names start with `dev.enodix.enodix`;
 - what is left under the name used up to 0.8.1, `dev.enodix.app`: the
   note in place of each of the two folders above, and its Credential
   Manager entries;
@@ -151,7 +151,7 @@ binary](cli.md#remove-every-saved-login)).
 
 Config backups, kept job results and the Python environment are large and
 only make sense on one computer, so from 0.5.0 they live in
-`%LOCALAPPDATA%\dev.enodix`, not in the roaming `%APPDATA%`, which a
+`%LOCALAPPDATA%\dev.enodix.enodix`, not in the roaming `%APPDATA%`, which a
 company's roaming profiles copy at every logon. The first start of the new
 version moves them there, once, before it shows anything:
 
@@ -171,7 +171,7 @@ version moves them there, once, before it shows anything:
 - While another copy of enodix runs, a starting copy moves nothing: the
   move waits for a start when it runs alone.
 
-On Linux everything lives in `~/.local/share/dev.enodix` and nothing moves.
+On Linux everything lives in `~/.local/share/dev.enodix.enodix` and nothing moves.
 
 ## Upgrading from 0.8 or earlier
 
@@ -179,7 +179,7 @@ Up to 0.8.1 the app kept its data in folders named `dev.enodix.app`
 (`%APPDATA%\dev.enodix.app`, `%LOCALAPPDATA%\dev.enodix.app`, on Linux
 `~/.local/share/dev.enodix.app`) and its saved logins in Credential Manager
 entries named the same way. The first start of the new version moves all
-of it to `dev.enodix`, once, before it shows anything: your settings,
+of it to `dev.enodix.enodix`, once, before it shows anything: your settings,
 saved logins, vault, trusted host keys, workspaces, logs, job results,
 config backups and Python environment. Nothing needs doing on your side.
 

@@ -70,7 +70,7 @@ The packages install:
   with the third-party notices beside it as `THIRD-PARTY-NOTICES.txt`.
 
 Settings, the vault, known hosts, logs, job results, config backups and the
-Python environment all live in one folder, `~/.local/share/dev.enodix`
+Python environment all live in one folder, `~/.local/share/dev.enodix.enodix`
 (`$XDG_DATA_HOME`).
 Up to 0.8.1 it was `~/.local/share/dev.enodix.app`: the first start of a
 later version moves what is in it, keeping its permissions, and leaves a
@@ -91,7 +91,7 @@ Remove the package with the package manager:
 That takes away the program, `enodix-cli`, the wheel, the licence, the
 notices and the menu entry. For the AppImage, delete the file.
 
-Your data stays in `~/.local/share/dev.enodix` either way, so a later
+Your data stays in `~/.local/share/dev.enodix.enodix` either way, so a later
 install finds it. Delete that folder to remove settings, the vault, known
 hosts, logs, job results, config backups and the Python environment too.
 Delete the file `~/.local/share/dev.enodix.app` too, if an upgrade from

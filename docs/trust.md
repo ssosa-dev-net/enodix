@@ -8,7 +8,7 @@ app can make and why, and what the app does not protect you from.
 
 Everything here was checked against the source code of the version it
 ships with. The paths are those of Windows unless a Linux path is given.
-`<identifier>` is the app's identifier, `dev.enodix`; `<data folder>` is
+`<identifier>` is the app's identifier, `dev.enodix.enodix`; `<data folder>` is
 `%APPDATA%\<identifier>` and `<local folder>` is
 `%LOCALAPPDATA%\<identifier>`; on Linux both are
 `~/.local/share/<identifier>`. Up to 0.8.1 they were named
