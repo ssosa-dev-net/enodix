@@ -165,9 +165,13 @@ or off.
   salt per file. The parameters are written in the file, so a later
   version can raise them; a file asking for more than 1 GiB, more than 10
   passes or more than 8 lanes is refused as damaged before any work, and so
-  is a file larger than 16 MiB (a real vault holds kilobytes) before it is
-  read. So an altered or replaced file cannot make an unlock take more
-  than seconds, or most of the memory. A new master password needs at
+  is a file larger than 32 MiB, before it is read. So an altered or
+  replaced file cannot make an unlock take more than seconds, or most of
+  the memory. The app never writes a larger vault either: a change that
+  would make it larger is refused, saying which secret is the largest, and
+  the vault stays as it was. 32 MiB is far above what most vaults hold
+  (kilobytes); it is some 6,000 profiles or secrets of the largest size
+  Credential Manager takes (2,560 bytes each, about 5.5 KB once sealed). A new master password needs at
   least 8 characters.
 - **Encryption:** XChaCha20-Poly1305 with a new random 24-byte nonce each
   time the file is written. The file's header (format, version, key

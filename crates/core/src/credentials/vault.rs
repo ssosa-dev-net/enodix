@@ -88,12 +88,14 @@ const MAX_MEMORY_KIB: u32 = 1024 * 1024;
 /// (#98; they were 16 and 16).
 const MAX_ITERATIONS: u32 = 10;
 const MAX_PARALLELISM: u32 = 8;
-/// The largest vault file read (16 MiB): a real vault holds kilobytes, a
-/// few megabytes with thousands of profiles and secrets (each at most
-/// 2,560 bytes, what the keychain holds). A larger file is refused before
-/// it is read, so that a file someone put in its place cannot make
-/// unlocking take long or use much memory (#98).
-const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// The largest vault file (32 MiB), read or written (#98). Most vaults
+/// hold kilobytes; one entry of the largest size Credential Manager takes
+/// (2,560 bytes) is about 5.5 KB sealed (hex doubles it), so this holds
+/// some 6,000 of them. A larger file is refused before it is read, so that
+/// a file someone put in its place cannot make unlocking take long or use
+/// much memory; and the app refuses to write one, so that it never writes
+/// a vault it would then refuse.
+const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// The shortest new master password.
 const MIN_PASSWORD_CHARS: usize = 8;
 /// A temporary file of the vault's older than this was left by a write that
@@ -473,6 +475,10 @@ impl Vault {
         sealed.checksum = sealed.digest();
         let file = serde_json::to_vec_pretty(&sealed)
             .map_err(|error| VaultError::Io(format!("cannot encode the file: {error}")))?;
+        // Before anything is written: the file on the disk stays as it was.
+        if file.len() as u64 > MAX_FILE_BYTES {
+            return Err(VaultError::Invalid(too_large(body, file.len())));
+        }
         write_atomically(&self.path, &file).map_err(|error| VaultError::Io(error.to_string()))
     }
 }
@@ -534,6 +540,34 @@ fn cipher(key: &[u8; 32]) -> XChaCha20Poly1305 {
 
 fn store_error(error: VaultError) -> StoreError {
     StoreError(error.to_string())
+}
+
+/// Why contents that would seal to `size` bytes are not saved: the bound,
+/// and the largest secret (or how many entries there are).
+fn too_large(body: &Body, size: usize) -> String {
+    let mib = |bytes: f64| bytes / (1024.0 * 1024.0);
+    let largest = body
+        .secrets
+        .iter()
+        .map(|((scope, _), (name, value))| (value.expose().len(), scope, name))
+        .max_by_key(|(len, _, _)| *len);
+    let what = match largest {
+        Some((len, scope, name)) if len >= 64 * 1024 => format!(
+            "its largest secret, {name:?} of workspace {scope}, is {:.1} MiB",
+            mib(len as f64)
+        ),
+        _ => format!(
+            "it holds {} profiles and {} secrets",
+            body.profiles.len(),
+            body.secrets.len()
+        ),
+    };
+    format!(
+        "the vault would be {:.1} MiB, more than the {} MiB a vault may be ({what}); this change \
+         was not saved, and the vault is as it was",
+        mib(size as f64),
+        MAX_FILE_BYTES / (1024 * 1024)
+    )
 }
 
 /// Whether a key derivation's cost is within what the app ever asks for;
