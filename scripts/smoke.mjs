@@ -16372,8 +16372,11 @@ async function tabsAndPanes({
   const listed = await evaluate(
     `[...document.querySelectorAll("[data-session-actions] [data-session-action]")].map((entry) => entry.textContent.trim())`,
   );
-  if (!listed.some((entry) => entry.startsWith("edge-1"))) {
-    fail(`the tab list lacks the renamed tab: ${json(listed)}`);
+  if (
+    listed.length !== 2 ||
+    !listed.every((entry) => entry.includes("engineer@127.0.0.1"))
+  ) {
+    fail(`the tab list does not show both tabs in full: ${json(listed)}`);
   }
   await clickOn(`[data-session-actions] [data-session-action="tab-${b}"]`);
   await until(
