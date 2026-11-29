@@ -594,8 +594,7 @@ impl Run<'_, '_> {
                     FOLDERS,
                     &format!(
                         "the data moved to {}, but {} could not be replaced with a note \
-                             ({error}; a window or a shell open in it?); it is tried again at \
-                             the next start",
+                             ({error}); it is tried again at the next start",
                         shown(current),
                         from.display()
                     ),
@@ -727,7 +726,13 @@ fn move_entries(
             let target = to.join(&name);
             if name == WEBVIEW_FOLDER && present(&target) {
                 if strict == Strict::No {
-                    // A cache: the current one stays.
+                    // Two caches after the commit: the current one is the
+                    // one in use; the former one (WebView2's cache, which
+                    // the interface keeps nothing in) is deleted, so that
+                    // its folder can be replaced by the note.
+                    remove_all(&entry.path()).map_err(|error| {
+                        format!("{} could not be deleted ({error})", entry.path().display())
+                    })?;
                     continue;
                 }
                 // Made by a start that used the former name: a cache.
@@ -848,7 +853,29 @@ fn leave_note(folder: &Path, note: &str) -> io::Result<()> {
                     _ => {}
                 }
             }
-            fs::remove_dir(folder)?;
+            if let Err(error) = fs::remove_dir(folder) {
+                // Say what is in the way: what is left in it, or, with
+                // nothing left, something that has it open.
+                let left: Vec<String> = fs::read_dir(folder)
+                    .map(|entries| {
+                        entries
+                            .flatten()
+                            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return Err(io::Error::new(
+                    error.kind(),
+                    if left.is_empty() {
+                        format!(
+                            "{error}; it is empty, so a window, a shell or another program \
+                             has it open"
+                        )
+                    } else {
+                        format!("{error}; it still holds {}", left.join(", "))
+                    },
+                ));
+            }
         }
     }
     let mut temporary = folder.as_os_str().to_owned();

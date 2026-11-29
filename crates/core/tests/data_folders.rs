@@ -23,6 +23,7 @@ use enodix_core::data_folders::{
     name_in_use, remove_left_environment, settle, settle_with, stub_text, take_over, DataFolders,
     Former, NameFolders, NameInUse, NameStep, NoticeKind, SettleOptions, Step, TakenOver, Takeover,
     CONFIGS, FOLDERS, FORMER_IDENTIFIERS, JOBS, MARKER, MOVED, MOVING_LOCK, PYTHON, RUNNING_LOCK,
+    WEBVIEW_FOLDER,
 };
 use enodix_core::job::results::RunStore;
 use enodix_core::python::{environment_interpreter, PythonChoice, Setup};
@@ -1818,6 +1819,12 @@ fn a_note_that_cannot_be_left_keeps_the_data_and_the_logins_together() {
     drop(held);
     assert_eq!(taken.in_use, NameInUse::Current, "{:?}", taken.notices);
     assert_eq!(kinds(&taken), [(FOLDERS, NoticeKind::LeftBehind)]);
+    // The true reason: the folder is empty, and something has it open.
+    assert!(
+        taken.notices[0].message.contains("has it open"),
+        "{:?}",
+        taken.notices
+    );
     drop(taken);
     let check = |start: &str, in_use: NameInUse| {
         let (folders, store) = match in_use {
@@ -2109,4 +2116,26 @@ fn saved_logins_cut_short_anywhere_are_moved_at_the_next_start() {
         );
         assert_eq!(stores.0.count_all().unwrap(), RemovedEntries::default());
     }
+}
+
+// The second review's notes (#194): a cache left after the commit, a
+// marker naming the folder in other letters, the transitions the first
+// list missed, kills inside the put back and between the notes.
+
+/// Committed → idle with a WebView2 cache under both names (one left
+/// under the former local name after the commit): the former one, a cache,
+/// is deleted, the note replaces the folder, and the move finishes.
+#[test]
+fn a_cache_left_under_the_former_name_after_the_commit_is_deleted() {
+    let names = Names::new().with_former_data();
+    let expected = expected_after(&names);
+    names.cut_at("committed");
+    let cache = names.former.local.join(WEBVIEW_FOLDER).join("Default");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("Cache"), "made again").unwrap();
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current);
+    assert!(taken.notices.is_empty(), "{:?}", taken.notices);
+    drop(taken);
+    names.check_moved(&expected);
 }
