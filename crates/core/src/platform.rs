@@ -132,11 +132,13 @@ impl PlatformDefinition {
                 ));
             }
         }
-        if let Some(folder) = &self.file_folder {
-            if folder.chars().any(|c| c.is_control() || invisible(c)) {
-                errors.push(format!(
-                    "`{FILE_FOLDER}`: a folder is one line: it cannot hold a line break, another control character, or a character that shows as nothing or turns the text around"
-                ));
+        // The folder goes into the device's path over SCP, so it is held to
+        // the SCP path rule (#91) here, when the definition is loaded,
+        // even where SFTP would take the name: the same definition drives
+        // both. That rule refuses control and invisible characters too.
+        if let Some(folder) = self.file_folder.as_deref().filter(|f| !f.is_empty()) {
+            if let Err(refused) = crate::files::scp_path(folder) {
+                errors.push(format!("`{FILE_FOLDER}`: {refused}"));
             }
         }
         if self.prompt.trim().is_empty() {
@@ -431,15 +433,24 @@ pub fn invisible(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
+            | '\u{034F}'
             | '\u{061C}'
-            | '\u{180E}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2028}'..='\u{202E}'
             | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
+            | '\u{FFA0}'
             | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{1D173}'..='\u{1D17A}'
             | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
     )
 }
 

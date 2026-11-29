@@ -101,7 +101,10 @@ quoting rules.
 This holds wherever the path comes from: typed in the form, a platform's
 file folder, a file job's destination and the host fields it is filled
 from, or a file's name on your disk. Over SFTP none of this applies: a
-path there is data, not a command, and every name works.
+path there is data, not a command, and every name works, except a
+platform's file folder: that is held to the SCP rule when the workspace
+is loaded, whatever the device offers, so a definition with a folder SCP
+cannot take is not used.
 
 So each file is a new login. A stored profile makes that invisible, and a
 login typed when the tab opened is kept while the tab is open and used for

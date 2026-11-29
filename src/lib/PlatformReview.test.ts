@@ -22,6 +22,18 @@ test("invisible and bidi characters are written out, other text is kept", () => 
   expect(visible("show run\u2028reload")).toBe("show run\\u{2028}reload");
   expect(visible("tag\u{E0041}")).toBe("tag\\u{E0041}");
   expect(visible("Größe  flash:")).toBe("Größe  flash:");
+  // Blank-looking letters and marks, and variation selectors (re-review).
+  for (const [c, written] of [
+    ["\u034F", "\\u{034F}"],
+    ["\u115F", "\\u{115F}"],
+    ["\u3164", "\\u{3164}"],
+    ["\uFFA0", "\\u{FFA0}"],
+    ["\u2800", "\\u{2800}"],
+    ["\uFE0F", "\\u{FE0F}"],
+    ["\u{E0100}", "\\u{E0100}"],
+  ]) {
+    expect(visible(`show${c}run`)).toBe(`show${written}run`);
+  }
 });
 
 const EOS: PlatformDefinition = {
