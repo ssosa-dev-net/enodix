@@ -124,7 +124,10 @@ pane, index)` (index among the other tabs), `split` (moves the shown tab
   and selected as it appears, once: `untrack`; a blur keeps the name,
   once). View tabs are not renamed. `unseen[tab]` (App) marks a tab that is
   not shown: `onactivity` of `TerminalSession` (every output chunk) sets
-  `"output"`, `onbell` (xterm's `onBell`) sets `"bell"` (kept over output);
+  `"output"`, `onbell` sets `"bell"` (kept over output). The bell is found in the raw
+  bytes (`BellScanner` in `bell.ts`, which skips the BEL that ends a title
+  or other OSC string) and not by xterm.js, which parses a hidden tab's
+  output only when it is shown;
   a tab that is shown loses it (an effect). `TabInfo.unseen` draws
   `[data-tab-mark=output|bell]` and `[data-tab-unseen]` on the tab. The
   core's preference `bell` (`off`, `mark`, default, `sound`: a short
@@ -136,7 +139,7 @@ pane, index)` (index among the other tabs), `split` (moves the shown tab
   `TabBar.test.ts`, the core's preference test, the smoke steps in
   `tabsAndPanes` (the test server's `bell [seconds]` rings, `later` prints
   after a delay). `TerminalSession.svelte` got two optional props
-  (`onbell`, `onactivity`) and nothing else. Not done: a colour of its own
+  (`onbell`, `onactivity`) and a `BellScanner` fed in `onOutput`, nothing else. Not done: a colour of its own
   for a tab (the issue names it; the role colour and environment colour
   stay), and a rename is not kept for a quick connection.
   Kept layouts (#104, `src/layout/saved.rs`, `library.rs`). `Layout::save`

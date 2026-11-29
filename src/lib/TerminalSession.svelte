@@ -5,6 +5,7 @@
   import { Terminal } from "@xterm/xterm";
   import { onMount, tick, untrack } from "svelte";
   import { webglRenderer } from "./renderer";
+  import { BellScanner } from "./bell";
   import ForwardsMarker from "./ForwardsMarker.svelte";
   import MultiSendWaiting from "./MultiSendWaiting.svelte";
   import { terminalInput, type TerminalInput } from "./terminalInput";
@@ -993,6 +994,8 @@
   /** Turns keyword highlighting on or off, for the theme's colours. */
   let updateHighlights: (on: boolean, dark: boolean) => void = () => {};
 
+  const bells = new BellScanner();
+
   onMount(() => {
     const chosen = untrack(() => preferences.current);
     const terminal = new Terminal({
@@ -1391,7 +1394,6 @@
     // For the smoke test, which checks where input came from.
     Object.assign(container, { input });
     terminalSize = size();
-    terminal.onBell(() => onbell?.());
     terminal.onResize((newSize) => {
       terminalSize = { cols: newSize.cols, rows: newSize.rows };
       session?.resize(newSize);
@@ -1435,6 +1437,8 @@
         // never queues up faster than the terminal can show it.
         onOutput: (bytes, consumed) => {
           onactivity?.();
+          // Read here, not from xterm.js: a tab not shown holds its output.
+          if (bells.feed(bytes)) onbell?.();
           if (status.state === "connecting") bannerShown = true;
           deliver(bytes, consumed);
         },
