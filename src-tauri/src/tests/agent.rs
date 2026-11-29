@@ -71,9 +71,10 @@ fn outside_a_job_the_app_asks_before_it_gives_the_open_workspaces_login() {
         let endpoint = endpoint.clone();
         std::thread::spawn(move || {
             let agent = AgentStore::connect_with(&endpoint, None).unwrap().unwrap();
-            agent
+            let got = agent
                 .get("shell-agent-test", "lab")
-                .map(|profile| profile.map(|profile| profile.username.clone()))
+                .map(|profile| profile.map(|profile| profile.username.clone()));
+            (got, agent.received_approval())
         })
     };
     // The question names this test program, as the system names it.
@@ -94,9 +95,13 @@ fn outside_a_job_the_app_asks_before_it_gives_the_open_workspaces_login() {
         ),
         json!(true)
     );
-    let got = asking.join().unwrap().unwrap();
-    assert_eq!(got.as_deref(), Some("admin"));
-    // Asked once: the yes holds for this program.
+    let (got, approval) = asking.join().unwrap();
+    assert_eq!(got.unwrap().as_deref(), Some("admin"));
+    // The yes handed out an approval: whoever shows it is not asked again.
+    let agent = AgentStore::connect_with(&endpoint, None)
+        .unwrap()
+        .unwrap()
+        .with_approval(Some(approval.expect("the yes hands out an approval")));
     assert_eq!(
         agent
             .get("shell-agent-test", "lab")
