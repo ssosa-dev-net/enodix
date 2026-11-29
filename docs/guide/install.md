@@ -184,11 +184,15 @@ saved logins, vault, trusted host keys, workspaces, logs, job results,
 config backups and Python environment. Nothing needs doing on your side.
 
 - Each saved login is written under the new name and read back before the
-  old one is deleted; each file is renamed, not copied.
-- A move that is cut short is finished at the next start. One that fails
-  (a file held open by another program) is undone: that start uses the
+  old one is deleted; each file is renamed, not copied, and nothing is
+  ever written over.
+- A move that is cut short is taken up at the next start. One that fails
+  (a file held open by another program) is put back: that start uses the
   data where it is, says so in a notice, and the next start tries again.
   While an older copy of enodix runs, nothing moves.
+- A data folder that is a link to another drive (a junction) is not
+  moved: the app goes on using it there, and its notice says how to move
+  it yourself if you want to.
 - Each old folder is replaced by a short text file of the same name that
   says where the data went. An older version started afterwards does not
   start again with no settings; use this version or a later one. Delete
@@ -200,3 +204,23 @@ config backups and Python environment. Nothing needs doing on your side.
 
 Scripts and `enodix-cli` find the data under the old name until the app
 has moved it, and under the new one afterwards.
+
+### If something looks missing after the upgrade
+
+Nothing is deleted by the move, so it is in one of the two places. Do not
+delete either folder before you have looked in it.
+
+1. Read the card **Where your data is** the app shows in a corner at start
+   (it comes back at every start while there is something to say): it
+   names the folder the app uses and the other one.
+2. Close the app. Look in both: `%APPDATA%\dev.enodix.enodix` and
+   `%APPDATA%\dev.enodix.app`, `%LOCALAPPDATA%\dev.enodix.enodix` and
+   `%LOCALAPPDATA%\dev.enodix.app` (on Linux `~/.local/share/dev.enodix.enodix`
+   and `~/.local/share/dev.enodix.app`). The one that is a small text file,
+   not a folder, has been moved: open it to see where to.
+3. If the old name is still a folder with your files in it, copy what you
+   need from it into the new one, while the app is closed. Saved logins
+   left under the old name are in Credential Manager, named
+   `dev.enodix.app:...`.
+4. Start the app again. Once you have what you need, delete the old
+   folder (the uninstaller does, with its data box ticked).

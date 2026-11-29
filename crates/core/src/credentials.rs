@@ -39,7 +39,9 @@ mod keychain;
 mod secrets;
 mod vault;
 
-pub use agent::{AgentEndpoint, AgentError, AgentServer, AgentStore, HostCredentials, NamedSecret};
+pub use agent::{
+    AgentEndpoint, AgentError, AgentServer, AgentStore, HostCredentials, NamedSecret, AGENT_SOCKET,
+};
 pub use keychain::{CopiedEntries, KeychainStore, RemovedEntries};
 pub use secrets::{SecretError, SecretValue, Secrets, MAX_SECRET_NAME};
 pub use vault::{

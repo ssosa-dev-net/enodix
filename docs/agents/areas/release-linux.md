@@ -431,13 +431,16 @@ pty` could not be opened; `tests/serial_pty.rs`, Unix: bytes both ways,
   after the copy; a 0.4 copy running beside a starting 0.5 holds no lock
   and may write to the old place after the move (the installer closes
   running copies; portable copies side by side do not).
-- The identifier renamed (#185): `tauri.conf.json` is the one place the
-  current identifier is spelt (the shell hands it to the core as the
-  `KeychainStore` prefix and the folders it names; `enodix-cli`'s
-  `build.rs` reads it as `ENODIX_IDENTIFIER`; `docs/trust.md` says it once
-  as `<identifier>`; the user guides spell its paths, and the cli test
+- The identifier renamed (#185): `dev.enodix.enodix` since #194 (Flatpak
+  and D-Bus names want a project-specific last part; #174 looks at
+  Flatpak). `tauri.conf.json` is the one place the current identifier is
+  spelt (the shell hands it to the core as the `KeychainStore` prefix and
+  the folders it names; `enodix-cli`'s `build.rs` reads it as
+  `ENODIX_IDENTIFIER`; `docs/trust.md` says it once as `<identifier>`; the
+  user guides spell its paths, and the cli test
   `the_docs_name_the_identifier` fails on a path under a name that is
-  neither it nor the released former one). The former ones are
+  neither it nor the released former one; the core's tests use a name of
+  their own, `enodix-current`). The former ones are
   `data_folders::FORMER_IDENTIFIERS`, oldest first
   (`crates/core/src/data_folders/former_name.rs`): `dev.enodix.app` (up
   to 0.8.1) and `dev.enodix` (builds of the first version of this change,
@@ -447,59 +450,72 @@ pty` could not be opened; `tests/serial_pty.rs`, Unix: bytes both ways,
   installer gets `ENODIX_FORMER_IDENTIFIERS` (the names for its message)
   and a generated macro, `ENODIX_REMOVE_FORMER_FOLDERS` (NSIS has no loop
   over a list); `ENODIX_OLD_VENDOR` is the oldest former identifier's
-  second part. Shell `setup` without `ENODIX_DATA_DIR`:
+  second part. What a three-part name changes: nothing found. Tauri gives
+  GTK no application id (`app.enableGTKAppId` is off), the `.desktop`
+  file and the packages are named after `productName`, winget has its own
+  id (`ssosa-dev-net.enodix`), the capabilities and the generated schemas
+  name no identifier, the updater plugin reads none; the Windows agent
+  pipe is a digest of the data folder's path, the Linux socket
+  `<folder>/agent.sock` 7 bytes longer (`~/.local/share/dev.enodix.enodix/agent.sock`,
+  well under the 108 of `sun_path` unless `XDG_DATA_HOME` is very long).
+
+  Shell `setup` without `ENODIX_DATA_DIR`:
   `data_folders::take_over(Takeover { formers: Vec<Former { folders,
   keychain }>, current, keychain, product, version, watch })` first (the
   former folders are the current ones' siblings, `beside`), then `settle`
   on the folders of the name in use; `TakenOver { in_use:
   NameInUse::Current | Former(index), moved, notices }` (its notices go
-  first in `DataMove`'s, `what` = `FOLDERS` or `KEYCHAIN`); the keychain
-  prefix follows `in_use`, logs are `<former local>\logs` when a former
-  name is used. Keychains only when `ENODIX_CREDENTIAL_STORE` is unset and
-  `KeychainStore::is_supported()`. The move: lock = `.data-moving.lock` of
-  the **current** local folder (made first, blocking, held over every
-  former name); marker `MARKER` (`.identifier-moving`, synced) in the
-  current local folder, its text the former local folder being moved. A
-  marker naming a former folder: that move goes on first (checks
-  skipped), then the others in order. A marker naming none: nothing
-  moves, `NotMoved`, the name `name_in_use` gives is used. Then each
-  former name, oldest first (one equal to the current is skipped): it
-  holds no data (`holds_data` ignores the two locks, the marker and
-  `EBWebView`; a note is a file, not data) and no keychain entries →
-  nothing; the current name holds data or entries → `BothHold`, nothing
-  touched, current used (so once one former name has moved, a later one
-  holding data is only reported); an older copy running (`alone`: the
-  former local folder's moving and running locks, each `try_lock` for
-  1 s, then held through the move so an older copy starting meanwhile
-  waits) → `OtherCopyRunning`, that former name used and `TakenOver`
-  holds the current moving lock until it is dropped (after `settle`).
-  Then: marker; `KeychainStore::copy_entries_from` (each former entry,
-  exact-case prefix, written under the new name with the user name
-  decoded from its JSON, read back; same secret already = `already`,
-  another secret = `kept`, not the app's JSON = `unreadable`; former
-  untouched); each entry of each former folder renamed into the current
-  one (current made first with the former's permissions, the owner's rwx
-  always kept; locks and a marker skipped; a current `EBWebView` from a
-  former-name start removed first, any other name in the way = failure).
-  Failure before the commit → `undo`: every entry of the current folders
-  (but locks, marker) renamed back, `remove_copies_of` (only current
-  entries equal to the former's), marker removed, `NotMoved`, that former
-  name used; if the undo fails too the marker stays and the current name
-  is used (the next start goes on forward). **Commit** = all former
-  entries moved (`Committed`); then the Python choice pointed at the moved
-  interpreter (prefix of the former folder replaced),
-  `remove_copied_from` (former entries whose copy reads the same), each
-  former folder: lock files and a marker deleted, `remove_dir`, a note
-  `stub_text(product, version, current)` written as `<folder>.note`,
-  synced, renamed to the folder's name (`LeftNote`); the notes of the
-  other former names are rewritten to say the same; marker removed only
-  when all of that worked, else `LeftBehind` and the next start retries.
-  An older version then fails its `create_dir_all` on the note: it cannot
-  start a fresh empty folder (what it shows then is up to that version:
-  not observed). `name_in_use(formers, current)` (looking only):
-  `Former(index)` of the oldest former name holding data while the
-  current holds none and no marker names a former folder: `enodix-cli`'s
-  `data_folder()` and keychain prefix follow it (Windows:
+  first in `DataMove`'s, `what` = `FOLDERS` or `KEYCHAIN`, shown on the
+  "Where your data is" card); the keychain prefix follows `in_use`, logs
+  are `<former local>\logs` when a former name is used. Keychains only
+  when `ENODIX_CREDENTIAL_STORE` is unset and
+  `KeychainStore::is_supported()`. The whole start holds
+  `.data-moving.lock` of the **current** local folder (made first,
+  blocking).
+
+  The move of one former name is a state machine; the state is the
+  marker, `MARKER` (`.identifier-moving` in the current local folder:
+  `<phase>\n<former local folder>`, written to `<marker>.new`, synced,
+  renamed over it). A start that finds a marker takes up that former
+  name first, from that state; then every other former name, oldest
+  first, from idle. Each transition has a test in `tests/data_folders.rs`
+  (helper kills: `Names::cut_at` or `helper`):
+
+  | From | To | When | Test |
+  | --- | --- | --- | --- |
+  | idle | idle | the former holds no data (`holds_data`: anything but the two locks, the marker, `agent.sock`, `EBWebView`; a note is a file) and no logins; or it is the current name | `nothing_under_the_former_name_changes_nothing`, `the_current_name_among_the_former_ones_is_left_as_it_is` |
+  | idle | idle, both hold | the current **folders** hold data (logins alone under the current name do not count): nothing touched, current used, `BothHold` (never says to delete) | `both_names_holding_data_are_left_alone`, `the_released_name_wins_over_the_unreleased_one` |
+  | idle | idle, former used | a former folder is a link (`symlink_metadata().is_symlink()`: a junction or a symlink): `NotMoved`, says how to move it by hand | `a_former_folder_that_is_a_link_stays_in_use` |
+  | idle | idle, former used | an older copy runs (`alone`: its local folder's moving and running locks, each `try_lock` for 1 s; on Unix its agent answering on `<settings>/agent.sock`): `OtherCopyRunning` | `an_older_copy_running_keeps_the_data_where_it_is`, `an_older_copy_s_agent_answering_keeps_the_data_where_it_is` (Unix) |
+  | idle | idle, former used | the former logins cannot be read: `NotMoved` | none (needs a keychain that fails) |
+  | idle | moving | `moving` marker (`Started`) | `a_rename_cut_short_anywhere_is_finished_at_the_next_start` (`started`) |
+  | moving | committed | logins copied, each read back (`CopiedEntries`), each entry renamed (`Moved`), `committed` marker (`Committed`) | the same (`moved settings known_hosts`, `moved local configs`), `saved_logins_cut_short_anywhere_are_moved_at_the_next_start` (`copied entries`) |
+  | moving | idle, former used | a step failed and `put_back` put everything back: `remove_copies_of`, every moved entry renamed back; marker removed, `NotMoved` | `a_file_that_cannot_move_undoes_the_move`, `another_drive_loses_nothing_and_says_what_to_do` (with `ENODIX_TEST_OTHER_VOLUME`) |
+  | moving | stuck, former used | `put_back` could not put everything back (a name in both, kept in both; a file held): `stuck` marker, `NotMoved` | `a_name_in_both_folders_is_never_written_over`, `a_resumed_move_that_meets_the_vault_twice_loses_neither` |
+  | stuck | as moving | the next start tries again: forward, then put back | `a_name_in_both_folders_is_never_written_over` (third start) |
+  | committed | idle | forward only: what an older copy left under the former name moved where its name is free, logins copied again and `remove_copied_from` (`RemovedEntries`), the Python choice pointed, each emptied former folder replaced by its note (`LeftNote`), marker removed | the kill tests (`committed`, `left note`, `removed entries`) |
+  | committed | committed | a step of that failed, or a name in both (kept in both): `LeftBehind`, current used | `after_the_commit_a_start_only_goes_forward`, `a_note_that_cannot_be_left_keeps_the_data_and_the_logins_together` (Windows) |
+  | unknown | unknown | a marker this version did not write: nothing moves, `NotMoved`, `name_in_use`'s name used | `a_marker_naming_no_former_folder_moves_nothing` |
+
+  Rules every step keeps: no rename replaces anything (`rename_new`:
+  `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`; `renameat2` with
+  `RENAME_NOREPLACE`, looked at first and then `rename` where the file
+  system lacks it; elsewhere looked at first); the only file replaced is
+  the marker. After `committed` nothing is put back and the former name is
+  never used again. From `alone` until the notes are in place the former
+  local folder's two locks are held, opened with delete sharing on Windows
+  so that `leave_note` can delete them while held (it deletes the locks,
+  a marker and `agent.sock`, `remove_dir`, writes `<folder>.note`, syncs,
+  renames it into place). `move_entries` makes the current folder with the
+  former's permissions, the owner's rwx always kept (`owners_too`); skips
+  the locks, a marker and `agent.sock`; removes a current `EBWebView` made
+  by a former-name start (moving) or keeps it (committed); a former folder
+  that is a link is an error, never skipped. A cross-drive rename (Windows
+  `ERROR_NOT_SAME_DEVICE`, Unix `EXDEV`) says to move the folder by hand.
+  `name_in_use(formers, current)` (looking only) agrees:
+  `committed`/`moving` → current, `stuck` → that former, else current if
+  its folders hold data, else the oldest former holding data;
+  `enodix-cli`'s `data_folder()` and keychain prefix follow it (Windows:
   `APPDATA`/`LOCALAPPDATA`, elsewhere `XDG_DATA_HOME` or
   `~/.local/share`). `clear-keychain` counts and removes under every
   prefix; with `ENODIX_KEYCHAIN_PREFIX` the former ones are
@@ -510,26 +526,20 @@ pty` could not be opened; `tests/serial_pty.rs`, Unix: bytes both ways,
   `$LOCALAPPDATA`. Tauri's NSIS template uses `BUNDLEID` only for those
   two data folders and a deep-link protocol (read in the CLI's binary),
   so the upgrade itself (registry keys under the publisher and product)
-  is not affected. Tests: `tests/data_folders.rs` (`Names`, helper role
-  `take over`; the current name there is a test's own, `enodix-current`):
+  is not affected.
+
+  Other tests: `tests/data_folders.rs`
   `the_data_under_the_former_name_moves_to_the_current_one`,
   `an_older_copy_started_afterwards_cannot_begin_an_empty_folder`,
-  `nothing_under_the_former_name_changes_nothing`,
   `one_folder_per_name_moves_with_its_permissions` (0700 and 0600 on
-  Unix), `a_rename_cut_short_anywhere_is_finished_at_the_next_start` (a
-  helper killed at five steps), `an_older_copy_running_keeps_the_data_where_it_is`,
-  `a_file_that_cannot_move_undoes_the_move` (a file held without sharing
-  on Windows, a read-only folder on Unix), `both_names_holding_data_are_left_alone`,
-  `the_name_in_use_follows_the_move`,
-  `the_data_under_a_later_former_name_moves_and_every_note_follows`,
-  `a_move_cut_short_goes_on_from_the_former_name_it_was_moving` (data put
-  back under the oldest name meanwhile is reported, not mixed in),
-  `a_marker_naming_no_former_folder_moves_nothing`,
-  `the_current_name_among_the_former_ones_is_left_as_it_is`,
-  `saved_logins_cut_short_anywhere_are_moved_at_the_next_start` (Windows,
-  test prefixes `enodix-test-<hex>` and `<that>.app`); `tests/keychain.rs`:
-  copy, read back, remove, kept, undo, `take_over` with logins and with
-  logins alone; `crates/cli/tests/credentials.rs`:
+  Unix), `the_vault_is_private_at_every_step` (Unix),
+  `a_read_only_vault_moves_and_stays_read_only` (Windows),
+  `a_link_inside_a_former_folder_moves_as_a_link`,
+  `two_starts_at_once_move_once`, `the_name_in_use_follows_the_move`,
+  `the_data_under_a_later_former_name_moves_and_the_notes_lead_on`,
+  `a_move_cut_short_goes_on_from_the_former_name_it_was_moving`;
+  `tests/keychain.rs`: copy, read back, remove, kept, undo, `take_over`
+  with logins and with logins alone; `crates/cli/tests/credentials.rs`:
   `clear_keychain_removes_the_saved_logins_under_every_name`,
   `the_data_is_found_under_a_former_name_until_it_moves` (each former
   name; system folders played by `APPDATA`, `LOCALAPPDATA`,
@@ -538,15 +548,27 @@ pty` could not be opened; `tests/serial_pty.rs`, Unix: bytes both ways,
   `.secret` prefix), `the_docs_name_the_identifier`.
   `sandbox-installer.ps1` 1b seeds the older release's data under the
   oldest former name and checks it under the new one, the notes in
-  place, and the leftovers of every name after the uninstall. Not
-  verified: the move on a real user's folders, what an older version
-  shows when it meets the note, the WebView2 folder held by a lingering
-  `msedgewebview2.exe` (would fail the rename: undone, retried), a former
-  folder on Linux used by an older copy at the moment of the move (no lock
-  there before this version); a `dev.enodix` folder holding a marker of an
-  interrupted move from `dev.enodix.app` (that move's remainder is moved
-  from `dev.enodix.app` first, then `dev.enodix` is reported as
-  `BothHold`: a developer's machine only).
+  place, and the leftovers of every name after the uninstall.
+
+  Not verified: the move on a real user's folders; the read-back in
+  `KeychainStore::copy_entries_from` (no test fails without it: only a
+  Credential Manager that drops a write would, and nothing short of a
+  fake of the keychain makes one); what an older version shows when it
+  meets the note; the WebView2 folder held by a lingering
+  `msedgewebview2.exe` (fails the rename: put back, retried); on Linux an
+  older copy with its agent off (it would then not be seen: the move may
+  rename files from under it, and its later writes go to a folder that is
+  a note, failing; a file it writes back before the commit is a name in
+  both, kept); a former folder held open at the commit (the note waits
+  for the next start, and an older version started before then finds an
+  emptied folder; what it writes there is kept beside the moved data and
+  reported, never used); the move of a running older copy's agent
+  socket is no longer possible on Linux (the socket answering stops the
+  move; a stale one is deleted with the folder, never moved); a
+  `dev.enodix` folder holding a marker of an interrupted move from
+  `dev.enodix.app` (that move's remainder is moved from `dev.enodix.app`
+  first, then `dev.enodix` is reported as `BothHold`: a developer's
+  machine only).
 
 ## The release gate (#76)
 

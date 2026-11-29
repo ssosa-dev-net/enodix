@@ -20,8 +20,12 @@ in the project's tracker.
 - Moving to the new identifier never leaves a saved login, the vault or a
   trusted host key in two places or in none: logins are copied and read
   back before the old entries go, files are renamed rather than copied,
-  and a move cut short or failed is finished or undone at the next start
-  [185].
+  and a move cut short or failed is finished or put back at the next
+  start. No step writes over a file: a name found under both names is
+  kept in both and reported. Once everything has moved, a start only goes
+  forward, so the logins and the data never end up under different names.
+  A data folder that is a link to another drive is not moved but used
+  where it is [185].
 
 ### Changed
 

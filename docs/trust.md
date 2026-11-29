@@ -109,16 +109,36 @@ name only test builds of that change used):
    An older version started afterwards cannot make its folder there, so
    it does not begin again with no logins and no trusted host keys.
 
-A marker file in the new local folder says a move is under way: a start
-that is cut short (a crash, a power cut) is finished by the next one. A
-move that fails before step 3 (a file held open by another program) is
-undone, the app uses the old name for that start and says so, and the next
-start tries again. While an older version runs, nothing moves. A login
-under the old name that the app cannot read as its own, or whose new name
-already holds something else, is left where it is and named in a notice.
-On Linux the folder's permissions (0700) and the vault's (0600) are kept:
-a rename does not change them. `enodix-cli` never moves anything: until
-the app has moved the data, it reads it under the old name.
+A marker file in the new local folder says how far a move has got: a
+start that is cut short (a crash, a power cut) is taken up by the next one
+from there. A move that fails before step 3 (a file held open by another
+program) is put back, the app uses the old name for that start and says
+so, and the next start tries again. Once every file has moved, a start only
+goes forward: it never puts anything back and never goes back to the old
+name, so the saved logins and the data stay together.
+
+Nothing is ever written over. Every rename fails rather than replace a
+file or folder that is there; a name found under both names (an older
+version run on the old folders during the move) is kept in both, the app
+says so, and which one to keep is yours. If both names hold data before a
+move starts, the oldest released name's data is moved and the other is
+left as it is and reported, never merged.
+
+A data folder that is itself a link (a junction or a symbolic link: data
+kept on another drive) is not moved: the app goes on using it where it
+is, and says how to move it by hand. A link inside a data folder is moved
+as a link; what it points to is never touched.
+
+While an older version runs, nothing moves: on Windows it holds a lock in
+its folder, on Linux its credential agent answers on the socket in its
+folder. The old folders' locks are held until the notes are in place, so
+an older version started during the move waits, then meets the note. A
+login under the old name that the app cannot read as its own, or whose new
+name already holds something else, is left where it is and named in a
+notice. On Linux the folder's permissions (0700) and the vault's (0600)
+are kept: a rename does not change them. `enodix-cli` never moves
+anything: until the app has moved the data, it reads it under the old
+name.
 
 ### The vault (if you turn it on)
 

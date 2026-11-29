@@ -216,8 +216,9 @@ impl Folders {
     }
 }
 
-/// Every file under `root` (relative `/` path → bytes), the lock files left
-/// out (they are no data).
+/// Every file under `root` (relative `/` path → bytes), the lock files and
+/// anything that is neither a file nor a folder (a socket) left out (they
+/// are no data).
 fn tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
     fn walk(dir: &Path, prefix: &str, out: &mut BTreeMap<String, Vec<u8>>) {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -226,10 +227,11 @@ fn tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
         for entry in entries {
             let entry = entry.unwrap();
             let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
-            if entry.file_type().unwrap().is_dir() {
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
                 out.insert(format!("{name}/"), Vec::new());
                 walk(&entry.path(), &format!("{name}/"), out);
-            } else if name != MOVING_LOCK && name != RUNNING_LOCK {
+            } else if kind.is_file() && name != MOVING_LOCK && name != RUNNING_LOCK {
                 out.insert(name, fs::read(entry.path()).unwrap());
             }
         }
@@ -1399,9 +1401,9 @@ impl Names {
 }
 
 /// The data under a later former name moves to the current one as from the
-/// first, and the notes under the older name say where it is now.
+/// first; the notes under the older name lead to the next one's.
 #[test]
-fn the_data_under_a_later_former_name_moves_and_every_note_follows() {
+fn the_data_under_a_later_former_name_moves_and_the_notes_lead_on() {
     let names = Names::chained().with_former_data();
     let expected = expected_after(&names);
     assert_eq!(
@@ -1413,11 +1415,14 @@ fn the_data_under_a_later_former_name_moves_and_every_note_follows() {
     assert!(taken.moved);
     assert!(taken.notices.is_empty(), "{:?}", taken.notices);
     names.check_moved(&expected);
+    // The older name's notes are left as they are (nothing is written
+    // over): they name the next former folder, whose note names the
+    // current one.
     let first = &names.before[0];
     for folder in [&first.settings, &first.local] {
         assert_eq!(
             fs::read_to_string(folder).unwrap(),
-            stub_text(PRODUCT, VERSION, &names.current),
+            stub_text(PRODUCT, "0.9.0-first-rename", &names.former),
             "{}",
             folder.display()
         );
@@ -1505,6 +1510,526 @@ fn the_current_name_among_the_former_ones_is_left_as_it_is() {
     assert_eq!(again.in_use, NameInUse::Current);
     assert!(again.notices.is_empty(), "{:?}", again.notices);
     assert!(names.current.settings.is_dir() && names.current.local.is_dir());
+}
+
+// The move as a state machine (`former_name.rs` and the area note list its
+// states and transitions): one test per transition not covered above, the
+// interruption points being those of the helper tests. And the review's
+// attacks (#194): a linked former folder, a name in both folders, a start
+// after the commit that may only go forward.
+
+impl Names {
+    /// The helper takes over these names and is killed at the step `stop`.
+    fn cut_at(&self, stop: &str) {
+        let mut child = self.helper(stop, None);
+        let stopped = line_from(&mut child, STOPPED, Duration::from_secs(60));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(stopped.is_some(), "the helper never reached {stop:?}");
+    }
+}
+
+fn kinds(taken: &TakenOver) -> Vec<(&'static str, NoticeKind)> {
+    taken.notices.iter().map(|n| (n.what, n.kind)).collect()
+}
+
+/// A folder made a link to `target` (a junction on Windows, a symbolic
+/// link elsewhere).
+fn link_folder(link: &Path, target: &Path) {
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+/// Idle, both hold: the released name's data wins. When `dev.enodix.app`
+/// and the unreleased `dev.enodix` both hold data, the first moves, and the
+/// second is left as it is and reported, never merged.
+#[test]
+fn the_released_name_wins_over_the_unreleased_one() {
+    let mut names = Names::new().with_former_data();
+    let roaming = names.former.settings.parent().unwrap().to_path_buf();
+    let local = names.former.local.parent().unwrap().to_path_buf();
+    let unreleased = NameFolders::named(&roaming, &local, FORMER_IDENTIFIERS[1]);
+    fs::create_dir_all(&unreleased.settings).unwrap();
+    fs::write(
+        unreleased.settings.join("preferences.yaml"),
+        "theme: light\n",
+    )
+    .unwrap();
+    let left = [tree(&unreleased.settings), tree(&unreleased.local)];
+    let expected = expected_after(&names);
+    // The released name stays `former`, given first; the unreleased one
+    // after it.
+    let taken = take_over(Takeover {
+        formers: vec![
+            Former {
+                folders: names.former.clone(),
+                keychain: None,
+            },
+            Former {
+                folders: unreleased.clone(),
+                keychain: None,
+            },
+        ],
+        current: names.current.clone(),
+        keychain: None,
+        product: PRODUCT,
+        version: VERSION,
+        watch: &mut |_| {},
+    });
+    assert_eq!(taken.in_use, NameInUse::Current);
+    assert_eq!(kinds(&taken), [(FOLDERS, NoticeKind::BothHold)]);
+    let message = &taken.notices[0].message;
+    assert!(
+        message.contains(&unreleased.settings.display().to_string())
+            && !message.contains("remove it"),
+        "{message}"
+    );
+    drop(taken);
+    names.check_moved(&expected);
+    assert_eq!([tree(&unreleased.settings), tree(&unreleased.local)], left);
+    names.before.clear();
+}
+
+/// Idle, former used: a former folder that is a link (data kept on another
+/// drive) is not moved, whatever it holds: the start uses it where it is,
+/// says why and what to do, and deletes nothing; every start the same.
+#[test]
+fn a_former_folder_that_is_a_link_stays_in_use() {
+    let names = Names::new();
+    let elsewhere = names.current.settings.parent().unwrap().join("D-drive");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(
+        elsewhere.join("known_hosts"),
+        "192.0.2.1 ssh-ed25519 AAAA\n",
+    )
+    .unwrap();
+    fs::write(elsewhere.join("credentials.vault"), "sealed\n").unwrap();
+    link_folder(&names.former.settings, &elsewhere);
+    assert_eq!(
+        name_in_use(&names.formers(), &names.current),
+        NameInUse::Former(0)
+    );
+    for start in 0..2 {
+        let taken = names.take_over();
+        assert_eq!(taken.in_use, NameInUse::Former(0), "start {start}");
+        assert!(!taken.moved);
+        assert_eq!(
+            kinds(&taken),
+            [(FOLDERS, NoticeKind::NotMoved)],
+            "start {start}"
+        );
+        assert!(taken.notices[0].message.contains("link"));
+        drop(taken);
+        assert_eq!(
+            fs::read_to_string(names.former.settings.join("known_hosts")).unwrap(),
+            "192.0.2.1 ssh-ed25519 AAAA\n"
+        );
+        assert!(names.former.settings.join("credentials.vault").exists());
+        assert!(!names.current.settings.exists());
+        assert!(!names.current.local.join(MARKER).exists());
+    }
+}
+
+/// A link inside a former folder is data like any entry: renamed as a link,
+/// never followed, its target untouched.
+#[test]
+fn a_link_inside_a_former_folder_moves_as_a_link() {
+    let names = Names::new();
+    let outside = names.current.settings.parent().unwrap().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.txt"), "not ours\n").unwrap();
+    fs::create_dir_all(&names.former.settings).unwrap();
+    fs::write(names.former.settings.join("known_hosts"), "k\n").unwrap();
+    link_folder(&names.former.settings.join("linked"), &outside);
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current, "{:?}", taken.notices);
+    drop(taken);
+    let moved = names.current.settings.join("linked");
+    assert!(fs::symlink_metadata(&moved)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        fs::read_to_string(outside.join("secret.txt")).unwrap(),
+        "not ours\n"
+    );
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+}
+
+/// Moving → stuck → moving: a move cut short whose former folder meanwhile
+/// got a file of a name already moved (an older copy on Linux, which takes
+/// no lock) stops, puts back what it can and keeps both of the two: nothing
+/// is written over. The start uses the former name, as does `enodix-cli`;
+/// once one of the two is gone, the next start finishes the move.
+#[test]
+fn a_name_in_both_folders_is_never_written_over() {
+    let names = Names::new().with_former_data();
+    names.cut_at("moved settings known_hosts");
+    let moved = names.current.settings.join("known_hosts");
+    let original = fs::read(&moved).unwrap();
+    let newer = names.former.settings.join("known_hosts");
+    fs::write(&newer, "192.0.2.9 ssh-ed25519 BBBB\n").unwrap();
+
+    for start in 0..2 {
+        let taken = names.take_over();
+        assert_eq!(taken.in_use, NameInUse::Former(0), "start {start}");
+        assert_eq!(
+            kinds(&taken),
+            [(FOLDERS, NoticeKind::NotMoved)],
+            "start {start}"
+        );
+        let message = &taken.notices[0].message;
+        assert!(
+            message.contains("nothing was deleted or written over"),
+            "{message}"
+        );
+        drop(taken);
+        assert_eq!(fs::read(&moved).unwrap(), original, "start {start}");
+        assert_eq!(
+            fs::read_to_string(&newer).unwrap(),
+            "192.0.2.9 ssh-ed25519 BBBB\n",
+            "start {start}"
+        );
+        assert_eq!(
+            name_in_use(&names.formers(), &names.current),
+            NameInUse::Former(0)
+        );
+        // Everything else is back under the former name.
+        assert!(names.former.settings.join("credentials.vault").exists());
+        assert!(names.former.local.join("logs").exists());
+    }
+
+    // The user keeps the moved copy: the next start moves everything.
+    fs::remove_file(&newer).unwrap();
+    let expected = {
+        fs::rename(&moved, &newer).unwrap();
+        let expected = expected_after(&names);
+        fs::rename(&newer, &moved).unwrap();
+        expected
+    };
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current, "{:?}", taken.notices);
+    assert!(taken.notices.is_empty(), "{:?}", taken.notices);
+    drop(taken);
+    names.check_moved(&expected);
+}
+
+/// Committed → committed → idle: after the commit a start only goes
+/// forward. An older version run on the former folders after the commit
+/// (here: its preferences written there) is not put back nor used: both
+/// files are kept and reported, the current name used with every file;
+/// once the other is gone, the next start leaves the notes.
+#[test]
+fn after_the_commit_a_start_only_goes_forward() {
+    let names = Names::new().with_former_data();
+    let expected = expected_after(&names);
+    names.cut_at("committed");
+    fs::create_dir_all(&names.former.settings).unwrap();
+    let older = names.former.settings.join("preferences.yaml");
+    fs::write(&older, "theme: light\n").unwrap();
+
+    for start in 0..2 {
+        let taken = names.take_over();
+        assert_eq!(taken.in_use, NameInUse::Current, "start {start}");
+        assert_eq!(
+            kinds(&taken),
+            [(FOLDERS, NoticeKind::LeftBehind)],
+            "start {start}"
+        );
+        let message = &taken.notices[0].message;
+        assert!(message.contains("Both are kept"), "{message}");
+        drop(taken);
+        let [_, _, settings, _] = names.trees();
+        assert_eq!(settings, expected[0], "start {start}");
+        assert_eq!(fs::read_to_string(&older).unwrap(), "theme: light\n");
+    }
+
+    fs::remove_file(&older).unwrap();
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current);
+    assert!(taken.notices.is_empty(), "{:?}", taken.notices);
+    drop(taken);
+    names.check_moved(&expected);
+}
+
+/// Windows: the former folder held open at the commit (a shell or a window
+/// in it), so the note cannot replace it; an older version then started
+/// writes its defaults into the emptied folder; the new version starts
+/// twice more. At every start the name in use holds both the data and the
+/// saved logins (the review's third attack).
+#[cfg(windows)]
+#[test]
+fn a_note_that_cannot_be_left_keeps_the_data_and_the_logins_together() {
+    use enodix_core::credentials::{CredentialProfile, CredentialStore, ProfileAuth};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    struct Prefixes(KeychainStore, KeychainStore);
+    impl Drop for Prefixes {
+        fn drop(&mut self) {
+            let _ = self.0.remove_all();
+            let _ = self.1.remove_all();
+        }
+    }
+    let suffix: u64 = rand::random();
+    let current_prefix = format!("enodix-test-{suffix:016x}");
+    let stores = Prefixes(
+        KeychainStore::new(format!("{current_prefix}.app")),
+        KeychainStore::new(current_prefix),
+    );
+    let profile = CredentialProfile {
+        name: "core".into(),
+        username: "noc".into(),
+        auth: ProfileAuth::Password {
+            password: "pw".into(),
+        },
+        enable_secret: None,
+    };
+    stores.0.put("ws", &profile).unwrap();
+    let names = Names::new();
+    fs::create_dir_all(&names.former.settings).unwrap();
+    fs::write(names.former.settings.join("known_hosts"), "real\n").unwrap();
+    fs::write(
+        names.former.settings.join("preferences.yaml"),
+        "theme: dark\n",
+    )
+    .unwrap();
+    let pair = || Some((stores.0.clone(), stores.1.clone()));
+
+    // Held without delete sharing, as a shell's current folder is.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1 | 0x2)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&names.former.settings)
+        .unwrap();
+    let taken = names.take_over_with(pair(), &mut |_| {});
+    drop(held);
+    assert_eq!(taken.in_use, NameInUse::Current, "{:?}", taken.notices);
+    assert_eq!(kinds(&taken), [(FOLDERS, NoticeKind::LeftBehind)]);
+    drop(taken);
+    let check = |start: &str, in_use: NameInUse| {
+        let (folders, store) = match in_use {
+            NameInUse::Current => (&names.current, &stores.1),
+            NameInUse::Former(_) => (&names.former, &stores.0),
+        };
+        assert_eq!(
+            fs::read_to_string(folders.settings.join("known_hosts"))
+                .ok()
+                .as_deref(),
+            Some("real\n"),
+            "{start}: the host keys"
+        );
+        assert_eq!(
+            store.get("ws", "core").unwrap(),
+            Some(profile.clone()),
+            "{start}: the login"
+        );
+    };
+    check("start 1", NameInUse::Current);
+
+    // The older version finds the emptied folder and writes its defaults.
+    if names.former.settings.is_dir() {
+        fs::write(
+            names.former.settings.join("preferences.yaml"),
+            "theme: light\n",
+        )
+        .unwrap();
+    }
+    for start in ["start 2", "start 3"] {
+        let taken = names.take_over_with(pair(), &mut |_| {});
+        assert_eq!(
+            taken.in_use,
+            NameInUse::Current,
+            "{start}: {:?}",
+            taken.notices
+        );
+        let in_use = taken.in_use;
+        drop(taken);
+        check(start, in_use);
+    }
+}
+
+/// The review's own: a resumed move that meets a name in both folders
+/// loses neither file (here the vault, the one file that must never be
+/// written over).
+#[test]
+fn a_resumed_move_that_meets_the_vault_twice_loses_neither() {
+    let names = Names::new().with_former_data();
+    names.cut_at("moved settings credentials.vault");
+    fs::write(
+        names.former.settings.join("credentials.vault"),
+        "B: newer\n",
+    )
+    .unwrap();
+    let taken = names.take_over();
+    drop(taken);
+    let mut seen = Vec::new();
+    for folder in [&names.former.settings, &names.current.settings] {
+        if let Ok(text) = fs::read_to_string(folder.join("credentials.vault")) {
+            seen.push(text);
+        }
+    }
+    assert!(seen.contains(&"sealed\n".to_owned()), "{seen:?}");
+    assert!(seen.contains(&"B: newer\n".to_owned()), "{seen:?}");
+}
+
+/// The former folders on another drive than the current ones (set
+/// `ENODIX_TEST_OTHER_VOLUME` to a folder on another drive): a rename
+/// cannot move them, so nothing moves, nothing is lost, and the notice
+/// says what to do.
+#[test]
+fn another_drive_loses_nothing_and_says_what_to_do() {
+    let Some(other) = std::env::var_os("ENODIX_TEST_OTHER_VOLUME").map(PathBuf::from) else {
+        eprintln!("SKIPPED: set ENODIX_TEST_OTHER_VOLUME to a folder on another drive");
+        return;
+    };
+    let near = TempDir::new().unwrap();
+    let far = TempDir::new_in(other).unwrap();
+    let names = Names {
+        _temp: None,
+        before: Vec::new(),
+        former: NameFolders::named(
+            &far.path().join("R"),
+            &far.path().join("L"),
+            FORMER_IDENTIFIERS[0],
+        ),
+        current: NameFolders::named(&near.path().join("R"), &near.path().join("L"), CURRENT_NAME),
+    };
+    fs::create_dir_all(&names.former.settings).unwrap();
+    fs::write(names.former.settings.join("known_hosts"), "k\n").unwrap();
+    for _ in 0..2 {
+        let taken = names.take_over();
+        assert_eq!(taken.in_use, NameInUse::Former(0));
+        assert!(
+            taken.notices[0].message.contains("different drives"),
+            "{:?}",
+            taken.notices
+        );
+        drop(taken);
+        assert_eq!(
+            fs::read_to_string(names.former.settings.join("known_hosts")).unwrap(),
+            "k\n"
+        );
+    }
+}
+
+/// Two copies of the new version at once: moved once, nothing lost.
+#[test]
+fn two_starts_at_once_move_once() {
+    for _ in 0..10 {
+        let names = Names::new();
+        fs::create_dir_all(&names.former.settings).unwrap();
+        fs::create_dir_all(names.former.local.join("logs")).unwrap();
+        fs::write(names.former.settings.join("known_hosts"), "k\n").unwrap();
+        fs::write(names.former.local.join("logs").join("s.log"), "l\n").unwrap();
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| names.take_over());
+            let b = scope.spawn(|| names.take_over());
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_eq!(
+            (a.in_use, b.in_use),
+            (NameInUse::Current, NameInUse::Current)
+        );
+        assert!(a.moved ^ b.moved, "{:?} {:?}", a.notices, b.notices);
+        assert!(a.notices.is_empty() && b.notices.is_empty());
+        assert_eq!(
+            fs::read_to_string(names.current.settings.join("known_hosts")).unwrap(),
+            "k\n"
+        );
+        assert_eq!(
+            fs::read_to_string(names.current.local.join("logs").join("s.log")).unwrap(),
+            "l\n"
+        );
+    }
+}
+
+/// Linux: at every step of the move, a folder of the current name that
+/// holds the vault is the user's alone, and the vault stays 0600.
+#[cfg(unix)]
+#[test]
+fn the_vault_is_private_at_every_step() {
+    use std::os::unix::fs::PermissionsExt;
+    let names = Names::in_one();
+    let former = &names.former.settings;
+    fs::create_dir_all(former).unwrap();
+    fs::write(former.join("aaa-first"), "x").unwrap();
+    let vault = former.join("credentials.vault");
+    fs::write(&vault, "sealed").unwrap();
+    fs::set_permissions(&vault, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(former, fs::Permissions::from_mode(0o700)).unwrap();
+    let mode = |path: &Path| fs::symlink_metadata(path).map(|m| m.permissions().mode() & 0o777);
+    let check = names.current.settings.clone();
+    let taken = names.take_over_with(None, &mut |step| {
+        if let Ok(vault) = mode(&check.join("credentials.vault")) {
+            assert_eq!(mode(&check).ok(), Some(0o700), "{step:?}");
+            assert_eq!(vault, 0o600, "{step:?}");
+        }
+    });
+    assert_eq!(taken.in_use, NameInUse::Current);
+    assert_eq!(mode(&names.current.settings).unwrap(), 0o700);
+}
+
+/// Linux: an older copy running on the former folder takes no lock there,
+/// but its credential agent answers on its socket: nothing moves while it
+/// does. Once it has ended (the socket left behind, answering no one), the
+/// move goes on, and the stale socket goes with the former folder.
+#[cfg(unix)]
+#[test]
+fn an_older_copy_s_agent_answering_keeps_the_data_where_it_is() {
+    use enodix_core::credentials::AGENT_SOCKET;
+    use std::os::unix::net::UnixListener;
+    let names = Names::in_one().with_former_data();
+    let expected = expected_after(&names);
+    let socket = names.former.settings.join(AGENT_SOCKET);
+    let listener = UnixListener::bind(&socket).unwrap();
+    let untouched = names.trees();
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Former(0));
+    assert_eq!(kinds(&taken), [(FOLDERS, NoticeKind::OtherCopyRunning)]);
+    drop(taken);
+    assert_eq!(names.trees()[..2], untouched[..2]);
+
+    drop(listener);
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current, "{:?}", taken.notices);
+    drop(taken);
+    assert!(!names.current.settings.join(AGENT_SOCKET).exists());
+    names.check_moved(&expected);
+}
+
+/// Windows: a read-only file (the vault) moves and stays read-only.
+#[cfg(windows)]
+#[test]
+fn a_read_only_vault_moves_and_stays_read_only() {
+    let names = Names::new();
+    fs::create_dir_all(&names.former.settings).unwrap();
+    let vault = names.former.settings.join("credentials.vault");
+    fs::write(&vault, "sealed\n").unwrap();
+    let mut permissions = fs::metadata(&vault).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&vault, permissions).unwrap();
+    let taken = names.take_over();
+    assert_eq!(taken.in_use, NameInUse::Current, "{:?}", taken.notices);
+    drop(taken);
+    let moved = names.current.settings.join("credentials.vault");
+    assert!(fs::metadata(&moved).unwrap().permissions().readonly());
+    let mut permissions = fs::metadata(&moved).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    fs::set_permissions(&moved, permissions).unwrap();
 }
 
 /// The saved logins move with the folders, and a move cut short at any
