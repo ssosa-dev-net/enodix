@@ -279,6 +279,9 @@
   let backup = $state<LoginBackupOutcome | null>(null);
   /** Whether the failed backup's notice was dismissed. */
   let backupNoticeDismissed = $state(false);
+  /** Why the user's "always" could not be kept on this computer (#89);
+   * null: it was, or no answer was given. */
+  let backupNotKept = $state<string | null>(null);
   /** A paste waiting for the user to confirm it; see `pasteText`. */
   let pasteQuestion = $state<{
     text: string;
@@ -521,6 +524,8 @@
         return "The workspace asks to back up this host at login: nothing is sent until you answer";
       case "declined":
         return "Not backed up at this login: you said not now";
+      case "notKept":
+        return `Backing up on login this once: ${outcome.reason}`;
       case "started":
         return "Backing up on login, on a second channel you do not see";
       case "saved":
@@ -636,6 +641,7 @@
     logFailure = null;
     backup = null;
     backupNoticeDismissed = false;
+    backupNotKept = null;
     markReconnect();
     const requested = currentSize();
     reconnecting.reconnect(requested).then(
@@ -1430,6 +1436,11 @@
         onAlgorithms: (agreed) => (algorithms = agreed),
         onLogFailure: (reason) => (logFailure = reason),
         onBackup: (outcome) => {
+          // Said in a bar of its own; the marker waits for the start.
+          if (outcome.kind === "notKept") {
+            backupNotKept = outcome.reason;
+            return;
+          }
           backup = outcome;
           // Every window refreshes its config views on the shell's
           // config-saved (#78), this one included.
@@ -1859,6 +1870,22 @@
           xterm?.focus();
         }}
       />
+    {/if}
+    {#if backupNotKept}
+      <div class="backup-failed" role="status" data-login-backup-not-kept>
+        <span class="reason"
+          >The backup on login runs this once, but {backupNotKept}.</span
+        >
+        <button
+          data-login-backup-not-kept-dismiss
+          onclick={() => {
+            backupNotKept = null;
+            xterm?.focus();
+          }}
+        >
+          Dismiss
+        </button>
+      </div>
     {/if}
     {#if backup?.kind === "failed" && !backupNoticeDismissed}
       <div class="backup-failed" role="status" data-login-backup-failed>

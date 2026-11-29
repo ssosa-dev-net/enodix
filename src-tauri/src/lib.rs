@@ -2728,6 +2728,7 @@ impl Consumer for Channels {
                     outcome,
                     LoginBackupOutcome::Asking { .. }
                         | LoginBackupOutcome::Declined
+                        | LoginBackupOutcome::NotKept { .. }
                         | LoginBackupOutcome::Started
                 ) {
                     let _ = self.app.emit(CONFIG_SAVED_EVENT, ());

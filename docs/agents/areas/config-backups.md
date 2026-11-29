@@ -187,8 +187,14 @@ failed][data-version]` ("Backed up" / "Not backed up", reason in the
   `session_decide_login_backup`, `Configs.1` is the gate) answers;
   `NotAsking` when nothing waits. `NotNow` → `Declined`, nothing sent;
   `Always` → `approve_platform` (only if from the workspace) and
-  `approve_login_backup` (a failed write still runs this once). Every run
-  then reports `Started` before sending anything. The wait checks
+  `approve_login_backup`; when either cannot be kept (the file cannot be
+  read, so is never overwritten, or cannot be written) it reports
+  `NotKept { reason }` (naming `approvals.json`) and still runs this once;
+  the tab shows `[data-login-backup-not-kept]` with Dismiss. Every run
+  then reports `Started` before sending anything. The key's `address`,
+  `port` and `profile` are `#[serde(default)]`: an entry kept by the first
+  commit of #196 (workspace and host only) reads as `""`/0, matches no
+  host and so asks again, and the rest of the file still reads. The wait checks
   `SessionManager::is_connected` every 250 ms: a closed session ends it
   sending nothing; a reconnect's question replaces the old one. No "this
   time only" answer: the secret is typed only for a built-in or approved

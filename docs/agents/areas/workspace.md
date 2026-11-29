@@ -389,8 +389,12 @@ file_folder }`
   (camelCase over IPC; patterns = `prompt`, `privilege_prompt`,
   `ignored_lines`, `regex` syntax; `check()` names each bad one).
   `check()` since #89 also refuses `platform::invisible` characters
-  (format characters, U+2028/U+2029) in the three commands, and control
-  or invisible ones in `file_folder`.
+  (format characters, U+2028/U+2029, the blank-drawn letters and marks
+  U+034F, U+115F/U+1160, U+17B4/U+17B5, U+2800, U+3164, U+FFA0, the
+  musical formatting U+1D173..U+1D17A, and the variation selectors
+  U+180B..U+180F, U+FE00..U+FE0F, U+E0100..U+E01EF) in the three
+  commands, and control or invisible ones in `file_folder`.
+  `src/lib/visible.ts` holds the same set; change both together.
   `PlatformDefinition::digest()` (#89): SHA-256 hex over each set field
   as length-prefixed (key, value) pairs in a fixed order (other names one
   pair each); an unset field adds nothing, so a new optional field leaves

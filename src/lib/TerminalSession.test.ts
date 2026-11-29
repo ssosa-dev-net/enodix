@@ -550,6 +550,46 @@ describe("the backup on login's question (#89)", () => {
     expect(marker()?.textContent?.trim()).toBe("Backing up");
   });
 
+  test("the profile named for the enable secret is written out like the rest", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    tab.events.backup({
+      kind: "asking",
+      question: { ...question, enableSecretOf: "la\u202Eb" },
+    });
+    await settle();
+    expect(bar()?.textContent).toContain("enable secret of la\\u{202E}b");
+    expect(bar()?.textContent).not.toContain("\u202E");
+  });
+
+  test("an answer that cannot be kept is said in a bar, and the backup still starts", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    tab.events.backup({ kind: "asking", question });
+    await settle();
+    document
+      .querySelector<HTMLButtonElement>("[data-login-backup-decision=always]")!
+      .click();
+    await settle();
+    tab.events.backup({
+      kind: "notKept",
+      reason:
+        "your answer could not be kept on this computer (approvals.json: denied), so the next connection asks again",
+    });
+    tab.events.backup({ kind: "started" });
+    await settle();
+    const notKept = () =>
+      document.querySelector("[data-login-backup-not-kept]");
+    expect(notKept()?.textContent).toContain("runs this once");
+    expect(notKept()?.textContent).toContain("approvals.json: denied");
+    expect(marker()?.textContent?.trim()).toBe("Backing up");
+    document
+      .querySelector<HTMLButtonElement>("[data-login-backup-not-kept-dismiss]")!
+      .click();
+    await settle();
+    expect(notKept()).toBe(null);
+  });
+
   test("Not now is sent as such and the header says it was not backed up", async () => {
     const tab = await openTab();
     await tab.connect();

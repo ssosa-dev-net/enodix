@@ -458,6 +458,40 @@ async fn a_file_job_into_the_file_folder_of_an_unapproved_definition_is_refused(
     assert!(typed.unapproved_platforms.is_empty());
 }
 
+/// An `approvals.json` written before a backup on login's key held the
+/// address, port and profile (the first commit of #196) is still read: its
+/// definitions stay approved, its old backup entries approve no host (they
+/// name no address), and a new approval is kept beside them (re-review of
+/// #196).
+#[test]
+fn an_approvals_file_from_before_the_address_was_kept_is_still_read() {
+    let data = TempDir::new().unwrap();
+    let mine = PlatformDefinition {
+        name: "mine".into(),
+        ..eos()
+    };
+    let old = format!(
+        "{{\n  \"platforms\": [{{ \"digest\": \"{}\", \"name\": \"mine\" }}],\n  \"loginBackups\": [{{ \"workspace\": \"lab\", \"host\": \"r1.yaml\" }}]\n}}\n",
+        mine.digest()
+    );
+    fs::write(data.path().join(FILE_NAME), old).unwrap();
+    let approvals = Approvals::in_data_folder(data.path());
+    assert!(approvals.platform_approved(&mine.digest()));
+    let key = LoginBackupKey {
+        workspace: "lab".into(),
+        host: "r1.yaml".into(),
+        address: "192.0.2.1".into(),
+        port: 22,
+        profile: None,
+    };
+    assert!(!approvals.login_backup_approved(&key));
+
+    approvals.approve_login_backup(key.clone()).unwrap();
+    let again = Approvals::in_data_folder(data.path());
+    assert!(again.login_backup_approved(&key));
+    assert!(again.platform_approved(&mine.digest()));
+}
+
 /// The approval of a backup on login covers the host where it was reached
 /// and the profile then: another workspace that writes the same id and
 /// host file, with another address, is asked again (review of #196).
@@ -504,6 +538,33 @@ fn a_backup_on_login_approval_does_not_follow_the_host_to_another_address() {
 /// #196).
 #[test]
 fn invisible_and_bidi_characters_are_refused_in_commands_and_the_file_folder() {
+    // Blank-looking letters and marks, and variation selectors, show as
+    // nothing too (re-review of #196).
+    for c in [
+        '\u{034F}',
+        '\u{115F}',
+        '\u{1160}',
+        '\u{3164}',
+        '\u{FFA0}',
+        '\u{2800}',
+        '\u{FE00}',
+        '\u{FE0F}',
+        '\u{E0100}',
+        '\u{E01EF}',
+        '\u{180B}',
+        '\u{17B4}',
+    ] {
+        assert!(enodix_core::platform::invisible(c), "U+{:04X}", c as u32);
+        let definition = PlatformDefinition {
+            name: "mine".into(),
+            show_config: Some(format!("show run{c}")),
+            ..eos()
+        };
+        assert!(definition.check().is_err(), "U+{:04X}", c as u32);
+    }
+    for c in ['a', 'é', ' ', '\u{00A0}', '#', '\u{4E00}'] {
+        assert!(!enodix_core::platform::invisible(c), "U+{:04X}", c as u32);
+    }
     for (field, text) in [
         ("disable_paging", "terminal length 0\u{202E}"),
         ("privilege_command", "en\u{200B}able"),

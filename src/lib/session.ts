@@ -381,6 +381,8 @@ export interface SessionHandlers {
 export type LoginBackupOutcome =
   | { kind: "asking"; question: LoginBackupQuestion }
   | { kind: "declined" }
+  /** "Always" could not be kept on this computer: it runs this once. */
+  | { kind: "notKept"; reason: string }
   | { kind: "started" }
   | { kind: "saved"; version: string }
   | { kind: "unchanged"; version: string }
