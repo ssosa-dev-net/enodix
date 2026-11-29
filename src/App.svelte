@@ -781,6 +781,10 @@
     );
   });
 
+  /** The offer is for a window with nothing in it: a start, not a run
+   * that has tabs to lose track of. */
+  const noTabsOpen = $derived(panes.every((pane) => pane.tabs.length === 0));
+
   /** Restored tabs still closed. */
   const closedTabs = $derived(
     Object.entries(sessions)
@@ -2321,7 +2325,7 @@
           </div>
         {/each}
         <RestoreBar
-          offer={layoutOffered}
+          offer={noTabsOpen ? layoutOffered : null}
           closed={closedTabs.length}
           reconnectable={reconnectableTabs.length}
           onrestore={() => void restoreKept({ kind: "last" })}
