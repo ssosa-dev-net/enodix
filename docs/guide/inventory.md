@@ -463,6 +463,28 @@ Numbers in these files are decimal.
 
 As with the other imports, you see a preview first, and existing hosts are replaced only if you tick them.
 
+### From PuTTY and KiTTY
+
+**Import from PuTTY or KiTTY…** reads the saved sessions of:
+
+- a **`.reg` export** of PuTTY's `HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions` key (from `regedit`, **Export**);
+- PuTTY's own **registry**, with the **Registry** button (Windows only);
+- the **`~/.putty/sessions`** folder of PuTTY on Linux (newer versions use **`~/.config/putty/sessions`** when it exists), or KiTTY's **`Sessions`** folder (its subfolders become folders; PuTTY has none). A single session file works too.
+
+Each **SSH**, **Telnet** or **Serial** session becomes a host named after it: host name (a `user@host` gives the username too), port, username, terminal type, the Backspace key (**Backspace sends**) and, for a serial session, its line, speed, data bits, parity, stop bits and flow control (XON/XOFF and RTS/CTS; DSR/DTR and one and a half stop bits are listed as left out). `Default Settings` is PuTTY's template, not a session, and is skipped. **Raw** and **Rlogin** sessions are listed as not supported.
+
+- **Legacy crypto** is turned on only when the cipher list puts DES or Arcfour, or the key exchange list puts `dh-group1-sha1`, above PuTTY's `WARN` line. PuTTY's own default lists keep them below it, so an ordinary session leaves it alone, and the preview says why when it is turned on. The host key list is not read for it: PuTTY offers DSA above its `WARN` line by default. A device that PuTTY reaches with DSA, 3DES or SHA-1 needs Legacy crypto turned on by hand; the connection error says so.
+- The **username** of each session proposes a credential profile, as in the other imports. A **private key file** and a **proxy** are listed, not imported: choose the key (PuTTY's `.ppk` is read) when you set up the credential profile, and set up the proxy by hand.
+- **Stored logins are never read.** A value named like a password, PuTTY's proxy password and KiTTY's stored password and `Autocommand` (it can type one) are dropped as the file is read.
+
+Numbers in a `.reg` export or in the registry are written as hexadecimal dwords (`0x16` is port 22); numbers in session files are decimal.
+
+KiTTY's own registry key (when it is not portable) is not read: export its `Sessions` folder instead. A proxy that goes through an SSH host is listed, not made the jump host.
+
+**Not verified against real PuTTY or KiTTY files.** The layout was taken from PuTTY's documentation and source and tested with made-up files of that shape. KiTTY's file format and the serial codes are the least certain. Check the preview with care, and report what a real file does differently.
+
+As with the other imports, you see a preview first, and existing hosts are replaced only if you tick them.
+
 Every import finishes with a report of what was created, replaced, skipped and what failed. A host whose file was changed or removed in another program after the preview is not replaced: it is listed as failed, and your edit stays.
 
 ## Limits

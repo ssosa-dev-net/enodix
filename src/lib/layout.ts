@@ -47,6 +47,7 @@ export type ViewName =
   | "ssh-config-import"
   | "securecrt-import"
   | "mobaxterm-import"
+  | "putty-import"
   | "platforms"
   | "highlights"
   | "enrich"

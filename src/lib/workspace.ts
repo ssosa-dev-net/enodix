@@ -944,7 +944,8 @@ export async function pickSessionPath(
   return typeof picked === "string" ? picked : null;
 }
 
-/** Reads another tool's sessions (`securecrt`); returns how many there are. */
+/** Reads another tool's sessions (`securecrt`, `mobaxterm`, `putty`: an empty
+ * path is PuTTY's registry); returns how many there are. */
 export function readSessions(tool: string, path: string) {
   return invoke<number>("session_import_read", { tool, path });
 }

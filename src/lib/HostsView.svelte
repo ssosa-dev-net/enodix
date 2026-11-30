@@ -130,6 +130,11 @@
       "Import from MobaXterm…",
       () => openSessionImport("mobaxterm", targetFolder()),
     ],
+    [
+      "putty",
+      "Import from PuTTY or KiTTY…",
+      () => openSessionImport("putty", targetFolder()),
+    ],
   ];
 
   /** Applies the saved filter `name`, or clears it when it is applied. */
@@ -451,6 +456,11 @@
         id: "import-mobaxterm",
         label: "Import MobaXterm sessions…",
         action: () => openSessionImport("mobaxterm", item.path),
+      },
+      {
+        id: "import-putty",
+        label: "Import PuTTY or KiTTY sessions…",
+        action: () => openSessionImport("putty", item.path),
       },
       {
         id: "run-snippet",
@@ -851,6 +861,7 @@
         data-open-ssh-config-import={kind === "ssh-config" || undefined}
         data-open-securecrt-import={kind === "securecrt" || undefined}
         data-open-mobaxterm-import={kind === "mobaxterm" || undefined}
+        data-open-putty-import={kind === "putty" || undefined}
         onclick={() => {
           adding = null;
           action();

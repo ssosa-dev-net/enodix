@@ -286,6 +286,42 @@ cancel]`, rows `[data-preview-host][data-outcome]`, `[data-replace]`,
   `tests/fixtures/mobaxterm`; passwords and other sections never read;
   encodings; 20000 sessions). Smoke: `mobaXtermImport`. Not verified: a real
   export (above); the Telnet and Serial layouts are the least certain.
+- PuTTY and KiTTY import (#139, `import/putty.rs`; the planner is the
+  SecureCRT one, `import/sessions.rs`). `Putty::read(path)` (a `.reg` export,
+  one session file or a folder of them; `PuttyError::Io | NotText | NoSessions
+  | TooMany | NoRegistry`), `parse_reg`, `parse_reg_query` (the output of
+  `reg query <Sessions key> /s`) and `read_registry()` (Windows: runs
+  `reg query` and parses its output with `parse_reg_query`; elsewhere
+  `NoRegistry`) give `Session`s. Layout (PuTTY's documentation and
+  `settings.c`, not verified against real files): names are URL-escaped
+  (`%20`); `Default Settings` is skipped; **a dword (`.reg`, `reg query`) is
+  hexadecimal, the text of a session file decimal** (`Raw::number` reads
+  either); a session file is `Key=Value` (PuTTY on Linux: the value as written, nothing unescaped; it may hold backslashes) or
+  `Key\Value\` (KiTTY, values `%XX`-escaped); only subkeys of
+  `...\SimonTatham\PuTTY\Sessions` are read, the rest of an export unseen.
+  Mapped: `Protocol` (ssh default, telnet, serial; others `unsupported`),
+  `HostName` (`user@host`), `PortNumber`, `UserName`, `TerminalType`,
+  `BackspaceIsDelete` (0 `control-h`, else `delete`), `SerialLine`,
+  `SerialSpeed`, `SerialDataBits`, `SerialStopHalfbits` (2 is one bit, 4 two,
+  3 left out), `SerialParity` (0 none to 4 space), `SerialFlowControl` (1
+  software, 2 hardware, 3 DSR/DTR left out), and `Legacy crypto` only when
+  `Cipher` has des or arcfour, or `KEX` dh-group1-sha1, above its
+  `WARN` marker (said); the two `KEX` strings PuTTY 0.58 to 0.67 saved as defaults (dh-group1-sha1 above `WARN`) are its
+  migrated default and say nothing; `HostKey` is not read for it (PuTTY's default puts
+  dsa above `WARN`); a refused serial line makes the session `unsupported`;
+  a username with a colon is not used. `PublicKeyFile` and a `ProxyMethod`
+  are `left_out` notes. **Stored logins** (names containing password,
+  passphrase, passwd, secret, token, `autocommand`) are dropped in
+  `Raw::put`. `overlay` now also applies `backspace`. Shell:
+  `session_import_read { tool: "putty", path }`, an empty path reads the
+  registry. Interface: `SessionImport.svelte` with `tool="putty"` (view
+  `putty-import`, a Registry button `[data-session-import=registry]`), add
+  menu `[data-open-putty-import]`, folder menu `import-putty`,
+  `[data-folder-putty-import]`, palette `putty-import`. Tests:
+  `putty_import.rs` (made-up files in `tests/fixtures/putty`; stored logins
+  never read; base of numbers; UTF-16; 20000 sessions). Smoke: `puttyImport`
+  (a `.reg` file). Not verified: real PuTTY or KiTTY files, and the Windows
+  registry path (`reg query`) beyond its parser.
 - Inventory export (#48, `src/inventory.rs`). `inventory::export(&ws, &Limit)`
   gives an `InventoryExport` with `format` (`FORMAT`, 1), `workspace`
   (root, name, id), `hosts`, `folders` and `problems`. Limits:

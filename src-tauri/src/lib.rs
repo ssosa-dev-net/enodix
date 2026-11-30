@@ -28,6 +28,7 @@ use enodix_core::import::csv::{
 };
 use enodix_core::import::mobaxterm::MobaXterm;
 use enodix_core::import::nornir::{NornirImport, NornirInventory, NornirPreview};
+use enodix_core::import::putty::Putty;
 use enodix_core::import::securecrt::SecureCrt;
 use enodix_core::import::sessions::{Session, SessionImport, SessionPreview};
 use enodix_core::import::ssh_config::{SshConfig, SshConfigImport, SshConfigPreview};
@@ -1764,6 +1765,18 @@ fn session_import_read(
         }
         "mobaxterm" => {
             MobaXterm::read(&path)
+                .map_err(|error| error.to_string())?
+                .sessions
+        }
+        // PuTTY and KiTTY: a `.reg` export, a session file or a folder of
+        // them; no path reads PuTTY's registry (Windows).
+        "putty" if path.as_os_str().is_empty() => {
+            Putty::read_registry()
+                .map_err(|error| error.to_string())?
+                .sessions
+        }
+        "putty" => {
+            Putty::read(&path)
                 .map_err(|error| error.to_string())?
                 .sessions
         }

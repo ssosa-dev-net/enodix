@@ -1,0 +1,6 @@
+HostName=192.0.2.60
+PortNumber=2200
+Protocol=ssh
+UserName=pi
+TerminalType=xterm
+ProxyPassword=MADE-UP-PROXY-PASSWORD
