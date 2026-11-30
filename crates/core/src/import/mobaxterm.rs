@@ -273,10 +273,15 @@ fn map_session(
                 }
                 let key = field(14);
                 if !key.is_empty() && key != "<none>" {
+                    let path = key_path(key);
+                    let drive = if path.contains("_CurrentDrive_") {
+                        " (_CurrentDrive_ is the drive MobaXterm runs from)"
+                    } else {
+                        ""
+                    };
                     left_out.push(format!(
-                        "the private key file {} is not imported: choose it when you set up \
-                         the credential profile",
-                        key_path(key)
+                        "the private key file {path}{drive} is not imported: choose it when you \
+                         set up the credential profile"
                     ));
                 }
             }
@@ -431,14 +436,14 @@ fn link_gateways(sessions: &mut [Session], gateways: &[Option<Gateway>]) {
                 continue;
             }
             [] if all.is_empty() => format!(
-                "the SSH gateway {at} is not a session of the file: add it as a host and set                  this host's Jump host"
-            ),
+ "the SSH gateway {at} is not a session of the file: add it as a host and set this host's Jump host"
+ ),
             [] => format!(
-                "the SSH gateway {at} is a session of the file, but not as {}: set this host's                  Jump host by hand",
-                gateway.user.as_deref().unwrap_or("the same user")
-            ),
+ "the SSH gateway {at} is a session of the file, but not as {}: set this host's Jump host by hand",
+ gateway.user.as_deref().unwrap_or("the same user")
+ ),
             _ => format!(
-                "several sessions of the file are the SSH gateway {at}: set this host's Jump                  host by hand"
+ "several sessions of the file are the SSH gateway {at}: set this host's Jump host by hand"
             ),
         };
         session.left_out.push(cap_reason(&note));

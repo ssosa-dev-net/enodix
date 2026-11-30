@@ -466,3 +466,45 @@ fn escapes_in_names_are_undone_and_a_huge_username_is_not_a_profile() {
     assert_eq!(big.username, None);
     assert!(big.left_out.iter().any(|note| note.contains("username")));
 }
+
+#[test]
+fn the_gateway_messages_read_as_whole_sentences() {
+    let moba = parse(&[
+        ssh_line("a", "gw.example.net", "netops", None),
+        ssh_line("b", "gw.example.net", "admin", None),
+        ssh_line("none", "192.0.2.5", "me", Some(("other.example.net", "x"))),
+        ssh_line(
+            "user",
+            "192.0.2.6",
+            "me",
+            Some(("gw.example.net", "jumpuser")),
+        ),
+        ssh_line(
+            "many",
+            "192.0.2.7",
+            "me",
+            Some(("gw.example.net", "<default>")),
+        ),
+    ]);
+    let note = |name: &str| session(&moba, name).left_out.join(" | ");
+    assert_eq!(
+        note("none"),
+        "the SSH gateway other.example.net:22 is not a session of the file: add it as a host and set this host's Jump host"
+    );
+    assert_eq!(
+        note("user"),
+        "the SSH gateway gw.example.net:22 is a session of the file, but not as jumpuser: set this host's Jump host by hand"
+    );
+    assert_eq!(
+        note("many"),
+        "several sessions of the file are the SSH gateway gw.example.net:22: set this host's Jump host by hand"
+    );
+    let core = session(&export(), "Lab/Routers/core1").left_out.join(" | ");
+    assert!(
+        core.contains("(_CurrentDrive_ is the drive MobaXterm runs from) is not imported: choose it when you set up the credential profile"),
+        "{core}"
+    );
+    for text in [note("none"), note("user"), note("many"), core] {
+        assert!(!text.contains("  "), "{text}");
+    }
+}
