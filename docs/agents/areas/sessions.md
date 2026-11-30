@@ -251,11 +251,11 @@ KeysRefused|Failed)`; `CloseReason::offers_password_login()` is true for
   `SessionManager::new(known_hosts)` / `with_output_options(known_hosts,
 options)` take the store. In `ssh.rs` the russh `Client` handler checks
   the key; an untrusted one reaches the owner as
-  `SessionEvent::HostKey(HostKeyQuestion { host, port, key, stored,
+  `SessionEvent::HostKey(HostKeyQuestion { id, host, port, key, stored,
   certificate })`
   (`stored` empty = first use, else `changed()`), decided with
-  `SessionManager::decide_host_key(id, HostKeyDecision::TrustAndRemember |
-TrustOnce | Cancel)` (or closing). Cancel → `OpenError::HostKeyNotTrusted`
+  `SessionManager::decide_host_key_question(id, question.id,
+  HostKeyDecision::TrustAndRemember | TrustOnce | Cancel)` (or closing). Cancel → `OpenError::HostKeyNotTrusted`
   / `HostKeyChanged`; store failures → `OpenError::KnownHosts`. The
   connect timeout is paused while the user decides and restarts after.
   Host certificates (#26): `KnownHosts::certificate_authorities(host,
@@ -1424,3 +1424,60 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   `open_failure`'s hint matches English error text (portable-pty wraps its
   errors as `anyhow`, so `ErrorKind::NotFound` is not reliable), so on a
   non-English Windows the "is the shell installed" hint may not show.
+
+- Question ids (#98). Each login prompt and host-key question a session
+  asks carries a `QuestionId` (`LoginPrompt::id`, `HostKeyQuestion::id`,
+  serialized as a number), never given twice while the app runs: one
+  counter for the process (`QuestionIds` over the static
+  `LAST_QUESTION`, from 1), so ids differ across both kinds, every hop,
+  every connection and reconnect, every session and every file
+  connection; 0 is never given. A counter per connection (as first
+  written) gave a reconnect's first question the id of the old
+  connection's, so a late click on the old card was taken for the new
+  question (the #248 review). The answer names it:
+  `SessionManager::answer_prompt(id, prompt, answers)` and
+  `decide_host_key_question(id, question, decision)`; on a file
+  connection `Opening::answer_prompt` / `decide_host_key_question`, and
+  `FileBrowsers::answer_prompt` / `decide_host_key_question`. An answer
+  naming another question than the one waiting is dropped when it
+  arrives (`reply_to`), and the question stays asked: before, answers
+  were cleared only when the next question was asked, so on a chain of
+  jump hosts a second click that reached the core after the next hop had
+  asked answered that hop. The shell's `session_answer`,
+  `session_decide_host_key`, `files_answer` and `files_decide_host_key`
+  require `question`; the interface passes the id of the question it
+  shows (`TerminalSession`, `FilesTab`; the Files tab's own login form has
+  id 0, never sent). `answer` and `decide_host_key` without an id stay
+  for programs answering what they were just asked (jobs, the file
+  browser's tests, the core's tests): they answer whichever question
+  waits. In the file browser's transfer login, a stale answer neither
+  ends the asking nor counts as declining. Not covered: the agent
+  forwarding question, asked once before connecting, so no later
+  question can take its answer. Ids are not secret and need not be:
+  whoever can call the shell can answer anyway; what they prevent is a
+  stale answer. Tests (core, through the public API):
+  - `jump_hosts.rs`:
+    `a_late_answer_to_one_hop_s_host_key_is_not_taken_for_the_next_hop_s`,
+    `an_answer_naming_another_question_does_not_answer_the_login_prompt`
+    (both fail with the id ignored);
+    `host_key_decisions_from_before_a_reconnect_answer_neither_hop_s_new_question`,
+    `a_jump_host_s_login_answer_from_before_a_reconnect_does_not_answer_the_new_prompt`;
+  - `host_keys.rs`:
+    `a_host_key_decision_from_before_a_reconnect_does_not_trust_the_new_connection_s_key`,
+    `two_sessions_questions_have_different_ids`;
+  - `ssh_login.rs`:
+    `a_login_answer_from_before_a_reconnect_does_not_answer_the_new_prompt`,
+    `a_second_answer_to_one_round_is_not_taken_for_the_next_round` (a
+    double answer, and one after the next round is asked: fails with
+    the id ignored), and a new id per keyboard-interactive round;
+  - `file_tab_transfers.rs`:
+    `a_late_decision_on_one_transfer_s_host_key_does_not_decide_the_next_one_s`.
+  The reconnect, two-session and transfer tests fail with an id counter
+  per connection. Tests compare prompts with the id left out
+  (`unnamed` in `ssh_login.rs`). Interface: `TerminalSession.test.ts`
+  ("the login's questions are answered by their id": the ids sent, and
+  the new id after a reconnect). Not covered by a test: the file
+  browser's own `stale` filter in its transfer login. With it taken
+  out, the connection's `reply_to` still drops the stale answer, and
+  every test passes. What it adds is that the browser keeps its card
+  asked and does not count a stale Cancel as declining.

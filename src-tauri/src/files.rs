@@ -13,7 +13,7 @@ use enodix_core::files::{
     TransferId, TransferState, TransferWatch,
 };
 use enodix_core::known_hosts::KnownHosts;
-use enodix_core::session::HostKeyDecision;
+use enodix_core::session::{HostKeyDecision, QuestionId};
 use enodix_core::workspace::HostId;
 use serde::Serialize;
 use tauri::ipc::Channel;
@@ -78,18 +78,29 @@ pub(super) async fn files_open(
     Ok(id)
 }
 
+/// Answers the login prompt `question` of Files tab `id` (#98): dropped
+/// in the core if another question waits by then.
 #[tauri::command]
-pub(super) fn files_answer(files: State<'_, FileTabs>, id: BrowserId, answers: Vec<String>) {
-    files.browsers.answer(id, answers);
+pub(super) fn files_answer(
+    files: State<'_, FileTabs>,
+    id: BrowserId,
+    question: QuestionId,
+    answers: Vec<String>,
+) {
+    files.browsers.answer_prompt(id, question, answers);
 }
 
+/// Decides the host-key question `question` of Files tab `id` (#98).
 #[tauri::command]
 pub(super) fn files_decide_host_key(
     files: State<'_, FileTabs>,
     id: BrowserId,
+    question: QuestionId,
     decision: HostKeyDecision,
 ) {
-    files.browsers.decide_host_key(id, decision);
+    files
+        .browsers
+        .decide_host_key_question(id, question, decision);
 }
 
 #[tauri::command]

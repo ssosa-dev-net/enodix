@@ -1375,6 +1375,88 @@ describe("queued input and what would end its connection", () => {
   });
 });
 
+describe("the login's questions are answered by their id (#98)", () => {
+  test("the host-key decision and the login answers name the question they answer", async () => {
+    const tab = await openTab();
+    await tab.answerOpen();
+
+    tab.events.hostKey({
+      id: 7,
+      host: "192.0.2.1",
+      port: 22,
+      key: { algorithm: "ssh-ed25519", fingerprint: "SHA256:abc" },
+      stored: [],
+      certificate: null,
+    });
+    await settle();
+    document
+      .querySelector<HTMLButtonElement>('[data-decision="trustOnce"]')!
+      .click();
+    await settle();
+    expect(
+      shell.called("session_decide_host_key").map((call) => call.args),
+    ).toEqual([{ id: ID, question: 7, decision: "trustOnce" }]);
+    // Answered: the card is gone, so a second click has nothing to press.
+    expect(document.querySelector("[data-host-key]")).toBeNull();
+
+    tab.events.prompt({
+      id: 8,
+      name: "",
+      instructions: "",
+      questions: [{ text: "Verification code: ", echo: true }],
+    });
+    await settle();
+    const form = document.querySelector<HTMLFormElement>(
+      "[data-login-prompt]",
+    )!;
+    const input = form.querySelector("input")!;
+    input.value = "123456";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await settle();
+    form.requestSubmit();
+    await settle();
+    expect(shell.called("session_answer").map((call) => call.args)).toEqual([
+      { id: ID, question: 8, answers: ["123456"] },
+    ]);
+  });
+
+  test("after a reconnect, the card sends the new connection's question id", async () => {
+    let channels: SessionChannels | null = null;
+    shell.answer("session_reconnect", (args) => {
+      channels = args as unknown as SessionChannels;
+      return { consumer: 2, note: null };
+    });
+    const tab = await openTab();
+    await tab.answerOpen();
+    const key = {
+      host: "192.0.2.1",
+      port: 22,
+      key: { algorithm: "ssh-ed25519", fingerprint: "SHA256:abc" },
+      stored: [],
+      certificate: null,
+    };
+    tab.events.hostKey({ id: 7, ...key });
+    await settle();
+    tab.events.closed("the host key was not trusted");
+    await settle();
+    // The old connection's card is gone with it.
+    expect(document.querySelector("[data-host-key]")).toBeNull();
+
+    tab.press({ key: "Enter", code: "Enter", keyCode: 13 });
+    await settle();
+    if (!channels) throw new Error("the tab did not reconnect");
+    sessionEvents(channels).hostKey({ id: 12, ...key });
+    await settle();
+    document
+      .querySelector<HTMLButtonElement>('[data-decision="trustOnce"]')!
+      .click();
+    await settle();
+    expect(
+      shell.called("session_decide_host_key").map((call) => call.args),
+    ).toEqual([{ id: ID, question: 12, decision: "trustOnce" }]);
+  });
+});
+
 describe("what a tab tells the page (#106)", () => {
   test("output is activity, and a bell in it rings, even in a tab that is not shown", async () => {
     const onactivity = vi.fn();

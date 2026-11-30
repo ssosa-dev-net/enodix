@@ -20,8 +20,8 @@ use enodix_core::workspace::{HostId, JumpChainError, Workspace};
 use support::telnet::{TestTelnetServer, PASSWORD_PROMPT, TELNET_PROMPT, USERNAME_PROMPT};
 use support::{
     closed_port, next_host_key_question, next_prompt, next_state, output_ending_with,
-    TestSshServer, CODE_NAME, CODE_QUESTION, ONE_TIME_CODE, OTP_USERNAME, PASSWORD, PROMPT,
-    USERNAME,
+    still_waiting, TestSshServer, CODE_NAME, CODE_QUESTION, ONE_TIME_CODE, OTP_USERNAME, PASSWORD,
+    PROMPT, USERNAME,
 };
 use tempfile::TempDir;
 
@@ -881,4 +881,234 @@ async fn a_telnet_device_behind_a_jump_host_closing_the_connection_ends_the_sess
 
     let (_, reason) = support::output_until_closed(&mut events, Duration::from_secs(10)).await;
     assert_eq!(reason, CloseReason::RemoteExited { exit_status: None });
+}
+
+// --- Questions answered by their id (#98) ---
+
+/// A second click on the first hop's host-key question that reaches the
+/// core once the next hop has asked (a double click, a slow window) is
+/// not taken for the next hop's answer: it names the question it answers,
+/// and that one is answered already.
+#[tokio::test]
+async fn a_late_answer_to_one_hop_s_host_key_is_not_taken_for_the_next_hop_s() {
+    let bastion = TestSshServer::start().await;
+    let router = TestSshServer::start().await;
+    let (_temp, workspace) = workspace(&[
+        (
+            "Site/_folder.yaml",
+            "jump_host: Site/bastion.yaml\ncredential_profile: lab\n".into(),
+        ),
+        ("Site/bastion.yaml", host(bastion.port(), "")),
+        ("Site/router.yaml", host(router.port(), "")),
+    ]);
+    let store = store(&workspace, &[password_profile("lab", PASSWORD)]);
+    let manager = SessionManager::new(KnownHosts::in_memory());
+
+    let (id, mut events) = manager.open(
+        SessionTarget::Ssh(profile_target(&store, &workspace, "Site/router.yaml")),
+        SIZE,
+    );
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let first = next_host_key_question(&mut events).await;
+    assert_eq!(first.port, bastion.port());
+    manager
+        .decide_host_key_question(id, first.id, HostKeyDecision::TrustOnce)
+        .unwrap();
+    let second = next_host_key_question(&mut events).await;
+    assert_eq!(second.port, router.port());
+    assert_ne!(second.id, first.id);
+
+    // The same click again, late: dropped, and the router's key still
+    // waits for its own answer.
+    manager
+        .decide_host_key_question(id, first.id, HostKeyDecision::TrustOnce)
+        .unwrap();
+    still_waiting(&mut events).await;
+
+    manager
+        .decide_host_key_question(id, second.id, HostKeyDecision::Cancel)
+        .unwrap();
+    assert_eq!(failure(&mut events).await, OpenError::HostKeyNotTrusted);
+}
+
+/// The same for login questions: an answer that names another question
+/// (the host key asked before, here) is dropped, and the prompt waits for
+/// its own.
+#[tokio::test]
+async fn an_answer_naming_another_question_does_not_answer_the_login_prompt() {
+    let bastion = TestSshServer::start().await;
+    let router = TestSshServer::start().await;
+    let (_temp, workspace) = router_behind_bastion(bastion.port(), router.port());
+    let store = store(
+        &workspace,
+        &[
+            password_profile("lab", PASSWORD),
+            CredentialProfile {
+                username: OTP_USERNAME.into(),
+                ..password_profile("bastion", PASSWORD)
+            },
+        ],
+    );
+    let manager = SessionManager::new(KnownHosts::in_memory());
+
+    let (id, mut events) = manager.open(
+        SessionTarget::Ssh(profile_target(&store, &workspace, "Site/router.yaml")),
+        SIZE,
+    );
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let key = next_host_key_question(&mut events).await;
+    manager
+        .decide_host_key_question(id, key.id, HostKeyDecision::TrustOnce)
+        .unwrap();
+    let prompt = next_prompt(&mut events).await;
+    assert_eq!(prompt.questions[0].text, CODE_QUESTION);
+    assert_ne!(prompt.id, key.id);
+
+    manager
+        .answer_prompt(id, key.id, vec![ONE_TIME_CODE.into()])
+        .unwrap();
+    still_waiting(&mut events).await;
+
+    manager
+        .answer_prompt(id, prompt.id, vec![ONE_TIME_CODE.into()])
+        .unwrap();
+    let key = next_host_key_question(&mut events).await;
+    assert_eq!(key.port, router.port());
+    manager
+        .decide_host_key_question(id, key.id, HostKeyDecision::TrustOnce)
+        .unwrap();
+    connected(&mut events).await;
+}
+
+/// After a reconnect, a late decision on a question of the connection
+/// before (a click on its card that reaches the core once the new
+/// connection has asked, #98) is taken for neither hop's question: ids are
+/// never given twice.
+#[tokio::test]
+async fn host_key_decisions_from_before_a_reconnect_answer_neither_hop_s_new_question() {
+    let bastion = TestSshServer::start().await;
+    let router = TestSshServer::start().await;
+    let (_temp, workspace) = workspace(&[
+        (
+            "Site/_folder.yaml",
+            "jump_host: Site/bastion.yaml\ncredential_profile: lab\n".into(),
+        ),
+        ("Site/bastion.yaml", host(bastion.port(), "")),
+        ("Site/router.yaml", host(router.port(), "")),
+    ]);
+    let store = store(&workspace, &[password_profile("lab", PASSWORD)]);
+    let manager = SessionManager::new(KnownHosts::in_memory());
+    let (id, mut events) = manager.open(
+        SessionTarget::Ssh(profile_target(&store, &workspace, "Site/router.yaml")),
+        SIZE,
+    );
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let old_bastion = next_host_key_question(&mut events).await;
+    manager
+        .decide_host_key_question(id, old_bastion.id, HostKeyDecision::TrustOnce)
+        .unwrap();
+    let old_router = next_host_key_question(&mut events).await;
+    manager
+        .decide_host_key_question(id, old_router.id, HostKeyDecision::Cancel)
+        .unwrap();
+    assert_eq!(failure(&mut events).await, OpenError::HostKeyNotTrusted);
+
+    let mut events = manager.reconnect(id, SIZE).unwrap();
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let new_bastion = next_host_key_question(&mut events).await;
+    assert_eq!(new_bastion.port, bastion.port());
+    assert!(![old_bastion.id, old_router.id].contains(&new_bastion.id));
+    // The first connection's decisions, late: neither is taken.
+    for old in [old_bastion.id, old_router.id] {
+        manager
+            .decide_host_key_question(id, old, HostKeyDecision::TrustOnce)
+            .unwrap();
+    }
+    still_waiting(&mut events).await;
+    manager
+        .decide_host_key_question(id, new_bastion.id, HostKeyDecision::TrustOnce)
+        .unwrap();
+    let new_router = next_host_key_question(&mut events).await;
+    assert_eq!(new_router.port, router.port());
+    assert!(![old_bastion.id, old_router.id].contains(&new_router.id));
+    for old in [old_bastion.id, old_router.id] {
+        manager
+            .decide_host_key_question(id, old, HostKeyDecision::TrustOnce)
+            .unwrap();
+    }
+    still_waiting(&mut events).await;
+
+    manager
+        .decide_host_key_question(id, new_router.id, HostKeyDecision::Cancel)
+        .unwrap();
+    assert_eq!(failure(&mut events).await, OpenError::HostKeyNotTrusted);
+}
+
+/// The same for a jump host's login: a code typed for the first
+/// connection's prompt, arriving once the reconnect has asked again, does
+/// not answer the new prompt.
+#[tokio::test]
+async fn a_jump_host_s_login_answer_from_before_a_reconnect_does_not_answer_the_new_prompt() {
+    let bastion = TestSshServer::start().await;
+    let router = TestSshServer::start().await;
+    let (_temp, workspace) = router_behind_bastion(bastion.port(), router.port());
+    let store = store(
+        &workspace,
+        &[
+            password_profile("lab", PASSWORD),
+            CredentialProfile {
+                username: OTP_USERNAME.into(),
+                ..password_profile("bastion", PASSWORD)
+            },
+        ],
+    );
+    // Both connections ask the same questions in the same order: the
+    // bastion's key, then its code.
+    let manager = SessionManager::new(KnownHosts::in_memory());
+    let (id, mut events) = manager.open(
+        SessionTarget::Ssh(profile_target(&store, &workspace, "Site/router.yaml")),
+        SIZE,
+    );
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let key = next_host_key_question(&mut events).await;
+    manager
+        .decide_host_key_question(id, key.id, HostKeyDecision::TrustOnce)
+        .unwrap();
+    let old = next_prompt(&mut events).await;
+    assert_eq!(old.questions[0].text, CODE_QUESTION);
+    manager
+        .answer_prompt(id, old.id, vec!["000000".into()])
+        .unwrap();
+    assert_eq!(
+        failure(&mut events).await,
+        OpenError::JumpHost {
+            name: "Site/bastion.yaml".into(),
+            error: Box::new(OpenError::AuthenticationFailed),
+        }
+    );
+
+    let mut events = manager.reconnect(id, SIZE).unwrap();
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let key = next_host_key_question(&mut events).await;
+    assert_eq!(key.port, bastion.port());
+    manager
+        .decide_host_key_question(id, key.id, HostKeyDecision::TrustOnce)
+        .unwrap();
+    let new = next_prompt(&mut events).await;
+    assert_eq!(new.questions[0].text, CODE_QUESTION);
+    assert_ne!(new.id, old.id);
+    manager
+        .answer_prompt(id, old.id, vec![ONE_TIME_CODE.into()])
+        .unwrap();
+    still_waiting(&mut events).await;
+
+    manager
+        .answer_prompt(id, new.id, vec![ONE_TIME_CODE.into()])
+        .unwrap();
+    let key = next_host_key_question(&mut events).await;
+    assert_eq!(key.port, router.port());
+    manager
+        .decide_host_key_question(id, key.id, HostKeyDecision::TrustOnce)
+        .unwrap();
+    connected(&mut events).await;
 }

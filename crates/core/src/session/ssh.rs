@@ -29,7 +29,8 @@ use super::tcp;
 use super::{
     agent, AgentError, CloseReason, Command, ConnectStage, HostKeyAsker, HostKeyDecision,
     HostKeyQuestion, JumpHost, Link, LoginPrompt, LoginQuestion, NegotiatedAlgorithms, OpenError,
-    Prompter, SessionEvent, SessionState, SshAgent, SshAuth, SshTarget, TerminalSize, TerminalType,
+    Prompter, QuestionId, SessionEvent, SessionState, SshAgent, SshAuth, SshTarget, TerminalSize,
+    TerminalType,
 };
 use crate::known_hosts::{HostKey, HostKeyStatus, KnownHosts, KnownHostsError};
 
@@ -335,6 +336,7 @@ impl client::Handler for Client {
             HostKeyStatus::Changed { stored } => stored,
         };
         let question = HostKeyQuestion {
+            id: QuestionId::default(),
             host: self.host.clone(),
             port: self.port,
             key: HostKey::of(key),
@@ -1062,6 +1064,7 @@ async fn authenticate(
 async fn ask_password(prompter: &mut Prompter) -> Result<String, OpenError> {
     let mut answers = prompter
         .ask(LoginPrompt {
+            id: QuestionId::default(),
             name: String::new(),
             instructions: String::new(),
             questions: vec![LoginQuestion {
@@ -1209,6 +1212,7 @@ async fn keyboard_interactive(
             } => {
                 asked_user = true;
                 let prompt = LoginPrompt {
+                    id: QuestionId::default(),
                     name,
                     instructions,
                     questions: prompts
@@ -2001,6 +2005,7 @@ async fn ask_login(username: &str, prompter: &mut Prompter) -> Result<(String, S
     });
     let mut answers = prompter
         .ask(LoginPrompt {
+            id: QuestionId::default(),
             name: String::new(),
             instructions: String::new(),
             questions,

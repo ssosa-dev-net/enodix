@@ -104,6 +104,14 @@ export function sessionEvents(channels: SessionChannels) {
     backup(outcome: unknown) {
       channels.onBackup.onmessage(outcome);
     },
+    /** The server's login questions (`LoginPrompt`, with its `id`). */
+    prompt(prompt: unknown) {
+      channels.onPrompt.onmessage(prompt);
+    },
+    /** A host key to decide on (`HostKeyQuestion`, with its `id`). */
+    hostKey(question: unknown) {
+      channels.onHostKey.onmessage(question);
+    },
     closed(reason = "the connection closed") {
       channels.onState.onmessage({
         state: "closed",

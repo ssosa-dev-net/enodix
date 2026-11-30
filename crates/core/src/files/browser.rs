@@ -32,7 +32,7 @@ use super::{Files, Scp};
 use crate::known_hosts::KnownHosts;
 use crate::platform::PlatformDefinition;
 use crate::session::connection::{ConnectError, FileConnection, OpeningEvent};
-use crate::session::{HostKeyDecision, HostKeyQuestion, LoginPrompt, SshTarget};
+use crate::session::{HostKeyDecision, HostKeyQuestion, LoginPrompt, QuestionId, Reply, SshTarget};
 
 /// How long a closed browser's connection stays for its host's cancelled
 /// transfer to clean up (remove its partial file).
@@ -104,8 +104,8 @@ pub enum BrowseError {
 }
 
 enum Command {
-    Answer(Vec<String>),
-    Decide(HostKeyDecision),
+    Answer(Reply<Vec<String>>),
+    Decide(Reply<HostKeyDecision>),
     Cancel,
 }
 
@@ -362,15 +362,33 @@ impl FileBrowsers {
         }
     }
 
-    /// Answers the last login question, in its order (the browser's own
-    /// login's, or after `TransferOnly` a transfer's).
+    /// Answers the login question waiting, in its order (the browser's own
+    /// login's, or after `TransferOnly` a transfer's), whichever it is.
     pub fn answer(&self, id: BrowserId, answers: Vec<String>) {
-        self.command(id, Command::Answer(answers));
+        self.command(id, Command::Answer(Reply::current(answers)));
     }
 
-    /// Decides the last host-key question.
+    /// Answers the prompt `prompt` only ([`LoginPrompt::id`]): dropped if
+    /// another question waits by the time it arrives (#98).
+    pub fn answer_prompt(&self, id: BrowserId, prompt: QuestionId, answers: Vec<String>) {
+        self.command(id, Command::Answer(Reply::to(prompt, answers)));
+    }
+
+    /// Decides the host-key question waiting, whichever it is.
     pub fn decide_host_key(&self, id: BrowserId, decision: HostKeyDecision) {
-        self.command(id, Command::Decide(decision));
+        self.command(id, Command::Decide(Reply::current(decision)));
+    }
+
+    /// Decides the host-key question `question` only
+    /// ([`HostKeyQuestion::id`]): dropped if another question waits by the
+    /// time it arrives (#98).
+    pub fn decide_host_key_question(
+        &self,
+        id: BrowserId,
+        question: QuestionId,
+        decision: HostKeyDecision,
+    ) {
+        self.command(id, Command::Decide(Reply::to(question, decision)));
     }
 
     /// Gives up a login still going on: it ends `Failed`, cancelled. After
@@ -741,8 +759,8 @@ async fn run(
                 }
             },
             command = commands.recv() => match command {
-                Some(Command::Answer(answers)) => opening.answer(answers),
-                Some(Command::Decide(decision)) => opening.decide_host_key(decision),
+                Some(Command::Answer(answers)) => opening.reply(answers),
+                Some(Command::Decide(decision)) => opening.decide(decision),
                 Some(Command::Cancel) | None => {
                     drop(opening);
                     return send(BrowserEvent::Failed { reason: "the login was cancelled".into() });
@@ -887,19 +905,29 @@ impl Asking {
         let mut opening = self.scp.connect();
         let mut attended = true;
         let mut declined = false;
+        // The question asked last: an answer naming another one is dropped
+        // here (#98), so it neither ends the asking nor counts as declining.
+        let mut waiting: Option<QuestionId> = None;
+        let stale = |question: Option<QuestionId>, waiting: Option<QuestionId>| {
+            question.is_some_and(|named| Some(named) != waiting)
+        };
         loop {
             tokio::select! {
                 event = opening.next() => match event {
                     Some(OpeningEvent::HostKey(question)) if !attended => {
-                        return Err(failed(ConnectError::HostKeyRefused(question)));
+                        return Err(failed(ConnectError::HostKeyRefused(Box::new(question))));
                     }
                     Some(OpeningEvent::Prompt(prompt)) if !attended => {
-                        return Err(failed(ConnectError::QuestionRefused(prompt)));
+                        return Err(failed(ConnectError::QuestionRefused(Box::new(prompt))));
                     }
                     Some(OpeningEvent::HostKey(question)) => {
+                        waiting = Some(question.id);
                         open.ask(BrowserEvent::HostKey { question });
                     }
-                    Some(OpeningEvent::Prompt(prompt)) => open.ask(BrowserEvent::Prompt { prompt }),
+                    Some(OpeningEvent::Prompt(prompt)) => {
+                        waiting = Some(prompt.id);
+                        open.ask(BrowserEvent::Prompt { prompt });
+                    }
                     Some(OpeningEvent::Opened(connection)) => return Ok(connection),
                     Some(OpeningEvent::Failed(error)) => {
                         let reason = error.to_string();
@@ -916,14 +944,18 @@ impl Asking {
                     }
                 },
                 command = commands.recv(), if attended => match command {
+                    Some(Command::Answer(answers)) if stale(answers.question(), waiting) => {}
+                    Some(Command::Decide(decision)) if stale(decision.question(), waiting) => {}
                     Some(Command::Answer(answers)) => {
                         open.answered();
-                        opening.answer(answers);
+                        waiting = None;
+                        opening.reply(answers);
                     }
                     Some(Command::Decide(decision)) => {
                         open.answered();
-                        declined |= decision == HostKeyDecision::Cancel;
-                        opening.decide_host_key(decision);
+                        waiting = None;
+                        declined |= *decision.value() == HostKeyDecision::Cancel;
+                        opening.decide(decision);
                     }
                     Some(Command::Cancel) => {
                         open.answered();
