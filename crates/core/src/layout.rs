@@ -69,6 +69,24 @@ impl fmt::Display for PaneId {
     }
 }
 
+/// The longest name a tab is given, in characters.
+pub const MAX_LABEL: usize = 80;
+
+/// The one rule for a tab's name, for a rename and for a name read back from
+/// a saved layout alike: control characters (BEL, ESC, NUL, newlines, tabs)
+/// and the characters that reorder text (the bidirectional embeddings,
+/// overrides and isolates) are dropped, the rest is trimmed and cut to
+/// [`MAX_LABEL`] characters. An empty result means no name.
+pub(crate) fn tidy_label(label: &str) -> String {
+    let kept: String = label
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect();
+    kept.trim().chars().take(MAX_LABEL).collect()
+}
+
 /// A view shown in a tab: which view it is (a name the interface knows,
 /// such as `preferences`) and what it is about (a host id, a run id), if it
 /// is about something. Two tabs never show the same view.
@@ -185,6 +203,10 @@ pub struct Layout {
     active_pane: PaneId,
     /// What each tab holds.
     kinds: BTreeMap<TabId, TabKind>,
+    /// The name the user gave a session tab (#106), shown in place of the
+    /// host's. It goes with the session when its tab moves to another
+    /// window ([`Windows::move_session`]) and is kept in a saved layout.
+    labels: BTreeMap<TabId, String>,
     /// What each session tab connects to, as the interface told ([`saved`]):
     /// what a saved layout keeps of it.
     #[serde(skip)]
@@ -215,6 +237,7 @@ impl Layout {
             root: Node::Pane(empty_pane(pane)),
             active_pane: pane,
             kinds: BTreeMap::new(),
+            labels: BTreeMap::new(),
             descriptions: BTreeMap::new(),
             pending: BTreeSet::new(),
             revision: 0,
@@ -238,6 +261,30 @@ impl Layout {
 
     pub fn root(&self) -> &Node {
         &self.root
+    }
+
+    /// The name the user gave the session tab `tab`, if any (#106).
+    pub fn label_of(&self, tab: TabId) -> Option<&str> {
+        self.labels.get(&tab).map(String::as_str)
+    }
+
+    /// Gives the session tab `tab` a name of its own, in place of the
+    /// host's: trimmed, cut to [`MAX_LABEL`] characters; none or an empty
+    /// one gives the host's back. A view tab is refused.
+    pub fn rename_tab(&mut self, tab: TabId, label: Option<&str>) -> Result<(), LayoutError> {
+        self.find_session_tab(tab)?;
+        let label = label.map(tidy_label).unwrap_or_default();
+        let before = self.labels.get(&tab);
+        if (label.is_empty() && before.is_none()) || before == Some(&label) {
+            return Ok(());
+        }
+        if label.is_empty() {
+            self.labels.remove(&tab);
+        } else {
+            self.labels.insert(tab, label);
+        }
+        self.changed();
+        Ok(())
     }
 
     /// Raised by every change.
@@ -544,6 +591,7 @@ impl Layout {
     fn forget(&mut self, tab: TabId) {
         self.kinds.remove(&tab);
         self.descriptions.remove(&tab);
+        self.labels.remove(&tab);
         self.pending.remove(&tab);
     }
 

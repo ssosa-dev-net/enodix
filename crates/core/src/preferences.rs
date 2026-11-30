@@ -61,6 +61,19 @@ pub enum ColorScheme {
     GruvboxDark,
 }
 
+/// What a terminal's bell does (#106).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Bell {
+    /// Nothing.
+    Off,
+    /// A tab that is not shown gets a mark, until it is shown.
+    #[default]
+    Mark,
+    /// A short sound, and the mark.
+    Sound,
+}
+
 /// The colours the user can set on their own, over the scheme's: the
 /// terminal's `background`, `foreground`, `cursor` and `selection`, and the
 /// 16 ANSI colours by the names highlight rules use (`red`, `bright-cyan`).
@@ -277,6 +290,8 @@ pub struct Preferences {
     pub local_shell: String,
     /// The terminal's colour scheme (#24).
     pub color_scheme: ColorScheme,
+    /// What a terminal's bell does (#106).
+    pub bell: Bell,
     /// Colours set one by one over the scheme's, by [`COLOR_NAMES`], each
     /// `#rrggbb`. Highlight rules naming a palette colour follow them.
     pub custom_colors: BTreeMap<String, String>,
@@ -307,6 +322,7 @@ impl Default for Preferences {
             left_panel_hidden: false,
             local_shell: String::new(),
             color_scheme: ColorScheme::Default,
+            bell: Bell::default(),
             custom_colors: BTreeMap::new(),
             shortcuts: BTreeMap::new(),
             snippet_keys: BTreeMap::new(),
@@ -356,6 +372,7 @@ impl Preferences {
                 .unwrap_or(defaults.left_panel_hidden),
             local_shell: read(&mapping, "local_shell").unwrap_or(defaults.local_shell),
             color_scheme: read(&mapping, "color_scheme").unwrap_or(defaults.color_scheme),
+            bell: read(&mapping, "bell").unwrap_or(defaults.bell),
             custom_colors: read::<BTreeMap<String, Value>>(&mapping, "custom_colors")
                 .map(|colors| {
                     colors
@@ -408,6 +425,10 @@ impl Preferences {
         put("left_panel_width", preferences.left_panel_width.into());
         put("left_panel_hidden", preferences.left_panel_hidden.into());
         put("local_shell", Value::String(preferences.local_shell));
+        put(
+            "bell",
+            serde_norway::to_value(preferences.bell).map_err(io::Error::other)?,
+        );
         put(
             "color_scheme",
             serde_norway::to_value(preferences.color_scheme).map_err(io::Error::other)?,

@@ -3350,7 +3350,7 @@ async function main() {
       `document.querySelectorAll("[role=tab]")[${index}]`,
       `tab ${index}`,
     );
-  // From the tab's context menu: the header's actions, then Close tab.
+  // From the tab's context menu: the header's actions, Rename tab (#106), then Close tab.
   await mouseClick(evaluate, "[role=tab][aria-selected=true]", {
     button: "right",
   });
@@ -3358,7 +3358,7 @@ async function main() {
   const tabEntries = await menuEntries(evaluate);
   if (
     JSON.stringify(tabEntries) !==
-    JSON.stringify([...headerEntries, "close-tab"])
+    JSON.stringify([...headerEntries, "rename-tab", "close-tab"])
   ) {
     fail(`the tab's context menu offers ${JSON.stringify(tabEntries)}`);
   }
@@ -16624,6 +16624,10 @@ async function tabsAndPanes({
   );
   await nextTab();
   await until("tab B shown", async () => (await activeTab()) === b);
+  // A tab not shown that printed something is marked (#106).
+  await until("tab A marked for its output", () =>
+    exists(`[data-tab="${a}"][data-tab-unseen=output]`),
+  );
   await sleep(3500);
   // It arrives after the new prompt: `test-ssh$ hidden-update`.
   const arrived = async () => /\$ hidden-update/.test(await screenOfTab(a));
@@ -16634,6 +16638,98 @@ async function tabsAndPanes({
   await previousTab();
   await until("the held output written once shown", arrived);
   step("a hidden terminal held its output and caught up when shown again");
+  await until(
+    "the mark gone once tab A was shown",
+    async () => !(await exists(`[data-tab="${a}"][data-tab-unseen]`)),
+  );
+  step("a tab not shown was marked for its new output until it was shown");
+
+  // A bell marks a tab that is not shown, more than output does (#106).
+  await type("bell 1\r");
+  await until("the bell command echoed", async () =>
+    (await screenOfTab(a)).includes("bell 1"),
+  );
+  await nextTab();
+  await until(
+    "tab B shown for the bell",
+    async () => (await activeTab()) === b,
+  );
+  await until("tab A marked for its bell", () =>
+    exists(`[data-tab="${a}"][data-tab-unseen=bell]`),
+  );
+  await previousTab();
+  await until("tab A shown again", async () => (await activeTab()) === a);
+  await until(
+    "the bell mark gone once shown",
+    async () => !(await exists(`[data-tab="${a}"][data-tab-unseen]`)),
+  );
+  step(
+    "a bell marked a tab that was not shown, and the mark went when it was shown",
+  );
+
+  // Renaming a tab, for its session only (#106): the tabs of two sessions
+  // to one host tell each other apart.
+  const nameOf = (tab) =>
+    evaluate(
+      `document.querySelector('[data-tab="${tab}"] [data-tab-name]')?.textContent.trim() ?? null`,
+    );
+  const before = await nameOf(a);
+  await mouseClick(evaluate, `[data-tab="${a}"] [data-tab-name]`, {
+    double: true,
+  });
+  await until("the name field", () => exists("[data-tab-rename]"));
+  await type("edge-1\r");
+  await until("the tab renamed", async () => (await nameOf(a)) === "edge-1");
+  if ((await nameOf(b)) !== before) fail("renaming one tab renamed the other");
+  if (
+    !(await evaluate(
+      `document.querySelector('[data-tab="${a}"]').title.includes("127.0.0.1")`,
+    ))
+  ) {
+    fail("the renamed tab's tooltip lost the host");
+  }
+  // Escape leaves a name as it was; an empty one gives the default back.
+  await mouseClick(evaluate, `[data-tab="${a}"] [data-tab-name]`, {
+    double: true,
+  });
+  await until("the name field again", () => exists("[data-tab-rename]"));
+  await type("oops");
+  await press("Escape", "Escape", 27);
+  await until(
+    "the field gone",
+    async () => !(await exists("[data-tab-rename]")),
+  );
+  if ((await nameOf(a)) !== "edge-1") fail("Escape changed the name");
+  step(
+    "a tab was renamed by a double click, for its session only, and Escape left the name (it goes into a window with the session, in the windows stage)",
+  );
+
+  // The list of a pane's tabs shows every full name and shows one.
+  await clickOn(".pane.active [data-tab-list]");
+  await until("the tab list", () => exists("[data-session-actions]"));
+  const listed = await evaluate(
+    `[...document.querySelectorAll("[data-session-actions] [data-session-action]")].map((entry) => entry.textContent.trim())`,
+  );
+  // The renamed tab is listed under its own name, the other by the host's.
+  if (
+    listed.length !== 2 ||
+    !listed.some((entry) => entry.startsWith("edge-1")) ||
+    !listed.some((entry) => entry.startsWith("127.0.0.1"))
+  ) {
+    fail(`the tab list does not show both tabs in full: ${json(listed)}`);
+  }
+  await clickOn(`[data-session-actions] [data-session-action="tab-${b}"]`);
+  await until(
+    "the list closed",
+    async () => !(await exists("[data-session-actions]")),
+  );
+  await until("the listed tab shown", async () => (await activeTab()) === b);
+  step("the pane's tab list showed every name and switched to a tab");
+  await clickOn(`[data-tab="${a}"]`);
+  await until(
+    "tab A shown after the list",
+    async () => (await activeTab()) === a,
+  );
 
   // Splitting right moves the shown tab into a new pane beside the other.
   await paneTool(
@@ -17815,6 +17911,19 @@ async function sessionWindows({ evaluate, devtools, screenshot, step }) {
   const known = new Set((await tabs()).map((tab) => tab.id));
   const members = async () =>
     (await tabs()).filter((tab) => [a, b, c].includes(tab.id) && tab.member);
+  // The tab that moves has a name of its own (#106): it goes to the window
+  // with its session, and back.
+  await mouseClick(evaluate, `[data-tab="${b}"] [data-tab-name]`, {
+    double: true,
+  });
+  await until("the name field of the tab that moves", () =>
+    evaluate(`!!document.querySelector("[data-tab-rename]")`),
+  );
+  await main.type("moved-1\r");
+  await until(
+    "the tab that moves renamed",
+    async () => (await tabs()).find((tab) => tab.id === b)?.name === "moved-1",
+  );
   const name = (await tabs()).find((tab) => tab.id === b).name;
   await show(b);
   await focusTerminal(evaluate, slot(b));
@@ -17859,6 +17968,14 @@ async function sessionWindows({ evaluate, devtools, screenshot, step }) {
   const title = await window.evaluate("document.title");
   if (!title.startsWith(name))
     fail(`the session window's title is ${json(title)}`);
+  // A name the user gave the tab goes with its session (#106).
+  const windowTabName = await window.evaluate(
+    `document.querySelector("[data-window-bar] [data-tab-name]")?.textContent.trim() ?? null`,
+  );
+  if (windowTabName !== name)
+    fail(
+      `the session window's tab is ${json(windowTabName)}, not ${json(name)}`,
+    );
   const after = await looks(window.evaluate, shown);
   const { size: sizeBefore, ...restBefore } = before;
   const { size: sizeAfter, ...restAfter } = after;
@@ -18104,6 +18221,11 @@ async function sessionWindows({ evaluate, devtools, screenshot, step }) {
       `a line typed while the session opened did not arrive whole: ${JSON.stringify(typedRun)}`,
     );
   step("Dock back returned it to a tab here, with its scrollback");
+  if ((await tabs()).find((tab) => tab.id === back.id)?.name !== name)
+    fail(`Dock back lost the tab's name ${json(name)}`);
+  step(
+    "the name the user gave the tab went to the window with its session and came back",
+  );
 
   // By the shortcut, while a listing arrives: unbroken in the window.
   await focusTerminal(evaluate, slot(back.id));

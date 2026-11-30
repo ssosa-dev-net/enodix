@@ -168,6 +168,22 @@
         {/each}
       </select>
 
+      <label for="preference-bell">Terminal bell</label>
+      <select
+        id="preference-bell"
+        name="preference-bell"
+        value={current.bell}
+        title="A tab that is not shown is marked when it prints something or rings"
+        onchange={(event) =>
+          changePreferences({
+            bell: event.currentTarget.value as "off" | "mark" | "sound",
+          })}
+      >
+        <option value="mark">Mark the tab</option>
+        <option value="sound">Mark the tab and play a sound</option>
+        <option value="off">Do nothing</option>
+      </select>
+
       <span></span>
       <details class="colors" data-own-colors>
         <summary>

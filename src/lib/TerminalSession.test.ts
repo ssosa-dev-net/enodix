@@ -89,6 +89,7 @@ afterEach(() => {
   if (component) unmount(component);
   component = null;
   preferences.current.rightClickPaste = false;
+  preferences.current.bell = "mark";
 });
 
 /** Exported by the component, as the window calls them. */
@@ -109,6 +110,9 @@ async function openTab(
     groupSize?: number | null;
     ongrouppaste?: (text: string) => void;
     safety?: PasteSafety;
+    shown?: boolean;
+    onbell?: () => void;
+    onactivity?: () => void;
   } = {},
 ) {
   const open = pending<unknown>();
@@ -136,8 +140,10 @@ async function openTab(
       role: null,
       safety: props.safety ?? SAFE,
       name: "edge-1",
-      shown: true,
+      shown: props.shown ?? true,
       focused: true,
+      onbell: props.onbell,
+      onactivity: props.onactivity,
       ondismiss: () => {},
     },
   });
@@ -1366,5 +1372,47 @@ describe("queued input and what would end its connection", () => {
     expect(
       order.slice(0, at).filter((c) => c === "session_input").length,
     ).toBeLessThan(2);
+  });
+});
+
+describe("what a tab tells the page (#106)", () => {
+  test("output is activity, and a bell in it rings, even in a tab that is not shown", async () => {
+    const onactivity = vi.fn();
+    const onbell = vi.fn();
+    // Not shown: the terminal holds its output and parses nothing, so
+    // only the raw bytes can tell.
+    const tab = await openTab({ shown: false, onactivity, onbell });
+    await tab.connect();
+
+    await tab.output("plain output\r\n");
+    expect(onactivity).toHaveBeenCalled();
+    expect(onbell).not.toHaveBeenCalled();
+
+    await tab.output("ding\x07\r\n");
+    expect(onbell).toHaveBeenCalledTimes(1);
+  });
+
+  test("the BEL that ends a window title is not a bell", async () => {
+    const onbell = vi.fn();
+    const tab = await openTab({ onbell });
+    await tab.connect();
+
+    await tab.output("\x1b]0;edge-1\x07edge-1# ");
+
+    expect(onbell).not.toHaveBeenCalled();
+  });
+
+  test("with the bell turned off nothing is scanned or told", async () => {
+    preferences.current.bell = "off";
+    const onbell = vi.fn();
+    const onactivity = vi.fn();
+    const tab = await openTab({ onbell, onactivity });
+    await tab.connect();
+
+    await tab.output("ding\x07\r\n");
+
+    expect(onbell).not.toHaveBeenCalled();
+    // Output still marks a tab: only the bell is switched off.
+    expect(onactivity).toHaveBeenCalled();
   });
 });
