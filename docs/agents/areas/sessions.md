@@ -818,10 +818,11 @@ ignore_crc_requests, overstate_size, damage_start, drop_byte: DropByte {
 block, index, times, resend_after } }`; a CRC sender takes a `C` during
 block 1 as a NAK, as `sx` does; `VirtualDevice::line()`), the engine's unit
   tests (CRC, names), and `tests/serial_lrzsz.rs` (Unix, `#[ignore]`:
-  `sx`/`sb`/`rx`/`rb` of lrzsz through the real driver on a `socat` pty
-  pair; `cargo test -p enodix-core --test serial_lrzsz -- --ignored`,
+  `sx`/`sb`/`rx`/`rb` of lrzsz through the real driver (the app opens a
+  pty; a relay in the test carries its bytes to lrzsz over a socket pair,
+  see below); `cargo test -p enodix-core --test serial_lrzsz -- --ignored`,
   passed on Linux in the cloud for #47; the Linux CI job installs lrzsz and
-  socat and runs it on every pull request (#75); it also covers a cancel
+  runs it on every pull request (#75); it also covers a cancel
   from either side, `Stop::Here`/`Stop::There`, the latter the cancel bytes written to the pty (lrzsz
   cannot be made to cancel itself every time: after SIGINT it stalled the
   engine into retries in some runs), files of 1, 127, 128, 129, 1024 and 1025 bytes, YMODEM both ways with an
@@ -830,9 +831,18 @@ block 1 as a NAK, as `sx` does; `VirtualDevice::line()`), the engine's unit
   receive cuts those at the end of the *last block* only (the protocol cannot
   tell them from padding), so ones reaching back over a block boundary stay
   in the earlier block; the CI step checks that 8 tests ran. A line-noise
-  fault like #63's needs `serial_transfer.rs`'s faulty device, not lrzsz; it opens the pty's own
-  `/dev/pts/<n>` name, as the port name rule of #90 refuses a link: the test
-  had gone stale unseen until CI ran it). Not verified: a real device's
+  fault like #63's needs `serial_transfer.rs`'s faulty device, not lrzsz. The
+  app opens the pty's own `/dev/pts/<n>` name, as the port name rule of #90
+  refuses a link (the test had gone stale unseen until CI ran it). lrzsz is
+  **not** given the other end of a pty pair (`socat`'s): its receiver ends
+  with `tcflush(TCIOFLUSH)`, which on a pty throws away the ACK of the last
+  EOT if the reader has not taken it yet (a real line drains first with
+  `TCSBRK`), so on a loaded machine (about 1 transfer in 25 under heavy load) a file's last
+  block ended with the receiver gone, the file complete and the sender
+  retrying its EOT until it gave up (#75, a CI failure on an unrelated PR).
+  A socket has nothing to flush; the relay thread pair in the test costs no
+  turnaround. A delay between the ACK and the EOT does **not** help, and
+  engine and file were right in every failure seen). Not verified: a real device's
   boot loader over a USB adapter, Windows' driver for it (the engine is
   the same), the smoke test (no part for it).
 - Session logging (#20, `src/logging.rs`). `LogFolder::new(root)`:
