@@ -3318,6 +3318,12 @@ enum LayoutEdit {
     LeaveGroup {
         tab: TabId,
     },
+    /// A member leaves, whichever window shows it: the group's list is in
+    /// every window's status line (#117).
+    LeaveMember {
+        window: WindowId,
+        tab: TabId,
+    },
     EndGroup,
 }
 
@@ -3615,6 +3621,9 @@ fn apply_layout_edit(
                 .map(|_| None)
         }
         LayoutEdit::LeaveGroup { tab } => return windows.leave_group(window, tab).map(|()| None),
+        LayoutEdit::LeaveMember { window, tab } => {
+            return windows.leave_group(window, tab).map(|()| None)
+        }
         LayoutEdit::EndGroup => {
             windows.end_group();
             return Ok(None);
@@ -3668,6 +3677,7 @@ fn apply_layout_edit(
         LayoutEdit::JoinGroup { .. }
         | LayoutEdit::JoinPane { .. }
         | LayoutEdit::LeaveGroup { .. }
+        | LayoutEdit::LeaveMember { .. }
         | LayoutEdit::EndGroup => unreachable!("group edits are applied above"),
     })
 }
@@ -5008,6 +5018,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             paste_forget,
             group_join_check,
             group::group_members,
+            group::group_overview,
             group::group_paste_send,
             group::group_paste_check,
             group::session_safety,

@@ -17267,6 +17267,62 @@ async function multiSend({
     "two tabs joined the multi-send group (header button, Ctrl+Shift+M), marked on their tabs and terminals",
   );
 
+  // The group is impossible to miss (#117): the status line says it, every
+  // member's terminal has the multi-send frame (and the outsider none), and
+  // the list names the members, with Leave for each.
+  const statusGroup = () =>
+    evaluate(`(() => {
+      const item = document.querySelector("[data-status-group]");
+      return item ? item.textContent.trim() : null;
+    })()`);
+  await until(
+    "the status line's multi-send item",
+    async () =>
+      (await statusGroup()) === "Multi-send: 2 sessions, 0 production",
+  );
+  for (const member of [a, b]) {
+    if (!(await exists(`${slot(member)} .group-frame`)))
+      fail(`the member in tab ${member} has no multi-send frame`);
+  }
+  if (await exists(`${slot(c)} .group-frame`))
+    fail("the tab outside the group has the multi-send frame");
+  if (await exists("[data-group-warning]"))
+    fail("a group of lab devices warns about production");
+  await clickOn("[data-status-group]");
+  await until("the list of members", () => exists("[data-group-list]"));
+  const listed = await evaluate(
+    `[...document.querySelectorAll("[data-group-member]")].map((row) => row.dataset.groupLink)`,
+  );
+  if (json(listed) !== json(["connected", "connected"]))
+    fail(`the list of members shows ${json(listed)}`);
+  await screenshot("multi-send-list");
+  // Leave takes a member out (the last to join, b), from the list.
+  await evaluate(
+    `[...document.querySelectorAll("[data-group-leave]")].at(-1).click()`,
+  );
+  await until(
+    "b left from the list",
+    async () =>
+      (await tabOf(b)).member === null &&
+      (await statusGroup()) === "Multi-send: 1 session, 0 production",
+  );
+  await pressKey(evaluate, "Escape");
+  await until(
+    "the list closed",
+    async () => !(await exists("[data-group-list]")),
+  );
+  await show(b);
+  await focusTerminal(b);
+  await toggleShortcut();
+  await until(
+    "b joined again",
+    async () =>
+      (await statusGroup()) === "Multi-send: 2 sessions, 0 production",
+  );
+  step(
+    "the status line said Multi-send: 2 sessions, 0 production; both members had the frame and the outsider none; the list named the members and Leave took one out",
+  );
+
   // Typed in b: a (hidden) gets it too, c does not.
   await type("multisend1\r");
   await until("the typing in the member typed in", () => ran(b, "multisend1"));
@@ -17479,6 +17535,63 @@ async function multiSend({
     );
     step(
       "a production session (and its pane) asked before joining, Cancel focused; Cancel kept it out, Add joined it",
+    );
+
+    // The frame cannot pass for the production border, and both show
+    // together; the terminal being typed in says the group holds production
+    // (#117).
+    await until("the status line counts the production member", async () =>
+      /, 1 production$/.test((await statusGroup()) ?? ""),
+    );
+    await show(d);
+    await focusTerminal(d);
+    await until("the warning in the production member", () =>
+      exists(`${slot(d)} [data-group-warning]`),
+    );
+    const frames = await evaluate(`(() => {
+      const session = document.querySelector(${json(`${slot(d)} .session`)});
+      const frame = session.querySelector(".group-frame");
+      const own = getComputedStyle(session);
+      const dashed = getComputedStyle(frame);
+      return {
+        environment: session.dataset.environment,
+        edge: own.borderTopWidth + " " + own.borderTopStyle,
+        frame: dashed.borderTopWidth + " " + dashed.borderTopStyle,
+        edgeColor: own.borderTopColor,
+        frameColor: dashed.borderTopColor,
+        warning: session.querySelector("[data-group-warning]").textContent.replace(/\s+/g, " ").trim(),
+      };
+    })()`);
+    if (
+      frames.environment !== "production" ||
+      frames.edge !== "3px solid" ||
+      frames.frame !== "2px dashed" ||
+      frames.edgeColor === frames.frameColor ||
+      !/production device/.test(frames.warning)
+    )
+      fail(`the production member's frames are ${json(frames)}`);
+    await screenshot("multi-send-production-frame");
+    // Typed in a lab member, the group still says it.
+    await show(b);
+    await focusTerminal(b);
+    await until("the warning in a lab member", () =>
+      exists(`${slot(b)} [data-group-warning]`),
+    );
+    await clickOn("[data-status-group]");
+    await until("the list of members", () => exists("[data-group-list]"));
+    const marked = await evaluate(
+      `[...document.querySelectorAll("[data-group-member-production=true]")].map((row) => row.dataset.groupMember)`,
+    );
+    if (json(marked) !== json(["ms-prod"]))
+      fail(`the list marks ${json(marked)} as production`);
+    await pressKey(evaluate, "Escape");
+    await until(
+      "the list closed",
+      async () => !(await exists("[data-group-list]")),
+    );
+    await show(d);
+    step(
+      "with a production member the status line counted it, its terminal showed the dashed frame inside the solid production edge, the focused terminals said the group holds production, and the list marked it",
     );
 
     // A member's own shortcuts stay its own: Ctrl+C with a selection
@@ -18028,6 +18141,25 @@ async function sessionWindows({ evaluate, devtools, screenshot, step }) {
     fail("the moved member's tab has no multi-send marker");
   step(
     "the member that moved stayed in the group: its window and the main window show Multi-send 3",
+  );
+  // The status line of every window says it, and the list is the same
+  // (#117).
+  const statusIn = (target) =>
+    target.evaluate(
+      `document.querySelector("[data-status-group]")?.textContent.trim() ?? null`,
+    );
+  for (const [where, target] of [
+    ["the main window", { evaluate }],
+    ["the session window", window],
+  ]) {
+    await until(`${where}'s status line says the group`, async () =>
+      /^Multi-send: 3 sessions, 0 production$/.test(
+        (await statusIn(target)) ?? "",
+      ),
+    );
+  }
+  step(
+    "the status line of the main window and of the session window both say Multi-send: 3 sessions, 0 production",
   );
 
   // Typing in it reaches the members in the main window, without a click.

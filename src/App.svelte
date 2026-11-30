@@ -2724,7 +2724,12 @@
       </div>
     {/if}
   </div>
-  <StatusLine vault={profiles.vault} session={statusSession} />
+  <StatusLine
+    vault={profiles.vault}
+    session={statusSession}
+    {layout}
+    onedit={(change) => void edit(change, undefined, false)}
+  />
 </div>
 
 {#if tabMenu}
