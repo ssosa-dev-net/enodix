@@ -5,6 +5,7 @@
   import { Terminal } from "@xterm/xterm";
   import { onMount, tick, untrack } from "svelte";
   import { webglRenderer } from "./renderer";
+  import { BellScanner } from "./bell";
   import ForwardsMarker from "./ForwardsMarker.svelte";
   import MultiSendWaiting from "./MultiSendWaiting.svelte";
   import { isTyping, terminalInput, type TerminalInput } from "./terminalInput";
@@ -127,6 +128,10 @@
     focusRequest?: number;
     /** Told every state the session goes through. */
     onstate?: (state: SessionState) => void;
+    /** Told when the terminal rings its bell, and when output arrives:
+     * what the tab marks while it is not shown (#106). */
+    onbell?: () => void;
+    onactivity?: () => void;
     /** Called when the user leaves this session's view. */
     ondismiss: () => void;
     /** Called with this session's id when the user duplicates it. */
@@ -188,6 +193,8 @@
     focused,
     focusRequest = 0,
     onstate,
+    onbell,
+    onactivity,
     ondismiss,
     onduplicate,
     onpasswordlogin,
@@ -1009,6 +1016,8 @@
   /** Turns keyword highlighting on or off, for the theme's colours. */
   let updateHighlights: (on: boolean, dark: boolean) => void = () => {};
 
+  const bells = new BellScanner();
+
   onMount(() => {
     const chosen = untrack(() => preferences.current);
     const terminal = new Terminal({
@@ -1537,6 +1546,10 @@
         // Acknowledged once xterm.js has parsed it, so a flood of output
         // never queues up faster than the terminal can show it.
         onOutput: (bytes, consumed) => {
+          onactivity?.();
+          // Read here, not from xterm.js: a tab not shown holds its output.
+          if (preferences.current.bell !== "off" && bells.feed(bytes))
+            onbell?.();
           if (status.state === "connecting") bannerShown = true;
           deliver(bytes, consumed);
         },

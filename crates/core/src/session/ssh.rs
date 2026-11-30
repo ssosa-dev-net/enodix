@@ -1730,6 +1730,13 @@ async fn shell_on(
         match channel.wait().await {
             Some(ChannelMsg::Success) => return Ok((channel, early_output)),
             Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                // Kept whole until the shell is confirmed, so bounded (#98).
+                if early_output.len() + data.len() > super::MAX_OUTPUT_BEFORE_SHELL {
+                    return Err(ShellRefusal::Failed(OpenError::Protocol(format!(
+                        "the device printed more than {} MiB before confirming the shell",
+                        super::MAX_OUTPUT_BEFORE_SHELL / (1024 * 1024)
+                    ))));
+                }
                 early_output.extend_from_slice(&data);
             }
             Some(ChannelMsg::Failure) => {

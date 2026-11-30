@@ -331,7 +331,9 @@
   let product = $state("");
   appName().then((value) => (product = value));
   const activeName = $derived(
-    activeTab === null ? "" : (sessions[activeTab]?.record.name ?? ""),
+    activeTab === null
+      ? ""
+      : (layout?.labels?.[activeTab] ?? sessions[activeTab]?.record.name ?? ""),
   );
   $effect(() => {
     if (!activeName) return;
@@ -897,7 +899,7 @@
       if (!session) return null;
       return {
         view: null,
-        name: session.record.name,
+        name: layout?.labels?.[tab] ?? session.record.name,
         title: session.record.title,
         role: session.record.role,
         environment: session.record.safety.environment,

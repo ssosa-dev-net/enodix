@@ -199,6 +199,7 @@
     viewOf,
   } from "./lib/layout";
   import ClosedTab from "./lib/ClosedTab.svelte";
+  import { TabMarks } from "./lib/tabMarks.svelte";
   import RestoreBar from "./lib/RestoreBar.svelte";
   import SaveLayout from "./lib/SaveLayout.svelte";
   import Save from "@lucide/svelte/icons/save";
@@ -564,6 +565,7 @@
         delete sessions[tab];
         delete states[tab];
         delete sizes[tab];
+        marks.forget(tab);
       }
     }
   }
@@ -1008,6 +1010,75 @@
       : [],
   );
 
+  // A tab's own name and what it did while it was not shown (#106).
+
+  /** The tab being renamed in its bar. */
+  let renamingTab = $state<TabId | null>(null);
+  /** What each tab not shown did since it was last shown. */
+  const marks = new TabMarks();
+
+  /** Ends a rename of `tab`: `name` is the new one, "" the default again,
+   * null leaves it. The name is kept for this session (and in a layout kept
+   * for later, for a host's tab). */
+  function finishRename(tab: TabId, name: string | null) {
+    if (renamingTab === tab) renamingTab = null;
+    const session = sessions[tab];
+    if (!session || name === null) {
+      requestKeys();
+      return;
+    }
+    // The core keeps the name, so that it goes with the session into a
+    // window and back, and into a layout kept for later.
+    const label = name.trim();
+    void edit(
+      {
+        kind: "renameTab",
+        tab,
+        label: label === session.name ? null : label,
+      },
+      undefined,
+      false,
+    );
+    requestKeys();
+  }
+
+  /** The tab printed something: marked if it is not shown. A bell counts
+   * for more and is not taken back by output after it. */
+  function noteActivity(tab: TabId, kind: "output" | "bell") {
+    marks.note(tab, kind, !!placement.get(tab)?.shown);
+  }
+
+  let ringer: AudioContext | undefined;
+  /** A short beep, with no file: the preference's sound. */
+  function beep() {
+    try {
+      ringer ??= new AudioContext();
+      const tone = ringer.createOscillator();
+      const gain = ringer.createGain();
+      tone.frequency.value = 880;
+      gain.gain.value = 0.05;
+      tone.connect(gain).connect(ringer.destination);
+      tone.start();
+      tone.stop(ringer.currentTime + 0.12);
+    } catch {
+      // No sound device: the mark still shows.
+    }
+  }
+
+  function ring(tab: TabId) {
+    marks.ring(
+      tab,
+      preferences.current.bell,
+      !!placement.get(tab)?.shown,
+      beep,
+    );
+  }
+
+  // A tab that is shown has been seen.
+  $effect(() => {
+    marks.seen((tab) => !!placement.get(tab)?.shown);
+  });
+
   const handlers: PaneHandlers = {
     tab(tab) {
       const shows = layout ? viewOf(layout, tab) : null;
@@ -1031,12 +1102,14 @@
       if (!session) return null;
       return {
         view: null,
-        name: session.name,
+        name: layout?.labels?.[tab] ?? session.name,
         title: session.title,
         role: roleOf(session),
         environment: safetyOf(session).environment,
         state: tabState(tab),
         member: inGroup(tab),
+        unseen: marks.of(tab),
+        renamed: !!layout?.labels?.[tab],
       };
     },
     activate: (tab) => {
@@ -1056,6 +1129,38 @@
     refocus: () => requestKeys(),
     split: (pane, direction) => void edit({ kind: "split", pane, direction }),
     closePane: (pane) => void edit({ kind: "closePane", pane }),
+    renaming: () => renamingTab,
+    startRename: (tab) => {
+      if (sessions[tab]) renamingTab = tab;
+    },
+    rename: (tab, name) => finishRename(tab, name),
+    tabList: (pane, x, y) => {
+      const tabs = panes.find((each) => each.id === pane)?.tabs ?? [];
+      tabMenu = {
+        x,
+        y,
+        entries: tabs.flatMap((each) => {
+          const info = handlers.tab(each);
+          if (!info) return [];
+          const mark =
+            info.unseen === "bell"
+              ? " (rang the bell)"
+              : info.unseen === "output"
+                ? " (new output)"
+                : "";
+          return [
+            {
+              id: `tab-${each}`,
+              label: `${info.name}${info.name === info.title ? "" : ` — ${info.title}`}${mark}`,
+              run: () => {
+                requestKeys();
+                void edit({ kind: "activate", tab: each });
+              },
+            },
+          ];
+        }),
+      };
+    },
     divider: (pane, direction, ratio) =>
       void edit(
         { kind: "setDivider", pane, direction, ratio },
@@ -1070,6 +1175,15 @@
         y,
         entries: [
           ...actions,
+          ...(sessions[tab]
+            ? [
+                {
+                  id: "rename-tab",
+                  label: "Rename tab",
+                  run: () => (renamingTab = tab),
+                },
+              ]
+            : []),
           {
             id: "close-tab",
             label: "Close tab",
@@ -2320,6 +2434,8 @@
                 {focused}
                 {focusRequest}
                 onstate={(state) => (states[tab] = state.state)}
+                onbell={() => ring(tab)}
+                onactivity={() => noteActivity(tab, "output")}
                 ondismiss={() => dismiss(tab)}
                 onduplicate={(id) => duplicate(tab, id)}
                 onpasswordlogin={passwordLogin(tab, session)}

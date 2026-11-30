@@ -544,6 +544,7 @@ fn the_layout_reaches_the_interface_as_a_tree() {
                 a.0.to_string(): { "kind": "session" },
                 b.0.to_string(): { "kind": "session" },
             },
+            "labels": {},
             "revision": layout.revision(),
         })
     );
@@ -878,4 +879,110 @@ fn a_pane_going_away_with_its_last_tab_gives_its_room_to_the_others() {
     layout.move_tab(tabs[1], third, 0).unwrap();
     assert_eq!(layout.panes(), vec![second, third]);
     near(&shares(&layout), &[0.30 / 0.55, 0.25 / 0.55]);
+}
+
+// A tab's own name (#106).
+
+#[test]
+fn a_session_tab_can_be_given_a_name_of_its_own_and_the_interface_sees_it() {
+    let mut layout = Layout::new();
+    let [a, b] = open(&mut layout, 2)[..] else {
+        unreachable!()
+    };
+    let before = layout.revision();
+
+    layout.rename_tab(a, Some("edge-1")).unwrap();
+
+    assert_eq!(layout.label_of(a), Some("edge-1"));
+    assert_eq!(
+        layout.label_of(b),
+        None,
+        "the other tab keeps the host's name"
+    );
+    assert!(
+        layout.revision() > before,
+        "a change the interface must adopt"
+    );
+    assert_eq!(
+        serde_json::to_value(&layout).unwrap()["labels"],
+        json!({ a.0.to_string(): "edge-1" })
+    );
+}
+
+#[test]
+fn an_empty_name_gives_the_hosts_name_back_and_a_name_is_trimmed_and_cut() {
+    let mut layout = Layout::new();
+    let a = layout.open_tab();
+    layout.rename_tab(a, Some("  edge-1  ")).unwrap();
+    assert_eq!(layout.label_of(a), Some("edge-1"));
+
+    layout.rename_tab(a, Some("   ")).unwrap();
+    assert_eq!(layout.label_of(a), None);
+    layout.rename_tab(a, Some("again")).unwrap();
+    layout.rename_tab(a, None).unwrap();
+    assert_eq!(layout.label_of(a), None);
+
+    layout.rename_tab(a, Some(&"x".repeat(200))).unwrap();
+    assert_eq!(layout.label_of(a).unwrap().chars().count(), 80);
+}
+
+#[test]
+fn renaming_to_what_it_already_is_changes_nothing() {
+    let mut layout = Layout::new();
+    let a = layout.open_tab();
+    layout.rename_tab(a, Some("edge-1")).unwrap();
+    let before = layout.revision();
+
+    layout.rename_tab(a, Some("edge-1")).unwrap();
+    layout.rename_tab(a, Some(" edge-1 ")).unwrap();
+
+    assert_eq!(layout.revision(), before);
+    let b = layout.open_tab();
+    let before = layout.revision();
+    layout.rename_tab(b, None).unwrap();
+    assert_eq!(layout.revision(), before, "no name to give back");
+}
+
+#[test]
+fn a_view_tab_or_an_unknown_tab_is_not_renamed_and_a_closed_tab_forgets_its_name() {
+    let mut layout = Layout::new();
+    let view = layout.open_view(preferences()).unwrap();
+    assert_eq!(
+        layout.rename_tab(view, Some("x")),
+        Err(LayoutError::NotASession(view))
+    );
+    assert_eq!(
+        layout.rename_tab(TabId(999), Some("x")),
+        Err(LayoutError::NoSuchTab(TabId(999)))
+    );
+    let a = layout.open_tab();
+    layout.rename_tab(a, Some("edge-1")).unwrap();
+
+    layout.close_tab(a).unwrap();
+
+    assert_eq!(layout.label_of(a), None);
+    assert_eq!(serde_json::to_value(&layout).unwrap()["labels"], json!({}));
+}
+
+#[test]
+fn a_name_has_no_control_characters_and_no_characters_that_reorder_text() {
+    let mut layout = Layout::new();
+    let a = layout.open_tab();
+
+    layout
+        .rename_tab(
+            a,
+            Some(" a\u{7}b\u{1b}[31mc\nd\u{202e}e\u{0}f\tg\u{2066}h "),
+        )
+        .unwrap();
+    assert_eq!(layout.label_of(a), Some("ab[31mcdefgh"));
+
+    // A name that is only such characters is no name.
+    layout.rename_tab(a, Some("\u{7}\u{1b}\n\u{202e}")).unwrap();
+    assert_eq!(layout.label_of(a), None);
+
+    // The cap counts what is kept.
+    let long = format!("\u{7}{}", "x".repeat(200));
+    layout.rename_tab(a, Some(&long)).unwrap();
+    assert_eq!(layout.label_of(a).unwrap(), "x".repeat(80));
 }

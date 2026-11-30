@@ -188,6 +188,7 @@ fn the_interface_sees_its_windows_layout_with_that_windows_members() {
                 a.0.to_string(): { "kind": "session" },
                 b.0.to_string(): { "kind": "session" },
             },
+            "labels": {},
             "revision": revision(&windows, MAIN),
         })
     );
@@ -1731,5 +1732,68 @@ fn a_local_shell_stays_out_of_the_group_in_another_window() {
     assert_eq!(
         windows.join_group(other, moved),
         Err(LayoutError::NeverJoins(moved))
+    );
+}
+
+// A tab's own name goes with its session (#106).
+
+#[test]
+fn a_tabs_own_name_follows_its_session_into_a_window_and_back() {
+    let mut windows = Windows::new();
+    let session_window = windows.open_session_window();
+    let [a, b] = open(&mut windows, MAIN, 2)[..] else {
+        unreachable!()
+    };
+    windows.attach_session(MAIN, a, SessionId(1)).unwrap();
+    windows.attach_session(MAIN, b, SessionId(2)).unwrap();
+    windows
+        .layout_mut(MAIN)
+        .unwrap()
+        .rename_tab(a, Some("edge-1"))
+        .unwrap();
+
+    // Into a window of its own...
+    let there = windows.move_session(MAIN, a, session_window).unwrap();
+    assert_eq!(
+        windows.layout(session_window).unwrap().label_of(there),
+        Some("edge-1")
+    );
+    // ...and the name is gone from where it left.
+    assert_eq!(windows.layout(MAIN).unwrap().label_of(a), None);
+
+    // Renamed there, and docked back: the new name comes with it.
+    windows
+        .layout_mut(session_window)
+        .unwrap()
+        .rename_tab(there, Some("edge-1 (lab)"))
+        .unwrap();
+    let back = windows.move_session(session_window, there, MAIN).unwrap();
+    assert_eq!(
+        windows.layout(MAIN).unwrap().label_of(back),
+        Some("edge-1 (lab)")
+    );
+    // The tab that was never renamed has none.
+    assert_eq!(windows.layout(MAIN).unwrap().label_of(b), None);
+}
+
+#[test]
+fn a_session_window_that_goes_away_hands_its_sessions_to_the_main_window_with_their_names() {
+    let mut windows = Windows::new();
+    let session_window = windows.open_session_window();
+    let a = open(&mut windows, MAIN, 1)[0];
+    windows.attach_session(MAIN, a, SessionId(1)).unwrap();
+    let there = windows.move_session(MAIN, a, session_window).unwrap();
+    windows
+        .layout_mut(session_window)
+        .unwrap()
+        .rename_tab(there, Some("core-1"))
+        .unwrap();
+
+    let handed = windows.hand_to_main(session_window).unwrap();
+
+    assert_eq!(handed.len(), 1);
+    assert_eq!(
+        windows.layout(MAIN).unwrap().label_of(handed[0].tab),
+        Some("core-1")
     );
 }

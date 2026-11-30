@@ -51,6 +51,9 @@ export interface Preferences {
   localShell: string;
   /** The terminal's colour scheme (#24). */
   colorScheme: ColorScheme;
+  /** What a terminal's bell does: nothing, mark a tab that is not shown, or
+   * play a sound too (#106). */
+  bell: "off" | "mark" | "sound";
   /** Colours set over the scheme's, by `COLOR_NAMES`, each `#rrggbb`. */
   customColors: Record<string, string>;
   /** Shortcuts moved off their default key: action id → chord (#24). */
@@ -102,6 +105,7 @@ export const preferences = $state({
     leftPanelHidden: false,
     localShell: "",
     colorScheme: "default",
+    bell: "mark",
     customColors: {},
     shortcuts: {},
     snippetKeys: {},

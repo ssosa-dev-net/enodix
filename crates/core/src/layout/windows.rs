@@ -773,7 +773,20 @@ impl Windows {
             .sessions
             .get(&Member { window: from, tab })
             .copied();
+        let label = self
+            .layouts
+            .get(&from)
+            .and_then(|layout| layout.label_of(tab))
+            .map(str::to_owned);
         let moved = self.layouts.get_mut(&to).expect("checked above").open_tab();
+        // The name the user gave the tab goes with its session (#106).
+        if let Some(label) = label {
+            let _ = self
+                .layouts
+                .get_mut(&to)
+                .expect("checked above")
+                .rename_tab(moved, Some(&label));
+        }
         if let Some(session) = session {
             self.group.sessions.insert(
                 Member {
