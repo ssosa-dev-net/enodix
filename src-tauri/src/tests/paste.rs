@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use enodix_core::session::INPUT_ROOM;
+use tauri::ipc::InvokeResponse;
 
 use serde_json::{json, Value};
 use tauri::async_runtime::block_on;
@@ -356,10 +357,12 @@ fn an_x10_mouse_report_that_reads_as_nel_is_sent() {
 }
 
 /// A pasted line waits in the shell while the session holds a megabyte of
-/// input the device has not taken (#98), and a close ends the wait at once:
-/// the session closes, and the line is answered.
+/// input the device has not taken (#98). A window closing the session
+/// tells the shell first (`session_paste_stop`): the line waiting, and the
+/// next one with no room, are answered as not sent at once, so the close
+/// queued behind them goes, and the session closes.
 #[test]
-fn a_pasted_line_waits_for_room_and_a_close_ends_the_wait() {
+fn a_pasted_line_waits_for_room_and_closing_the_session_stops_the_paste() {
     let server = block_on(TestSshServer::start());
     let (_temp, root) = workspace(&server, "");
     let app = TestApp::start();
@@ -391,22 +394,40 @@ fn a_pasted_line_waits_for_room_and_a_close_ends_the_wait() {
             }),
         );
         if answered.recv_timeout(Duration::from_secs(2)).is_err() {
-            held = Some((index, answered));
+            held = Some((index, answered, index + 1));
             break;
         }
     }
-    let Some((index, answered)) = held else {
+    let Some((index, answered, next)) = held else {
         panic!("every pasted line was answered at once: none waited for room");
     };
     // Not before the session held a megabyte.
     assert!(index * 1000 >= INPUT_ROOM, "held at line {index}");
 
+    let sent = |answer: InvokeResponse| match answer {
+        InvokeResponse::Ok(body) => body.deserialize::<Value>().unwrap(),
+        InvokeResponse::Err(error) => panic!("session_input failed: {}", error.0),
+    };
     let closing = Instant::now();
-    session.close();
-    assert!(
-        answered.recv_timeout(Duration::from_secs(5)).is_ok(),
-        "the held line was still waiting after the close"
+    app.call("session_paste_stop", json!({ "id": session.id }));
+    let answer = answered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the held line was still waiting after the stop");
+    assert_eq!(sent(answer), false, "the held line was sent");
+    // The next line, queued before the close: not sent, and not held.
+    let line = planned["lines"][next].as_str().unwrap().replace('\n', "\r");
+    let answer = app.call(
+        "session_input",
+        json!({
+            "id": session.id,
+            "data": line.as_bytes(),
+            "origin": "pasted",
+            "paste": null,
+            "token": planned["token"],
+        }),
     );
+    assert_eq!(answer, false);
+    session.close();
     assert_eq!(session.closed()["state"], "closed");
     assert!(closing.elapsed() < Duration::from_secs(5));
 }

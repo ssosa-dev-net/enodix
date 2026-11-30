@@ -1504,20 +1504,24 @@ describe("what a tab tells the page (#106)", () => {
 
 // #98: the shell holds a pasted line until the device has room for it. A
 // close, a Disconnect or a tab closed must not wait behind that line: the
-// stand-in shell below holds every pasted line until the session is closed
-// or discarded, as the shell does for a device that never reads.
+// stand-in shell below holds every pasted line as the shell does for a
+// device that never reads, until it is told the session is being closed
+// (`session_paste_stop`): then it answers the line waiting, and every
+// pasted line after it, as not sent (`false`).
 describe("a paste the device does not take does not hold a close back", () => {
-  /** Holds each pasted line until `session_close` or `session_discard`. */
+  /** Holds each pasted line until `session_paste_stop`. */
   function deviceNotReading() {
-    const held: Array<() => void> = [];
-    const release = () => held.splice(0).forEach((done) => done());
-    shell.answer("session_input", (args) =>
-      args.origin === "pasted"
-        ? new Promise<void>((done) => held.push(done))
-        : undefined,
-    );
-    shell.answer("session_close", release);
-    shell.answer("session_discard", release);
+    const held: Array<(sent: boolean) => void> = [];
+    let stopping = false;
+    shell.answer("session_input", (args) => {
+      if (args.origin !== "pasted") return true;
+      if (stopping) return false;
+      return new Promise<boolean>((done) => held.push(done));
+    });
+    shell.answer("session_paste_stop", () => {
+      stopping = true;
+      held.splice(0).forEach((done) => done(false));
+    });
   }
 
   const shown = () => {
@@ -1559,11 +1563,19 @@ describe("a paste the device does not take does not hold a close back", () => {
       .querySelector<HTMLButtonElement>('[data-session-action="disconnect"]')!
       .click();
     await settle();
+    // The shell was told first, then the input queued before the close
+    // went (and was not sent), then the close.
+    const order = shell.calls.map((call) => call.command);
+    expect(order.indexOf("session_paste_stop")).toBeGreaterThan(-1);
     expect(shell.called("session_close")).toHaveLength(1);
-    // The line queued behind the held one was dropped, never sent.
-    await settle();
-    expect(pasted().map((each) => each.text)).toEqual(["show version\r"]);
-    expect(shown()).toContain("Paste stopped: 1 line was not sent.");
+    expect(order.lastIndexOf("session_input")).toBeLessThan(
+      order.indexOf("session_close"),
+    );
+    expect(pasted().map((each) => each.text)).toEqual([
+      "show version\r",
+      "show clock\r",
+    ]);
+    expect(shown()).toContain("Paste stopped: 2 lines were not sent.");
   });
 
   test("closing the tab discards the session at once", async () => {
@@ -1571,8 +1583,8 @@ describe("a paste the device does not take does not hold a close back", () => {
     unmount(component!);
     component = null;
     await settle();
+    expect(shell.called("session_paste_stop")).toHaveLength(1);
     expect(shell.called("session_discard")).toHaveLength(1);
-    expect(pasted().map((each) => each.text)).toEqual(["show version\r"]);
   });
 
   test("without a paste held, a close still goes after the input before it", async () => {

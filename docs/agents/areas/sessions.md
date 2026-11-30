@@ -1515,32 +1515,43 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   during a paste that waits goes after it, as before.
   A close is never held back by a paste (the #252 review: the first
   version made `close` and `discard`, which wait for the input queued
-  before them, wait behind a line the shell held, so closing the tab or
-  Disconnect no longer stopped a paste to a device that reads nothing).
-  In `session.ts`, `close` and `discard` go through `stopSession`: the
-  pasted lines still queued in the window are dropped (`pasteStops`,
-  `queuedPasted`), and if the call in flight is a pasted line
-  (`pasteInFlight`) the close is sent at once; the core's close ends the
-  shell's wait, and the line is not written. Other input queued goes
-  first, as before (#220). `close()` returns how many lines it dropped,
-  and Disconnect (or cancelling the login) says "Paste stopped: N lines
+  before them (#220), wait behind a line the shell held, so closing the
+  tab or Disconnect no longer stopped a paste to a device that reads
+  nothing). In `session.ts`, `close` and `discard` go through
+  `stopSession`: it sends `session_paste_stop` at once, ahead of the
+  queue, then the close once the input queued before it has gone, as
+  before. The shell (`PasteStops`) then stops holding that session's
+  pasted lines: one waiting for room, and any that comes before the
+  close and finds none, is not written and answered `false`
+  (`session_input` answers `true` otherwise); a line with room still
+  goes, so a device that reads keeps getting the lines pasted before
+  the close, in order. The queue drains at once, and the close follows;
+  `session_close` and `session_discard` clear the stop. `close()`
+  resolves to how many pasted lines were answered `false`, and
+  Disconnect (or cancelling the login) says "Paste stopped: N lines
   were not sent." Tests: `edge_telnet.rs`
   `a_device_that_reads_nothing_cannot_make_the_session_keep_input_without_bound`
-  (fails with the limit taken out: every piece is taken),
+  (fails with the limit taken out: every piece is taken; checks
+  `Fanout::full`),
   `a_paste_that_waits_for_room_arrives_whole_at_a_device_that_reads_late`
   (20 MiB in 1 KiB lines, each after `input_room`),
   `closing_a_session_ends_the_wait_for_its_room`, on
   `RawDevice::reading_when_let_go`; unit tests in `session::input`.
   Shell: `paste.rs`
-  `a_pasted_line_waits_for_room_and_a_close_ends_the_wait` (4,000 lines of
-  1,000 bytes to a device reading a minute late: a line waits once the
-  session holds a megabyte, and `session_close` ends the wait; fails
-  with the wait taken out), with `TestApp::invoke_later`. Interface:
+  `a_pasted_line_waits_for_room_and_closing_the_session_stops_the_paste`
+  (4,000 lines of 1,000 bytes to the test SSH server reading a minute
+  late: a line waits once the session holds a megabyte; after
+  `session_paste_stop` it and the next line are answered `false` at
+  once, and the close closes; fails with the wait taken out, and with
+  the stop doing nothing), with `TestApp::invoke_later`. Interface:
   `TerminalSession.test.ts`, "a paste the device does not take does not
-  hold a close back" (Disconnect and closing the tab send the close at
-  once and drop the queued lines, said on the terminal; a typed key in
-  flight still goes before the close; the first two fail without
-  `stopSession`). Not covered by a test: an SSH or serial device that
-  stops reading in the core (the count is the same code; the telnet
-  tests show it end to end, and the shell test does on SSH), and a
-  typed key or reply refused past the limit, which nothing says.
+  hold a close back" (a stand-in shell that holds pasted lines until
+  `session_paste_stop`: Disconnect sends the stop, the queued line, then
+  the close, and says "Paste stopped: 2 lines were not sent"; closing
+  the tab discards at once; a typed key in flight still goes before the
+  close; the first two fail with `main`'s `session.ts`), and "queued
+  input and what would end its connection" (#220) still passes.
+  Not covered by a test: a serial device that stops reading (the count
+  is the same code; the telnet tests show it in the core, and the shell
+  test on SSH), and a typed key or reply refused past the limit, which
+  nothing says.

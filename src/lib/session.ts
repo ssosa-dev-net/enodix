@@ -264,11 +264,11 @@ export interface Session {
   decideLoginBackup(decision: LoginBackupDecision): void;
   resize(size: TerminalSize): void;
   /**
-   * Closes the session. Pasted lines not yet sent are dropped, so that a
-   * paste to a device that takes input slowly does not hold the close
-   * back (#98): returns how many.
+   * Closes the session once the input queued before it has gone. A paste
+   * to a device that takes input slowly, or not at all, does not hold it
+   * back (#98): resolves to how many pasted lines were not sent.
    */
-  close(): number;
+  close(): Promise<number>;
   /**
    * Opens the session again once it has closed. A session to a workspace
    * host connects as the host's settings and credential profile are now
@@ -584,30 +584,13 @@ const connections = new Map<number, number>();
 const droppedPasted = new Map<number, number>();
 
 /**
- * Counts each session's closes and discards from this window (#98): a
- * pasted line queued before one is never sent, so a close is not held
- * back by a paste the device takes slowly.
+ * Pasted lines the shell answered as not sent because the session was
+ * being closed (#98), by session id: counted from `stopSession` on.
  */
-const pasteStops = new Map<number, number>();
-
-/** Pasted lines queued and not yet sent to the shell, by session id. */
-const queuedPasted = new Map<number, number>();
-
-/**
- * Sessions whose call in flight is a pasted line. The shell holds such a
- * line until the device has room for it (#98), so a close does not wait
- * behind it.
- */
-const pasteInFlight = new Set<number>();
+const notSentPasted = new Map<number, number>();
 
 const isPasted = (args: Record<string, unknown>) =>
   args.origin === "pasted" || args.origin === "group-paste";
-
-const add = (counts: Map<number, number>, id: number, by: number) => {
-  const count = (counts.get(id) ?? 0) + by;
-  if (count > 0) counts.set(id, count);
-  else counts.delete(id);
-};
 
 /**
  * Sends input to the session `id` (`session_input`, `session_write`) one
@@ -625,19 +608,16 @@ function sendInOrder(
 ) {
   const connection = connections.get(id) ?? 0;
   const pasted = isPasted(args);
-  const stops = pasteStops.get(id) ?? 0;
-  if (pasted) add(queuedPasted, id, 1);
   const start = () => {
-    if (pasted) add(queuedPasted, id, -1);
     // Queued for a connection that has ended: never sent to the next.
     if ((connections.get(id) ?? 0) !== connection) return dropped();
-    // A pasted line queued before a close: the close took its place.
-    if (pasted && (pasteStops.get(id) ?? 0) !== stops) return Promise.resolve();
     if (!pasted) return invoke(command, { id, ...args });
-    pasteInFlight.add(id);
-    return invoke(command, { id, ...args }).finally(() =>
-      pasteInFlight.delete(id),
-    );
+    // The shell answers `false` for a pasted line it did not send because
+    // the session is being closed and the device had no room (#98).
+    return invoke<boolean | null>(command, { id, ...args }).then((sent) => {
+      if (sent === false && notSentPasted.has(id))
+        notSentPasted.set(id, (notSentPasted.get(id) ?? 0) + 1);
+    });
   };
   const dropped = () => {
     if (pasted) droppedPasted.set(id, (droppedPasted.get(id) ?? 0) + 1);
@@ -657,36 +637,25 @@ function sendInOrder(
 }
 
 /**
- * Closes or discards the session `id` (`command`) from this window. Its
- * pasted lines not yet sent are dropped (#98): a paste to a device that
- * takes input slowly, or not at all, must not hold the close back. The
- * other input queued goes first, as with `sendAfterInput`, unless the call
- * in flight is a pasted line the shell holds for room: then the close goes
- * at once, and ends that wait in the core. Returns how many pasted lines
- * were dropped.
+ * Closes or discards the session `id` (`command`) from this window, once
+ * the input queued before it has been sent (#220). A paste must not hold
+ * it back (#98): the shell holds a pasted line until the device has room
+ * for it, so it is told at once (`session_paste_stop`, not queued) that
+ * the session is being closed. From then on it sends a pasted line only
+ * if there is room for it, and answers the others as not sent, so the
+ * queue drains at once. Resolves to how many pasted lines were not sent.
  */
-function stopSession(id: number, command: string): number {
-  const dropped = queuedPasted.get(id) ?? 0;
-  queuedPasted.delete(id);
-  add(pasteStops, id, 1);
-  if (pasteInFlight.has(id)) send(id, command, {});
-  else sendAfterInput(id, command, {});
-  return dropped;
-}
-
-/**
- * Calls a command on the session `id` once the input already queued has
- * been sent (`send` otherwise): a close or a discard does not overtake the
- * lines before it.
- */
-function sendAfterInput(
-  id: number,
-  command: string,
-  args: Record<string, unknown>,
-) {
+function stopSession(id: number, command: string): Promise<number> {
+  notSentPasted.set(id, 0);
+  send(id, "session_paste_stop", {});
+  const stop = () => {
+    const count = notSentPasted.get(id) ?? 0;
+    notSentPasted.delete(id);
+    send(id, command, {});
+    return count;
+  };
   const queued = writing.get(id);
-  if (!queued) return send(id, command, args);
-  queued.then(() => send(id, command, args));
+  return queued ? queued.then(stop) : Promise.resolve(stop());
 }
 
 /** A session just opened, as the shell returns it. */
@@ -817,7 +786,7 @@ export async function openSession(
       return [lostNote, reconnected.note].filter(Boolean).join(" ") || null;
     },
     discard: () => {
-      stopSession(id, "session_discard");
+      void stopSession(id, "session_discard");
     },
   };
 }
