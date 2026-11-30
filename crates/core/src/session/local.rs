@@ -390,7 +390,8 @@ fn parse_wsl_list(output: &[u8]) -> Vec<String> {
 
 /// What the writer thread does, in order.
 enum Job {
-    Write(Vec<u8>),
+    /// Counted against the session's input until written (#98).
+    Write(super::Input),
 }
 
 /// Runs one local session over `link` until it ends.
@@ -646,8 +647,8 @@ fn write_pty(
     queued: &std_mpsc::Receiver<Job>,
     failed: &mpsc::UnboundedSender<io::Error>,
 ) {
-    while let Ok(Job::Write(bytes)) = queued.recv() {
-        if let Err(error) = writer.write_all(&bytes).and_then(|()| writer.flush()) {
+    while let Ok(Job::Write(input)) = queued.recv() {
+        if let Err(error) = writer.write_all(&input.bytes).and_then(|()| writer.flush()) {
             let _ = failed.send(error);
             return;
         }

@@ -1046,7 +1046,8 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   only bounded by the connect timeout (`early_output`; since #98, at most
   `MAX_OUTPUT_BEFORE_SHELL`, 8 MiB, is kept: past it `shell_on` refuses
   the session with `OpenError::Protocol` "the device printed more than
-  8 MiB before confirming the shell"; second channels too. Test:
+  8 MiB before confirming the shell"; second channels too. The input
+  queues are bounded too, below: "The input queue". Test:
   `edge_ssh.rs`
   `a_server_that_prints_without_end_before_confirming_the_shell_is_refused`,
   whose server, `print_before_shell_without_end`, sends through its
@@ -1481,3 +1482,76 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   out, the connection's `reply_to` still drops the stale answer, and
   every test passes. What it adds is that the browser keeps its card
   asked and does not count a stale Cancel as declining.
+- The input queue (#98, `session/input.rs`). What was written to a
+  session and not yet handed to the device is counted per connection
+  (`InputQueue` on the manager's `SessionHandle`): each
+  `Command::Write(Input)` carries a `Held` that counts its bytes until the
+  transport has handed them on and drops it (SSH: once `data_bytes` took
+  them into the window; telnet: once written to the socket, `Out::held`;
+  serial and local: once the writer thread wrote them; input dropped
+  while connecting, or with a closed session, is let go with it).
+  `Input::map` keeps the count through another encoding and telnet's
+  escaping. `SessionManager::write` and `write_to_sessions` refuse a piece
+  that would take the queue past `MAX_INPUT_QUEUED` (16 MiB;
+  `SessionError::InputFull`, or `Fanout::skipped` and `Fanout::full`);
+  an empty queue takes
+  any piece, so one piece larger than the limit still goes. Before, a
+  device that read nothing (a full SSH window, a serial line held by flow
+  control, a telnet peer that reads nothing) made the session keep all
+  input written to it. `SessionManager::input_room(id)` resolves once the
+  session holds less than `INPUT_ROOM` (1 MiB), or at once for a session
+  that is gone (`NotFound`); closing a session lets its input go, which
+  ends a wait. The shell's `session_input` (now async) waits for it
+  before a pasted line (`Pasted`, `GroupPaste`: a paste goes only to its
+  own session), then checks and writes the line as before; the
+  interface's `sendInOrder` sends the next call only once this one is
+  answered, so the rest of the paste waits in the window, and a paste of
+  any size reaches a slow device whole. A pasted line refused past the
+  limit (one line of more than 15 MiB) is said in the terminal ("Paste
+  not sent", the `paste-refused` event, from `Fanout::full`). Typed
+  input, the terminal's replies (`session_write`), jobs and snippet
+  steps do not wait (jobs and steps write a line and wait for the
+  prompt); past the limit they are refused without a word. A key typed
+  during a paste that waits goes after it, as before.
+  A close is never held back by a paste (the #252 review: the first
+  version made `close` and `discard`, which wait for the input queued
+  before them (#220), wait behind a line the shell held, so closing the
+  tab or Disconnect no longer stopped a paste to a device that reads
+  nothing). In `session.ts`, `close` and `discard` go through
+  `stopSession`: it sends `session_paste_stop` at once, ahead of the
+  queue, then the close once the input queued before it has gone, as
+  before. The shell (`PasteStops`) then stops holding that session's
+  pasted lines: one waiting for room, and any that comes before the
+  close and finds none, is not written and answered `false`
+  (`session_input` answers `true` otherwise); a line with room still
+  goes, so a device that reads keeps getting the lines pasted before
+  the close, in order. The queue drains at once, and the close follows;
+  `session_close` and `session_discard` clear the stop. `close()`
+  resolves to how many pasted lines were answered `false`, and
+  Disconnect (or cancelling the login) says "Paste stopped: N lines
+  were not sent." Tests: `edge_telnet.rs`
+  `a_device_that_reads_nothing_cannot_make_the_session_keep_input_without_bound`
+  (fails with the limit taken out: every piece is taken; checks
+  `Fanout::full`),
+  `a_paste_that_waits_for_room_arrives_whole_at_a_device_that_reads_late`
+  (20 MiB in 1 KiB lines, each after `input_room`),
+  `closing_a_session_ends_the_wait_for_its_room`, on
+  `RawDevice::reading_when_let_go`; unit tests in `session::input`.
+  Shell: `paste.rs`
+  `a_pasted_line_waits_for_room_and_closing_the_session_stops_the_paste`
+  (4,000 lines of 1,000 bytes to the test SSH server reading a minute
+  late: a line waits once the session holds a megabyte; after
+  `session_paste_stop` it and the next line are answered `false` at
+  once, and the close closes; fails with the wait taken out, and with
+  the stop doing nothing), with `TestApp::invoke_later`. Interface:
+  `TerminalSession.test.ts`, "a paste the device does not take does not
+  hold a close back" (a stand-in shell that holds pasted lines until
+  `session_paste_stop`: Disconnect sends the stop, the queued line, then
+  the close, and says "Paste stopped: 2 lines were not sent"; closing
+  the tab discards at once; a typed key in flight still goes before the
+  close; the first two fail with `main`'s `session.ts`), and "queued
+  input and what would end its connection" (#220) still passes.
+  Not covered by a test: a serial device that stops reading (the count
+  is the same code; the telnet tests show it in the core, and the shell
+  test on SSH), and a typed key or reply refused past the limit, which
+  nothing says.

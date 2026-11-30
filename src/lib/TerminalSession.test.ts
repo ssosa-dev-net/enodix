@@ -1502,6 +1502,115 @@ describe("what a tab tells the page (#106)", () => {
   });
 });
 
+// #98: the shell holds a pasted line until the device has room for it. A
+// close, a Disconnect or a tab closed must not wait behind that line: the
+// stand-in shell below holds every pasted line as the shell does for a
+// device that never reads, until it is told the session is being closed
+// (`session_paste_stop`): then it answers the line waiting, and every
+// pasted line after it, as not sent (`false`).
+describe("a paste the device does not take does not hold a close back", () => {
+  /** Holds each pasted line until `session_paste_stop`. */
+  function deviceNotReading() {
+    const held: Array<(sent: boolean) => void> = [];
+    let stopping = false;
+    shell.answer("session_input", (args) => {
+      if (args.origin !== "pasted") return true;
+      if (stopping) return false;
+      return new Promise<boolean>((done) => held.push(done));
+    });
+    shell.answer("session_paste_stop", () => {
+      stopping = true;
+      held.splice(0).forEach((done) => done(false));
+    });
+  }
+
+  const shown = () => {
+    const xterm = (
+      document.querySelector(".terminal") as unknown as {
+        xterm: {
+          buffer: {
+            active: {
+              length: number;
+              getLine(i: number): { translateToString(t: boolean): string };
+            };
+          };
+        };
+      }
+    ).xterm;
+    const lines: string[] = [];
+    for (let i = 0; i < xterm.buffer.active.length; i++)
+      lines.push(xterm.buffer.active.getLine(i)!.translateToString(true));
+    return lines.join("\n");
+  };
+
+  async function pasteHeld() {
+    deviceNotReading();
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(TWO_LINES);
+    await settle();
+    await answerQuestion("send");
+    // The first line is held by the shell; the second waits behind it.
+    expect(pasted().map((each) => each.text)).toEqual(["show version\r"]);
+    return tab;
+  }
+
+  test("Disconnect closes at once, and says the lines it did not send", async () => {
+    await pasteHeld();
+    document.querySelector<HTMLButtonElement>("[data-session-menu]")!.click();
+    await settle();
+    document
+      .querySelector<HTMLButtonElement>('[data-session-action="disconnect"]')!
+      .click();
+    await settle();
+    // The shell was told first, then the input queued before the close
+    // went (and was not sent), then the close.
+    const order = shell.calls.map((call) => call.command);
+    expect(order.indexOf("session_paste_stop")).toBeGreaterThan(-1);
+    expect(shell.called("session_close")).toHaveLength(1);
+    expect(order.lastIndexOf("session_input")).toBeLessThan(
+      order.indexOf("session_close"),
+    );
+    expect(pasted().map((each) => each.text)).toEqual([
+      "show version\r",
+      "show clock\r",
+    ]);
+    expect(shown()).toContain("Paste stopped: 2 lines were not sent.");
+  });
+
+  test("closing the tab discards the session at once", async () => {
+    await pasteHeld();
+    unmount(component!);
+    component = null;
+    await settle();
+    expect(shell.called("session_paste_stop")).toHaveLength(1);
+    expect(shell.called("session_discard")).toHaveLength(1);
+  });
+
+  test("without a paste held, a close still goes after the input before it", async () => {
+    let finish: () => void = () => {};
+    shell.answer(
+      "session_input",
+      () => new Promise<void>((done) => (finish = done)),
+    );
+    const tab = await openTab();
+    await tab.connect();
+    tab.press({ key: "a", code: "KeyA", keyCode: 65 });
+    await settle();
+    document.querySelector<HTMLButtonElement>("[data-session-menu]")!.click();
+    await settle();
+    document
+      .querySelector<HTMLButtonElement>('[data-session-action="disconnect"]')!
+      .click();
+    await settle();
+    // A typed key in flight: the close waits for it, as before (#220).
+    expect(shell.called("session_close")).toHaveLength(0);
+    finish();
+    await settle();
+    expect(shell.called("session_close")).toHaveLength(1);
+  });
+});
+
 describe("the multi-send frame (#117)", () => {
   const overview = (production: number) => ({
     revision: 1,

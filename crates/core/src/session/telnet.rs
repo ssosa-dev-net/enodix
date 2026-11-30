@@ -138,7 +138,11 @@ pub(super) async fn run(
     let replies = Arc::new(PendingReplies::default());
     let mut writing = tokio::spawn(write_out(writer, queued, replies.clone()));
     let send = |bytes: Vec<u8>| {
-        let _ = to_device.send(Out { bytes, reply: 0 });
+        let _ = to_device.send(Out {
+            bytes,
+            reply: 0,
+            held: super::input::Held::default(),
+        });
     };
 
     let mut telnet = Telnet::new(link.size, target.terminal_type);
@@ -167,9 +171,14 @@ pub(super) async fn run(
                 }
             }
             command = link.command() => match command {
-                Command::Write(bytes) => {
+                Command::Write(input) => {
+                    let (bytes, held) = input.into_parts();
                     let (encoded, echo) = telnet.input(&bytes);
-                    send(encoded);
+                    let _ = to_device.send(Out {
+                        bytes: encoded,
+                        reply: 0,
+                        held,
+                    });
                     if !echo.is_empty() && !link.output(echo) {
                         break CloseReason::ClosedLocally;
                     }
@@ -208,6 +217,7 @@ pub(super) async fn run(
                         let _ = to_device.send(Out {
                             reply: answers.len(),
                             bytes: answers,
+                            held: super::input::Held::default(),
                         });
                     }
                     if !data.is_empty() && !link.output(data) {
@@ -345,6 +355,9 @@ impl Probes {
 struct Out {
     bytes: Vec<u8>,
     reply: usize,
+    /// For input, what counts it against the session's input until it is
+    /// written (#98).
+    held: super::input::Held,
 }
 
 /// The answers to the device's requests not yet sent; the session reads
@@ -387,10 +400,11 @@ async fn write_out(
     mut queued: mpsc::UnboundedReceiver<Out>,
     replies: Arc<PendingReplies>,
 ) -> std::io::Result<()> {
-    while let Some(Out { bytes, reply }) = queued.recv().await {
+    while let Some(Out { bytes, reply, held }) = queued.recv().await {
         if !bytes.is_empty() {
             writer.write_all(&bytes).await?;
         }
+        drop(held);
         if reply > 0 {
             replies.sent(reply);
         }

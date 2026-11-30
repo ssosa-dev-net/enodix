@@ -473,7 +473,8 @@ fn natural_key(name: &str) -> Vec<(String, u64)> {
 
 /// What the writer thread does, in order.
 enum Job {
-    Write(Vec<u8>),
+    /// Counted against the session's input until written (#98).
+    Write(super::Input),
     Break,
 }
 
@@ -659,7 +660,7 @@ fn pump(
     };
     let output = running.take_output();
     if !output.is_empty() {
-        let _ = jobs.send(Job::Write(output));
+        let _ = jobs.send(Job::Write(super::Input::free(output)));
     }
     if let Some(status) = running.take_status() {
         link.report(SessionEvent::Transfer(status));
@@ -774,7 +775,7 @@ fn write_port(
 ) {
     while let Ok(job) = queued.recv() {
         let done = match job {
-            Job::Write(bytes) => write_all(line.as_mut(), &bytes, stop),
+            Job::Write(input) => write_all(line.as_mut(), &input.bytes, stop),
             Job::Break => send_break(line.as_mut()),
         };
         if let Err(error) = done {

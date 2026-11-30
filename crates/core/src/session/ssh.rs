@@ -724,7 +724,7 @@ async fn pump(
     // piece larger than the remote window waits for the device to make room,
     // and the device may not make room until its own output (such as the echo
     // of that input) has been read.
-    let mut unsent: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut unsent: VecDeque<super::Input> = VecDeque::new();
     let mut sending: Option<Sending<'_>> = None;
     // Second channels asked for, opened one at a time, each answering its
     // asker when done.
@@ -734,8 +734,16 @@ async fn pump(
     let flow = link.flow();
     loop {
         if sending.is_none() {
-            if let Some(bytes) = unsent.pop_front() {
-                sending = Some(Box::pin(outgoing.data_bytes(bytes)));
+            if let Some(input) = unsent.pop_front() {
+                // Counted against the session's input until the device's
+                // window took it (#98).
+                let (bytes, held) = input.into_parts();
+                let outgoing = &outgoing;
+                sending = Some(Box::pin(async move {
+                    let sent = outgoing.data_bytes(bytes).await;
+                    drop(held);
+                    sent
+                }));
             }
         }
         if opening.is_none() {
@@ -758,7 +766,7 @@ async fn pump(
             }
             () = finish(&mut opening) => {}
             command = link.command() => match command {
-                Command::Write(bytes) => unsent.push_back(bytes),
+                Command::Write(input) => unsent.push_back(input),
                 Command::Resize(size) => {
                     if resize(&outgoing, size).await.is_err() {
                         return Ended::There(CloseReason::ConnectionLost);
