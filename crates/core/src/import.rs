@@ -15,6 +15,7 @@ use crate::workspace::import::{HostWrite, ImportedValues, WriteOutcome};
 use crate::workspace::{CustomField, HostId, Settings, Workspace};
 
 pub mod csv;
+pub mod mobaxterm;
 pub mod nornir;
 pub mod securecrt;
 pub mod sessions;

@@ -59,6 +59,8 @@ export const VIEWS: Record<ViewName, ViewInfo> = {
   "ssh-config-import": { title: () => "Import SSH config", icon: FileInput },
   /** The SecureCRT import: file, preview, report (#138; one tab). */
   "securecrt-import": { title: () => "Import SecureCRT", icon: FileInput },
+  /** The MobaXterm import: file, preview, report (#140; one tab). */
+  "mobaxterm-import": { title: () => "Import MobaXterm", icon: FileInput },
   /** The open workspace's platform definitions (#72; one tab). */
   platforms: { title: () => "Platforms", icon: Cpu },
   /** The highlight rules and the switch (#72; one tab). */

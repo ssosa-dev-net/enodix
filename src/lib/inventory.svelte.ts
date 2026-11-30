@@ -293,7 +293,7 @@ export function openSshConfigImport(folder: string) {
 }
 
 /** The tools whose sessions can be imported, and their tabs. */
-export type SessionTool = "securecrt";
+export type SessionTool = "securecrt" | "mobaxterm";
 
 /** Opens the tab importing `tool`'s sessions (or brings it forward) with
  * `folder` as its target. */

@@ -3733,6 +3733,8 @@ async function main() {
 
   await secureCrtImport({ evaluate, fillForm, text, screenshot, step });
 
+  await mobaXtermImport({ evaluate, fillForm, text, screenshot, step });
+
   await nornirImport({
     evaluate,
     fillForm,
@@ -6459,6 +6461,81 @@ async function webLinks({ evaluate, text, screenshot, step }) {
  * top of the workspace with one existing host confirmed, then imported again
  * without confirming anything.
  */
+/**
+ * MobaXterm import (#140): a `.mxtsessions` export with a folder, a gateway
+ * that is another session, a session type that is not supported and a
+ * password section that is never read; the files written and no secret in
+ * them or on screen.
+ */
+async function mobaXtermImport({ evaluate, fillForm, text, screenshot, step }) {
+  const json = (value) => JSON.stringify(value);
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const clickOn = (selector) => mouseClick(evaluate, selector);
+  const dialog = ".slot.view [data-view=mobaxterm-import]";
+  const atStep = (name) => exists(`${dialog}[data-step=${name}]`);
+  const secret = "MADE-UP-ENCRYPTED-PASSWORD";
+  const terminal =
+    "MobaFont%10%0%0%-1%15%236,236,236%30,30,30%180,180,54%0%-1%0%%xterm%-1%-1%_Std_Colors_0_%80%24%0%1%-1%<none>%%0%1%-1";
+  const ssh = (host, user, gateway) =>
+    `0%${host}%22%${user}%%-1%-1%%${gateway}%22%${user}%0%0%0%%%-1%0%0%0%%1080`;
+  const exportFile = join(userData, "mobaxterm.mxtsessions");
+  writeFileSync(
+    exportFile,
+    [
+      "[Bookmarks]",
+      "SubRep=",
+      "ImgNum=42",
+      `mbx-bastion=#109#${ssh("192.0.2.80", "mbxops", "")}#${terminal}#0# #-1`,
+      "[Bookmarks_1]",
+      "SubRep=Lab",
+      "ImgNum=41",
+      `mbx-core=#109#${ssh("192.0.2.81", "mbxops", "192.0.2.80")}#${terminal}#0# #-1`,
+      `mbx-desktop=#91#4%192.0.2.82%3389%%%-1#${terminal}#0# #-1`,
+      "[Passwords]",
+      `mbxops@192.0.2.80=${secret}`,
+      "",
+    ].join("\r\n"),
+  );
+  await clickOn("[data-add-menu]");
+  await clickOn("[data-add-entries] [data-open-mobaxterm-import]");
+  await until("the MobaXterm import tab", () => atStep("file"));
+  await evaluate(`(() => {
+    const target = document.querySelector("${dialog} select[name=session-target]");
+    target.value = "";
+    target.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await fillForm({ "session-file": exportFile }, `${dialog} form`);
+  await until("the MobaXterm preview", () => atStep("preview"));
+  const rows = await evaluate(
+    `[...document.querySelectorAll("${dialog} [data-preview-host]")].map((row) => row.dataset.previewHost + ":" + row.dataset.outcome).join(" ")`,
+  );
+  const expected = "mbx-bastion:create mbx-core:create mbx-desktop:skip";
+  if (rows !== expected) fail(`the MobaXterm preview rows ${json(rows)}`);
+  if ((await text(dialog)).includes(secret))
+    fail("the MobaXterm preview shows the stored password");
+  await screenshot("mobaxterm-preview");
+  await clickOn(`${dialog} [data-session-import=import]`);
+  await until("the MobaXterm report", () => atStep("report"));
+  const core = readFileSync(join(workspace, "Lab", "mbx-core.yaml"), "utf8");
+  const wanted = `address: 192.0.2.81\nprotocol: ssh\nport: 22\ncredential_profile: mbxops\njump_host: mbx-bastion.yaml\nterminal_type: xterm\n`;
+  if (core !== wanted) fail(`mbx-core.yaml holds ${json(core)}`);
+  if (existsSync(join(workspace, "Lab", "mbx-desktop.yaml")))
+    fail("the RDP session was imported");
+  if ((await text(dialog)).includes(secret))
+    fail("the MobaXterm report shows the stored password");
+  rmSync(join(workspace, "Lab", "mbx-core.yaml"));
+  rmSync(join(workspace, "mbx-bastion.yaml"));
+  await clickOn(`${dialog} [data-session-import=close]`);
+  await until(
+    "the MobaXterm import tab closed",
+    async () => !(await exists(dialog)),
+  );
+  step(
+    "a MobaXterm export is previewed and imported with its gateway as the jump host, an RDP session listed, and its passwords never read",
+  );
+}
+
 /**
  * SecureCRT import (#138): an XML export with a folder, a serial session, a
  * jump host, a protocol that is not supported and a stored password; the
@@ -13517,6 +13594,7 @@ async function paletteActions({
     ["nornir-import", "import nornir"],
     ["ssh-config-import", "import ssh config"],
     ["securecrt-import", "import securecrt"],
+    ["mobaxterm-import", "import mobaxterm"],
   ]) {
     const tab = `[data-tab-view=${JSON.stringify(view)}]`;
     const before = await exists(tab);
@@ -15583,7 +15661,7 @@ async function editInventory({
   );
   if (
     JSON.stringify(additions) !==
-    '["host","folder","csv","nornir","ssh-config","securecrt"]'
+    '["host","folder","csv","nornir","ssh-config","securecrt","mobaxterm"]'
   ) {
     fail(`the add control offers ${JSON.stringify(additions)}`);
   }

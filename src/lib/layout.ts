@@ -46,6 +46,7 @@ export type ViewName =
   | "nornir-import"
   | "ssh-config-import"
   | "securecrt-import"
+  | "mobaxterm-import"
   | "platforms"
   | "highlights"
   | "enrich"

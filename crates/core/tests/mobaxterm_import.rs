@@ -1,0 +1,339 @@
+//! MobaXterm import (#140): a `.mxtsessions` export and the `[Bookmarks]`
+//! sections of `MobaXterm.ini`, through the public API, checked by reading
+//! the workspace files afterwards. The fixture is made up (documentation
+//! addresses, stored "secrets" that are markers a test looks for) and
+//! follows the layout the community describes; it was not checked against a
+//! real export.
+
+mod support;
+
+use std::path::PathBuf;
+
+use enodix_core::import::mobaxterm::{MobaXterm, MobaXtermError};
+use enodix_core::import::sessions::{Session, SessionImport, SessionPreview};
+use enodix_core::import::{PreviewOutcome, ProfileChoice};
+use enodix_core::workspace::Workspace;
+use support::workspaces::{files, fixture_copy, read};
+use tempfile::TempDir;
+
+const SECRETS: [&str; 2] = ["MADE-UP-ENCRYPTED-PASSWORD", "MADE-UP-SECRET-SETTING"];
+
+fn fixture() -> PathBuf {
+    support::core_folder().join("tests/fixtures/mobaxterm/sessions.mxtsessions")
+}
+
+fn workspace() -> (TempDir, PathBuf, Workspace) {
+    let (temp, root) = fixture_copy("edit");
+    let workspace = Workspace::open(&root).unwrap();
+    (temp, root, workspace)
+}
+
+fn export() -> MobaXterm {
+    MobaXterm::read(&fixture()).unwrap()
+}
+
+fn session<'a>(moba: &'a MobaXterm, source: &str) -> &'a Session {
+    moba.sessions
+        .iter()
+        .find(|session| session.source == source)
+        .unwrap_or_else(|| panic!("no session {source}"))
+}
+
+fn outcome(preview: &SessionPreview, name: &str) -> &'static str {
+    let host = preview
+        .hosts
+        .iter()
+        .find(|host| host.name == name)
+        .unwrap_or_else(|| panic!("no host {name}"));
+    match host.outcome {
+        PreviewOutcome::Create { .. } => "create",
+        PreviewOutcome::Exists { .. } => "exists",
+        PreviewOutcome::Skip { .. } => "skip",
+        PreviewOutcome::Fail { .. } => "fail",
+    }
+}
+
+#[test]
+fn the_export_gives_its_sessions_with_their_folders_and_settings() {
+    let moba = export();
+    let sources: Vec<&str> = moba.sessions.iter().map(|s| s.source.as_str()).collect();
+    assert_eq!(
+        sources,
+        [
+            "bastion",
+            "Lab/Routers/core1",
+            "Lab/Routers/sw-telnet",
+            "Lab/Routers/console",
+            "Lab/Routers/desktop",
+            "Lab/Routers/two-gateways",
+            "Lab/Routers/unknown-gateway",
+            "Lab/Routers/Old/legacy"
+        ]
+    );
+
+    let bastion = session(&moba, "bastion");
+    assert_eq!(bastion.address, "bastion.example.net");
+    assert_eq!(bastion.settings.port, Some(22));
+    assert_eq!(bastion.username.as_deref(), Some("netops"));
+    assert_eq!(bastion.fields[0].value, "bastion host #1");
+    assert_eq!(
+        bastion.settings.terminal_type.map(|t| t.as_str()),
+        Some("xterm")
+    );
+
+    let core = session(&moba, "Lab/Routers/core1");
+    assert_eq!(core.folders, ["Lab", "Routers"]);
+    assert_eq!(core.settings.port, Some(2222));
+    // The gateway is the host and port of another session of the file.
+    assert_eq!(core.jump.as_deref(), Some("bastion"));
+    assert!(core
+        .left_out
+        .iter()
+        .any(|reason| reason.contains("C\\Keys\\lab.ppk")));
+    assert_eq!(core.fields[0].value, "Core router, caf\u{e9} side");
+
+    let telnet = session(&moba, "Lab/Routers/sw-telnet");
+    assert_eq!(telnet.settings.protocol.map(|p| p.as_str()), Some("telnet"));
+    assert_eq!(telnet.settings.port, Some(2323));
+    assert_eq!(telnet.username, None);
+
+    let console = session(&moba, "Lab/Routers/console");
+    assert_eq!(
+        console.settings.protocol.map(|p| p.as_str()),
+        Some("serial")
+    );
+    assert_eq!(console.settings.serial.port.as_deref(), Some("COM3"));
+    assert_eq!(console.settings.serial.baud_rate, Some(9600));
+    assert!(console
+        .left_out
+        .iter()
+        .any(|reason| reason.contains("flow control are not imported")));
+
+    assert!(session(&moba, "Lab/Routers/desktop")
+        .unsupported
+        .as_deref()
+        .unwrap()
+        .contains("RDP"));
+    // Two gateways: not guessed.
+    let two = session(&moba, "Lab/Routers/two-gateways");
+    assert_eq!(two.jump, None);
+    assert_eq!(two.username, None, "<default> is no username");
+    assert!(two
+        .left_out
+        .iter()
+        .any(|reason| reason.contains("several SSH gateways")));
+    // A gateway that is not a session: said.
+    let unknown = session(&moba, "Lab/Routers/unknown-gateway");
+    assert_eq!(unknown.jump, None);
+    assert!(unknown
+        .left_out
+        .iter()
+        .any(|reason| reason.contains("gw.example.net:2200")));
+}
+
+#[test]
+fn the_preview_and_the_files_follow_the_rules_of_every_import() {
+    let (_temp, root, mut workspace) = workspace();
+    let mut job = SessionImport {
+        sessions: export().sessions,
+        target: "Empty".into(),
+        ..SessionImport::default()
+    };
+    job.profiles = vec![
+        ProfileChoice {
+            username: "netops".into(),
+            name: "moba-netops".into(),
+        },
+        ProfileChoice {
+            username: "admin".into(),
+            name: "moba-admin".into(),
+        },
+    ];
+    let preview = job.preview(&workspace).unwrap();
+    for (name, expected) in [
+        ("bastion", "create"),
+        ("core1", "create"),
+        ("sw-telnet", "create"),
+        ("console", "create"),
+        ("desktop", "skip"),
+        ("two-gateways", "create"),
+        ("unknown-gateway", "create"),
+        ("legacy", "create"),
+    ] {
+        assert_eq!(outcome(&preview, name), expected, "{name}");
+    }
+    let proposed: Vec<_> = preview
+        .proposed_profiles
+        .iter()
+        .map(|p| (p.username.as_str(), p.rows))
+        .collect();
+    assert_eq!(proposed, [("netops", 2), ("admin", 1)]);
+
+    let report = job.run(&mut workspace, &[]).unwrap();
+    assert_eq!(report.created.len(), 7);
+    assert_eq!(
+        read(&root, "Empty/Lab/Routers/core1.yaml"),
+        "address: 192.0.2.11\nprotocol: ssh\nport: 2222\ncredential_profile: moba-netops\n\
+         jump_host: Empty/bastion.yaml\nterminal_type: xterm\n\
+         description: Core router, caf\u{e9} side\n"
+    );
+    assert_eq!(
+        read(&root, "Empty/Lab/Routers/console.yaml"),
+        "address: COM3\nprotocol: serial\nserial:\n  port: COM3\n  baud_rate: 9600\n"
+    );
+    assert!(!root.join("Empty/Lab/Routers/desktop.yaml").exists());
+    // What to set up: only the profiles that were named and used.
+    let mut to_set_up: Vec<_> = report
+        .profiles
+        .iter()
+        .map(|p| (p.name.as_str(), p.username.as_str(), p.hosts))
+        .collect();
+    to_set_up.sort();
+    assert_eq!(
+        to_set_up,
+        [("moba-admin", "admin", 1), ("moba-netops", "netops", 2)]
+    );
+}
+
+#[test]
+fn passwords_and_other_sections_are_never_read_or_shown() {
+    let (_temp, root, mut workspace) = workspace();
+    let moba = export();
+    let job = SessionImport {
+        sessions: moba.sessions.clone(),
+        target: "Empty".into(),
+        ..SessionImport::default()
+    };
+    let preview = job.preview(&workspace).unwrap();
+    let report = job.run(&mut workspace, &[]).unwrap();
+    // Said, for the sessions that log in as someone.
+    assert!(preview.skipped.iter().any(|entry| entry
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("passwords the file stores are never read"))));
+    let shown = format!(
+        "{}{}{moba:?}{job:?}",
+        serde_json::to_string(&preview).unwrap(),
+        serde_json::to_string(&report).unwrap()
+    );
+    for secret in SECRETS {
+        assert!(!shown.contains(secret), "{secret} was read");
+    }
+    for file in files(&root) {
+        if file.ends_with(".yaml") {
+            let text = read(&root, &file);
+            for secret in SECRETS {
+                assert!(!text.contains(secret), "{secret} is in {file}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_whole_moba_xterm_ini_gives_only_its_bookmarks() {
+    let moba = MobaXterm::parse(
+        "[Misc]\r\nSomething=1\r\n[Bookmarks]\r\nSubRep=\r\nImgNum=42\r\n\
+         a=#109#0%h1%22%u%%-1%-1%%%%%0%0%0%%%-1%0%0%0%%1080%%0%0%1%#MobaFont%10#0# #-1\r\n\
+         [Passwords]\r\nu@h1=MADE-UP-ENCRYPTED-PASSWORD\r\n\
+         [Bookmarks_3]\r\nSubRep=Lab\r\nb=#109#0%h2%22%<default>#MobaFont#0# #-1\r\n",
+    )
+    .unwrap();
+    let sources: Vec<&str> = moba.sessions.iter().map(|s| s.source.as_str()).collect();
+    assert_eq!(sources, ["a", "Lab/b"]);
+    assert!(!format!("{moba:?}").contains("MADE-UP"));
+}
+
+#[test]
+fn files_in_windows_1252_utf8_or_utf16_are_read() {
+    let bytes = std::fs::read(fixture()).unwrap();
+    // The fixture is Windows-1252: the e acute is one byte.
+    assert!(bytes.contains(&0xE9));
+    let dir = TempDir::new().unwrap();
+    let as_text: String = bytes
+        .iter()
+        .map(|&b| if b == 0xE9 { '\u{e9}' } else { char::from(b) })
+        .collect();
+    let utf16: Vec<u8> = [0xFF, 0xFE]
+        .into_iter()
+        .chain(as_text.encode_utf16().flat_map(u16::to_le_bytes))
+        .collect();
+    let utf8: Vec<u8> = [0xEF, 0xBB, 0xBF]
+        .into_iter()
+        .chain(as_text.bytes())
+        .collect();
+    for (name, content) in [("cp1252", bytes.clone()), ("utf16", utf16), ("utf8", utf8)] {
+        let file = dir.path().join(format!("{name}.mxtsessions"));
+        std::fs::write(&file, content).unwrap();
+        let moba = MobaXterm::read(&file).unwrap();
+        assert_eq!(moba.sessions.len(), 8, "{name}");
+        assert_eq!(
+            session(&moba, "Lab/Routers/core1").fields[0].value,
+            "Core router, caf\u{e9} side",
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn files_that_are_not_an_export_are_refused_in_plain_words() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("x.ini");
+    std::fs::write(&file, "[Misc]\nA=1\n").unwrap();
+    assert!(matches!(
+        MobaXterm::read(&file),
+        Err(MobaXtermError::NoBookmarks)
+    ));
+    assert!(MobaXterm::read(dir.path())
+        .unwrap_err()
+        .to_string()
+        .contains("not a folder"));
+    std::fs::write(&file, b"[\0B\0o\0").unwrap();
+    assert!(matches!(
+        MobaXterm::read(&file),
+        Err(MobaXtermError::NotText)
+    ));
+    assert!(matches!(
+        MobaXterm::read(&dir.path().join("nothing.ini")),
+        Err(MobaXtermError::Io(_))
+    ));
+    // A line that is no session is listed, not guessed.
+    let odd =
+        MobaXterm::parse("[Bookmarks]\nSubRep=\nnot-a-session=hello\nrdp=#91#4%h%3389#x#0# #-1\n")
+            .unwrap();
+    assert!(odd.sessions[0]
+        .unsupported
+        .as_deref()
+        .unwrap()
+        .contains("not a session"));
+    assert!(odd.sessions[1]
+        .unsupported
+        .as_deref()
+        .unwrap()
+        .contains("RDP"));
+}
+
+#[test]
+fn a_big_export_is_read_quickly() {
+    let mut text = String::from("[Bookmarks]\nSubRep=\n");
+    for index in 0..20_000 {
+        text.push_str(&format!(
+            "s{index}=#109#0%10.0.{}.{}%22%u%%-1%-1%%%%%0%0%0%%%-1#MobaFont#0# #-1\n",
+            index / 256,
+            index % 256
+        ));
+    }
+    let started = std::time::Instant::now();
+    let moba = MobaXterm::parse(&text).unwrap();
+    assert_eq!(moba.sessions.len(), 20_000);
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    let (_temp, _root, workspace) = workspace();
+    let job = SessionImport {
+        sessions: moba.sessions,
+        target: "Empty".into(),
+        ..SessionImport::default()
+    };
+    let started = std::time::Instant::now();
+    let preview = job.preview(&workspace).unwrap();
+    assert_eq!(preview.hosts.len(), 20_000);
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+}

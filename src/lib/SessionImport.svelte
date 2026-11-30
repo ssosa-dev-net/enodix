@@ -19,7 +19,7 @@
 
   interface Props {
     /** The tool whose sessions are imported. */
-    tool: "securecrt";
+    tool: "securecrt" | "mobaxterm";
     /** The folder the hosts go to: the last one the import was opened on
      * (it becomes the target again while no preview is shown). */
     folder: string;
@@ -30,8 +30,16 @@
   let { tool, folder, onclose }: Props = $props();
 
   const TOOLS = {
+    mobaxterm: {
+      name: "MobaXterm",
+      folder: false,
+      what: "export (.mxtsessions) or MobaXterm.ini",
+      help: "Choose a .mxtsessions export (Sessions, Export) or MobaXterm.ini. Folders become folders. Each SSH, Telnet or Serial session gives its host, port, username, terminal type and comment; an SSH gateway that is another session of the file becomes the jump host. Key files are listed, not imported, and passwords are never read: the username proposes a credential profile. Other kinds of session (RDP, VNC, SFTP...) are listed as not supported.",
+    },
     securecrt: {
       name: "SecureCRT",
+      folder: true,
+      what: "export or Sessions folder",
       help: "Choose the XML export (Tools, Export Settings) or the Sessions folder of .ini files. Folders become folders. Each session gives its host name, port, protocol (SSH2, Telnet or Serial with its line), emulation and description (Legacy crypto is never turned on for you; an old-only algorithm list is said); a firewall of the kind Session: becomes the jump host. A stored password or passphrase is never read: it is left behind, and the username proposes a credential profile.",
     },
   } as const;
@@ -184,19 +192,21 @@
           if (path.trim()) void showPreview();
         }}
       >
-        <label for="session-file">{info.name} export or Sessions folder</label>
+        <label for="session-file">{info.name} {info.what}</label>
         <div class="row">
           <input
             id="session-file"
             name="session-file"
             bind:this={fileInput}
             bind:value={path}
-            placeholder="Path to the export or the Sessions folder"
+            placeholder="Path to the {info.what}"
             autocomplete="off"
             spellcheck="false"
           />
           <button type="button" onclick={() => browse(false)}>File…</button>
-          <button type="button" onclick={() => browse(true)}>Folder…</button>
+          {#if info.folder}
+            <button type="button" onclick={() => browse(true)}>Folder…</button>
+          {/if}
         </div>
         <label class="target">
           Import into
