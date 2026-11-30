@@ -231,7 +231,7 @@ refuses is shown production from then on). A host the workspace no longer has
   Interface: `RestoreBar.svelte` (the offer card, `[data-layout-offer]`,
   `[data-layout-restore]`, `[data-layout-dismiss]`; once restored, the card
   `[data-closed-tabs]` with `[data-connect-all]`, which counts no production
-  host), `ClosedTab.svelte` (a restored tab's body, `[data-closed-tab]`,
+  host; in the bottom notices, below), `ClosedTab.svelte` (a restored tab's body, `[data-closed-tab]`,
   `[data-closed-connect]`, named with "(production)" on a production
   host), `SaveLayout.svelte` (`[data-save-layout]`, `[name=layout-name]`),
   palette entries `layout-save`, `layout-open-<name>`, `layout-delete-<name>`.
@@ -1252,8 +1252,9 @@ split-right|split-down|close-pane` (new tab and multi-send only where
   `page_not_answering` emits `session-window-not-answering { window,
   names }` to main; an answer after it, `session-window-answering`. Main
   (`App.svelte`) shows a notice per window still open
-  (`.job-notice.hung[data-not-answering=<window>]`, role alert, above a
-  job notice) "The window of <names> is not answering…", buttons
+  (`JobNotice.svelte` with `hung`,
+  `.job-notice.hung[data-not-answering=<window>]`, role alert, in the
+  bottom notices) "The window of <names> is not answering…", buttons
   `[data-not-answering-action=take-back]` "Bring them here" (command
   `session_window_take_back { target }`, main only: `page_died`, i.e.
   `take_over_dead_window`, `session-arrived` with no snapshot, the window
@@ -1470,3 +1471,25 @@ split-right|split-down|close-pane` (new tab and multi-send only where
   app's (seen on the browser's command line). Not verified: Linux's
   WebKitGTK (the arguments are Windows-only), a WebView2 later than
   157.0.4341.60, runs longer than the smoke.
+
+- Bottom notices (#98). `BottomNotices.svelte` (`[data-bottom-notices]`,
+  in `App.svelte`) is the one column at the bottom right, over the status
+  line (`bottom: 2.5rem`, z-index 19: under dialogs at 20 and the palette
+  at 22), that lays out, top to bottom: the job bars (`JobNotice.svelte`:
+  `[data-job-still-running]`, `.hung[data-not-answering]`,
+  `[data-take-back-error]`), `UpdateNotice`, `AgentRequestNotice`,
+  `VaultNotice` and `RestoreBar` (while a layout exists). None of them
+  sets a position of its own; the column is 26rem wide at most, scrolls
+  when they outgrow the window, and lets clicks through its empty part.
+  Before, each placed itself (the vault card centred, the job bar centred
+  at z-index 30, the others at the bottom right), and they covered each
+  other's buttons at some widths. The top-right cards (`DataNotice`,
+  `AgentQuestionCard`) are not in it. Tests: `src/lib/BottomNotices.test.ts`
+  (the job bar, the vault card and the restore bar mounted together through
+  `src/test/BottomNoticesHarness.svelte`: in the column, each `static`;
+  the interface tests read the components' styles, `css` in
+  `vite.config.ts`, but jsdom does no layout), and the smoke's
+  `bottomNoticesClear` in `vaultUpkeep` (the older-file card with what else
+  is up, at 600, 1000 and 1400 px: no two notices overlap, every button
+  reachable). Not verified: the job bars together with the others on
+  screen (the smoke has no job running at that point).

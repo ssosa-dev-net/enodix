@@ -17,12 +17,15 @@
     off: "Vault off",
     locked: "Vault locked",
     unlocked: "Vault unlocked",
+    missing: "Vault file missing",
   };
 
   const VAULT_TITLE: Record<VaultStatus, string> = {
     off: "The vault is off (Preferences turns it on)",
     locked: "The vault is locked",
     unlocked: "Credentials are kept in the vault, unlocked for this run",
+    missing:
+      "The vault was on, but its file is gone: saved logins wait until it is back or the vault is turned off",
   };
 </script>
 

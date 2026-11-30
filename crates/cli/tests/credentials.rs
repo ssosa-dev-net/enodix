@@ -1033,6 +1033,37 @@ fn identifier() -> String {
     config["identifier"].as_str().unwrap().to_owned()
 }
 
+/// The vault was on and its file is gone (#98): `enodix-cli` refuses with
+/// the reason, as the app does, rather than read the keychain in the
+/// vault's place: with no app running (the record in the data folder
+/// says so), and with the app answering that its vault is missing.
+#[test]
+fn a_vault_file_gone_while_the_vault_is_on_is_refused_with_the_reason() {
+    use enodix_core::credentials::{vault_file, vault_record_file, ActiveStore, MemoryStore};
+
+    let setup = Setup::new();
+    let record = vault_record_file(&setup.data);
+    let store = ActiveStore::new(Box::new(MemoryStore::new()), vault_file(&setup.data))
+        .with_record(&record);
+    store.turn_on(PASSWORD, PASSWORD).unwrap();
+    drop(store);
+    fs::remove_file(vault_file(&setup.data)).unwrap();
+    assert!(record.exists());
+
+    refused(
+        &setup.run(&["credentials", setup.ws(), "site/r1.yaml"]),
+        "the vault file is missing",
+    );
+
+    let missing = ActiveStore::new(Box::new(MemoryStore::new()), vault_file(&setup.data))
+        .with_record(&record);
+    let _agent = setup.serve(Arc::new(missing));
+    refused(
+        &setup.run(&["credentials", setup.ws(), "site/r1.yaml"]),
+        "the vault file is missing",
+    );
+}
+
 // --- The approval of the user's yes (#95, R5-1) ---
 
 /// An agent whose user says yes to every question, counting them.

@@ -1338,6 +1338,89 @@ async function sidePanels({
   await devtools.send("Browser.setWindowBounds", { windowId, bounds });
 }
 
+/**
+ * The bottom notices (#98) at each of `widths`: the window is set that
+ * wide, and then no two notices in their column overlap, and a mouse at
+ * every button of theirs reaches that button (nothing drawn over it). The
+ * window gets its size back. `need`: the notices that must be up (their
+ * selectors). Resolves to what was up, by marker.
+ */
+async function bottomNoticesClear(evaluate, where, need, widths) {
+  const devtools = evaluate.devtools;
+  const { windowId, bounds } = await devtools.send(
+    "Browser.getWindowForTarget",
+  );
+  const up = new Set();
+  try {
+    for (const width of widths) {
+      await devtools.send("Browser.setWindowBounds", {
+        windowId,
+        bounds: { width, height: bounds.height },
+      });
+      await until(
+        `${where} at ${width} px`,
+        async () =>
+          Math.abs((await evaluate("window.innerWidth")) - width) <= 1,
+      );
+      await sleep(300);
+      const seen = await evaluate(`(() => {
+        const column = document.querySelector("[data-bottom-notices]");
+        if (!column) return null;
+        const notices = [...column.children].filter(
+          (each) => each.getBoundingClientRect().height > 0,
+        );
+        const marker = (each) =>
+          [...each.attributes].find((a) => a.name.startsWith("data-"))?.name ??
+          each.tagName;
+        const overlaps = [];
+        notices.forEach((one, i) =>
+          notices.slice(i + 1).forEach((other) => {
+            const a = one.getBoundingClientRect();
+            const b = other.getBoundingClientRect();
+            if (a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom)
+              overlaps.push(marker(one) + " and " + marker(other));
+          }),
+        );
+        return {
+          markers: notices.map(marker),
+          overlaps,
+          buttons: column.querySelectorAll("button").length,
+        };
+      })()`);
+      if (!seen) fail(`${where}: no bottom notices at ${width} px`);
+      for (const selector of need) {
+        if (
+          !(await evaluate(
+            `!!document.querySelector("[data-bottom-notices] " + ${JSON.stringify(selector)})`,
+          ))
+        )
+          fail(`${where}: ${selector} is not among the bottom notices`);
+      }
+      if (seen.overlaps.length)
+        fail(`${where} at ${width} px: ${seen.overlaps.join(", ")} overlap`);
+      for (let index = 0; index < seen.buttons; index++) {
+        await reachableElement(
+          evaluate,
+          `document.querySelectorAll("[data-bottom-notices] button")[${index}]`,
+          `button ${index + 1} of the bottom notices at ${width} px`,
+        );
+      }
+      seen.markers.forEach((marker) => up.add(marker));
+    }
+  } finally {
+    await devtools.send("Browser.setWindowBounds", {
+      windowId,
+      bounds: { width: bounds.width, height: bounds.height },
+    });
+  }
+  await until(
+    `${where} as wide as before`,
+    async () =>
+      Math.abs((await evaluate("window.innerWidth")) - bounds.width) <= 1,
+  );
+  return [...up];
+}
+
 async function until(description, probe, timeout = TIMEOUT_MS) {
   const deadline = Date.now() + timeout;
   let last;
@@ -4365,6 +4448,57 @@ async function vaultUpkeep({ current, vaultFile, hostRow, step }) {
   await until("the workspace after unlocking", () => shown(hostRow));
   step("the master password was changed: afterwards only the new one unlocked");
 
+  // An older vault file put back (#98): used as it is, and said so after
+  // the unlock until it is accepted.
+  const older = readFileSync(vaultFile);
+  await newProfile(ev);
+  await fillForm(
+    {
+      "profile-name": "after-the-backup",
+      "profile-username": USERNAME,
+      "profile-password": PASSWORD,
+    },
+    `${CREDENTIALS} form`,
+  );
+  await until("the profile listed", () =>
+    shown(`${CREDENTIALS}[data-mode=list] [data-profile="after-the-backup"]`),
+  );
+  await showSideView(ev, "hosts");
+  writeFileSync(vaultFile, older);
+  await restart();
+  await until("the unlock screen", () => shown("[data-unlock-screen]"));
+  await unlockWith(NEW_MASTER_PASSWORD);
+  await until("the older vault file said", () =>
+    shown("[data-vault-notice=older]"),
+  );
+  await checkContrast(ev, "older vault file");
+  // The vault card with the other bottom notices up (the restore bar's
+  // card, when the last layout is on offer): laid out one above the other
+  // at a narrow, a middle and a wide window, none covering another.
+  const upTogether = await bottomNoticesClear(
+    ev,
+    "the vault card",
+    ["[data-vault-notice=older]"],
+    [600, 1000, 1400],
+  );
+  step(
+    `the bottom notices (${upTogether.join(", ")}) did not cover each other at 600, 1000 and 1400 px`,
+  );
+  await clickOn("button[data-vault-notice=accept]");
+  await until(
+    "the older file accepted",
+    async () => !(await shown("[data-vault-notice]")),
+  );
+  await restart();
+  await until("the unlock screen", () => shown("[data-unlock-screen]"));
+  await unlockWith(NEW_MASTER_PASSWORD);
+  await until("the workspace after unlocking", () => shown(hostRow));
+  await sleep(500);
+  if (await shown("[data-vault-notice]")) {
+    fail("the accepted vault file is still called older");
+  }
+  step("an older vault file put back was used, said so, and accepted");
+
   // Turning the vault off asks for the password, then removes the file.
   await openSecurity("unlocked");
   await clickOn("[data-vault=turn-off]");
@@ -4409,6 +4543,35 @@ async function vaultUpkeep({ current, vaultFile, hostRow, step }) {
     shown(`${CREDENTIALS}[data-mode=list] [data-profile="vault-login"]`),
   );
   await showSideView(ev, "hosts");
+
+  // The vault file gone while the vault is on (#98): the window opens
+  // without the unlock screen, says the file is missing, and the keychain
+  // is not used in its place; put back and looked for again, it unlocks.
+  const kept = readFileSync(vaultFile);
+  rmSync(vaultFile);
+  await restart();
+  await until("the missing vault file said", () =>
+    shown("[data-vault-notice=missing]"),
+  );
+  await until("the workspace with the file missing", () => shown(hostRow));
+  if (await shown("[data-unlock-screen]")) {
+    fail("an unlock screen while the vault file is missing");
+  }
+  await checkContrast(ev, "missing vault file");
+  writeFileSync(vaultFile, kept);
+  await clickOn("button[data-vault-notice=look-again]");
+  await until("the unlock screen once the file is back", () =>
+    shown("[data-unlock-screen]"),
+  );
+  await unlockWith(MASTER_PASSWORD);
+  await until(
+    "the unlock screen gone",
+    async () => !(await shown("[data-unlock-screen]")),
+  );
+  step(
+    "the vault file gone was said, nothing locked out, and put back it unlocked",
+  );
+
   await restart();
   await until("the unlock screen", () => shown("[data-unlock-screen]"));
   await clickOn("[data-unlock=start-over]");

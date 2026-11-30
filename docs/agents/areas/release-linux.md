@@ -30,7 +30,7 @@ NothingOffered | NotifyOnly | NoUpdater`; `UpdateOffer::is_version`
   shared with web links and their `ENODIX_WEB_LINKS_TO` seam).
   `ENODIX_UPDATE_ENDPOINT` overrides the server (smoke seam). Interface:
   `updates.svelte.ts` (`startUpdates` in `App.svelte`),
-  `UpdateNotice.svelte` (fixed bottom-right; `[data-update=install|notify]`,
+  `UpdateNotice.svelte` (in the bottom notices, `window.md`; `[data-update=install|notify]`,
   `data-update-version`, `[data-update-install|later|page|error|confirm]`;
   asks again when sessions are live), Preferences
   `preference-check-for-updates`, `[data-update-check-now]`,

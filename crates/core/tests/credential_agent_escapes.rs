@@ -757,8 +757,12 @@ async fn a_yes_given_by_hand_does_not_cover_the_cli_a_job_starts_outside_its_job
     let cli = lab.cli();
     let by_hand = lab.temp.path().join("by-hand");
     let script = lab.by_hand(&by_hand, &cli, 1);
+    // `ready.txt` comes once the script's run of the binary has ended:
+    // `answers-0.txt` is written by that run just before it exits, and on
+    // Windows a running program's file cannot be replaced (os error 32).
+    read_when_there(&by_hand.join("ready.txt"));
     assert_eq!(
-        read_when_there(&by_hand.join("answers-0.txt")),
+        fs::read_to_string(by_hand.join("answers-0.txt")).unwrap(),
         "given lab-user"
     );
     // The file replaced meanwhile (as anyone of the user can).
@@ -836,8 +840,6 @@ async fn a_binary_started_under_an_approved_scripts_name_is_asked_again() {
     wait_for_exit(script);
 }
 
-/// A job's own process that shows a valid approval gets only its job's
-/// logins, and is handed none: the job's grant decides.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cancelling_the_job_ends_a_process_that_left_its_group() {

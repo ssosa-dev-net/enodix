@@ -40,6 +40,11 @@ it, and the terminals in tabs and split panes.
 - **Credential request notice** (bottom right): a program that is not a
   job of the app asked for a login or a secret; it names the program and
   what it got. **Dismiss** hides it.
+- **Bottom notices** (bottom right, over the status line): a job still
+  running, a window not answering, the update card, the credential request
+  notice, the vault card and the restore bar's card are laid out in one
+  column, one above the other, so none covers another at any window width.
+  The column scrolls when they outgrow the window.
 - **Side view**: what the rail selected, resizable by its edge
   (double-click resets it). The side view, its width and whether it is
   folded are remembered.
@@ -216,6 +221,11 @@ it, and the terminals in tabs and split panes.
   session's header opens the details sheet in the main window.
 - **Status line** (foot of the window): the vault's state and the active
   session's size.
+- **Vault card** (bottom right, among the bottom notices): when the vault
+  is on but its file is gone (**Look again**, **Turn the vault off**), or
+  when the vault file just unlocked is older than the one this computer
+  last saw (**Use this file as it is**, **Not now**). It blocks nothing;
+  Preferences, Security says the same about a missing file.
 - **Palette** (Ctrl+K): hosts, snippets (`>`), and every action that has
   no button of its own any more: each side view, fold the side view, new
   host or folder, a new local shell, both imports, switch workspace, Preferences, platform
