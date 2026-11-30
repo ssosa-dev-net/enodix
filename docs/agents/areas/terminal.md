@@ -580,6 +580,44 @@ GroupPaste|Reply|Mouse`, kebab-case over IPC): typed = every member's
   `[data-multi-send-toggle=join|leave]` entries (#67),
   tabs `[data-multi-send=…]` + `[data-tab-multi-send]` ("MULTI"),
   `--multi-send*` tokens. Ctrl+Shift+M toggles the active tab.
+  Impossible to miss (#117). Core: `Windows::group_overview(state)` →
+  `GroupOverview { revision, sessions, production, members }`
+  (`layout/overview.rs`; `OverviewMember { window, tab, session, name,
+  production, link }`, `Link::Connecting|Connected|Closed`; the name is the
+  tab's own name if it has one; a member whose session is not known yet is
+  connecting and not production; `production` counts members whose host is
+  production now, the shell passing `PasteSafety::always_confirms`), tested
+  in `tests/group_overview.rs`. Shell (`group.rs`): `group_overview` (any
+  window, member or not; reads the records and the relays' reported state)
+  and `LayoutEdit::LeaveMember { window, tab }` (the list's Leave for a
+  member in any window; `EndGroup` already ends the app's group from any
+  window). Interface: `GroupStatus.svelte` in `StatusLine` (props `layout`,
+  `onedit`, so App and SessionWindow both show it): `[data-status-group]
+  [data-group-sessions][data-group-production]` "Multi-send: n sessions, m
+  production" (production colours when m > 0), read again whenever the
+  layout's `groupRevision` moves, on the shell's `workspace-changed` (a host
+  marked production while the group stands, `onWorkspaceChanged`), and
+  every second while the list is open (a member's state changes without
+  the group moving), its answer kept in `groupState.svelte.ts` (`groupView`) for
+  the terminals; the list `[data-group-list]`, rows
+  `[data-group-member=<name>][data-group-link]
+  [data-group-member-production]`, `[data-group-leave]`, `[data-group-end]`,
+  fixed above the status line (which clips), Escape or a click outside
+  closes. `TerminalSession.svelte` (hot file, kept small: a prop-less read
+  of `groupView`, a frame and a warning): `.group-frame`, a 2 px dashed
+  `--multi-send` frame over the body inside the environment's solid border
+  (production's 3 px edge), no clicks taken; `[data-group-warning]`, in the
+  focused member only, "Multi-send holds n production device(s): what you
+  type here reaches it/them". Tests: `GroupStatus.test.ts`, the frame tests
+  in `TerminalSession.test.ts`; smoke `multiSend` (status line, frames, list,
+  Leave, then with a production member the frame beside the production
+  edge, the warning in production and lab members, the list's mark) and
+  `sessionWindows` (both windows say it). Not done: the list does not name
+  which window a member is in; a member joined before its session was known
+  counts as connecting and not production until the group or the workspace
+  next changes (`attach_session` does not move the group revision); no smoke
+  step leaves a member from another window's list (the unit test and the
+  core cover it).
   Tests: `tests/windows.rs` (group, across windows; #123's routing by
   origin, group paste checks and join checks), `tests/multi_send.rs` (SSH,
   telnet, serial members; #123: a paste begun before its tab joined, replies

@@ -2,6 +2,8 @@
   import Lock from "@lucide/svelte/icons/lock";
   import LockOpen from "@lucide/svelte/icons/lock-open";
   import KeyRound from "@lucide/svelte/icons/key-round";
+  import GroupStatus from "./GroupStatus.svelte";
+  import type { LayoutEdit } from "./layout";
   import type { VaultStatus } from "./vault";
 
   interface Props {
@@ -9,9 +11,13 @@
     vault: VaultStatus | null;
     /** The active session's name and terminal size; null: none shown. */
     session: { name: string; cols: number; rows: number } | null;
+    /** This window's layout, for the multi-send group (#117): the item
+     * shows while the group has members, in every window. */
+    layout?: { groupSize: number; groupRevision: number } | null;
+    onedit?: (edit: LayoutEdit) => void;
   }
 
-  let { vault, session }: Props = $props();
+  let { vault, session, layout = null, onedit }: Props = $props();
 
   const VAULT_TEXT: Record<VaultStatus, string> = {
     off: "Vault off",
@@ -41,6 +47,13 @@
       {/if}
       {VAULT_TEXT[vault]}
     </span>
+  {/if}
+  {#if layout && onedit}
+    <GroupStatus
+      groupSize={layout.groupSize}
+      groupRevision={layout.groupRevision}
+      {onedit}
+    />
   {/if}
   <span class="spacer"></span>
   {#if session}

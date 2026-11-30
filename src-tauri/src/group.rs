@@ -28,7 +28,7 @@
 
 use std::sync::atomic::Ordering;
 
-use enodix_core::layout::{TabId, WindowId};
+use enodix_core::layout::{GroupOverview, Link, MemberState, TabId, WindowId};
 use enodix_core::paste::{PasteSafety, PasteToken};
 use enodix_core::session::{
     SessionId, SessionManager, SessionRecords, SessionRelays, SessionState, GROUP_LINE_PAUSE,
@@ -298,4 +298,33 @@ impl GroupWaiting {
         }
         waiting
     }
+}
+
+/// The multi-send group as a list (#117): every member in every window, its
+/// state, and how many are production devices. For any window, a member of
+/// the group or not: each window's status line shows it. The behaviour is
+/// the core's (`Windows::group_overview`); this only reads what the app
+/// knows of each session.
+#[tauri::command]
+pub(super) fn group_overview(
+    shell: State<'_, Shell>,
+    tabs: State<'_, Tabs>,
+    relays: State<'_, SessionRelays>,
+    records: State<'_, SessionRecords>,
+) -> GroupOverview {
+    // The workspace first, then the windows (as everywhere else).
+    let workspace = shell.workspace();
+    let windows = tabs.lock();
+    windows.group_overview(|session| {
+        let name = records
+            .get(session)
+            .map(|record| record.name)
+            .unwrap_or_default();
+        let production = records
+            .paste_safety(session, workspace.as_ref())
+            .always_confirms();
+        let reported = relays.reported(session).and_then(|reported| reported.state);
+        let link = Link::from(reported.as_ref());
+        MemberState::new(name, production, link)
+    })
 }

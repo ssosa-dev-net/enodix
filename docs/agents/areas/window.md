@@ -346,6 +346,8 @@ vault]` and JobTab's `[data-job-python-preferences]` call
   and `[data-session-menu]` (the one button). Production keeps its 3px
   edge and the header's tint; the tab keeps its own markers. The
   multi-send bar is gone (the marker plus a line under the header).
+  The status line also carries the multi-send item and its list (#117,
+  `GroupStatus.svelte`; `terminal.md`, "Impossible to miss").
   Actions: `TerminalSession.actions()` → `SessionAction[]` (module
   type of `SessionMenu.svelte`: `id`, `label`, `shortcut`, `title`,
   `disabled`, `attributes`, `run`), shown by `SessionMenu`

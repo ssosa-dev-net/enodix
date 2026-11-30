@@ -217,6 +217,8 @@ export type LayoutEdit =
   /** Every tab of the pane not yet in the group joins it. */
   | { kind: "joinPane"; pane: PaneId; confirmed: boolean }
   | { kind: "leaveGroup"; tab: TabId }
+  /** A member of the group leaves, whichever window shows it (#117). */
+  | { kind: "leaveMember"; window: number; tab: TabId }
   | { kind: "endGroup" };
 
 export interface LayoutChanged {
@@ -278,4 +280,31 @@ export function edgePane(node: LayoutNode): PaneId {
   return node.kind === "pane"
     ? node.id
     : edgePane(node.children[node.children.length - 1]);
+}
+
+/** Where a member's session is (#117). */
+export type GroupLink = "connecting" | "connected" | "closed";
+
+/** One member of the multi-send group, in whatever window shows it. */
+export interface GroupOverviewMember {
+  window: number;
+  tab: TabId;
+  /** Its session, once known. */
+  session: number | null;
+  name: string;
+  production: boolean;
+  link: GroupLink;
+}
+
+/** The multi-send group as a list (#117): the core counts, in join order. */
+export interface GroupOverview {
+  revision: number;
+  sessions: number;
+  production: number;
+  members: GroupOverviewMember[];
+}
+
+/** The group, for any window: the status line says it and lists it. */
+export function groupOverview(): Promise<GroupOverview> {
+  return invoke<GroupOverview>("group_overview");
 }
