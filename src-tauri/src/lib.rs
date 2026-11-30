@@ -3738,12 +3738,14 @@ fn session_discard(
     relays: State<'_, SessionRelays>,
     records: State<'_, SessionRecords>,
     auto: State<'_, AutoReconnects>,
+    stops: State<'_, PasteStops>,
     id: u64,
 ) {
     relays.forget(SessionId(id));
     manager.discard(SessionId(id));
     records.forget(SessionId(id));
     auto.forget(SessionId(id));
+    stops.done(id);
 }
 
 /// Answers the login prompt `question` of session `id` (#98): dropped in
@@ -3821,9 +3823,15 @@ fn session_decide_host_key(
 /// terminal's replies, mouse reports) to `id` only
 /// (`Windows::input_targets`). `paste`: the id the interface gives all lines
 /// of one paste, so a paste that stops a snippet's steps is refused whole.
+///
+/// A pasted line waits until the session has room for input (#98): a
+/// device that takes input slowly holds the rest of the paste back here,
+/// and the interface sends the next line only once this one is answered.
+/// Once the session is being closed (`session_paste_stop`), a pasted line
+/// with no room is not sent: answered `false`, and `true` otherwise.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn session_input(
+async fn session_input(
     app: AppHandle,
     shell: State<'_, Shell>,
     manager: State<'_, SessionManager>,
@@ -3831,6 +3839,98 @@ fn session_input(
     runs: State<'_, StepRuns>,
     records: State<'_, SessionRecords>,
     gate: State<'_, PasteGate>,
+    stops: State<'_, PasteStops>,
+    id: u64,
+    data: Vec<u8>,
+    origin: InputOrigin,
+    paste: Option<u64>,
+    token: Option<PasteToken>,
+) -> Result<bool, String> {
+    // A paste goes only to `id` (`Windows::input_targets`). Waited for
+    // before the checks below, so they see the session as it is when the
+    // line goes. A session gone ends the wait, and the checks refuse.
+    if matches!(origin, InputOrigin::Pasted | InputOrigin::GroupPaste)
+        && !stops.room(&manager, id).await
+    {
+        return Ok(false);
+    }
+    session_input_now(
+        &app, &shell, &manager, &tabs, &runs, &records, &gate, id, data, origin, paste, token,
+    );
+    Ok(true)
+}
+
+/// The sessions a window is closing (#98): their pasted lines stop waiting
+/// for room. Set by `session_paste_stop`, which the interface sends at
+/// once, before the input it has queued; cleared by the close or discard
+/// that follows that input.
+#[derive(Default)]
+struct PasteStops {
+    stopping: Mutex<BTreeSet<u64>>,
+    stopped: tokio::sync::Notify,
+}
+
+impl PasteStops {
+    fn stop(&self, id: u64) {
+        self.lock().insert(id);
+        self.stopped.notify_waiters();
+    }
+
+    fn done(&self, id: u64) {
+        self.lock().remove(&id);
+    }
+
+    fn stopping(&self, id: u64) -> bool {
+        self.lock().contains(&id)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeSet<u64>> {
+        self.stopping.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until the session `id` has room for a pasted line (or is
+    /// gone): `true`. `false`: it is being closed, and has no room now.
+    async fn room(&self, manager: &SessionManager, id: u64) -> bool {
+        let room = manager.input_room(SessionId(id));
+        tokio::pin!(room);
+        loop {
+            let stopped = self.stopped.notified();
+            tokio::pin!(stopped);
+            // Registered before looking, so a stop in between wakes it.
+            stopped.as_mut().enable();
+            if self.stopping(id) {
+                return tokio::select! {
+                    biased;
+                    _ = &mut room => true,
+                    () = std::future::ready(()) => false,
+                };
+            }
+            tokio::select! {
+                _ = &mut room => return true,
+                () = stopped => {}
+            }
+        }
+    }
+}
+
+/// The session `id` is being closed from its window (#98): a pasted line
+/// that waits for room is not sent, and neither is one that comes before
+/// the close and finds none. Sent at once, ahead of the input queued.
+#[tauri::command]
+fn session_paste_stop(stops: State<'_, PasteStops>, id: u64) {
+    stops.stop(id);
+}
+
+/// [`session_input`] once a pasted line has room.
+#[allow(clippy::too_many_arguments)]
+fn session_input_now(
+    app: &AppHandle,
+    shell: &Shell,
+    manager: &SessionManager,
+    tabs: &Tabs,
+    runs: &StepRuns,
+    records: &SessionRecords,
+    gate: &PasteGate,
     id: u64,
     data: Vec<u8>,
     origin: InputOrigin,
@@ -3840,14 +3940,7 @@ fn session_input(
     // A paste goes out only as the core planned it, with its token, while
     // the session is as it was planned (#116); text marked typed that
     // holds several lines, or is longer than typing, is no typing (#187).
-    let now = |id: u64| {
-        SessionNow::of(
-            &manager,
-            &records,
-            SessionId(id),
-            shell.workspace().as_ref(),
-        )
-    };
+    let now = |id: u64| SessionNow::of(manager, records, SessionId(id), shell.workspace().as_ref());
     let admitted = match origin {
         InputOrigin::Pasted => gate.pasted(token.as_ref(), SessionId(id), &data, None, now(id)),
         InputOrigin::GroupPaste => {
@@ -3890,12 +3983,24 @@ fn session_input(
         targets
     };
     // Backspace and Delete send what each target's host wants (#100).
+    let pasted = matches!(origin, InputOrigin::Pasted | InputOrigin::GroupPaste);
     for (targets, data) in records.route_input(&targets, origin, &data) {
-        manager.write_to_sessions(&targets, &data);
+        let fanout = manager.write_to_sessions(&targets, &data);
+        // A pasted line refused because the device takes no input (#98):
+        // said in the session's terminal, as a refused paste is.
+        if pasted && fanout.full.contains(&SessionId(id)) {
+            let _ = app.emit(
+                PASTE_REFUSED_EVENT,
+                PasteNotSent {
+                    id,
+                    reason: enodix_core::session::SessionError::InputFull.to_string(),
+                },
+            );
+        }
     }
     // Who waits for the next line of the group's typing.
     if origin == InputOrigin::Typed {
-        group::GroupWaiting::announce(&app, &manager, &group);
+        group::GroupWaiting::announce(app, manager, &group);
     }
 }
 
@@ -4336,7 +4441,12 @@ fn update_open_page(app: AppHandle, updates: State<'_, Updates>) -> Result<Strin
 }
 
 #[tauri::command]
-fn session_close(manager: State<'_, SessionManager>, id: u64) -> Result<(), String> {
+fn session_close(
+    manager: State<'_, SessionManager>,
+    stops: State<'_, PasteStops>,
+    id: u64,
+) -> Result<(), String> {
+    stops.done(id);
     manager
         .close(SessionId(id))
         .map_err(|error| error.to_string())
@@ -4767,6 +4877,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(Tabs::new());
             // The paste plans given out and not yet sent (#116).
             app.manage(PasteGate::new());
+            app.manage(PasteStops::default());
             app.manage(group::GroupWaiting::default());
             app.manage(SessionRelays::new());
             app.manage(SessionRecords::new());
@@ -5020,6 +5131,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             host_login,
             session_open,
             session_write,
+            session_paste_stop,
             session_input,
             steps::steps_preview,
             steps::steps_start,

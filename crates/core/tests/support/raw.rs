@@ -4,7 +4,8 @@
 //! and counts what it sent. [`RawDevice::negotiating_forever`] never stops
 //! offering and withdrawing the echo and never reads; [`RawDevice::ping_pong`]
 //! asks again for an option every time it is refused;
-//! [`RawDevice::reading_slowly`] takes input in slowly.
+//! [`RawDevice::reading_slowly`] takes input in slowly;
+//! [`RawDevice::reading_when_let_go`] reads nothing until the test lets it.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,7 @@ use std::time::Duration;
 use enodix_core::session::{TelnetTarget, TerminalType, DEFAULT_CONNECT_TIMEOUT};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 
 pub const IAC: u8 = 255;
 pub const DO: u8 = 253;
@@ -37,6 +39,8 @@ enum Script {
     PingPong,
     /// Sends `greeting`, then reads 1 KiB at a time, pausing after each.
     ReadingSlowly { greeting: Vec<u8>, pause: Duration },
+    /// Reads nothing until `let_go` is notified, then everything.
+    ReadingWhenLetGo { let_go: Arc<Notify> },
 }
 
 pub struct RawDevice {
@@ -45,6 +49,7 @@ pub struct RawDevice {
     sent: Arc<AtomicU64>,
     received: Arc<Mutex<Vec<u8>>>,
     refusals: Arc<AtomicUsize>,
+    let_go: Arc<Notify>,
 }
 
 impl RawDevice {
@@ -88,6 +93,23 @@ impl RawDevice {
         .await
     }
 
+    /// Reads nothing until [`Self::let_go`], then what comes until the
+    /// client closes: a device that stopped taking input (#98).
+    pub async fn reading_when_let_go() -> Self {
+        let let_go = Arc::new(Notify::new());
+        let mut device = Self::start(Script::ReadingWhenLetGo {
+            let_go: let_go.clone(),
+        })
+        .await;
+        device.let_go = let_go;
+        device
+    }
+
+    /// Lets a device of [`Self::reading_when_let_go`] read.
+    pub fn let_go(&self) {
+        self.let_go.notify_one();
+    }
+
     async fn start(script: Script) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -113,6 +135,7 @@ impl RawDevice {
             sent,
             received,
             refusals,
+            let_go: Arc::default(),
         }
     }
 
@@ -194,6 +217,13 @@ async fn serve(
                 if !pause.is_zero() {
                     tokio::time::sleep(pause).await;
                 }
+            }
+        }
+        Script::ReadingWhenLetGo { let_go } => {
+            let_go.notified().await;
+            let mut buffer = vec![0u8; 64 * 1024];
+            while let Ok(count @ 1..) = socket.read(&mut buffer).await {
+                received.lock().unwrap().extend_from_slice(&buffer[..count]);
             }
         }
         Script::NegotiatingForever => {

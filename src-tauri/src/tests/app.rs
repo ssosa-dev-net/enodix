@@ -107,11 +107,9 @@ impl TestApp {
         }
     }
 
-    /// Calls `command` from the main window with `args` (named as the
-    /// interface names them), and returns what it answered. Panics if it
-    /// has not answered within [`COMMAND_WAIT`], or ended without
-    /// answering (it panicked).
-    pub fn invoke(&self, command: &str, args: Value) -> Result<Value, Value> {
+    /// Calls `command` and returns where its answer will arrive, without
+    /// waiting for it: for a command that is meant to wait.
+    pub fn invoke_later(&self, command: &str, args: Value) -> Receiver<InvokeResponse> {
         let url = if cfg!(windows) {
             "https://tauri.localhost/"
         } else {
@@ -138,6 +136,15 @@ impl TestApp {
                 }),
             );
         });
+        answered
+    }
+
+    /// Calls `command` from the main window with `args` (named as the
+    /// interface names them), and returns what it answered. Panics if it
+    /// has not answered within [`COMMAND_WAIT`], or ended without
+    /// answering (it panicked).
+    pub fn invoke(&self, command: &str, args: Value) -> Result<Value, Value> {
+        let answered = self.invoke_later(command, args);
         match answered.recv_timeout(COMMAND_WAIT) {
             Ok(InvokeResponse::Ok(body)) => Ok(body.deserialize::<Value>().unwrap()),
             Ok(InvokeResponse::Err(error)) => Err(error.0),

@@ -580,9 +580,18 @@
     xterm?.focus();
   }
 
+  /** Closes the session; says how many pasted lines it left unsent (#98). */
+  async function closeSession() {
+    const dropped = (await session?.close()) ?? 0;
+    if (dropped > 0)
+      xterm?.write(
+        `\r\n\x1b[2mPaste stopped: ${dropped} ${dropped === 1 ? "line was" : "lines were"} not sent.\x1b[0m\r\n`,
+      );
+  }
+
   function cancelLogin() {
     prompt = null;
-    session?.close();
+    void closeSession();
     // Closed, Enter reconnects: the keys come back here at once.
     xterm?.focus();
   }
@@ -919,7 +928,7 @@
         label: "Disconnect",
         disabled: !session,
         run: () => {
-          session?.close();
+          void closeSession();
           back();
         },
       });

@@ -13,6 +13,7 @@ mod auto_reconnect;
 pub(crate) mod connection;
 mod encoding;
 mod forward;
+mod input;
 mod local;
 mod modem;
 mod origin;
@@ -52,6 +53,8 @@ pub use auto_reconnect::{
     AutoReconnect, AutoReconnects, Retry, AUTO_RECONNECT_DELAYS, AUTO_RECONNECT_STABLE,
 };
 pub use forward::{ForwardKind, ForwardState, ForwardStatus, PortForward, SOCKS_HANDSHAKE_TIMEOUT};
+use input::{Input, InputQueue};
+pub use input::{INPUT_ROOM, MAX_INPUT_QUEUED};
 pub use local::{
     local_environment, local_shell_for, local_shells, local_start_folder, pick_local_shell,
     LocalShell, LocalTarget, CLI_VARIABLE, WORKSPACE_VARIABLE,
@@ -869,6 +872,11 @@ pub enum SessionError {
     /// The session is not connected (yet, or any more).
     #[error("the session is not connected")]
     NotConnected,
+    /// The session holds [`MAX_INPUT_QUEUED`] of input the device has not
+    /// taken: the device reads nothing (#98). Wait with
+    /// [`SessionManager::input_room`] before writing much.
+    #[error("the device is not taking input: more than 16 MiB waits to be sent")]
+    InputFull,
 }
 
 /// How [`SessionManager::open_with`] opens a session, beyond its target.
@@ -1027,6 +1035,8 @@ struct Copied {
 /// How the manager reaches an open session.
 struct SessionHandle {
     commands: mpsc::UnboundedSender<Command>,
+    /// The input written and not yet handed to the device (#98).
+    input: Arc<InputQueue>,
     flow: Arc<Flow>,
     /// Set once the session is connected (its transport sets it).
     connected: Arc<AtomicBool>,
@@ -1043,8 +1053,11 @@ pub struct Fanout {
     /// The sessions the input was written to.
     pub written: Vec<SessionId>,
     /// The sessions that did not take it: unknown, closed or still
-    /// connecting.
+    /// connecting, or holding [`MAX_INPUT_QUEUED`] of input already.
     pub skipped: Vec<SessionId>,
+    /// Those of `skipped` that are connected and did not take it because
+    /// they hold [`MAX_INPUT_QUEUED`] of input already (#98).
+    pub full: Vec<SessionId>,
 }
 
 impl Inner {
@@ -1434,6 +1447,7 @@ impl SessionManager {
         let watchers = Arc::new(Watchers::new());
         entry.open = Some(SessionHandle {
             commands: command_tx,
+            input: Arc::new(InputQueue::default()),
             flow: flow.clone(),
             connected: connected.clone(),
             forwards: forwards.clone(),
@@ -1603,8 +1617,40 @@ impl SessionManager {
     }
 
     /// Sends bytes to the device, for example keystrokes.
+    ///
+    /// Refused with [`SessionError::InputFull`] while the session holds
+    /// [`MAX_INPUT_QUEUED`] of input the device has not taken (#98). A
+    /// writer of much input (a paste, line by line) waits for
+    /// [`Self::input_room`] before each piece.
     pub fn write(&self, id: SessionId, bytes: Vec<u8>) -> Result<(), SessionError> {
-        self.send(id, Command::Write(bytes))
+        let sessions = self.inner.sessions();
+        let session = open_session(&sessions, id)?;
+        let input = session
+            .input
+            .hold(bytes)
+            .map_err(|_| SessionError::InputFull)?;
+        session
+            .commands
+            .send(Command::Write(input))
+            .map_err(|_| SessionError::NotFound)
+    }
+
+    /// Resolves once the session `id` holds less than [`INPUT_ROOM`] of
+    /// input the device has not taken (#98), so that what is written next
+    /// is not refused. Waits as long as the device reads nothing; a session
+    /// that closes meanwhile lets go of its input, which ends the wait.
+    pub fn input_room(
+        &self,
+        id: SessionId,
+    ) -> impl std::future::Future<Output = Result<(), SessionError>> + Send + 'static {
+        let queue = {
+            let sessions = self.inner.sessions();
+            open_session(&sessions, id).map(|session| session.input.clone())
+        };
+        async move {
+            queue?.room().await;
+            Ok(())
+        }
     }
 
     /// Writes the same input to each of `sessions`, in their order, as
@@ -1639,13 +1685,20 @@ impl SessionManager {
         let open = self.inner.sessions();
         let mut fanout = Fanout::default();
         for &id in sessions {
-            let written = open_session(&open, id).is_ok_and(|session| {
-                session.connected.load(Ordering::Acquire)
-                    && session
-                        .commands
-                        .send(Command::Write(bytes.to_vec()))
-                        .is_ok()
-            });
+            let session = open_session(&open, id)
+                .ok()
+                .filter(|session| session.connected.load(Ordering::Acquire));
+            let input = session.map(|session| session.input.hold(bytes.to_vec()));
+            let written = match (session, input) {
+                (Some(session), Some(Ok(input))) => {
+                    session.commands.send(Command::Write(input)).is_ok()
+                }
+                (_, Some(Err(_))) => {
+                    fanout.full.push(id);
+                    false
+                }
+                _ => false,
+            };
             if written {
                 fanout.written.push(id);
             } else {
@@ -1964,7 +2017,9 @@ fn parent_commands(
 
 /// What a session's owner asks of its transport.
 enum Command {
-    Write(Vec<u8>),
+    /// Input for the device, counted against the session's input queue
+    /// until the transport has handed it on (#98).
+    Write(Input),
     Resize(TerminalSize),
     /// Answers to a login prompt.
     Answer(Reply<Vec<String>>),
@@ -2042,8 +2097,9 @@ impl Link {
         };
         match command {
             // What the user types, in the device's encoding.
-            Command::Write(bytes) if self.encoding != Encoding::Utf8 => {
-                Command::Write(self.encoding.encode(&bytes))
+            Command::Write(input) if self.encoding != Encoding::Utf8 => {
+                let encoding = &self.encoding;
+                Command::Write(input.map(|bytes| encoding.encode(&bytes)))
             }
             command => command,
         }

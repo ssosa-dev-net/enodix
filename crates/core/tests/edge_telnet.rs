@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use enodix_core::paste::{plan_paste, PasteSafety};
 use enodix_core::session::{
-    CloseReason, SessionEvent, SessionEvents, SessionId, SessionManager, SessionState,
-    SessionTarget, TelnetTarget, TerminalSize,
+    CloseReason, SessionError, SessionEvent, SessionEvents, SessionId, SessionManager,
+    SessionState, SessionTarget, TelnetTarget, TerminalSize, MAX_INPUT_QUEUED,
 };
 use support::proxy::LinkProxy;
 use support::raw::{RawDevice, DO, ECHO, IAC, UNKNOWN_OPTION, WILL, WONT};
@@ -440,4 +440,142 @@ async fn output_that_is_not_utf8_and_split_characters_arrive_byte_for_byte() {
         }
     }
     assert_eq!(shown, pieces.concat());
+}
+
+// The input queue (#98): what was written to a session and not yet handed
+// to the device is bounded. A device that reads nothing makes the session
+// refuse input past MAX_INPUT_QUEUED, instead of keeping all of it; a
+// writer that waits for room before each piece, as a paste does, gets all
+// of it through once the device reads again.
+
+/// Input written without waiting to a device that reads nothing is refused
+/// once the session holds MAX_INPUT_QUEUED of it, and the wait for room
+/// ends once the device reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_reads_nothing_cannot_make_the_session_keep_input_without_bound() {
+    let device = RawDevice::reading_when_let_go().await;
+    let manager = support::manager();
+    let (id, _events) = open(&manager, device.telnet_target()).await;
+
+    let piece = vec![b'a'; 1 << 20];
+    // Four times the limit: without one, every piece is taken.
+    let mut taken = 0usize;
+    let refused = loop {
+        match manager.write(id, piece.clone()) {
+            Ok(()) => taken += piece.len(),
+            Err(error) => break error,
+        }
+        assert!(
+            taken <= 4 * MAX_INPUT_QUEUED,
+            "the session kept {taken} bytes the device never read"
+        );
+    };
+    assert_eq!(refused, SessionError::InputFull);
+    assert!(taken <= MAX_INPUT_QUEUED + (8 << 20), "{taken}");
+    // The same for input fanned out, as the shell writes it.
+    let fanout = manager.write_to_sessions(&[id], &piece);
+    assert_eq!(fanout.skipped, [id]);
+    assert_eq!(fanout.full, [id], "the reason it was skipped");
+
+    // No room while the device reads nothing.
+    let room = manager.input_room(id);
+    tokio::pin!(room);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), room.as_mut())
+            .await
+            .is_err(),
+        "room while the device reads nothing"
+    );
+
+    device.let_go();
+    tokio::time::timeout(WAIT, room)
+        .await
+        .expect("no room once the device reads")
+        .unwrap();
+    manager.write(id, b"after".to_vec()).unwrap();
+    wait_until(
+        || device.received().ends_with(b"after"),
+        "the input written after the room came back",
+    )
+    .await;
+}
+
+/// A paste larger than the limit, written line by line with a wait for
+/// room before each line, reaches a device that reads nothing for a while
+/// whole and in order: no line is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paste_that_waits_for_room_arrives_whole_at_a_device_that_reads_late() {
+    let device = RawDevice::reading_when_let_go().await;
+    let manager = support::manager();
+    let (id, _events) = open(&manager, device.telnet_target()).await;
+
+    // Lines of 1 KiB, numbered, with no line ending telnet would rewrite.
+    let lines: Vec<Vec<u8>> = (0..(MAX_INPUT_QUEUED + (4 << 20)) / 1024)
+        .map(|n| {
+            let mut line = format!("line {n:08};").into_bytes();
+            line.resize(1024, b'.');
+            line
+        })
+        .collect();
+    let expected = lines.concat();
+
+    let paste = {
+        let manager = manager.clone();
+        let lines = lines.clone();
+        tokio::spawn(async move {
+            for line in lines {
+                manager.input_room(id).await?;
+                manager.write(id, line)?;
+            }
+            Ok::<(), SessionError>(())
+        })
+    };
+    // The device reads nothing for a while: the paste waits.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !paste.is_finished(),
+        "the paste did not wait for the device"
+    );
+    device.let_go();
+
+    tokio::time::timeout(WAIT * 3, paste)
+        .await
+        .expect("the paste never finished")
+        .unwrap()
+        .expect("a line of the paste was refused");
+    wait_until(
+        || device.received().len() >= expected.len() + 9,
+        "the paste to arrive",
+    )
+    .await;
+    // After the session's opening offers (nine bytes).
+    assert!(
+        device.received()[9..] == expected[..],
+        "the paste arrived out of order or cut short"
+    );
+}
+
+/// Closing a session ends a wait for its room.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_a_session_ends_the_wait_for_its_room() {
+    let device = RawDevice::reading_when_let_go().await;
+    let manager = support::manager();
+    let (id, mut events) = open(&manager, device.telnet_target()).await;
+    // Past the limit, and never without end.
+    let piece = vec![b'a'; 1 << 20];
+    for _ in 0..(2 * MAX_INPUT_QUEUED) >> 20 {
+        if manager.write(id, piece.clone()).is_err() {
+            break;
+        }
+    }
+
+    let room = manager.input_room(id);
+    manager.close(id).unwrap();
+    let (_, reason) = output_until_closed(&mut events, WAIT).await;
+    assert_eq!(reason, CloseReason::ClosedLocally);
+    tokio::time::timeout(WAIT, room)
+        .await
+        .expect("the wait went on after the session closed")
+        .unwrap();
+    assert_eq!(manager.input_room(id).await, Err(SessionError::NotFound));
 }
