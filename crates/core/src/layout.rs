@@ -72,6 +72,21 @@ impl fmt::Display for PaneId {
 /// The longest name a tab is given, in characters.
 pub const MAX_LABEL: usize = 80;
 
+/// The one rule for a tab's name, for a rename and for a name read back from
+/// a saved layout alike: control characters (BEL, ESC, NUL, newlines, tabs)
+/// and the characters that reorder text (the bidirectional embeddings,
+/// overrides and isolates) are dropped, the rest is trimmed and cut to
+/// [`MAX_LABEL`] characters. An empty result means no name.
+pub(crate) fn tidy_label(label: &str) -> String {
+    let kept: String = label
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect();
+    kept.trim().chars().take(MAX_LABEL).collect()
+}
+
 /// A view shown in a tab: which view it is (a name the interface knows,
 /// such as `preferences`) and what it is about (a host id, a run id), if it
 /// is about something. Two tabs never show the same view.
@@ -258,9 +273,7 @@ impl Layout {
     /// one gives the host's back. A view tab is refused.
     pub fn rename_tab(&mut self, tab: TabId, label: Option<&str>) -> Result<(), LayoutError> {
         self.find_session_tab(tab)?;
-        let label: String = label
-            .map(|label| label.trim().chars().take(MAX_LABEL).collect())
-            .unwrap_or_default();
+        let label = label.map(tidy_label).unwrap_or_default();
         let before = self.labels.get(&tab);
         if (label.is_empty() && before.is_none()) || before == Some(&label) {
             return Ok(());

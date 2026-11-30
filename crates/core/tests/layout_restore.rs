@@ -759,3 +759,42 @@ fn a_tabs_own_name_is_kept_in_a_saved_layout_and_comes_back_with_the_tab() {
     // Saved again, it is the same.
     assert_eq!(restored.layout.save(), saved);
 }
+
+#[test]
+fn a_name_read_from_a_saved_layout_follows_the_rule_of_a_rename() {
+    let mut layout = Layout::new();
+    let a = layout.open_tab();
+    layout.describe_tab(a, Some(host_tab("core/r1"))).unwrap();
+    let b = layout.open_tab();
+    layout.describe_tab(b, Some(host_tab("core/r2"))).unwrap();
+    let c = layout.open_tab();
+    layout.describe_tab(c, Some(host_tab("core/r3"))).unwrap();
+    let mut text = serde_json::to_value(layout.save()).unwrap();
+
+    // A hand-edited file: control characters, a very long name, only junk.
+    let tabs = text["root"]["tabs"].as_array_mut().unwrap();
+    tabs[0]["label"] = " a\u{7}b\u{1b}[31mc\nd\u{202e}e ".into();
+    tabs[1]["label"] = "y".repeat(500).into();
+    tabs[2]["label"] = "\u{7}\n".into();
+    let read: SavedLayout = serde_json::from_value(text).unwrap();
+    let restored = Layout::restore(&read, true, &known);
+
+    assert_eq!(
+        restored.layout.label_of(restored.tabs[0].tab),
+        Some("ab[31mcde")
+    );
+    assert_eq!(
+        restored.layout.label_of(restored.tabs[1].tab),
+        Some("y".repeat(80).as_str())
+    );
+    assert_eq!(restored.layout.label_of(restored.tabs[2].tab), None);
+    // What the tab is told of its description is the same name.
+    assert!(matches!(
+        &restored.tabs[0].saved,
+        SavedTab::Host { label: Some(label), .. } if label == "ab[31mcde"
+    ));
+    assert!(matches!(
+        &restored.tabs[2].saved,
+        SavedTab::Host { label: None, .. }
+    ));
+}

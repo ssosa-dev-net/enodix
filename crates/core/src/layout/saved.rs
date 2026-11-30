@@ -19,6 +19,17 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::tidy_label;
+
+/// `tab` with its own name put through [`tidy_label`]; an emptied one is none.
+fn tidy_saved_label(tab: &SavedTab) -> SavedTab {
+    let mut tab = tab.clone();
+    if let SavedTab::Host { label, .. } | SavedTab::Local { label, .. } = &mut tab {
+        *label = label.as_deref().map(tidy_label).filter(|l| !l.is_empty());
+    }
+    tab
+}
+
 use super::{
     empty_pane, Layout, LayoutError, Node, Pane, PaneId, Split, SplitNode, TabId, TabKind, View,
 };
@@ -302,6 +313,9 @@ impl Layout {
                     active: None,
                 };
                 for (at, tab) in saved.tabs.iter().enumerate() {
+                    // A name read from the file goes through the rule of a
+                    // rename: the file is input like any other.
+                    let tab = &tidy_saved_label(tab);
                     let (kind, production) = match tab {
                         SavedTab::View { view, subject } => {
                             if !self.views {

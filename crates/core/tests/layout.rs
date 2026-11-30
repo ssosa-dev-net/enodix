@@ -963,3 +963,26 @@ fn a_view_tab_or_an_unknown_tab_is_not_renamed_and_a_closed_tab_forgets_its_name
     assert_eq!(layout.label_of(a), None);
     assert_eq!(serde_json::to_value(&layout).unwrap()["labels"], json!({}));
 }
+
+#[test]
+fn a_name_has_no_control_characters_and_no_characters_that_reorder_text() {
+    let mut layout = Layout::new();
+    let a = layout.open_tab();
+
+    layout
+        .rename_tab(
+            a,
+            Some(" a\u{7}b\u{1b}[31mc\nd\u{202e}e\u{0}f\tg\u{2066}h "),
+        )
+        .unwrap();
+    assert_eq!(layout.label_of(a), Some("ab[31mcdefgh"));
+
+    // A name that is only such characters is no name.
+    layout.rename_tab(a, Some("\u{7}\u{1b}\n\u{202e}")).unwrap();
+    assert_eq!(layout.label_of(a), None);
+
+    // The cap counts what is kept.
+    let long = format!("\u{7}{}", "x".repeat(200));
+    layout.rename_tab(a, Some(&long)).unwrap();
+    assert_eq!(layout.label_of(a).unwrap(), "x".repeat(80));
+}

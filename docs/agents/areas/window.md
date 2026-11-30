@@ -142,7 +142,7 @@ pane, index)` (index among the other tabs), `split` (moves the shown tab
   Tab names and marks (#106). A session tab can be given a name of its own
   (a double click on the tab, or "Rename tab" in its menu; Enter keeps it,
   Escape leaves it, an empty one gives the host's back). **The core keeps
-  it**: `Layout::rename_tab(tab, label)` (trimmed, at most `MAX_LABEL` = 80
+  it**: `Layout::rename_tab(tab, label)` (`tidy_label`, the one rule, also for a name read from a saved layout: control and text-reordering characters dropped, trimmed, at most `MAX_LABEL` = 80
   characters, a view tab refused; the layout's revision rises) in
   `Layout.labels`, serialised as `labels` (tab id -> name) in what the
   interface is sent; `LayoutEdit::RenameTab`. `Windows::move_session` copies
