@@ -170,6 +170,54 @@ vault-repeat`, `[data-vault-differ]`, `[data-vault-warning]`,
   `two_copies_writing_at_once_keep_every_change_they_were_told_was_saved`
   and `two_processes_writing_at_once_…` (real processes) now pass. (A
   system without a keychain uses `ActiveStore::without_keychain`, #57.)
+- The vault's record (#98, `vault.rs`). `vault_record_file(local)`,
+  `VAULT_RECORD_FILE` (`vault-record` in the **local** data folder; the
+  vault roams). JSON `{ vault, generation }`, present = on; no secret.
+  The sealed body (`PlainOut`/`PlainIn`) carries `vault` (random 16 bytes,
+  hex, `new_vault_id`, made at the first save of a vault without one) and
+  `generation` (0 before #98), both `#[serde(default)]` on read; older
+  versions ignore them (no `deny_unknown_fields` on `StoreContents`).
+  Every save goes through `Body::advance` (counter + 1) and
+  `Vault::write`, which writes the record when the vault has one
+  (`Vault::recorded`). `ActiveStore::with_record(path)`: the shell gives
+  it the local folder's record; without a vault file and with a readable
+  record the store is `State::Missing` → `VaultStatus::Missing`: reads and
+  saves refused with `VaultError::Missing` (never the keychain), `unlock`
+  refused, a file put back makes it `Locked` (`notice_vault_turned_on`),
+  `forget_missing_vault()` removes the record → `Off`. `unlock` calls
+  `follow_record`: no record, an unreadable one or another vault's →
+  written from the file; the file newer → raised; older → left, and
+  `older_vault_file()` → `OlderVaultFile { file, saved_here }` until
+  `accept_vault_file()` or a save (which writes the record from the file).
+  `turn_off` and `start_over` remove the record. `vault_missing(vault,
+  record)` (looking only) is what `enodix-cli` asks without a running app
+  (its `local_folder()`, or `ENODIX_DATA_DIR`); an app answering
+  `VaultStatus::Missing` is refused the same way. Shell: `vault_older_file`,
+  `vault_accept_file`, `vault_forget_missing`, `VaultFailure` kind
+  `missing`. Interface: `VaultNotice.svelte` (in the bottom notices, `window.md`; never blocks:
+  `[data-vault-notice=missing|older]`, buttons `look-again`, `turn-off`,
+  `accept`, `dismiss`; "look again" finding the file back locks the vault
+  and the unlock screen shows without reopening the workspace), the status
+  line's `missing` text, Preferences' `[data-vault-missing]` with
+  `[data-vault=forget-missing]`. The record moves with the local folder in
+  the identifier's move (#185; `the_vault_s_record_moves_with_the_local_folder`).
+  Tests: `tests/vault_record.rs` (older, newer, none, unreadable, another
+  vault, missing, accepted, a save, off, start over, no record kept),
+  `crates/cli/tests/credentials.rs`
+  `a_vault_file_gone_while_the_vault_is_on_is_refused_with_the_reason`,
+  `src/lib/VaultNotice.test.ts`; smoke `vaultUpkeep` (an older file put
+  back and accepted; the file removed, the window open with the card, put
+  back, looked for again, unlocked). Known limits (written in
+  `docs/trust.md`): on Linux the vault and the record share one folder; a
+  vault file written before the record (0.8.1 and before: no id in its
+  body) reads as another vault, so a backup made before the upgrade put
+  back is not noticed. Treating "no id, record has one" as older was
+  rejected: an older version on another computer sharing the roaming
+  folder writes such files, and every save there would warn here. The
+  generation counts saves on every computer (it is in the sealed body);
+  the record holds the last one this computer saw. Turning the vault off
+  on another computer deletes the roaming file, so this one shows
+  `missing` until **Turn the vault off** here.
 - Edge testing (#117, `tests/edge_vault.rs`, `tests/edge_logins.rs`). What
   was tried and holds: a vault file cut at every length, 600 random byte
   flips, another vault's body under the right header (checksum made right

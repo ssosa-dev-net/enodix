@@ -69,6 +69,95 @@ pub fn vault_file(data_folder: &Path) -> PathBuf {
     data_folder.join(VAULT_FILE)
 }
 
+/// The vault's record (#98): kept in the local data folder, apart from the
+/// vault (which roams with the settings on Windows). Its presence says the
+/// vault is on; it names the vault (a random id kept in its sealed body)
+/// and the counter of its last save here. It holds no secret and nothing
+/// derived from one. With it the app notices a vault file that was
+/// deleted, or put back older than the last one saved here.
+pub const VAULT_RECORD_FILE: &str = "vault-record";
+
+/// Where the vault's record lives in the local data folder `local_folder`.
+pub fn vault_record_file(local_folder: &Path) -> PathBuf {
+    local_folder.join(VAULT_RECORD_FILE)
+}
+
+/// Whether the vault is on (its record says so) but its file `vault` is
+/// gone (#98), looking only: `enodix-cli` refuses then, as the app does,
+/// rather than read the keychain in the vault's place.
+pub fn vault_missing(vault: &Path, record: &Path) -> bool {
+    !Vault::exists(vault) && matches!(read_record(record), Recorded::Found(_))
+}
+
+/// What the record says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Record {
+    vault: String,
+    generation: u64,
+}
+
+/// The record as found.
+enum Recorded {
+    None,
+    /// There, but not one this version can read: as none.
+    Unreadable,
+    Found(Record),
+}
+
+fn read_record(path: &Path) -> Recorded {
+    match fs::read(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Recorded::None,
+        Err(_) => Recorded::Unreadable,
+        Ok(bytes) => serde_json::from_slice(&bytes).map_or(Recorded::Unreadable, Recorded::Found),
+    }
+}
+
+fn write_record(path: &Path, record: &Record) {
+    let written = serde_json::to_vec(record)
+        .map_err(|error| std::io::Error::other(error.to_string()))
+        .and_then(|bytes| {
+            if let Some(folder) = path.parent() {
+                fs::create_dir_all(folder)?;
+            }
+            write_atomically(path, &bytes)
+        });
+    if let Err(error) = written {
+        eprintln!(
+            "the vault's record ({}) could not be written: {error}",
+            path.display()
+        );
+    }
+}
+
+fn remove_record(path: &Path) {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            eprintln!(
+                "the vault's record ({}) could not be removed: {error}",
+                path.display()
+            );
+        }
+        _ => {}
+    }
+}
+
+/// A new vault's id: random, telling one vault from another only.
+fn new_vault_id() -> String {
+    hex(&Key::generate()[..16])
+}
+
+/// A vault file older than the one last saved on this computer (#98):
+/// a backup put back, a copy that has not caught up. It is in use as it
+/// is; [`ActiveStore::accept_vault_file`] takes it as the current one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OlderVaultFile {
+    /// The file's counter of saves.
+    pub file: u64,
+    /// The counter of the last save on this computer.
+    pub saved_here: u64,
+}
+
 const FORMAT: &str = "enodix-vault";
 /// The format name vaults were written with before the app was renamed:
 /// still read, and the file is written with [`FORMAT`] at its next save.
@@ -151,6 +240,13 @@ pub enum VaultError {
     Io(String),
     #[error("{0}")]
     Store(#[from] StoreError),
+    /// The record says the vault is on, but its file is gone (#98): the
+    /// keychain is not used in its place without a word.
+    #[error(
+        "the vault file is missing ({0}): put it back and look again, or turn the vault off to \
+         save logins in the keychain from now on"
+    )]
+    Missing(String),
     /// Turning off on a system without a keychain the app can use.
     #[error("this system has no keychain the app can use, so there is no other store to move the profiles and secrets to: the vault stays on")]
     NoKeychain,
@@ -211,6 +307,42 @@ impl Sealed {
 struct Body {
     profiles: BTreeMap<(String, String), CredentialProfile>,
     secrets: BTreeMap<(String, String), (String, SecretValue)>,
+    /// The vault's id (none in a vault written before #98: one is made at
+    /// its next save).
+    vault: Option<String>,
+    /// How many times the vault was saved (0 before #98).
+    generation: u64,
+}
+
+/// The sealed body as written: the contents, the vault's id and counter.
+#[derive(Serialize)]
+struct PlainOut<'a> {
+    vault: &'a str,
+    generation: u64,
+    #[serde(flatten)]
+    contents: &'a StoreContents,
+}
+
+/// The sealed body as read; a body written before #98 has no id or counter.
+#[derive(Deserialize)]
+struct PlainIn {
+    #[serde(default)]
+    vault: Option<String>,
+    #[serde(default)]
+    generation: u64,
+    #[serde(flatten)]
+    contents: StoreContents,
+}
+
+impl Body {
+    /// Ready to be saved once more: the counter raised, an id made if it has
+    /// none.
+    fn advance(&mut self) {
+        self.generation += 1;
+        if self.vault.is_none() {
+            self.vault = Some(new_vault_id());
+        }
+    }
 }
 
 impl Body {
@@ -270,6 +402,8 @@ pub struct Vault {
     kdf: KdfParams,
     salt: Vec<u8>,
     body: Mutex<Body>,
+    /// Where its record is written at each save, if anywhere (#98).
+    record: Option<PathBuf>,
 }
 
 impl fmt::Debug for Vault {
@@ -354,6 +488,7 @@ impl Vault {
             kdf,
             salt,
             body: Mutex::new(Body::default()),
+            record: None,
         })
     }
 
@@ -364,7 +499,9 @@ impl Vault {
         if present(&self.path) {
             return Err(VaultError::AlreadyExists);
         }
-        self.write(lock, &self.body())
+        let mut body = self.body();
+        body.advance();
+        self.write(lock, &body)
     }
 
     /// Opens the vault at `path` with `password`.
@@ -380,6 +517,7 @@ impl Vault {
             kdf,
             salt,
             body: Mutex::new(body),
+            record: None,
         })
     }
 
@@ -430,14 +568,21 @@ impl Vault {
             other => store_error(other),
         })?;
         let result = edit(&mut fresh);
+        fresh.advance();
         self.write(lock, &fresh).map_err(store_error)?;
         Ok((result, fresh))
     }
 
     /// Seals `body` and replaces the file with it. Only under the lock.
     fn write(&self, _lock: &WriteLock, body: &Body) -> Result<(), VaultError> {
-        let plain = super::encoded_exactly(&Wiping(body.contents()).0)
-            .map_err(|error| VaultError::Io(format!("cannot encode the contents: {error}")))?;
+        let contents = Wiping(body.contents());
+        let vault = body.vault.as_deref().unwrap_or_default();
+        let plain = super::encoded_exactly(&PlainOut {
+            vault,
+            generation: body.generation,
+            contents: &contents.0,
+        })
+        .map_err(|error| VaultError::Io(format!("cannot encode the contents: {error}")))?;
         let mut sealed = Sealed {
             format: FORMAT.into(),
             version: VERSION,
@@ -477,9 +622,38 @@ impl Vault {
             .map_err(|error| VaultError::Io(format!("cannot encode the file: {error}")))?;
         // Before anything is written: the file on the disk stays as it was.
         if file.len() as u64 > MAX_FILE_BYTES {
-            return Err(VaultError::Invalid(too_large(body, file.len())));
+            return Err(VaultError::Invalid(too_large(
+                body,
+                file.len(),
+                present(&self.path),
+            )));
         }
-        write_atomically(&self.path, &file).map_err(|error| VaultError::Io(error.to_string()))
+        write_atomically(&self.path, &file).map_err(|error| VaultError::Io(error.to_string()))?;
+        if let Some(record) = &self.record {
+            write_record(
+                record,
+                &Record {
+                    vault: vault.to_owned(),
+                    generation: body.generation,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// This vault, keeping its record at `record` (written at every save).
+    fn recorded(mut self, record: Option<PathBuf>) -> Self {
+        self.record = record;
+        self
+    }
+
+    /// The vault's id and counter as last read or written.
+    fn recorded_as(&self) -> Record {
+        let body = self.body();
+        Record {
+            vault: body.vault.clone().unwrap_or_default(),
+            generation: body.generation,
+        }
     }
 }
 
@@ -502,7 +676,7 @@ impl Drop for Wiping {
 /// The vault in `state`, if it is unlocked.
 fn unlocked_vault(state: &State) -> Result<&Vault, VaultError> {
     match state {
-        State::Off => Err(VaultError::NoVault),
+        State::Off | State::Missing => Err(VaultError::NoVault),
         State::Locked => Err(VaultError::Locked),
         State::Unlocked(vault) => Ok(vault),
     }
@@ -544,27 +718,39 @@ fn store_error(error: VaultError) -> StoreError {
 
 /// Why contents that would seal to `size` bytes are not saved: the bound,
 /// and the largest secret (or how many entries there are).
-fn too_large(body: &Body, size: usize) -> String {
+fn too_large(body: &Body, size: usize, exists: bool) -> String {
     let mib = |bytes: f64| bytes / (1024.0 * 1024.0);
     let largest = body
         .secrets
         .iter()
         .map(|((scope, _), (name, value))| (value.expose().len(), scope, name))
         .max_by_key(|(len, _, _)| *len);
-    let what = match largest {
-        Some((len, scope, name)) if len >= 64 * 1024 => format!(
-            "its largest secret, {name:?} of workspace {scope}, is {:.1} MiB",
-            mib(len as f64)
+    let (what, remedy) = match largest {
+        Some((len, scope, name)) if len >= 64 * 1024 => (
+            format!(
+                "its largest secret, {name:?} of workspace {scope}, is {:.1} MiB",
+                mib(len as f64)
+            ),
+            "remove or shorten that secret, or another large one",
         ),
-        _ => format!(
-            "it holds {} profiles and {} secrets",
-            body.profiles.len(),
-            body.secrets.len()
+        _ => (
+            format!(
+                "it holds {} profiles and {} secrets",
+                body.profiles.len(),
+                body.secrets.len()
+            ),
+            "remove profiles or secrets you no longer use",
         ),
     };
+    // Turning the vault on, there is no vault yet to leave as it was.
+    let kept = if exists {
+        "this change was not saved, and the vault is as it was"
+    } else {
+        "the vault was not made, and nothing was moved"
+    };
     format!(
-        "the vault would be {:.1} MiB, more than the {} MiB a vault may be ({what}); this change \
-         was not saved, and the vault is as it was",
+        "the vault would be {:.1} MiB, more than the {} MiB a vault may be ({what}); {kept}: \
+         {remedy}, then try again",
         mib(size as f64),
         MAX_FILE_BYTES / (1024 * 1024)
     )
@@ -815,9 +1001,12 @@ fn open(sealed: &Sealed, key: &[u8; 32]) -> Result<Body, VaultError> {
     let plain = Zeroizing::new(
         unseal(&nonce, &body, b"/body").map_err(|_| damaged("its contents do not open"))?,
     );
-    let contents: StoreContents =
+    let read: PlainIn =
         serde_json::from_slice(&plain).map_err(|_| damaged("its contents cannot be read"))?;
-    Ok(Body::from_contents(contents))
+    let mut body = Body::from_contents(read.contents);
+    body.vault = read.vault;
+    body.generation = read.generation;
+    Ok(body)
 }
 
 /// Writes `bytes` to a temporary file beside `path`, flushes it to the disk
@@ -1042,6 +1231,9 @@ pub enum VaultStatus {
     /// A vault file, not unlocked yet: nothing can be read or stored.
     Locked,
     Unlocked,
+    /// The vault was on, but its file is gone (#98): nothing can be read
+    /// or stored until it is back or the vault is turned off.
+    Missing,
 }
 
 /// How emptying the keychain went.
@@ -1054,10 +1246,15 @@ enum Emptied {
     NotRestored(StoreError),
 }
 
+// One per store, kept in place behind its lock: the unlocked vault's size
+// costs nothing.
+#[allow(clippy::large_enum_variant)]
 enum State {
     Off,
     Locked,
     Unlocked(Vault),
+    /// The record says on, the file is gone.
+    Missing,
 }
 
 /// What a system without a keychain the app can use has instead: nothing
@@ -1122,6 +1319,8 @@ pub struct ActiveStore {
     has_keychain: bool,
     vault_file: PathBuf,
     state: RwLock<State>,
+    /// The vault's record ([`ActiveStore::with_record`]), if it keeps one.
+    record: Option<PathBuf>,
 }
 
 impl fmt::Debug for ActiveStore {
@@ -1151,7 +1350,99 @@ impl ActiveStore {
             has_keychain: true,
             vault_file,
             state: RwLock::new(state),
+            record: None,
         }
+    }
+
+    /// This store, keeping the vault's record at `record`
+    /// ([`vault_record_file`] of the local data folder; #98). With no vault
+    /// file while the record says the vault is on, the store is
+    /// [`VaultStatus::Missing`]: it does not use the keychain in the
+    /// vault's place without a word.
+    pub fn with_record(mut self, record: impl Into<PathBuf>) -> Self {
+        let record = record.into();
+        let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if matches!(state, State::Off) && matches!(read_record(&record), Recorded::Found(_)) {
+            *state = State::Missing;
+        }
+        self.record = Some(record);
+        self
+    }
+
+    /// The unlocked vault's file, if it is older than the one last saved on
+    /// this computer (the record names the same vault with a higher
+    /// counter): it is in use as it is, and the user is told (#98). A file
+    /// saved elsewhere since (newer), no record, or a record of another
+    /// vault is not older.
+    pub fn older_vault_file(&self) -> Option<OlderVaultFile> {
+        let record = self.record.as_ref()?;
+        let state = self.state();
+        let State::Unlocked(vault) = &*state else {
+            return None;
+        };
+        let file = vault.recorded_as();
+        match read_record(record) {
+            Recorded::Found(here)
+                if here.vault == file.vault && here.generation > file.generation =>
+            {
+                Some(OlderVaultFile {
+                    file: file.generation,
+                    saved_here: here.generation,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Takes the unlocked vault's file as the current one (#98): the record
+    /// is set to it, so that it is no longer called older. Saving a change
+    /// to the vault does the same.
+    pub fn accept_vault_file(&self) -> Result<(), VaultError> {
+        let state = self.state();
+        let vault = unlocked_vault(&state)?;
+        if let Some(record) = &self.record {
+            write_record(record, &vault.recorded_as());
+        }
+        Ok(())
+    }
+
+    /// The vault turned off while its file is missing (#98): the record is
+    /// removed and the keychain used from now on (where there is one).
+    /// Refused unless the file is missing.
+    pub fn forget_missing_vault(&self) -> Result<(), VaultError> {
+        self.notice_vault_turned_on();
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        if !matches!(*state, State::Missing) {
+            return Err(VaultError::Invalid("the vault file is not missing".into()));
+        }
+        if let Some(record) = &self.record {
+            remove_record(record);
+        }
+        *state = State::Off;
+        Ok(())
+    }
+
+    /// After an unlock: the record follows the file unless the file is
+    /// older than it (then it stays, and [`older_vault_file`] says so).
+    ///
+    /// [`older_vault_file`]: Self::older_vault_file
+    fn follow_record(&self, vault: &Vault) {
+        let Some(record) = &self.record else {
+            return;
+        };
+        let file = vault.recorded_as();
+        if let Recorded::Found(here) = read_record(record) {
+            if here.vault == file.vault && here.generation > file.generation {
+                return;
+            }
+        }
+        if !file.vault.is_empty() {
+            write_record(record, &file);
+        }
+    }
+
+    fn missing(&self) -> VaultError {
+        VaultError::Missing(self.vault_file.display().to_string())
     }
 
     /// The store of a system with no keychain the app can use (see
@@ -1185,6 +1476,7 @@ impl ActiveStore {
             State::Off => VaultStatus::Off,
             State::Locked => VaultStatus::Locked,
             State::Unlocked(_) => VaultStatus::Unlocked,
+            State::Missing => VaultStatus::Missing,
         }
     }
 
@@ -1202,11 +1494,11 @@ impl ActiveStore {
     /// another copy's write is only noticed at the next call, and a change
     /// looks again under the lock ([`with_change`](Self::with_change)).
     fn notice_vault_turned_on(&self) -> bool {
-        if !matches!(*self.state(), State::Off) || !present(&self.vault_file) {
+        if !matches!(*self.state(), State::Off | State::Missing) || !present(&self.vault_file) {
             return false;
         }
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        if !matches!(*state, State::Off) || !present(&self.vault_file) {
+        if !matches!(*state, State::Off | State::Missing) || !present(&self.vault_file) {
             // This store's own turn on (or the file gone again) came first.
             return false;
         }
@@ -1230,8 +1522,11 @@ impl ActiveStore {
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         match *state {
             State::Off => Err(VaultError::NoVault),
+            State::Missing => Err(self.missing()),
             State::Unlocked(_) | State::Locked => {
-                let vault = Vault::unlock(&self.vault_file, password)?;
+                let vault =
+                    Vault::unlock(&self.vault_file, password)?.recorded(self.record.clone());
+                self.follow_record(&vault);
                 if let Err(error) = self.take_back_keychain_copies(&vault) {
                     eprintln!("the vault is unlocked, but the keychain still holds copies of profiles or secrets: {error}");
                 }
@@ -1303,7 +1598,8 @@ impl ActiveStore {
             return Err(VaultError::AlreadyExists);
         }
         make_folder(&self.vault_file)?;
-        let vault = Vault::keyed(&self.vault_file, password, KdfParams::default())?;
+        let vault = Vault::keyed(&self.vault_file, password, KdfParams::default())?
+            .recorded(self.record.clone());
         let lock = WriteLock::take(&self.vault_file)?;
         if present(&self.vault_file) {
             return Err(VaultError::AlreadyExists);
@@ -1396,7 +1692,9 @@ impl ActiveStore {
         let opened = Vault::unlock(&self.vault_file, current)?;
         let renewed = Vault::keyed(&self.vault_file, password, kdf)?;
         let lock = WriteLock::take(&self.vault_file)?;
-        let fresh = opened.reread(&lock)?;
+        let mut fresh = opened.reread(&lock)?;
+        fresh.advance();
+        let renewed = renewed.recorded(self.record.clone());
         renewed.write(&lock, &fresh)?;
         drop(lock);
         *renewed.body() = fresh;
@@ -1448,6 +1746,9 @@ impl ActiveStore {
         };
         let result = match result {
             Ok(()) => {
+                if let Some(record) = &self.record {
+                    remove_record(record);
+                }
                 *state = State::Off;
                 Ok(())
             }
@@ -1541,6 +1842,7 @@ impl ActiveStore {
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         match &*state {
             State::Off => return Err(VaultError::NoVault),
+            State::Missing => return Err(self.missing()),
             State::Unlocked(_) => return Err(VaultError::Invalid(
                 "the vault is unlocked: turn it off instead, which keeps its profiles and secrets"
                     .into(),
@@ -1558,6 +1860,9 @@ impl ActiveStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(VaultError::Io(error.to_string())),
         }
+        if let Some(record) = &self.record {
+            remove_record(record);
+        }
         *state = State::Off;
         Ok(())
     }
@@ -1573,6 +1878,7 @@ impl ActiveStore {
             State::Off => use_store(self.keychain.as_ref()),
             State::Locked => Err(StoreError(VaultError::Locked.to_string())),
             State::Unlocked(vault) => use_store(vault),
+            State::Missing => Err(StoreError(self.missing().to_string())),
         }
     }
 
@@ -1600,6 +1906,7 @@ impl ActiveStore {
             State::Off => change(self.keychain.as_ref()),
             State::Locked => Err(StoreError(VaultError::Locked.to_string())),
             State::Unlocked(vault) => change(vault),
+            State::Missing => Err(StoreError(self.missing().to_string())),
         }
     }
 }
