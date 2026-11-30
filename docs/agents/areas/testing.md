@@ -70,7 +70,10 @@ The core's integration tests and their support, the interface tests, the contain
   the IPC as the page does (arguments by their camelCase names) on a
   thread of its own, and panics if it has not answered within
   `COMMAND_WAIT` (20 s: a deadlock) or ended without answering (it
-  panicked); `channel()` is a page's `new Channel()`: the builder's
+  panicked); `invoke_later(command, json)` calls it the same way and
+  returns where its answer will arrive, for a command meant to wait
+  (#98: a pasted line held for room); `channel()` is a page's
+  `new Channel()`: the builder's
   `channel_interceptor` routes what the app sends on it to the test.
   `open_session(target)` opens a tab (`layout_edit` `openTab`) and calls
   `session_open` with all eight channels; `TestSession` reads like a

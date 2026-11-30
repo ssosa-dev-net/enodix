@@ -263,7 +263,12 @@ export interface Session {
   /** Answers the backup on login's question (`asking`). */
   decideLoginBackup(decision: LoginBackupDecision): void;
   resize(size: TerminalSize): void;
-  close(): void;
+  /**
+   * Closes the session. Pasted lines not yet sent are dropped, so that a
+   * paste to a device that takes input slowly does not hold the close
+   * back (#98): returns how many.
+   */
+  close(): number;
   /**
    * Opens the session again once it has closed. A session to a workspace
    * host connects as the host's settings and credential profile are now
@@ -579,6 +584,32 @@ const connections = new Map<number, number>();
 const droppedPasted = new Map<number, number>();
 
 /**
+ * Counts each session's closes and discards from this window (#98): a
+ * pasted line queued before one is never sent, so a close is not held
+ * back by a paste the device takes slowly.
+ */
+const pasteStops = new Map<number, number>();
+
+/** Pasted lines queued and not yet sent to the shell, by session id. */
+const queuedPasted = new Map<number, number>();
+
+/**
+ * Sessions whose call in flight is a pasted line. The shell holds such a
+ * line until the device has room for it (#98), so a close does not wait
+ * behind it.
+ */
+const pasteInFlight = new Set<number>();
+
+const isPasted = (args: Record<string, unknown>) =>
+  args.origin === "pasted" || args.origin === "group-paste";
+
+const add = (counts: Map<number, number>, id: number, by: number) => {
+  const count = (counts.get(id) ?? 0) + by;
+  if (count > 0) counts.set(id, count);
+  else counts.delete(id);
+};
+
+/**
  * Sends input to the session `id` (`session_input`, `session_write`) one
  * call at a time: the next goes only when the shell has answered the one
  * before. A call per key, each its own request to the shell, can be handled
@@ -593,14 +624,23 @@ function sendInOrder(
   args: Record<string, unknown>,
 ) {
   const connection = connections.get(id) ?? 0;
-  const start = () =>
+  const pasted = isPasted(args);
+  const stops = pasteStops.get(id) ?? 0;
+  if (pasted) add(queuedPasted, id, 1);
+  const start = () => {
+    if (pasted) add(queuedPasted, id, -1);
     // Queued for a connection that has ended: never sent to the next.
-    (connections.get(id) ?? 0) === connection
-      ? invoke(command, { id, ...args })
-      : dropped();
+    if ((connections.get(id) ?? 0) !== connection) return dropped();
+    // A pasted line queued before a close: the close took its place.
+    if (pasted && (pasteStops.get(id) ?? 0) !== stops) return Promise.resolve();
+    if (!pasted) return invoke(command, { id, ...args });
+    pasteInFlight.add(id);
+    return invoke(command, { id, ...args }).finally(() =>
+      pasteInFlight.delete(id),
+    );
+  };
   const dropped = () => {
-    if (args.origin === "pasted" || args.origin === "group-paste")
-      droppedPasted.set(id, (droppedPasted.get(id) ?? 0) + 1);
+    if (pasted) droppedPasted.set(id, (droppedPasted.get(id) ?? 0) + 1);
     return Promise.resolve();
   };
   // Nothing in flight: the call goes at once.
@@ -614,6 +654,24 @@ function sendInOrder(
       if (writing.get(id) === call) writing.delete(id);
     });
   writing.set(id, call);
+}
+
+/**
+ * Closes or discards the session `id` (`command`) from this window. Its
+ * pasted lines not yet sent are dropped (#98): a paste to a device that
+ * takes input slowly, or not at all, must not hold the close back. The
+ * other input queued goes first, as with `sendAfterInput`, unless the call
+ * in flight is a pasted line the shell holds for room: then the close goes
+ * at once, and ends that wait in the core. Returns how many pasted lines
+ * were dropped.
+ */
+function stopSession(id: number, command: string): number {
+  const dropped = queuedPasted.get(id) ?? 0;
+  queuedPasted.delete(id);
+  add(pasteStops, id, 1);
+  if (pasteInFlight.has(id)) send(id, command, {});
+  else sendAfterInput(id, command, {});
+  return dropped;
 }
 
 /**
@@ -732,7 +790,7 @@ export async function openSession(
     decideLoginBackup: (decision) =>
       send(id, "session_decide_login_backup", { decision }),
     resize: (size) => send(id, "session_resize", { size }),
-    close: () => sendAfterInput(id, "session_close", {}),
+    close: () => stopSession(id, "session_close"),
     async reconnect(size) {
       // What waits for the old connection is dropped; what is on its way
       // has been answered before the new one starts (#220).
@@ -758,7 +816,9 @@ export async function openSession(
           : null;
       return [lostNote, reconnected.note].filter(Boolean).join(" ") || null;
     },
-    discard: () => sendAfterInput(id, "session_discard", {}),
+    discard: () => {
+      stopSession(id, "session_discard");
+    },
   };
 }
 

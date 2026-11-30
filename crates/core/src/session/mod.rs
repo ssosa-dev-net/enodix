@@ -1055,6 +1055,9 @@ pub struct Fanout {
     /// The sessions that did not take it: unknown, closed or still
     /// connecting, or holding [`MAX_INPUT_QUEUED`] of input already.
     pub skipped: Vec<SessionId>,
+    /// Those of `skipped` that are connected and did not take it because
+    /// they hold [`MAX_INPUT_QUEUED`] of input already (#98).
+    pub full: Vec<SessionId>,
 }
 
 impl Inner {
@@ -1682,13 +1685,20 @@ impl SessionManager {
         let open = self.inner.sessions();
         let mut fanout = Fanout::default();
         for &id in sessions {
-            let written = open_session(&open, id).is_ok_and(|session| {
-                session.connected.load(Ordering::Acquire)
-                    && session
-                        .input
-                        .hold(bytes.to_vec())
-                        .is_ok_and(|input| session.commands.send(Command::Write(input)).is_ok())
-            });
+            let session = open_session(&open, id)
+                .ok()
+                .filter(|session| session.connected.load(Ordering::Acquire));
+            let input = session.map(|session| session.input.hold(bytes.to_vec()));
+            let written = match (session, input) {
+                (Some(session), Some(Ok(input))) => {
+                    session.commands.send(Command::Write(input)).is_ok()
+                }
+                (_, Some(Err(_))) => {
+                    fanout.full.push(id);
+                    false
+                }
+                _ => false,
+            };
             if written {
                 fanout.written.push(id);
             } else {

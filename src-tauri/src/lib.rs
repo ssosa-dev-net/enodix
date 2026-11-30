@@ -3857,8 +3857,20 @@ fn session_input_now(
         targets
     };
     // Backspace and Delete send what each target's host wants (#100).
+    let pasted = matches!(origin, InputOrigin::Pasted | InputOrigin::GroupPaste);
     for (targets, data) in records.route_input(&targets, origin, &data) {
-        manager.write_to_sessions(&targets, &data);
+        let fanout = manager.write_to_sessions(&targets, &data);
+        // A pasted line refused because the device takes no input (#98):
+        // said in the session's terminal, as a refused paste is.
+        if pasted && fanout.full.contains(&SessionId(id)) {
+            let _ = app.emit(
+                PASTE_REFUSED_EVENT,
+                PasteNotSent {
+                    id,
+                    reason: enodix_core::session::SessionError::InputFull.to_string(),
+                },
+            );
+        }
     }
     // Who waits for the next line of the group's typing.
     if origin == InputOrigin::Typed {

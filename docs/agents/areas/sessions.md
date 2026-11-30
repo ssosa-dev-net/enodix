@@ -1493,7 +1493,8 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   `Input::map` keeps the count through another encoding and telnet's
   escaping. `SessionManager::write` and `write_to_sessions` refuse a piece
   that would take the queue past `MAX_INPUT_QUEUED` (16 MiB;
-  `SessionError::InputFull`, or `Fanout::skipped`); an empty queue takes
+  `SessionError::InputFull`, or `Fanout::skipped` and `Fanout::full`);
+  an empty queue takes
   any piece, so one piece larger than the limit still goes. Before, a
   device that read nothing (a full SSH window, a serial line held by flow
   control, a telnet peer that reads nothing) made the session keep all
@@ -1505,17 +1506,41 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   own session), then checks and writes the line as before; the
   interface's `sendInOrder` sends the next call only once this one is
   answered, so the rest of the paste waits in the window, and a paste of
-  any size reaches a slow device whole. Typed input, the terminal's
-  replies (`session_write`), jobs and snippet steps do not wait (jobs and
-  steps write a line and wait for the prompt); past the limit they are
-  refused. A key typed during a paste that waits goes after it, as
-  before. Tests: `edge_telnet.rs`
+  any size reaches a slow device whole. A pasted line refused past the
+  limit (one line of more than 15 MiB) is said in the terminal ("Paste
+  not sent", the `paste-refused` event, from `Fanout::full`). Typed
+  input, the terminal's replies (`session_write`), jobs and snippet
+  steps do not wait (jobs and steps write a line and wait for the
+  prompt); past the limit they are refused without a word. A key typed
+  during a paste that waits goes after it, as before.
+  A close is never held back by a paste (the #252 review: the first
+  version made `close` and `discard`, which wait for the input queued
+  before them, wait behind a line the shell held, so closing the tab or
+  Disconnect no longer stopped a paste to a device that reads nothing).
+  In `session.ts`, `close` and `discard` go through `stopSession`: the
+  pasted lines still queued in the window are dropped (`pasteStops`,
+  `queuedPasted`), and if the call in flight is a pasted line
+  (`pasteInFlight`) the close is sent at once; the core's close ends the
+  shell's wait, and the line is not written. Other input queued goes
+  first, as before (#220). `close()` returns how many lines it dropped,
+  and Disconnect (or cancelling the login) says "Paste stopped: N lines
+  were not sent." Tests: `edge_telnet.rs`
   `a_device_that_reads_nothing_cannot_make_the_session_keep_input_without_bound`
   (fails with the limit taken out: every piece is taken),
   `a_paste_that_waits_for_room_arrives_whole_at_a_device_that_reads_late`
   (20 MiB in 1 KiB lines, each after `input_room`),
   `closing_a_session_ends_the_wait_for_its_room`, on
-  `RawDevice::reading_when_let_go`; unit tests in `session::input`. Not
-  covered by a test: the wait in the shell's `session_input` (one call
-  to `input_room`), and an SSH or serial device that stops reading (the
-  count is the same code; the telnet tests show it end to end).
+  `RawDevice::reading_when_let_go`; unit tests in `session::input`.
+  Shell: `paste.rs`
+  `a_pasted_line_waits_for_room_and_a_close_ends_the_wait` (4,000 lines of
+  1,000 bytes to a device reading a minute late: a line waits once the
+  session holds a megabyte, and `session_close` ends the wait; fails
+  with the wait taken out), with `TestApp::invoke_later`. Interface:
+  `TerminalSession.test.ts`, "a paste the device does not take does not
+  hold a close back" (Disconnect and closing the tab send the close at
+  once and drop the queued lines, said on the terminal; a typed key in
+  flight still goes before the close; the first two fail without
+  `stopSession`). Not covered by a test: an SSH or serial device that
+  stops reading in the core (the count is the same code; the telnet
+  tests show it end to end, and the shell test does on SSH), and a
+  typed key or reply refused past the limit, which nothing says.

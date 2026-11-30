@@ -1498,3 +1498,100 @@ describe("what a tab tells the page (#106)", () => {
     expect(onactivity).toHaveBeenCalled();
   });
 });
+
+// #98: the shell holds a pasted line until the device has room for it. A
+// close, a Disconnect or a tab closed must not wait behind that line: the
+// stand-in shell below holds every pasted line until the session is closed
+// or discarded, as the shell does for a device that never reads.
+describe("a paste the device does not take does not hold a close back", () => {
+  /** Holds each pasted line until `session_close` or `session_discard`. */
+  function deviceNotReading() {
+    const held: Array<() => void> = [];
+    const release = () => held.splice(0).forEach((done) => done());
+    shell.answer("session_input", (args) =>
+      args.origin === "pasted"
+        ? new Promise<void>((done) => held.push(done))
+        : undefined,
+    );
+    shell.answer("session_close", release);
+    shell.answer("session_discard", release);
+  }
+
+  const shown = () => {
+    const xterm = (
+      document.querySelector(".terminal") as unknown as {
+        xterm: {
+          buffer: {
+            active: {
+              length: number;
+              getLine(i: number): { translateToString(t: boolean): string };
+            };
+          };
+        };
+      }
+    ).xterm;
+    const lines: string[] = [];
+    for (let i = 0; i < xterm.buffer.active.length; i++)
+      lines.push(xterm.buffer.active.getLine(i)!.translateToString(true));
+    return lines.join("\n");
+  };
+
+  async function pasteHeld() {
+    deviceNotReading();
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(TWO_LINES);
+    await settle();
+    await answerQuestion("send");
+    // The first line is held by the shell; the second waits behind it.
+    expect(pasted().map((each) => each.text)).toEqual(["show version\r"]);
+    return tab;
+  }
+
+  test("Disconnect closes at once, and says the lines it did not send", async () => {
+    await pasteHeld();
+    document.querySelector<HTMLButtonElement>("[data-session-menu]")!.click();
+    await settle();
+    document
+      .querySelector<HTMLButtonElement>('[data-session-action="disconnect"]')!
+      .click();
+    await settle();
+    expect(shell.called("session_close")).toHaveLength(1);
+    // The line queued behind the held one was dropped, never sent.
+    await settle();
+    expect(pasted().map((each) => each.text)).toEqual(["show version\r"]);
+    expect(shown()).toContain("Paste stopped: 1 line was not sent.");
+  });
+
+  test("closing the tab discards the session at once", async () => {
+    await pasteHeld();
+    unmount(component!);
+    component = null;
+    await settle();
+    expect(shell.called("session_discard")).toHaveLength(1);
+    expect(pasted().map((each) => each.text)).toEqual(["show version\r"]);
+  });
+
+  test("without a paste held, a close still goes after the input before it", async () => {
+    let finish: () => void = () => {};
+    shell.answer(
+      "session_input",
+      () => new Promise<void>((done) => (finish = done)),
+    );
+    const tab = await openTab();
+    await tab.connect();
+    tab.press({ key: "a", code: "KeyA", keyCode: 65 });
+    await settle();
+    document.querySelector<HTMLButtonElement>("[data-session-menu]")!.click();
+    await settle();
+    document
+      .querySelector<HTMLButtonElement>('[data-session-action="disconnect"]')!
+      .click();
+    await settle();
+    // A typed key in flight: the close waits for it, as before (#220).
+    expect(shell.called("session_close")).toHaveLength(0);
+    finish();
+    await settle();
+    expect(shell.called("session_close")).toHaveLength(1);
+  });
+});

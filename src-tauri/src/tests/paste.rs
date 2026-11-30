@@ -5,6 +5,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use enodix_core::session::INPUT_ROOM;
 
 use serde_json::{json, Value};
 use tauri::async_runtime::block_on;
@@ -350,4 +353,60 @@ fn an_x10_mouse_report_that_reads_as_nel_is_sent() {
     let shown = after_marker(&mut session, "marker-mouse");
     assert_eq!(shown.matches('\u{85}').count(), 2, "{shown:?}");
     session.close();
+}
+
+/// A pasted line waits in the shell while the session holds a megabyte of
+/// input the device has not taken (#98), and a close ends the wait at once:
+/// the session closes, and the line is answered.
+#[test]
+fn a_pasted_line_waits_for_room_and_a_close_ends_the_wait() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "");
+    let app = TestApp::start();
+    let session = connect(&app, &root);
+
+    let text = format!("{}\n", "x".repeat(999)).repeat(4000);
+    let planned = plan(&app, session.id, &text, Value::Null);
+    // Thousands of lines ask first: the yes, as the card gives it.
+    assert_eq!(planned["confirm"], true);
+    assert_eq!(
+        app.call("paste_approve", json!({ "token": planned["token"] })),
+        true
+    );
+    // From now on the device takes each piece of input a minute late.
+    server.quirks().read_input_slowly(Duration::from_secs(60));
+
+    let mut held = None;
+    for (index, line) in planned["lines"].as_array().unwrap().iter().enumerate() {
+        // As the terminal sends it: Enter as CR.
+        let line = line.as_str().unwrap().replace('\n', "\r");
+        let answered = app.invoke_later(
+            "session_input",
+            json!({
+                "id": session.id,
+                "data": line.as_bytes(),
+                "origin": "pasted",
+                "paste": null,
+                "token": planned["token"],
+            }),
+        );
+        if answered.recv_timeout(Duration::from_secs(2)).is_err() {
+            held = Some((index, answered));
+            break;
+        }
+    }
+    let Some((index, answered)) = held else {
+        panic!("every pasted line was answered at once: none waited for room");
+    };
+    // Not before the session held a megabyte.
+    assert!(index * 1000 >= INPUT_ROOM, "held at line {index}");
+
+    let closing = Instant::now();
+    session.close();
+    assert!(
+        answered.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "the held line was still waiting after the close"
+    );
+    assert_eq!(session.closed()["state"], "closed");
+    assert!(closing.elapsed() < Duration::from_secs(5));
 }

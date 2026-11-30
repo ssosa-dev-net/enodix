@@ -475,6 +475,7 @@ async fn a_device_that_reads_nothing_cannot_make_the_session_keep_input_without_
     // The same for input fanned out, as the shell writes it.
     let fanout = manager.write_to_sessions(&[id], &piece);
     assert_eq!(fanout.skipped, [id]);
+    assert_eq!(fanout.full, [id], "the reason it was skipped");
 
     // No room while the device reads nothing.
     let room = manager.input_room(id);
