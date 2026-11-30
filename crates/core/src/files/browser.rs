@@ -915,10 +915,10 @@ impl Asking {
             tokio::select! {
                 event = opening.next() => match event {
                     Some(OpeningEvent::HostKey(question)) if !attended => {
-                        return Err(failed(ConnectError::HostKeyRefused(question)));
+                        return Err(failed(ConnectError::HostKeyRefused(Box::new(question))));
                     }
                     Some(OpeningEvent::Prompt(prompt)) if !attended => {
-                        return Err(failed(ConnectError::QuestionRefused(prompt)));
+                        return Err(failed(ConnectError::QuestionRefused(Box::new(prompt))));
                     }
                     Some(OpeningEvent::HostKey(question)) => {
                         waiting = Some(question.id);

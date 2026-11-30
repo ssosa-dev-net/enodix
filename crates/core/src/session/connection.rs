@@ -96,11 +96,11 @@ pub enum ConnectError {
     /// A host key was not trusted, and nobody was there to decide: the
     /// reason names the key.
     #[error("{}", crate::job::host_key_refused(.0))]
-    HostKeyRefused(HostKeyQuestion),
+    HostKeyRefused(Box<HostKeyQuestion>),
     /// The login asked a question nobody was there to answer: the reason
     /// names it.
     #[error("{}", crate::job::login_question_refused(.0))]
-    QuestionRefused(LoginPrompt),
+    QuestionRefused(Box<LoginPrompt>),
 }
 
 impl FileConnection {
@@ -184,11 +184,11 @@ impl FileConnection {
             match event {
                 OpeningEvent::HostKey(question) => {
                     opening.decide_host_key(HostKeyDecision::Cancel);
-                    refused.get_or_insert(ConnectError::HostKeyRefused(question));
+                    refused.get_or_insert(ConnectError::HostKeyRefused(Box::new(question)));
                 }
                 OpeningEvent::Prompt(prompt) => {
                     opening.refuse_questions();
-                    refused.get_or_insert(ConnectError::QuestionRefused(prompt));
+                    refused.get_or_insert(ConnectError::QuestionRefused(Box::new(prompt)));
                 }
                 OpeningEvent::Opened(connection) => return Ok(connection),
                 OpeningEvent::Failed(error) => {
