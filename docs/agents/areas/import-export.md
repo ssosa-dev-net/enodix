@@ -272,8 +272,12 @@ cancel]`, rows `[data-preview-host][data-outcome]`, `[data-replace]`,
   after a leading `100`; others left out), the rest left out; terminal
   group 13 the terminal type; the comment the description; `__DIEZE__`,
   `__PIPE__`, `__PTVIRG__`, `__DBLQUO__`, `__PERCENT__` are undone. A gateway
-  becomes `jump` (the key of the first SSH session with that host and port,
-  not the session itself), else a `left_out` note. Numbers are decimal.
+  becomes `jump` only when exactly one SSH session has its host, port and
+  username (any when the gateway has none or `<default>`); else a `left_out`
+  note (none, several, itself, other user). The serial port is the first word
+  of the saved text (`COM3  (USB Serial Port (COM3))`), the rest left out;
+  usernames over 256 characters are not used; `_CurrentDrive_` in a key path
+  is shown as written. Numbers are decimal.
   Shell: `session_import_read { tool: "mobaxterm", path }`. Interface:
   `SessionImport.svelte` with `tool="mobaxterm"` (view `mobaxterm-import`;
   no Folder button: it is a file), add menu `[data-open-mobaxterm-import]`,

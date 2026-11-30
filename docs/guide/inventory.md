@@ -452,8 +452,8 @@ As with the other imports, you see a preview first, and existing hosts are repla
 **Import from MobaXterm…** reads a `.mxtsessions` export (**Sessions, Export**) or the `[Bookmarks]` sections of `MobaXterm.ini`.
 
 - Folders become folders, below the folder you import into. A session becomes a host named after it.
-- **SSH**, **Telnet** and **Serial** sessions are imported: host, port, username, the terminal type when there is an equivalent, and the comment as the description. A serial session gives its port and speed; its data bits, parity, stop bits and flow control are listed as left out. Every other kind (RDP, VNC, SFTP, FTP, a shell, a browser, ...) is listed as not supported.
-- An **SSH gateway** becomes the **jump host** when it is the host and port of another SSH session of the same file. Otherwise, and when a session has several gateways, it is listed so that you add the gateway as a host and set the Jump host yourself.
+- **SSH**, **Telnet** and **Serial** sessions are imported: host, port, username, the terminal type when there is an equivalent, and the comment as the description. A serial session gives its port (the description MobaXterm saves after it is left out) and speed; its data bits, parity, stop bits and flow control are listed as left out. Every other kind (RDP, VNC, SFTP, FTP, a shell, a browser, ...) is listed as not supported.
+- An **SSH gateway** becomes the **jump host** when exactly one SSH session of the same file has the gateway's host, port and username (any username, when the gateway names none). Otherwise (no such session, several, the session itself, or several gateways) it is listed so that you set the Jump host yourself.
 - The **username** of each session proposes a credential profile, as in the CSV and SecureCRT imports. A `<default>` username is none. A **private key file** is listed, not imported: choose it when you set up the credential profile.
 - **Passwords are never read.** Only the `[Bookmarks]` sections are read; MobaXterm's `[Passwords]` and other sections are skipped unseen, and the preview says so.
 

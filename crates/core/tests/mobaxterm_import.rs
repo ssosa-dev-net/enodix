@@ -337,3 +337,132 @@ fn a_big_export_is_read_quickly() {
     assert_eq!(preview.hosts.len(), 20_000);
     assert!(started.elapsed() < std::time::Duration::from_secs(30));
 }
+
+/// A session line of a made-up export: SSH to `host` as `user`, through the
+/// gateway `gateway` (host, port, user) when it is given.
+fn ssh_line(name: &str, host: &str, user: &str, gateway: Option<(&str, &str)>) -> String {
+    let (gw_host, gw_user) = gateway.unwrap_or(("", ""));
+    let gw_port = if gateway.is_some() { "22" } else { "" };
+    format!(
+        "{name}=#109#0%{host}%22%{user}%%-1%-1%%{gw_host}%{gw_port}%{gw_user}%0%0%0%%%-1%0%0%0%%1080#MobaFont%10%0%0%-1%15%236,236,236%30,30,30%180,180,54%0%-1%0%%xterm%-1%-1%_Std_Colors_0_%80%24%0%1%-1%<none>%%0%1%-1#0# #-1\n"
+    )
+}
+
+fn parse(lines: &[String]) -> MobaXterm {
+    MobaXterm::parse(&format!("[Bookmarks]\nSubRep=\n{}", lines.concat())).unwrap()
+}
+
+#[test]
+fn a_serial_port_saved_with_its_description_is_the_port() {
+    let line =
+        "console=#131#8%-2%9600%3%0%0%1%2%COM3  (USB Serial Port (COM3))#MobaFont%10#0# #-1\n";
+    let moba = parse(&[line.to_string()]);
+    let console = session(&moba, "console");
+    assert_eq!(console.address, "COM3");
+    assert_eq!(console.settings.serial.port.as_deref(), Some("COM3"));
+    assert!(
+        console
+            .left_out
+            .iter()
+            .any(|note| note.contains("description")),
+        "{:?}",
+        console.left_out
+    );
+    // and the preview does not fail the session
+    let (_temp, _root, workspace) = workspace();
+    let preview = SessionImport {
+        sessions: moba.sessions.clone(),
+        target: String::new(),
+        profiles: Vec::new(),
+        existing_profiles: Vec::new(),
+    }
+    .preview(&workspace)
+    .unwrap();
+    assert_eq!(outcome(&preview, "console"), "create");
+}
+
+#[test]
+fn a_gateway_is_matched_with_its_username() {
+    let moba = parse(&[
+        ssh_line("bastion", "gw.example.net", "netops", None),
+        ssh_line(
+            "inner",
+            "192.0.2.5",
+            "me",
+            Some(("gw.example.net", "jumpuser")),
+        ),
+    ]);
+    let inner = session(&moba, "inner");
+    assert_eq!(inner.jump, None, "linked to a session of another user");
+    assert!(
+        inner.left_out.iter().any(|note| note.contains("jumpuser")),
+        "{:?}",
+        inner.left_out
+    );
+}
+
+#[test]
+fn the_gateway_user_chooses_between_sessions_on_the_same_host() {
+    let moba = parse(&[
+        ssh_line("gw-netops", "gw.example.net", "netops", None),
+        ssh_line("gw-admin", "gw.example.net", "admin", None),
+        ssh_line(
+            "inner",
+            "192.0.2.5",
+            "me",
+            Some(("gw.example.net", "admin")),
+        ),
+    ]);
+    assert_eq!(session(&moba, "inner").jump.as_deref(), Some("gw-admin"));
+}
+
+#[test]
+fn a_gateway_with_no_user_and_several_sessions_is_left_to_the_user() {
+    let moba = parse(&[
+        ssh_line("gw-netops", "gw.example.net", "netops", None),
+        ssh_line("gw-admin", "gw.example.net", "admin", None),
+        ssh_line(
+            "inner",
+            "192.0.2.5",
+            "me",
+            Some(("gw.example.net", "<default>")),
+        ),
+    ]);
+    let inner = session(&moba, "inner");
+    assert_eq!(inner.jump, None);
+    assert!(
+        inner.left_out.iter().any(|note| note.contains("several")),
+        "{:?}",
+        inner.left_out
+    );
+}
+
+#[test]
+fn a_session_that_is_its_own_gateway_says_so() {
+    let moba = parse(&[ssh_line(
+        "loop",
+        "gw.example.net",
+        "netops",
+        Some(("gw.example.net", "netops")),
+    )]);
+    let own = session(&moba, "loop");
+    assert_eq!(own.jump, None);
+    assert!(
+        own.left_out.iter().any(|note| note.contains("itself")),
+        "{:?}",
+        own.left_out
+    );
+}
+
+#[test]
+fn escapes_in_names_are_undone_and_a_huge_username_is_not_a_profile() {
+    let huge = "u".repeat(5000);
+    let moba = parse(&[
+        ssh_line("semi__PTVIRG__name", "192.0.2.6", "netops", None),
+        ssh_line("big", "192.0.2.7", &huge, None),
+    ]);
+    assert!(moba.sessions.iter().any(|s| s.name == "semi;name"));
+    let big = session(&moba, "big");
+    assert_eq!(big.username, None);
+    assert!(big.left_out.iter().any(|note| note.contains("username")));
+}

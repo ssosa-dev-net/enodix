@@ -155,6 +155,8 @@ impl MobaXterm {
 struct Gateway {
     host: String,
     port: u16,
+    /// The user the gateway is logged in as; none for `<default>` or empty.
+    user: Option<String>,
 }
 
 /// The text of a field with MobaXterm's escapes undone.
@@ -166,9 +168,29 @@ fn unescape(text: &str) -> String {
         .replace("__PERCENT__", "%")
 }
 
-/// A drive written as `_CurrentDrive_` is C.
+/// The path of a key file as written: `_CurrentDrive_` is MobaXterm's own
+/// drive, which is not known here, so it is left as it is.
 fn key_path(text: &str) -> String {
-    unescape(text).replace("_CurrentDrive_", "C")
+    unescape(text)
+}
+
+/// A user as MobaXterm writes it: `<default>` and empty are none.
+fn user_of(text: &str) -> Option<String> {
+    let user = unescape(text);
+    (!user.is_empty() && !user.eq_ignore_ascii_case("<default>")).then_some(user)
+}
+
+/// The longest username a session keeps (a profile is named after it).
+const MAX_USER: usize = 256;
+
+/// The name of a serial port at the start of what MobaXterm saved, and the
+/// rest: its list shows `COM3  (USB Serial Port (COM3))`.
+fn serial_port(text: &str) -> (&str, &str) {
+    let text = text.trim();
+    match text.find(char::is_whitespace) {
+        Some(end) => (&text[..end], text[end..].trim()),
+        None => (text, ""),
+    }
 }
 
 /// What a session line of MobaXterm becomes.
@@ -189,7 +211,7 @@ fn map_session(
         source,
         line: Some(line),
         folders: folders.to_vec(),
-        name: name.to_string(),
+        name: unescape(name),
         ..Session::default()
     };
     let mut gateway = None;
@@ -224,9 +246,11 @@ fn map_session(
                 }
             }
             if ssh {
-                let user = unescape(field(3));
-                if !user.is_empty() && !user.eq_ignore_ascii_case("<default>") {
-                    session.username = Some(user);
+                match user_of(field(3)) {
+                    Some(user) if user.chars().count() > MAX_USER => left_out.push(format!(
+                        "the username is longer than {MAX_USER} characters and is not used"
+                    )),
+                    user => session.username = user,
                 }
                 let hosts: Vec<&str> = field(8).split("__PIPE__").collect();
                 let ports: Vec<&str> = field(9).split("__PIPE__").collect();
@@ -243,7 +267,8 @@ fn map_session(
                             .and_then(|port| port.trim().parse::<u16>().ok())
                             .filter(|port| *port != 0)
                             .unwrap_or(22);
-                        gateway = Some(Gateway { host, port });
+                        let user = user_of(field(10)).filter(|u| u.chars().count() <= MAX_USER);
+                        gateway = Some(Gateway { host, port, user });
                     }
                 }
                 let key = field(14);
@@ -257,7 +282,14 @@ fn map_session(
             }
         }
         Some(8) => {
-            let port = unescape(field(8));
+            let saved = unescape(field(8));
+            let (port, description) = serial_port(&saved);
+            let port = port.to_string();
+            if !description.is_empty() {
+                left_out.push(cap_reason(&format!(
+                    "the port's description ({description}) is not used"
+                )));
+            }
             session.address = port.clone();
             settings.protocol = Some(crate::workspace::Protocol::Serial);
             match settings_from_text(&["serial", "port"], TextKind::Text, &port) {
@@ -358,12 +390,14 @@ fn type_name(kind: i32) -> String {
     format!("{name} ({kind})")
 }
 
-/// Makes a session's gateway its jump host when it is the host and port of
-/// another SSH session; else says so.
+/// Makes a session's gateway its jump host when exactly one SSH session of
+/// the file has that host and port (and that username, when the gateway names
+/// one); else says why not.
 fn link_gateways(sessions: &mut [Session], gateways: &[Option<Gateway>]) {
     use std::collections::HashMap;
-    // The first SSH session of each host and port.
-    let mut by_endpoint: HashMap<(String, u16), String> = HashMap::new();
+    // The SSH sessions of each host and port: their key and username.
+    type Candidate = (String, Option<String>);
+    let mut by_endpoint: HashMap<(String, u16), Vec<Candidate>> = HashMap::new();
     for session in sessions.iter() {
         if session.unsupported.is_none()
             && session.settings.protocol == Some(crate::workspace::Protocol::Ssh)
@@ -373,19 +407,40 @@ fn link_gateways(sessions: &mut [Session], gateways: &[Option<Gateway>]) {
                     session.address.to_lowercase(),
                     session.settings.port.unwrap_or(22),
                 ))
-                .or_insert_with(|| session.key.clone());
+                .or_default()
+                .push((session.key.clone(), session.username.clone()));
         }
     }
     for (session, gateway) in sessions.iter_mut().zip(gateways) {
         let Some(gateway) = gateway else { continue };
-        match by_endpoint.get(&(gateway.host.to_lowercase(), gateway.port)) {
-            Some(key) if *key != session.key => session.jump = Some(key.clone()),
-            Some(_) => {}
-            None => session.left_out.push(cap_reason(&format!(
-                "the SSH gateway {}:{} is not a session of the file: add it as a host and set \
-                 this host's Jump host",
-                gateway.host, gateway.port
-            ))),
-        }
+        let at = format!("{}:{}", gateway.host, gateway.port);
+        let all = by_endpoint
+            .get(&(gateway.host.to_lowercase(), gateway.port))
+            .map_or(&[][..], Vec::as_slice);
+        let matching: Vec<&String> = all
+            .iter()
+            .filter(|(_, user)| gateway.user.is_none() || *user == gateway.user)
+            .map(|(key, _)| key)
+            .collect();
+        let note = match matching.as_slice() {
+            [key] if **key == session.key => {
+                format!("the SSH gateway {at} is this session itself: set its Jump host by hand")
+            }
+            [key] => {
+                session.jump = Some((*key).clone());
+                continue;
+            }
+            [] if all.is_empty() => format!(
+                "the SSH gateway {at} is not a session of the file: add it as a host and set                  this host's Jump host"
+            ),
+            [] => format!(
+                "the SSH gateway {at} is a session of the file, but not as {}: set this host's                  Jump host by hand",
+                gateway.user.as_deref().unwrap_or("the same user")
+            ),
+            _ => format!(
+                "several sessions of the file are the SSH gateway {at}: set this host's Jump                  host by hand"
+            ),
+        };
+        session.left_out.push(cap_reason(&note));
     }
 }
