@@ -21,9 +21,18 @@ A local shell never joins: the session menu does not offer it, and adding a
 pane's tabs leaves it out.
 
 A member shows **MULTI** on its tab, a dashed outline around the tab, a line
-under its header and a **Multi-send** marker with the size of the group.
-While a member is connecting or disconnected the marker says **not
-receiving**.
+under its header and a **Multi-send** marker with the size of the group. Its
+terminal has a dashed frame in the multi-send colour, inside the solid edge
+a production host has, so a production member shows both. While a member is
+connecting or disconnected the marker says **not receiving**.
+
+The status line at the foot of every window says **Multi-send: n sessions, m
+production** while a group exists, whichever window each member is in. Click
+it for the list: each member by name with its state (connected, connecting,
+disconnected), a **Production** mark where it applies, **Leave** for each
+and **End group**. When the group holds a production host, the status line
+item turns red and the terminal you are typing in says so at the top of its
+frame.
 
 A member never gets half a line. If it connects (an automatic reconnect, a
 slow login) or joins while a line is being typed, it receives nothing until
@@ -75,7 +84,9 @@ If you cancel while adding a pane, none of its tabs join.
 
 - **Leave the multi-send group** in the session menu, or Ctrl+Shift+M again,
   takes the terminal out.
-- **End the multi-send group** in a member's session menu removes everyone.
+- **Leave** in the status line's list takes out any member, in any window.
+- **End the multi-send group** in a member's session menu, or **End group**
+  in the status line's list, removes everyone.
 - Closing a member's tab takes it out. A member that leaves or closes while a
   group paste is going out gets no more lines of it.
 
@@ -94,7 +105,8 @@ its card is open.
 
 - Typed keys never ask, even with a production host in the group. The
   question is asked when a production host joins and for pastes with a
-  line break. Check who is in the group before you type.
+  line break. The status line and the frame say who is in the group and
+  whether it holds production; read them before you type.
 - Members are not synchronised. Each device answers at its own pace, and a
   command that behaves differently on two platforms behaves differently.
 - A member that is connecting or disconnected receives nothing, and what it

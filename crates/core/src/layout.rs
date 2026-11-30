@@ -23,6 +23,7 @@ mod answers;
 mod closing;
 mod dead;
 mod library;
+mod overview;
 mod placement;
 mod saved;
 mod windows;
@@ -36,6 +37,7 @@ pub use answers::{Answered, PageAnswers, PAGE_ANSWER_WAIT, PAGE_ASK_EVERY};
 pub use closing::{close_workspace_sessions, live_in_session_windows, WorkspaceClosed};
 pub use dead::take_over_dead_window;
 pub use library::{LayoutStore, Offered};
+pub use overview::{GroupOverview, Link, MemberState, OverviewMember};
 pub use placement::{
     place_session_window, Frame, PhysicalRect, Placement, SESSION_WINDOW_MIN_SIZE,
 };

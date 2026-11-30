@@ -1174,7 +1174,12 @@
       <p class="note" role="alert" data-session-window-error>{error}</p>
     {/if}
   </div>
-  <StatusLine vault={null} session={statusSession} />
+  <StatusLine
+    vault={null}
+    session={statusSession}
+    {layout}
+    onedit={(change) => void edit(change, undefined, false)}
+  />
 </div>
 
 {#if palette}
