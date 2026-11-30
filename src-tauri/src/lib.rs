@@ -26,6 +26,7 @@ use enodix_core::import::csv::{
     suggest_mapping, ColumnTarget, CsvImport, CsvTable, ExistingProfile, ImportPreview,
     ProfileChoice, Separator,
 };
+use enodix_core::import::mobaxterm::MobaXterm;
 use enodix_core::import::nornir::{NornirImport, NornirInventory, NornirPreview};
 use enodix_core::import::securecrt::SecureCrt;
 use enodix_core::import::sessions::{Session, SessionImport, SessionPreview};
@@ -54,7 +55,7 @@ use enodix_core::session::{
     system_ssh_target, AgentApprovals, AgentForwardingDecision, AgentForwardingQuestion,
     AlgorithmKind, AlgorithmLists, AutoReconnects, Consumer, ConsumerGone, ConsumerKey,
     ForwardStatus, HostKeyDecision, HostKeyQuestion, HostSession, HostWay, LoginPrompt,
-    NegotiatedAlgorithms, OpenOptions, OutputOptions, Reconnection, SerialParameters,
+    NegotiatedAlgorithms, OpenOptions, OutputOptions, QuestionId, Reconnection, SerialParameters,
     SerialPortInfo, SerialPorts, SerialTarget, SessionEvent, SessionId, SessionManager,
     SessionRecord, SessionRecords, SessionRelays, SessionState, SessionTarget, SshAuth, SshTarget,
     TerminalSize, TerminalType, TransferRequest, TransferStatus, Transport, TypedLogin,
@@ -1746,8 +1747,8 @@ impl SessionFiles {
     }
 }
 
-/// Reads the sessions of another tool's files (`tool` names it: `securecrt`;
-/// `path` is its export or its sessions folder) and keeps them; returns how
+/// Reads the sessions of another tool's files (`tool` names it: `securecrt` or
+/// `mobaxterm`; `path` is its export or sessions folder, or its session file) and keeps them; returns how
 /// many there are. Writes nothing.
 #[tauri::command]
 fn session_import_read(
@@ -1758,6 +1759,11 @@ fn session_import_read(
     let sessions = match tool.as_str() {
         "securecrt" => {
             SecureCrt::read(&path)
+                .map_err(|error| error.to_string())?
+                .sessions
+        }
+        "mobaxterm" => {
+            MobaXterm::read(&path)
                 .map_err(|error| error.to_string())?
                 .sessions
         }
@@ -3698,15 +3704,17 @@ fn session_discard(
     auto.forget(SessionId(id));
 }
 
-/// Answers the questions the session's server asked last.
+/// Answers the login prompt `question` of session `id` (#98): dropped in
+/// the core if another question waits by then (a second click, say).
 #[tauri::command]
 fn session_answer(
     manager: State<'_, SessionManager>,
     id: u64,
+    question: QuestionId,
     answers: Vec<String>,
 ) -> Result<(), String> {
     manager
-        .answer(SessionId(id), answers)
+        .answer_prompt(SessionId(id), question, answers)
         .map_err(|error| error.to_string())
 }
 
@@ -3750,15 +3758,17 @@ fn platform_approve(shell: State<'_, Shell>, name: String, digest: String) -> Re
         .map_err(|error| error.to_string())
 }
 
-/// Decides whether to trust the host key the session asked about last.
+/// Decides the host-key question `question` of session `id` (#98):
+/// dropped in the core if another question waits by then.
 #[tauri::command]
 fn session_decide_host_key(
     manager: State<'_, SessionManager>,
     id: u64,
+    question: QuestionId,
     decision: HostKeyDecision,
 ) -> Result<(), String> {
     manager
-        .decide_host_key(SessionId(id), decision)
+        .decide_host_key_question(SessionId(id), question, decision)
         .map_err(|error| error.to_string())
 }
 

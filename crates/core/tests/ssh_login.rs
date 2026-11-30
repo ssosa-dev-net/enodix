@@ -6,19 +6,19 @@
 mod support;
 
 use enodix_core::session::{
-    AgentError, CloseReason, LoginPrompt, LoginQuestion, OpenError, SessionEvent, SessionEvents,
-    SessionId, SessionManager, SessionState, SessionTarget, SshAgent, SshAuth, SshTarget,
-    TerminalSize,
+    AgentError, CloseReason, LoginPrompt, LoginQuestion, OpenError, QuestionId, SessionEvent,
+    SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshAgent, SshAuth,
+    SshTarget, TerminalSize,
 };
 use russh::keys::{Algorithm, PrivateKey};
 use russh::MethodKind;
 use support::agent::TestAgent;
 use support::{
-    next_prompt, next_state, output_ending_with, rsa_client_key, TestSshServer, ASKED_USERNAME,
-    CERT_USERNAME, CODE_INSTRUCTIONS, CODE_NAME, CODE_QUESTION, EXPIRED_INSTRUCTIONS, EXPIRED_NAME,
-    EXPIRED_USERNAME, INTERACTIVE_ONLY_USERNAME, KEY_THEN_PASSWORD_USERNAME, NEW_PASSWORD,
-    NEW_PASSWORD_QUESTION, ONE_TIME_CODE, OTP_USERNAME, PASSWORD, PASSWORD_QUESTION, PROMPT,
-    USERNAME,
+    next_prompt, next_state, output_ending_with, rsa_client_key, still_waiting, TestSshServer,
+    ASKED_USERNAME, CERT_USERNAME, CODE_INSTRUCTIONS, CODE_NAME, CODE_QUESTION,
+    EXPIRED_INSTRUCTIONS, EXPIRED_NAME, EXPIRED_USERNAME, INTERACTIVE_ONLY_USERNAME,
+    KEY_THEN_PASSWORD_USERNAME, NEW_PASSWORD, NEW_PASSWORD_QUESTION, ONE_TIME_CODE, OTP_USERNAME,
+    PASSWORD, PASSWORD_QUESTION, PROMPT, USERNAME,
 };
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
@@ -221,7 +221,7 @@ async fn a_refused_password_goes_on_to_keyboard_interactive() {
     );
     assert_eq!(next_state(&mut events).await, SessionState::Connecting);
 
-    assert_eq!(next_prompt(&mut events).await, code_prompt());
+    assert_eq!(unnamed(next_prompt(&mut events).await), code_prompt());
     manager.answer(id, vec![ONE_TIME_CODE.into()]).unwrap();
 
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
@@ -267,8 +267,9 @@ async fn an_expired_password_is_shown_as_that_and_a_new_one_answers() {
     assert_eq!(next_state(&mut events).await, SessionState::Connecting);
 
     assert_eq!(
-        next_prompt(&mut events).await,
+        unnamed(next_prompt(&mut events).await),
         LoginPrompt {
+            id: QuestionId::default(),
             name: EXPIRED_NAME.into(),
             instructions: EXPIRED_INSTRUCTIONS.into(),
             questions: vec![LoginQuestion {
@@ -298,9 +299,19 @@ async fn other_failures_do_not_offer_a_password_login() {
     assert!(!reason.offers_password_login());
 }
 
-/// The code round's prompt, as the user is shown it.
+/// A prompt as the user is shown it, its id left out: ids are given
+/// over the whole app (#98), so a test cannot know them beforehand.
+fn unnamed(prompt: LoginPrompt) -> LoginPrompt {
+    LoginPrompt {
+        id: QuestionId::default(),
+        ..prompt
+    }
+}
+
+/// The code round's prompt, as the user is shown it ([`unnamed`]).
 fn code_prompt() -> LoginPrompt {
     LoginPrompt {
+        id: QuestionId::default(),
         name: CODE_NAME.into(),
         instructions: CODE_INSTRUCTIONS.into(),
         questions: vec![LoginQuestion {
@@ -322,7 +333,7 @@ async fn a_one_time_code_asked_after_the_password_is_shown_and_answered() {
     );
     assert_eq!(next_state(&mut events).await, SessionState::Connecting);
 
-    assert_eq!(next_prompt(&mut events).await, code_prompt());
+    assert_eq!(unnamed(next_prompt(&mut events).await), code_prompt());
     manager.answer(id, vec![ONE_TIME_CODE.into()]).unwrap();
 
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
@@ -354,7 +365,15 @@ async fn every_round_of_keyboard_interactive_questions_reaches_the_user() {
         }]
     );
     manager.answer(id, vec![PASSWORD.into()]).unwrap();
-    assert_eq!(next_prompt(&mut events).await, code_prompt());
+    // Each round is a question of its own, with its own id (#98).
+    let second = next_prompt(&mut events).await;
+    assert!(
+        second.id.0 > first.id.0,
+        "{:?} after {:?}",
+        second.id,
+        first.id
+    );
+    assert_eq!(unnamed(second), code_prompt());
     manager.answer(id, vec![ONE_TIME_CODE.into()]).unwrap();
 
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
@@ -417,16 +436,17 @@ async fn a_server_that_only_offers_keyboard_interactive_gets_the_password_withou
 
     // The password question was answered with the target's password; only
     // the code is left to the user.
-    assert_eq!(next_prompt(&mut events).await, code_prompt());
+    assert_eq!(unnamed(next_prompt(&mut events).await), code_prompt());
     manager.answer(id, vec![ONE_TIME_CODE.into()]).unwrap();
 
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
 }
 
 /// The password question asked after a key the server accepted as a first
-/// step.
+/// step ([`unnamed`]).
 fn password_prompt() -> LoginPrompt {
     LoginPrompt {
+        id: QuestionId::default(),
         name: String::new(),
         instructions: String::new(),
         questions: vec![LoginQuestion {
@@ -455,7 +475,7 @@ async fn a_server_that_wants_a_password_after_the_key_asks_for_it() {
     let (id, mut events) = open(&manager, &server, KEY_THEN_PASSWORD_USERNAME, auth);
     assert_eq!(next_state(&mut events).await, SessionState::Connecting);
 
-    assert_eq!(next_prompt(&mut events).await, password_prompt());
+    assert_eq!(unnamed(next_prompt(&mut events).await), password_prompt());
     manager.answer(id, vec![PASSWORD.into()]).unwrap();
 
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
@@ -475,7 +495,7 @@ async fn a_password_after_an_agent_key_is_asked_for_too() {
     );
     assert_eq!(next_state(&mut events).await, SessionState::Connecting);
 
-    assert_eq!(next_prompt(&mut events).await, password_prompt());
+    assert_eq!(unnamed(next_prompt(&mut events).await), password_prompt());
     manager.answer(id, vec![PASSWORD.into()]).unwrap();
 
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
@@ -580,7 +600,7 @@ async fn a_certificate_accepted_as_a_first_step_is_followed_by_the_password() {
     let (id, mut events) = open(&manager, &server, KEY_THEN_PASSWORD_USERNAME, auth);
     assert_eq!(next_state(&mut events).await, SessionState::Connecting);
 
-    assert_eq!(next_prompt(&mut events).await, password_prompt());
+    assert_eq!(unnamed(next_prompt(&mut events).await), password_prompt());
     manager.answer(id, vec![PASSWORD.into()]).unwrap();
 
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
@@ -812,4 +832,85 @@ async fn any_other_question_goes_to_the_user_and_gets_no_stored_password() {
             "the stored password answered {question:?}"
         );
     }
+}
+
+/// A login answer typed for the first connection's prompt that reaches the
+/// core once a reconnect has asked again (#98) does not answer the new
+/// prompt: it names the old question, and ids are never given twice.
+#[tokio::test]
+async fn a_login_answer_from_before_a_reconnect_does_not_answer_the_new_prompt() {
+    let server = TestSshServer::start().await;
+    let manager = support::manager();
+    let (id, mut events) = open(
+        &manager,
+        &server,
+        OTP_USERNAME,
+        SshAuth::Password(PASSWORD.into()),
+    );
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let old = next_prompt(&mut events).await;
+    manager
+        .answer_prompt(id, old.id, vec!["000000".into()])
+        .unwrap();
+    assert_eq!(
+        next_state(&mut events).await,
+        SessionState::Closed(CloseReason::Failed(OpenError::AuthenticationFailed))
+    );
+
+    let mut events = manager.reconnect(id, SIZE).unwrap();
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let new = next_prompt(&mut events).await;
+    assert_ne!(new.id, old.id);
+    assert_eq!(unnamed(new.clone()), code_prompt());
+    manager
+        .answer_prompt(id, old.id, vec![ONE_TIME_CODE.into()])
+        .unwrap();
+    still_waiting(&mut events).await;
+
+    manager
+        .answer_prompt(id, new.id, vec![ONE_TIME_CODE.into()])
+        .unwrap();
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    output_ending_with(&mut events, PROMPT).await;
+}
+
+/// An answer racing the next question: the first round answered twice at
+/// once (a double click on its card), and once more after the next round
+/// is asked (a slow window). Neither extra answer answers that round,
+/// whether it reaches the core before the round is asked or after.
+#[tokio::test]
+async fn a_second_answer_to_one_round_is_not_taken_for_the_next_round() {
+    let server = TestSshServer::start().await;
+    let manager = support::manager();
+    let temp = tempfile::TempDir::new().unwrap();
+    let key = temp.path().join("id_ed25519");
+    TestSshServer::start().await.write_client_key(&key, None);
+    let auth = SshAuth::PrivateKey {
+        key_file: key,
+        passphrase: None,
+    };
+    let (id, mut events) = open(&manager, &server, OTP_USERNAME, auth);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let first = next_prompt(&mut events).await;
+
+    manager
+        .answer_prompt(id, first.id, vec![PASSWORD.into()])
+        .unwrap();
+    manager
+        .answer_prompt(id, first.id, vec![ONE_TIME_CODE.into()])
+        .unwrap();
+
+    let second = next_prompt(&mut events).await;
+    assert_eq!(unnamed(second.clone()), code_prompt());
+    still_waiting(&mut events).await;
+    // A third, once the next round is asked: dropped too.
+    manager
+        .answer_prompt(id, first.id, vec![ONE_TIME_CODE.into()])
+        .unwrap();
+    still_waiting(&mut events).await;
+    manager
+        .answer_prompt(id, second.id, vec![ONE_TIME_CODE.into()])
+        .unwrap();
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    output_ending_with(&mut events, PROMPT).await;
 }

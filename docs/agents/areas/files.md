@@ -170,7 +170,8 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   `profile_target` or `prompted_target`; `folder` or else
   `Workspace::host_file_folder`; `Workspace::host_platform`; events
   forwarded to the `Channel`),
-  `files_answer`, `files_decide_host_key`, `files_cancel`, `files_close`,
+  `files_answer` / `files_decide_host_key` (with the question's `id`,
+  #98: see `sessions.md`), `files_cancel`, `files_close`,
   `files_list`, `files_rename`, `files_delete`, `files_make_folder`; since
   #106 `files_upload { id, folder, paths, onUpdate }`, `files_download {
   id, folder, names, into, onUpdate }`, `files_send { id, local, remote,

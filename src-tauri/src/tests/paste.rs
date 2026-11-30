@@ -42,10 +42,10 @@ fn connect<'a>(app: &'a TestApp, root: &Path) -> TestSession<'a> {
         }),
     );
     let mut session = app.open_session(json!({ "kind": "host", "id": "r1.yaml" }));
-    session.host_key_question();
+    let question = session.host_key_question();
     app.call(
         "session_decide_host_key",
-        json!({ "id": session.id, "decision": "trustOnce" }),
+        json!({ "id": session.id, "question": question["id"], "decision": "trustOnce" }),
     );
     session.connected();
     session.output_showing(&String::from_utf8_lossy(PROMPT));
@@ -207,10 +207,10 @@ fn a_plan_made_before_a_reconnect_is_not_sent_after_it() {
     session.type_text("exit\r");
     session.closed();
     session.reconnect().expect("reconnects");
-    session.host_key_question();
+    let question = session.host_key_question();
     app.call(
         "session_decide_host_key",
-        json!({ "id": session.id, "decision": "trustOnce" }),
+        json!({ "id": session.id, "question": question["id"], "decision": "trustOnce" }),
     );
     session.connected();
     session.output_showing(&String::from_utf8_lossy(PROMPT));

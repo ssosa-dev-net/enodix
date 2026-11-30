@@ -334,9 +334,98 @@ pub enum SessionEvent {
     Transfer(TransferStatus),
 }
 
+/// Names one question a session or file connection asks its owner (a
+/// login prompt, a host key). It is never given twice while the app runs,
+/// over every session, connection, reconnect and hop: the answer names
+/// it, so an answer meant for one question is never taken for another
+/// (#98: a second click on a jump host's question, arriving once the
+/// device has asked its own; a click on a card from before a reconnect,
+/// arriving once the new connection has asked). Given when the question
+/// is asked; serialized as a number.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
+pub struct QuestionId(pub u64);
+
+/// Where the askers take their questions' ids from: one counter for the
+/// whole process, so no id is given twice, whichever connection asks (a
+/// counter per connection gave a reconnect's first question the id of the
+/// question before it).
+#[derive(Clone, Copy, Default)]
+struct QuestionIds;
+
+/// The last [`QuestionId`] given; 0 is never given.
+static LAST_QUESTION: AtomicU64 = AtomicU64::new(0);
+
+impl QuestionIds {
+    fn next(self) -> QuestionId {
+        QuestionId(LAST_QUESTION.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+}
+
+/// An answer, and the question it answers: `None` answers whichever is
+/// waiting (a program answering what it was just asked).
+#[derive(Debug)]
+pub(crate) struct Reply<T> {
+    question: Option<QuestionId>,
+    value: T,
+}
+
+impl<T> Reply<T> {
+    /// An answer to the question waiting, whatever it is.
+    pub(crate) fn current(value: T) -> Self {
+        Self {
+            question: None,
+            value,
+        }
+    }
+
+    /// An answer to `question` only.
+    pub(crate) fn to(question: QuestionId, value: T) -> Self {
+        Self {
+            question: Some(question),
+            value,
+        }
+    }
+
+    /// The question this answers, if it names one.
+    pub(crate) fn question(&self) -> Option<QuestionId> {
+        self.question
+    }
+
+    /// The answer itself.
+    pub(crate) fn value(&self) -> &T {
+        &self.value
+    }
+
+    /// Whether this answers `question`.
+    pub(crate) fn answers(&self, question: QuestionId) -> bool {
+        self.question.is_none_or(|named| named == question)
+    }
+}
+
+/// Waits on `replies` for the answer to `question`, dropping any that name
+/// another one (a late click on an earlier question); `None` if nobody is
+/// listening any more.
+async fn reply_to<T>(
+    replies: &mut mpsc::UnboundedReceiver<Reply<T>>,
+    question: QuestionId,
+) -> Option<T> {
+    loop {
+        let reply = replies.recv().await?;
+        if reply.answers(question) {
+            return Some(reply.value);
+        }
+    }
+}
+
 /// Whether to trust a host key the server presented.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct HostKeyQuestion {
+    /// Which question this is: name it in the decision
+    /// ([`SessionManager::decide_host_key_question`]).
+    pub id: QuestionId,
     /// The host and port connected to, as the target names them.
     pub host: String,
     pub port: u16,
@@ -374,6 +463,9 @@ pub enum HostKeyDecision {
 /// Questions the server asks the user while logging in.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct LoginPrompt {
+    /// Which prompt this is: name it in the answers
+    /// ([`SessionManager::answer_prompt`]).
+    pub id: QuestionId,
     /// A title for the questions; often empty.
     pub name: String,
     /// What to tell the user before the questions; often empty.
@@ -1683,11 +1775,26 @@ impl SessionManager {
         self.send(id, Command::Resize(size))
     }
 
-    /// Answers the questions of the last [`SessionEvent::Prompt`], in their
-    /// order. Missing answers count as empty; extra ones are dropped. To
-    /// refuse to answer, close the session.
+    /// Answers the questions of the [`SessionEvent::Prompt`] waiting, in
+    /// their order, whichever it is: for a program answering what it was
+    /// just asked. A person's answers go through [`Self::answer_prompt`].
+    /// Missing answers count as empty; extra ones are dropped. To refuse to
+    /// answer, close the session.
     pub fn answer(&self, id: SessionId, answers: Vec<String>) -> Result<(), SessionError> {
-        self.send(id, Command::Answer(answers))
+        self.send(id, Command::Answer(Reply::current(answers)))
+    }
+
+    /// Answers the prompt `prompt` ([`LoginPrompt::id`]) only: if another
+    /// question waits by the time it arrives (that prompt was answered
+    /// already, or never asked), the answers are dropped and the question
+    /// waiting stays asked.
+    pub fn answer_prompt(
+        &self,
+        id: SessionId,
+        prompt: QuestionId,
+        answers: Vec<String>,
+    ) -> Result<(), SessionError> {
+        self.send(id, Command::Answer(Reply::to(prompt, answers)))
     }
 
     /// Answers the last [`SessionEvent::AgentForwarding`] question.
@@ -1699,13 +1806,27 @@ impl SessionManager {
         self.send(id, Command::AgentForwarding(decision))
     }
 
-    /// Decides the last [`SessionEvent::HostKey`] question.
+    /// Decides the [`SessionEvent::HostKey`] question waiting, whichever it
+    /// is: for a program deciding what it was just asked. A person's
+    /// decisions go through [`Self::decide_host_key_question`].
     pub fn decide_host_key(
         &self,
         id: SessionId,
         decision: HostKeyDecision,
     ) -> Result<(), SessionError> {
-        self.send(id, Command::HostKey(decision))
+        self.send(id, Command::HostKey(Reply::current(decision)))
+    }
+
+    /// Decides the host-key question `question` ([`HostKeyQuestion::id`])
+    /// only: if another question waits by the time it arrives, the
+    /// decision is dropped and the question waiting stays asked.
+    pub fn decide_host_key_question(
+        &self,
+        id: SessionId,
+        question: QuestionId,
+        decision: HostKeyDecision,
+    ) -> Result<(), SessionError> {
+        self.send(id, Command::HostKey(Reply::to(question, decision)))
     }
 
     /// Sends a break after the input written before it; for interrupting
@@ -1846,9 +1967,9 @@ enum Command {
     Write(Vec<u8>),
     Resize(TerminalSize),
     /// Answers to a login prompt.
-    Answer(Vec<String>),
+    Answer(Reply<Vec<String>>),
     /// The decision on a host key.
-    HostKey(HostKeyDecision),
+    HostKey(Reply<HostKeyDecision>),
     /// The answer about forwarding the agent.
     AgentForwarding(AgentForwardingDecision),
     /// A break on a serial line.
@@ -1970,17 +2091,20 @@ impl Link {
         let (answers_tx, answers) = mpsc::unbounded_channel();
         let (decisions_tx, decisions) = mpsc::unbounded_channel();
         let user = UserWait::default();
+        let ids = QuestionIds;
         let prompter = Prompter {
             events: events.clone(),
             answers,
             jump_host: None,
             user: user.clone(),
             banners: None,
+            ids,
         };
         let asker = HostKeyAsker {
             events: events.clone(),
             decisions,
             user,
+            ids,
         };
         let replies = Replies {
             answers: answers_tx,
@@ -2138,17 +2262,20 @@ pub(crate) async fn open_jump_chain_unattended(
     let (_, answers) = mpsc::unbounded_channel();
     let (_, decisions) = mpsc::unbounded_channel();
     let user = UserWait::default();
+    let ids = QuestionIds;
     let prompter = Prompter {
         events: events.clone(),
         answers,
         jump_host: None,
         user: user.clone(),
         banners: None,
+        ids,
     };
     let asker = HostKeyAsker {
         events,
         decisions,
         user,
+        ids,
     };
     let error = match ssh::open_jump_chain(jump_hosts, known_hosts, asker, prompter).await {
         Ok(chain) => return Ok(chain),
@@ -2191,7 +2318,7 @@ pub(crate) async fn open_jump_chain_unattended(
 /// Asks the session's owner login questions and waits for the answers.
 struct Prompter {
     events: mpsc::UnboundedSender<SessionEvent>,
-    answers: mpsc::UnboundedReceiver<Vec<String>>,
+    answers: mpsc::UnboundedReceiver<Reply<Vec<String>>>,
     /// The jump host being logged in to, if any: its questions say so in
     /// their [`LoginPrompt::name`], so they are not taken for the device's.
     jump_host: Option<String>,
@@ -2200,6 +2327,8 @@ struct Prompter {
     /// Where the login banners of the connections it logs in go: `None`
     /// drops them (jobs, file connections, tunnels).
     banners: Option<ssh::Banners>,
+    /// Gives each prompt its id; shared with the session's host-key asker.
+    ids: QuestionIds,
 }
 
 /// Whether the session being opened waits for the user (to answer login
@@ -2246,11 +2375,14 @@ impl Prompter {
                 format!("Jump host {jump_host}: {}", prompt.name)
             };
         }
-        // Answers sent before this prompt was asked were for an earlier one.
+        let id = self.ids.next();
+        prompt.id = id;
+        // Answers sent before this prompt was asked were for an earlier one;
+        // one arriving later that names another question is dropped too.
         while self.answers.try_recv().is_ok() {}
         let count = prompt.questions.len();
         self.events.send(SessionEvent::Prompt(prompt)).ok()?;
-        let mut answers = self.user.during(self.answers.recv()).await?;
+        let mut answers = self.user.during(reply_to(&mut self.answers, id)).await?;
         answers.resize(count, String::new());
         Some(answers)
     }
@@ -2263,25 +2395,30 @@ impl Prompter {
 
 /// Where the owner's replies go while the session is being opened.
 struct Replies {
-    answers: mpsc::UnboundedSender<Vec<String>>,
-    decisions: mpsc::UnboundedSender<HostKeyDecision>,
+    answers: mpsc::UnboundedSender<Reply<Vec<String>>>,
+    decisions: mpsc::UnboundedSender<Reply<HostKeyDecision>>,
 }
 
 /// Asks the session's owner whether to trust a host key and waits for the
 /// decision.
 struct HostKeyAsker {
     events: mpsc::UnboundedSender<SessionEvent>,
-    decisions: mpsc::UnboundedReceiver<HostKeyDecision>,
+    decisions: mpsc::UnboundedReceiver<Reply<HostKeyDecision>>,
     /// Says when the session waits for the user's decision.
     user: UserWait,
+    /// Gives each question its id; shared with the session's prompter.
+    ids: QuestionIds,
 }
 
 impl HostKeyAsker {
     /// The decision on `question`; `None` if nobody is listening any more.
-    async fn ask(&mut self, question: HostKeyQuestion) -> Option<HostKeyDecision> {
-        // Decisions sent before this question was asked were not about it.
+    async fn ask(&mut self, mut question: HostKeyQuestion) -> Option<HostKeyDecision> {
+        let id = self.ids.next();
+        question.id = id;
+        // Decisions sent before this question was asked were not about it;
+        // one arriving later that names another question is dropped too.
         while self.decisions.try_recv().is_ok() {}
         self.events.send(SessionEvent::HostKey(question)).ok()?;
-        self.user.during(self.decisions.recv()).await
+        self.user.during(reply_to(&mut self.decisions, id)).await
     }
 }

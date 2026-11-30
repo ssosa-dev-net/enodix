@@ -125,6 +125,11 @@
       "Import from SecureCRT…",
       () => openSessionImport("securecrt", targetFolder()),
     ],
+    [
+      "mobaxterm",
+      "Import from MobaXterm…",
+      () => openSessionImport("mobaxterm", targetFolder()),
+    ],
   ];
 
   /** Applies the saved filter `name`, or clears it when it is applied. */
@@ -441,6 +446,11 @@
         id: "import-securecrt",
         label: "Import SecureCRT sessions…",
         action: () => openSessionImport("securecrt", item.path),
+      },
+      {
+        id: "import-mobaxterm",
+        label: "Import MobaXterm sessions…",
+        action: () => openSessionImport("mobaxterm", item.path),
       },
       {
         id: "run-snippet",
@@ -840,6 +850,7 @@
         data-open-nornir-import={kind === "nornir" || undefined}
         data-open-ssh-config-import={kind === "ssh-config" || undefined}
         data-open-securecrt-import={kind === "securecrt" || undefined}
+        data-open-mobaxterm-import={kind === "mobaxterm" || undefined}
         onclick={() => {
           adding = null;
           action();

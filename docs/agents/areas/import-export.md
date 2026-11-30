@@ -252,6 +252,40 @@ cancel]`, rows `[data-preview-host][data-outcome]`, `[data-replace]`,
   imported; `Include`-like session templates (`Default.ini`) are not
   applied; a session's saved scripts, port forwards and logon actions are
   not read.
+- MobaXterm import (#140, `import/mobaxterm.rs`; the planner is the
+  SecureCRT one, `import/sessions.rs`). `MobaXterm::read(path)` (a file; not a
+  folder) / `parse(text)` (`MobaXtermError::Io | NotText | NoBookmarks |
+  TooMany`) gives `Session`s. The text is decoded by `sessions::decode_text`
+  (UTF-16 or UTF-8 by mark, else UTF-8, else Windows-1252; shared with
+  SecureCRT). **Only `[Bookmarks]` and `[Bookmarks_N]` sections are parsed**:
+  every other section (`[Passwords]`, `[Misc]`, ...) is skipped line by line
+  unseen, so no stored password can reach a session; the sessions that log in
+  as someone say "the passwords the file stores are never read" when the file
+  has a section named like a password or credential. `SubRep=` is the folder
+  path (backslashes); a line `Name=<prefix>#<icon>#<settings>#<terminal>#<start>#
+  <comment>#<colour>`; settings split on `%`. Layout (from the community's
+  notes, not verified against a real file): type 0 SSH / 1 Telnet / 8 Serial
+  (others `unsupported` with their name); SSH 1 host, 2 port, 3 user
+  (`<default>` none), 8 to 10 gateway (host, port, user; several joined by
+  `__PIPE__`: not imported, said), 14 key file (listed only; `_CurrentDrive_`
+  is C); Telnet 1 host, 2 port; Serial 8 port name, 2 speed (as a speed or
+  after a leading `100`; others left out), the rest left out; terminal
+  group 13 the terminal type; the comment the description; `__DIEZE__`,
+  `__PIPE__`, `__PTVIRG__`, `__DBLQUO__`, `__PERCENT__` are undone. A gateway
+  becomes `jump` only when exactly one SSH session has its host, port and
+  username (any when the gateway has none or `<default>`); else a `left_out`
+  note (none, several, itself, other user). The serial port is the first word
+  of the saved text (`COM3  (USB Serial Port (COM3))`), the rest left out;
+  usernames over 256 characters are not used; `_CurrentDrive_` in a key path
+  is shown as written. Numbers are decimal.
+  Shell: `session_import_read { tool: "mobaxterm", path }`. Interface:
+  `SessionImport.svelte` with `tool="mobaxterm"` (view `mobaxterm-import`;
+  no Folder button: it is a file), add menu `[data-open-mobaxterm-import]`,
+  folder menu `import-mobaxterm`, `[data-folder-mobaxterm-import]`, palette
+  `mobaxterm-import`. Tests: `mobaxterm_import.rs` (a made-up export in
+  `tests/fixtures/mobaxterm`; passwords and other sections never read;
+  encodings; 20000 sessions). Smoke: `mobaXtermImport`. Not verified: a real
+  export (above); the Telnet and Serial layouts are the least certain.
 - Inventory export (#48, `src/inventory.rs`). `inventory::export(&ws, &Limit)`
   gives an `InventoryExport` with `format` (`FORMAT`, 1), `workspace`
   (root, name, id), `hosts`, `folders` and `problems`. Limits:

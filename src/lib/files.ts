@@ -63,11 +63,16 @@ export function openFiles(
   });
 }
 
-export const answerFiles = (id: number, answers: string[]) =>
-  invoke<void>("files_answer", { id, answers });
+/** Answers the login prompt `question` (its `id`, #98). */
+export const answerFiles = (id: number, question: number, answers: string[]) =>
+  invoke<void>("files_answer", { id, question, answers });
 
-export const decideFilesHostKey = (id: number, decision: HostKeyDecision) =>
-  invoke<void>("files_decide_host_key", { id, decision });
+/** Decides the host-key question `question` (its `id`, #98). */
+export const decideFilesHostKey = (
+  id: number,
+  question: number,
+  decision: HostKeyDecision,
+) => invoke<void>("files_decide_host_key", { id, question, decision });
 
 export const cancelFiles = (id: number) => invoke<void>("files_cancel", { id });
 

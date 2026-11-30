@@ -744,6 +744,43 @@ async fn a_host_key_trusted_once_is_asked_about_for_each_transfer() {
     assert!(remote.path().join("c.cfg").exists());
 }
 
+/// A late decision on one transfer's host key (a second click on its
+/// card) that reaches the core once the next transfer has asked is not
+/// taken for that one (#98): the transfers' questions never share an id,
+/// so the decision names a question that no longer waits, and is dropped.
+/// Taken, its Cancel would have failed the second transfer (with an id
+/// per connection, both questions were 1).
+#[tokio::test]
+async fn a_late_decision_on_one_transfer_s_host_key_does_not_decide_the_next_one_s() {
+    let (server, _remote) = scp_server().await;
+    let browsers = FileBrowsers::new();
+    let (id, mut events) = open_scp(
+        &browsers,
+        server.target(),
+        KnownHosts::in_memory(),
+        HostKeyDecision::TrustOnce,
+    )
+    .await;
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "a.cfg", b"a");
+
+    let (_, first) = browsers.send(id, path.clone(), "/a.cfg").unwrap();
+    let BrowserEvent::HostKey { question: old } = next(&mut events).await else {
+        panic!("expected a host-key question");
+    };
+    browsers.decide_host_key_question(id, old.id, HostKeyDecision::TrustOnce);
+    assert!(matches!(last(first).await, TransferState::Done { .. }));
+
+    let (_, second) = browsers.send(id, path, "/b.cfg").unwrap();
+    let BrowserEvent::HostKey { question: new } = next(&mut events).await else {
+        panic!("expected a host-key question");
+    };
+    assert_ne!(new.id, old.id);
+    browsers.decide_host_key_question(id, old.id, HostKeyDecision::Cancel);
+    browsers.decide_host_key_question(id, new.id, HostKeyDecision::TrustOnce);
+    assert!(matches!(last(second).await, TransferState::Done { .. }));
+}
+
 #[tokio::test]
 async fn a_stored_profile_with_remembered_keys_asks_nothing_per_transfer() {
     let (server, _remote) = scp_server().await;
