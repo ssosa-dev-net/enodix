@@ -113,6 +113,7 @@ async function openTab(
     ongrouppaste?: (text: string) => void;
     safety?: PasteSafety;
     shown?: boolean;
+    focused?: boolean;
     onbell?: () => void;
     onactivity?: () => void;
   } = {},
@@ -143,7 +144,7 @@ async function openTab(
       safety: props.safety ?? SAFE,
       name: "edge-1",
       shown: props.shown ?? true,
-      focused: true,
+      focused: props.focused ?? true,
       onbell: props.onbell,
       onactivity: props.onactivity,
       ondismiss: () => {},
@@ -1463,5 +1464,21 @@ describe("the multi-send frame (#117)", () => {
     await openTab({ groupSize: null });
     flushSync();
     expect(warning()).toBeNull();
+  });
+});
+
+describe("the multi-send warning is the focused member's (#117)", () => {
+  test("a member that is not the one typed in does not warn", async () => {
+    groupView.overview = {
+      revision: 1,
+      sessions: 3,
+      production: 1,
+      members: [],
+    };
+    await openTab({ groupSize: 3, focused: false });
+    flushSync();
+
+    expect(document.querySelector("[data-group-warning]")).toBeNull();
+    expect(document.querySelector(".group-frame")).not.toBeNull();
   });
 });

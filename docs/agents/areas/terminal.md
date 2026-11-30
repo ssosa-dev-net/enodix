@@ -595,9 +595,10 @@ GroupPaste|Reply|Mouse`, kebab-case over IPC): typed = every member's
   `onedit`, so App and SessionWindow both show it): `[data-status-group]
   [data-group-sessions][data-group-production]` "Multi-send: n sessions, m
   production" (production colours when m > 0), read again whenever the
-  layout's `groupRevision` moves (and every second while the list is
-  open: a member's state and a host marked production change without the
-  group moving), its answer kept in `groupState.svelte.ts` (`groupView`) for
+  layout's `groupRevision` moves, on the shell's `workspace-changed` (a host
+  marked production while the group stands, `onWorkspaceChanged`), and
+  every second while the list is open (a member's state changes without
+  the group moving), its answer kept in `groupState.svelte.ts` (`groupView`) for
   the terminals; the list `[data-group-list]`, rows
   `[data-group-member=<name>][data-group-link]
   [data-group-member-production]`, `[data-group-leave]`, `[data-group-end]`,
@@ -612,7 +613,11 @@ GroupPaste|Reply|Mouse`, kebab-case over IPC): typed = every member's
   Leave, then with a production member the frame beside the production
   edge, the warning in production and lab members, the list's mark) and
   `sessionWindows` (both windows say it). Not done: the list does not name
-  which window a member is in.
+  which window a member is in; a member joined before its session was known
+  counts as connecting and not production until the group or the workspace
+  next changes (`attach_session` does not move the group revision); no smoke
+  step leaves a member from another window's list (the unit test and the
+  core cover it).
   Tests: `tests/windows.rs` (group, across windows; #123's routing by
   origin, group paste checks and join checks), `tests/multi_send.rs` (SSH,
   telnet, serial members; #123: a paste begun before its tab joined, replies

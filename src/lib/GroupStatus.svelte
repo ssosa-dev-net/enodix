@@ -3,9 +3,11 @@
   // production" in every window while a group exists, whichever window each
   // member is in, and the list it opens: every member by name with its
   // state, Leave for each, and End group.
+  import { untrack } from "svelte";
   import Button from "./Button.svelte";
   import { groupView } from "./groupState.svelte";
   import { groupOverview, type GroupLink, type LayoutEdit } from "./layout";
+  import { onWorkspaceChanged } from "./workspace";
 
   interface Props {
     /** How many members the group has, and its revision: the page asks the
@@ -49,6 +51,23 @@
       groupView.overview = null;
       open = false;
     }
+  });
+
+  // A host marked production (or no longer) while the group stands: the
+  // count must not say 0 while a production device is in it.
+  $effect(() => {
+    let off: (() => void) | undefined;
+    let gone = false;
+    void onWorkspaceChanged(() => {
+      if (untrack(() => groupSize) > 0) void refresh();
+    }).then((unlisten) => {
+      if (gone) unlisten();
+      else off = unlisten;
+    });
+    return () => {
+      gone = true;
+      off?.();
+    };
   });
 
   $effect(() => {

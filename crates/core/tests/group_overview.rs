@@ -138,3 +138,35 @@ fn the_overview_is_plain_data_for_the_interface() {
     assert_eq!(value["members"][0]["production"], true);
     assert_eq!(value["members"][0]["session"], 3);
 }
+
+#[test]
+fn a_tabs_own_name_is_listed_in_place_of_its_sessions() {
+    let mut windows = Windows::new();
+    let tab = open(&mut windows, MAIN, 1)[0];
+    join(&mut windows, MAIN, tab, 1);
+    windows
+        .layout_mut(MAIN)
+        .unwrap()
+        .rename_tab(tab, Some("edge-1"))
+        .unwrap();
+
+    let overview = windows.group_overview(state);
+
+    assert_eq!(overview.members[0].name, "edge-1");
+}
+
+#[test]
+fn what_the_app_last_heard_of_a_session_is_its_link() {
+    use enodix_core::session::{CloseReason, SessionState};
+
+    assert_eq!(Link::from(None), Link::Connecting);
+    assert_eq!(
+        Link::from(Some(&SessionState::Connecting)),
+        Link::Connecting
+    );
+    assert_eq!(Link::from(Some(&SessionState::Connected)), Link::Connected);
+    assert_eq!(
+        Link::from(Some(&SessionState::Closed(CloseReason::ClosedLocally))),
+        Link::Closed
+    );
+}

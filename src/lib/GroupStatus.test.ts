@@ -164,3 +164,46 @@ describe("the status line's multi-send item", () => {
     expect(list()).toBeNull();
   });
 });
+
+describe("the count follows what changes without the group", () => {
+  test("a host marked production while the group stands is counted at once", async () => {
+    const { shell } = show({ ...OVERVIEW, production: 0 });
+    await vi.waitFor(() =>
+      expect(item()?.textContent?.trim()).toBe(
+        "Multi-send: 3 sessions, 0 production",
+      ),
+    );
+
+    // The workspace changed (an edit, a live reload): the same group, now
+    // with a production member.
+    shell.answer("group_overview", () => OVERVIEW);
+    await vi.waitFor(async () => {
+      await shell.emit("workspace-changed", {});
+      flushSync();
+      expect(item()?.textContent?.trim()).toBe(
+        "Multi-send: 3 sessions, 1 production",
+      );
+    });
+  });
+
+  test("a workspace change with no group reads nothing", async () => {
+    const { shell } = show(null);
+    await shell.emit("workspace-changed", {});
+    await shell.emit("workspace-changed", {});
+    flushSync();
+    expect(shell.called("group_overview")).toEqual([]);
+  });
+
+  test("a member swapped at the same group size is read again", async () => {
+    const { shell, props } = show();
+    await vi.waitFor(() => expect(item()).not.toBeNull());
+    const before = shell.called("group_overview").length;
+
+    props.groupRevision = 2;
+    flushSync();
+
+    await vi.waitFor(() =>
+      expect(shell.called("group_overview").length).toBeGreaterThan(before),
+    );
+  });
+});

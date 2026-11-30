@@ -323,11 +323,8 @@ pub(super) fn group_overview(
         let production = records
             .paste_safety(session, workspace.as_ref())
             .always_confirms();
-        let link = match relays.reported(session).and_then(|reported| reported.state) {
-            Some(SessionState::Connected) => Link::Connected,
-            Some(SessionState::Closed(_)) => Link::Closed,
-            _ => Link::Connecting,
-        };
+        let reported = relays.reported(session).and_then(|reported| reported.state);
+        let link = Link::from(reported.as_ref());
         MemberState::new(name, production, link)
     })
 }

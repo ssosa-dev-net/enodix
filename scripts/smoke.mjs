@@ -17559,7 +17559,7 @@ async function multiSend({
         frame: dashed.borderTopWidth + " " + dashed.borderTopStyle,
         edgeColor: own.borderTopColor,
         frameColor: dashed.borderTopColor,
-        warning: session.querySelector("[data-group-warning]").textContent.replace(/\s+/g, " ").trim(),
+        warning: session.querySelector("[data-group-warning]").textContent.replace(/\\s+/g, " ").trim(),
       };
     })()`);
     if (

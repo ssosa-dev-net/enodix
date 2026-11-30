@@ -7,7 +7,7 @@
 use serde::Serialize;
 
 use super::{TabId, WindowId, Windows};
-use crate::session::SessionId;
+use crate::session::{SessionId, SessionState};
 
 /// Where a member's session is, as far as the app has heard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -109,6 +109,17 @@ impl Windows {
             sessions: members.len(),
             production: members.iter().filter(|m| m.production).count(),
             members,
+        }
+    }
+}
+
+impl From<Option<&SessionState>> for Link {
+    /// What the app last heard of a session: nothing yet is connecting.
+    fn from(state: Option<&SessionState>) -> Self {
+        match state {
+            Some(SessionState::Connected) => Link::Connected,
+            Some(SessionState::Closed(_)) => Link::Closed,
+            Some(SessionState::Connecting) | None => Link::Connecting,
         }
     }
 }
