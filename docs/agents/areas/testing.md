@@ -135,7 +135,11 @@ The core's integration tests and their support, the interface tests, the contain
   watching: `npx vitest`). About 3 s, no build, no Rust; in `npm run check`
   and in CI (step "Interface tests", both runners). Vitest is set up in
   `vite.config.ts`'s `test` (Svelte's browser build when `mode` is `test`):
-  jsdom for the page, `src/**/*.test.ts` next to what they test. They run
+  jsdom for the page, `src/**/*.test.ts` next to what they test. The
+  components' own styles are loaded (`css: { include: [/\.svelte/] }`,
+  #98), so `getComputedStyle` gives what their `<style>` says (a test can
+  check a notice sets no `position`, `BottomNotices.test.ts`); jsdom still
+  lays nothing out, so sizes and overlaps are the smoke test's. They run
   the real components and the real xterm.js (opened on the page; jsdom
   draws nothing, so xterm.js keeps its DOM renderer and lays nothing out:
   no mouse reports, as cells have no size; the wheel in the alternate

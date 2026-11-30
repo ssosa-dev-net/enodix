@@ -308,14 +308,27 @@ legacy_crypto })` with `legacy_crypto_would_help()` /
   What changed for the client, and what it does to the app:
   - The key exchange refuses a host key, or a signature, of another
     algorithm than the one negotiated (GHSA-66vf-xq4p-pg7q): a key of
-    another type, or `ssh-rsa` (SHA-1) where `rsa-sha2-*` was agreed. With
-    legacy crypto on, `ssh-rsa` is in `LEGACY_HOST_KEYS`, so old devices
-    that sign with it still connect; with it off, such a signature is now
-    refused (0.65.1 took it). Host certificates are unaffected (the check
-    is on the certificate's key; `host_certificates.rs` passes). Test:
+    another type, or `ssh-rsa` (SHA-1) where `rsa-sha2-*` was agreed. The
+    check is an exact match on the negotiated name, as OpenSSH's is. With
+    legacy crypto on, `ssh-rsa` is in `LEGACY_HOST_KEYS`, so an old device
+    that negotiates `ssh-rsa` and signs with it still connects. A device
+    that offers `rsa-sha2-*` but signs with SHA-1 (or the reverse) is now
+    refused with the switch on or off (0.65.1 took it): the switch cannot
+    help, as the device names one algorithm and uses another. Host
+    certificates are unaffected (the check is on the certificate's key;
+    `host_certificates.rs` passes). The refusal is
+    `OpenError::HostKeySignature` (russh's `WrongServerSig`): it says the
+    host key's signature did not match the algorithm agreed, that this can
+    mean someone in the middle, and its advice names the old-device case;
+    it is never retried by itself and never asks about the key. Test:
     `tests/hostile_key_exchange.rs`, a hand-written server answering the
-    exchange (curve25519-sha256): both downgrades refused (no `NEWKEYS`),
-    two controls accepted; against 0.65.1 the two refusals fail.
+    exchange (curve25519-sha256): both downgrades refused (no `NEWKEYS`,
+    the `HostKeySignature` refusal), two controls accepted; against 0.65.1
+    the two refusals fail (it accepted the exchange). Not verified on a
+    real device: the containerlab lab has no device with legacy algorithms
+    (none negotiates `ssh-rsa`, `ssh-dss`, CBC ciphers or SHA-1 key
+    exchange), so the legacy paths are tested only against the tests'
+    server.
   - A `USERAUTH_FAILURE` that answers no request, and a
     `CHANNEL_OPEN_CONFIRMATION` / `CHANNEL_OPEN_FAILURE` for a channel
     not being opened, end the connection (`Inconsistent`) instead of
