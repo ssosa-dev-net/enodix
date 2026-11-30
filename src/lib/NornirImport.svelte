@@ -44,6 +44,11 @@
     defaults: "",
   });
   let target = $state(untrack(() => folder));
+  /** The inventory is an Ansible one (one file), not a Nornir one. */
+  let ansible = $state(false);
+  /** Keep groups as folders, and which group of a host makes its folder. */
+  let groupFolders = $state(false);
+  let pick = $state<"first" | "last">("first");
   let preview = $state<NornirPreview | null>(null);
   /** Existing hosts the user confirmed to replace, by id. */
   let replace = $state<Record<string, boolean>>({});
@@ -110,6 +115,7 @@
         optional(paths.groups),
         optional(paths.defaults),
         target,
+        { ansible, groupFolders: groupFolders ? pick : null },
       );
       replace = {};
       step = "preview";
@@ -155,8 +161,17 @@
           if (paths.hosts.trim()) void showPreview();
         }}
       >
-        {#each FILES as [file, label, placeholder] (file)}
-          <label for="nornir-{file}">{label}</label>
+        <label class="target">
+          Inventory
+          <select name="nornir-source" bind:value={ansible}>
+            <option value={false}>Nornir simple inventory</option>
+            <option value={true}>Ansible inventory (YAML or INI)</option>
+          </select>
+        </label>
+        {#each ansible ? FILES.slice(0, 1) : FILES as [file, label, placeholder] (file)}
+          <label for="nornir-{file}"
+            >{ansible ? "Ansible inventory file" : label}</label
+          >
           <div class="row">
             {#if file === "hosts"}
               <input
@@ -195,11 +210,29 @@
             {/each}
           </select>
         </label>
+        <label class="note">
+          <input
+            type="checkbox"
+            name="nornir-group-folders"
+            bind:checked={groupFolders}
+          />
+          Keep groups as folders: each host goes in the folder of one of its groups,
+          below the folders of that group's parents
+        </label>
+        {#if groupFolders}
+          <label class="target">
+            The group that makes the folder
+            <select name="nornir-folder-pick" bind:value={pick}>
+              <option value="first">The first group the host names</option>
+              <option value="last">The last group the host names</option>
+            </select>
+          </label>
+        {/if}
         <p class="note">
           Hostname, port and platform fill the host's own fields; groups become
           tags and lend their values, then the defaults; entries under
           <code>data</code> become custom fields. Passwords and usernames are never
-          imported.
+          imported. Connection options give the port and an SSH or Telnet transport.
         </p>
         <div class="actions">
           <button
@@ -215,6 +248,11 @@
         {counts.create} new, {counts.exists} already in the workspace,
         {counts.fail} with errors. Nothing is written until you import.
       </p>
+      {#if preview.newFolders.length > 0}
+        <p class="note" data-preview-folders>
+          New folders: {preview.newFolders.join(", ")}
+        </p>
+      {/if}
       {#if preview.skipped.length > 0}
         <details
           class="note warning"

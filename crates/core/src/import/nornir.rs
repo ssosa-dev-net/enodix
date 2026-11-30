@@ -29,13 +29,13 @@ use serde_norway::{Mapping, Value};
 
 use super::csv::HostField;
 use super::{
-    existing_hosts, is_secret_name, write_planned, FieldValue, ImportReport, ImportedHost, Planned,
-    PreviewOutcome, ReportEntry, PASSWORDS_SKIPPED,
+    existing_hosts, is_secret_name, write_planned_in, FieldValue, ImportReport, ImportedHost,
+    Planned, PreviewOutcome, ReportEntry, PASSWORDS_SKIPPED,
 };
 use crate::names;
 use crate::workspace::import::check_import_name;
 use crate::workspace::{bad_address, BadAddress};
-use crate::workspace::{join, CustomField, HostId, Settings, Workspace, HOST_EXTENSION};
+use crate::workspace::{join, CustomField, HostId, Protocol, Settings, Workspace, HOST_EXTENSION};
 
 /// One of the files of a simple inventory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -44,6 +44,8 @@ pub enum NornirFile {
     Hosts,
     Groups,
     Defaults,
+    /// An Ansible inventory (#144), read on the same path.
+    Ansible,
 }
 
 impl NornirFile {
@@ -52,6 +54,7 @@ impl NornirFile {
         match self {
             Self::Hosts | Self::Groups => "a mapping of names to entries",
             Self::Defaults => "a mapping of settings",
+            Self::Ansible => "a mapping of groups or an INI inventory",
         }
     }
 }
@@ -62,6 +65,7 @@ impl fmt::Display for NornirFile {
             Self::Hosts => "hosts",
             Self::Groups => "groups",
             Self::Defaults => "defaults",
+            Self::Ansible => "Ansible inventory",
         })
     }
 }
@@ -86,20 +90,20 @@ pub enum NornirImportError {
 
 /// A host or group of an inventory file.
 #[derive(Debug, Clone)]
-struct Entry {
-    name: String,
+pub(super) struct Entry {
+    pub(super) name: String,
     /// Where its key is in its file, when it could be found.
-    line: Option<usize>,
-    value: Value,
+    pub(super) line: Option<usize>,
+    pub(super) value: Value,
 }
 
 /// A simple inventory as read: its hosts, groups and defaults.
 #[derive(Debug, Clone)]
 pub struct NornirInventory {
-    hosts: Vec<Entry>,
+    pub(super) hosts: Vec<Entry>,
     /// `None` without a groups file.
-    groups: Option<Vec<Entry>>,
-    defaults: Option<Mapping>,
+    pub(super) groups: Option<Vec<Entry>>,
+    pub(super) defaults: Option<Mapping>,
 }
 
 impl NornirInventory {
@@ -143,7 +147,7 @@ impl NornirInventory {
 }
 
 /// The top-level mapping of an inventory file (empty for an empty file).
-fn mapping(text: &str, file: NornirFile) -> Result<Mapping, NornirError> {
+pub(super) fn mapping(text: &str, file: NornirFile) -> Result<Mapping, NornirError> {
     let yaml = |error: serde_norway::Error| NornirError::Yaml {
         file,
         reason: error.to_string(),
@@ -201,7 +205,7 @@ fn top_level_lines(text: &str) -> HashMap<String, usize> {
 }
 
 /// A plain value as text (`None` for null, lists and mappings).
-fn scalar_text(value: &Value) -> Option<String> {
+pub(super) fn scalar_text(value: &Value) -> Option<String> {
     match value {
         Value::String(text) => Some(text.clone()),
         Value::Number(number) => Some(number.to_string()),
@@ -230,10 +234,21 @@ const DATA: &str = "data";
 const CONNECTION_OPTIONS: &str = "connection_options";
 
 const USERNAME_SKIPPED: &str = "usernames belong in a credential profile; not imported";
-const CONNECTION_OPTIONS_SKIPPED: &str = "connection options are not imported";
+const CONNECTION_OPTIONS_SKIPPED: &str =
+    "connection options are not imported, apart from the port and an SSH or Telnet transport";
 const UNKNOWN_SKIPPED: &str = "not part of a Nornir simple inventory; not imported";
 const UNDEFINED_GROUP: &str = "not defined in the groups file: its hosts get the tag only";
 const GROUP_NOT_A_MAPPING: &str = "the group's entry is not a mapping; not used";
+
+/// Which of a host's groups makes its folder, when the import keeps groups
+/// as folders (#144).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupFolder {
+    /// The first group the host names.
+    First,
+    /// The last group the host names.
+    Last,
+}
 
 /// A simple inventory and the folder its hosts go to.
 #[derive(Debug, Clone)]
@@ -241,6 +256,11 @@ pub struct NornirImport {
     pub inventory: NornirInventory,
     /// The workspace folder the hosts go to; empty for the root.
     pub target: String,
+    /// Put each host in the folder of one of its groups (below `target`;
+    /// the group's parent groups are the folders above it, and its own
+    /// port and platform go to the folder it creates); `None`: all hosts
+    /// in `target`.
+    pub group_folders: Option<GroupFolder>,
 }
 
 /// What [`NornirImport::run`] would do.
@@ -252,6 +272,12 @@ pub struct NornirPreview {
     /// What is never imported: passwords, usernames, connection options,
     /// unknown keys, groups the groups file lacks.
     pub skipped: Vec<ReportEntry>,
+    /// The folders the import would create for groups, parents first.
+    pub new_folders: Vec<String>,
+    /// The settings each new folder would get (its group's port and
+    /// platform).
+    #[serde(skip)]
+    pub folder_settings: Vec<(String, Settings)>,
 }
 
 /// What would become of one host.
@@ -273,7 +299,7 @@ impl NornirImport {
         if workspace.folder(&self.target).is_none() {
             return Err(NornirImportError::NoSuchFolder(self.target.clone()));
         }
-        Ok(Resolver::new(&self.inventory).preview(workspace, &self.target))
+        Ok(Resolver::new(&self.inventory, self.group_folders).preview(workspace, &self.target))
     }
 
     /// Imports the hosts. Hosts that exist already are skipped unless their
@@ -300,7 +326,13 @@ impl NornirImport {
                 host: host.host.as_ref(),
             })
             .collect();
-        write_planned(workspace, &planned, replace, &mut report);
+        write_planned_in(
+            workspace,
+            &planned,
+            &preview.folder_settings,
+            replace,
+            &mut report,
+        );
         Ok(report)
     }
 }
@@ -327,10 +359,14 @@ struct Resolver<'a> {
     skipped: Vec<ReportEntry>,
     /// Undefined groups already reported.
     undefined: HashSet<String>,
+    group_folders: Option<GroupFolder>,
+    /// The folders of groups that would be created, and their settings.
+    new_folders: Vec<String>,
+    folder_settings: Vec<(String, Settings)>,
 }
 
 impl<'a> Resolver<'a> {
-    fn new(inventory: &'a NornirInventory) -> Self {
+    fn new(inventory: &'a NornirInventory, group_folders: Option<GroupFolder>) -> Self {
         let mut skipped = Vec::new();
         let defaults = inventory.defaults.as_ref().map(|defaults| {
             let place = Place {
@@ -363,16 +399,20 @@ impl<'a> Resolver<'a> {
             defaults,
             skipped,
             undefined: HashSet::new(),
+            group_folders,
+            new_folders: Vec::new(),
+            folder_settings: Vec::new(),
         }
     }
 
     fn preview(mut self, workspace: &Workspace, target: &str) -> NornirPreview {
-        let existing = existing_hosts(workspace, target);
-        // Hosts planned by lower-case name → their name and line.
-        let mut planned: HashMap<String, (&str, Option<usize>)> = HashMap::new();
+        // The hosts of each folder that exist already.
+        let mut existing_in: HashMap<String, HashMap<String, HostId>> = HashMap::new();
+        // Hosts planned by folder and lower-case name → their name and line.
+        let mut planned: HashMap<(String, String), (&str, Option<usize>)> = HashMap::new();
         let mut hosts = Vec::new();
         for entry in &self.inventory.hosts {
-            let result = self.host(entry, target);
+            let result = self.host(entry, target, workspace);
             let preview = |outcome, host| NornirPreviewHost {
                 line: entry.line,
                 name: entry.name.clone(),
@@ -386,7 +426,7 @@ impl<'a> Resolver<'a> {
                     continue;
                 }
             };
-            let key = names::folded(&host.name);
+            let key = (host.folder.clone(), names::folded(&host.name));
             if let Some((first, line)) = planned.get(&key) {
                 let first = match line {
                     Some(line) => format!("{first} (line {line})"),
@@ -397,10 +437,16 @@ impl<'a> Resolver<'a> {
                 continue;
             }
             planned.insert(key.clone(), (&entry.name, entry.line));
-            let outcome = match existing.get(&key) {
+            let existing = existing_in
+                .entry(host.folder.clone())
+                .or_insert_with(|| existing_hosts(workspace, &host.folder));
+            let outcome = match existing.get(&key.1) {
                 Some(id) => PreviewOutcome::Exists { id: id.clone() },
                 None => PreviewOutcome::Create {
-                    id: HostId::new(join(target, &format!("{}.{HOST_EXTENSION}", host.name))),
+                    id: HostId::new(join(
+                        &host.folder,
+                        &format!("{}.{HOST_EXTENSION}", host.name),
+                    )),
                 },
             };
             hosts.push(preview(outcome, Some(host)));
@@ -408,11 +454,18 @@ impl<'a> Resolver<'a> {
         NornirPreview {
             hosts,
             skipped: self.skipped,
+            new_folders: self.new_folders,
+            folder_settings: self.folder_settings,
         }
     }
 
     /// The values the host `entry` gets, or why it cannot be imported.
-    fn host(&mut self, entry: &Entry, target: &str) -> Result<ImportedHost, String> {
+    fn host(
+        &mut self,
+        entry: &Entry,
+        target: &str,
+        workspace: &Workspace,
+    ) -> Result<ImportedHost, String> {
         let place = Place {
             label: format!("host {}", entry.name),
             line: entry.line,
@@ -426,6 +479,7 @@ impl<'a> Resolver<'a> {
         let name = check_import_name(&entry.name)?.to_string();
 
         let groups = self.extended_groups(&own)?;
+        let plan = self.folder_for(&own, target, workspace)?;
         let mut chain: Vec<&Level> = vec![&own];
         chain.extend(
             groups
@@ -445,7 +499,8 @@ impl<'a> Resolver<'a> {
                 .filter(|text| !text.is_empty())
                 .ok_or_else(|| format!("hostname {} is not an address", yaml_text(value)))?,
         };
-        let mut port = inherited(PORT).map(port).transpose()?;
+        let (option_port, protocol) = transport_options(&chain);
+        let mut port = inherited(PORT).map(port).transpose()?.or(option_port);
         // As New host checks it (#131); a port after the hostname is taken
         // as the port setting, which a Nornir inventory has.
         let address = match bad_address(&address) {
@@ -502,18 +557,112 @@ impl<'a> Resolver<'a> {
             custom_fields(&key, value, &mut custom);
         }
 
+        // What the folders of the groups already say is not written again.
+        if port.is_some() && port == plan.port {
+            port = None;
+        }
+        fields.retain(|field| {
+            field.field != HostField::Platform
+                || Some(field.value.as_str()) != plan.platform.as_deref()
+        });
         Ok(ImportedHost {
             name,
             address,
-            folder: target.to_string(),
+            folder: plan.folder,
             fields,
             settings: Settings {
                 port,
+                protocol,
                 ..Settings::default()
             },
             tags: groups,
             custom,
         })
+    }
+
+    /// The folder a host goes to, and the port and platform its new
+    /// folders give it. With groups as folders, that is the folder of the
+    /// group the host picks, below the folders of that group's parents (the
+    /// first parent of each); the new ones get their group's own port and
+    /// platform.
+    fn folder_for(
+        &mut self,
+        own: &Level,
+        target: &str,
+        workspace: &Workspace,
+    ) -> Result<FolderPlan, String> {
+        let mut plan = FolderPlan {
+            folder: target.to_string(),
+            port: None,
+            platform: None,
+        };
+        let Some(mode) = self.group_folders else {
+            return Ok(plan);
+        };
+        let named = group_names(own.get(GROUPS))?;
+        let picked = match mode {
+            GroupFolder::First => named.first(),
+            GroupFolder::Last => named.last(),
+        };
+        let Some(picked) = picked else {
+            return Ok(plan);
+        };
+        let mut chain = vec![picked.clone()];
+        while chain.len() < MAX_FOLDER_DEPTH {
+            let Some(Some(level)) = self.groups.get(chain[chain.len() - 1].as_str()) else {
+                break;
+            };
+            let Some(parent) = group_names(level.get(GROUPS))
+                .ok()
+                .and_then(|parents| parents.into_iter().next())
+            else {
+                break;
+            };
+            if chain.contains(&parent) {
+                break;
+            }
+            chain.push(parent);
+        }
+        chain.reverse();
+        for group in &chain {
+            check_import_name(group)
+                .map_err(|error| format!("group {group} cannot be a folder: {error}"))?;
+            plan.folder = join(&plan.folder, group);
+            if workspace.folder(&plan.folder).is_some() {
+                continue;
+            }
+            if !self.new_folders.contains(&plan.folder) {
+                self.new_folders.push(plan.folder.clone());
+            }
+            let level = self.groups.get(group.as_str()).and_then(Option::as_ref);
+            let group_port = level
+                .and_then(|level| level.get(PORT))
+                .and_then(|value| port(value).ok());
+            let group_platform = level
+                .and_then(|level| level.get(PLATFORM))
+                .and_then(scalar_text)
+                .map(|text| text.trim().to_string())
+                .filter(|text| !text.is_empty());
+            if (group_port.is_some() || group_platform.is_some())
+                && !self
+                    .folder_settings
+                    .iter()
+                    .any(|(path, _)| *path == plan.folder)
+            {
+                self.folder_settings.push((
+                    plan.folder.clone(),
+                    Settings {
+                        port: group_port,
+                        platform: group_platform.clone(),
+                        ..Settings::default()
+                    },
+                ));
+            }
+            // The nearest new folder that sets a value gives it.
+            plan.port = group_port.or(plan.port);
+            plan.platform = group_platform.or(plan.platform);
+        }
+        Ok(plan)
     }
 
     /// The groups the host is in: those it names, each followed by its own
@@ -548,6 +697,66 @@ impl<'a> Resolver<'a> {
         }
         Ok(groups)
     }
+}
+
+/// The folder a host goes to and what the new folders above it set.
+struct FolderPlan {
+    folder: String,
+    port: Option<u16>,
+    platform: Option<String>,
+}
+
+/// The deepest chain of parent groups made into folders.
+const MAX_FOLDER_DEPTH: usize = 32;
+
+/// The port and the protocol the connection options of a host give (the
+/// first of each along its levels): `port` of any plugin, and a Telnet or
+/// SSH transport (`extras.device_type` ending in `_telnet`, or
+/// `extras.transport`, as Netmiko, Scrapli and NAPALM name it).
+fn transport_options(chain: &[&Level]) -> (Option<u16>, Option<Protocol>) {
+    let mut found_port = None;
+    let mut protocol = None;
+    for level in chain {
+        let Some(Value::Mapping(plugins)) = level.get(CONNECTION_OPTIONS) else {
+            continue;
+        };
+        for (_, options) in plugins {
+            let Value::Mapping(options) = options else {
+                continue;
+            };
+            if found_port.is_none() {
+                found_port = options.get("port").and_then(|value| port(value).ok());
+            }
+            if protocol.is_none() {
+                protocol = protocol_of(options);
+            }
+        }
+    }
+    (found_port, protocol)
+}
+
+/// The protocol one plugin's options name, if they do.
+fn protocol_of(options: &Mapping) -> Option<Protocol> {
+    let extras = options.get("extras")?.as_mapping()?;
+    let optional = extras.get("optional_args").and_then(Value::as_mapping);
+    let words = [
+        extras.get("device_type"),
+        extras.get("transport"),
+        optional.and_then(|optional| optional.get("transport")),
+    ];
+    for word in words.into_iter().flatten().filter_map(scalar_text) {
+        let word = word.trim().to_lowercase();
+        if word.ends_with("_telnet") || word == "telnet" || word == "asynctelnet" {
+            return Some(Protocol::Telnet);
+        }
+        if matches!(
+            word.as_str(),
+            "ssh" | "ssh2" | "system" | "paramiko" | "asyncssh" | "asyncssh2"
+        ) {
+            return Some(Protocol::Ssh);
+        }
+    }
+    None
 }
 
 /// Where something was found in the files, for the report.
@@ -602,11 +811,12 @@ fn level(
             CONNECTION_OPTIONS => Some(CONNECTION_OPTIONS_SKIPPED),
             _ => Some(UNKNOWN_SKIPPED),
         };
-        match reason {
-            Some(reason) => skipped.push(place.entry(Some(&name), reason)),
-            None => {
-                kept.insert(key, value);
-            }
+        if let Some(reason) = reason {
+            skipped.push(place.entry(Some(&name), reason));
+        }
+        // The port and the transport of connection options are used.
+        if reason.is_none() || name == CONNECTION_OPTIONS {
+            kept.insert(key, value);
         }
     }
     Level { mapping: kept }

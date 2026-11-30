@@ -165,6 +165,17 @@ impl Workspace {
     /// A new host whose file name is taken on disk meanwhile is not
     /// written ([`WriteOutcome::Exists`]).
     pub(crate) fn write_imported(&mut self, writes: Vec<HostWrite>) -> Written {
+        self.write_imported_in(writes, &[])
+    }
+
+    /// As [`Self::write_imported`], and each folder it creates that is in
+    /// `folder_settings` gets those settings in its `_folder.yaml` (the
+    /// settings of a folder that exists are never touched).
+    pub(crate) fn write_imported_in(
+        &mut self,
+        writes: Vec<HostWrite>,
+        folder_settings: &[(String, Settings)],
+    ) -> Written {
         let mut outcomes = Vec::with_capacity(writes.len());
         let mut created_folders = Vec::new();
         let mut listings: HashMap<String, Entries> = HashMap::new();
@@ -179,6 +190,7 @@ impl Workspace {
                     &folder,
                     &name,
                     &values,
+                    folder_settings,
                     &mut listings,
                     &mut created_folders,
                     &mut wrote,
@@ -207,16 +219,20 @@ impl Workspace {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_new(
         &self,
         folder: &str,
         name: &str,
         values: &ImportedValues,
+        folder_settings: &[(String, Settings)],
         listings: &mut HashMap<String, Entries>,
         created_folders: &mut Vec<String>,
         wrote: &mut bool,
     ) -> WriteOutcome {
-        if let Err(error) = self.ensure_folders(folder, listings, created_folders, wrote) {
+        if let Err(error) =
+            self.ensure_folders(folder, folder_settings, listings, created_folders, wrote)
+        {
             return WriteOutcome::Failed(error.to_string());
         }
         if !listings.contains_key(folder) {
@@ -259,6 +275,7 @@ impl Workspace {
     fn ensure_folders(
         &self,
         path: &str,
+        folder_settings: &[(String, Settings)],
         listings: &mut HashMap<String, Entries>,
         created_folders: &mut Vec<String>,
         wrote: &mut bool,
@@ -274,6 +291,19 @@ impl Workspace {
                 fs::create_dir(&dir).map_err(io_error(&next))?;
                 *wrote = true;
                 created_folders.push(next.clone());
+                if let Some((_, settings)) = folder_settings.iter().find(|(path, _)| *path == next)
+                {
+                    let mut document = Mapping::new();
+                    super::settings::apply_settings(
+                        &mut document,
+                        &Settings::default(),
+                        settings,
+                        super::set_folder_key,
+                    )?;
+                    if !document.is_empty() {
+                        self.create_file(&join(&next, super::FOLDER_SETTINGS_FILE), &document)?;
+                    }
+                }
                 listings.insert(next.clone(), Entries::default());
                 if let Some(parent) = listings.get_mut(&current) {
                     parent.names.insert(names::folded(name), name.to_string());

@@ -8,7 +8,7 @@ mod support;
 use std::fs;
 
 use enodix_core::import::nornir::{
-    NornirError, NornirFile, NornirImport, NornirImportError, NornirInventory,
+    GroupFolder, NornirError, NornirFile, NornirImport, NornirImportError, NornirInventory,
 };
 use enodix_core::import::{ImportReport, PreviewOutcome, ReportEntry};
 use enodix_core::workspace::{CustomField, HostId, Workspace};
@@ -27,6 +27,7 @@ fn import(hosts: &str, groups: Option<&str>, defaults: Option<&str>, target: &st
     NornirImport {
         inventory: NornirInventory::parse(hosts, groups, defaults).unwrap(),
         target: target.into(),
+        group_folders: None,
     }
 }
 
@@ -506,7 +507,10 @@ r1:
             (
                 Some(1),
                 "host r1: connection_options".to_string(),
-                Some("connection options are not imported".to_string())
+                Some(
+                    "connection options are not imported, apart from the port and an SSH or Telnet transport"
+                        .to_string()
+                )
             ),
             (
                 Some(1),
@@ -515,7 +519,10 @@ r1:
             ),
         ]
     );
-    assert_eq!(read(&root, "Empty/r1.yaml"), "address: 10.1.0.1\n");
+    assert_eq!(
+        read(&root, "Empty/r1.yaml"),
+        "address: 10.1.0.1\nprotocol: ssh\n"
+    );
 }
 
 // --- Failures --------------------------------------------------------------
@@ -695,6 +702,7 @@ fn inventories_are_read_from_files() {
     let report = NornirImport {
         inventory,
         target: "Empty".into(),
+        group_folders: None,
     }
     .run(&mut ws, &[])
     .unwrap();
@@ -861,4 +869,260 @@ fn a_host_created_after_the_preview_is_not_overwritten() {
     assert!(report.created.is_empty());
     assert_eq!(names(&report.skipped), ["late"]);
     assert_eq!(read(&root, "Empty/LATE.yaml"), "address: 10.0.0.99\n");
+}
+
+fn with_folders(
+    hosts: &str,
+    groups: &str,
+    target: &str,
+    pick: Option<GroupFolder>,
+) -> NornirImport {
+    let mut import = import(hosts, Some(groups), None, target);
+    import.group_folders = pick;
+    import
+}
+
+const FOLDER_GROUPS: &str = "\
+core:
+  port: 2222
+  platform: ios
+  groups: [routers]
+routers:
+  platform: generic
+lab: {}
+";
+
+#[test]
+fn groups_become_folders_with_their_parents_and_their_own_values() {
+    let (_temp, root, mut ws) = workspace();
+    let hosts = "r1:\n  hostname: 10.0.0.1\n  groups: [core, lab]\nloose:\n  hostname: 10.0.0.9\n";
+    let import = with_folders(hosts, FOLDER_GROUPS, "Empty", Some(GroupFolder::First));
+    let preview = import.preview(&ws).unwrap();
+    assert_eq!(preview.new_folders, ["Empty/routers", "Empty/routers/core"]);
+    let report = import.run(&mut ws, &[]).unwrap();
+    assert_eq!(
+        created(&report),
+        ["Empty/routers/core/r1.yaml", "Empty/loose.yaml"]
+    );
+    assert_eq!(
+        report.created_folders,
+        ["Empty/routers", "Empty/routers/core"]
+    );
+    // The group's own values are in its folder, once; the host does not
+    // repeat them.
+    let core = read(&root, "Empty/routers/core/_folder.yaml");
+    assert!(
+        core.contains("port: 2222") && core.contains("platform: ios"),
+        "{core}"
+    );
+    let routers = read(&root, "Empty/routers/_folder.yaml");
+    assert!(routers.contains("platform: generic"), "{routers}");
+    let r1 = read(&root, "Empty/routers/core/r1.yaml");
+    assert!(!r1.contains("port:") && !r1.contains("platform:"), "{r1}");
+    assert!(r1.contains("address: 10.0.0.1"), "{r1}");
+    // The effective values are what the groups say.
+    let host = ws.resolve_host(&id("Empty/routers/core/r1.yaml")).unwrap();
+    assert_eq!(
+        host.settings.port.unwrap().value,
+        2222,
+        "the host inherits the port of its folder"
+    );
+    // A host without groups stays in the target.
+    assert!(root.join("Empty/loose.yaml").exists());
+}
+
+#[test]
+fn the_last_group_makes_the_folder_when_asked() {
+    let (_temp, root, mut ws) = workspace();
+    let hosts = "r1:\n  hostname: 10.0.0.1\n  groups: [core, lab]\n";
+    let import = with_folders(hosts, FOLDER_GROUPS, "Empty", Some(GroupFolder::Last));
+    let report = import.run(&mut ws, &[]).unwrap();
+    assert_eq!(created(&report), ["Empty/lab/r1.yaml"]);
+    // `lab` has no values, so its folder has no settings file, and the host
+    // keeps what its other groups give it.
+    assert!(!root.join("Empty/lab/_folder.yaml").exists());
+    let r1 = read(&root, "Empty/lab/r1.yaml");
+    assert!(
+        r1.contains("port: 2222") && r1.contains("platform: ios"),
+        "{r1}"
+    );
+}
+
+#[test]
+fn a_host_keeps_a_value_its_folder_would_not_give_it() {
+    let (_temp, root, mut ws) = workspace();
+    let groups = "x:\n  port: 99\ncore:\n  port: 2222\n";
+    let hosts = "r1:\n  hostname: 10.0.0.1\n  groups: [x, core]\n";
+    // Nornir takes the port of the first group, x; the folder `core` says
+    // 2222, so the host says 99 itself.
+    let import = with_folders(hosts, groups, "Empty", Some(GroupFolder::Last));
+    import.run(&mut ws, &[]).unwrap();
+    let r1 = read(&root, "Empty/core/r1.yaml");
+    assert!(r1.contains("port: 99"), "{r1}");
+    assert!(read(&root, "Empty/core/_folder.yaml").contains("port: 2222"));
+}
+
+#[test]
+fn a_folder_that_exists_is_never_given_settings() {
+    let (_temp, root, mut ws) = workspace();
+    let groups = "Core:\n  port: 2222\n";
+    let hosts = "r1:\n  hostname: 10.0.0.1\n  groups: [Core]\n";
+    let before = files(&root);
+    let import = with_folders(hosts, groups, "", Some(GroupFolder::First));
+    let preview = import.preview(&ws).unwrap();
+    assert!(preview.new_folders.is_empty());
+    import.run(&mut ws, &[]).unwrap();
+    let added: Vec<String> = files(&root)
+        .into_iter()
+        .filter(|file| !before.contains(file))
+        .collect();
+    assert_eq!(added, ["Core/r1.yaml"]);
+    // The host says the port itself: the folder is not changed to hold it.
+    assert!(read(&root, "Core/r1.yaml").contains("port: 2222"));
+}
+
+#[test]
+fn a_group_that_cannot_be_a_folder_fails_its_host_and_a_loop_ends() {
+    let (_temp, _root, ws) = workspace();
+    let hosts = "bad:\n  hostname: 10.0.0.1\n  groups: ['a/b']\nloop:\n  hostname: 10.0.0.2\n  groups: [p]\n";
+    let groups = "p:\n  groups: [q]\nq:\n  groups: [p]\n'a/b': {}\n";
+    let preview = with_folders(hosts, groups, "Empty", Some(GroupFolder::First))
+        .preview(&ws)
+        .unwrap();
+    match &preview.hosts[0].outcome {
+        PreviewOutcome::Fail { reason } => {
+            assert!(reason.contains("group a/b cannot be a folder"), "{reason}")
+        }
+        other => panic!("{other:?}"),
+    }
+    // p's parent is q, q's parent is p again: the chain stops there.
+    assert_eq!(preview.new_folders, ["Empty/q", "Empty/q/p"]);
+}
+
+#[test]
+fn connection_options_give_the_port_and_the_transport() {
+    let (_temp, root, mut ws) = workspace();
+    let hosts = "\
+telnet-box:
+  hostname: 10.0.0.1
+  connection_options:
+    netmiko:
+      port: 2323
+      extras: { device_type: cisco_ios_telnet }
+set-port:
+  hostname: 10.0.0.2
+  port: 22
+  connection_options:
+    napalm: { port: 8022 }
+";
+    import(hosts, None, None, "Empty")
+        .run(&mut ws, &[])
+        .unwrap();
+    assert_eq!(
+        read(&root, "Empty/telnet-box.yaml"),
+        "address: 10.0.0.1\nprotocol: telnet\nport: 2323\n"
+    );
+    // The port the host sets itself wins.
+    assert_eq!(
+        read(&root, "Empty/set-port.yaml"),
+        "address: 10.0.0.2\nport: 22\n"
+    );
+}
+
+#[test]
+fn an_ansible_ini_inventory_goes_the_same_path() {
+    let (_temp, root, mut ws) = workspace();
+    let text = "\
+# an inventory
+r0 ansible_host=10.0.0.10
+
+[routers]
+r1 ansible_host=10.0.0.1 ansible_port=2222 ansible_user=admin ansible_password=MADE-UP-ANSIBLE-SECRET
+r2 ansible_host=10.0.0.2 ansible_network_os=ios site_note=\"two words\"
+web[01:02].example.net
+
+[routers:vars]
+ansible_connection=ssh
+
+[site:children]
+routers
+
+[site:vars]
+site_name=Madrid
+";
+    let mut import = NornirImport {
+        inventory: NornirInventory::parse_ansible(text).unwrap(),
+        target: "Empty".into(),
+        group_folders: Some(GroupFolder::First),
+    };
+    let preview = import.preview(&ws).unwrap();
+    let names: Vec<&str> = preview.hosts.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["r0", "r1", "r2", "web01.example.net", "web02.example.net"]
+    );
+    assert_eq!(preview.new_folders, ["Empty/site", "Empty/site/routers"]);
+    let report = import.run(&mut ws, &[]).unwrap();
+    assert_eq!(report.created.len(), 5);
+    assert_eq!(
+        read(&root, "Empty/site/routers/r1.yaml"),
+        "address: 10.0.0.1\nprotocol: ssh\nport: 2222\ntags:\n- routers\n- site\n\
+         custom:\n  site_name: Madrid\n"
+            .to_string()
+    );
+    assert!(root.join("Empty/r0.yaml").exists());
+    // The secret is in no file and is reported.
+    for file in files(&root) {
+        if file.ends_with(".yaml") {
+            assert!(
+                !read(&root, &file).contains("MADE-UP-ANSIBLE-SECRET"),
+                "{file}"
+            );
+        }
+    }
+    assert!(report
+        .skipped
+        .iter()
+        .any(|entry| entry.name.contains("ansible_password")));
+    // With one folder, the same inventory makes plain hosts in the target.
+    import.group_folders = None;
+    let _ = import.preview(&ws).unwrap();
+}
+
+#[test]
+fn an_ansible_yaml_inventory_goes_the_same_path() {
+    let (_temp, _root, ws) = workspace();
+    let text = "\
+all:
+  vars:
+    ansible_network_os: ios
+  children:
+    routers:
+      hosts:
+        r1: { ansible_host: 10.0.0.1, ansible_port: 2222 }
+        r2:
+      vars:
+        ansible_connection: telnet
+    lab:
+      hosts:
+        r1:
+";
+    let import = NornirImport {
+        inventory: NornirInventory::parse_ansible(text).unwrap(),
+        target: "Empty".into(),
+        group_folders: None,
+    };
+    let preview = import.preview(&ws).unwrap();
+    let r1 = preview.hosts[0].host.as_ref().unwrap();
+    assert_eq!(r1.address, "10.0.0.1");
+    assert_eq!(r1.settings.port, Some(2222));
+    assert_eq!(r1.tags, ["routers", "lab"]);
+    assert_eq!(r1.fields[0].value, "ios");
+    // The group's transport is the host's protocol.
+    assert_eq!(
+        r1.settings.protocol.map(|protocol| protocol.as_str()),
+        Some("telnet")
+    );
+    // A host without ansible_host is its own address.
+    assert_eq!(preview.hosts[1].host.as_ref().unwrap().address, "r2");
 }

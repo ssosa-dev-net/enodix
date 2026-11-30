@@ -414,7 +414,12 @@ A **Username** column proposes credential profiles, one per distinct username. O
 - `hostname` becomes the address, `port` the port, `platform` the platform.
 - Values a host does not set come from its groups, then from the defaults.
 - Every group a host belongs to becomes a tag, and every `data` entry a custom field.
-- Passwords and other secrets, usernames (these belong in a credential profile) and connection options are not imported. The preview lists what was left out.
+- `connection_options` give the port (when the host sets none) and an SSH or Telnet transport (a Netmiko `device_type` ending in `_telnet`, or an `extras.transport`); the rest of them is not imported.
+- Passwords and other secrets and usernames (these belong in a credential profile) are not imported. The preview lists what was left out.
+
+**Keep groups as folders** puts each host in the folder of one of its groups, below the folders of that group's parents (the first parent of each), inside the folder you import into. You choose whether the **first** or the **last** group a host names makes its folder; a host with no group stays in the folder you import into. A folder the import creates gets its group's own `port` and `platform` in its `_folder.yaml`, once, and its hosts no longer repeat them (a host whose groups give it another value keeps that value). A folder that exists already is never changed: its hosts keep their values. Groups are still tags.
+
+**Ansible inventories** are read on the same path: choose **Ansible inventory** and one file, YAML (`all`, `hosts`, `vars`, `children`) or INI (`[group]`, `[group:vars]`, `[group:children]`). A host's name is its address unless `ansible_host` says another; `ansible_port` is the port, `ansible_network_os` the platform, `ansible_connection` an SSH or Telnet transport when it names one, and `ansible_user` a username (not imported). Every other variable becomes a custom field, and `all`'s variables apply to every host. A numeric or single-letter range in a host name (`web[01:03]`) is written out. Ansible's own order between group variables is not reproduced: a host's variables win, then its groups' in the order it lists them. Vault-encrypted values are never decrypted. **Not verified against a real Ansible inventory:** the mapping was tested with made-up files.
 
 As with CSV, you see a preview first, and existing hosts are replaced only if you tick them.
 

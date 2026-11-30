@@ -90,6 +90,38 @@ ws, replace)`. Resolution as Nornir: host, then its groups depth first
   the open tab (`.slot.view [data-view=…]`) and one tab when opened
   twice; the smoke's `centreOf` now scrolls the element
   into view (the imports made the tree taller than the window).
+- Groups as folders, `connection_options` and Ansible (#144,
+  `import/nornir.rs`, `import/ansible.rs`). `NornirImport.group_folders:
+  Option<GroupFolder::{First, Last}>`: the host goes to `target/<chain>`,
+  the chain being the group it names first or last and, above it, the first
+  parent of each (`groups` of the group; a loop or 32 levels stop it; a
+  name the core refuses fails the host: "group x cannot be a folder").
+  `NornirPreview.new_folders` (parents first) and `folder_settings`
+  (`#[serde(skip)]`: path and `Settings { port, platform }` of each new
+  folder from its group's own level). `write_planned_in` /
+  `Workspace::write_imported_in` write that `_folder.yaml` when
+  `ensure_folders` creates the directory; an existing folder is never
+  touched, and its hosts keep their values. A host omits `port` and
+  `platform` when the nearest new folder that sets them gives the same
+  resolved value; else it writes its own. Duplicates and existing hosts are
+  checked per folder. `connection_options` stay in each level (secrets
+  removed): `port` of any plugin (the host's own `port` wins) and the
+  protocol from `extras.device_type` ending `_telnet`, or
+  `extras.transport` / `extras.optional_args.transport` (telnet, or ssh,
+  ssh2, system, paramiko, asyncssh); the skipped note says only these are
+  imported. Ansible: `NornirInventory::parse_ansible(text)` /
+  `read_ansible(path)` (YAML mapping, else INI; `NornirFile::Ansible`)
+  builds the same hosts, groups (with `groups` = parent groups from
+  `children`) and defaults (`all` vars); `ansible_host` hostname (the name
+  when absent), `ansible_port` port, `ansible_network_os` platform,
+  `ansible_user` username (skipped), `ansible_connection` a transport,
+  the rest `data`; `[a:b]` ranges expand (4096 at most); INI lines carry
+  their line number. Shell: `nornir_import_preview` also takes `options`
+  `{ ansible, groupFolders }` (`first`, `last`, none). Interface: `NornirImport.svelte`
+  (`select[name=nornir-source]`, `input[name=nornir-group-folders]`,
+  `select[name=nornir-folder-pick]`, `[data-preview-folders]`). Tests:
+  `nornir_import.rs`. Smoke: `ansibleImport`. Not verified: a real Ansible
+  inventory (made-up files).
 - SSH config import (#26 item 6, `src/import/ssh_config.rs`; Sosa chose
   an import over quick connect reading it). `SshConfig::parse(text)` /
   `read(path)` (`SshConfigError::Io`, `read_reason` words): `Keyword
