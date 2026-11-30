@@ -15,7 +15,9 @@ use enodix_core::session::{
     SessionManager, SessionState, SessionTarget, TerminalSize,
 };
 use russh::keys::{Algorithm, PrivateKey};
-use support::{next_host_key_question, next_state, output_ending_with, TestSshServer, PROMPT};
+use support::{
+    next_host_key_question, next_state, output_ending_with, still_waiting, TestSshServer, PROMPT,
+};
 use tempfile::TempDir;
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
@@ -45,11 +47,12 @@ async fn the_first_connection_shows_the_key_type_and_fingerprint() {
     let (_id, mut events) = open(&manager, &server).await;
     let question = next_host_key_question(&mut events).await;
 
+    assert_ne!(question.id, QuestionId::default());
     assert_eq!(
         question,
         HostKeyQuestion {
-            // The session's first question.
-            id: QuestionId(1),
+            // Given over the whole app (#98): not known beforehand.
+            id: question.id,
             host: "127.0.0.1".into(),
             port: server.port(),
             key: HostKey {
@@ -765,4 +768,64 @@ async fn a_device_with_two_key_types_first_shows_its_best_one() {
     let question = next_host_key_question(&mut events).await;
     assert_eq!(question.key, HostKey::of(server.host_key()));
     assert_eq!(question.key.algorithm, "ssh-ed25519");
+}
+
+/// A decision on the first connection's question that reaches the core
+/// once a reconnect has asked again (a double click on the old card, an
+/// automatic reconnect meanwhile) does not trust the new connection's key:
+/// question ids are never given twice (#98), and the decision names the
+/// old one.
+#[tokio::test]
+async fn a_host_key_decision_from_before_a_reconnect_does_not_trust_the_new_connection_s_key() {
+    let server = TestSshServer::start().await;
+    let manager = SessionManager::new(KnownHosts::in_memory());
+    let (id, mut events) = open(&manager, &server).await;
+    let old = next_host_key_question(&mut events).await;
+    manager
+        .decide_host_key_question(id, old.id, HostKeyDecision::Cancel)
+        .unwrap();
+    assert_eq!(
+        next_state(&mut events).await,
+        SessionState::Closed(CloseReason::Failed(OpenError::HostKeyNotTrusted))
+    );
+
+    let mut events = manager.reconnect(id, SIZE).unwrap();
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let new = next_host_key_question(&mut events).await;
+    assert_ne!(new.id, old.id);
+    manager
+        .decide_host_key_question(id, old.id, HostKeyDecision::TrustOnce)
+        .unwrap();
+    still_waiting(&mut events).await;
+
+    manager
+        .decide_host_key_question(id, new.id, HostKeyDecision::TrustOnce)
+        .unwrap();
+    connected(&mut events).await;
+}
+
+/// Two sessions never share a question id either: one's decision cannot
+/// answer the other's question.
+#[tokio::test]
+async fn two_sessions_questions_have_different_ids() {
+    let server = TestSshServer::start().await;
+    let manager = SessionManager::new(KnownHosts::in_memory());
+    let (first, mut first_events) = open(&manager, &server).await;
+    let (second, mut second_events) = open(&manager, &server).await;
+    let one = next_host_key_question(&mut first_events).await;
+    let other = next_host_key_question(&mut second_events).await;
+    assert_ne!(one.id, other.id);
+
+    manager
+        .decide_host_key_question(second, one.id, HostKeyDecision::TrustOnce)
+        .unwrap();
+    still_waiting(&mut second_events).await;
+    manager
+        .decide_host_key_question(second, other.id, HostKeyDecision::TrustOnce)
+        .unwrap();
+    connected(&mut second_events).await;
+    manager
+        .decide_host_key_question(first, one.id, HostKeyDecision::TrustOnce)
+        .unwrap();
+    connected(&mut first_events).await;
 }

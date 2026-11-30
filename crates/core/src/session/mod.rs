@@ -327,24 +327,33 @@ pub enum SessionEvent {
     Transfer(TransferStatus),
 }
 
-/// Names one question a session asks its owner (a login prompt, a host
-/// key), unique within the session: the answer names it, so an answer meant
-/// for one question is never taken for the next (#98: a second click on a
-/// jump host's question, arriving once the device has asked its own). The
-/// session gives it when it asks; serialized as a number.
+/// Names one question a session or file connection asks its owner (a
+/// login prompt, a host key). It is never given twice while the app runs,
+/// over every session, connection, reconnect and hop: the answer names
+/// it, so an answer meant for one question is never taken for another
+/// (#98: a second click on a jump host's question, arriving once the
+/// device has asked its own; a click on a card from before a reconnect,
+/// arriving once the new connection has asked). Given when the question
+/// is asked; serialized as a number.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
 )]
 #[serde(transparent)]
 pub struct QuestionId(pub u64);
 
-/// The ids of one session's questions, shared by its askers.
-#[derive(Clone, Default)]
-struct QuestionIds(Arc<AtomicU64>);
+/// Where the askers take their questions' ids from: one counter for the
+/// whole process, so no id is given twice, whichever connection asks (a
+/// counter per connection gave a reconnect's first question the id of the
+/// question before it).
+#[derive(Clone, Copy, Default)]
+struct QuestionIds;
+
+/// The last [`QuestionId`] given; 0 is never given.
+static LAST_QUESTION: AtomicU64 = AtomicU64::new(0);
 
 impl QuestionIds {
-    fn next(&self) -> QuestionId {
-        QuestionId(self.0.fetch_add(1, Ordering::Relaxed) + 1)
+    fn next(self) -> QuestionId {
+        QuestionId(LAST_QUESTION.fetch_add(1, Ordering::Relaxed) + 1)
     }
 }
 
@@ -2074,14 +2083,14 @@ impl Link {
         let (answers_tx, answers) = mpsc::unbounded_channel();
         let (decisions_tx, decisions) = mpsc::unbounded_channel();
         let user = UserWait::default();
-        let ids = QuestionIds::default();
+        let ids = QuestionIds;
         let prompter = Prompter {
             events: events.clone(),
             answers,
             jump_host: None,
             user: user.clone(),
             banners: None,
-            ids: ids.clone(),
+            ids,
         };
         let asker = HostKeyAsker {
             events: events.clone(),
@@ -2245,14 +2254,14 @@ pub(crate) async fn open_jump_chain_unattended(
     let (_, answers) = mpsc::unbounded_channel();
     let (_, decisions) = mpsc::unbounded_channel();
     let user = UserWait::default();
-    let ids = QuestionIds::default();
+    let ids = QuestionIds;
     let prompter = Prompter {
         events: events.clone(),
         answers,
         jump_host: None,
         user: user.clone(),
         banners: None,
-        ids: ids.clone(),
+        ids,
     };
     let asker = HostKeyAsker {
         events,

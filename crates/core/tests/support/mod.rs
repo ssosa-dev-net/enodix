@@ -2818,6 +2818,14 @@ pub async fn next_host_key_question(events: &mut SessionEvents) -> HostKeyQuesti
     }
 }
 
+/// Checks that nothing comes for half a second: the session took no
+/// answer and goes on waiting for the one to the question it asked (#98).
+pub async fn still_waiting(events: &mut SessionEvents) {
+    if let Ok(event) = tokio::time::timeout(Duration::from_millis(500), events.next()).await {
+        panic!("expected the session to wait for the answer, got {event:?}");
+    }
+}
+
 /// Collects output until it ends with `expected`, and returns all of it.
 ///
 /// Panics if a state change arrives first or nothing matching arrives in time.

@@ -116,7 +116,7 @@ impl FileConnection {
         let (answers_tx, answers) = mpsc::unbounded_channel();
         let (decisions_tx, decisions) = mpsc::unbounded_channel();
         let user = UserWait::default();
-        let ids = QuestionIds::default();
+        let ids = QuestionIds;
         let mut prompter = Prompter {
             events: asked_tx.clone(),
             answers,
@@ -124,7 +124,7 @@ impl FileConnection {
             user: user.clone(),
             // A file connection has no terminal to show a banner in.
             banners: None,
-            ids: ids.clone(),
+            ids,
         };
         let asker = HostKeyAsker {
             events: asked_tx,
