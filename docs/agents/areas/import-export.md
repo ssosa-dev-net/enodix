@@ -296,7 +296,7 @@ cancel]`, rows `[data-preview-host][data-outcome]`, `[data-replace]`,
   `settings.c`, not verified against real files): names are URL-escaped
   (`%20`); `Default Settings` is skipped; **a dword (`.reg`, `reg query`) is
   hexadecimal, the text of a session file decimal** (`Raw::number` reads
-  either); a session file is `Key=Value` (PuTTY on Linux, `\\` `\n` undone) or
+  either); a session file is `Key=Value` (PuTTY on Linux: the value as written, nothing unescaped; it may hold backslashes) or
   `Key\Value\` (KiTTY, values `%XX`-escaped); only subkeys of
   `...\SimonTatham\PuTTY\Sessions` are read, the rest of an export unseen.
   Mapped: `Protocol` (ssh default, telnet, serial; others `unsupported`),
@@ -305,8 +305,10 @@ cancel]`, rows `[data-preview-host][data-outcome]`, `[data-replace]`,
   `SerialSpeed`, `SerialDataBits`, `SerialStopHalfbits` (2 is one bit, 4 two,
   3 left out), `SerialParity` (0 none to 4 space), `SerialFlowControl` (1
   software, 2 hardware, 3 DSR/DTR left out), and `Legacy crypto` only when
-  `Cipher`, `KEX` or `HostKey` has des, blowfish, arcfour, dh-group1-sha1 or
-  dsa above its `WARN` marker (said). `PublicKeyFile` and a `ProxyMethod`
+  `Cipher` has des or arcfour, or `KEX` dh-group1-sha1, above its
+  `WARN` marker (said); `HostKey` is not read for it (PuTTY's default puts
+  dsa above `WARN`); a refused serial line makes the session `unsupported`;
+  a username with a colon is not used. `PublicKeyFile` and a `ProxyMethod`
   are `left_out` notes. **Stored logins** (names containing password,
   passphrase, passwd, secret, token, `autocommand`) are dropped in
   `Raw::put`. `overlay` now also applies `backspace`. Shell:

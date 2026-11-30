@@ -6627,7 +6627,7 @@ async function webLinks({ evaluate, text, screenshot, step }) {
  * without confirming anything.
  */
 /**
- * PuTTY import (#139): a `.reg` export with a Telnet session, a serial
+ * PuTTY import (#139): a `.reg` export with a serial
  * session, a session with an old cipher above the warning line, a raw
  * session that is not supported and a proxy password that is never read;
  * the files written, a dword read as hexadecimal, and no secret in them or

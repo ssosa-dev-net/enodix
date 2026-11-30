@@ -339,3 +339,103 @@ fn a_big_export_is_read_quickly() {
     assert_eq!(preview.hosts.len(), 20_000);
     assert!(started.elapsed() < std::time::Duration::from_secs(30));
 }
+
+/// A session file of PuTTY with the default algorithm lists, as written by
+/// the current version and by an older one (taken from PuTTY's `settings.c`,
+/// not from a saved file).
+fn with_defaults(cipher: &str, kex: &str, host_key: &str) -> String {
+    format!("HostName=192.0.2.5\nProtocol=ssh\nCipher={cipher}\nKEX={kex}\nHostKey={host_key}\n")
+}
+
+#[test]
+fn a_session_with_putty_defaults_leaves_legacy_crypto_alone() {
+    let current = with_defaults(
+        "aes,chacha20,3des,WARN,des,blowfish,arcfour",
+        "ntru-curve25519,curve25519,dh-group18-sha512,dh-group17-sha512,dh-group16-sha512,\
+         dh-group15-sha512,dh-group14-sha256,dh-gex-sha256,ecdh,dh-group14-sha1,rsa,WARN,\
+         dh-group1-sha1",
+        "ed25519,ed448,ecdsa,dsa,rsa,WARN",
+    );
+    let older = with_defaults(
+        "aes,blowfish,3des,WARN,arcfour,des",
+        "ecdh,dh-gex-sha1,dh-group14-sha1,rsa,WARN,dh-group1-sha1",
+        "ed25519,ecdsa,rsa,dsa,WARN",
+    );
+    for text in [current, older] {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("router"), text).unwrap();
+        let putty = Putty::read(dir.path()).unwrap();
+        let router = &putty.sessions[0];
+        assert_eq!(router.settings.legacy_crypto, None, "{:?}", router.left_out);
+        assert!(router.left_out.is_empty(), "{:?}", router.left_out);
+    }
+    // An old cipher or key exchange above WARN still turns it on.
+    for (cipher, kex) in [
+        ("des,aes,WARN", "ecdh,WARN"),
+        ("aes,WARN", "dh-group1-sha1,ecdh,WARN"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("router"),
+            with_defaults(cipher, kex, "ed25519,dsa,rsa,WARN"),
+        )
+        .unwrap();
+        let putty = Putty::read(dir.path()).unwrap();
+        assert_eq!(putty.sessions[0].settings.legacy_crypto, Some(true));
+    }
+}
+
+#[test]
+fn a_value_of_a_session_file_is_kept_as_written() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("jump"),
+        "HostName=192.0.2.8\nUserName=dom\\user\nPublicKeyFile=/home/u/keys\\new.ppk\n\
+         Protocol=ssh\n",
+    )
+    .unwrap();
+    let putty = Putty::read(dir.path()).unwrap();
+    let jump = &putty.sessions[0];
+    assert_eq!(jump.username.as_deref(), Some("dom\\user"));
+    assert!(
+        jump.left_out
+            .iter()
+            .any(|note| note.contains("/home/u/keys\\new.ppk")),
+        "{:?}",
+        jump.left_out
+    );
+}
+
+#[test]
+fn a_username_that_may_hold_a_password_is_not_kept() {
+    let putty = Putty::parse_reg(
+        "Windows Registry Editor Version 5.00\r\n\
+         [HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\a]\r\n\
+         \"HostName\"=\"user:MADE-UP-PASSWORD@h\"\r\n\
+         [-HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\gone]\r\n",
+    )
+    .unwrap();
+    assert_eq!(putty.sessions.len(), 1);
+    let a = &putty.sessions[0];
+    assert_eq!(a.username, None);
+    assert!(!format!("{a:?}").contains("MADE-UP-PASSWORD"));
+}
+
+#[test]
+fn a_serial_line_the_core_refuses_is_not_a_host() {
+    let putty = Putty::parse_reg(
+        "Windows Registry Editor Version 5.00\r\n\
+         [HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\bad]\r\n\
+         \"Protocol\"=\"serial\"\r\n\"SerialLine\"=\"C:\\\\Windows\\\\x\"\r\n",
+    )
+    .unwrap();
+    let (_temp, _root, workspace) = workspace();
+    let preview = SessionImport {
+        sessions: putty.sessions,
+        target: "Empty".into(),
+        ..SessionImport::default()
+    }
+    .preview(&workspace)
+    .unwrap();
+    assert_eq!(outcome(&preview, "bad"), "skip");
+}

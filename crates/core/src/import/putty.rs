@@ -13,7 +13,8 @@
 //!   `"HostName"="host"` (a backslash or quote is written `\\` or `\"`) and
 //!   `"PortNumber"=dword:00000016`. **A dword is hexadecimal**, here and in
 //!   the output of `reg query` (`0x16`);
-//! - a session file of PuTTY on Linux is `Key=Value` lines; KiTTY writes
+//! - a session file of PuTTY on Linux is `Key=Value` lines, the value as it is
+//!   (nothing is escaped); KiTTY writes
 //!   `Key\Value\` (its values are URL-escaped like the names). **Numbers in
 //!   these files are decimal**;
 //! - `Default Settings` is the template of new sessions, not a session, and
@@ -25,9 +26,10 @@
 //! `BackspaceIsDelete`, the serial line (`SerialLine`, `SerialSpeed`,
 //! `SerialDataBits`, `SerialStopHalfbits`, `SerialParity`,
 //! `SerialFlowControl`), and the algorithm lists `Cipher`, `KEX` and
-//! `HostKey`: **Legacy crypto is turned on only when a list puts an old
-//! algorithm (DES, Blowfish, Arcfour, `dh-group1-sha1`, DSA) above its
-//! `WARN` marker**, which PuTTY's own lists never do. `PublicKeyFile` and a
+//! `HostKey`: **Legacy crypto is turned on only when `Cipher` puts DES or
+//! Arcfour, or `KEX` puts `dh-group1-sha1`, above its `WARN`
+//! marker**, which PuTTY's own default lists never do (they do offer DSA
+//! above `WARN` in `HostKey`, so that list is not read for it). `PublicKeyFile` and a
 //! proxy are listed, not imported.
 //!
 //! **Stored logins are never read**: a value whose name says password,
@@ -294,6 +296,10 @@ fn is_reg(text: &str) -> bool {
 /// The name of the session a registry key is, when it is one.
 fn session_key(key: &str) -> Option<&str> {
     const MARK: &str = r"\simontatham\putty\sessions\";
+    // `[-HKEY...]` deletes a key in a `.reg` file.
+    if key.starts_with('-') {
+        return None;
+    }
     let lower = key.to_lowercase();
     let at = lower.find(MARK)?;
     let name = &key[at + MARK.len()..];
@@ -378,7 +384,8 @@ fn file_session(file_name: &str, text: &str, folders: &[String]) -> Option<Sessi
             // KiTTY: the value is escaped like a name and ends in a backslash.
             unmunge(rest.strip_suffix('\\').unwrap_or(rest))
         } else {
-            unescape_ini(rest)
+            // PuTTY on Linux writes the value as it is: nothing is escaped.
+            rest.to_string()
         };
         raw.put(key, Value::Text(value));
     }
@@ -386,25 +393,6 @@ fn file_session(file_name: &str, text: &str, folders: &[String]) -> Option<Sessi
         return None;
     }
     Some(map_session(&raw, &name, folders))
-}
-
-/// A PuTTY value with `\\`, `\n` and `\r` undone.
-fn unescape_ini(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some(other) => out.push(other),
-            None => {}
-        }
-    }
-    out
 }
 
 fn push(
@@ -531,21 +519,20 @@ fn preferred(list: &str) -> Vec<String> {
     names
 }
 
-/// The old algorithms the lists name above their `WARN` marker.
+/// The old algorithms the lists name above their `WARN` marker. Only what
+/// PuTTY's own default lists keep below it counts (DES and Arcfour
+/// ciphers, the `dh-group1-sha1` key exchange): the default host key list
+/// offers DSA above `WARN`, so DSA's place says nothing about the user.
 fn old_preferred(raw: &Raw) -> Vec<String> {
-    const OLD: [&str; 6] = [
-        "des",
-        "blowfish",
-        "arcfour",
-        "dh-group1-sha1",
-        "dsa",
-        "ssh-dss",
+    const OLD: [(&str, &[&str]); 2] = [
+        ("Cipher", &["des", "arcfour"]),
+        ("KEX", &["dh-group1-sha1"]),
     ];
     let mut found = Vec::new();
-    for key in ["Cipher", "KEX", "HostKey"] {
+    for (key, old) in OLD {
         if let Some(list) = raw.text(key) {
             for name in preferred(list) {
-                if OLD.contains(&name.as_str()) && !found.contains(&name) {
+                if old.contains(&name.as_str()) && !found.contains(&name) {
                     found.push(name);
                 }
             }
@@ -600,6 +587,10 @@ fn map_session(raw: &Raw, name: &str, folders: &[String]) -> Session {
                 .filter(|user| !user.is_empty())
                 .or(embedded.filter(|user| !user.is_empty()));
             match user {
+                // `user:password@host` is not PuTTY's syntax: never keep what may be one.
+                Some(user) if user.contains(':') => left_out.push(
+                    "the username has a colon (it may hold a password) and is not used".into(),
+                ),
                 Some(user) if user.chars().count() > MAX_USER => left_out.push(format!(
                     "the username is longer than {MAX_USER} characters and is not used"
                 )),
@@ -635,7 +626,10 @@ fn map_session(raw: &Raw, name: &str, folders: &[String]) -> Session {
             match settings_from_text(&["serial", "port"], TextKind::Text, line) {
                 Ok(parsed) => settings.serial.port = parsed.serial.port,
                 Err(reason) => {
-                    left_out.push(format!("the serial line {line} is not used: {reason}"))
+                    session.unsupported = Some(cap_reason(&format!(
+                        "the serial line {line} is not usable: {reason}"
+                    )));
+                    return finish(session, settings, left_out);
                 }
             }
             for (key, path, what) in [
