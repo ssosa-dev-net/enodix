@@ -101,11 +101,17 @@ ws, replace)`. Resolution as Nornir: host, then its groups depth first
   folder from its group's own level). `write_planned_in` /
   `Workspace::write_imported_in` write that `_folder.yaml` when
   `ensure_folders` creates the directory; an existing folder is never
-  touched, and its hosts keep their values. A host omits `port` and
+  touched, and its hosts keep their values; folders are matched ignoring
+  case (`Resolver.known`, folded path to spelling and owning group): a
+  folder of another spelling is used as spelled, and a second group folding
+  to a folder another group made gets no settings in it (its hosts keep
+  their values). A host omits `port` and
   `platform` when the nearest new folder that sets them gives the same
   resolved value; else it writes its own. Duplicates and existing hosts are
   checked per folder. `connection_options` stay in each level (secrets
-  removed): `port` of any plugin (the host's own `port` wins) and the
+  removed): level by level (nearest first) a level's own `port`, else the
+  `port` of a netmiko, paramiko, scrapli, napalm or ansible entry (not
+  netconf), and the
   protocol from `extras.device_type` ending `_telnet`, or
   `extras.transport` / `extras.optional_args.transport` (telnet, or ssh,
   ssh2, system, paramiko, asyncssh); the skipped note says only these are
@@ -114,8 +120,8 @@ ws, replace)`. Resolution as Nornir: host, then its groups depth first
   builds the same hosts, groups (with `groups` = parent groups from
   `children`) and defaults (`all` vars); `ansible_host` hostname (the name
   when absent), `ansible_port` port, `ansible_network_os` platform,
-  `ansible_user` username (skipped), `ansible_connection` a transport,
-  the rest `data`; `[a:b]` ranges expand (4096 at most); INI lines carry
+  `ansible_user` username (skipped), `ansible_connection` a transport (the last word of an FQCN),
+  the rest `data`; `[a:b]` ranges expand (numbers, or two letters of one case; 4096 at most; `NornirError::TooManyHosts` over 200,000 hosts); text that is not YAML is read as INI only when it has a `[section]` line or no `key:` line, else its YAML error is returned; values tagged `!vault` (or starting `$ANSIBLE_VAULT;`) are secrets, removed and reported (`is_vault`); INI lines carry
   their line number. Shell: `nornir_import_preview` also takes `options`
   `{ ansible, groupFolders }` (`first`, `last`, none). Interface: `NornirImport.svelte`
   (`select[name=nornir-source]`, `input[name=nornir-group-folders]`,

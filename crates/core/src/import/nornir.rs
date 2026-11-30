@@ -79,6 +79,8 @@ pub enum NornirError {
     Yaml { file: NornirFile, reason: String },
     #[error("the {file} file is not {}", file.expected())]
     NotAMapping { file: NornirFile },
+    #[error("the {file} file has more than {max} hosts: import a smaller inventory")]
+    TooManyHosts { file: NornirFile, max: usize },
 }
 
 /// An import that cannot run.
@@ -360,6 +362,9 @@ struct Resolver<'a> {
     /// Undefined groups already reported.
     undefined: HashSet<String>,
     group_folders: Option<GroupFolder>,
+    /// The folders known by lower-case path: their spelling, and the group
+    /// that makes them (none: they exist already).
+    known: HashMap<String, (String, Option<String>)>,
     /// The folders of groups that would be created, and their settings.
     new_folders: Vec<String>,
     folder_settings: Vec<(String, Settings)>,
@@ -400,19 +405,32 @@ impl<'a> Resolver<'a> {
             skipped,
             undefined: HashSet::new(),
             group_folders,
+            known: HashMap::new(),
             new_folders: Vec::new(),
             folder_settings: Vec::new(),
         }
     }
 
     fn preview(mut self, workspace: &Workspace, target: &str) -> NornirPreview {
+        if self.group_folders.is_some() {
+            fn collect(
+                folder: &crate::workspace::Folder,
+                out: &mut HashMap<String, (String, Option<String>)>,
+            ) {
+                for sub in &folder.folders {
+                    out.insert(names::folded(&sub.path), (sub.path.clone(), None));
+                    collect(sub, out);
+                }
+            }
+            collect(workspace.tree(), &mut self.known);
+        }
         // The hosts of each folder that exist already.
         let mut existing_in: HashMap<String, HashMap<String, HostId>> = HashMap::new();
         // Hosts planned by folder and lower-case name → their name and line.
         let mut planned: HashMap<(String, String), (&str, Option<usize>)> = HashMap::new();
         let mut hosts = Vec::new();
         for entry in &self.inventory.hosts {
-            let result = self.host(entry, target, workspace);
+            let result = self.host(entry, target);
             let preview = |outcome, host| NornirPreviewHost {
                 line: entry.line,
                 name: entry.name.clone(),
@@ -460,12 +478,7 @@ impl<'a> Resolver<'a> {
     }
 
     /// The values the host `entry` gets, or why it cannot be imported.
-    fn host(
-        &mut self,
-        entry: &Entry,
-        target: &str,
-        workspace: &Workspace,
-    ) -> Result<ImportedHost, String> {
+    fn host(&mut self, entry: &Entry, target: &str) -> Result<ImportedHost, String> {
         let place = Place {
             label: format!("host {}", entry.name),
             line: entry.line,
@@ -479,7 +492,7 @@ impl<'a> Resolver<'a> {
         let name = check_import_name(&entry.name)?.to_string();
 
         let groups = self.extended_groups(&own)?;
-        let plan = self.folder_for(&own, target, workspace)?;
+        let plan = self.folder_for(&own, target)?;
         let mut chain: Vec<&Level> = vec![&own];
         chain.extend(
             groups
@@ -499,8 +512,21 @@ impl<'a> Resolver<'a> {
                 .filter(|text| !text.is_empty())
                 .ok_or_else(|| format!("hostname {} is not an address", yaml_text(value)))?,
         };
-        let (option_port, protocol) = transport_options(&chain);
-        let mut port = inherited(PORT).map(port).transpose()?.or(option_port);
+        let protocol = transport_protocol(&chain);
+        // Level by level: a level's own `port`, else the port of one of its
+        // SSH connection plugins; the nearest level wins.
+        let mut found: Option<u16> = None;
+        for level in &chain {
+            if let Some(value) = level.get(PORT) {
+                found = Some(port(value)?);
+                break;
+            }
+            if let Some(plugin) = plugin_port(level) {
+                found = Some(plugin);
+                break;
+            }
+        }
+        let mut port = found;
         // As New host checks it (#131); a port after the hostname is taken
         // as the port setting, which a Nornir inventory has.
         let address = match bad_address(&address) {
@@ -585,12 +611,7 @@ impl<'a> Resolver<'a> {
     /// group the host picks, below the folders of that group's parents (the
     /// first parent of each); the new ones get their group's own port and
     /// platform.
-    fn folder_for(
-        &mut self,
-        own: &Level,
-        target: &str,
-        workspace: &Workspace,
-    ) -> Result<FolderPlan, String> {
+    fn folder_for(&mut self, own: &Level, target: &str) -> Result<FolderPlan, String> {
         let mut plan = FolderPlan {
             folder: target.to_string(),
             port: None,
@@ -627,12 +648,30 @@ impl<'a> Resolver<'a> {
         for group in &chain {
             check_import_name(group)
                 .map_err(|error| format!("group {group} cannot be a folder: {error}"))?;
-            plan.folder = join(&plan.folder, group);
-            if workspace.folder(&plan.folder).is_some() {
+            // Folders are found ignoring case, as the file system does: one
+            // that exists, or that another group of another spelling makes,
+            // is used under its own spelling and keeps its settings.
+            let wanted = join(&plan.folder, group);
+            let key = names::folded(&wanted);
+            let ours = match self.known.get(&key) {
+                Some((actual, None)) => {
+                    plan.folder = actual.clone();
+                    false
+                }
+                Some((actual, Some(owner))) => {
+                    plan.folder = actual.clone();
+                    owner == group
+                }
+                None => {
+                    self.known
+                        .insert(key, (wanted.clone(), Some(group.clone())));
+                    self.new_folders.push(wanted.clone());
+                    plan.folder = wanted;
+                    true
+                }
+            };
+            if !ours {
                 continue;
-            }
-            if !self.new_folders.contains(&plan.folder) {
-                self.new_folders.push(plan.folder.clone());
             }
             let level = self.groups.get(group.as_str()).and_then(Option::as_ref);
             let group_port = level
@@ -709,30 +748,44 @@ struct FolderPlan {
 /// The deepest chain of parent groups made into folders.
 const MAX_FOLDER_DEPTH: usize = 32;
 
-/// The port and the protocol the connection options of a host give (the
-/// first of each along its levels): `port` of any plugin, and a Telnet or
-/// SSH transport (`extras.device_type` ending in `_telnet`, or
-/// `extras.transport`, as Netmiko, Scrapli and NAPALM name it).
-fn transport_options(chain: &[&Level]) -> (Option<u16>, Option<Protocol>) {
-    let mut found_port = None;
-    let mut protocol = None;
+/// The connection plugins whose `port` is the SSH or Telnet port (the NETCONF
+/// ones, with their own port, are not).
+const PORT_PLUGINS: [&str; 5] = ["netmiko", "paramiko", "scrapli", "napalm", "ansible"];
+
+/// The port of the first of a level's connection plugins that has one.
+fn plugin_port(level: &Level) -> Option<u16> {
+    let Some(Value::Mapping(plugins)) = level.get(CONNECTION_OPTIONS) else {
+        return None;
+    };
+    plugins.iter().find_map(|(name, options)| {
+        let name = scalar_text(name)?.to_lowercase();
+        if !PORT_PLUGINS.contains(&name.as_str()) {
+            return None;
+        }
+        options
+            .as_mapping()?
+            .get("port")
+            .and_then(|value| port(value).ok())
+    })
+}
+
+/// The protocol the connection options of a host name (the first along its
+/// levels): a Telnet or SSH transport (`extras.device_type` ending in
+/// `_telnet`, or `extras.transport`, as Netmiko, Scrapli and NAPALM name it).
+fn transport_protocol(chain: &[&Level]) -> Option<Protocol> {
     for level in chain {
         let Some(Value::Mapping(plugins)) = level.get(CONNECTION_OPTIONS) else {
             continue;
         };
-        for (_, options) in plugins {
-            let Value::Mapping(options) = options else {
-                continue;
-            };
-            if found_port.is_none() {
-                found_port = options.get("port").and_then(|value| port(value).ok());
-            }
-            if protocol.is_none() {
-                protocol = protocol_of(options);
-            }
+        if let Some(protocol) = plugins
+            .iter()
+            .filter_map(|(_, options)| options.as_mapping())
+            .find_map(protocol_of)
+        {
+            return Some(protocol);
         }
     }
-    (found_port, protocol)
+    None
 }
 
 /// The protocol one plugin's options name, if they do.
@@ -793,7 +846,7 @@ fn level(
     let mut kept = Mapping::new();
     for (key, mut value) in mapping {
         let name = scalar_text(&key).unwrap_or_default();
-        if is_secret_name(&name) {
+        if is_secret_name(&name) || is_vault(&value) {
             if !value.is_null() {
                 skipped.push(place.entry(Some(&name), PASSWORDS_SKIPPED));
             }
@@ -832,7 +885,7 @@ fn remove_secrets(value: &mut Value, path: &str, removed: &mut Vec<String>) {
             for (key, mut value) in std::mem::take(mapping) {
                 let name = scalar_text(&key).unwrap_or_default();
                 let here = format!("{path}.{name}");
-                if is_secret_name(&name) {
+                if is_secret_name(&name) || is_vault(&value) {
                     if !value.is_null() {
                         removed.push(here);
                     }
@@ -844,12 +897,30 @@ fn remove_secrets(value: &mut Value, path: &str, removed: &mut Vec<String>) {
             *mapping = kept;
         }
         Value::Sequence(items) => {
-            for (index, item) in items.iter_mut().enumerate() {
-                remove_secrets(item, &format!("{path}.{index}"), removed);
+            let mut kept = Vec::new();
+            for (index, mut item) in std::mem::take(items).into_iter().enumerate() {
+                let here = format!("{path}.{index}");
+                if is_vault(&item) {
+                    removed.push(here);
+                    continue;
+                }
+                remove_secrets(&mut item, &here, removed);
+                kept.push(item);
             }
+            *items = kept;
         }
         Value::Tagged(tagged) => remove_secrets(&mut tagged.value, path, removed),
         _ => {}
+    }
+}
+
+/// Whether a value is encrypted material of Ansible Vault (tagged `!vault`,
+/// or the text of one): a secret, never kept.
+fn is_vault(value: &Value) -> bool {
+    match value {
+        Value::Tagged(tagged) => tagged.tag == "!vault",
+        Value::String(text) => text.trim_start().starts_with("$ANSIBLE_VAULT;"),
+        _ => false,
     }
 }
 

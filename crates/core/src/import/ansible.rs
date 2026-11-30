@@ -16,8 +16,8 @@
 //! reproduced: a host's variables win, then its groups' in the order the
 //! host lists them, then the defaults, as in Nornir. A numeric or
 //! single-letter range in a host name (`web[01:03].example.com`) is
-//! expanded; Vault-encrypted values are never decrypted (they are secrets
-//! by name or are kept as the text `!vault`, which is data).
+//! expanded; Vault-encrypted values (`!vault`) are never decrypted and never
+//! kept: they are removed and reported like any secret.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -28,6 +28,8 @@ use super::nornir::{mapping, scalar_text, Entry, NornirError, NornirFile, Nornir
 
 /// The most hosts one range makes, and the deepest `children` followed.
 const MAX_RANGE: usize = 4096;
+/// The most hosts an inventory may make (the session imports' limit).
+const MAX_HOSTS: usize = 200_000;
 const MAX_DEPTH: usize = 64;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -52,10 +54,16 @@ impl NornirInventory {
     /// Reads the text of an Ansible inventory, YAML or INI.
     pub fn parse_ansible(text: &str) -> Result<Self, NornirError> {
         let text = text.trim_start_matches('\u{FEFF}');
-        let is_yaml = matches!(
+        let parsed = matches!(
             serde_norway::from_str::<Value>(text),
             Ok(Value::Mapping(_)) | Ok(Value::Null)
         ) && !text.trim_start().starts_with('[');
+        // Text that is not YAML is read as INI only when it looks like INI;
+        // else the YAML error is the answer.
+        if !parsed && !looks_like_ini(text) {
+            mapping(text, NornirFile::Ansible)?;
+        }
+        let is_yaml = parsed;
         let mut builder = Builder::default();
         if is_yaml {
             for (key, body) in mapping(text, NornirFile::Ansible)? {
@@ -66,8 +74,32 @@ impl NornirInventory {
         } else {
             builder.ini(text);
         }
+        if builder.too_many {
+            return Err(NornirError::TooManyHosts {
+                file: NornirFile::Ansible,
+                max: MAX_HOSTS,
+            });
+        }
         Ok(builder.finish())
     }
+}
+
+/// Whether text that is not YAML is an INI inventory: it has a `[section]`
+/// line, or no line of it is a YAML `key: value`.
+fn looks_like_ini(text: &str) -> bool {
+    let lines = || {
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    };
+    let yaml_key = |line: &str| {
+        line.find(':').is_some_and(|at| {
+            at > 0
+                && !line[..at].contains('=')
+                && (line[at + 1..].is_empty() || line[at + 1..].starts_with(' '))
+        })
+    };
+    lines().any(|line| line.starts_with('[') && line.ends_with(']')) || !lines().any(yaml_key)
 }
 
 /// A host being collected.
@@ -92,12 +124,18 @@ struct Builder {
     groups: Vec<GroupEntry>,
     group_index: HashMap<String, usize>,
     defaults: Mapping,
+    /// More hosts than [`MAX_HOSTS`] were named; the rest are not kept.
+    too_many: bool,
 }
 
 impl Builder {
-    fn host(&mut self, name: &str, line: Option<usize>) -> usize {
+    fn host(&mut self, name: &str, line: Option<usize>) -> Option<usize> {
         if let Some(&at) = self.host_index.get(name) {
-            return at;
+            return Some(at);
+        }
+        if self.hosts.len() >= MAX_HOSTS {
+            self.too_many = true;
+            return None;
         }
         self.hosts.push(HostEntry {
             name: name.to_string(),
@@ -107,7 +145,7 @@ impl Builder {
         });
         self.host_index
             .insert(name.to_string(), self.hosts.len() - 1);
-        self.hosts.len() - 1
+        Some(self.hosts.len() - 1)
     }
 
     fn group(&mut self, name: &str) -> usize {
@@ -128,7 +166,9 @@ impl Builder {
     /// variables it is given there; the first value of a variable stays.
     fn place(&mut self, host: &str, line: Option<usize>, group: &str, vars: &Mapping) {
         for name in expand(host) {
-            let at = self.host(&name, line);
+            let Some(at) = self.host(&name, line) else {
+                return;
+            };
             for (key, value) in vars {
                 if !self.hosts[at].vars.contains_key(key) {
                     self.hosts[at].vars.insert(key.clone(), value.clone());
@@ -324,7 +364,7 @@ fn convert(vars: &Mapping) -> Mapping {
     for (key, value) in vars {
         let name = scalar_text(key).unwrap_or_default();
         match name.as_str() {
-            "ansible_host" => {
+            "ansible_host" | "ansible_ssh_host" => {
                 out.insert("hostname".into(), value.clone());
             }
             "ansible_port" | "ansible_ssh_port" => {
@@ -337,7 +377,9 @@ fn convert(vars: &Mapping) -> Mapping {
                 out.insert("username".into(), value.clone());
             }
             "ansible_connection" => {
+                // `ansible.netcommon.network_cli` is `network_cli`.
                 let word = scalar_text(value).unwrap_or_default().to_lowercase();
+                let word = word.rsplit('.').next().unwrap_or_default().to_string();
                 match word.as_str() {
                     "ssh" | "paramiko_ssh" | "network_cli" | "netconf" | "libssh" => {
                         transport = Some("ssh")
@@ -444,7 +486,13 @@ fn expand(pattern: &str) -> Vec<String> {
     } else {
         let (mut f, mut t) = (from.chars(), to.chars());
         match (f.next(), f.next(), t.next(), t.next()) {
-            (Some(a), None, Some(b), None) if a.is_ascii_alphabetic() && a <= b => {
+            // Two letters of the same case, as Ansible requires.
+            (Some(a), None, Some(b), None)
+                if a.is_ascii_alphabetic()
+                    && b.is_ascii_alphabetic()
+                    && a.is_ascii_lowercase() == b.is_ascii_lowercase()
+                    && a <= b =>
+            {
                 (a..=b).map(|c| format!("{head}{c}{tail}")).collect()
             }
             _ => return vec![pattern.to_string()],

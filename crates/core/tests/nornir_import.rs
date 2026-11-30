@@ -1126,3 +1126,208 @@ all:
     // A host without ansible_host is its own address.
     assert_eq!(preview.hosts[1].host.as_ref().unwrap().address, "r2");
 }
+
+#[test]
+fn a_group_folder_is_found_ignoring_case() {
+    let (_temp, root, mut ws) = workspace();
+    // The workspace has Core; the group is `core`.
+    let groups = "core:\n  port: 2203\n  platform: junos\n";
+    let hosts = "r1:\n  hostname: 10.0.0.1\n  groups: [core]\n";
+    let before = files(&root);
+    let import = with_folders(hosts, groups, "", Some(GroupFolder::First));
+    let preview = import.preview(&ws).unwrap();
+    assert!(preview.new_folders.is_empty(), "{:?}", preview.new_folders);
+    import.run(&mut ws, &[]).unwrap();
+    let added: Vec<String> = files(&root)
+        .into_iter()
+        .filter(|file| !before.contains(file))
+        .collect();
+    // The host goes to the folder as it is spelled, which keeps its settings,
+    // and says the port and platform itself.
+    assert_eq!(added, ["Core/r1.yaml"]);
+    let r1 = read(&root, "Core/r1.yaml");
+    assert!(
+        r1.contains("port: 2203") && r1.contains("platform: junos"),
+        "{r1}"
+    );
+}
+
+#[test]
+fn two_groups_that_differ_only_in_case_share_one_folder() {
+    let (_temp, root, mut ws) = workspace();
+    let groups = "Lab:\n  port: 2201\nlab:\n  port: 2202\n";
+    let hosts = "\
+r1:
+  hostname: 10.0.0.1
+  groups: [Lab]
+r2:
+  hostname: 10.0.0.2
+  groups: [lab]
+";
+    let import = with_folders(hosts, groups, "Empty", Some(GroupFolder::First));
+    let preview = import.preview(&ws).unwrap();
+    assert_eq!(preview.new_folders, ["Empty/Lab"]);
+    import.run(&mut ws, &[]).unwrap();
+    assert!(read(&root, "Empty/Lab/_folder.yaml").contains("port: 2201"));
+    assert!(!read(&root, "Empty/Lab/r1.yaml").contains("port:"));
+    // The second group's port is not in the folder, so its host says it.
+    assert!(read(&root, "Empty/Lab/r2.yaml").contains("port: 2202"));
+}
+
+#[test]
+fn only_ssh_plugins_give_a_port_and_the_hosts_own_wins() {
+    let (_temp, root, mut ws) = workspace();
+    let hosts = "\
+both:
+  hostname: 10.0.0.1
+  connection_options:
+    netconf: { port: 830 }
+    netmiko: { port: 22 }
+netconf-only:
+  hostname: 10.0.0.2
+  connection_options:
+    netconf: { port: 830 }
+in-group:
+  hostname: 10.0.0.3
+  groups: [g]
+  connection_options:
+    netmiko: { port: 2222 }
+";
+    let groups = "g:\n  port: 22\n";
+    import(hosts, Some(groups), None, "Empty")
+        .run(&mut ws, &[])
+        .unwrap();
+    assert_eq!(
+        read(&root, "Empty/both.yaml"),
+        "address: 10.0.0.1\nport: 22\n"
+    );
+    assert_eq!(
+        read(&root, "Empty/netconf-only.yaml"),
+        "address: 10.0.0.2\n"
+    );
+    // The host's own plugin port is more specific than its group's port.
+    assert!(read(&root, "Empty/in-group.yaml").contains("port: 2222"));
+}
+
+#[test]
+fn ansible_yaml_that_does_not_parse_is_an_error_not_an_ini_file() {
+    for text in [
+        "all:\n  hosts:\n    r1: [unclosed\n",
+        "all:\n\thosts:\n",
+        "all:\n  children: {a: 1\n",
+    ] {
+        let error = NornirInventory::parse_ansible(text).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                NornirError::Yaml {
+                    file: NornirFile::Ansible,
+                    ..
+                }
+            ),
+            "{text:?}: {error}"
+        );
+    }
+    // An INI file with no section is still INI.
+    let inventory = NornirInventory::parse_ansible("r1 ansible_host=10.0.0.1\n").unwrap();
+    let (_temp, _root, ws) = workspace();
+    let preview = NornirImport {
+        inventory,
+        target: "Empty".into(),
+        group_folders: None,
+    }
+    .preview(&ws)
+    .unwrap();
+    assert_eq!(preview.hosts[0].name, "r1");
+}
+
+#[test]
+fn vault_ciphertext_is_dropped_and_reported_like_a_secret() {
+    let (_temp, root, mut ws) = workspace();
+    let text = "\
+all:
+  children:
+    lab:
+      hosts:
+        r1:
+          ansible_host: 10.0.0.1
+          location: !vault |
+            $ANSIBLE_VAULT;1.1;AES256
+            6162636465666768696a6b6c6d6e6f70
+          notes:
+            - fine
+            - !vault |
+              $ANSIBLE_VAULT;1.1;AES256
+              7172737475767778797a
+          plain: $ANSIBLE_VAULT;1.1;AES256;abcdef
+";
+    let import = NornirImport {
+        inventory: NornirInventory::parse_ansible(text).unwrap(),
+        target: "Empty".into(),
+        group_folders: None,
+    };
+    let preview = import.preview(&ws).unwrap();
+    let r1 = preview.hosts[0].host.as_ref().unwrap();
+    assert!(r1
+        .custom
+        .iter()
+        .all(|field| field.key != "location" && field.key != "plain"));
+    assert!(r1
+        .custom
+        .iter()
+        .any(|field| field.key == "notes" && field.value == "fine"));
+    let skipped = names(&preview.skipped).join(" | ");
+    assert!(
+        skipped.contains("location") && skipped.contains("plain"),
+        "{skipped}"
+    );
+    import.run(&mut ws, &[]).unwrap();
+    for file in files(&root) {
+        if file.ends_with(".yaml") {
+            let written = read(&root, &file);
+            assert!(!written.contains("ANSIBLE_VAULT"), "{file}");
+            assert!(!written.contains("6162636465"), "{file}");
+        }
+    }
+}
+
+#[test]
+fn an_ansible_inventory_has_a_limit_on_its_hosts() {
+    let mut text = String::from("[all]\n");
+    for line in 0..60 {
+        text.push_str(&format!("h{line}x[0:4095]\n"));
+    }
+    let started = std::time::Instant::now();
+    let error = NornirInventory::parse_ansible(&text).unwrap_err();
+    assert!(matches!(error, NornirError::TooManyHosts { .. }), "{error}");
+    assert!(error.to_string().contains("more than 200000 hosts"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+}
+
+#[test]
+fn a_letter_range_needs_two_letters_of_one_case_and_fqcn_transports_are_read() {
+    let inventory = NornirInventory::parse_ansible(
+        "wide[a:\u{2fff}]\nok[a:c]\nmixed[a:C]\n\
+         r1 ansible_ssh_host=10.0.0.1 ansible_connection=ansible.netcommon.network_cli\n",
+    )
+    .unwrap();
+    let (_temp, _root, ws) = workspace();
+    let preview = NornirImport {
+        inventory,
+        target: "Empty".into(),
+        group_folders: None,
+    }
+    .preview(&ws)
+    .unwrap();
+    let names: Vec<&str> = preview.hosts.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["wide[a:\u{2fff}]", "oka", "okb", "okc", "mixed[a:C]", "r1"]
+    );
+    let r1 = preview.hosts[5].host.as_ref().unwrap();
+    assert_eq!(r1.address, "10.0.0.1");
+    assert_eq!(
+        r1.settings.protocol.map(|protocol| protocol.as_str()),
+        Some("ssh")
+    );
+}
