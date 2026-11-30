@@ -617,6 +617,25 @@ async fn a_megabyte_printed_before_the_shell_is_confirmed_arrives_whole_before_t
     assert!(output == [motd.as_slice(), PROMPT].concat());
 }
 
+/// What a server prints before it confirms the shell is kept until it does
+/// (#98): past `session::MAX_OUTPUT_BEFORE_SHELL` the session is refused rather
+/// than kept growing until the shell stage times out.
+#[tokio::test]
+async fn a_server_that_prints_without_end_before_confirming_the_shell_is_refused() {
+    let server = TestSshServer::start().await;
+    server.quirks().print_before_shell_without_end();
+    let manager = support::manager();
+
+    let error = failure_within(&manager, server.target(), WAIT).await;
+
+    assert_eq!(
+        error,
+        OpenError::Protocol(
+            "the device printed more than 8 MiB before confirming the shell".into()
+        )
+    );
+}
+
 #[tokio::test]
 async fn output_that_is_not_utf8_and_characters_split_across_reads_arrive_byte_for_byte() {
     let server = TestSshServer::start().await;

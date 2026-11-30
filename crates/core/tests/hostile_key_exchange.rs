@@ -304,7 +304,8 @@ fn refused(outcome: &Outcome) {
         Session::Closed(CloseReason::Failed(error @ OpenError::HostKeySignature)) => {
             let said = error.to_string();
             assert!(said.contains("host key"), "{said}");
-            assert!(said.contains("did not match"), "{said}");
+            assert!(said.contains("not valid"), "{said}");
+            assert!(said.contains("not of the algorithm agreed"), "{said}");
             assert!(said.contains("someone in the middle"), "{said}");
             assert!(!said.contains("Wrong server signature"), "{said}");
             let advice = error.advice().expect("advice for a host-key signature");

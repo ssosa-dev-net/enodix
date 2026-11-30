@@ -445,6 +445,7 @@ pub struct ServerQuirks {
     shell_banner: Mutex<Option<Vec<u8>>>,
     input_delay: Mutex<Option<Duration>>,
     refuse_forwarding: AtomicBool,
+    print_before_shell_without_end: AtomicBool,
     /// Login attempts by the password method, and keyboard-interactive
     /// logins started, over all connections.
     password_attempts: AtomicUsize,
@@ -534,6 +535,14 @@ impl ServerQuirks {
     /// (as some devices print their banner).
     pub fn output_before_shell(&self, output: &[u8]) {
         *self.shell_banner.lock().unwrap() = Some(output.to_vec());
+    }
+
+    /// From now on, a shell prints without end and is never confirmed:
+    /// each piece waits for room in the client's window, as a device
+    /// flooding its channel before the confirmation would.
+    pub fn print_before_shell_without_end(&self) {
+        self.print_before_shell_without_end
+            .store(true, Ordering::SeqCst);
     }
 
     /// From now on, the server takes `delay` over every piece of input it
@@ -2531,6 +2540,18 @@ impl Handler for ScriptedShell {
         self.quirks.at(Stage::ShellRequest).await?;
         self.unclaimed.remove(&channel);
         self.shells.fetch_add(1, Ordering::SeqCst);
+        if self
+            .quirks
+            .print_before_shell_without_end
+            .load(Ordering::SeqCst)
+        {
+            let handle = session.handle();
+            tokio::spawn(async move {
+                let chunk = b"no shell yet, but more output\r\n".repeat(1000);
+                while handle.data(channel, chunk.clone()).await.is_ok() {}
+            });
+            return Ok(());
+        }
         let early = self.quirks.shell_banner.lock().unwrap().clone();
         if let Some(early) = early {
             session.data(channel, early)?;
