@@ -361,7 +361,19 @@ fn a_session_with_putty_defaults_leaves_legacy_crypto_alone() {
         "ecdh,dh-gex-sha1,dh-group14-sha1,rsa,WARN,dh-group1-sha1",
         "ed25519,ecdsa,rsa,dsa,WARN",
     );
-    for text in [current, older] {
+    // PuTTY 0.58 to 0.67 saved these two KEX defaults with dh-group1-sha1
+    // above WARN; PuTTY itself reads them as the current default.
+    let untouched = with_defaults(
+        "aes,blowfish,3des,WARN,arcfour,des",
+        "dh-gex-sha1,dh-group14-sha1,dh-group1-sha1,rsa,WARN",
+        "ed25519,ecdsa,rsa,dsa,WARN",
+    );
+    let chokes_on_gex = with_defaults(
+        "aes,blowfish,3des,WARN,arcfour,des",
+        "dh-group14-sha1,dh-group1-sha1,rsa,WARN,dh-gex-sha1",
+        "ed25519,ecdsa,rsa,dsa,WARN",
+    );
+    for text in [current, older, untouched, chokes_on_gex] {
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("router"), text).unwrap();
         let putty = Putty::read(dir.path()).unwrap();

@@ -306,7 +306,8 @@ cancel]`, rows `[data-preview-host][data-outcome]`, `[data-replace]`,
   3 left out), `SerialParity` (0 none to 4 space), `SerialFlowControl` (1
   software, 2 hardware, 3 DSR/DTR left out), and `Legacy crypto` only when
   `Cipher` has des or arcfour, or `KEX` dh-group1-sha1, above its
-  `WARN` marker (said); `HostKey` is not read for it (PuTTY's default puts
+  `WARN` marker (said); the two `KEX` strings PuTTY 0.58 to 0.67 saved as defaults (dh-group1-sha1 above `WARN`) are its
+  migrated default and say nothing; `HostKey` is not read for it (PuTTY's default puts
   dsa above `WARN`); a refused serial line makes the session `unsupported`;
   a username with a colon is not used. `PublicKeyFile` and a `ProxyMethod`
   are `left_out` notes. **Stored logins** (names containing password,

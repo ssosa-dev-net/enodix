@@ -528,9 +528,24 @@ fn old_preferred(raw: &Raw) -> Vec<String> {
         ("Cipher", &["des", "arcfour"]),
         ("KEX", &["dh-group1-sha1"]),
     ];
+    // PuTTY 0.58 to 0.67 saved these two key exchange lists as their
+    // defaults, with `dh-group1-sha1` above `WARN`; PuTTY itself reads them
+    // as the current default (`settings.c`, "Migration"), so they say nothing
+    // about the user.
+    const OLD_DEFAULT_KEX: [&str; 2] = [
+        "dh-gex-sha1,dh-group14-sha1,dh-group1-sha1,rsa,WARN",
+        "dh-group14-sha1,dh-group1-sha1,rsa,WARN,dh-gex-sha1",
+    ];
     let mut found = Vec::new();
     for (key, old) in OLD {
         if let Some(list) = raw.text(key) {
+            if key == "KEX"
+                && OLD_DEFAULT_KEX
+                    .iter()
+                    .any(|default| list.trim().eq_ignore_ascii_case(default))
+            {
+                continue;
+            }
             for name in preferred(list) {
                 if old.contains(&name.as_str()) && !found.contains(&name) {
                     found.push(name);
