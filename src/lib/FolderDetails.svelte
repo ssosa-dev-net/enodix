@@ -117,6 +117,13 @@
         onclick={() => openSessionImport("mobaxterm", folder.path)}
       />
       <IconButton
+        icon={FileInput}
+        label="Import PuTTY or KiTTY…"
+        data-folder-putty-import
+        title="Import sessions from PuTTY or KiTTY into this folder"
+        onclick={() => openSessionImport("putty", folder.path)}
+      />
+      <IconButton
         icon={Play}
         label="Run snippet…"
         data-folder-run-snippet

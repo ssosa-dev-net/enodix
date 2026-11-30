@@ -1,0 +1,5 @@
+HostName\192.0.2.70\
+PortNumber\23\
+Protocol\telnet\
+Password\MADE-UP-KITTY-PASSWORD\
+Autocommand\MADE-UP-AUTOCOMMAND\

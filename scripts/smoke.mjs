@@ -3818,6 +3818,8 @@ async function main() {
 
   await mobaXtermImport({ evaluate, fillForm, text, screenshot, step });
 
+  await puttyImport({ evaluate, fillForm, text, screenshot, step });
+
   await nornirImport({
     evaluate,
     fillForm,
@@ -6624,6 +6626,92 @@ async function webLinks({ evaluate, text, screenshot, step }) {
  * top of the workspace with one existing host confirmed, then imported again
  * without confirming anything.
  */
+/**
+ * PuTTY import (#139): a `.reg` export with a Telnet session, a serial
+ * session, a session with an old cipher above the warning line, a raw
+ * session that is not supported and a proxy password that is never read;
+ * the files written, a dword read as hexadecimal, and no secret in them or
+ * on screen.
+ */
+async function puttyImport({ evaluate, fillForm, text, screenshot, step }) {
+  const json = (value) => JSON.stringify(value);
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const clickOn = (selector) => mouseClick(evaluate, selector);
+  const dialog = ".slot.view [data-view=putty-import]";
+  const atStep = (name) => exists(`${dialog}[data-step=${name}]`);
+  const secret = "MADE-UP-PROXY-PASSWORD";
+  const key = (name) =>
+    `[HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\${name}]`;
+  const exportFile = join(userData, "putty.reg");
+  writeFileSync(
+    exportFile,
+    [
+      "Windows Registry Editor Version 5.00",
+      "",
+      key("Default%20Settings"),
+      '"HostName"=""',
+      "",
+      key("pty-router"),
+      '"HostName"="ptyops@192.0.2.90"',
+      '"PortNumber"=dword:000008ae',
+      '"Protocol"="ssh"',
+      '"Cipher"="des,aes,WARN"',
+      '"BackspaceIsDelete"=dword:00000000',
+      '"ProxyMethod"=dword:00000002',
+      '"ProxyHost"="proxy.example.net"',
+      '"ProxyPassword"="' + secret + '"',
+      "",
+      key("pty-console"),
+      '"Protocol"="serial"',
+      '"SerialLine"="COM7"',
+      '"SerialSpeed"=dword:00002580',
+      "",
+      key("pty-raw"),
+      '"HostName"="192.0.2.91"',
+      '"Protocol"="raw"',
+      "",
+    ].join("\r\n"),
+  );
+  await clickOn("[data-add-menu]");
+  await clickOn("[data-add-entries] [data-open-putty-import]");
+  await until("the PuTTY import tab", () => atStep("file"));
+  await evaluate(`(() => {
+    const target = document.querySelector("${dialog} select[name=session-target]");
+    target.value = "";
+    target.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await fillForm({ "session-file": exportFile }, `${dialog} form`);
+  await until("the PuTTY preview", () => atStep("preview"));
+  const rows = await evaluate(
+    `[...document.querySelectorAll("${dialog} [data-preview-host]")].map((row) => row.dataset.previewHost + ":" + row.dataset.outcome).join(" ")`,
+  );
+  const expected = "pty-router:create pty-console:create pty-raw:skip";
+  if (rows !== expected) fail(`the PuTTY preview rows ${json(rows)}`);
+  if ((await text(dialog)).includes(secret))
+    fail("the PuTTY preview shows the stored password");
+  await screenshot("putty-preview");
+  await clickOn(`${dialog} [data-session-import=import]`);
+  await until("the PuTTY report", () => atStep("report"));
+  const router = readFileSync(join(workspace, "pty-router.yaml"), "utf8");
+  const wanted = `address: 192.0.2.90\nprotocol: ssh\nport: 2222\ncredential_profile: ptyops\nlegacy_crypto: true\nbackspace: control-h\n`;
+  if (router !== wanted) fail(`pty-router.yaml holds ${json(router)}`);
+  if (existsSync(join(workspace, "pty-raw.yaml")))
+    fail("the raw session was imported");
+  if ((await text(dialog)).includes(secret))
+    fail("the PuTTY report shows the stored password");
+  rmSync(join(workspace, "pty-router.yaml"));
+  rmSync(join(workspace, "pty-console.yaml"));
+  await clickOn(`${dialog} [data-session-import=close]`);
+  await until(
+    "the PuTTY import tab closed",
+    async () => !(await exists(dialog)),
+  );
+  step(
+    "a PuTTY .reg export is previewed and imported with its port read as hexadecimal, an old cipher turning Legacy crypto on, a raw session listed, and its proxy password never read",
+  );
+}
+
 /**
  * MobaXterm import (#140): a `.mxtsessions` export with a folder, a gateway
  * that is another session, a session type that is not supported and a
@@ -13758,6 +13846,7 @@ async function paletteActions({
     ["ssh-config-import", "import ssh config"],
     ["securecrt-import", "import securecrt"],
     ["mobaxterm-import", "import mobaxterm"],
+    ["putty-import", "import putty"],
   ]) {
     const tab = `[data-tab-view=${JSON.stringify(view)}]`;
     const before = await exists(tab);
@@ -15824,7 +15913,7 @@ async function editInventory({
   );
   if (
     JSON.stringify(additions) !==
-    '["host","folder","csv","nornir","ssh-config","securecrt","mobaxterm"]'
+    '["host","folder","csv","nornir","ssh-config","securecrt","mobaxterm","putty"]'
   ) {
     fail(`the add control offers ${JSON.stringify(additions)}`);
   }

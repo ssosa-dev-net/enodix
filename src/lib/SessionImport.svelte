@@ -1,6 +1,6 @@
 <script lang="ts">
-  // The import of another terminal's sessions (SecureCRT #138; MobaXterm and
-  // PuTTY will use the same tab), in its tab (one per tool): file, preview,
+  // The import of another terminal's sessions (SecureCRT #138, MobaXterm #140, PuTTY
+  // #139), in its tab (one per tool): file, preview,
   // report. The tree stays in view beside it and updates when the import
   // writes.
   import { untrack } from "svelte";
@@ -19,7 +19,7 @@
 
   interface Props {
     /** The tool whose sessions are imported. */
-    tool: "securecrt" | "mobaxterm";
+    tool: "securecrt" | "mobaxterm" | "putty";
     /** The folder the hosts go to: the last one the import was opened on
      * (it becomes the target again while no preview is shown). */
     folder: string;
@@ -30,6 +30,12 @@
   let { tool, folder, onclose }: Props = $props();
 
   const TOOLS = {
+    putty: {
+      name: "PuTTY or KiTTY",
+      folder: true,
+      what: ".reg export or sessions folder",
+      help: "Choose a .reg export of PuTTY's Sessions registry key, PuTTY's ~/.putty/sessions folder or KiTTY's Sessions folder; on Windows, Registry reads PuTTY's own sessions. Each SSH, Telnet or Serial session gives its host, port, username, terminal type, Backspace key and serial line; Legacy crypto is turned on only when an algorithm list asks for an old one before PuTTY's warning line. Key files and proxies are listed, and stored passwords are never read: the username proposes a credential profile. Raw and Rlogin sessions are listed as not supported.",
+    },
     mobaxterm: {
       name: "MobaXterm",
       folder: false,
@@ -206,6 +212,18 @@
           <button type="button" onclick={() => browse(false)}>File…</button>
           {#if info.folder}
             <button type="button" onclick={() => browse(true)}>Folder…</button>
+          {/if}
+          {#if tool === "putty"}
+            <button
+              type="button"
+              data-session-import="registry"
+              disabled={busy}
+              title="Read PuTTY's sessions from the registry (Windows)"
+              onclick={() => {
+                path = "";
+                void showPreview();
+              }}>Registry</button
+            >
           {/if}
         </div>
         <label class="target">

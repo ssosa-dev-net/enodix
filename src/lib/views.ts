@@ -61,6 +61,8 @@ export const VIEWS: Record<ViewName, ViewInfo> = {
   "securecrt-import": { title: () => "Import SecureCRT", icon: FileInput },
   /** The MobaXterm import: file, preview, report (#140; one tab). */
   "mobaxterm-import": { title: () => "Import MobaXterm", icon: FileInput },
+  /** The PuTTY and KiTTY import: source, preview, report (#139; one tab). */
+  "putty-import": { title: () => "Import PuTTY", icon: FileInput },
   /** The open workspace's platform definitions (#72; one tab). */
   platforms: { title: () => "Platforms", icon: Cpu },
   /** The highlight rules and the switch (#72; one tab). */

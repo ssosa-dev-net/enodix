@@ -406,6 +406,7 @@ pub(crate) fn overlay(into: &mut Settings, from: &Settings) {
     set(&mut into.logging, &from.logging);
     set(&mut into.environment, &from.environment);
     set(&mut into.terminal_type, &from.terminal_type);
+    set(&mut into.backspace, &from.backspace);
     set(&mut into.serial.port, &from.serial.port);
     set(&mut into.serial.baud_rate, &from.serial.baud_rate);
     set(&mut into.serial.data_bits, &from.serial.data_bits);

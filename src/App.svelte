@@ -1298,6 +1298,7 @@
             item.view === "ssh-config-import" ||
             item.view === "securecrt-import" ||
             item.view === "mobaxterm-import" ||
+            item.view === "putty-import" ||
             item.view === "enrich"
           )
             void edit({ kind: "closeTab", tab: item.tab }, undefined, false);
@@ -1482,6 +1483,14 @@
       detail: "Open in a tab",
       icon: VIEWS["mobaxterm-import"].icon,
       run: () => openSessionImport("mobaxterm", targetFolder()),
+    },
+    {
+      id: "putty-import",
+      label: "Import from PuTTY or KiTTY",
+      words: "hosts sessions putty kitty registry reg add",
+      detail: "Open in a tab",
+      icon: VIEWS["putty-import"].icon,
+      run: () => openSessionImport("putty", targetFolder()),
     },
     {
       id: "edit-host",
@@ -2564,6 +2573,12 @@
             {:else if item.view === "mobaxterm-import" && inventory.workspace}
               <SessionImport
                 tool="mobaxterm"
+                folder={inventory.sessionImport ?? ""}
+                onclose={() => closeViewTab(item.tab, true)}
+              />
+            {:else if item.view === "putty-import" && inventory.workspace}
+              <SessionImport
+                tool="putty"
                 folder={inventory.sessionImport ?? ""}
                 onclose={() => closeViewTab(item.tab, true)}
               />
