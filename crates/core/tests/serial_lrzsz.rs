@@ -1,10 +1,11 @@
 //! XMODEM and YMODEM against lrzsz (`sx`, `rx`, `sb`, `rb`), the
 //! implementation most devices' boot loaders were tested with, through the
-//! system's serial driver on a `socat` pseudo terminal pair (#47). Unix
-//! only, and opt in, as it needs both programs installed:
+//! system's serial driver (the app opens a pseudo terminal, a relay carries
+//! its bytes to lrzsz's standard input and output; see `Pair`, #47, #75).
+//! Unix only, and opt in, as it needs the programs installed:
 //!
 //! ```text
-//! sudo apt install lrzsz socat
+//! sudo apt install lrzsz
 //! cargo test -p enodix-core --test serial_lrzsz -- --ignored
 //! ```
 //!
@@ -17,8 +18,12 @@ mod support;
 
 use std::fs;
 use std::io::Write;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use enodix_core::session::{
@@ -27,44 +32,122 @@ use enodix_core::session::{
 };
 use support::{known_hosts, next_state, WAIT};
 
-/// A `socat` pseudo terminal pair: the app opens one end, lrzsz the other.
+/// The app's serial port and lrzsz's standard input and output, joined by a
+/// relay: the app opens a pseudo terminal (`/dev/pts/<n>`: it takes only a
+/// port's own name, #90), lrzsz gets one end of a socket pair.
+///
+/// lrzsz must not be given the other end of a pseudo terminal pair (what
+/// `socat` makes). Its receiver ends with `tcflush(TCIOFLUSH)` on its
+/// terminal: on a pseudo terminal that throws away the ACK of the last EOT
+/// when the reader has not taken it yet, which on a loaded machine happened
+/// in about 1 transfer in 25 under heavy load (the test then waited for an
+/// answer that was already gone, #75). A real serial line drains first (`TCSBRK`); a socket
+/// has nothing to flush, and `lrz` is built to run over one (`ssh host rz`).
 struct Pair {
-    socat: Child,
     line: PathBuf,
-    device: PathBuf,
+    /// lrzsz's end.
+    device: OwnedFd,
+    /// Keeps the app's end open until the app has opened it.
+    _line_end: OwnedFd,
+    stop: Arc<AtomicBool>,
+    relays: Vec<std::thread::JoinHandle<()>>,
+}
+
+/// A pseudo terminal in raw mode: the master, the slave and the slave's name.
+fn pty() -> (OwnedFd, OwnedFd, PathBuf) {
+    let (mut master, mut slave) = (0, 0);
+    let mut name = [0 as libc::c_char; 128];
+    // SAFETY: the buffers are valid for the call; the descriptors it returns
+    // are ours, and are owned from here on.
+    unsafe {
+        let mut attributes: libc::termios = std::mem::zeroed();
+        libc::cfmakeraw(&mut attributes);
+        let made = libc::openpty(
+            &mut master,
+            &mut slave,
+            name.as_mut_ptr(),
+            std::ptr::from_ref(&attributes).cast_mut(),
+            std::ptr::null_mut(),
+        );
+        assert_eq!(made, 0, "no pseudo terminal");
+        let name = std::ffi::CStr::from_ptr(name.as_ptr()).to_str().unwrap();
+        (
+            OwnedFd::from_raw_fd(master),
+            OwnedFd::from_raw_fd(slave),
+            PathBuf::from(name),
+        )
+    }
+}
+
+/// Carries bytes from `from` to `to` until `stop`.
+fn relay(from: OwnedFd, to: OwnedFd, stop: Arc<AtomicBool>) {
+    let mut buffer = [0u8; 4096];
+    while !stop.load(Ordering::Relaxed) {
+        let mut poll = libc::pollfd {
+            fd: from.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd.
+        if unsafe { libc::poll(&mut poll, 1, 50) } <= 0 {
+            continue;
+        }
+        // SAFETY: the buffer is valid for its length.
+        let count = unsafe { libc::read(from.as_raw_fd(), buffer.as_mut_ptr().cast(), 4096) };
+        if count <= 0 {
+            // Nothing open at the other end (yet, or any more).
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        let mut sent = 0;
+        while sent < count as usize {
+            // SAFETY: the buffer holds `count` bytes.
+            let written = unsafe {
+                libc::write(
+                    to.as_raw_fd(),
+                    buffer[sent..].as_ptr().cast(),
+                    count as usize - sent,
+                )
+            };
+            if written <= 0 {
+                break;
+            }
+            sent += written as usize;
+        }
+    }
 }
 
 impl Pair {
-    fn new(folder: &Path) -> Self {
-        let line = folder.join("line");
-        let device = folder.join("device");
-        let socat = Command::new("socat")
-            .arg(format!("pty,raw,echo=0,link={}", line.display()))
-            .arg(format!("pty,raw,echo=0,link={}", device.display()))
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("socat is not installed");
-        for _ in 0..100 {
-            if line.exists() && device.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        // The app takes only a port's own name (a `/dev/pts/<n>` here, #90),
-        // not a link to it in a temporary folder.
-        let line = fs::canonicalize(&line).expect("socat made no pty");
+    fn new() -> Self {
+        let (line_master, line_end, line) = pty();
+        let (relay_end, device) = UnixStream::pair().unwrap();
+        let (relay_end, device) = (OwnedFd::from(relay_end), OwnedFd::from(device));
+        let stop = Arc::new(AtomicBool::new(false));
+        let both = |from: &OwnedFd, to: &OwnedFd| {
+            let (from, to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+            let stop = stop.clone();
+            std::thread::spawn(move || relay(from, to, stop))
+        };
+        let relays = vec![
+            both(&line_master, &relay_end),
+            both(&relay_end, &line_master),
+        ];
         Self {
-            socat,
             line,
             device,
+            _line_end: line_end,
+            stop,
+            relays,
         }
     }
 }
 
 impl Drop for Pair {
     fn drop(&mut self) {
-        let _ = self.socat.kill();
-        let _ = self.socat.wait();
+        self.stop.store(true, Ordering::Relaxed);
+        for relay in self.relays.drain(..) {
+            let _ = relay.join();
+        }
     }
 }
 
@@ -102,7 +185,7 @@ async fn transfer_stopped(
     args: &[&str],
     stop: Stop,
 ) -> TransferState {
-    let pair = Pair::new(folder);
+    let pair = Pair::new();
     let manager = SessionManager::new(known_hosts());
     let target = SerialTarget {
         port: pair.line.display().to_string(),
@@ -114,11 +197,7 @@ async fn transfer_stopped(
     );
     assert_eq!(next_state(&mut events).await, SessionState::Connecting);
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
-    let device = fs::File::options()
-        .read(true)
-        .write(true)
-        .open(&pair.device)
-        .unwrap();
+    let device = fs::File::from(pair.device.try_clone().unwrap());
     let mut canceller = device.try_clone().unwrap();
     let mut lrzsz = Command::new(program)
         .args(args)
@@ -140,9 +219,14 @@ async fn transfer_stopped(
         .await
         .unwrap();
     let mut stopped = false;
+    let mut last = None;
     let state = tokio::time::timeout(WAIT * 6, async {
         loop {
-            match events.next().await {
+            let event = events.next().await;
+            if let Some(SessionEvent::Transfer(status)) = &event {
+                last = Some(status.clone());
+            }
+            match event {
                 Some(SessionEvent::Transfer(status)) if status.state.ended() => {
                     return status.state
                 }
@@ -168,7 +252,11 @@ async fn transfer_stopped(
         }
     })
     .await
-    .expect("the transfer did not end in time");
+    .unwrap_or_else(|_| {
+        panic!(
+            "the transfer did not end in time: {program} {args:?} as {protocol:?},              last seen {last:?}"
+        )
+    });
     if stop == Stop::Nobody {
         assert!(lrzsz.wait().unwrap().success(), "{program} failed");
     } else {
@@ -196,7 +284,7 @@ fn image() -> Vec<u8> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs lrzsz and socat"]
+#[ignore = "needs lrzsz"]
 async fn receives_what_lrzsz_sends() {
     let folder = tempfile::tempdir().unwrap();
     let folder = folder.path();
@@ -238,7 +326,7 @@ async fn receives_what_lrzsz_sends() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs lrzsz and socat"]
+#[ignore = "needs lrzsz"]
 async fn sends_what_lrzsz_receives() {
     let folder = tempfile::tempdir().unwrap();
     let folder = folder.path();
@@ -290,7 +378,7 @@ fn long_image() -> Vec<u8> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs lrzsz and socat"]
+#[ignore = "needs lrzsz"]
 async fn a_cancel_from_either_side_ends_a_receive_and_leaves_no_file() {
     for (stop, by_device) in [(Stop::Here, false), (Stop::There, true)] {
         let folder = tempfile::tempdir().unwrap();
@@ -312,7 +400,7 @@ async fn a_cancel_from_either_side_ends_a_receive_and_leaves_no_file() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs lrzsz and socat"]
+#[ignore = "needs lrzsz"]
 async fn a_cancel_from_either_side_ends_a_send() {
     for (stop, by_device) in [(Stop::Here, false), (Stop::There, true)] {
         let folder = tempfile::tempdir().unwrap();
@@ -344,7 +432,7 @@ fn bytes(length: usize) -> Vec<u8> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs lrzsz and socat"]
+#[ignore = "needs lrzsz"]
 async fn a_file_whose_last_block_is_padded_loses_nothing_and_gains_nothing() {
     // One byte, a block less one, a block and one, two blocks and one.
     for length in [1usize, 127, 129, 1025] {
@@ -413,7 +501,7 @@ fn exact_files() -> Vec<(&'static str, Vec<u8>)> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs lrzsz and socat"]
+#[ignore = "needs lrzsz"]
 async fn ymodem_keeps_exact_sizes_and_padding_bytes_both_ways() {
     for (name, data) in exact_files() {
         let folder = tempfile::tempdir().unwrap();
@@ -449,7 +537,7 @@ async fn ymodem_keeps_exact_sizes_and_padding_bytes_both_ways() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs lrzsz and socat"]
+#[ignore = "needs lrzsz"]
 async fn xmodem_moves_a_file_of_exactly_one_block_without_padding() {
     for (length, protocol, receive, send) in [
         (
@@ -509,7 +597,7 @@ async fn xmodem_moves_a_file_of_exactly_one_block_without_padding() {
 /// by YMODEM). Only the last block's: when such bytes reach back over a
 /// block boundary, the ones in the earlier block stay.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs lrzsz and socat"]
+#[ignore = "needs lrzsz"]
 async fn xmodem_cuts_the_end_of_file_bytes_of_the_last_block_only() {
     // 110 bytes ending in 10 of them: one block, all of them cut.
     // 130 bytes ending in 30: the second block is only those, and goes; the
