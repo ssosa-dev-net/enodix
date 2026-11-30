@@ -76,7 +76,7 @@ fn an_ssh_host_opens_asks_for_its_key_and_logs_in_with_its_profile() {
     assert_eq!(question["port"], server.port());
     app.call(
         "session_decide_host_key",
-        json!({ "id": session.id, "decision": "trustOnce" }),
+        json!({ "id": session.id, "question": question["id"], "decision": "trustOnce" }),
     );
     session.connected();
     session.output_showing(&String::from_utf8_lossy(PROMPT));
@@ -264,10 +264,10 @@ fn backspace_and_delete_send_what_the_host_wants_and_only_when_typed() {
         }),
     );
     let mut session = app.open_session(json!({ "kind": "host", "id": host("r1.yaml") }));
-    session.host_key_question();
+    let question = session.host_key_question();
     app.call(
         "session_decide_host_key",
-        json!({ "id": session.id, "decision": "trustOnce" }),
+        json!({ "id": session.id, "question": question["id"], "decision": "trustOnce" }),
     );
     session.connected();
     session.output_showing(&String::from_utf8_lossy(PROMPT));
@@ -317,10 +317,10 @@ fn a_reconnect_by_hand_or_after_a_drop_takes_the_keys_the_host_has_now() {
         }),
     );
     let mut session = app.open_session(json!({ "kind": "host", "id": host("r1.yaml") }));
-    session.host_key_question();
+    let question = session.host_key_question();
     app.call(
         "session_decide_host_key",
-        json!({ "id": session.id, "decision": "trustAndRemember" }),
+        json!({ "id": session.id, "question": question["id"], "decision": "trustAndRemember" }),
     );
     session.connected();
     session.output_showing(&String::from_utf8_lossy(PROMPT));

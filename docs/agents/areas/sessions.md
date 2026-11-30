@@ -251,11 +251,11 @@ KeysRefused|Failed)`; `CloseReason::offers_password_login()` is true for
   `SessionManager::new(known_hosts)` / `with_output_options(known_hosts,
 options)` take the store. In `ssh.rs` the russh `Client` handler checks
   the key; an untrusted one reaches the owner as
-  `SessionEvent::HostKey(HostKeyQuestion { host, port, key, stored,
+  `SessionEvent::HostKey(HostKeyQuestion { id, host, port, key, stored,
   certificate })`
   (`stored` empty = first use, else `changed()`), decided with
-  `SessionManager::decide_host_key(id, HostKeyDecision::TrustAndRemember |
-TrustOnce | Cancel)` (or closing). Cancel → `OpenError::HostKeyNotTrusted`
+  `SessionManager::decide_host_key_question(id, question.id,
+  HostKeyDecision::TrustAndRemember | TrustOnce | Cancel)` (or closing). Cancel → `OpenError::HostKeyNotTrusted`
   / `HostKeyChanged`; store failures → `OpenError::KnownHosts`. The
   connect timeout is paused while the user decides and restarts after.
   Host certificates (#26): `KnownHosts::certificate_authorities(host,
@@ -1389,3 +1389,34 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   `open_failure`'s hint matches English error text (portable-pty wraps its
   errors as `anyhow`, so `ErrorKind::NotFound` is not reliable), so on a
   non-English Windows the "is the shell installed" hint may not show.
+
+- Question ids (#98). Each login prompt and host-key question a session
+  asks carries a `QuestionId` (`LoginPrompt::id`, `HostKeyQuestion::id`,
+  serialized as a number), unique within the session across both kinds
+  (`QuestionIds`, shared by its `Prompter` and `HostKeyAsker`, from 1 in
+  asking order: the jump hosts' questions first). The answer names it:
+  `SessionManager::answer_prompt(id, prompt, answers)` and
+  `decide_host_key_question(id, question, decision)`; on a file
+  connection `Opening::answer_prompt` / `decide_host_key_question`, and
+  `FileBrowsers::answer_prompt` / `decide_host_key_question`. An answer
+  naming another question than the one waiting is dropped when it
+  arrives (`reply_to`), and the question stays asked: before, answers
+  were cleared only when the next question was asked, so on a chain of
+  jump hosts a second click that reached the core after the next hop had
+  asked answered that hop. The shell's `session_answer`,
+  `session_decide_host_key`, `files_answer` and `files_decide_host_key`
+  require `question`; the interface passes the id of the question it
+  shows (`TerminalSession`, `FilesTab`; the Files tab's own login form has
+  id 0, never sent). `answer` and `decide_host_key` without an id stay
+  for programs answering what they were just asked (jobs, the file
+  browser's tests, the core's tests): they answer whichever question
+  waits. In the file browser's transfer login, a stale answer neither
+  ends the asking nor counts as declining. Not covered: the agent
+  forwarding question, asked once before connecting, so no later
+  question can take its answer. Tests: `tests/jump_hosts.rs`
+  (`a_late_answer_to_one_hop_s_host_key_is_not_taken_for_the_next_hop_s`,
+  `an_answer_naming_another_question_does_not_answer_the_login_prompt`;
+  both fail with the id ignored), the ids in `host_keys.rs` and
+  `ssh_login.rs` (one per keyboard-interactive round), and
+  `TerminalSession.test.ts` ("the login's questions are answered by
+  their id").

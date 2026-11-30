@@ -11,7 +11,7 @@ use enodix_core::known_hosts::{
     HostKey, HostKeyStatus, KnownHosts, KnownHostsError, FILE_NAME, LOCK_FILE_NAME,
 };
 use enodix_core::session::{
-    CloseReason, HostKeyDecision, HostKeyQuestion, OpenError, SessionEvents, SessionId,
+    CloseReason, HostKeyDecision, HostKeyQuestion, OpenError, QuestionId, SessionEvents, SessionId,
     SessionManager, SessionState, SessionTarget, TerminalSize,
 };
 use russh::keys::{Algorithm, PrivateKey};
@@ -48,6 +48,8 @@ async fn the_first_connection_shows_the_key_type_and_fingerprint() {
     assert_eq!(
         question,
         HostKeyQuestion {
+            // The session's first question.
+            id: QuestionId(1),
             host: "127.0.0.1".into(),
             port: server.port(),
             key: HostKey {

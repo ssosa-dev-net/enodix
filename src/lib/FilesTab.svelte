@@ -183,7 +183,10 @@
   let fetchRemote = $state("");
   let fetchInto = $state("");
 
+  /** The tab's own login form (`typedLogin`), not a question of the core:
+   * its id, 0, is never one the core gives (they start at 1). */
   const LOGIN_PROMPT: LoginPrompt = {
+    id: 0,
     name: "",
     instructions: "",
     questions: [
@@ -360,12 +363,14 @@
   }
 
   function decide(decision: HostKeyDecision) {
-    if (browser !== null) void decideFilesHostKey(browser, decision);
+    if (browser !== null && hostKey)
+      void decideFilesHostKey(browser, hostKey.question.id, decision);
     hostKey = null;
   }
 
   function answer(answers: string[]) {
-    if (browser !== null) void answerFiles(browser, answers);
+    if (browser !== null && prompt)
+      void answerFiles(browser, prompt.prompt.id, answers);
     prompt = null;
   }
 

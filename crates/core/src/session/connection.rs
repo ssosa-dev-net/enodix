@@ -12,7 +12,7 @@ pub(crate) use super::ssh::SubsystemRefusal;
 use super::ssh::{self, Connected};
 use super::{
     HostKeyAsker, HostKeyDecision, HostKeyQuestion, LoginPrompt, NegotiatedAlgorithms, OpenError,
-    Prompter, SessionEvent, SshTarget, UserWait,
+    Prompter, QuestionId, QuestionIds, Reply, SessionEvent, SshTarget, UserWait,
 };
 use crate::known_hosts::KnownHosts;
 
@@ -80,8 +80,8 @@ pub enum OpeningEvent {
 /// gives up (the connection, if any, is closed).
 pub struct Opening {
     events: mpsc::UnboundedReceiver<OpeningEvent>,
-    answers: Option<mpsc::UnboundedSender<Vec<String>>>,
-    decisions: mpsc::UnboundedSender<HostKeyDecision>,
+    answers: Option<mpsc::UnboundedSender<Reply<Vec<String>>>>,
+    decisions: mpsc::UnboundedSender<Reply<HostKeyDecision>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -116,6 +116,7 @@ impl FileConnection {
         let (answers_tx, answers) = mpsc::unbounded_channel();
         let (decisions_tx, decisions) = mpsc::unbounded_channel();
         let user = UserWait::default();
+        let ids = QuestionIds::default();
         let mut prompter = Prompter {
             events: asked_tx.clone(),
             answers,
@@ -123,11 +124,13 @@ impl FileConnection {
             user: user.clone(),
             // A file connection has no terminal to show a banner in.
             banners: None,
+            ids: ids.clone(),
         };
         let asker = HostKeyAsker {
             events: asked_tx,
             decisions,
             user,
+            ids,
         };
         let task = tokio::spawn(async move {
             let opened = {
@@ -303,16 +306,39 @@ impl Opening {
         self.events.recv().await
     }
 
-    /// Answers the last [`OpeningEvent::Prompt`]'s questions, in their
-    /// order. Missing answers count as empty; extra ones are dropped.
+    /// Answers the waiting [`OpeningEvent::Prompt`]'s questions, in their
+    /// order, whichever it is. Missing answers count as empty; extra ones
+    /// are dropped.
     pub fn answer(&self, answers: Vec<String>) {
+        self.reply(Reply::current(answers));
+    }
+
+    /// Answers the prompt `prompt` only ([`LoginPrompt::id`]): dropped if
+    /// another question waits by the time it arrives.
+    pub fn answer_prompt(&self, prompt: QuestionId, answers: Vec<String>) {
+        self.reply(Reply::to(prompt, answers));
+    }
+
+    pub(crate) fn reply(&self, answers: Reply<Vec<String>>) {
         if let Some(sender) = &self.answers {
             let _ = sender.send(answers);
         }
     }
 
-    /// Decides the last [`OpeningEvent::HostKey`] question.
+    /// Decides the waiting [`OpeningEvent::HostKey`] question, whichever it
+    /// is.
     pub fn decide_host_key(&self, decision: HostKeyDecision) {
+        self.decide(Reply::current(decision));
+    }
+
+    /// Decides the host-key question `question` only
+    /// ([`HostKeyQuestion::id`]): dropped if another question waits by the
+    /// time it arrives.
+    pub fn decide_host_key_question(&self, question: QuestionId, decision: HostKeyDecision) {
+        self.decide(Reply::to(question, decision));
+    }
+
+    pub(crate) fn decide(&self, decision: Reply<HostKeyDecision>) {
         let _ = self.decisions.send(decision);
     }
 

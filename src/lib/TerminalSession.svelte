@@ -530,7 +530,7 @@
   );
 
   function decideHostKey(decision: HostKeyDecision) {
-    session?.decideHostKey(decision);
+    if (hostKey) session?.decideHostKey(hostKey.question.id, decision);
     hostKey = null;
     xterm?.focus();
   }
@@ -562,7 +562,7 @@
   }
 
   function answer(answers: string[]) {
-    session?.answer(answers);
+    if (prompt) session?.answer(prompt.prompt.id, answers);
     prompt = null;
     xterm?.focus();
   }

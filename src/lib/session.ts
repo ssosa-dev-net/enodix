@@ -163,6 +163,9 @@ export interface NegotiatedAlgorithms {
 
 /** Questions the server asks while logging in (keyboard-interactive). */
 export interface LoginPrompt {
+  /** Which prompt this is: the answer names it, and one meant for another
+   * question is dropped in the core (#98). */
+  id: number;
   /** A title; often empty. */
   name: string;
   /** What to tell the user first; often empty. */
@@ -180,6 +183,8 @@ export interface HostKey {
 
 /** The server presented a host key that is not trusted for it. */
 export interface HostKeyQuestion {
+  /** Which question this is: the decision names it (#98). */
+  id: number;
   host: string;
   port: number;
   key: HostKey;
@@ -247,10 +252,12 @@ export interface Session {
   write(data: Uint8Array): void;
   /** Sends a break on the line (serial sessions only). */
   sendBreak(): void;
-  /** Answers the last login prompt, one answer per question. */
-  answer(answers: string[]): void;
-  /** Decides the last host-key question. */
-  decideHostKey(decision: HostKeyDecision): void;
+  /** Answers the login prompt `question` (its `id`), one answer per
+   * question; dropped if another question waits by then. */
+  answer(question: number, answers: string[]): void;
+  /** Decides the host-key question `question` (its `id`); dropped if
+   * another question waits by then. */
+  decideHostKey(question: number, decision: HostKeyDecision): void;
   /** Answers `onAgentForwarding`'s question. */
   decideAgentForwarding(decision: AgentForwardingDecision): void;
   /** Answers the backup on login's question (`asking`). */
@@ -716,9 +723,10 @@ export async function openSession(
     write: (data) =>
       sendInOrder(id, "session_write", { data: Array.from(data) }),
     sendBreak: () => send(id, "session_break", {}),
-    answer: (answers) => send(id, "session_answer", { answers }),
-    decideHostKey: (decision) =>
-      send(id, "session_decide_host_key", { decision }),
+    answer: (question, answers) =>
+      send(id, "session_answer", { question, answers }),
+    decideHostKey: (question, decision) =>
+      send(id, "session_decide_host_key", { question, decision }),
     decideAgentForwarding: (decision) =>
       send(id, "session_decide_agent_forwarding", { decision }),
     decideLoginBackup: (decision) =>

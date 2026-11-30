@@ -6,9 +6,9 @@
 mod support;
 
 use enodix_core::session::{
-    AgentError, CloseReason, LoginPrompt, LoginQuestion, OpenError, SessionEvent, SessionEvents,
-    SessionId, SessionManager, SessionState, SessionTarget, SshAgent, SshAuth, SshTarget,
-    TerminalSize,
+    AgentError, CloseReason, LoginPrompt, LoginQuestion, OpenError, QuestionId, SessionEvent,
+    SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshAgent, SshAuth,
+    SshTarget, TerminalSize,
 };
 use russh::keys::{Algorithm, PrivateKey};
 use russh::MethodKind;
@@ -269,6 +269,7 @@ async fn an_expired_password_is_shown_as_that_and_a_new_one_answers() {
     assert_eq!(
         next_prompt(&mut events).await,
         LoginPrompt {
+            id: QuestionId(1),
             name: EXPIRED_NAME.into(),
             instructions: EXPIRED_INSTRUCTIONS.into(),
             questions: vec![LoginQuestion {
@@ -298,9 +299,11 @@ async fn other_failures_do_not_offer_a_password_login() {
     assert!(!reason.offers_password_login());
 }
 
-/// The code round's prompt, as the user is shown it.
+/// The code round's prompt, as the user is shown it: the session's first
+/// question.
 fn code_prompt() -> LoginPrompt {
     LoginPrompt {
+        id: QuestionId(1),
         name: CODE_NAME.into(),
         instructions: CODE_INSTRUCTIONS.into(),
         questions: vec![LoginQuestion {
@@ -354,7 +357,14 @@ async fn every_round_of_keyboard_interactive_questions_reaches_the_user() {
         }]
     );
     manager.answer(id, vec![PASSWORD.into()]).unwrap();
-    assert_eq!(next_prompt(&mut events).await, code_prompt());
+    // Each round is a question of its own, with its own id (#98).
+    assert_eq!(
+        next_prompt(&mut events).await,
+        LoginPrompt {
+            id: QuestionId(2),
+            ..code_prompt()
+        }
+    );
     manager.answer(id, vec![ONE_TIME_CODE.into()]).unwrap();
 
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
@@ -424,9 +434,10 @@ async fn a_server_that_only_offers_keyboard_interactive_gets_the_password_withou
 }
 
 /// The password question asked after a key the server accepted as a first
-/// step.
+/// step: the session's first question.
 fn password_prompt() -> LoginPrompt {
     LoginPrompt {
+        id: QuestionId(1),
         name: String::new(),
         instructions: String::new(),
         questions: vec![LoginQuestion {
