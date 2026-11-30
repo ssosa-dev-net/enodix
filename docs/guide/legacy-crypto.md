@@ -83,6 +83,12 @@ of a kind cannot be reached:
   only 1024-bit groups for it is not reached even when it also offers
   `diffie-hellman-group14-sha1`.
 - Host keys: X.509 certificates (`x509v3-sign-rsa`, `x509v3-sign-dss`).
+  A device that offers one host-key algorithm and signs with another (SHA-1
+  where it offered `rsa-sha2-256` or `rsa-sha2-512`, say) is refused with
+  the switch on or off, as OpenSSH refuses it: the session says the host
+  key's signature did not match the algorithm agreed. That is also what a
+  downgrade by someone in the middle looks like, so it is never let
+  through; the device's SSH server needs updating.
 - SSH protocol 1.
 
 These are not planned. MD5, RC4, Blowfish and SSH-1 are broken, not merely

@@ -14,7 +14,7 @@ mod support;
 use std::time::Duration;
 
 use curve25519_dalek::montgomery::MontgomeryPoint;
-use enodix_core::session::{CloseReason, SessionEvent, SessionTarget, TerminalSize};
+use enodix_core::session::{CloseReason, OpenError, SessionEvent, SessionTarget, TerminalSize};
 use russh::keys::ssh_encoding::Encode;
 use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
 use russh::keys::ssh_key::Signature;
@@ -255,8 +255,8 @@ async fn a_server_signing_as_negotiated_is_accepted() {
 }
 
 /// Ed25519 negotiated, an RSA key presented and the exchange signed with
-/// it: refused before any question (0.65.1 asked the user to trust the RSA
-/// key).
+/// it: refused before any question (0.65.1 accepted the exchange: it sent
+/// `NEWKEYS`).
 #[tokio::test]
 async fn a_host_key_of_another_type_than_negotiated_is_refused() {
     let outcome = connect_to(Hostile {
@@ -294,17 +294,23 @@ async fn an_rsa_signature_as_negotiated_is_accepted() {
     assert!(outcome.accepted_exchange, "{outcome:?}");
 }
 
-/// Refused in the key exchange: no question asked, the signature named as
-/// wrong, and no NEWKEYS sent.
+/// Refused in the key exchange: no question asked, no NEWKEYS sent, and
+/// the refusal said as a host-key problem that can mean someone in the
+/// middle, not as a broken device ("Wrong server signature", #234's
+/// review).
 fn refused(outcome: &Outcome) {
     assert!(!outcome.accepted_exchange, "{outcome:?}");
     match &outcome.session {
-        Session::Closed(CloseReason::Failed(error)) => {
-            assert!(
-                error.to_string().contains("Wrong server signature"),
-                "{error}"
-            );
+        Session::Closed(CloseReason::Failed(error @ OpenError::HostKeySignature)) => {
+            let said = error.to_string();
+            assert!(said.contains("host key"), "{said}");
+            assert!(said.contains("did not match"), "{said}");
+            assert!(said.contains("someone in the middle"), "{said}");
+            assert!(!said.contains("Wrong server signature"), "{said}");
+            let advice = error.advice().expect("advice for a host-key signature");
+            assert!(advice.contains("Legacy crypto"), "{advice}");
+            assert!(!error.allows_auto_reconnect());
         }
-        other => panic!("expected the session to fail, got {other:?}"),
+        other => panic!("expected a host-key signature refusal, got {other:?}"),
     }
 }
