@@ -317,9 +317,11 @@ legacy_crypto })` with `legacy_crypto_would_help()` /
     help, as the device names one algorithm and uses another. Host
     certificates are unaffected (the check is on the certificate's key;
     `host_certificates.rs` passes). The refusal is
-    `OpenError::HostKeySignature` (russh's `WrongServerSig`): it says the
-    host key's signature did not match the algorithm agreed, that this can
-    mean someone in the middle, and its advice names the old-device case;
+    `OpenError::HostKeySignature` (russh's `WrongServerSig`, raised both
+    for a signature of another algorithm and for one that does not
+    verify): it says the host key's signature was not valid for the key
+    exchange or not of the algorithm agreed, that this can mean someone in
+    the middle, and its advice names the old-device case;
     it is never retried by itself and never asks about the key. Test:
     `tests/hostile_key_exchange.rs`, a hand-written server answering the
     exchange (curve25519-sha256): both downgrades refused (no `NEWKEYS`,
@@ -1040,8 +1042,18 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   fails the login ("the connection broke during the login (Bad packet
   size ...)"; still so), and the banner was never shown (shown since
   #134, below);
-  a device sending output without end before confirming the shell is
-  only bounded by the connect timeout (`early_output`); combining and
+  a device sending output without end before confirming the shell was
+  only bounded by the connect timeout (`early_output`; since #98, at most
+  `MAX_OUTPUT_BEFORE_SHELL`, 8 MiB, is kept: past it `shell_on` refuses
+  the session with `OpenError::Protocol` "the device printed more than
+  8 MiB before confirming the shell"; second channels too. Test:
+  `edge_ssh.rs`
+  `a_server_that_prints_without_end_before_confirming_the_shell_is_refused`,
+  whose server, `print_before_shell_without_end`, sends through its
+  handle so each piece waits for the window and the confirmation never
+  comes: `session.data` before `channel_success`, as
+  `output_before_shell` does, lets the confirmation pass the queued
+  data); combining and
   wide characters count one column each in the log's line editing.
 - The SSH login banner (#134). What a device sends before the login
   (RFC 4252 `SSH_MSG_USERAUTH_BANNER`: `banner login` on IOS,
