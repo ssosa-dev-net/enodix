@@ -1297,6 +1297,7 @@
             item.view === "nornir-import" ||
             item.view === "ssh-config-import" ||
             item.view === "securecrt-import" ||
+            item.view === "mobaxterm-import" ||
             item.view === "enrich"
           )
             void edit({ kind: "closeTab", tab: item.tab }, undefined, false);
@@ -1473,6 +1474,14 @@
       detail: "Open in a tab",
       icon: VIEWS["securecrt-import"].icon,
       run: () => openSessionImport("securecrt", targetFolder()),
+    },
+    {
+      id: "mobaxterm-import",
+      label: "Import from MobaXterm",
+      words: "hosts sessions mxtsessions bookmarks add",
+      detail: "Open in a tab",
+      icon: VIEWS["mobaxterm-import"].icon,
+      run: () => openSessionImport("mobaxterm", targetFolder()),
     },
     {
       id: "edit-host",
@@ -2549,6 +2558,12 @@
             {:else if item.view === "securecrt-import" && inventory.workspace}
               <SessionImport
                 tool="securecrt"
+                folder={inventory.sessionImport ?? ""}
+                onclose={() => closeViewTab(item.tab, true)}
+              />
+            {:else if item.view === "mobaxterm-import" && inventory.workspace}
+              <SessionImport
+                tool="mobaxterm"
                 folder={inventory.sessionImport ?? ""}
                 onclose={() => closeViewTab(item.tab, true)}
               />

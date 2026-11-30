@@ -26,6 +26,7 @@ use enodix_core::import::csv::{
     suggest_mapping, ColumnTarget, CsvImport, CsvTable, ExistingProfile, ImportPreview,
     ProfileChoice, Separator,
 };
+use enodix_core::import::mobaxterm::MobaXterm;
 use enodix_core::import::nornir::{NornirImport, NornirInventory, NornirPreview};
 use enodix_core::import::securecrt::SecureCrt;
 use enodix_core::import::sessions::{Session, SessionImport, SessionPreview};
@@ -1746,8 +1747,8 @@ impl SessionFiles {
     }
 }
 
-/// Reads the sessions of another tool's files (`tool` names it: `securecrt`;
-/// `path` is its export or its sessions folder) and keeps them; returns how
+/// Reads the sessions of another tool's files (`tool` names it: `securecrt` or
+/// `mobaxterm`; `path` is its export or sessions folder, or its session file) and keeps them; returns how
 /// many there are. Writes nothing.
 #[tauri::command]
 fn session_import_read(
@@ -1758,6 +1759,11 @@ fn session_import_read(
     let sessions = match tool.as_str() {
         "securecrt" => {
             SecureCrt::read(&path)
+                .map_err(|error| error.to_string())?
+                .sessions
+        }
+        "mobaxterm" => {
+            MobaXterm::read(&path)
                 .map_err(|error| error.to_string())?
                 .sessions
         }

@@ -435,3 +435,34 @@ pub(crate) fn description(text: &str) -> Option<FieldValue> {
         value: text,
     })
 }
+
+/// The text of a file of another tool: UTF-16 or UTF-8 by its byte order mark
+/// (these tools write one, and often UTF-16), else UTF-8, else Windows-1252.
+/// `None` when it is not text (it holds NUL characters without a UTF-16
+/// mark).
+pub(crate) fn decode_text(bytes: &[u8]) -> Option<String> {
+    let utf16 = |bytes: &[u8], from: fn([u8; 2]) -> u16| {
+        if !bytes.len().is_multiple_of(2) {
+            return None;
+        }
+        let units = bytes.chunks(2).map(|pair| from([pair[0], pair[1]]));
+        char::decode_utf16(units)
+            .collect::<Result<String, _>>()
+            .ok()
+    };
+    let text = if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        utf16(rest, u16::from_le_bytes)?
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        utf16(rest, u16::from_be_bytes)?
+    } else {
+        let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        match std::str::from_utf8(bytes) {
+            Ok(text) => text.to_string(),
+            Err(_) => bytes
+                .iter()
+                .map(|&byte| super::csv::windows_1252(byte))
+                .collect(),
+        }
+    };
+    (!text.contains('\0')).then_some(text)
+}

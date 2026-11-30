@@ -30,7 +30,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use super::sessions::{description, Session};
+use super::sessions::{decode_text, description, Session};
 use super::{cap_reason, read_reason};
 use crate::names;
 use crate::workspace::import::{settings_from_text, TextKind};
@@ -84,7 +84,7 @@ impl SecureCrt {
                 )));
             }
             let bytes = std::fs::read(path).map_err(|e| SecureCrtError::Io(read_reason(&e)))?;
-            Self::parse_xml(&decode(&bytes).ok_or(SecureCrtError::NotText)?)
+            Self::parse_xml(&decode_text(&bytes).ok_or(SecureCrtError::NotText)?)
         }
     }
 
@@ -113,34 +113,6 @@ impl SecureCrt {
         }
         Ok(Self { sessions: out })
     }
-}
-
-/// The text of a file: UTF-16 or UTF-8 by its byte order mark (SecureCRT
-/// writes its files with one, and often in UTF-16), else UTF-8, else the
-/// bytes as Latin-1. `None` when it is not text (it holds NUL characters
-/// without a UTF-16 mark).
-fn decode(bytes: &[u8]) -> Option<String> {
-    let utf16 = |bytes: &[u8], from: fn([u8; 2]) -> u16| {
-        if !bytes.len().is_multiple_of(2) {
-            return None;
-        }
-        let units = bytes.chunks(2).map(|pair| from([pair[0], pair[1]]));
-        char::decode_utf16(units)
-            .collect::<Result<String, _>>()
-            .ok()
-    };
-    let text = if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        utf16(rest, u16::from_le_bytes)?
-    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        utf16(rest, u16::from_be_bytes)?
-    } else {
-        let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-        match std::str::from_utf8(bytes) {
-            Ok(text) => text.to_string(),
-            Err(_) => bytes.iter().map(|&byte| char::from(byte)).collect(),
-        }
-    };
-    (!text.contains('\0')).then_some(text)
 }
 
 fn read_dir(
@@ -198,7 +170,7 @@ fn read_dir(
                 ),
             ),
             _ => match std::fs::read(entry.path()) {
-                Ok(bytes) => match decode(&bytes) {
+                Ok(bytes) => match decode_text(&bytes) {
                     Some(text) => {
                         let raw = parse_ini(&text);
                         map_session(&raw, folders.clone(), stem.to_string(), None)

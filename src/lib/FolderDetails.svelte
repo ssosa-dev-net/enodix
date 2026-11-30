@@ -110,6 +110,13 @@
         onclick={() => openSessionImport("securecrt", folder.path)}
       />
       <IconButton
+        icon={FileInput}
+        label="Import MobaXterm…"
+        data-folder-mobaxterm-import
+        title="Import sessions from a MobaXterm export or MobaXterm.ini into this folder"
+        onclick={() => openSessionImport("mobaxterm", folder.path)}
+      />
+      <IconButton
         icon={Play}
         label="Run snippet…"
         data-folder-run-snippet
