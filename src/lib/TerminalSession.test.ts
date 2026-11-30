@@ -7,6 +7,7 @@
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import TerminalSession from "./TerminalSession.svelte";
+import { groupView } from "./groupState.svelte";
 import { preferences } from "./preferences.svelte";
 import type { PasteSafety } from "./workspace";
 import plans from "../test/paste-plans.json";
@@ -90,6 +91,7 @@ afterEach(() => {
   component = null;
   preferences.current.rightClickPaste = false;
   preferences.current.bell = "mark";
+  groupView.overview = null;
 });
 
 /** Exported by the component, as the window calls them. */
@@ -111,6 +113,7 @@ async function openTab(
     ongrouppaste?: (text: string) => void;
     safety?: PasteSafety;
     shown?: boolean;
+    focused?: boolean;
     onbell?: () => void;
     onactivity?: () => void;
   } = {},
@@ -141,7 +144,7 @@ async function openTab(
       safety: props.safety ?? SAFE,
       name: "edge-1",
       shown: props.shown ?? true,
-      focused: true,
+      focused: props.focused ?? true,
       onbell: props.onbell,
       onactivity: props.onactivity,
       ondismiss: () => {},
@@ -1593,5 +1596,68 @@ describe("a paste the device does not take does not hold a close back", () => {
     finish();
     await settle();
     expect(shell.called("session_close")).toHaveLength(1);
+  });
+});
+
+describe("the multi-send frame (#117)", () => {
+  const overview = (production: number) => ({
+    revision: 1,
+    sessions: 3,
+    production,
+    members: [],
+  });
+  const frame = () => document.querySelector("[data-group-frame] .group-frame");
+  const warning = () => document.querySelector("[data-group-warning]");
+
+  test("a member's terminal has a frame, and another terminal has none", async () => {
+    await openTab({ groupSize: null });
+    expect(frame()).toBeNull();
+    unmount(component!);
+    component = null;
+    document.body.innerHTML = "";
+
+    await openTab({ groupSize: 3 });
+    expect(frame()).not.toBeNull();
+  });
+
+  test("the terminal being typed in says when the group holds a production device", async () => {
+    groupView.overview = overview(2);
+    await openTab({ groupSize: 3 });
+    flushSync();
+
+    expect(warning()?.textContent?.replace(/\s+/g, " ")).toMatch(
+      /2 production devices/,
+    );
+  });
+
+  test("it says nothing when the group holds none, or when the tab is no member", async () => {
+    groupView.overview = overview(0);
+    await openTab({ groupSize: 3 });
+    flushSync();
+    expect(warning()).toBeNull();
+    unmount(component!);
+    component = null;
+    document.body.innerHTML = "";
+
+    groupView.overview = overview(2);
+    await openTab({ groupSize: null });
+    flushSync();
+    expect(warning()).toBeNull();
+  });
+});
+
+describe("the multi-send warning is the focused member's (#117)", () => {
+  test("a member that is not the one typed in does not warn", async () => {
+    groupView.overview = {
+      revision: 1,
+      sessions: 3,
+      production: 1,
+      members: [],
+    };
+    await openTab({ groupSize: 3, focused: false });
+    flushSync();
+
+    expect(document.querySelector("[data-group-warning]")).toBeNull();
+    expect(document.querySelector(".group-frame")).not.toBeNull();
   });
 });

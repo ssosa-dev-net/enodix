@@ -76,6 +76,7 @@
     type SessionSource,
     type SessionState,
   } from "./session";
+  import { groupView } from "./groupState.svelte";
   import type { TabId } from "./layout";
   import type { Environment, PasteSafety, Role } from "./workspace";
 
@@ -281,6 +282,11 @@
    * position first and holds the shell until it has the answer.
    */
   let unsent: (() => void)[] = [];
+  /** How many production devices the multi-send group holds (#117): the
+   * frame of the terminal being typed in says so. */
+  const groupProduction = $derived(
+    groupSize === null ? 0 : (groupView.overview?.production ?? 0),
+  );
   let status = $state<SessionState>({ state: "connecting" });
   /** The server's login questions waiting for answers, with a new key each. */
   let prompt = $state<{ prompt: LoginPrompt; key: number } | null>(null);
@@ -1865,8 +1871,21 @@
       }}
     />
   {/if}
-  <div class="body">
+  <div class="body" data-group-frame={groupSize !== null ? "" : undefined}>
     <div class="terminal" bind:this={container}></div>
+    {#if groupSize !== null}
+      <!-- A dashed frame in the multi-send colour, inside the environment's
+           border: the terminal of a member cannot pass for any other, and a
+           production member shows both (#117). -->
+      <div class="group-frame" aria-hidden="true"></div>
+      {#if focused && groupProduction > 0}
+        <div class="group-warning" data-group-warning role="status">
+          Multi-send holds {groupProduction} production
+          {groupProduction === 1 ? "device" : "devices"}: what you type here
+          reaches {groupProduction === 1 ? "it" : "them"}
+        </div>
+      {/if}
+    {/if}
     {#if searching}
       <!-- Escape from any of its controls (the bar's own key, not a widget's). -->
       <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -2480,6 +2499,34 @@
     min-height: 0;
     display: grid;
     grid-template-rows: minmax(0, 1fr) auto;
+  }
+
+  /* The multi-send frame (#117): dashed, in the multi-send colour, inside
+     the environment's solid border (production keeps its 3px edge): both
+     show together. It takes no clicks. */
+  .group-frame {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    pointer-events: none;
+    border: 2px dashed var(--multi-send);
+  }
+
+  /* Said inside the frame of the terminal being typed in, at the top, over
+     the terminal's first line only as wide as its text. */
+  .group-warning {
+    position: absolute;
+    top: 0;
+    right: var(--space-2);
+    z-index: 3;
+    max-width: calc(100% - var(--space-4));
+    padding: 0 var(--space-2);
+    font-size: var(--text-xs);
+    font-weight: var(--weight-semibold);
+    color: var(--on-env-production);
+    background: var(--env-production);
+    border-radius: 0 0 var(--radius-md) var(--radius-md);
+    pointer-events: none;
   }
 
   .ended {

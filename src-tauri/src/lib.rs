@@ -26,6 +26,7 @@ use enodix_core::import::csv::{
     suggest_mapping, ColumnTarget, CsvImport, CsvTable, ExistingProfile, ImportPreview,
     ProfileChoice, Separator,
 };
+use enodix_core::import::mobaxterm::MobaXterm;
 use enodix_core::import::nornir::{NornirImport, NornirInventory, NornirPreview};
 use enodix_core::import::securecrt::SecureCrt;
 use enodix_core::import::sessions::{Session, SessionImport, SessionPreview};
@@ -1746,8 +1747,8 @@ impl SessionFiles {
     }
 }
 
-/// Reads the sessions of another tool's files (`tool` names it: `securecrt`;
-/// `path` is its export or its sessions folder) and keeps them; returns how
+/// Reads the sessions of another tool's files (`tool` names it: `securecrt` or
+/// `mobaxterm`; `path` is its export or sessions folder, or its session file) and keeps them; returns how
 /// many there are. Writes nothing.
 #[tauri::command]
 fn session_import_read(
@@ -1758,6 +1759,11 @@ fn session_import_read(
     let sessions = match tool.as_str() {
         "securecrt" => {
             SecureCrt::read(&path)
+                .map_err(|error| error.to_string())?
+                .sessions
+        }
+        "mobaxterm" => {
+            MobaXterm::read(&path)
                 .map_err(|error| error.to_string())?
                 .sessions
         }
@@ -3318,6 +3324,12 @@ enum LayoutEdit {
     LeaveGroup {
         tab: TabId,
     },
+    /// A member leaves, whichever window shows it: the group's list is in
+    /// every window's status line (#117).
+    LeaveMember {
+        window: WindowId,
+        tab: TabId,
+    },
     EndGroup,
 }
 
@@ -3615,6 +3627,9 @@ fn apply_layout_edit(
                 .map(|_| None)
         }
         LayoutEdit::LeaveGroup { tab } => return windows.leave_group(window, tab).map(|()| None),
+        LayoutEdit::LeaveMember { window, tab } => {
+            return windows.leave_group(window, tab).map(|()| None)
+        }
         LayoutEdit::EndGroup => {
             windows.end_group();
             return Ok(None);
@@ -3668,6 +3683,7 @@ fn apply_layout_edit(
         LayoutEdit::JoinGroup { .. }
         | LayoutEdit::JoinPane { .. }
         | LayoutEdit::LeaveGroup { .. }
+        | LayoutEdit::LeaveMember { .. }
         | LayoutEdit::EndGroup => unreachable!("group edits are applied above"),
     })
 }
@@ -5049,6 +5065,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             paste_forget,
             group_join_check,
             group::group_members,
+            group::group_overview,
             group::group_paste_send,
             group::group_paste_check,
             group::session_safety,

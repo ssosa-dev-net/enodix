@@ -94,7 +94,7 @@ it, and the terminals in tabs and split panes.
   connect it, and a card with **Connect all** that leaves production hosts to
   their own tabs.
 - **View tabs**: job (pre-flight, running, result), past run, config
-  history (one per host), Preferences, CSV import, Nornir import, SSH config import, SecureCRT import, platform
+  history (one per host), Preferences, CSV import, Nornir import, SSH config import, SecureCRT import, MobaXterm import, platform
   definitions, highlight rules, fill-in review, Python setup and Files
   (one per host). They have an icon and no connection dot, move, split
   and close like session tabs, and never join multi-send. Several job
@@ -219,8 +219,10 @@ it, and the terminals in tabs and split panes.
   whichever window it is in: the view names it, and its questions appear
   over that pane, in that window, which comes forward. Details on a moved
   session's header opens the details sheet in the main window.
-- **Status line** (foot of the window): the vault's state and the active
-  session's size.
+- **Status line** (foot of the window): the vault's state, **Multi-send: n
+  sessions, m production** while the multi-send group has members (in every
+  window; it opens the list of members with Leave and End group) and the
+  active session's size.
 - **Vault card** (bottom right, among the bottom notices): when the vault
   is on but its file is gone (**Look again**, **Turn the vault off**), or
   when the vault file just unlocked is older than the one this computer
