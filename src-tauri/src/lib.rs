@@ -3270,6 +3270,12 @@ enum LayoutEdit {
         direction: Split,
         ratio: Option<f64>,
     },
+    /// Gives a session tab a name of its own (#106); none or an empty one
+    /// gives the host's back. It goes with the session into a window.
+    RenameTab {
+        tab: TabId,
+        label: Option<String>,
+    },
     /// What the tab connects to, for a layout kept for later (#104); none
     /// for a session a layout cannot keep (a quick connection).
     DescribeTab {
@@ -3632,6 +3638,9 @@ fn apply_layout_edit(
             direction,
             ratio,
         } => layout.set_divider(pane, direction, ratio).map(|_| None)?,
+        LayoutEdit::RenameTab { tab, label } => {
+            layout.rename_tab(tab, label.as_deref()).map(|()| None)?
+        }
         LayoutEdit::DescribeTab { tab, saved } => layout.describe_tab(tab, saved).map(|()| None)?,
         LayoutEdit::JoinGroup { .. }
         | LayoutEdit::JoinPane { .. }

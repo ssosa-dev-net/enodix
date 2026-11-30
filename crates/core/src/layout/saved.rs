@@ -48,11 +48,18 @@ pub enum SavedTab {
     Host {
         host: HostId,
         protocol: SavedProtocol,
-        /// The tab's label, for a closed tab and the offer.
+        /// The host's label, for a closed tab and the offer.
         name: String,
+        /// The name the user gave the tab (#106), if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
     },
     /// A shell on this computer; `None` is the one the preference names.
-    Local { shell: Option<String> },
+    Local {
+        shell: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
     /// A view, such as the host editor.
     View {
         view: String,
@@ -206,7 +213,16 @@ impl Layout {
                             })
                         }
                         Some(TabKind::View(_)) => None,
-                        Some(TabKind::Session) => self.descriptions.get(&tab).cloned(),
+                        Some(TabKind::Session) => {
+                            self.descriptions.get(&tab).cloned().map(|mut saved| {
+                                if let SavedTab::Host { label, .. }
+                                | SavedTab::Local { label, .. } = &mut saved
+                                {
+                                    *label = self.labels.get(&tab).cloned();
+                                }
+                                saved
+                            })
+                        }
                         None => None,
                     };
                     if let Some(saved) = saved {
@@ -313,6 +329,15 @@ impl Layout {
                     if matches!(kind, TabKind::Session) {
                         self.descriptions.insert(new, tab.clone());
                         self.pending.insert(new);
+                        if let SavedTab::Host {
+                            label: Some(label), ..
+                        }
+                        | SavedTab::Local {
+                            label: Some(label), ..
+                        } = tab
+                        {
+                            self.labels.insert(new, label.clone());
+                        }
                         tabs.push(RestoredTab {
                             tab: new,
                             saved: tab.clone(),

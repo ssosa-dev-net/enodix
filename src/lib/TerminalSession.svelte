@@ -1548,7 +1548,8 @@
         onOutput: (bytes, consumed) => {
           onactivity?.();
           // Read here, not from xterm.js: a tab not shown holds its output.
-          if (bells.feed(bytes)) onbell?.();
+          if (preferences.current.bell !== "off" && bells.feed(bytes))
+            onbell?.();
           if (status.state === "connecting") bannerShown = true;
           deliver(bytes, consumed);
         },

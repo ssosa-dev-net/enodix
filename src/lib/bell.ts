@@ -13,6 +13,10 @@ export class BellScanner {
 
   /** Whether `bytes` hold a bell, going on from where the last call ended. */
   feed(bytes: Uint8Array): boolean {
+    // Most output holds no escape at all: then it is a search for one byte.
+    if (this.#state === "ground" && !bytes.includes(0x1b)) {
+      return bytes.includes(0x07);
+    }
     let rang = false;
     for (const byte of bytes) {
       switch (this.#state) {
@@ -29,14 +33,17 @@ export class BellScanner {
           else this.#state = "ground";
           break;
         case "osc":
-          if (byte === 0x07) this.#state = "ground";
+          // BEL and ST end the string; CAN and SUB abort it, as in xterm.
+          if (byte === 0x07 || byte === 0x18 || byte === 0x1a)
+            this.#state = "ground";
           else if (byte === 0x1b) this.#state = "oscEscape";
           break;
         case "oscEscape":
           this.#state = byte === 0x5c ? "ground" : "osc";
           break;
         case "string":
-          if (byte === 0x1b) this.#state = "stringEscape";
+          if (byte === 0x18 || byte === 0x1a) this.#state = "ground";
+          else if (byte === 0x1b) this.#state = "stringEscape";
           break;
         case "stringEscape":
           this.#state = byte === 0x5c ? "ground" : "string";

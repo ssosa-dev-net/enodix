@@ -73,6 +73,11 @@ export interface Layout {
   groupRevision: number;
   /** What each tab holds, by tab id. */
   kinds: Record<string, TabKind>;
+  /**
+   * The name the user gave a session tab, by tab id (#106). The core keeps
+   * it, so it goes with the session into a window and back.
+   */
+  labels: Record<string, string>;
   /** Raised by every change: an older layout is out of date. */
   revision: number;
 }
@@ -85,8 +90,10 @@ export type SavedTab =
       /** "own": the host's own protocol. */
       protocol: "own" | "telnet" | "serial";
       name: string;
+      /** The name the user gave the tab. */
+      label?: string;
     }
-  | { kind: "local"; shell: string | null }
+  | { kind: "local"; shell: string | null; label?: string }
   | { kind: "view"; view: string; subject: string | null };
 
 /** What the app offers to bring back at a start. */
@@ -186,6 +193,9 @@ export type LayoutEdit =
   | { kind: "moveTabBy"; tab: TabId; offset: number }
   /** `index` counts the target pane's other tabs. */
   | { kind: "moveTab"; tab: TabId; pane: PaneId; index: number }
+  /** Gives a session tab a name of its own; null or empty gives the host's
+   * back (#106). */
+  | { kind: "renameTab"; tab: TabId; label: string | null }
   /** What a session tab connects to, for a layout kept for later (#104). */
   | { kind: "describeTab"; tab: TabId; saved: SavedTab | null }
   | { kind: "split"; pane: PaneId; direction: SplitDirection }

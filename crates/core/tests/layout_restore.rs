@@ -17,6 +17,7 @@ fn host_tab(path: &str) -> SavedTab {
         host: HostId::new(path),
         protocol: SavedProtocol::Own,
         name: path.rsplit('/').next().unwrap().to_string(),
+        label: None,
     }
 }
 
@@ -728,4 +729,33 @@ fn two_copies_writing_at_once_never_share_a_temporary_file() {
     let store = LayoutStore::new(folder.path());
     assert!(!store.names("ws-1").is_empty());
     assert!(files_starting(folder.path(), "layouts.json.").is_empty());
+}
+
+#[test]
+fn a_tabs_own_name_is_kept_in_a_saved_layout_and_comes_back_with_the_tab() {
+    let mut layout = Layout::new();
+    let a = layout.open_tab();
+    layout.describe_tab(a, Some(host_tab("core/r1"))).unwrap();
+    layout.rename_tab(a, Some("edge-1")).unwrap();
+    let b = layout.open_tab();
+    layout.describe_tab(b, Some(host_tab("core/r2"))).unwrap();
+
+    let saved = layout.save();
+    // As plain data, and read back.
+    let text = serde_json::to_string(&saved).unwrap();
+    let read: SavedLayout = serde_json::from_str(&text).unwrap();
+    let restored = Layout::restore(&read, true, &known);
+
+    assert_eq!(
+        restored.layout.label_of(restored.tabs[0].tab),
+        Some("edge-1")
+    );
+    assert_eq!(restored.layout.label_of(restored.tabs[1].tab), None);
+    // The name is the tab's own: the host's label is as it was.
+    assert!(matches!(
+        &restored.tabs[0].saved,
+        SavedTab::Host { name, label: Some(label), .. } if name == "r1" && label == "edge-1"
+    ));
+    // Saved again, it is the same.
+    assert_eq!(restored.layout.save(), saved);
 }

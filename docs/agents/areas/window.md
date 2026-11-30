@@ -139,36 +139,51 @@ pane, index)` (index among the other tabs), `split` (moves the shown tab
   Known: a pane can shrink below the 5% a divider keeps (splitting a small
   one in two, closing panes), and any new layout during a drag drops its
   live ratio until the next pointer move.
-  Tab names and marks (#106, interface only but the bell preference).
-  `OpenSession.label` is a name the user gave a session tab (a double click
-  on the name, or "Rename tab" in the tab's menu; Enter keeps it, Escape
-  leaves it, an empty one gives the host's name back): `TabInfo.name` is
-  the label, `title` (the tooltip) stays the host's; a host tab's new name
-  is also sent to the core (`describeTab`), so a layout kept for later
-  restores it. The field is `[data-tab-rename]` in `PaneView` (focused
-  and selected as it appears, once: `untrack`; a blur keeps the name,
-  once). View tabs are not renamed. `unseen[tab]` (App) marks a tab that is
-  not shown: `onactivity` of `TerminalSession` (every output chunk) sets
-  `"output"`, `onbell` sets `"bell"` (kept over output). The bell is found in the raw
-  bytes (`BellScanner` in `bell.ts`, which skips the BEL that ends a title
-  or other OSC string) and not by xterm.js, which parses a hidden tab's
-  output only when it is shown;
-  a tab that is shown loses it (an effect). `TabInfo.unseen` draws
-  `[data-tab-mark=output|bell]` and `[data-tab-unseen]` on the tab. The
-  core's preference `bell` (`off`, `mark`, default, `sound`: a short
-  WebAudio beep, also for a tab that is shown) decides the bell; the output
-  mark is not a preference. `[data-tab-list]` (a pane with several tabs;
+  Tab names and marks (#106). A session tab can be given a name of its own
+  (a double click on the tab, or "Rename tab" in its menu; Enter keeps it,
+  Escape leaves it, an empty one gives the host's back). **The core keeps
+  it**: `Layout::rename_tab(tab, label)` (trimmed, at most `MAX_LABEL` = 80
+  characters, a view tab refused; the layout's revision rises) in
+  `Layout.labels`, serialised as `labels` (tab id -> name) in what the
+  interface is sent; `LayoutEdit::RenameTab`. `Windows::move_session` copies
+  it to the tab the session gets in the other window, so it goes with the
+  session into a window of its own, back on Dock back, and to the main
+  window when a window goes away (`hand_to_main`). A saved layout keeps it
+  (`SavedTab::Host.label`, `Local.label`, beside the host's own `name`) and
+  a restore gives it back, so the field of a restored tab opens with it and
+  an empty name gives the host's back. The interface shows
+  `layout.labels[tab] ?? session.name` (`App`, and `SessionWindow` for its
+  tab and its title); `TabInfo.renamed` is whether a name is given. The
+  field is `[data-tab-rename]` in `PaneView` (focused, then its text
+  selected after a tick, once: `untrack`; a blur keeps the name, once);
+  the double click is taken on the tab, which has captured the pointer.
+  View tabs are not renamed; session windows have neither rename nor the
+  list (the handlers are optional).
+  Marks: `TabMarks` (`tabMarks.svelte.ts`, tested in `tabMarks.test.ts`) is
+  the rule: a tab that is not shown is marked `"output"` when it printed
+  something and `"bell"` when it rang (the bell stays over output); a shown
+  tab gets no mark and loses its mark; the preference `bell` (the core's:
+  `off`, `mark` by default, `sound`, a short WebAudio beep also for a shown
+  tab) decides the bell, output is always marked. `TerminalSession` tells
+  the page `onactivity` (every output chunk) and `onbell`; the bell is
+  found in the raw bytes by `BellScanner` (`bell.ts`: a search for one byte
+  when there is no ESC in the chunk, else a walk that skips the BEL that
+  ends an OSC, and CAN and SUB abort a string as in xterm) and not by
+  xterm.js, which parses a hidden tab's output only when it is shown; with
+  the preference `off` nothing is scanned (`TerminalSession.test.ts` states
+  the wiring). `TabInfo.unseen` draws `[data-tab-mark=output|bell]` and
+  `[data-tab-unseen]`. `[data-tab-list]` (a pane with several tabs;
   `handlers.tabList`) opens the tab menu with every tab's full name and
-  marks (`[data-session-action=tab-<id>]`); a session window does not
-  have the list or rename (the handlers are optional). Tests:
-  `TabBar.test.ts`, the core's preference test, the smoke steps in
-  `tabsAndPanes` (the test server's `bell [seconds]` rings, `later` prints
-  after a delay). `TerminalSession.svelte` got two optional props
-  (`onbell`, `onactivity`) and a `BellScanner` fed in `onOutput`, nothing else. Not done: a colour of its own
-  for a tab (the issue names it; the role colour and environment colour
-  stay), and a rename is not kept for a quick connection. A renamed tab
-  moved to a window of its own shows the host's name there (the label lives
-  in the main page).
+  marks (`[data-session-action=tab-<id>]`). Tests: `tests/layout.rs`,
+  `tests/windows.rs` (the name follows a move and a Dock back),
+  `tests/layout_restore.rs`, `TabBar.test.ts`, `tabMarks.test.ts`,
+  `bell.test.ts`, `TerminalSession.test.ts`, the smoke steps in
+  `tabsAndPanes` and `sessionWindows` (the test server's `bell [seconds]`
+  rings, `later` prints after a delay). `TerminalSession.svelte` got two
+  optional props and the scanner call in `onOutput`, nothing else. Not
+  done: a colour of its own for a tab (the issue names it; the role and
+  environment colours stay), and no mark or sound for a bell in a session
+  window.
   Kept layouts (#104, `src/layout/saved.rs`, `library.rs`). `Layout::save`
   gives a `SavedLayout` (panes in a tree with their shares, tabs, the shown
   tab and the active pane by index in reading order); `Layout::restore(saved,

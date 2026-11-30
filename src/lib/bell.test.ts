@@ -49,4 +49,20 @@ describe("the bell", () => {
     expect(rings(`${ESC}[31mred${BEL}`)).toEqual([true]);
     expect(rings(`${ESC}${ESC}]0;x${BEL}${BEL}`)).toEqual([true]);
   });
+
+  test("CAN and SUB abort a string, so the next bell rings", () => {
+    expect(rings(`${ESC}]0;title\x18${BEL}`)).toEqual([true]);
+    expect(rings(`${ESC}]0;title\x1a${BEL}`)).toEqual([true]);
+    expect(rings(`${ESC}P1$r\x18${BEL}`)).toEqual([true]);
+  });
+
+  test("a chunk with no escape is searched whole, and leaves the state alone", () => {
+    const scanner = new BellScanner();
+    expect(scanner.feed(bytes("no escape here\r\n"))).toBe(false);
+    expect(scanner.feed(bytes(`ding${BEL}`))).toBe(true);
+    // Inside a title, the fast path must not be taken.
+    expect(scanner.feed(bytes(`${ESC}]0;t`))).toBe(false);
+    expect(scanner.feed(bytes(`still a title${BEL}`))).toBe(false);
+    expect(scanner.feed(bytes(`${BEL}`))).toBe(true);
+  });
 });

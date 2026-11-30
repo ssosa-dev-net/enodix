@@ -196,6 +196,7 @@
     viewOf,
   } from "./lib/layout";
   import ClosedTab from "./lib/ClosedTab.svelte";
+  import { TabMarks } from "./lib/tabMarks.svelte";
   import RestoreBar from "./lib/RestoreBar.svelte";
   import SaveLayout from "./lib/SaveLayout.svelte";
   import Save from "@lucide/svelte/icons/save";
@@ -260,9 +261,6 @@
     role: Role | null;
     /** The host and username, when logging in with a profile. */
     profileLogin?: { host: Host; username: string };
-    /** A name the user gave this tab (#106); the tab shows it instead of
-     * `name`, for this session only. */
-    label?: string;
     /**
      * A tab brought back by a restored layout (#104), not connected: it
      * shows its closed bar until the user connects it. Whether its host is
@@ -564,7 +562,7 @@
         delete sessions[tab];
         delete states[tab];
         delete sizes[tab];
-        delete unseen[tab];
+        marks.forget(tab);
       }
     }
   }
@@ -1014,7 +1012,7 @@
   /** The tab being renamed in its bar. */
   let renamingTab = $state<TabId | null>(null);
   /** What each tab not shown did since it was last shown. */
-  let unseen = $state<Record<TabId, "output" | "bell">>({});
+  const marks = new TabMarks();
 
   /** Ends a rename of `tab`: `name` is the new one, "" the default again,
    * null leaves it. The name is kept for this session (and in a layout kept
@@ -1026,25 +1024,25 @@
       requestKeys();
       return;
     }
+    // The core keeps the name, so that it goes with the session into a
+    // window and back, and into a layout kept for later.
     const label = name.trim();
-    session.label = label === "" || label === session.name ? undefined : label;
-    if (session.source.kind === "target") {
-      const saved = savedOf(
-        session.source.target,
-        session.label ?? session.name,
-      );
-      if (saved)
-        void edit({ kind: "describeTab", tab, saved }, undefined, false);
-    }
+    void edit(
+      {
+        kind: "renameTab",
+        tab,
+        label: label === session.name ? null : label,
+      },
+      undefined,
+      false,
+    );
     requestKeys();
   }
 
   /** The tab printed something: marked if it is not shown. A bell counts
    * for more and is not taken back by output after it. */
   function noteActivity(tab: TabId, kind: "output" | "bell") {
-    if (placement.get(tab)?.shown) return;
-    if (unseen[tab] === "bell" || unseen[tab] === kind) return;
-    unseen[tab] = kind;
+    marks.note(tab, kind, !!placement.get(tab)?.shown);
   }
 
   let ringer: AudioContext | undefined;
@@ -1065,17 +1063,17 @@
   }
 
   function ring(tab: TabId) {
-    const bell = preferences.current.bell;
-    if (bell === "off") return;
-    noteActivity(tab, "bell");
-    if (bell === "sound") beep();
+    marks.ring(
+      tab,
+      preferences.current.bell,
+      !!placement.get(tab)?.shown,
+      beep,
+    );
   }
 
   // A tab that is shown has been seen.
   $effect(() => {
-    for (const key of Object.keys(unseen)) {
-      if (placement.get(Number(key))?.shown) delete unseen[Number(key)];
-    }
+    marks.seen((tab) => !!placement.get(tab)?.shown);
   });
 
   const handlers: PaneHandlers = {
@@ -1101,14 +1099,14 @@
       if (!session) return null;
       return {
         view: null,
-        name: session.label ?? session.name,
+        name: layout?.labels?.[tab] ?? session.name,
         title: session.title,
         role: roleOf(session),
         environment: safetyOf(session).environment,
         state: tabState(tab),
         member: inGroup(tab),
-        unseen: unseen[tab] ?? null,
-        renamed: !!session.label,
+        unseen: marks.of(tab),
+        renamed: !!layout?.labels?.[tab],
       };
     },
     activate: (tab) => {
