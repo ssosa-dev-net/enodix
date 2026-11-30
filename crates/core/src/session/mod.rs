@@ -563,6 +563,16 @@ pub enum OpenError {
     /// accept the new one.
     #[error("the device's host key has changed; the connection was refused")]
     HostKeyChanged,
+    /// The device signed the key exchange with a host key or algorithm
+    /// other than the one the two sides agreed (russh's
+    /// `WrongServerSig`): refused before any host-key question, as a
+    /// downgrade by someone in the middle would look the same.
+    #[error(
+        "the device's host key signature did not match the algorithm agreed in the key \
+         exchange, so the connection was refused: this can mean someone in the middle of \
+         the connection"
+    )]
+    HostKeySignature,
     /// The trusted host keys could not be read, or the key could not be
     /// saved.
     #[error("{0}")]
@@ -699,6 +709,11 @@ impl OpenError {
             }
             Self::HostKeyChanged => "If the device was replaced or reinstalled, check its new \
                 fingerprint with the device, then connect again and replace the key."
+                .into(),
+            Self::HostKeySignature => "Do not connect until the network path to the device is \
+                checked. An old device that offers one algorithm and signs with another (SHA-1 \
+                where it offers SHA-2) is refused the same way, with Legacy crypto on or off, as \
+                OpenSSH refuses it: its SSH server needs updating."
                 .into(),
             Self::JumpHost { name, error } => {
                 return error.advice().map(|advice| {

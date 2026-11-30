@@ -1887,6 +1887,7 @@ async fn connect_and_log_in(
                 hop.legacy_crypto,
             )
             .map_or_else(|| protocol(russh::Error::KexInit), OpenError::Negotiation)),
+            Err(ClientError::Ssh(russh::Error::WrongServerSig)) => Err(OpenError::HostKeySignature),
             Err(ClientError::Ssh(error)) => Err(protocol(error)),
         }
     }

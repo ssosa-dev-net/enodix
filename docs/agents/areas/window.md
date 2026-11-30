@@ -1440,7 +1440,14 @@ split-right|split-down|close-pane` (new tab and multi-send only where
   Before, each placed itself (the vault card centred, the job bar centred
   at z-index 30, the others at the bottom right), and they covered each
   other's buttons at some widths. The top-right cards (`DataNotice`,
-  `AgentQuestionCard`) are not in it. Tests: `src/lib/BottomNotices.test.ts`
+  `AgentQuestionCard`) are not in it. The restore bar's card used to sit
+  inside the pane area; in the column it also shows over a view tab
+  (its offer only appears with no tab open, its closed-tabs card while
+  restored tabs are still closed). Known limit: the column grows up to
+  3.5rem from the top (`max-height: calc(100vh - 6rem)`), so in a short
+  window with several notices up it can meet the credential question
+  card at the top right (`z-index: 13`, under the column's 19); the
+  column scrolls rather than grow further. Tests: `src/lib/BottomNotices.test.ts`
   (the job bar, the vault card and the restore bar mounted together through
   `src/test/BottomNoticesHarness.svelte`: in the column, each `static`;
   the interface tests read the components' styles, `css` in
