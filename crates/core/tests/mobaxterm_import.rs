@@ -89,7 +89,7 @@ fn the_export_gives_its_sessions_with_their_folders_and_settings() {
     assert!(core
         .left_out
         .iter()
-        .any(|reason| reason.contains("C\\Keys\\lab.ppk")));
+        .any(|reason| reason.contains("_CurrentDrive_\\Keys\\lab.ppk")));
     assert_eq!(core.fields[0].value, "Core router, caf\u{e9} side");
 
     let telnet = session(&moba, "Lab/Routers/sw-telnet");
