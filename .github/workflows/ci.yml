@@ -102,21 +102,9 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          # TEMPORARY (proof for the flaky fix, to be reverted): the step
-          # repeated under load, the failures counted.
-          cargo test -p enodix-core --test serial_lrzsz --no-run
-          for i in 1 2 3 4 5 6; do (timeout 2400 sh -c 'while :; do :; done' &); done
-          fails=0
-          for i in $(seq 1 ${REPEATS:-24}); do
-            if cargo test -p enodix-core --test serial_lrzsz -- --ignored > "lrzsz-$i.log" 2>&1 \
-              && grep -q "test result: ok. 8 passed; 0 failed; 0 ignored" "lrzsz-$i.log"; then
-              echo "run $i ok"
-            else
-              fails=$((fails+1)); echo "run $i FAILED"; grep -A4 "panicked\|test result" "lrzsz-$i.log" | head -20
-            fi
-          done
-          echo "REPEAT RESULT: $fails failures of ${REPEATS:-24} runs of the step (8 tests each)"
-          test "$fails" = 0
+          cargo test -p enodix-core --test serial_lrzsz -- --ignored | tee lrzsz.log
+          # Un-ignored or renamed tests would run none and stay green.
+          grep -q "test result: ok. 8 passed; 0 failed; 0 ignored" lrzsz.log
 
       # Off in every other build (the `escape-tests` feature of enodix-core):
       # this test binary starts processes through WMI and names a false
