@@ -430,7 +430,8 @@ The core's integration tests and their support, the interface tests, the contain
   unit test inside the core; `npm test` runs it with the rest).
   `support/raw.rs`: `RawDevice` speaks raw bytes (`sending(pieces)`,
   `sending_then_closing` with an orderly close, `negotiating_forever`,
-  `ping_pong`, `reading_slowly`; `sent()`, `received()`, `refusals()`).
+  `ping_pong`, `reading_slowly`, `reading_when_let_go` with `let_go()`;
+  `sent()`, `received()`, `refusals()`).
   `support/memory.rs`: `resident()`, `open_handles()` (Windows handles,
   Linux descriptors), `Peak`, `exclusive().await` (one measuring test at a
   time in a file; `transfer_memory.rs` uses it too). Helpers

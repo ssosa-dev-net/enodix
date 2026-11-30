@@ -3763,9 +3763,13 @@ fn session_decide_host_key(
 /// terminal's replies, mouse reports) to `id` only
 /// (`Windows::input_targets`). `paste`: the id the interface gives all lines
 /// of one paste, so a paste that stops a snippet's steps is refused whole.
+///
+/// A pasted line waits until the session has room for input (#98): a
+/// device that takes input slowly holds the rest of the paste back here,
+/// and the interface sends the next line only once this one is answered.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn session_input(
+async fn session_input(
     app: AppHandle,
     shell: State<'_, Shell>,
     manager: State<'_, SessionManager>,
@@ -3778,18 +3782,39 @@ fn session_input(
     origin: InputOrigin,
     paste: Option<u64>,
     token: Option<PasteToken>,
+) -> Result<(), String> {
+    // A paste goes only to `id` (`Windows::input_targets`). Waited for
+    // before the checks below, so they see the session as it is when the
+    // line goes. A session gone ends the wait, and the checks refuse.
+    if matches!(origin, InputOrigin::Pasted | InputOrigin::GroupPaste) {
+        let _ = manager.input_room(SessionId(id)).await;
+    }
+    session_input_now(
+        &app, &shell, &manager, &tabs, &runs, &records, &gate, id, data, origin, paste, token,
+    );
+    Ok(())
+}
+
+/// [`session_input`] once a pasted line has room.
+#[allow(clippy::too_many_arguments)]
+fn session_input_now(
+    app: &AppHandle,
+    shell: &Shell,
+    manager: &SessionManager,
+    tabs: &Tabs,
+    runs: &StepRuns,
+    records: &SessionRecords,
+    gate: &PasteGate,
+    id: u64,
+    data: Vec<u8>,
+    origin: InputOrigin,
+    paste: Option<u64>,
+    token: Option<PasteToken>,
 ) {
     // A paste goes out only as the core planned it, with its token, while
     // the session is as it was planned (#116); text marked typed that
     // holds several lines, or is longer than typing, is no typing (#187).
-    let now = |id: u64| {
-        SessionNow::of(
-            &manager,
-            &records,
-            SessionId(id),
-            shell.workspace().as_ref(),
-        )
-    };
+    let now = |id: u64| SessionNow::of(manager, records, SessionId(id), shell.workspace().as_ref());
     let admitted = match origin {
         InputOrigin::Pasted => gate.pasted(token.as_ref(), SessionId(id), &data, None, now(id)),
         InputOrigin::GroupPaste => {
@@ -3837,7 +3862,7 @@ fn session_input(
     }
     // Who waits for the next line of the group's typing.
     if origin == InputOrigin::Typed {
-        group::GroupWaiting::announce(&app, &manager, &group);
+        group::GroupWaiting::announce(app, manager, &group);
     }
 }
 
