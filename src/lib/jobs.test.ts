@@ -1,15 +1,16 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { versionTime } from "./jobs";
+
+// Local time is pinned, so the expected text is a literal.
+vi.stubEnv("TZ", "Europe/Madrid");
 
 describe("versionTime", () => {
   it("shows a UTC name in local time", () => {
-    const utc = new Date(Date.UTC(2026, 10, 1, 5, 30, 0));
-    const pad = (n: number) => String(n).padStart(2, "0");
-    const local =
-      `${utc.getFullYear()}-${pad(utc.getMonth() + 1)}-${pad(utc.getDate())} ` +
-      `${pad(utc.getHours())}:${pad(utc.getMinutes())}:00`;
-    expect(versionTime("2026-11-01_05-30-00Z")).toBe(local);
-    expect(versionTime("2026-11-01_05-30-00Z_3")).toBe(`${local} (3)`);
+    // Madrid is UTC+1 on 2026-11-01.
+    expect(versionTime("2026-11-01_05-30-00Z")).toBe("2026-11-01 06:30:00");
+    expect(versionTime("2026-11-01_05-30-00Z_3")).toBe(
+      "2026-11-01 06:30:00 (3)",
+    );
   });
 
   it("shows an older, local name as it is", () => {

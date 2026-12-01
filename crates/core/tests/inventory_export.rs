@@ -302,3 +302,27 @@ fn choices_are_exported_as_written_in_the_files() {
     assert_eq!(settings["encoding"], "iso-8859-1");
     assert_eq!(settings["terminal_type"], "xterm-256color");
 }
+
+#[test]
+fn the_config_history_retention_is_exported_with_the_other_settings() {
+    let export = all();
+    let core = &host(&export, "Madrid/core-r1.yaml").settings;
+    assert_eq!((core.backup_keep_versions, core.backup_keep_days), (0, 0));
+
+    let temp = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        temp.path().join("_folder.yaml"),
+        "backup_keep_versions: 7\n",
+    )
+    .unwrap();
+    std::fs::write(
+        temp.path().join("r1.yaml"),
+        "address: 10.0.0.1\nbackup_keep_days: 30\n",
+    )
+    .unwrap();
+    let workspace = Workspace::open(temp.path()).unwrap();
+    let json = serde_json::to_value(export_of(&workspace, Limit::All)).unwrap();
+    let settings = &json["hosts"][0]["settings"];
+    assert_eq!(settings["backup_keep_versions"], 7);
+    assert_eq!(settings["backup_keep_days"], 30);
+}

@@ -787,7 +787,13 @@ fn version_entries(folder: &Path) -> Result<Vec<(String, DateTime<Utc>)>, Config
     }
     found.sort_by(|(a, a_at), (b, b_at)| {
         let key = |id: &str, at: &Option<DateTime<Utc>>| {
-            (*at, split_id(id).map_or(1, |(_, n)| n), id.to_string())
+            // At the same instant a UTC name ranks above a local one.
+            (
+                *at,
+                id.contains('Z'),
+                split_id(id).map_or(1, |(_, n)| n),
+                id.to_string(),
+            )
         };
         key(b, b_at).cmp(&key(a, a_at))
     });

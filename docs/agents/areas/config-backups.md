@@ -341,6 +341,12 @@ left: [(HostId, String)] }`, under the save lock, gives each host whose
   inherited limit and a host 0), `settings.rs`
   (`backup_retention_keeps_everything_by_default_...`). Smoke `jobs`: the
   host editor sets both (written to the host file). Not in
-  `ExportedSettings` (the inventory export and the Python bridge): it
-  governs the app store, not a connection. Known limit: pruning deletes
-  files for good; there is no undo.
+  In `ExportedSettings` (the inventory export, so the Python bridge too) as
+  `backup_keep_versions` and `backup_keep_days` (`inventory_export.rs`).
+  Known limits: pruning deletes files for good; there is no undo. A clock
+  once far ahead leaves its name on later versions (with `_2`, `_3`...)
+  until real time catches up, because a version is never named before the
+  newest. At the same instant a `Z` name sorts above an old local one.
+  Not verified: an old local name from a repeated hour (resolved by the
+  file's modification time, `stamp_instant`); `chrono::Local` follows the
+  machine's zone and a test cannot pin one portably (Windows ignores `TZ`).

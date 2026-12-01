@@ -1237,25 +1237,9 @@ fn the_hour_a_local_clock_repeats_does_not_confuse_the_latest_version() {
     let configs = clocked(temp.path(), &at);
     let host = HostId::new("r1.yaml");
 
-    let first = configs
-        .save(
-            "ws",
-            &host,
-            "hostname a
-",
-            None,
-        )
-        .unwrap();
+    let first = configs.save("ws", &host, "hostname a\n", None).unwrap();
     *at.lock().unwrap() = Utc.with_ymd_and_hms(2026, 11, 1, 6, 30, 0).unwrap();
-    let second = configs
-        .save(
-            "ws",
-            &host,
-            "hostname b
-",
-            None,
-        )
-        .unwrap();
+    let second = configs.save("ws", &host, "hostname b\n", None).unwrap();
     let (SaveOutcome::Saved { version: first }, SaveOutcome::Saved { version: second }) =
         (first, second)
     else {
@@ -1277,15 +1261,7 @@ fn the_hour_a_local_clock_repeats_does_not_confuse_the_latest_version() {
     // The latest is the second one: the same text is unchanged since it,
     // and the first text is a change.
     assert_eq!(
-        configs
-            .save(
-                "ws",
-                &host,
-                "hostname b
-",
-                None
-            )
-            .unwrap(),
+        configs.save("ws", &host, "hostname b\n", None).unwrap(),
         SaveOutcome::Unchanged {
             version: second.clone()
         }
@@ -1301,19 +1277,9 @@ fn a_clock_set_back_never_puts_a_new_version_before_the_newest() {
     ));
     let configs = clocked(temp.path(), &at);
     let host = HostId::new("r1.yaml");
-    configs
-        .save(
-            "ws", &host, "a
-", None,
-        )
-        .unwrap();
+    configs.save("ws", &host, "a\n", None).unwrap();
     *at.lock().unwrap() = Utc.with_ymd_and_hms(2026, 11, 1, 5, 0, 0).unwrap();
-    let later = configs
-        .save(
-            "ws", &host, "b
-", None,
-        )
-        .unwrap();
+    let later = configs.save("ws", &host, "b\n", None).unwrap();
     assert_eq!(
         configs.versions("ws", &host).unwrap()[0].id,
         later.version()
@@ -1332,42 +1298,20 @@ fn versions_named_in_local_time_before_utc_names_are_still_read_and_ordered() {
     fs::create_dir_all(&folder).unwrap();
     // Left by an older app: local times, far from now in either direction.
     for (name, text) in [
-        (
-            "2020-01-01_00-00-00",
-            "old
-",
-        ),
-        (
-            "2020-01-01_00-00-00_2",
-            "older but second
-",
-        ),
-        (
-            "2020-01-01_00-00-00_10",
-            "tenth
-",
-        ),
+        ("2020-01-01_00-00-00", "old\n"),
+        ("2020-01-01_00-00-00_2", "older but second\n"),
+        ("2020-01-01_00-00-00_10", "tenth\n"),
     ] {
         fs::write(folder.join(format!("{name}.txt")), text).unwrap();
     }
     // Unchanged against the newest old one (the tenth), not renamed.
     assert_eq!(
-        configs
-            .save(
-                "ws", &host, "tenth
-", None
-            )
-            .unwrap(),
+        configs.save("ws", &host, "tenth\n", None).unwrap(),
         SaveOutcome::Unchanged {
             version: "2020-01-01_00-00-00_10".into()
         }
     );
-    let saved = configs
-        .save(
-            "ws", &host, "new
-", None,
-        )
-        .unwrap();
+    let saved = configs.save("ws", &host, "new\n", None).unwrap();
     let ids: Vec<String> = configs
         .versions("ws", &host)
         .unwrap()
@@ -1385,8 +1329,7 @@ fn versions_named_in_local_time_before_utc_names_are_still_read_and_ordered() {
     );
     assert_eq!(
         configs.read("ws", &host, "2020-01-01_00-00-00").unwrap(),
-        "old
-"
+        "old\n"
     );
     let listed = configs
         .backed_up("ws", std::slice::from_ref(&host))
@@ -1407,15 +1350,7 @@ fn four_days(temp: &TempDir) -> (ConfigStore, HostId, Vec<String>) {
     for day in 1..=4 {
         *at.lock().unwrap() = Utc.with_ymd_and_hms(2026, 6, day, 12, 0, 0).unwrap();
         configs
-            .save(
-                "ws",
-                &host,
-                &format!(
-                    "hostname r{day}
-"
-                ),
-                None,
-            )
+            .save("ws", &host, &format!("hostname r{day}\n"), None)
             .unwrap();
     }
     let ids = kept_ids(&configs, &host);
@@ -1455,11 +1390,7 @@ fn keeping_n_versions_deletes_the_older_ones_and_never_the_newest() {
     assert_eq!(kept_ids(&configs, &host), ids[..2]);
     // The files are gone, the kept ones read.
     assert!(configs.read("ws", &host, &ids[3]).is_err());
-    assert_eq!(
-        configs.read("ws", &host, &ids[0]).unwrap(),
-        "hostname r4
-"
-    );
+    assert_eq!(configs.read("ws", &host, &ids[0]).unwrap(), "hostname r4\n");
     // Pruning again changes nothing.
     assert!(configs
         .prune("ws", &host, Retention::from_settings(2, 0))
@@ -1497,12 +1428,7 @@ fn both_limits_apply_and_what_is_not_a_version_is_left_alone() {
     let temp = TempDir::new().unwrap();
     let (configs, host, ids) = four_days(&temp);
     let folder = configs.host_folder("ws", &host).unwrap();
-    fs::write(
-        folder.join("notes.txt"),
-        "mine
-",
-    )
-    .unwrap();
+    fs::write(folder.join("notes.txt"), "mine\n").unwrap();
     fs::write(folder.join(".unchanged"), "x").unwrap();
     // 3 versions and 1 day: whichever removes more wins (the day: 2 stay).
     configs
@@ -1532,11 +1458,7 @@ backup_keep_versions: 2
             ("Site/r1.yaml", host(&server, "eos")),
             (
                 "Site/r2.yaml",
-                format!(
-                    "{}backup_keep_versions: 0
-",
-                    host(&server, "eos")
-                ),
+                format!("{}backup_keep_versions: 0\n", host(&server, "eos")),
             ),
         ],
     );
@@ -1570,4 +1492,39 @@ backup_keep_versions: 2
         .read(id(&workspace), &HostId::new("Site/r1.yaml"), newest)
         .unwrap();
     assert!(text.contains("interface Loopback3"), "{text}");
+}
+
+#[test]
+fn a_utc_name_outranks_an_old_local_name_of_the_same_second() {
+    use chrono::Local;
+    let temp = TempDir::new().unwrap();
+    let instant = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+    let at = std::sync::Arc::new(std::sync::Mutex::new(instant));
+    let configs = clocked(temp.path(), &at);
+    let host = HostId::new("r1.yaml");
+    let folder = configs.host_folder("ws", &host).unwrap();
+    fs::create_dir_all(&folder).unwrap();
+    // An older app named a version by the local time of the very second
+    // the clock now reads (whatever zone this machine is in).
+    let old = instant
+        .with_timezone(&Local)
+        .format("%Y-%m-%d_%H-%M-%S")
+        .to_string();
+    fs::write(folder.join(format!("{old}.txt")), "old\n").unwrap();
+
+    let saved = configs.save("ws", &host, "new\n", None).unwrap();
+    let ids: Vec<String> = configs
+        .versions("ws", &host)
+        .unwrap()
+        .into_iter()
+        .map(|v| v.id)
+        .collect();
+    assert_eq!(ids, [saved.version().to_string(), old]);
+    // The newest is the new one: its text is unchanged, the old one's is not.
+    assert_eq!(
+        configs.save("ws", &host, "new\n", None).unwrap(),
+        SaveOutcome::Unchanged {
+            version: saved.version().to_string()
+        }
+    );
 }
