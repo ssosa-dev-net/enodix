@@ -27,7 +27,7 @@ use enodix_core::import::csv::{
     ProfileChoice, Separator,
 };
 use enodix_core::import::mobaxterm::MobaXterm;
-use enodix_core::import::nornir::{NornirImport, NornirInventory, NornirPreview};
+use enodix_core::import::nornir::{GroupFolder, NornirImport, NornirInventory, NornirPreview};
 use enodix_core::import::putty::Putty;
 use enodix_core::import::securecrt::SecureCrt;
 use enodix_core::import::sessions::{Session, SessionImport, SessionPreview};
@@ -1855,8 +1855,20 @@ impl NornirFiles {
     }
 }
 
+/// How a Nornir import reads its files (#144): `ansible` for one Ansible
+/// inventory in `hosts`, and `group_folders` (`first`, `last` or none) to
+/// keep groups as folders.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct NornirOptions {
+    ansible: bool,
+    group_folders: Option<String>,
+}
+
 /// Reads a Nornir simple inventory (a hosts file, and a groups and a
-/// defaults file if given) and shows what importing it into `target` would
+/// defaults file if given; or, with `ansible`, one Ansible inventory file in
+/// `hosts`; `group_folders` is `first` or `last` to keep groups as folders)
+/// and shows what importing it into `target` would
 /// do; writes nothing.
 #[tauri::command]
 fn nornir_import_preview(
@@ -1866,10 +1878,27 @@ fn nornir_import_preview(
     groups: Option<PathBuf>,
     defaults: Option<PathBuf>,
     target: String,
+    options: Option<NornirOptions>,
 ) -> Result<NornirPreview, String> {
-    let inventory = NornirInventory::read(&hosts, groups.as_deref(), defaults.as_deref())
-        .map_err(|error| error.to_string())?;
-    let import = NornirImport { inventory, target };
+    let options = options.unwrap_or_default();
+    // An Ansible inventory is the one file `hosts` (#144).
+    let inventory = if options.ansible {
+        NornirInventory::read_ansible(&hosts)
+    } else {
+        NornirInventory::read(&hosts, groups.as_deref(), defaults.as_deref())
+    }
+    .map_err(|error| error.to_string())?;
+    let group_folders = match options.group_folders.as_deref() {
+        None | Some("") | Some("none") => None,
+        Some("first") => Some(GroupFolder::First),
+        Some("last") => Some(GroupFolder::Last),
+        Some(other) => return Err(format!("{other} is not a way to pick a group's folder")),
+    };
+    let import = NornirImport {
+        inventory,
+        target,
+        group_folders,
+    };
     let preview =
         read(&shell, |workspace| import.preview(workspace))?.map_err(|error| error.to_string())?;
     *files.lock() = Some(import);

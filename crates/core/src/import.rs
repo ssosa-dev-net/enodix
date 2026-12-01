@@ -14,6 +14,7 @@ use crate::names;
 use crate::workspace::import::{HostWrite, ImportedValues, WriteOutcome};
 use crate::workspace::{CustomField, HostId, Settings, Workspace};
 
+pub mod ansible;
 pub mod csv;
 pub mod mobaxterm;
 pub mod nornir;
@@ -208,6 +209,18 @@ pub(crate) fn write_planned(
     replace: &[HostId],
     report: &mut ImportReport,
 ) {
+    write_planned_in(workspace, planned, &[], replace, report);
+}
+
+/// As [`write_planned`]; the folders it creates that are in
+/// `folder_settings` get those settings.
+pub(crate) fn write_planned_in(
+    workspace: &mut Workspace,
+    planned: &[Planned<'_>],
+    folder_settings: &[(String, crate::workspace::Settings)],
+    replace: &[HostId],
+    report: &mut ImportReport,
+) {
     let entry = |planned: &Planned<'_>, host: Option<HostId>, reason: Option<String>| ReportEntry {
         line: planned.line,
         name: planned.name.to_string(),
@@ -232,7 +245,7 @@ pub(crate) fn write_planned(
             _ => {}
         }
     }
-    let written = workspace.write_imported(writes);
+    let written = workspace.write_imported_in(writes, folder_settings);
     let mut outcomes = written.outcomes.into_iter();
 
     for planned in planned {

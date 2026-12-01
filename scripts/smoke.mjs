@@ -3830,6 +3830,8 @@ async function main() {
     step,
   });
 
+  await ansibleImport({ evaluate, fillForm, text, screenshot, step });
+
   await jobs({
     evaluate,
     mouse,
@@ -7429,6 +7431,83 @@ async function nornirImport({
     async () => !(await exists(dialog)),
   );
   step("a Nornir re-import with nothing new or ticked offers no import");
+}
+
+/**
+ * An Ansible inventory read on the Nornir import's path, with its groups
+ * kept as folders (#144): the source chosen, the one file, the folders the
+ * preview lists, and the host written in the folder of its group.
+ */
+async function ansibleImport({ evaluate, fillForm, text, screenshot, step }) {
+  const json = (value) => JSON.stringify(value);
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const clickOn = (selector) => mouseClick(evaluate, selector);
+  const dialog = ".slot.view [data-view=nornir-import]";
+  const atStep = (name) => exists(`${dialog}[data-step=${name}]`);
+  const inventory = join(userData, "ansible-inventory.ini");
+  writeFileSync(
+    inventory,
+    [
+      "[ans-core]",
+      "ans-r1 ansible_host=10.9.0.1 ansible_port=2203",
+      "",
+      "[ans-site:children]",
+      "ans-core",
+      "",
+    ].join("\n"),
+  );
+  await clickOn("[data-add-menu]");
+  await clickOn("[data-add-entries] [data-open-nornir-import]");
+  await until("the Nornir import tab for Ansible", () => atStep("files"));
+  await evaluate(`(() => {
+    const set = (name, value) => {
+      const select = document.querySelector("${dialog} select[name=" + name + "]");
+      select.value = value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    };
+    set("nornir-source", "true");
+    set("nornir-target", "");
+  })()`);
+  await until("the single Ansible file input", async () => {
+    const inputs = await evaluate(
+      `[...document.querySelectorAll("${dialog} input[name^=nornir-]")].map((input) => input.name).join(" ")`,
+    );
+    return (
+      inputs.split(" ").includes("nornir-hosts") &&
+      !inputs.includes("nornir-groups")
+    );
+  });
+  await clickOn(`${dialog} input[name=nornir-group-folders]`);
+  await fillForm({ "nornir-hosts": inventory }, `${dialog} form`);
+  await until("the Ansible preview", () => atStep("preview"));
+  const rows = await evaluate(
+    `[...document.querySelectorAll("${dialog} [data-preview-host]")].map((row) => row.dataset.previewHost + ":" + row.dataset.outcome).join(" ")`,
+  );
+  if (rows !== "ans-r1:create") fail(`the Ansible preview rows ${json(rows)}`);
+  const folders = await evaluate(
+    `(document.querySelector("${dialog} [data-preview-folders]") || {}).textContent || ""`,
+  );
+  if (!folders.includes("ans-site, ans-site/ans-core"))
+    fail(`the preview's new folders ${json(folders)}`);
+  await screenshot("ansible-preview");
+  await clickOn(`${dialog} [data-nornir=import]`);
+  await until("the Ansible report", () => atStep("report"));
+  const host = readFileSync(
+    join(workspace, "ans-site", "ans-core", "ans-r1.yaml"),
+    "utf8",
+  );
+  const wanted = `address: 10.9.0.1\nport: 2203\ntags:\n- ans-core\n- ans-site\n`;
+  if (host !== wanted) fail(`ans-r1.yaml holds ${json(host)}`);
+  rmSync(join(workspace, "ans-site"), { recursive: true });
+  await clickOn(`${dialog} [data-nornir=close]`);
+  await until(
+    "the Ansible import tab closed",
+    async () => !(await exists(dialog)),
+  );
+  step(
+    "an Ansible INI inventory is read on the Nornir import's path, its groups kept as folders and its host written in the folder of its group",
+  );
 }
 
 /**

@@ -864,6 +864,8 @@ export interface NornirPreview {
   hosts: NornirPreviewHost[];
   /** Never imported: passwords, usernames, connection options, ... */
   skipped: ReportEntry[];
+  /** The folders the groups would make, parents first. */
+  newFolders: string[];
 }
 
 export interface NornirPreviewHost {
@@ -895,12 +897,17 @@ export function previewNornir(
   groups: string | null,
   defaults: string | null,
   target: string,
+  options: { ansible?: boolean; groupFolders?: "first" | "last" | null } = {},
 ) {
   return invoke<NornirPreview>("nornir_import_preview", {
     hosts,
     groups,
     defaults,
     target,
+    options: {
+      ansible: options.ansible ?? false,
+      groupFolders: options.groupFolders ?? null,
+    },
   });
 }
 
