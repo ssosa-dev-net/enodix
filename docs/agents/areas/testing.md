@@ -915,7 +915,11 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   environment from the registry, through portable-pty, not from the
   process that starts the app) so "Open with the system ssh" works; without it the smoke test
   prints a SKIPPED note and skips the system-ssh steps (`systemSshOnPath`
-  in `scripts/smoke.mjs`, on any platform with no `ssh`); writable: `out/`.
+  in `scripts/smoke.mjs`, on any platform with no `ssh`). The lent `ssh`
+  starts but may exit at once in the sandbox (status `0xC0000135`, a DLL
+  not found, #265), so the step checks only that the tab opens in place,
+  marked Insecure, and `leaveShown` leaves it by Disconnect or, once it has
+  ended, by its own New connection; writable: `out/`.
   The logon command (`sandbox-inside.ps1`, run as `WDAGUtilityAccount`, an
   administrator, elevated, no UAC) copies the app and the server to
   `C:\enodix` (the smoke writes beside the app), puts the fixture keys at
