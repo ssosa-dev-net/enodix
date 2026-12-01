@@ -1773,3 +1773,119 @@ async fn scp_cannot_resume_and_the_transfer_says_so() {
         "SCP cannot resume a transfer: it starts again from the beginning"
     );
 }
+
+// ---- #164: closing the host, eviction and a new try remove the kept parts
+
+#[tokio::test]
+async fn cancelling_then_closing_the_host_leaves_no_upload_part_on_the_device() {
+    let (server, remote) = sftp_server().await;
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "image.bin", &content(8 * MIB));
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+
+    let (id, mut watch) =
+        transfers.add(HOST, Transfer::upload(&path, "/image.bin").keep_part(true));
+    moving(&mut watch).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    transfers.cancel(id);
+    let Outcome::Cancelled { partial } = outcome(watch).await else {
+        panic!("not cancelled")
+    };
+    kept(&partial);
+    server.sftp_quirks().release();
+    assert_eq!(leftovers(&remote), 1);
+
+    transfers.close(HOST);
+    let started = Instant::now();
+    while transfers.busy(HOST) || leftovers(&remote) > 0 {
+        assert!(started.elapsed() < WAIT, "the part is still on the device");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(transfers.resume_kind(id), ResumeKind::Nothing);
+}
+
+#[tokio::test]
+async fn cancelling_then_closing_the_host_removes_the_local_part_of_a_download() {
+    let (server, remote) = sftp_server().await;
+    fs::write(remote.path().join("image.bin"), content(8 * MIB)).unwrap();
+    let local = TempDir::new().unwrap();
+    let target = local.path().join("image.bin");
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+
+    let (id, mut watch) = transfers.add(
+        HOST,
+        Transfer::download("/image.bin", &target).keep_part(true),
+    );
+    moving(&mut watch).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    transfers.cancel(id);
+    let Outcome::Cancelled { partial } = outcome(watch).await else {
+        panic!("not cancelled")
+    };
+    let part = PathBuf::from(kept(&partial));
+    server.sftp_quirks().release();
+    assert!(part.exists());
+
+    transfers.close(HOST);
+    assert!(!part.exists());
+    assert_eq!(transfers.resume_kind(id), ResumeKind::Nothing);
+}
+
+#[tokio::test]
+async fn a_new_transfer_to_the_same_target_removes_the_part_kept_before() {
+    let (server, remote) = sftp_server().await;
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "image.bin", &content(8 * MIB));
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+
+    let (id, mut watch) =
+        transfers.add(HOST, Transfer::upload(&path, "/image.bin").keep_part(true));
+    moving(&mut watch).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    transfers.cancel(id);
+    kept(&match outcome(watch).await {
+        Outcome::Cancelled { partial } => partial,
+        other => panic!("{other:?}"),
+    });
+    server.sftp_quirks().release();
+    assert_eq!(leftovers(&remote), 1);
+
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/image.bin"));
+    done(outcome(watch).await);
+    let started = Instant::now();
+    while leftovers(&remote) > 0 {
+        assert!(started.elapsed() < WAIT, "the older part is still there");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(transfers.resume_kind(id), ResumeKind::Nothing);
+}
+
+#[tokio::test]
+async fn an_ended_transfer_pushed_out_of_those_remembered_loses_its_part() {
+    let (server, remote) = sftp_server().await;
+    fs::write(remote.path().join("image.bin"), content(16 * MIB)).unwrap();
+    let local = TempDir::new().unwrap();
+    let transfers = engine(&server).await;
+    let mut parts = Vec::new();
+    for n in 0..66 {
+        let target = local.path().join(format!("copy{n}.bin"));
+        let (id, mut watch) = transfers.add(
+            HOST,
+            Transfer::download("/image.bin", &target).keep_part(true),
+        );
+        moving(&mut watch).await;
+        transfers.cancel(id);
+        let Outcome::Cancelled { partial } = outcome(watch).await else {
+            panic!("not cancelled")
+        };
+        parts.push((id, PathBuf::from(kept(&partial))));
+    }
+    assert!(!parts[0].1.exists(), "the oldest part is still there");
+    assert_eq!(transfers.resume_kind(parts[0].0), ResumeKind::Nothing);
+    let (id, part) = parts.last().unwrap();
+    assert!(part.exists());
+    assert_eq!(transfers.resume_kind(*id), ResumeKind::Available);
+}

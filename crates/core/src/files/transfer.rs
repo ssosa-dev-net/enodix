@@ -599,6 +599,8 @@ struct State {
     /// The latest failed or cancelled transfers, for [`Transfers::resume`]
     /// and the answer to why SCP cannot.
     ended: VecDeque<(TransferId, Ended)>,
+    /// Kept parts being removed, per host ([`Transfers::busy`]).
+    discarding: HashMap<String, usize>,
 }
 
 /// How many ended transfers the engine remembers.
@@ -666,6 +668,9 @@ struct Host {
     generation: u64,
     waiting: VecDeque<Queued>,
     running: Option<Running>,
+    /// Counts the closings, so that a transfer that ends after its host was
+    /// closed removes the part it kept instead of recording it.
+    closes: u64,
 }
 
 struct Queued {
@@ -714,8 +719,25 @@ impl Transfers {
     /// it comes first and the host has a link.
     pub fn add(&self, host: &str, transfer: Transfer) -> (TransferId, TransferWatch) {
         let (status, watch) = watch::channel(Status::Waiting);
+        let mut gone = Vec::new();
         let id = {
             let mut state = self.state.lock().unwrap();
+            if transfer.resume.is_none() {
+                // An older part kept for the same target is not offered
+                // any more (this transfer picks a new one): it goes.
+                let link = state.hosts.get(host).and_then(|h| h.link.clone());
+                let (older, rest): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut state.ended)
+                    .into_iter()
+                    .partition(|(_, ended)| {
+                        ended.host == host
+                            && ended.part.is_some()
+                            && ended.transfer.direction == transfer.direction
+                            && ended.transfer.local == transfer.local
+                            && ended.transfer.remote == transfer.remote
+                    });
+                state.ended = rest;
+                gone.extend(older.into_iter().map(|(_, e)| (e, link.clone())));
+            }
             state.next += 1;
             let id = TransferId(state.next);
             let entry = state.hosts.entry(host.to_owned()).or_default();
@@ -726,6 +748,7 @@ impl Transfers {
             });
             id
         };
+        self.discard(gone);
         self.pump(host);
         (id, TransferWatch { status: watch })
     }
@@ -773,31 +796,96 @@ impl Transfers {
     /// Cancels every transfer of `host`, waiting and running, and forgets
     /// its link (the Files tab closing).
     pub fn close(&self, host: &str) {
-        let ids: Vec<TransferId> = {
+        let (ids, gone) = {
             let mut state = self.state.lock().unwrap();
             let Some(entry) = state.hosts.get_mut(host) else {
                 return;
             };
-            entry.link = None;
+            let link = entry.link.take();
             entry.generation += 1;
+            entry.closes += 1;
+            if let Some(running) = entry.running.as_ref() {
+                running.keep.store(false, Ordering::Release);
+            }
             let ids: Vec<TransferId> = entry
                 .running
                 .iter()
                 .map(|r| r.id)
                 .chain(entry.waiting.iter().map(|queued| queued.id))
                 .collect();
-            state.ended.retain(|(_, ended)| ended.host != host);
-            ids
+            let (mine, rest): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut state.ended)
+                .into_iter()
+                .partition(|(_, ended)| ended.host == host);
+            state.ended = rest;
+            let gone: Vec<(Ended, Option<Link>)> = mine
+                .into_iter()
+                .map(|(_, ended)| (ended, link.clone()))
+                .collect();
+            (ids, gone)
         };
-        {
-            let state = self.state.lock().unwrap();
-            if let Some(running) = state.hosts.get(host).and_then(|h| h.running.as_ref()) {
-                running.keep.store(false, Ordering::Release);
-            }
-        }
+        self.discard(gone);
         for id in ids {
             self.cancel(id);
         }
+    }
+
+    /// Whether `host` still has a transfer running or kept parts being
+    /// removed (what closing its connection has to wait for).
+    pub fn busy(&self, host: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        state
+            .hosts
+            .get(host)
+            .is_some_and(|entry| entry.running.is_some())
+            || state.discarding.get(host).is_some_and(|n| *n > 0)
+    }
+
+    /// Removes the parts the ended transfers `gone` kept: local ones at
+    /// once, remote ones over the link given (while it is up), on the
+    /// runtime. A part that cannot be removed stays; nothing here fails.
+    /// Never called with the state locked.
+    fn discard(&self, gone: Vec<(Ended, Option<Link>)>) {
+        // The link is held until the part is removed: it may own the connection.
+        let mut remote: Vec<(String, Link, String)> = Vec::new();
+        for (ended, link) in gone {
+            let Some(part) = ended.part else { continue };
+            match ended.transfer.direction {
+                Direction::Download => {
+                    let _ = std::fs::remove_file(&part);
+                }
+                Direction::Upload => {
+                    if let Some(link) = link
+                        .filter(|link| matches!(link.inner, LinkInner::Sftp { .. }) && !link.lost())
+                    {
+                        remote.push((ended.host, link, part));
+                    }
+                }
+            }
+        }
+        if remote.is_empty() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        {
+            let mut state = self.state.lock().unwrap();
+            for (host, _, _) in &remote {
+                *state.discarding.entry(host.clone()).or_default() += 1;
+            }
+        }
+        let engine = self.clone();
+        runtime.spawn(async move {
+            for (host, link, part) in remote {
+                if let LinkInner::Sftp { sftp, .. } = &link.inner {
+                    let _ = remove_remote(sftp, &part).await;
+                }
+                let mut state = engine.state.lock().unwrap();
+                if let Some(n) = state.discarding.get_mut(&host) {
+                    *n = n.saturating_sub(1);
+                }
+            }
+        });
     }
 
     /// Forgets `host`'s link if it is the SCP link `link` (whoever asked
@@ -923,16 +1011,20 @@ impl Transfers {
             keep: keep.clone(),
         });
         let generation = entry.generation;
+        let closes = entry.closes;
         let engine = self.clone();
         let host = host.to_owned();
         tokio::spawn(async move {
             let outcome = run(&link, &queued.transfer, &queued.status, cancelled, keep).await;
             let protocol = link.protocol();
             let gone = matches!(&outcome, Outcome::Failed { error, .. } if error.connection_gone());
+            let mut leftovers: Vec<(Ended, Option<Link>)> = Vec::new();
             {
                 let mut state = engine.state.lock().unwrap();
+                let mut closed = false;
                 if let Some(entry) = state.hosts.get_mut(&host) {
                     entry.running = None;
+                    closed = entry.closes != closes;
                     if gone && entry.generation == generation {
                         entry.link = None;
                     }
@@ -947,17 +1039,24 @@ impl Transfers {
                     Outcome::Done(_) => None,
                 };
                 if let Some(part) = part {
-                    state.ended.push_back((
-                        queued.id,
-                        Ended {
-                            host: host.clone(),
-                            transfer: queued.transfer.clone(),
-                            part,
-                            protocol,
-                        },
-                    ));
+                    let ended = Ended {
+                        host: host.clone(),
+                        transfer: queued.transfer.clone(),
+                        part,
+                        protocol,
+                    };
+                    if closed {
+                        // The host was closed while this ran: nothing is
+                        // kept for a tab that is gone.
+                        leftovers.push((ended, Some(link.clone())));
+                    } else {
+                        state.ended.push_back((queued.id, ended));
+                    }
                     while state.ended.len() > ENDED_KEPT {
-                        state.ended.pop_front();
+                        if let Some((_, old)) = state.ended.pop_front() {
+                            let link = state.hosts.get(&old.host).and_then(|h| h.link.clone());
+                            leftovers.push((old, link));
+                        }
                     }
                 }
                 // Sent under the lock, so that a caller who sees the
@@ -965,6 +1064,7 @@ impl Transfers {
                 // waiting for a link).
                 queued.status.send_replace(Status::Finished(outcome));
             }
+            engine.discard(leftovers);
             engine.pump(&host);
         });
     }
@@ -1504,6 +1604,7 @@ async fn sftp_upload(
     // goes on being written under the same temporary name (never the
     // target in place, #168).
     let mut start = 0u64;
+    let mut had = 0u64;
     let mut resumed: Option<String> = None;
     if let Some(part) = &options.resume {
         let checking = async { check_upload_part(sftp, local, part).await };
@@ -1516,7 +1617,11 @@ async fn sftp_upload(
         };
         match checked {
             Ok(offer) => {
-                start = offer.bytes;
+                had = offer.bytes;
+                // The requests in flight when it stopped may have landed
+                // out of order, leaving a hole before the end that the
+                // tail check does not see: that window is sent again.
+                start = offer.bytes.saturating_sub(super::sftp::WRITE_WINDOW);
                 resumed = Some(part.clone());
             }
             Err(error @ TransferError::ResumeRefused(_)) => {
@@ -1678,7 +1783,7 @@ async fn sftp_upload(
         () = cancelled(cancel.clone()) => None,
         copied = while_connected(sftp, copying) => Some(copied),
     };
-    let worth_keeping = start > 0 || written.load(Ordering::Acquire) > 0;
+    let worth_keeping = had > 0 || written.load(Ordering::Acquire) > 0;
     let keep = can_keep && progress.keeping();
     let sent = match copied {
         None if keep && worth_keeping => {

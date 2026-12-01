@@ -400,16 +400,29 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
     back from the device and compared with the local file at the same
     place; a mismatch is `TransferError::ResumeRefused`, the part is removed
     and the outcome says so. **No hash**: russh-sftp 3.0.1 hides the raw
-    session, so `check-file` (a device hash) cannot be asked; a hole earlier
-    in a part would not be seen (OpenSSH writes in order). An upload resumed
-    goes on with `open_write_at` at the part's size into the same temporary
+    session, so `check-file` (a device hash) cannot be asked. The tail is
+    narrower than the write window, so an upload resumed starts at
+    `have - WRITE_WINDOW` (`sftp::WRITE_WINDOW`, 2 MiB: the requests in
+    flight are sent again; `ResumeOffer.bytes` still says `have`, and
+    `worth_keeping` uses `had`) and a hole from out-of-order writes cannot
+    pass. (No test: the test server writes in order.) An upload resumed
+    goes on with `open_write_at` at that offset into the same temporary
     name (the rename probe is skipped: the device renamed when it made the
     part) and hashes the local file from the start (the first bytes are only
     hashed), so `Done.hashes` covers the whole file; a download appends to
     the same `.part` after `open_read_at`. Progress starts at the offset.
     `close(host)` clears the running transfer's keep flag (`Running.keep`,
-    read through `Progress::keeping` when it stops), so closing the tab
-    still removes the part. File jobs never set `keep_part`. The Files tab:
+    read through `Progress::keeping` when it stops, cleared in the same
+    lock that takes the ended entries), and `Transfers::discard` removes the
+    parts of the host's ended entries (remote ones over the link `close`
+    held, on the runtime; local ones with `remove_file`; a failure is
+    ignored). The same happens to an entry evicted past `ENDED_KEPT`, to a
+    transfer that ends after its host was closed (`Host.closes` differs) and
+    to an older kept part when a new, non-resume transfer to the same
+    target is added. `Transfers::busy(host)` (running or discarding) is what
+    `drop_after_cancelled` waits for before dropping the connection. At
+    quit the removal over the link is best effort (the runtime may stop
+    first). File jobs never set `keep_part`. The Files tab:
     **Resume** (`[data-transfer-action=resume]`) on a failed or cancelled
     row asks `files_check_resume`, then the transfer question (with
     `[data-files-transfer-detail]`: what was checked) and, on **Resume**,

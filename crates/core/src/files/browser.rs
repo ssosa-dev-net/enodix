@@ -475,7 +475,7 @@ impl FileBrowsers {
         let transfers = self.transfers.clone();
         runtime.spawn(async move {
             let _ = tokio::time::timeout(CLOSE_WAIT, async {
-                while hosts.iter().any(|host| transfers.running(host).is_some()) {
+                while hosts.iter().any(|host| transfers.busy(host)) {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             })

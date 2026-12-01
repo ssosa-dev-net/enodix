@@ -26,6 +26,10 @@ const REQUESTS_IN_FLIGHT: usize = 64;
 /// The size of each write request.
 const WRITE_SIZE: u32 = 32 * 1024;
 
+/// The bytes of writes that may be in flight, which can land out of order
+/// when a transfer stops.
+pub(super) const WRITE_WINDOW: u64 = REQUESTS_IN_FLIGHT as u64 * WRITE_SIZE as u64;
+
 /// How many connect timeouts the device may send no byte for before the
 /// stall rule fires (#164; the spec's rule counts bytes, not requests).
 pub(super) const STALL_TIMEOUTS: u32 = 3;
@@ -599,6 +603,7 @@ impl Sftp {
         Ok(RemoteReader {
             file,
             path: path.into(),
+            stall: Stall::new(shared),
             shared: shared.clone(),
         })
     }
@@ -641,6 +646,7 @@ impl Sftp {
         Ok(RemoteWriter {
             file,
             path: path.into(),
+            stall: Stall::new(shared),
             shared: shared.clone(),
         })
     }
@@ -657,8 +663,65 @@ impl Sftp {
         Ok(RemoteWriter {
             file,
             path: path.into(),
+            stall: Stall::new(shared),
             shared: shared.clone(),
         })
+    }
+}
+
+/// The stall rule for a stream's own polls: while a poll waits, the clock
+/// restarts at every byte the device sends; with none for the stall limit
+/// the poll fails as timed out. (The request timeout of russh-sftp is only
+/// a backstop, #164.)
+struct Stall {
+    sleep: Pin<Box<tokio::time::Sleep>>,
+    seen: u64,
+    /// Whether the last poll was left waiting (the clock runs).
+    waiting: bool,
+}
+
+impl Stall {
+    fn new(shared: &Shared) -> Self {
+        Self {
+            sleep: Box::pin(tokio::time::sleep(shared.timeout)),
+            seen: shared.received.load(Ordering::Acquire),
+            waiting: false,
+        }
+    }
+
+    /// The operation `poll` is waiting on, or its result; `Ready(Err)` when
+    /// the device has gone quiet for the stall limit.
+    fn watch<T>(
+        &mut self,
+        shared: &Shared,
+        cx: &mut Context<'_>,
+        poll: Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        let now = shared.received.load(Ordering::Acquire);
+        let restart = || tokio::time::Instant::now() + shared.timeout;
+        if poll.is_ready() {
+            self.waiting = false;
+            return poll;
+        }
+        if !self.waiting || now != self.seen {
+            self.waiting = true;
+            self.seen = now;
+            self.sleep.as_mut().reset(restart());
+        }
+        match self.sleep.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(()) => {
+                let now = shared.received.load(Ordering::Acquire);
+                if now != self.seen {
+                    self.seen = now;
+                    self.sleep.as_mut().reset(restart());
+                    let _ = self.sleep.as_mut().poll(cx);
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Err(io::Error::from(io::ErrorKind::TimedOut)))
+                }
+            }
+        }
     }
 }
 
@@ -668,6 +731,7 @@ pub struct RemoteReader {
     file: File,
     path: String,
     shared: Arc<Shared>,
+    stall: Stall,
 }
 
 impl AsyncRead for RemoteReader {
@@ -677,8 +741,9 @@ impl AsyncRead for RemoteReader {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        Pin::new(&mut this.file)
-            .poll_read(cx, buf)
+        let polled = Pin::new(&mut this.file).poll_read(cx, buf);
+        this.stall
+            .watch(&this.shared, cx, polled)
             .map_err(|error| this.shared.stream_failed(error, &this.path, "read"))
     }
 }
@@ -689,6 +754,7 @@ pub struct RemoteWriter {
     file: File,
     path: String,
     shared: Arc<Shared>,
+    stall: Stall,
 }
 
 impl RemoteWriter {
@@ -706,22 +772,25 @@ impl AsyncWrite for RemoteWriter {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
-        Pin::new(&mut this.file)
-            .poll_write(cx, buf)
+        let polled = Pin::new(&mut this.file).poll_write(cx, buf);
+        this.stall
+            .watch(&this.shared, cx, polled)
             .map_err(|error| this.shared.stream_failed(error, &this.path, "write"))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        Pin::new(&mut this.file)
-            .poll_flush(cx)
+        let polled = Pin::new(&mut this.file).poll_flush(cx);
+        this.stall
+            .watch(&this.shared, cx, polled)
             .map_err(|error| this.shared.stream_failed(error, &this.path, "write"))
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        Pin::new(&mut this.file)
-            .poll_shutdown(cx)
+        let polled = Pin::new(&mut this.file).poll_shutdown(cx);
+        this.stall
+            .watch(&this.shared, cx, polled)
             .map_err(|error| this.shared.stream_failed(error, &this.path, "write"))
     }
 }

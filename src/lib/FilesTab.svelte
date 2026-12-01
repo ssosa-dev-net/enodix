@@ -692,10 +692,11 @@
       label: "Resume",
       detail: `The ${sizeText(offer.bytes)} already there were checked: the size, and the last ${sizeText(offer.compared)} read back from both sides were equal. Only the rest is sent again.`,
       run: () => {
-        row.retried = true;
-        void startTransfers(async () => [
-          await resumeTransfer(row.added.id, track),
-        ]);
+        void startTransfers(async () => {
+          const added = await resumeTransfer(row.added.id, track);
+          row.retried = true;
+          return [added];
+        });
       },
     };
     await tick();

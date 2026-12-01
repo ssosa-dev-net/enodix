@@ -187,7 +187,11 @@ direction, name, progress and speed.
   sends only the rest, into the same part, and the file is put in place
   when it is whole, as for any transfer. A part that does not match (the
   file changed, or the part is longer than the file) is refused and
-  removed; send the file again. Closing the tab removes the parts instead.
+  removed; send the file again. Closing the tab removes the parts instead
+  (also those of transfers that ended earlier), and so does sending the
+  same file to the same place again: only the part of the latest try is
+  kept. A part cannot be removed when the connection is already gone: the
+  hidden file then stays on the device, for you to delete.
   A file job (which nobody watches) never keeps a part: it removes it, or
   says why it remains.
 - Over SCP a transfer cannot be resumed (SCP has no way to start at an
@@ -311,10 +315,11 @@ Which device platforms and versions this was tried on is in the
   reported as such.
 - **Resume is SFTP only**, and the check is the size and the last 256 KiB,
   not a hash of the whole part: the SFTP library has no way to ask the
-  device for one. A part with a hole earlier on (a device that wrote
-  requests out of order and was cut) would pass the check; the size shown
-  after the transfer is still checked, and an upload shows the file's MD5
-  and SHA-256 to compare with the device's.
+  device for one. An upload goes back 2 MiB from the end of the part and
+  sends that again, so a device that wrote requests out of order and was
+  cut leaves no hole; the size shown after the transfer is still checked,
+  and an upload shows the file's MD5 and SHA-256 to compare with the
+  device's.
 - No whole folders, no editing in place, no change of
   permissions, no free-space display, no fetching a file from many hosts.
   A Files tab lives in the main window only.

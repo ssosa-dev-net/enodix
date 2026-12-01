@@ -41,6 +41,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
@@ -10834,8 +10835,22 @@ async function fileTransfers({
     step(
       "a cancelled upload says its partial file was kept and can be gone on from",
     );
-    // The released device finishes the writes that were waiting.
-    await sleep(700);
+    // The released device finishes the writes that were waiting: the part
+    // is left alone once its size stops growing.
+    const partOf = () => {
+      const [name] = readdirSync(remote("xfer")).filter((name) =>
+        name.startsWith(".big.bin.part-"),
+      );
+      return name ? statSync(remote(`xfer/${name}`)).size : -1;
+    };
+    let lastSize = -2;
+    await until("the part's size settled", async () => {
+      const size = partOf();
+      const settled = size === lastSize;
+      lastSize = size;
+      await sleep(200);
+      return settled;
+    });
     await clickOn(
       await transferSelector(r1, count, "[data-transfer-action=resume]"),
     );
@@ -10912,6 +10927,43 @@ async function fileTransfers({
     await terminal("show sftp", "sftp connections: 0");
     step(
       "closing a Files tab or the main window while a transfer runs asks first (the app's question names it); Cancel keeps it running, Close tab cancels it",
+    );
+
+    // A cancelled upload's kept part goes with the tab: closing the tab
+    // removes it from the device.
+    await openFiles(r1);
+    await listed(r1, "/xfer");
+    await terminal("hold sftp 1048576", "sftp held from 1048576");
+    await showTab(await tabIdOf(tabOf(r1)));
+    count = (await transfers(r1)).length;
+    await answerDialogs([[localFile("big.bin")]]);
+    await clickOn(`${tabOf(r1)} [data-files-action=upload]`);
+    await until(
+      "big.bin running",
+      async () => (await transferAt(r1, count)())?.state === "running",
+    );
+    await clickOn(
+      await transferSelector(r1, count, "[data-transfer-action=cancel]"),
+    );
+    await terminal("release sftp", "sftp released");
+    await showTab(await tabIdOf(tabOf(r1)));
+    await ended(r1, count, "cancelled");
+    const keptParts = () =>
+      readdirSync(remote("xfer")).filter((name) =>
+        name.startsWith(".big.bin.part-"),
+      );
+    if (keptParts().length !== 1)
+      fail(`the cancelled upload left ${json(keptParts())}, not one part`);
+    await clickOn(
+      `[data-tab-bar] [data-tab="${await tabIdOf(tabOf(r1))}"] [data-tab-close]`,
+    );
+    await until("the Files tab closed", async () => !(await exists(tabOf(r1))));
+    await until(
+      "the kept part removed from the device",
+      async () => keptParts().length === 0,
+    );
+    step(
+      "closing the Files tab removes the part a cancelled upload kept (no .big.bin.part-* is left on the device)",
     );
 
     // SCP only: the form in place of the listing.
