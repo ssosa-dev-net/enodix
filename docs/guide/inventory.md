@@ -112,6 +112,8 @@ These keys can be written in a host file or in a `_folder.yaml`, and the nearest
 | `log_timestamps` | `true` or `false`: write the local time before each line of the session log | `false` |
 | `backup_on_login` | `true` or `false`: save the configuration to the config history when an SSH session connects | `false` |
 | `environment` | `production`, `staging` or `lab` | none |
+| `backup_keep_versions` | How many versions of the configuration the config history keeps, 0 to 100000; 0 keeps all | `0` |
+| `backup_keep_days` | Config history versions saved longer ago than this many days are deleted, 0 to 36500; 0 keeps all (the newest version always stays) | `0` |
 | `paste_line_delay` | Milliseconds to wait between pasted lines, 0 to 10000, for devices that drop fast input | 0 |
 | `terminal_type` | The terminal type the session announces to the device: `xterm-256color`, `xterm`, `vt100`, `ansi` or `linux` | `xterm-256color` |
 | `backspace` | What the Backspace key sends: `delete` (DEL, `0x7F`) or `control-h` (`^H`, `0x08`), for devices that show `^?` on the line. Only the plain key (also with Shift) changes: Ctrl+Backspace still sends `^H` and Alt+Backspace `ESC DEL`. A session keeps what the host said when it connected | `delete` |
@@ -174,7 +176,7 @@ Keys that enodix does not know are kept as they are when the app saves a host, s
 
 ## Folders and inheritance
 
-A folder can hold a `_folder.yaml` file. It can set a `description`, `tags`, and any of the connection settings above (`platform`, `protocol`, `port`, `credential_profile`, `jump_host`, `legacy_crypto`, `agent_forwarding`, `connect_timeout`, `logging`, `auto_reconnect`, `log_timestamps`, `backup_on_login`, `environment`, `paste_line_delay`, `terminal_type`, `backspace`, `delete_key`, `encoding`, `serial`, `web_links` and `forwards`). Everything below the folder inherits them.
+A folder can hold a `_folder.yaml` file. It can set a `description`, `tags`, and any of the connection settings above (`platform`, `protocol`, `port`, `credential_profile`, `jump_host`, `legacy_crypto`, `agent_forwarding`, `connect_timeout`, `logging`, `auto_reconnect`, `log_timestamps`, `backup_on_login`, `backup_keep_versions`, `backup_keep_days`, `environment`, `paste_line_delay`, `terminal_type`, `backspace`, `delete_key`, `encoding`, `serial`, `web_links` and `forwards`). Everything below the folder inherits them.
 
 ```yaml
 # Europe/_folder.yaml

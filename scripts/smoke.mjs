@@ -9325,10 +9325,25 @@ async function jobs({
     // configuration over a second channel, showing nothing in the terminal.
     await openHostEditor(evaluate);
     await editHostField(evaluate, "[name=setting-backup_on_login]", "on");
+    // The config history's retention (#163): rows in the same panel.
+    await editHostField(evaluate, "[name=setting-backup_keep_versions]", "5");
+    await editHostField(evaluate, "[name=setting-backup_keep_days]", "30");
     await saveHostEdits(evaluate);
     await until("backup on login set on the host", () =>
       readFileSync(backupHostFile, "utf8").includes("backup_on_login: true"),
     );
+    {
+      const written = readFileSync(backupHostFile, "utf8");
+      if (
+        !written.includes("backup_keep_versions: 5") ||
+        !written.includes("backup_keep_days: 30")
+      ) {
+        fail(`the retention settings were not written: ${json(written)}`);
+      }
+      step(
+        "the host editor sets how many versions and days the config history keeps",
+      );
+    }
     if (
       !(await exists(`${HOST_EDITOR} [data-setting-note="backup_on_login"]`))
     ) {

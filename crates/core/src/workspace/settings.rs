@@ -33,6 +33,8 @@ pub(super) const LOGGING: &str = "logging";
 pub(super) const AUTO_RECONNECT: &str = "auto_reconnect";
 pub(super) const LOG_TIMESTAMPS: &str = "log_timestamps";
 pub(super) const BACKUP_ON_LOGIN: &str = "backup_on_login";
+pub(super) const BACKUP_KEEP_VERSIONS: &str = "backup_keep_versions";
+pub(super) const BACKUP_KEEP_DAYS: &str = "backup_keep_days";
 pub(super) const ENVIRONMENT: &str = "environment";
 pub(super) const PASTE_LINE_DELAY: &str = "paste_line_delay";
 pub(super) const TERMINAL_TYPE: &str = "terminal_type";
@@ -65,6 +67,11 @@ pub const DEFAULT_CONNECT_TIMEOUT_SECONDS: u32 =
     crate::session::DEFAULT_CONNECT_TIMEOUT.as_secs() as u32;
 pub const MAX_CONNECT_TIMEOUT_SECONDS: u32 = 3600;
 
+/// The most versions, and the most days, a config history can be told to
+/// keep (#163).
+pub const MAX_BACKUP_KEEP_VERSIONS: u32 = 100_000;
+pub const MAX_BACKUP_KEEP_DAYS: u32 = 36_500;
+
 /// The settings one host file or folder settings file sets itself. `None`
 /// (or an empty list) means it does not set it, so it inherits.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +101,12 @@ pub struct Settings {
     /// Whether every SSH session to the host saves its configuration in
     /// the config history once connected (see [`crate::job::LoginBackup`]).
     pub backup_on_login: Option<bool>,
+    /// How many versions of the host's configuration the config history
+    /// keeps (0, or nothing, keeps all; #163).
+    pub backup_keep_versions: Option<u32>,
+    /// How many days the config history keeps a version (0, or nothing,
+    /// keeps all; #163).
+    pub backup_keep_days: Option<u32>,
     pub environment: Option<Environment>,
     /// Milliseconds to wait between pasted lines (0 to
     /// [`MAX_PASTE_LINE_DELAY_MS`]), for slow devices.
@@ -409,6 +422,10 @@ pub struct EffectiveSettings {
     pub log_timestamps: Effective<bool>,
     /// Off by default.
     pub backup_on_login: Effective<bool>,
+    /// 0 (keep every version) by default.
+    pub backup_keep_versions: Effective<u32>,
+    /// 0 (keep every version) by default.
+    pub backup_keep_days: Effective<u32>,
     pub environment: Option<Effective<Environment>>,
     /// In milliseconds; 0 (no delay) by default.
     pub paste_line_delay: Effective<u32>,
@@ -519,6 +536,8 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         auto_reconnect: or_default(nearest(levels, |s| s.auto_reconnect), false),
         log_timestamps: or_default(nearest(levels, |s| s.log_timestamps), false),
         backup_on_login: or_default(nearest(levels, |s| s.backup_on_login), false),
+        backup_keep_versions: or_default(nearest(levels, |s| s.backup_keep_versions), 0),
+        backup_keep_days: or_default(nearest(levels, |s| s.backup_keep_days), 0),
         environment: nearest(levels, |s| s.environment),
         paste_line_delay: or_default(nearest(levels, |s| s.paste_line_delay), 0),
         terminal_type: or_default(
@@ -567,6 +586,13 @@ pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, Str
         auto_reconnect: read_flag(document, AUTO_RECONNECT)?,
         log_timestamps: read_flag(document, LOG_TIMESTAMPS)?,
         backup_on_login: read_flag(document, BACKUP_ON_LOGIN)?,
+        backup_keep_versions: read_keep(
+            document,
+            BACKUP_KEEP_VERSIONS,
+            MAX_BACKUP_KEEP_VERSIONS,
+            "versions",
+        )?,
+        backup_keep_days: read_keep(document, BACKUP_KEEP_DAYS, MAX_BACKUP_KEEP_DAYS, "days")?,
         environment: read_choice(
             document,
             ENVIRONMENT,
@@ -625,6 +651,23 @@ fn read_connect_timeout(document: &Mapping) -> Result<Option<u32>, String> {
 
 fn connect_timeout_error(what: &str) -> String {
     format!("{what} must be a number of seconds from 1 to {MAX_CONNECT_TIMEOUT_SECONDS}")
+}
+
+fn read_keep(document: &Mapping, key: &str, max: u32, unit: &str) -> Result<Option<u32>, String> {
+    let error = || keep_error(&format!("`{key}`"), max, unit);
+    match document.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .filter(|count| *count <= u64::from(max))
+            .map(|count| Some(count as u32))
+            .ok_or_else(error),
+        Some(_) => Err(error()),
+    }
+}
+
+fn keep_error(what: &str, max: u32, unit: &str) -> String {
+    format!("{what} must be a number of {unit} from 0 (keep all) to {max}")
 }
 
 fn read_paste_line_delay(document: &Mapping) -> Result<Option<u32>, String> {
@@ -797,6 +840,24 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
             "the paste line delay",
         )));
     }
+    for (value, max, unit, what) in [
+        (
+            edit.backup_keep_versions,
+            MAX_BACKUP_KEEP_VERSIONS,
+            "versions",
+            "the number of backup versions to keep",
+        ),
+        (
+            edit.backup_keep_days,
+            MAX_BACKUP_KEEP_DAYS,
+            "days",
+            "the number of days to keep backup versions",
+        ),
+    ] {
+        if value.is_some_and(|count| count > max) {
+            return Err(EditError::Invalid(keep_error(what, max, unit)));
+        }
+    }
     let serial = &edit.serial;
     if serial.baud_rate == Some(0) {
         return invalid("the baud rate must be a positive whole number");
@@ -946,6 +1007,16 @@ pub(super) fn apply_settings(
     ] {
         update(key, old.map(Value::from), new.map(Value::from));
     }
+    update(
+        BACKUP_KEEP_VERSIONS,
+        current.backup_keep_versions.map(Value::from),
+        edit.backup_keep_versions.map(Value::from),
+    );
+    update(
+        BACKUP_KEEP_DAYS,
+        current.backup_keep_days.map(Value::from),
+        edit.backup_keep_days.map(Value::from),
+    );
     update(
         ENVIRONMENT,
         text(current.environment.map(Environment::as_str)),

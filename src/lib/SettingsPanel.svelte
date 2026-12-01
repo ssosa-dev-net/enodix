@@ -17,6 +17,8 @@
   import { openView } from "./views";
   import { serialPorts, type SerialPortInfo } from "./session";
   import {
+    MAX_BACKUP_KEEP_DAYS,
+    MAX_BACKUP_KEEP_VERSIONS,
     MAX_PASTE_LINE_DELAY_MS,
     type Effective,
     type EffectiveSettings,
@@ -297,6 +299,30 @@
         "or sends a push at login does so twice. It does not apply to telnet " +
         "or serial hosts, or hosts without a usable platform definition with a " +
         "show-config command. Backups are as sensitive as the configurations themselves.",
+    },
+    {
+      key: "backup_keep_versions",
+      label: "Keep backup versions",
+      input: { kind: "number", min: 0, max: MAX_BACKUP_KEEP_VERSIONS },
+      own: (s) => s.backup_keep_versions?.toString() ?? "",
+      set: (s, v) => ({ ...s, backup_keep_versions: toNumber(v) }),
+      effective: (e) => e.backup_keep_versions,
+      note:
+        "The most versions of the host's configuration its config history keeps; " +
+        "older ones are deleted after each backup, never the newest. 0 keeps all " +
+        "(the default).",
+    },
+    {
+      key: "backup_keep_days",
+      label: "Keep backup versions (days)",
+      input: { kind: "number", min: 0, max: MAX_BACKUP_KEEP_DAYS },
+      own: (s) => s.backup_keep_days?.toString() ?? "",
+      set: (s, v) => ({ ...s, backup_keep_days: toNumber(v) }),
+      effective: (e) => e.backup_keep_days,
+      note:
+        "Versions saved longer ago than this are deleted after each backup, " +
+        "never the newest. 0 keeps all (the default). With both settings, a " +
+        "version goes when either says so.",
     },
     {
       key: "environment",

@@ -39,7 +39,9 @@ outcome: SaveOutcome::Saved | Unchanged { version } }` before `Done`,
   `<root>/<workspace id>/<tree path>/<host folder>/<version>.txt` (the
   host folder: the file's stem for `.yaml` files, else the file name,
   since #127, below),
-  version = local `YYYY-MM-DD_HH-MM-SS[_n]`; `save(ws, host, text,
+  version = UTC `YYYY-MM-DD_HH-MM-SSZ[_n]` since #163 (older local-time
+  names without the `Z` are still read, never renamed: see "Version names and
+  the clock" below); `save(ws, host, text,
 ignored: Option<&str>)` compares with the newest version after dropping
   lines the pattern matches (per line, `diff::lines`, so CRLF = LF; blank
   pattern = none), writes temp + rename, one lock per store (clones
@@ -47,8 +49,8 @@ ignored: Option<&str>)` compares with the newest version after dropping
   `read`, `diff(old, new)` (all lines, ignored ones too), `export(…, to)`
   → `<to>/<stem>_<version>.txt` (`_2`…), `host_folder`. Errors:
   `BadWorkspaceId`, `BadHostId` (a part starting with `.`),
-  `NoSuchVersion`, `Pattern`, `NotAFolder`, `Io`. Nothing pruned or
-  encrypted. Shell: `Configs` state, `job_start` passes the store,
+  `NoSuchVersion`, `Pattern`, `NotAFolder`, `Io`. Nothing encrypted; pruning
+  only by retention (below). Shell: `Configs` state, `job_start` passes the store,
   `config_versions { host }` (none without an id), `config_version`,
   `config_diff { host, old, new }`, `config_export { host, version,
 folder }`. Interface: `openBackup(target, label)` (a job tab of kind `backup`;
@@ -106,9 +108,7 @@ LastBackup::First|Changed|Unchanged }` (camelCase); an unchanged save
   show-config/ignored-lines values of the built-ins on real devices
   (#47); paged show-config without a disable-paging command; back up on
   login (#46). Known limits: versions are `PlainText` (trailing
-  blanks trimmed, lines capped at 4096 columns); the newest version is
-  the newest name, so a clock set back (DST fall-back) can compare with
-  the wrong one and list out of order.
+  blanks trimmed, lines capped at 4096 columns).
 - Back up on login (#46, `src/job/login.rs`, `session/mod.rs`,
   `session/ssh.rs`). Session side: `SessionManager::open_with(target,
 size, OpenOptions { log, when_connected })` (`open_logged` = it with a
@@ -300,3 +300,47 @@ left: [(HostId, String)] }`, under the save lock, gives each host whose
   `[data-login-backup-failed]` with "The backup on login failed: …",
   Dismiss (`[data-login-backup-dismiss]`) closes it; the folder is put
   back.
+- Version names and the clock (#163). Ids are UTC (`stamp_of`,
+  `YYYY-MM-DD_HH-MM-SSZ[_n]`), so the hour a local clock repeats cannot
+  put the wrong file first. `version_entries` orders a folder by the
+  instant each name stands for, then the counter `_n`: a name with a `Z`
+  is UTC; one without (left by an app before #163) is read as local time
+  (`stamp_instant`), a repeated local hour taken as the one nearer the
+  file modification time, a skipped one as UTC; a name that is no time
+  sorts oldest. `save` never names a new version before the newest (a
+  clock set back is held at the newest one's instant). The `.unchanged`
+  note is a UTC stamp too (an old local one is compared by instant), and
+  `BackedUpHost.last_backup` is a stamp in the same format as ids.
+  `ConfigStore::with_clock(f)` is the test seam (the clock is injected,
+  nothing mocked). The interface `versionTime` (`jobs.ts`) shows a `Z`
+  name in local time and an old name as it is. Run ids
+  (`job/results.rs`) are still local times: runs list by their
+  `started` RFC 3339 time (offset included), the id only breaks ties, so
+  the repeated hour cannot misorder them; left as they are. Tests
+  (`config_backup.rs`): `the_hour_a_local_clock_repeats_does_not_confuse_the_latest_version`,
+  `a_clock_set_back_never_puts_a_new_version_before_the_newest`,
+  `versions_named_in_local_time_before_utc_names_are_still_read_and_ordered`;
+  `jobs.test.ts`.
+- Retention (#163). Inherited settings `backup_keep_versions` and
+  `backup_keep_days` (`workspace.md`; effective values 0 = keep all, the
+  default; a host 0 overrides a folder limit). `Retention { keep_versions,
+  keep_days }` (`from_settings`), `ConfigStore::prune(ws, host, retention)
+  -> removed ids`: under the save lock, never removes the newest, nothing
+  at all for a retention that keeps everything, only files named like a
+  version (a stray `notes.txt` stays), count by position among the
+  versions, days by the instant a version names against the store clock
+  (exactly N days old stays); when both are set either removes.
+  The job engine (`BackupWork.retention`, from `job::retention_of`) and
+  back up on login call it after `save`, whether it saved or found the
+  configuration unchanged; a failure to prune is ignored (the backup is
+  kept, the version stays). Interface: SettingsPanel rows
+  `setting-backup_keep_versions` and `setting-backup_keep_days` (the host
+  editor too). Tests: `config_backup.rs` (`nothing_is_pruned_unless_a_retention_is_set`,
+  `keeping_n_versions_...`, `keeping_n_days_...`, `both_limits_apply_...`,
+  `a_backup_prunes_after_it_is_stored_...` through the job engine with an
+  inherited limit and a host 0), `settings.rs`
+  (`backup_retention_keeps_everything_by_default_...`). Smoke `jobs`: the
+  host editor sets both (written to the host file). Not in
+  `ExportedSettings` (the inventory export and the Python bridge): it
+  governs the app store, not a connection. Known limit: pruning deletes
+  files for good; there is no undo.

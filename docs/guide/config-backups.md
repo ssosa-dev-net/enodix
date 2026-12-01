@@ -52,14 +52,37 @@ says **Backing up**.
 ## Where versions are kept
 
 Versions are kept on this computer, outside the workspace, one plain text
-file per version, grouped by host. A version is named by the local time it
-was saved, for example `2026-11-23_09-30-00`.
+file per version, grouped by host. A version is named by the time it was
+saved in UTC, for example `2026-11-23_09-30-00Z`, so that the hour that
+repeats when clocks go back can never put an older version after a newer
+one. The app shows the times in your local time. Versions kept by earlier
+releases are named by local time, without the `Z`: they are still read and
+sorted by the time they name, and never renamed.
 
-Nothing is pruned and nothing is encrypted. A backup is as sensitive as the
+Nothing is encrypted, and nothing is deleted unless you ask for it (see
+[Keep fewer versions](#keep-fewer-versions)). A backup is as sensitive as the
 configuration it holds: passwords and keys that appear in a configuration are
 in its backups too, so protect them as you would the devices.
 
 When you rename or move a host, or a folder above it, its history follows it.
+
+## Keep fewer versions
+
+By default every version is kept for ever. Two settings, set on a host, a
+folder or the workspace root like the others, limit a history:
+
+- **Keep backup versions** (`backup_keep_versions`): at most this many
+  versions, the newest ones.
+- **Keep backup versions (days)** (`backup_keep_days`): versions saved
+  longer ago than this many days are deleted.
+
+0, or nothing, keeps everything. With both set, a version is deleted when
+either says so. Older versions are deleted right after a backup (including
+one that found nothing changed), and the newest version is never deleted,
+however old. A host can set 0 to keep everything under a folder that limits.
+Only the version files are touched: other files in a history folder stay.
+If a version cannot be deleted, the backup still succeeds and the version
+stays.
 
 ## Unchanged devices keep no new version
 
@@ -133,8 +156,8 @@ that name is taken.
 
 - Backups run over SSH only. Hosts reached over telnet or serial are skipped.
 - A backup cannot be saved as a job (see [Jobs](jobs.md#saved-jobs)).
-- Versions are never deleted by enodix and are not encrypted; delete the files
-  yourself if you need to.
+- Versions are deleted only by the retention settings above, and are not
+  encrypted; delete the files yourself if you need to.
 - A history is never merged into another host's. If a renamed host lands on a
   name that already has history, its own history stays where it was and the
   app tells you.

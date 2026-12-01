@@ -804,6 +804,53 @@ fn backup_on_login_is_off_by_default_and_inherits_with_its_origin() {
 }
 
 #[test]
+fn backup_retention_keeps_everything_by_default_inherits_and_is_checked() {
+    let (_temp, root) = fixture_copy("edit");
+    let mut workspace = Workspace::open(&root).unwrap();
+    let keep = |workspace: &Workspace| {
+        let settings = resolved(workspace, "Core/core-r1.yaml").settings;
+        (settings.backup_keep_versions, settings.backup_keep_days)
+    };
+    assert_eq!(
+        keep(&workspace),
+        (from(0, Origin::Default), from(0, Origin::Default))
+    );
+
+    let mut settings = workspace.folder("Core").unwrap().settings.clone();
+    settings.backup_keep_versions = Some(10);
+    settings.backup_keep_days = Some(90);
+    workspace.write_folder_settings("Core", &settings).unwrap();
+    assert_eq!(
+        read(&root, "Core/_folder.yaml"),
+        "description: Core layer
+backup_keep_versions: 10
+backup_keep_days: 90
+"
+    );
+    assert_eq!(
+        keep(&workspace),
+        (from(10, folder("Core")), from(90, folder("Core")))
+    );
+
+    // A host sets 0 for itself: keep all.
+    let mut core = workspace
+        .host(&HostId::new("Core/core-r1.yaml"))
+        .unwrap()
+        .clone();
+    core.settings.backup_keep_versions = Some(0);
+    workspace.write_host(&core).unwrap();
+    assert_eq!(keep(&workspace).0, from(0, Origin::Host));
+
+    // Beyond the limits is refused.
+    let mut too_many = settings.clone();
+    too_many.backup_keep_days = Some(36_501);
+    assert!(matches!(
+        workspace.write_folder_settings("Core", &too_many),
+        Err(EditError::Invalid(_))
+    ));
+}
+
+#[test]
 fn agent_forwarding_is_off_by_default_inherits_and_reaches_the_target() {
     let (_temp, root) = fixture_copy("edit");
     let mut workspace = Workspace::open(&root).unwrap();

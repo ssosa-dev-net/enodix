@@ -41,6 +41,10 @@ export interface PasteSafety {
   encoding: string;
 }
 
+/** The core's limits on the config history's retention settings. */
+export const MAX_BACKUP_KEEP_VERSIONS = 100_000;
+export const MAX_BACKUP_KEEP_DAYS = 36_500;
+
 /** The core's limit on `paste_line_delay`, in milliseconds. */
 export const MAX_PASTE_LINE_DELAY_MS = 10_000;
 
@@ -81,6 +85,10 @@ export interface Settings {
   log_timestamps: boolean | null;
   /** Whether SSH sessions save the configuration once connected. */
   backup_on_login: boolean | null;
+  /** Versions the config history keeps (0 or null: all). */
+  backup_keep_versions: number | null;
+  /** Days the config history keeps a version (0 or null: all). */
+  backup_keep_days: number | null;
   environment: Environment | null;
   /** Milliseconds between pasted lines (0 to `MAX_PASTE_LINE_DELAY_MS`). */
   paste_line_delay: number | null;
@@ -133,6 +141,10 @@ export interface EffectiveSettings {
   log_timestamps: Effective<boolean>;
   /** Off by default. */
   backup_on_login: Effective<boolean>;
+  /** 0 (keep all) by default. */
+  backup_keep_versions: Effective<number>;
+  /** 0 (keep all) by default. */
+  backup_keep_days: Effective<number>;
   environment: Effective<Environment> | null;
   /** In milliseconds; 0 by default. */
   paste_line_delay: Effective<number>;
