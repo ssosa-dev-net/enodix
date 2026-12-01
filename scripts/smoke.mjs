@@ -10843,13 +10843,13 @@ async function fileTransfers({
       );
       return name ? statSync(remote(`xfer/${name}`)).size : -1;
     };
-    let lastSize = -2;
+    // Settled: the part exists and three reads 200 ms apart agree.
+    const sizes = [];
     await until("the part's size settled", async () => {
-      const size = partOf();
-      const settled = size === lastSize;
-      lastSize = size;
+      sizes.push(partOf());
       await sleep(200);
-      return settled;
+      const [a, b, c] = sizes.slice(-3);
+      return sizes.length >= 3 && a > 0 && a === b && b === c;
     });
     await clickOn(
       await transferSelector(r1, count, "[data-transfer-action=resume]"),
