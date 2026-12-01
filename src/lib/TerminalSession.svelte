@@ -1395,9 +1395,23 @@
       if (ctrl && letter("v")) return () => void paste();
       if (!ctrl && shift && event.key === "Insert") return () => void paste();
       if (ctrl && shift && letter("f")) return openSearch;
-      if (ctrl && shift && letter("a")) return selectAll;
-      if (ctrl && shift && letter("k")) return clearScrollback;
-      if (ctrl && shift && letter("x")) return () => void saveScrollback();
+      // A held key repeats: one press, one action (a save dialog each time
+      // would pile up).
+      if (ctrl && shift && letter("a")) {
+        return () => {
+          if (!event.repeat) selectAll();
+        };
+      }
+      if (ctrl && shift && letter("k")) {
+        return () => {
+          if (!event.repeat) clearScrollback();
+        };
+      }
+      if (ctrl && shift && letter("x")) {
+        return () => {
+          if (!event.repeat) void saveScrollback();
+        };
+      }
       // Ctrl-^ (Cisco's escape): xterm.js sends nothing for Ctrl+Shift+6,
       // so the byte is sent here, as typed input (it reaches the group and
       // stops a snippet's steps like any key). The key that prints ^ with

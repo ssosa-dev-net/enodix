@@ -1746,6 +1746,20 @@ describe("the scrollback actions", () => {
     expect(sent()).toEqual([]);
   });
 
+  test("a held Ctrl+Shift+X saves once", async () => {
+    shell.answer("plugin:dialog|save", () => "C:\\logs\\edge-1.txt");
+    shell.answer("scrollback_save", () => null);
+    const tab = await openTab();
+    await tab.connect();
+    await tab.output(lines(10));
+    const key = { key: "X", code: "KeyX", ctrlKey: true, shiftKey: true };
+    tab.press(key);
+    tab.press({ ...key, repeat: true });
+    tab.press({ ...key, repeat: true });
+    await settle();
+    expect(shell.called("scrollback_save")).toHaveLength(1);
+  });
+
   test("Save scrollback writes the lines, wrapped ones joined, where the dialog says", async () => {
     shell.answer("plugin:dialog|save", () => "C:\\logs\\edge-1.txt");
     shell.answer("scrollback_save", () => null);

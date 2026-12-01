@@ -13810,6 +13810,25 @@ async function terminalComforts({
           `${terminal}.buffer.active.length - ${terminal}.rows`,
         )) === 0,
     );
+    // Clear by key, with scrollback to clear again.
+    await evaluate(
+      `${terminal}.write("\\r\\n" + Array.from({ length: 80 }, (_, i) => "again " + (i + 1)).join("\\r\\n"))`,
+    );
+    await until(
+      "scrollback to clear again",
+      async () =>
+        (await evaluate(
+          `${terminal}.buffer.active.length - ${terminal}.rows`,
+        )) > 0,
+    );
+    await press("K", "KeyK", 75, CTRL | SHIFT);
+    await until(
+      "the scrollback cleared (Ctrl+Shift+K)",
+      async () =>
+        (await evaluate(
+          `${terminal}.buffer.active.length - ${terminal}.rows`,
+        )) === 0,
+    );
     step(
       "Select all, Clear scrollback and Save scrollback are in the session menu",
     );

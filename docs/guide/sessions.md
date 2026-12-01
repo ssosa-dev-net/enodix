@@ -293,7 +293,9 @@ connection, so it reconnects by itself; one the device closes does not.
   (Ctrl+Shift+X: asks for a file and writes the scrollback and the screen
   as text, a line that wrapped at the window's edge joined back into one
   line, trailing spaces and the empty end of the screen left out). A file
-  that cannot be written is said on the terminal.
+  that cannot be written is said on the terminal. These three keys belong
+  to the app: a snippet or shortcut that an older version bound to
+  Ctrl+Shift+A, K or X is dropped, so bind it to another key.
 - **Copy**: Ctrl+Shift+C or Ctrl+Insert. Ctrl+C copies only while text is
   selected; otherwise it goes to the device as usual. In **Preferences**,
   **Copy text when it is selected** copies as soon as you select.

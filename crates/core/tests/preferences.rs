@@ -594,6 +594,23 @@ fn keys_the_app_keeps_cannot_be_bound_on_read_or_write() {
 }
 
 #[test]
+fn a_binding_on_the_scrollback_keys_is_dropped_on_read() {
+    // Ctrl+Shift+A, K and X became the scrollback actions (#105): an older
+    // file that bound a snippet or a shortcut there loses that binding.
+    let data = TempDir::new().unwrap();
+    fs::write(
+        data.path().join("preferences.yaml"),
+        "shortcuts:\n  details: ctrl+shift+k\n  edit-host: Ctrl+Shift+Q\n\
+         snippet_keys:\n  ctrl+shift+a: all\n  Ctrl+Shift+X: cut\n  Ctrl+Shift+Y: kept\n",
+    )
+    .unwrap();
+    let loaded = Preferences::load(data.path());
+    assert_eq!(loaded.shortcuts, map(&[("edit-host", "Ctrl+Shift+Q")]));
+    assert_eq!(loaded.snippet_keys, map(&[("Ctrl+Shift+Y", "kept")]));
+    assert_eq!(loaded.effective_shortcuts()["details"], "Ctrl+Shift+D");
+}
+
+#[test]
 fn the_reserved_keys_are_listed_with_what_they_do() {
     assert_eq!(
         reserved_key("ctrl+c"),
