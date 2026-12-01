@@ -213,4 +213,107 @@ describe("split dividers", () => {
     // Released: the panes stay where they were put until the core answers.
     expect(grows()[0]).toBeCloseTo(598 / 796);
   });
+
+  test("a divider drag whose capture is lost ends, keeping the ratio shown", () => {
+    const divider = show(split(0.5));
+    const handle = document.querySelector<HTMLElement>("[data-divider]")!;
+    const rect = (left: number, right: number) =>
+      ({ left, right, top: 0, bottom: 300, width: right - left }) as DOMRect;
+    handle.previousElementSibling!.getBoundingClientRect = () => rect(0, 398);
+    handle.getBoundingClientRect = () => rect(398, 402);
+    handle.nextElementSibling!.getBoundingClientRect = () => rect(402, 800);
+    handle.setPointerCapture = () => {};
+    const event = (type: string, clientX: number) =>
+      handle.dispatchEvent(
+        new MouseEvent(type, { clientX, button: 0, bubbles: true }),
+      );
+    event("pointerdown", 400);
+    event("pointermove", 600);
+    handle.dispatchEvent(new Event("lostpointercapture"));
+    flushSync();
+    expect(divider).toHaveBeenCalledTimes(1);
+    // The drag is over: a later move changes nothing.
+    event("pointermove", 100);
+    event("pointerup", 100);
+    flushSync();
+    expect(divider).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a tab drag", () => {
+  const tabInfo = (name: string) => ({
+    view: null,
+    name,
+    title: name,
+    role: null,
+    environment: null,
+    state: "connected" as const,
+    member: false,
+  });
+
+  function showTabs() {
+    const move = vi.fn();
+    const handlers = {
+      body: () => () => {},
+      tab: (tab: number) => tabInfo(`tab ${tab}`),
+      activate: vi.fn(),
+      move,
+    } as unknown as PaneHandlers;
+    component = mount(PaneView, {
+      target: document.body,
+      props: {
+        node: { kind: "pane", id: 1, tabs: [1, 2], active: 1 } as LayoutNode,
+        activePane: 1,
+        several: false,
+        handlers,
+        connects: false,
+      },
+    });
+    flushSync();
+    const tab = document.querySelector<HTMLElement>(
+      '[role=tab][data-tab="1"]',
+    )!;
+    tab.setPointerCapture = () => {};
+    return { move, tab };
+  }
+
+  const at = (tab: HTMLElement, type: string, clientX: number) =>
+    tab.dispatchEvent(
+      new MouseEvent(type, { clientX, clientY: 5, button: 0, bubbles: true }),
+    );
+
+  test("is over when the pointer capture is lost without pointerup", () => {
+    Element.prototype.scrollIntoView = () => {};
+    const { move, tab } = showTabs();
+    const pane = document.querySelector<HTMLElement>("[data-pane]")!;
+    document.elementFromPoint = () => pane;
+
+    at(tab, "pointerdown", 10);
+    at(tab, "pointermove", 100);
+    flushSync();
+    expect(tab.classList.contains("dragging")).toBe(true);
+
+    tab.dispatchEvent(new Event("lostpointercapture"));
+    flushSync();
+    expect(tab.classList.contains("dragging")).toBe(false);
+    expect(move).not.toHaveBeenCalled();
+
+    // Neither the next move nor a release elsewhere drops the tab.
+    at(tab, "pointermove", 200);
+    at(tab, "pointerup", 200);
+    flushSync();
+    expect(tab.classList.contains("dragging")).toBe(false);
+    expect(move).not.toHaveBeenCalled();
+  });
+
+  test("still drops the tab on pointerup", () => {
+    Element.prototype.scrollIntoView = () => {};
+    const { move, tab } = showTabs();
+    const pane = document.querySelector<HTMLElement>("[data-pane]")!;
+    document.elementFromPoint = () => pane;
+    at(tab, "pointerdown", 10);
+    at(tab, "pointermove", 100);
+    at(tab, "pointerup", 100);
+    expect(move).toHaveBeenCalledTimes(1);
+  });
 });

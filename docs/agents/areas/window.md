@@ -158,6 +158,11 @@ pane, index)` (index among the other tabs), `split` (moves the shown tab
   field is `[data-tab-rename]` in `PaneView` (focused, then its text
   selected after a tick, once: `untrack`; a blur keeps the name, once);
   the double click is taken on the tab, which has captured the pointer.
+  Every pointer drag that captures the pointer (a tab in `PaneView`, `SplitDivider`,
+  `PanelResizer`) also ends on `lostpointercapture`, which comes without a
+  `pointerup` when the element is removed or the system takes the pointer (#237):
+  the tab drag just stops (no move); the two resizers end as on `pointerup`.
+  Tests: `PaneView.test.ts` (tab and divider), `PanelResizer.test.ts`.
   View tabs are not renamed; session windows have neither rename nor the
   list (the handlers are optional).
   Marks: `TabMarks` (`tabMarks.svelte.ts`, tested in `tabMarks.test.ts`) is

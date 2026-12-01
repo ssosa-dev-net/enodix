@@ -77,6 +77,7 @@
   {onpointermove}
   {onpointerup}
   onpointercancel={onpointerup}
+  onlostpointercapture={onpointerup}
   ondblclick={onreset}
   {onkeydown}
 >
