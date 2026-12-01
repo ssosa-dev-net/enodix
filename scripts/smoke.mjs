@@ -15607,32 +15607,43 @@ async function screensOf080({
     fail(`the button reads ${await text(`${card} [data-system-ssh]`)}`);
   }
   await screenshot("system-ssh-offer");
-  await mouseClick(evaluate, `${card} [data-system-ssh]`);
-  // The client is asked what it supports first (`ssh -Q`, up to 10 s each).
-  await until(
-    "the system ssh tab",
-    async () =>
-      (await exists(shown("[data-session-protocol=local]"))) ||
-      Promise.reject(
-        new Error(
-          `the pane shows ${JSON.stringify((await text(".centre")).slice(0, 300))}`,
+  if (systemSshOnPath()) {
+    await mouseClick(evaluate, `${card} [data-system-ssh]`);
+    // The client is asked what it supports first (`ssh -Q`, up to 10 s each).
+    await until(
+      "the system ssh tab",
+      async () =>
+        (await exists(shown("[data-session-protocol=local]"))) ||
+        Promise.reject(
+          new Error(
+            `the pane shows ${JSON.stringify((await text(".centre")).slice(0, 300))}`,
+          ),
         ),
-      ),
-    45_000,
-  );
-  await until(
-    "the Insecure marker",
-    async () => (await text(shown("[data-insecure]"))).trim() === "Insecure",
-  );
-  await checkHeaderLine(evaluate, SHOWN_SESSION, ["[data-insecure]"]);
-  if (await exists("[data-negotiation-failure]")) {
-    fail("the system ssh opened beside the failed tab instead of in its place");
+      45_000,
+    );
+    await until(
+      "the Insecure marker",
+      async () => (await text(shown("[data-insecure]"))).trim() === "Insecure",
+    );
+    await checkHeaderLine(evaluate, SHOWN_SESSION, ["[data-insecure]"]);
+    if (await exists("[data-negotiation-failure]")) {
+      fail(
+        "the system ssh opened beside the failed tab instead of in its place",
+      );
+    }
+    await screenshot("system-ssh");
+    step(
+      "Open with the system ssh (insecure) replaced the failed tab with a local one marked Insecure",
+    );
+    await closeShown();
+  } else {
+    console.log(
+      "SKIPPED: no ssh client on the PATH, so the steps that open the system ssh are not run",
+    );
+    // The failed tab is closed already: the card's own New connection.
+    await clickButton(evaluate, "New connection", card);
+    await until("the connect view", () => exists(".slot.connect"));
   }
-  await screenshot("system-ssh");
-  step(
-    "Open with the system ssh (insecure) replaced the failed tab with a local one marked Insecure",
-  );
-  await closeShown();
   rmSync(ancient);
   await until(
     "ancient-sw gone from the tree",
@@ -15677,6 +15688,13 @@ async function screensOf080({
     "small-group-sw gone from the tree",
     async () => !(await exists(smallGroupRow)),
   );
+}
+
+/** Whether an `ssh` client is on the PATH, which "Open with the system ssh"
+ * needs (Windows Sandbox has none unless sandbox.mjs maps the host's). */
+function systemSshOnPath() {
+  const finder = process.platform === "win32" ? "where.exe" : "which";
+  return spawnSync(finder, ["ssh"], { stdio: "ignore" }).status === 0;
 }
 
 /** A host whose protocol is telnet opens a telnet session on double-click,
