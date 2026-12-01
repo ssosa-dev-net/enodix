@@ -98,6 +98,7 @@ afterEach(() => {
 interface Terminal {
   sendText(text: string): boolean;
   sessionId(): number | null;
+  actions(): { id: string; shortcut?: string; run(): void }[];
   moveRefusal(): string | null;
   handOver(): Promise<{ id: number; snapshot: string } | null>;
 }
@@ -1671,5 +1672,141 @@ describe("the multi-send warning is the focused member's (#117)", () => {
 
     expect(document.querySelector("[data-group-warning]")).toBeNull();
     expect(document.querySelector(".group-frame")).not.toBeNull();
+  });
+});
+
+// Select all, clear and save, from the session's menu and by key (#105).
+describe("the scrollback actions", () => {
+  const lines = (count: number, word = "line") =>
+    Array.from({ length: count }, (_, index) => `${word} ${index + 1}`).join(
+      "\r\n",
+    );
+  const copied: string[] = [];
+  const copyAll = (tab: Awaited<ReturnType<typeof openTab>>) => {
+    tab.press({ key: "A", code: "KeyA", ctrlKey: true, shiftKey: true });
+    tab.press({ key: "C", code: "KeyC", ctrlKey: true, shiftKey: true });
+    return copied.at(-1) ?? "";
+  };
+  beforeEach(() => {
+    copied.length = 0;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          copied.push(text);
+        },
+      },
+    });
+  });
+
+  test("the menu offers the three, with their keys", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    const offered = tab.terminal
+      .actions()
+      .filter((each) =>
+        ["select-all", "clear-scrollback", "save-scrollback"].includes(each.id),
+      );
+    expect(offered.map((each) => [each.id, each.shortcut])).toEqual([
+      ["select-all", "Ctrl+Shift+A"],
+      ["clear-scrollback", "Ctrl+Shift+K"],
+      ["save-scrollback", "Ctrl+Shift+X"],
+    ]);
+  });
+
+  test("Ctrl+Shift+A selects the scrollback too, and nothing reaches the device", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await tab.output(lines(60));
+
+    const text = copyAll(tab);
+
+    expect(text).toContain("line 1\n");
+    expect(text).toContain("line 60");
+    expect(sent()).toEqual([]);
+  });
+
+  test("Clear scrollback empties what is above the screen, by key and by menu", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await tab.output(lines(60));
+    tab.press({ key: "K", code: "KeyK", ctrlKey: true, shiftKey: true });
+    const afterKey = copyAll(tab);
+    expect(afterKey).not.toContain("line 1\n");
+    expect(afterKey).toContain("line 60");
+
+    await tab.output(`\r\n${lines(60, "again")}`);
+    tab.terminal
+      .actions()
+      .find((each) => each.id === "clear-scrollback")!
+      .run();
+    const afterMenu = copyAll(tab);
+    expect(afterMenu).not.toContain("again 1\n");
+    expect(afterMenu).toContain("again 60");
+    expect(sent()).toEqual([]);
+  });
+
+  test("a held Ctrl+Shift+X saves once", async () => {
+    shell.answer("plugin:dialog|save", () => "C:\\logs\\edge-1.txt");
+    shell.answer("scrollback_save", () => null);
+    const tab = await openTab();
+    await tab.connect();
+    await tab.output(lines(10));
+    const key = { key: "X", code: "KeyX", ctrlKey: true, shiftKey: true };
+    tab.press(key);
+    tab.press({ ...key, repeat: true });
+    tab.press({ ...key, repeat: true });
+    await settle();
+    expect(shell.called("scrollback_save")).toHaveLength(1);
+  });
+
+  test("Save scrollback writes the lines, wrapped ones joined, where the dialog says", async () => {
+    shell.answer("plugin:dialog|save", () => "C:\\logs\\edge-1.txt");
+    shell.answer("scrollback_save", () => null);
+    const tab = await openTab();
+    await tab.connect();
+    await tab.output(`${"x".repeat(200)}\r\nshow clock\r\n`);
+
+    tab.press({ key: "X", code: "KeyX", ctrlKey: true, shiftKey: true });
+    await settle();
+
+    const saved = shell.called("scrollback_save");
+    expect(saved).toHaveLength(1);
+    expect(saved[0].args).toEqual({
+      path: "C:\\logs\\edge-1.txt",
+      text: `${"x".repeat(200)}\nshow clock`,
+    });
+    const dialog = shell.called("plugin:dialog|save");
+    expect(dialog[0].args.options).toMatchObject({
+      defaultPath: "admin@edge-1.txt",
+    });
+  });
+
+  test("a closed dialog saves nothing", async () => {
+    shell.answer("plugin:dialog|save", () => null);
+    const tab = await openTab();
+    await tab.connect();
+    await tab.output("show clock\r\n");
+
+    tab.press({ key: "X", code: "KeyX", ctrlKey: true, shiftKey: true });
+    await settle();
+
+    expect(shell.called("scrollback_save")).toEqual([]);
+  });
+
+  test("a file that cannot be written is said on the terminal", async () => {
+    shell.answer("plugin:dialog|save", () => "C:\\nowhere\\edge-1.txt");
+    shell.answer("scrollback_save", () => {
+      throw "the folder of C:\\nowhere\\edge-1.txt does not exist";
+    });
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.press({ key: "X", code: "KeyX", ctrlKey: true, shiftKey: true });
+    await settle();
+
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("Scrollback not saved"),
+    );
   });
 });

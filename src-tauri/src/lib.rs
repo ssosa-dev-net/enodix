@@ -2575,6 +2575,13 @@ fn config_export(
         .map_err(|error| error.to_string())
 }
 
+/// Saves a terminal's scrollback, as the interface collected it, to the file
+/// the user picked (#105).
+#[tauri::command]
+fn scrollback_save(path: PathBuf, text: String) -> Result<(), String> {
+    enodix_core::scrollback::save_text(&path, &text).map_err(|error| error.to_string())
+}
+
 /// Opens a session. Output arrives on `on_output` as raw bytes, already
 /// batched by the core, state changes on `on_state`, questions the server
 /// asks while logging in on `on_prompt` (answered with `session_answer`),
@@ -5161,6 +5168,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             config_version,
             config_diff,
             config_export,
+            scrollback_save,
             host_web_links,
             web_link_open,
             layout_reset,

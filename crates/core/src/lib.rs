@@ -29,6 +29,7 @@ pub mod platform;
 pub mod preferences;
 mod process;
 pub mod python;
+pub mod scrollback;
 pub mod session;
 pub mod steps;
 pub mod template;

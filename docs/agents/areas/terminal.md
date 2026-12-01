@@ -147,7 +147,19 @@ right-click-paste`, saved on `change`). Zoom: Ctrl+= / Ctrl+- / Ctrl+0
   for Ctrl+Shift+digit; plain Ctrl+6 is xterm.js's; one press sends one
   byte, repeats are taken and send nothing; the app's shortcuts run first,
   so a user's binding on the chord wins; typed origin, so it reaches the
-  group), Ctrl+Shift+F opens the search bar
+  group), Ctrl+Shift+A / Ctrl+Shift+K / Ctrl+Shift+X select all, clear the
+  scrollback and save it as text (#105: `xterm.selectAll()`, `xterm.clear()`
+  (the core's session log is fed from the raw output, so it is untouched),
+  and `scrollbackText` in `src/lib/scrollbackText.ts`, which joins rows with
+  `isWrapped`; `saveScrollbackText` in `src/lib/scrollback.ts` asks with the
+  dialog plugin's `save` and calls the shell command `scrollback_save`, which
+  is the core's `scrollback::save_text`; also session menu entries
+  `[data-select-all]`, `[data-clear-scrollback]`, `[data-save-scrollback]`;
+  the three keys are in `RESERVED_KEYS`; a failed save is a dim line on the
+  terminal; tests in `scrollbackText.test.ts`, the "scrollback actions"
+  block of `TerminalSession.test.ts` and `crates/core/tests/scrollback.rs`;
+  the smoke test checks select all and clear and that the menu offers save,
+  not the native dialog), Ctrl+Shift+F opens the search bar
   (`[data-terminal-search]`, `[data-search-results]` "n of m",
   `[data-search=previous|next|close]`, Enter / Shift+Enter, Escape from
   any of the bar's controls (the form's keydown; the arrows keep the keys

@@ -129,6 +129,9 @@
     ["Copy", "Ctrl+Shift+C, Ctrl+Insert, or Ctrl+C with text selected"],
     ["Paste", "Ctrl+Shift+V, Ctrl+V or Shift+Insert"],
     ["Search the scrollback", "Ctrl+Shift+F; then Enter / Shift+Enter"],
+    ["Select all", "Ctrl+Shift+A"],
+    ["Clear the scrollback", "Ctrl+Shift+K"],
+    ["Save the scrollback as text", "Ctrl+Shift+X"],
     ["Font size", "Ctrl+scroll, Ctrl+= / Ctrl+- (Ctrl+0 resets)"],
   ];
 </script>
