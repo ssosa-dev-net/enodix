@@ -430,6 +430,62 @@ async fn pre_flight_skips_each_kind_of_host_with_its_reason_and_connects_to_noth
     assert!(message.contains("missing.bin"), "{message}");
 }
 
+/// A host on a definition the workspace file's problems refuse (a folder
+/// the SCP rule refuses, on its own definition or on a changed built-in) is
+/// skipped for that, with the problem's own text, not for "no file folder"
+/// (#228); a typed destination does not need the definition.
+#[tokio::test]
+async fn a_host_on_a_refused_definition_is_skipped_with_the_problems_text() {
+    let temp = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    let file = local_file(&local, "image.bin", b"twelve bytes");
+    let (server, _remote) = sftp_server().await;
+    let root = temp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("_platforms.yaml"),
+        "amp:\n  prompt: '#'\n  file_folder: 'flash:a & b'\nios:\n  file_folder: 'flash:a|b'\n",
+    )
+    .unwrap();
+    fs::write(root.join("own.yaml"), host(&server, "amp", "")).unwrap();
+    fs::write(root.join("builtin.yaml"), host(&server, "ios", "")).unwrap();
+    let mut workspace = Workspace::open(&root).unwrap();
+    workspace.ensure_id().unwrap();
+    let store = store(&workspace);
+    let target = JobTarget::Hosts {
+        ids: ["own.yaml", "builtin.yaml"]
+            .into_iter()
+            .map(HostId::new)
+            .collect(),
+    };
+    let planned = plan(&workspace, &store, &target, &send(&file, "", false));
+    assert!(ids(&planned).is_empty());
+    let message = |id: &str| {
+        planned
+            .skipped
+            .iter()
+            .find(|host| host.id.as_str() == id)
+            .unwrap()
+            .message
+            .clone()
+    };
+    let own = message("own.yaml");
+    assert!(
+        own.starts_with("its platform definition amp is refused, so it is not used: ")
+            && own.contains("file_folder")
+            && own.contains("&"),
+        "{own}"
+    );
+    assert!(!own.contains("no file folder"), "{own}");
+    let builtin = message("builtin.yaml");
+    assert!(
+        builtin.contains("ios is refused") && builtin.contains("|"),
+        "{builtin}"
+    );
+    let typed = plan(&workspace, &store, &target, &send(&file, "/images", false));
+    assert_eq!(ids(&typed), ["own.yaml", "builtin.yaml"]);
+}
+
 #[tokio::test]
 async fn a_typed_destination_with_a_host_variable_resolves_for_each_host() {
     let temp = TempDir::new().unwrap();

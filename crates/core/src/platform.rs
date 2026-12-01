@@ -136,7 +136,14 @@ impl PlatformDefinition {
         // the SCP path rule (#91) here, when the definition is loaded,
         // even where SFTP would take the name: the same definition drives
         // both. That rule refuses control and invisible characters too.
-        if let Some(folder) = self.file_folder.as_deref().filter(|f| !f.is_empty()) {
+        // The job uses the folder trimmed, so it is tested as it is used
+        // (#228).
+        if let Some(folder) = self
+            .file_folder
+            .as_deref()
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+        {
             if let Err(refused) = crate::files::scp_path(folder) {
                 errors.push(format!("`{FILE_FOLDER}`: {refused}"));
             }

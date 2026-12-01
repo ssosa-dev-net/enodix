@@ -617,6 +617,12 @@ pub enum SkipReason {
     /// definition.
     #[error("{}", no_platform(.platform))]
     NoPlatform { platform: Option<String> },
+    /// Its platform's definition is in the workspace but is refused (a
+    /// problem of the workspace file), so it is not used: a change to a
+    /// built-in definition that is refused drops the built-in one for
+    /// the host too. `error` is the problem's own text.
+    #[error("its platform definition {platform} is refused, so it is not used: {error}")]
+    PlatformRefused { platform: String, error: String },
     /// A config backup, and its platform definition has no show-config
     /// command.
     #[error("its platform {platform} has no show-config command, so a backup cannot fetch its configuration")]
@@ -658,6 +664,25 @@ pub enum SkipReason {
     /// The credential store could not be read (a locked vault, say).
     #[error("{error}")]
     Credentials { error: String },
+}
+
+/// Why `host` has no usable platform definition: the one its platform
+/// names is refused (with the problem's text), or there is none.
+fn no_platform_reason(workspace: &Workspace, host: &ResolvedHost) -> SkipReason {
+    let platform = host.settings.platform.as_ref().map(|p| p.value.clone());
+    let refused = platform
+        .as_deref()
+        .and_then(|text| crate::platform::find_listed(workspace.platforms(), text))
+        .and_then(|listed| {
+            listed
+                .error
+                .as_ref()
+                .map(|error| SkipReason::PlatformRefused {
+                    platform: listed.definition.name.clone(),
+                    error: error.clone(),
+                })
+        });
+    refused.unwrap_or(SkipReason::NoPlatform { platform })
 }
 
 fn no_destination(platform: &Option<String>) -> String {
@@ -999,9 +1024,7 @@ fn runnable(
     }
     let listed = workspace
         .host_platform_listed(id)
-        .ok_or_else(|| SkipReason::NoPlatform {
-            platform: host.settings.platform.as_ref().map(|p| p.value.clone()),
-        })?;
+        .ok_or_else(|| no_platform_reason(workspace, host))?;
     let definition = &listed.definition;
     let backup = match step {
         JobStep::Snippet { .. }
@@ -1118,9 +1141,7 @@ fn enrich_runnable(
     }
     let definition = workspace
         .host_platform(id)
-        .ok_or_else(|| SkipReason::NoPlatform {
-            platform: host.settings.platform.as_ref().map(|p| p.value.clone()),
-        })?;
+        .ok_or_else(|| no_platform_reason(workspace, host))?;
     let driver =
         crate::enrich::napalm_driver(definition).ok_or_else(|| SkipReason::NoNapalmDriver {
             platform: definition.name.clone(),
@@ -1226,11 +1247,22 @@ fn file_runnable(
             .as_ref()
             .and_then(|definition| given(&definition.file_folder))
             .map(|folder| folder.trim().to_string())
-            .ok_or_else(|| SkipReason::NoDestination {
-                platform: definition
-                    .as_ref()
-                    .map(|definition| definition.name.clone())
-                    .or_else(|| platform.clone()),
+            .ok_or_else(|| {
+                // A definition the workspace file's problems refuse is not
+                // "without a folder" (#228).
+                if definition.is_none() {
+                    if let SkipReason::PlatformRefused { platform, error } =
+                        no_platform_reason(workspace, host)
+                    {
+                        return SkipReason::PlatformRefused { platform, error };
+                    }
+                }
+                SkipReason::NoDestination {
+                    platform: definition
+                        .as_ref()
+                        .map(|definition| definition.name.clone())
+                        .or_else(|| platform.clone()),
+                }
             })?;
         from_definition = listed.map(PlatformInUse::from);
         folder

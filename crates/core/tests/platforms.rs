@@ -283,6 +283,49 @@ fn a_file_folder_the_scp_path_rule_refuses_is_an_error_and_the_definition_is_not
     }
 }
 
+/// The job uses a file folder trimmed, so `check` tests it trimmed (#228):
+/// blanks around a good folder pass; blanks hiding a refused one do not.
+#[test]
+fn a_file_folder_is_checked_as_the_job_uses_it_trimmed() {
+    let (_temp, workspace) = workspace_with(concat!(
+        "padded:
+",
+        "  prompt: x
+",
+        "  file_folder: '  /var/tmp  '
+",
+        "dash:
+",
+        "  prompt: x
+",
+        "  file_folder: ' -r'
+",
+        "amp:
+",
+        "  prompt: x
+",
+        "  file_folder: 'flash:a&b  '
+",
+    ));
+    assert_eq!(listed(&workspace, "padded").error, None);
+    let dash = listed(&workspace, "dash").error.clone().unwrap_or_default();
+    assert!(
+        dash.contains("file_folder") && dash.contains("starts with"),
+        "{dash}"
+    );
+    assert!(listed(&workspace, "amp").error.is_some());
+    let mut direct = definition("direct", "x");
+    direct.file_folder = Some(
+        "	 /srv/images 
+"
+        .into(),
+    );
+    // Whitespace at the ends is not a control character of the path.
+    assert_eq!(direct.check(), Ok(()));
+    direct.file_folder = Some(" -r ".into());
+    assert!(direct.check().is_err());
+}
+
 #[test]
 fn badly_defined_entries_are_problems_and_left_out() {
     let workspace = Workspace::open(fixture("platforms")).unwrap();
