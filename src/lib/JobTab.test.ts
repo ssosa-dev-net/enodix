@@ -134,3 +134,27 @@ for (const [kind, step] of [
     expect(start().disabled).toBe(false);
   });
 }
+
+test("the approve box writes out invisible characters of the definition's name (#228)", async () => {
+  const name = "mine\u202Egnp";
+  const plan = planned(1, SNIPPET, false);
+  const definition = { ...MINE.definition, name };
+  plan.unapprovedPlatforms = [{ ...MINE, definition }];
+  const subject = addDraft({
+    kind: "snippet",
+    target: { kind: "folder", path: "" },
+    label: "lab",
+    planned: plan,
+  });
+  component = mount(JobTab, {
+    target: document.body.appendChild(document.createElement("div")),
+    props: { subject, onclose: () => {} },
+  });
+  await settle();
+
+  const box = document.querySelector("[data-job-unapproved-platform]");
+  expect(box?.querySelector("strong")?.textContent).toBe(
+    String.raw`mine\u{202E}gnp`,
+  );
+  expect(box?.textContent).not.toContain("\u202E");
+});

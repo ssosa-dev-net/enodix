@@ -57,7 +57,8 @@ A host is skipped when:
 - a jump host on its way has no stored credential profile;
 - the platform has no show-config command (for a config backup);
 - for a file, it has no destination: no folder was typed and its platform
-  has no file folder, or the destination uses a host variable the host has
+  has no file folder (or its platform definition is refused, which the
+  list says with the reason), or the destination uses a host variable the host has
   no value for;
 - it is no longer in the workspace.
 

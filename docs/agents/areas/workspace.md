@@ -437,9 +437,15 @@ file_folder }`
   SFTP could reach (non-ASCII, `'`, `\`, `& | < > ^ %` and the like) is
   refused at load, since the same definition drives SCP, and the
   definition is listed with the error and not used; a changed built-in is
-  then not used either. Tests: `tests/platforms.rs`
+  then not used either: the built-in is dropped for the hosts on it too
+  (config backups included), and a file job's pre-flight skips those
+  hosts as `SkipReason::PlatformRefused` ("its platform definition X is
+  refused, so it is not used: " and the problem's own text; the NoPlatform
+  sites use it too, #228), never as "no file folder". `check` tests the
+  folder trimmed, as the job uses it. Tests: `tests/platforms.rs`
   `a_file_folder_the_scp_path_rule_refuses_...` (every built-in folder
-  passes the rule). `src/lib/visible.ts` holds the same set as
+  passes the rule), `a_file_folder_is_checked_as_the_job_uses_it_trimmed`;
+  `tests/file_jobs.rs` `a_host_on_a_refused_definition_...`. `src/lib/visible.ts` holds the same set as
   `platform::invisible`; change both together.
   `PlatformDefinition::digest()` (#89): SHA-256 hex over each set field
   as length-prefixed (key, value) pairs in a fixed order (other names one

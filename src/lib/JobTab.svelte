@@ -599,7 +599,7 @@
       >
         <p>
           The workspace's definition of <strong
-            >{platform.definition.name}</strong
+            >{visible(platform.definition.name)}</strong
           >
           drives some of these hosts and is not approved on this computer:
           {#if sending}
@@ -659,7 +659,7 @@
                   .join(" · ")}
                 {#if host.platformWarning}
                   <span class="host-key-warning" data-job-platform-warning
-                    >{host.platformWarning}</span
+                    >{visible(host.platformWarning)}</span
                   >
                 {/if}
                 {#if host.hostKeys}
@@ -682,9 +682,9 @@
               data-skip-reason={host.reason.kind}
             >
               <td class="outcome">Skipped</td>
-              <td>{host.name}</td>
+              <td>{visible(host.name)}</td>
               <td></td>
-              <td class="details">{host.message}</td>
+              <td class="details">{visible(host.message)}</td>
             </tr>
           {/each}
         </tbody>
