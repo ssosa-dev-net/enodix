@@ -5960,7 +5960,7 @@ async function snippets({
   const hostFile = join(workspace, "snip-r1.yaml");
   writeFileSync(
     hostFile,
-    `address: 127.0.0.1\nport: ${SSH_PORT}\nsite: SMK1\n`,
+    `address: 127.0.0.1\nport: ${SSH_PORT}\nsite: SMK1\nencoding: windows-1252\n`,
   );
   const hostButton = '[data-host="snip-r1.yaml"]';
   await until("the host in the tree", () => exists(hostButton));
@@ -6466,6 +6466,35 @@ async function snippetSteps({
   );
   step(
     "a snippet changed after its steps were shown was refused, shown beside the snippets, and nothing was sent",
+  );
+
+  // A line with a character the host's encoding (windows-1252) cannot hold
+  // is refused before any question, and nothing is sent.
+  written("Smoke unencodable", ['"echo \u65e5"']);
+  await until("the unencodable snippet in the panel", () =>
+    exists(snippet("Smoke unencodable")),
+  );
+  await showSideView(evaluate, "snippets");
+  await clickOn(snippet("Smoke unencodable"));
+  await until("the unencodable refusal beside the snippets", () =>
+    exists("[data-snippet-error]"),
+  );
+  const unencodable = await text("[data-snippet-error]");
+  if (!unencodable.includes("U+65E5"))
+    fail(`an unencodable line was refused with ${json(unencodable)}`);
+  if (
+    (await exists("[data-steps-confirm]")) ||
+    (await exists("[data-steps-run]")) ||
+    (await screen()).includes("$ echo")
+  )
+    fail("an unencodable line was asked about or sent");
+  await clickOn("[data-snippet-error] button");
+  await until(
+    "the unencodable refusal dismissed",
+    async () => !(await exists("[data-snippet-error]")),
+  );
+  step(
+    "a line with a character the host's encoding cannot hold was refused naming it, with no question and nothing sent",
   );
 
   rmSync(file);

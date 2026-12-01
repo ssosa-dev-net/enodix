@@ -1109,6 +1109,17 @@ async fn steps_with_a_character_the_encoding_cannot_hold_are_refused_and_nothing
         Err(StartError::Unencodable(_))
     ));
 
+    // A variable filled with such a character is a line with it, refused too.
+    let answers: Variables = [("site", "\u{65e5}")].into_iter().collect();
+    let filled = Steps::new(vec![Step::send("echo {{site}}")])
+        .fill(&answers, None)
+        .unwrap();
+    assert_eq!(filled.unencodable(Encoding::Windows1252), "\u{65e5}");
+    assert!(matches!(
+        start_refused(&runs, &manager, id, filled),
+        Err(StartError::Unencodable(_))
+    ));
+
     assert!(!runs.running(id));
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!shown.text().contains("fine"), "{:?}", shown.text());

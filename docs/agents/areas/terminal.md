@@ -853,8 +853,9 @@ plan asks), environment (strictest: production > staging > lab) }`;
   `unencodableShown` so `runSteps` says it before asking. Steps are
   refused in the multi-send group anyway, so there is no group case. Typed
   input is not checked (an IME can enter such a character; it goes out as
-  `?`; the guide says so). Test: `tests/snippet_steps.rs`; no smoke step
-  (the smoke hosts are UTF-8). The note starts with CR LF, like the
+  `?`; the guide says so). Test: `tests/snippet_steps.rs`; smoke step in
+  `snippetSteps` (the `snip-r1` host is windows-1252, a line with U+65E5 is
+  refused naming it, no question). The note starts with CR LF, like the
   other terminal notes.
   `sendPaste` writes "Paste not sent: ..." on the terminal and sends
   nothing, and a group paste throws the same to the window's `failed`
