@@ -15635,12 +15635,15 @@ async function screensOf080({
     step(
       "Open with the system ssh (insecure) replaced the failed tab with a local one marked Insecure",
     );
+    await closeShown();
   } else {
     console.log(
       "SKIPPED: no ssh client on the PATH, so the steps that open the system ssh are not run",
     );
+    // The failed tab is closed already: the card's own New connection.
+    await clickButton(evaluate, "New connection", card);
+    await until("the connect view", () => exists(".slot.connect"));
   }
-  await closeShown();
   rmSync(ancient);
   await until(
     "ancient-sw gone from the tree",
