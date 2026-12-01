@@ -123,6 +123,14 @@ function Smoke($job) {
   }
   Remove-Item (Join-Path $out "version*.txt") -ErrorAction SilentlyContinue
   $env:PATH = "$($f.node);$($f.python);$env:PATH"
+  # The sandbox has no ssh client (#260): the host's OpenSSH folder, if it
+  # was mapped, is put on the PATH for the system ssh steps.
+  if ($job.openssh) {
+    $env:PATH = "$($f.openssh);$env:PATH"
+    Say "the host's OpenSSH client is on the PATH ($($f.openssh))"
+  } else {
+    Say "no ssh client in the sandbox: the smoke test skips the system ssh steps"
+  }
   $env:SMOKE_APP_FOLDER = $app
   $env:SMOKE_TEST_SERVER = Join-Path $server "test_ssh_server.exe"
   $env:SMOKE_PYTHON = Join-Path $f.python "python.exe"

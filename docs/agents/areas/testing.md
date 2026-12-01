@@ -908,7 +908,12 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   (`target/debug/examples`), this Node's folder and a Python's folder
   (`py -3`'s `sys.base_prefix`, or `SANDBOX_PYTHON`): mapped as they are,
   no download (python.org's, the install manager's or uv's Pythons run from
-  any folder; 3.15.1 from the install manager was used); writable: `out/`.
+  any folder; 3.15.1 from the install manager was used); the host's
+  `%SystemRoot%\System32\OpenSSH` if it has `ssh.exe` (#260: the sandbox
+  has no ssh client), at `C:\host-openssh`, put first on the PATH for the
+  smoke run so "Open with the system ssh" works; without it the smoke test
+  prints a SKIPPED note and skips the system-ssh steps (`systemSshOnPath`
+  in `scripts/smoke.mjs`, on any platform with no `ssh`); writable: `out/`.
   The logon command (`sandbox-inside.ps1`, run as `WDAGUtilityAccount`, an
   administrator, elevated, no UAC) copies the app and the server to
   `C:\enodix` (the smoke writes beside the app), puts the fixture keys at

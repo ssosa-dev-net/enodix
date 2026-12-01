@@ -58,6 +58,7 @@ const INSIDE = {
   server: String.raw`C:\enodix-host\server`,
   node: String.raw`C:\enodix-host\node`,
   python: String.raw`C:\enodix-host\python`,
+  openssh: String.raw`C:\host-openssh`,
   oldInstaller: String.raw`C:\enodix-host\old`,
   newInstaller: String.raw`C:\enodix-host\new`,
   out: String.raw`C:\enodix-out`,
@@ -291,6 +292,17 @@ async function main() {
       { host: dirname(server), inside: INSIDE.server },
       { host: pythonFolder(), inside: INSIDE.python },
     );
+    // The sandbox has no ssh client (#260): the host's, if it has one, is
+    // mapped read-only and put on the PATH inside.
+    const openssh = join(
+      process.env.SystemRoot || String.raw`C:\Windows`,
+      "System32",
+      "OpenSSH",
+    );
+    if (existsSync(join(openssh, "ssh.exe"))) {
+      mappings.push({ host: openssh, inside: INSIDE.openssh });
+      job.openssh = true;
+    }
   } else {
     if (!chosen.old)
       usage("the installer check needs --old <an older release's setup.exe>");
