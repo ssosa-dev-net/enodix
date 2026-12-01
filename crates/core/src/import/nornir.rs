@@ -748,9 +748,10 @@ struct FolderPlan {
 /// The deepest chain of parent groups made into folders.
 const MAX_FOLDER_DEPTH: usize = 32;
 
-/// The connection plugins whose `port` is the SSH or Telnet port (the NETCONF
-/// ones, with their own port, are not).
-const PORT_PLUGINS: [&str; 5] = ["netmiko", "paramiko", "scrapli", "napalm", "ansible"];
+/// The connection plugins whose `port` is the SSH or Telnet port. NETCONF's
+/// and NAPALM's are not: NAPALM's is the port of its driver's own API (NETCONF
+/// for Junos, eAPI for EOS, NX-API for NX-OS) and only some drivers use SSH.
+const PORT_PLUGINS: [&str; 3] = ["netmiko", "paramiko", "scrapli"];
 
 /// The port of the first of a level's connection plugins that has one.
 fn plugin_port(level: &Level) -> Option<u16> {

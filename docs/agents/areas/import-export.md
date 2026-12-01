@@ -110,8 +110,8 @@ ws, replace)`. Resolution as Nornir: host, then its groups depth first
   resolved value; else it writes its own. Duplicates and existing hosts are
   checked per folder. `connection_options` stay in each level (secrets
   removed): level by level (nearest first) a level's own `port`, else the
-  `port` of a netmiko, paramiko, scrapli, napalm or ansible entry (not
-  netconf), and the
+  `port` of a netmiko, paramiko or scrapli entry (not netconf's or
+  napalm's: napalm's is its driver's API port), and the
   protocol from `extras.device_type` ending `_telnet`, or
   `extras.transport` / `extras.optional_args.transport` (telnet, or ssh,
   ssh2, system, paramiko, asyncssh); the skipped note says only these are

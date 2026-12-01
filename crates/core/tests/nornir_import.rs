@@ -1187,6 +1187,10 @@ netconf-only:
   hostname: 10.0.0.2
   connection_options:
     netconf: { port: 830 }
+napalm-only:
+  hostname: 10.0.0.4
+  connection_options:
+    napalm: { port: 830 }
 in-group:
   hostname: 10.0.0.3
   groups: [g]
@@ -1205,6 +1209,8 @@ in-group:
         read(&root, "Empty/netconf-only.yaml"),
         "address: 10.0.0.2\n"
     );
+    // NAPALM's port is its driver's API port (NETCONF here), not SSH.
+    assert_eq!(read(&root, "Empty/napalm-only.yaml"), "address: 10.0.0.4\n");
     // The host's own plugin port is more specific than its group's port.
     assert!(read(&root, "Empty/in-group.yaml").contains("port: 2222"));
 }
