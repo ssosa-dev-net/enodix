@@ -72,6 +72,9 @@ pub struct SftpQuirks {
     /// Writes past this many bytes of a file fail, as on a full disk
     /// (SFTP v3 has no code for it: OpenSSH answers a plain failure).
     full_after: Mutex<Option<u64>>,
+    /// Each read and write takes as long as its bytes need at this many
+    /// bytes a second: a slow link that keeps answering.
+    throttle: Mutex<Option<u64>>,
 }
 
 impl Default for SftpQuirks {
@@ -85,6 +88,7 @@ impl Default for SftpQuirks {
             renames: AtomicUsize::new(0),
             rename_replaces: AtomicBool::new(false),
             full_after: Mutex::new(None),
+            throttle: Mutex::new(None),
         }
     }
 }
@@ -136,6 +140,20 @@ impl SftpQuirks {
     /// device's disk is full.
     pub fn full_after(&self, bytes: u64) {
         *self.full_after.lock().unwrap() = Some(bytes);
+    }
+
+    /// From now on, each read and write is answered after `len / rate`
+    /// seconds: the link trickles, but the device keeps answering.
+    pub fn throttle(&self, bytes_per_second: u64) {
+        *self.throttle.lock().unwrap() = Some(bytes_per_second);
+    }
+
+    /// Waits as long as the throttle says `len` bytes take.
+    async fn slowed(&self, len: usize) {
+        let rate = *self.throttle.lock().unwrap();
+        if let Some(rate) = rate {
+            tokio::time::sleep(std::time::Duration::from_secs_f64(len as f64 / rate as f64)).await;
+        }
     }
 
     /// Waits while a hold covers `offset`.
@@ -470,6 +488,7 @@ impl russh_sftp::server::Handler for FolderServer {
             return Err(StatusCode::Eof.into());
         }
         data.truncate(read);
+        self.quirks.slowed(read).await;
         Ok(Data { id, data })
     }
 
@@ -481,6 +500,7 @@ impl russh_sftp::server::Handler for FolderServer {
         mut data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
         self.quirks.held(offset).await;
+        self.quirks.slowed(data.len()).await;
         let full = *self.quirks.full_after.lock().unwrap();
         if full.is_some_and(|full| offset + data.len() as u64 > full) {
             return Err(StatusCode::Failure.into());

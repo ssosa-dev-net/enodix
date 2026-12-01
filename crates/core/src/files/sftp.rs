@@ -1,8 +1,9 @@
 //! SFTP on a file connection, with `russh-sftp`.
 
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -10,8 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::fs::{File, Metadata};
 use russh_sftp::client::{Config, SftpSession};
-use russh_sftp::protocol::StatusCode;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use russh_sftp::protocol::{OpenFlags, StatusCode};
+use tokio::io::{AsyncRead, AsyncSeekExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{watch, OwnedSemaphorePermit};
 
 use super::{FileConnection, Lost};
@@ -25,9 +26,15 @@ const REQUESTS_IN_FLIGHT: usize = 64;
 /// The size of each write request.
 const WRITE_SIZE: u32 = 32 * 1024;
 
-/// How many connect timeouts a request may wait for its answer: the
-/// spec's stall rule.
+/// How many connect timeouts the device may send no byte for before the
+/// stall rule fires (#164; the spec's rule counts bytes, not requests).
 pub(super) const STALL_TIMEOUTS: u32 = 3;
+
+/// russh-sftp's own limit for a request's answer: a backstop only. Every
+/// request is guarded by the byte-counting stall rule instead, because a
+/// request queued behind 2 MiB of others on a slow link can wait longer than
+/// the stall limit while bytes still arrive.
+const REQUEST_BACKSTOP_SECS: u64 = 24 * 60 * 60;
 
 /// Why a device has no SFTP ([`StartError::NoSftp`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -193,6 +200,11 @@ struct Shared {
     /// connection: the device renames, so the next upload need not ask
     /// (#168).
     renames: AtomicBool,
+    /// How many bytes the device has sent on the SFTP channel: its answers
+    /// and the data it reads out. The stall rule (#164) counts these: a
+    /// request that waits behind others is not stalled while the device
+    /// still answers.
+    received: Arc<AtomicU64>,
     /// The connection's channel, held while SFTP is open.
     _channel: OwnedSemaphorePermit,
 }
@@ -230,13 +242,15 @@ impl FileConnection {
             max_concurrent_reads: REQUESTS_IN_FLIGHT,
             max_concurrent_writes: REQUESTS_IN_FLIGHT,
             max_write_packet_len: WRITE_SIZE,
-            request_timeout_secs: timeout.as_secs_f64().ceil().max(1.0) as u64,
+            request_timeout_secs: REQUEST_BACKSTOP_SECS,
             ..Config::default()
         };
         let answered = Arc::new(AtomicBool::new(false));
+        let received = Arc::new(AtomicU64::new(0));
         let stream = Answered {
             inner: channel.into_stream(),
             answered: answered.clone(),
+            received: received.clone(),
         };
         match SftpSession::new_with_config(stream, config).await {
             Ok(session) => Ok(Sftp {
@@ -245,6 +259,7 @@ impl FileConnection {
                     ended: self.ended(),
                     timeout,
                     renames: AtomicBool::new(false),
+                    received,
                     _channel: permit,
                 }),
             }),
@@ -273,6 +288,45 @@ impl FileConnection {
 }
 
 impl Shared {
+    /// `operation`, failing as [`SftpError::Timeout`] when the device sends
+    /// no byte for the stall limit.
+    async fn guard<T>(
+        &self,
+        operation: impl Future<Output = Result<T, SftpError>>,
+    ) -> Result<T, SftpError> {
+        self.unless_stalled(operation, |_| SftpError::Timeout).await
+    }
+
+    /// `operation`, failing with `stalled(limit)` when the device sends no
+    /// byte for the stall limit. The clock restarts at every byte the
+    /// device sends on the channel, so a slow link that keeps answering
+    /// never stalls (#164).
+    async fn unless_stalled<T, E>(
+        &self,
+        operation: impl Future<Output = Result<T, E>>,
+        stalled: impl FnOnce(Duration) -> E,
+    ) -> Result<T, E> {
+        let limit = self.timeout;
+        let tick = (limit / 50).clamp(Duration::from_millis(5), Duration::from_millis(100));
+        let mut seen = self.received.load(Ordering::Acquire);
+        let mut since = tokio::time::Instant::now();
+        tokio::pin!(operation);
+        loop {
+            tokio::select! {
+                done = &mut operation => return done,
+                () = tokio::time::sleep(tick) => {
+                    let now = self.received.load(Ordering::Acquire);
+                    if now != seen {
+                        seen = now;
+                        since = tokio::time::Instant::now();
+                    } else if since.elapsed() >= limit {
+                        return Err(stalled(limit));
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether the connection has ended.
     fn lost(&self) -> bool {
         self.ended.borrow().is_some() || self.ended.has_changed().is_err()
@@ -357,17 +411,23 @@ impl Sftp {
             .unwrap_or_else(|| Lost::Broken("the connection ended".into()))
     }
 
-    /// How long a request may wait for its answer: three connect timeouts.
-    pub(crate) fn stall_limit(&self) -> Duration {
-        self.shared.timeout
+    /// `operation` (a stream's read, write or finish, or several requests),
+    /// failing with `stalled(limit)` when the device sends no byte for the
+    /// stall limit: the stall rule counts bytes, not the time a request
+    /// takes (#164).
+    pub(crate) async fn watching<T, E>(
+        &self,
+        operation: impl Future<Output = Result<T, E>>,
+        stalled: impl FnOnce(Duration) -> E,
+    ) -> Result<T, E> {
+        self.shared.unless_stalled(operation, stalled).await
     }
 
     /// The folder the login lands in, as an absolute path.
     pub async fn home(&self) -> Result<String, FileError> {
         let shared = &self.shared;
         shared
-            .session
-            .canonicalize(".")
+            .guard(shared.session.canonicalize("."))
             .await
             .map_err(|error| shared.failed(error, ".", || "tell its home folder".into()))
     }
@@ -377,8 +437,7 @@ impl Sftp {
     pub(crate) async fn canonical(&self, path: &str) -> Result<String, FileError> {
         let shared = &self.shared;
         shared
-            .session
-            .canonicalize(path)
+            .guard(shared.session.canonicalize(path))
             .await
             .map_err(|error| shared.failed(error, path, || format!("find {path}")))
     }
@@ -388,8 +447,7 @@ impl Sftp {
     pub async fn list(&self, path: &str) -> Result<Vec<RemoteEntry>, FileError> {
         let shared = &self.shared;
         let entries = shared
-            .session
-            .read_dir(path)
+            .guard(shared.session.read_dir(path))
             .await
             .map_err(|error| shared.failed(error, path, || format!("list {path}")))?;
         Ok(entries
@@ -401,9 +459,12 @@ impl Sftp {
     /// The file or folder `path` (what a link points to, for a link).
     pub async fn stat(&self, path: &str) -> Result<RemoteEntry, FileError> {
         let shared = &self.shared;
-        let metadata = shared.session.metadata(path).await.map_err(|error| {
-            shared.failed(error, path, || format!("read the details of {path}"))
-        })?;
+        let metadata = shared
+            .guard(shared.session.metadata(path))
+            .await
+            .map_err(|error| {
+                shared.failed(error, path, || format!("read the details of {path}"))
+            })?;
         Ok(RemoteEntry::new(last_part(path), &metadata))
     }
 
@@ -420,9 +481,12 @@ impl Sftp {
     /// when the device does not say them.
     pub(crate) async fn mode(&self, path: &str) -> Result<Option<u32>, FileError> {
         let shared = &self.shared;
-        let metadata = shared.session.metadata(path).await.map_err(|error| {
-            shared.failed(error, path, || format!("read the details of {path}"))
-        })?;
+        let metadata = shared
+            .guard(shared.session.metadata(path))
+            .await
+            .map_err(|error| {
+                shared.failed(error, path, || format!("read the details of {path}"))
+            })?;
         Ok(metadata.permissions.map(|mode| mode & 0o7777))
     }
 
@@ -430,9 +494,12 @@ impl Sftp {
     /// device says (the OpenSSH statvfs extension).
     pub(crate) async fn free_bytes(&self, path: &str) -> Result<Option<u64>, FileError> {
         let shared = &self.shared;
-        let info = shared.session.fs_info(path).await.map_err(|error| {
-            shared.failed(error, path, || format!("ask the free space of {path}"))
-        })?;
+        let info = shared
+            .guard(shared.session.fs_info(path))
+            .await
+            .map_err(|error| {
+                shared.failed(error, path, || format!("ask the free space of {path}"))
+            })?;
         Ok(info.map(|info| info.blocks_avail.saturating_mul(info.fragment_size)))
     }
 
@@ -444,8 +511,7 @@ impl Sftp {
             ..Metadata::default()
         };
         shared
-            .session
-            .set_metadata(path, metadata)
+            .guard(shared.session.set_metadata(path, metadata))
             .await
             .map_err(|error| {
                 shared.failed(error, path, || format!("set the permissions of {path}"))
@@ -454,13 +520,16 @@ impl Sftp {
 
     /// Whether `path` exists (for telling what a bare failure meant).
     async fn exists(&self, path: &str) -> bool {
-        self.shared.session.symlink_metadata(path).await.is_ok()
+        self.shared
+            .guard(self.shared.session.symlink_metadata(path))
+            .await
+            .is_ok()
     }
 
     /// Makes the folder `path`.
     pub async fn make_folder(&self, path: &str) -> Result<(), FileError> {
         let shared = &self.shared;
-        let made = shared.session.create_dir(path).await;
+        let made = shared.guard(shared.session.create_dir(path)).await;
         match made {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -478,7 +547,7 @@ impl Sftp {
     /// no replacing rename on every device.
     pub async fn rename(&self, from: &str, to: &str) -> Result<(), FileError> {
         let shared = &self.shared;
-        match shared.session.rename(from, to).await {
+        match shared.guard(shared.session.rename(from, to)).await {
             Ok(()) => Ok(()),
             Err(error) => {
                 let error = shared.failed(error, from, || format!("rename {from} to {to}"));
@@ -494,8 +563,7 @@ impl Sftp {
     pub async fn delete_file(&self, path: &str) -> Result<(), FileError> {
         let shared = &self.shared;
         shared
-            .session
-            .remove_file(path)
+            .guard(shared.session.remove_file(path))
             .await
             .map_err(|error| shared.failed(error, path, || format!("delete the file {path}")))
     }
@@ -504,7 +572,7 @@ impl Sftp {
     /// ([`FileError::NotEmpty`] otherwise).
     pub async fn delete_folder(&self, path: &str) -> Result<(), FileError> {
         let shared = &self.shared;
-        match shared.session.remove_dir(path).await {
+        match shared.guard(shared.session.remove_dir(path)).await {
             Ok(()) => Ok(()),
             Err(error) => {
                 let error = shared.failed(error, path, || format!("delete the folder {path}"));
@@ -525,11 +593,52 @@ impl Sftp {
     pub async fn open_read(&self, path: &str) -> Result<RemoteReader, FileError> {
         let shared = &self.shared;
         let file = shared
-            .session
-            .open(path)
+            .guard(shared.session.open(path))
             .await
             .map_err(|error| shared.failed(error, path, || format!("open {path}")))?;
         Ok(RemoteReader {
+            file,
+            path: path.into(),
+            shared: shared.clone(),
+        })
+    }
+
+    /// Opens the file `path` for reading from `offset`.
+    pub(crate) async fn open_read_at(
+        &self,
+        path: &str,
+        offset: u64,
+    ) -> Result<RemoteReader, FileError> {
+        let mut reader = self.open_read(path).await?;
+        if offset > 0 {
+            let shared = &self.shared;
+            let seeking = async { reader.file.seek(io::SeekFrom::Start(offset)).await };
+            shared
+                .unless_stalled(seeking, |_| io::Error::from(io::ErrorKind::TimedOut))
+                .await
+                .map_err(|error| shared.stream_failed(error, path, "read"))
+                .map_err(file_error)?;
+        }
+        Ok(reader)
+    }
+
+    /// Opens the file `path` for writing from `offset`, keeping what is
+    /// there (a part to go on from): an error if it is not there.
+    pub(crate) async fn open_write_at(
+        &self,
+        path: &str,
+        offset: u64,
+    ) -> Result<RemoteWriter, FileError> {
+        let shared = &self.shared;
+        let mut file = shared
+            .guard(shared.session.open_with_flags(path, OpenFlags::WRITE))
+            .await
+            .map_err(|error| shared.failed(error, path, || format!("open {path}")))?;
+        file.seek(io::SeekFrom::Start(offset))
+            .await
+            .map_err(|error| shared.stream_failed(error, path, "write"))
+            .map_err(file_error)?;
+        Ok(RemoteWriter {
             file,
             path: path.into(),
             shared: shared.clone(),
@@ -542,8 +651,7 @@ impl Sftp {
     pub async fn create(&self, path: &str) -> Result<RemoteWriter, FileError> {
         let shared = &self.shared;
         let file = shared
-            .session
-            .create(path)
+            .guard(shared.session.create(path))
             .await
             .map_err(|error| shared.failed(error, path, || format!("create {path}")))?;
         Ok(RemoteWriter {
@@ -623,6 +731,8 @@ impl AsyncWrite for RemoteWriter {
 struct Answered<S> {
     inner: S,
     answered: Arc<AtomicBool>,
+    /// Counts every byte read from the device ([`Shared::received`]).
+    received: Arc<AtomicU64>,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Answered<S> {
@@ -635,6 +745,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for Answered<S> {
         let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
         if matches!(polled, Poll::Ready(Ok(()))) && buf.filled().len() > before {
             self.answered.store(true, Ordering::Release);
+            let read = (buf.filled().len() - before) as u64;
+            self.received.fetch_add(read, Ordering::AcqRel);
         }
         polled
     }

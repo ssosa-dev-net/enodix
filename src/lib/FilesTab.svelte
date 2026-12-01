@@ -41,6 +41,7 @@
     baseName,
     cancelFiles,
     cancelTransfer,
+    checkResume,
     closeFiles,
     closeFilesHost,
     decideFilesHostKey,
@@ -54,6 +55,7 @@
     openFiles,
     presentFiles,
     renameFile,
+    resumeTransfer,
     sendFile,
     sendFileInPlace,
     sizeText,
@@ -149,6 +151,8 @@
     where: string;
     label: string;
     run: () => void;
+    /** More to say before the question's buttons. */
+    detail?: string;
   } | null>(null);
   let nameInput = $state<HTMLInputElement>();
   let cancelButton = $state<HTMLButtonElement>();
@@ -163,7 +167,7 @@
     /** Bytes per second, smoothed; null until known. */
     speed: number | null;
     sample: { done: number; at: number } | null;
-    /** Sent again with the overwrite in place allowed. */
+    /** Sent again with the overwrite in place allowed, or resumed. */
     retried?: boolean;
   }
 
@@ -665,6 +669,37 @@
     void startTransfers(async () => [
       await sendFileInPlace(id, local, remote, track),
     ]);
+  }
+
+  /** Goes on from the part a failed or cancelled transfer kept, once it
+   * is compared with the device's side and the user says yes (#164). */
+  async function resume(row: Row) {
+    if (row.state.kind !== "failed" && row.state.kind !== "cancelled") return;
+    error = null;
+    let offer;
+    try {
+      offer = await checkResume(row.added.id);
+    } catch (reason) {
+      error = String(reason);
+      return;
+    }
+    const what = row.added.name;
+    transferQuestion = {
+      kind: row.added.direction,
+      title: `Go on with ${what} from ${sizeText(offer.bytes)} of ${sizeText(offer.total)}?`,
+      replaced: [],
+      where: "",
+      label: "Resume",
+      detail: `The ${sizeText(offer.bytes)} already there were checked: the size, and the last ${sizeText(offer.compared)} read back from both sides were equal. Only the rest is sent again.`,
+      run: () => {
+        row.retried = true;
+        void startTransfers(async () => [
+          await resumeTransfer(row.added.id, track),
+        ]);
+      },
+    };
+    await tick();
+    transferConfirm?.focus();
   }
 
   /** A local file for the SCP form's send, with the path on the device
@@ -1281,6 +1316,19 @@
               <p class="outcome note" data-transfer-partial>
                 {sentence(state.partial)}
               </p>
+              {#if state.resumable && !row.retried}
+                <button
+                  type="button"
+                  class="small"
+                  data-transfer-action="resume"
+                  title="Go on from the part already there"
+                  onclick={() => void resume(row)}>Resume</button
+                >
+              {:else if row.added.resumeNote && !state.resumable}
+                <p class="outcome note" data-transfer-resume-note>
+                  {row.added.resumeNote}
+                </p>
+              {/if}
               {#if state.inPlaceOnly && !row.retried}
                 <button
                   type="button"
@@ -1295,6 +1343,19 @@
               <p class="outcome note" data-transfer-outcome>
                 <span data-transfer-partial>{sentence(state.partial)}</span>
               </p>
+              {#if state.resumable && !row.retried}
+                <button
+                  type="button"
+                  class="small"
+                  data-transfer-action="resume"
+                  title="Go on from the part already there"
+                  onclick={() => void resume(row)}>Resume</button
+                >
+              {:else if row.added.resumeNote && !state.resumable}
+                <p class="outcome note" data-transfer-resume-note>
+                  {row.added.resumeNote}
+                </p>
+              {/if}
             {/if}
           </li>
         {/each}
@@ -1431,6 +1492,9 @@
     >
       <div class="card">
         <h3 id="files-transfer-title">{question.title}</h3>
+        {#if question.detail}
+          <p data-files-transfer-detail>{question.detail}</p>
+        {/if}
         {#if asksProduction}
           <p data-files-transfer-production>{name} is a production host.</p>
         {/if}

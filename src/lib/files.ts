@@ -130,6 +130,9 @@ export interface Added {
   remote: string;
   /** The local file. */
   local: string;
+  /** Said when the transfer fails or is cancelled and cannot go on from
+   * where it stopped: over SCP, that it starts again (#164). */
+  resumeNote: string | null;
 }
 
 /** Where a transfer is, in the core's words. */
@@ -154,8 +157,11 @@ export type TransferState =
       /** The device cannot rename, so the file could only be overwritten
        * in place, which was not allowed: `sendFileInPlace` allows it (#168). */
       inPlaceOnly: boolean;
+      /** The partial file was kept: `resumeTransfer` goes on from it
+       * (#164). */
+      resumable: boolean;
     }
-  | { kind: "cancelled"; partial: string };
+  | { kind: "cancelled"; partial: string; resumable: boolean };
 
 export interface TransferUpdate {
   id: number;
@@ -245,6 +251,26 @@ export const presentFiles = (id: number, folder: string, names: string[]) =>
 /** Which of `names` are in the local folder `folder`. */
 export const existingLocally = (folder: string, names: string[]) =>
   invoke<string[]>("files_existing_locally", { folder, names });
+
+/** What the part a failed or cancelled transfer kept holds, compared with
+ * the device's side without moving a byte (#164). */
+export interface ResumeOffer {
+  /** Where the transfer would go on from. */
+  bytes: number;
+  total: number;
+  /** How many bytes at the end of the part were read back from both sides
+   * and found equal. */
+  compared: number;
+}
+
+export const checkResume = (transfer: number) =>
+  invoke<ResumeOffer>("files_check_resume", { transfer });
+
+/** Goes on with a failed or cancelled transfer from its kept part. */
+export const resumeTransfer = (
+  transfer: number,
+  onupdate: (update: TransferUpdate) => void,
+) => invoke<Added>("files_resume", { transfer, onUpdate: updates(onupdate) });
 
 export const cancelTransfer = (transfer: number) =>
   invoke<boolean>("files_cancel_transfer", { transfer });

@@ -178,12 +178,25 @@ direction, name, progress and speed.
   old file first, or free some space.
 - A hidden `.part-<digits>` file left by a lost connection stays on the
   device; the transfer names it. Delete it by hand.
-- A cancelled or failed SFTP upload removes its partial file and says so;
-  where it cannot (the connection is gone, the login may not delete) it
-  says the partial file remains. Over SCP nothing can be removed: the
-  transfer says a partial file may remain.
-- A transfer in which no byte moves for three connect timeouts (45 s with
-  the default timeout of 15 s) fails with that reason.
+- A cancelled or failed SFTP transfer in the Files tab keeps its partial
+  file (the hidden `.part-<digits>` file beside an upload's target, the
+  `.<name>.part` file beside a download's) and says so, and its row has a
+  **Resume** button. Resume first compares the part with the other side:
+  the size, and the last 256 KiB read back from both. The question shows
+  how much is already there and that the check passed; **Resume** then
+  sends only the rest, into the same part, and the file is put in place
+  when it is whole, as for any transfer. A part that does not match (the
+  file changed, or the part is longer than the file) is refused and
+  removed; send the file again. Closing the tab removes the parts instead.
+  A file job (which nobody watches) never keeps a part: it removes it, or
+  says why it remains.
+- Over SCP a transfer cannot be resumed (SCP has no way to start at an
+  offset), and a failed or cancelled one says so: it starts again from the
+  beginning. Nothing can be removed over SCP either: the transfer says a
+  partial file may remain.
+- A transfer fails as stalled when the device sends no byte for three
+  connect timeouts (45 s with the default timeout of 15 s). A slow link
+  that keeps answering is never stalled, however long the file takes.
 - Finished transfers stay listed while the tab is open.
 
 ### Production hosts and existing files
@@ -296,8 +309,12 @@ Which device platforms and versions this was tried on is in the
   needs a typed login.
 - **Renaming onto an existing name fails** on every device tried, and is
   reported as such.
-- **No resume**, no whole folders, no editing in place, no change of
+- **Resume is SFTP only**, and the check is the size and the last 256 KiB,
+  not a hash of the whole part: the SFTP library has no way to ask the
+  device for one. A part with a hole earlier on (a device that wrote
+  requests out of order and was cut) would pass the check; the size shown
+  after the transfer is still checked, and an upload shows the file's MD5
+  and SHA-256 to compare with the device's.
+- No whole folders, no editing in place, no change of
   permissions, no free-space display, no fetching a file from many hosts.
   A Files tab lives in the main window only.
-- On a very slow link (a few tens of KB/s with the default timeout) a
-  transfer can be failed as stalled although bytes still move.

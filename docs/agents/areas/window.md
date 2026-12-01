@@ -1348,7 +1348,10 @@ split-right|split-down|close-pane` (new tab and multi-send only where
   action=cancel]` ("Remove" while waiting: the row goes once the core
   has it cancelled), `[data-transfer-outcome]`,
   `[data-transfer-hash=md5|sha256]` (a `code` and a `CopyButton`),
-  `[data-transfer-reason]`, `[data-transfer-hint]`,
+  `[data-transfer-action=resume]` (a failed or cancelled SFTP row with a
+  kept part, #164: asks the transfer question with `[data-files-transfer-
+  detail]` first), `[data-transfer-resume-note]` (an SCP row: SCP cannot
+  resume), `[data-transfer-reason]`, `[data-transfer-hint]`,
   `[data-transfer-partial]`. A transfer that ends lists the folder again
   (path box and error kept). States arriving before their `Added` are
   kept and applied. The SCP form (`[data-files-transfer-only]`,

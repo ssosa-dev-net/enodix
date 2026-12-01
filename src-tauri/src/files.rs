@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use enodix_core::files::{
     existing_locally, follow, Added, BrowserEvent, BrowserId, EntryKind, FileBrowsers, Listing,
-    TransferId, TransferState, TransferWatch,
+    ResumeOffer, TransferId, TransferState, TransferWatch,
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::{HostKeyDecision, QuestionId};
@@ -253,6 +253,36 @@ pub(super) async fn files_present(
 #[tauri::command]
 pub(super) fn files_existing_locally(folder: PathBuf, names: Vec<String>) -> Vec<String> {
     existing_locally(&folder, &names)
+}
+
+/// Compares the partial file a failed or cancelled transfer kept with the
+/// device's side, moving no byte: the answer the user is asked about before
+/// `files_resume` (#164).
+#[tauri::command]
+pub(super) async fn files_check_resume(
+    files: State<'_, FileTabs>,
+    transfer: TransferId,
+) -> Result<ResumeOffer, String> {
+    files
+        .browsers
+        .check_resume(transfer)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Goes on with a failed or cancelled transfer from the partial file it
+/// kept (#164).
+#[tauri::command]
+pub(super) async fn files_resume(
+    files: State<'_, FileTabs>,
+    transfer: TransferId,
+    on_update: Channel<TransferUpdate>,
+) -> Result<Added, String> {
+    let added = files
+        .browsers
+        .resume(transfer)
+        .map_err(|error| error.to_string())?;
+    Ok(forward(vec![added], on_update).remove(0))
 }
 
 #[tauri::command]

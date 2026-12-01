@@ -10799,7 +10799,8 @@ async function fileTransfers({
       "a running transfer shows progress and speed, the next waits in order and Remove takes it off the list; it goes on to the end while another tab is shown",
     );
 
-    // Cancel a running upload: its partial file is removed.
+    // Cancel a running upload: its partial file is kept, and Resume goes on
+    // from it after the question (#164).
     rmSync(remote("xfer/big.bin"));
     await terminal("hold sftp 1048576", "sftp held from 1048576");
     await showTab(r1Tab);
@@ -10818,13 +10819,43 @@ async function fileTransfers({
     await showTab(r1Tab);
     const cancelled = await ended(r1, count, "cancelled");
     if (
-      !cancelled.text.includes("The partial file was removed from the device")
+      !/The partial file was kept as \/xfer\/\.big\.bin\.part-[0-9a-f]+: the transfer can go on from it/.test(
+        cancelled.text,
+      )
     )
       fail(`the cancelled upload says ${cancelled.text}`);
     if (existsSync(remote("xfer/big.bin")))
-      fail("the cancelled upload's partial file remains");
+      fail("the cancelled upload is at its name before it is whole");
+    const parts = readdirSync(remote("xfer")).filter((name) =>
+      name.startsWith(".big.bin.part-"),
+    );
+    if (parts.length !== 1)
+      fail(`the cancelled upload left ${json(parts)}, not one part`);
     step(
-      "a cancelled upload says its partial file was removed, and it is gone",
+      "a cancelled upload says its partial file was kept and can be gone on from",
+    );
+    // The released device finishes the writes that were waiting.
+    await sleep(700);
+    await clickOn(
+      await transferSelector(r1, count, "[data-transfer-action=resume]"),
+    );
+    await until("the resume question", () => exists(question(r1)));
+    const resumeText = await evaluate(
+      `document.querySelector(${json(`${question(r1)} [data-files-transfer-detail]`)})?.textContent ?? ""`,
+    );
+    if (!/already there were checked/.test(resumeText))
+      fail(`the resume question says ${resumeText}`);
+    await clickOn(`${question(r1)} [data-files-transfer-action=confirm]`);
+    await ended(r1, count + 1, "done");
+    if (readFileSync(remote("xfer/big.bin")).compare(big) !== 0)
+      fail("the resumed upload is not the file");
+    if (readdirSync(remote("xfer")).some((name) => name.startsWith(".big.bin")))
+      fail("the resumed upload left its part behind");
+    if (await exists(`${tabOf(r1)} [data-transfer-action=resume]`))
+      fail("the resumed row still offers Resume");
+    rmSync(remote("xfer/big.bin"));
+    step(
+      "Resume asks after comparing the part, goes on from it and ends with the whole file in place",
     );
 
     // Closing the tab and the main window while a transfer runs asks
@@ -10975,11 +11006,20 @@ async function fileTransfers({
       fail(`the refusal says ${reasonText}`);
     if (!hintText.includes("ip scp server enable"))
       fail(`the refusal's hint says ${hintText}`);
+    const resumeNote = await evaluate(
+      `document.querySelector(${json(await transferSelector(scp, 2, "[data-transfer-resume-note]"))})?.textContent ?? ""`,
+    );
+    if (!resumeNote.includes("SCP cannot resume"))
+      fail(`the failed SCP send's resume note says ${resumeNote}`);
+    if (await exists(`${tabOf(scp)} [data-transfer-action=resume]`))
+      fail("an SCP transfer offers Resume");
     await screenshot("files-scp-refused");
     await showTab(scpTerminal);
     await type("scp on\r");
     await until("scp on", async () => (await screen()).includes("scp on"));
-    step("a device's refusal shows in its own words with the hint under it");
+    step(
+      "a device's refusal shows in its own words with the hint under it, and a failed SCP send says SCP cannot resume",
+    );
 
     // SCP only, with a login that asks a one-time code each time (#109):
     // each transfer's own login asks it over the SCP form; the password

@@ -363,7 +363,9 @@ The core's integration tests and their support, the interface tests, the contain
   `scp_running()` counts transfers in progress (a send cut short keeps its
   partial file; a fetch streams the file, never reading it whole);
   the transfer engine (#105): `sftp_quirks()` gives `hold_from(offset)`
-  (reads and writes from that offset wait until `release()`; SFTP answers
+  (reads and writes from that offset wait until `release()`;
+  `throttle(bytes_per_second)` answers each read and write after as long as
+  its bytes take at that rate: a slow link that keeps answering (#164); SFTP answers
   one request at a time, so everything after waits too: a device that
   stopped answering, while keepalives still are), `keep_at_most(bytes)`
   (writes past it are acknowledged and dropped: a short remote file),
