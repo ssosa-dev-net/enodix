@@ -95,6 +95,8 @@ def driver_arguments(
         if auth.get("passphrase"):
             optional["passphrase"] = auth["passphrase"]
     elif kind == "agent":
+        # Known limit (#122): a key the profile names is not honoured; every
+        # key the agent holds is tried.
         optional.update(use_keys=True, allow_agent=True)
     if login.get("enable_secret"):
         optional["secret"] = login["enable_secret"]

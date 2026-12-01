@@ -119,8 +119,37 @@
     }
   });
 
-  const keyLabel = (key: AgentKey) =>
-    `${key.comment || "(no comment)"} · ${key.algorithm}${key.certificate ? " certificate" : ""} · ${key.fingerprint}`;
+  /** Each key once: a certificate shares its key's fingerprint, so it is
+   * not an option of its own, only a note on its key's. */
+  const options = $derived.by(() => {
+    const byFingerprint = new Map<
+      string,
+      { key: AgentKey; certificate: boolean }
+    >();
+    for (const key of agentKeys ?? []) {
+      const known = byFingerprint.get(key.fingerprint);
+      if (!known) {
+        byFingerprint.set(key.fingerprint, {
+          key,
+          certificate: key.certificate,
+        });
+      } else if (key.certificate) {
+        known.certificate = true;
+      } else if (known.key.certificate) {
+        byFingerprint.set(key.fingerprint, { key, certificate: true });
+      }
+    }
+    return [...byFingerprint.values()];
+  });
+
+  const keyLabel = ({
+    key,
+    certificate,
+  }: {
+    key: AgentKey;
+    certificate: boolean;
+  }) =>
+    `${key.comment || "(no comment)"} · ${key.algorithm}${certificate ? " (used with its certificate)" : ""} · ${key.fingerprint}`;
 
   /** What was stored but the agent does not list. */
   const unlisted = $derived(
@@ -278,8 +307,8 @@
           {#if unlisted}
             <option value={agentKey}>{agentKey} (not in the agent now)</option>
           {/if}
-          {#each agentKeys ?? [] as key (key.fingerprint + key.comment + key.certificate)}
-            <option value={key.fingerprint}>{keyLabel(key)}</option>
+          {#each options as option (option.key.fingerprint)}
+            <option value={option.key.fingerprint}>{keyLabel(option)}</option>
           {/each}
         </select>
       </label>

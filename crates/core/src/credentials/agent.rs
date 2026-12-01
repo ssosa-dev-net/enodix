@@ -1130,8 +1130,10 @@ impl CredentialStore for AgentStore {
 
 /// A host's login as the headless binary hands it to a script (format 1):
 /// the profile its settings resolve to, secrets included. An agent profile
-/// carries no secret (`{"kind": "agent"}`): the script's library uses the
-/// SSH agent itself.
+/// carries no secret (`{"kind": "agent"}`, with `"key"` and `"only_this_key"`
+/// when the profile names a key): the script's library uses the SSH agent
+/// itself, and the Python bridge does not honour the named key (it tries every
+/// key the agent holds).
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct HostCredentials {
     pub format: u32,
@@ -1140,7 +1142,8 @@ pub struct HostCredentials {
     pub profile: String,
     pub username: String,
     /// `{"kind": "password", "password"}`, `{"kind": "private_key",
-    /// "key_file", "passphrase"}` or `{"kind": "agent"}`.
+    /// "key_file", "passphrase"}` or `{"kind": "agent"}` (plus `"key"` and
+    /// `"only_this_key"` when the profile names a key).
     pub auth: ProfileAuth,
     pub enable_secret: Option<String>,
 }

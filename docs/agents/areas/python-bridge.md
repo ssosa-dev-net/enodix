@@ -46,7 +46,7 @@ jump_chain_error, behind_jump_host, withheld, custom`); `tags`/`enodix`
   profile (no partial inventory). Password → `username`/`password`; key →
   connection options `netmiko` (`use_keys, key_file, passphrase`),
   `scrapli` (`auth_private_key[_passphrase]`), `napalm` (`optional_args`
-  same as netmiko); agent → `use_keys, allow_agent`; enable secret →
+  same as netmiko); agent → `use_keys, allow_agent` (known limit, #122: the key an agent profile names and "only this key" are not passed on; paramiko tries every agent key); enable secret →
   `secret` / `auth_secondary`. Secrets never go into host data. **Login only where the key is checked (#92):**
   an SSH login goes into the connection options (`username`, `password`,
   extras) of `netmiko`, `scrapli` and, on `NAPALM_CHECKED_DRIVERS` (`ios`,

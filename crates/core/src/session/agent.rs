@@ -68,17 +68,11 @@ impl Held {
         }
     }
 
-    /// Whether `wanted` (a fingerprint, with or without `SHA256:`, or a
-    /// comment) names this key; a certificate answers to its key's name.
-    fn is_named(&self, wanted: &str) -> bool {
-        let wanted = wanted.trim();
-        if wanted.is_empty() {
-            return false;
-        }
+    /// Whether `wanted` is this key's fingerprint, with or without
+    /// `SHA256:`.
+    fn has_fingerprint(&self, wanted: &str) -> bool {
         let fingerprint = self.fingerprint();
-        wanted == fingerprint
-            || fingerprint.strip_prefix("SHA256:") == Some(wanted)
-            || (!self.comment.is_empty() && wanted == self.comment)
+        wanted == fingerprint || fingerprint.strip_prefix("SHA256:") == Some(wanted)
     }
 
     fn listed(&self) -> AgentKey {
@@ -116,12 +110,26 @@ pub async fn list_agent_keys(which: &SshAgent) -> Result<Vec<AgentKey>, AgentErr
 /// the agent's order; an agent holding the named key goes first. Gives the
 /// name back if no agent holds such a key.
 fn choose(agents: &mut Vec<Agent>, choice: &AgentKeyChoice) -> Option<String> {
-    let mut found = false;
+    let wanted = choice.key.trim();
+    // The name is resolved once to one key: the first held entry with that
+    // fingerprint, else the first with that comment (several keys may share
+    // a comment). A certificate answers to its key's fingerprint.
+    let held = || agents.iter().flat_map(|agent| agent.keys.iter());
+    let resolved = if wanted.is_empty() {
+        None
+    } else {
+        held()
+            .find(|held| held.has_fingerprint(wanted))
+            .or_else(|| held().find(|held| !held.comment.is_empty() && held.comment == wanted))
+            .map(Held::fingerprint)
+    };
+    let Some(resolved) = resolved else {
+        return Some(choice.key.clone());
+    };
     for agent in agents.iter_mut() {
         let (mut named, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut agent.keys)
             .into_iter()
-            .partition(|held| held.is_named(&choice.key));
-        found |= !named.is_empty();
+            .partition(|held| held.fingerprint() == resolved);
         // Certificates first (the sort is stable).
         named.sort_by_key(|held| matches!(held.identity, Identity::Key(_)));
         agent.keys = named;
@@ -131,10 +139,15 @@ fn choose(agents: &mut Vec<Agent>, choice: &AgentKeyChoice) -> Option<String> {
     }
     // Agents holding the named key before those that do not; a stable sort
     // keeps the others in order. Those left with no key are dropped.
-    let named_in = |agent: &Agent| agent.keys.first().is_some_and(|h| h.is_named(&choice.key));
+    let named_in = |agent: &Agent| {
+        agent
+            .keys
+            .first()
+            .is_some_and(|held| held.fingerprint() == resolved)
+    };
     agents.sort_by_key(|agent| !named_in(agent));
     agents.retain(|agent| !agent.keys.is_empty());
-    (!found).then(|| choice.key.clone())
+    None
 }
 
 /// Reaches every agent `which` names that runs, with their keys, in the

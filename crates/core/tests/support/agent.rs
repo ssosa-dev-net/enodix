@@ -190,6 +190,34 @@ impl TestAgent {
         Self::start_with_identities(identities).await
     }
 
+    /// Starts an agent holding the plain keys `keys` with the comments
+    /// given (which may repeat), in this order, then the certificate of
+    /// `signer` (comment `certificate`). Ed25519 keys only.
+    pub async fn start_with_commented_keys(
+        keys: &[(&str, &PrivateKey)],
+        signer: &PrivateKey,
+        certificate: Certificate,
+    ) -> Self {
+        use russh::keys::signature::Signer;
+        use russh::keys::ssh_encoding::Encode;
+        let mut identities = Vec::new();
+        for (comment, key) in keys {
+            let key = (*key).clone();
+            identities.push(Identity {
+                blob: key.public_key().key_data().encode_vec().unwrap(),
+                comment: (*comment).into(),
+                sign: std::sync::Arc::new(move |data| key.try_sign(data).unwrap()),
+            });
+        }
+        let signer = signer.clone();
+        identities.push(Identity {
+            blob: certificate.encode_vec().unwrap(),
+            comment: "certificate".into(),
+            sign: std::sync::Arc::new(move |data| signer.try_sign(data).unwrap()),
+        });
+        Self::start_with_identities(identities).await
+    }
+
     /// Starts an agent holding a FIDO security key (`sk-ssh-ed25519@openssh.com`)
     /// whose public key is the Ed25519 `key`'s, as an agent does for a key
     /// on a YubiKey: it lists the security key and signs as the device

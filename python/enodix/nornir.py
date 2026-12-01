@@ -89,7 +89,9 @@ The mapping:
 - Logins (in the connection options of the plugins above, see "Who gets a
   login"): a password profile sets ``username`` and ``password``; a key
   profile ``username`` and the key file and its passphrase; an agent profile
-  only ``username`` (the libraries use the SSH agent themselves). An
+  only ``username`` (the libraries use the SSH agent themselves and try every
+  key it holds: the key an agent profile names, and "only this key", are not
+  passed on). An
   enable secret goes to those options too (``secret``,
   ``auth_secondary``). ``enodix.login_plugins`` lists the plugins given a
   login, ``enodix.unchecked_plugins`` those given one unchecked.
@@ -596,6 +598,8 @@ def _login(
             scrapli["auth_private_key_passphrase"] = auth["passphrase"]
             napalm["passphrase"] = auth["passphrase"]
     elif auth["kind"] == "agent":
+        # Known limit (#122): ``auth["key"]`` and ``only_this_key`` are not
+        # honoured; paramiko tries every key the agent holds.
         netmiko.update(use_keys=True, allow_agent=True)
         napalm.update(use_keys=True, allow_agent=True)
     if login.get("enable_secret") is not None:

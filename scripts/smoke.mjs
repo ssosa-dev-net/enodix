@@ -14845,8 +14845,11 @@ async function agentAndKeyboardInteractive({
     `${profilesDialog} form.profile button[type=button]`,
   );
   await editAgentKey(keyOption, true);
-  await until("the named key listed", async () =>
-    (await text(agentProfileRow)).includes(`only key ${keyOption}`),
+  await until(
+    "the named key listed",
+    async () =>
+      (await text(`${agentProfileRow} small`)) ===
+      `${USERNAME}, SSH agent, only key ${keyOption}`,
   );
   await showSideView(evaluate, "hosts");
   await showDetails(evaluate);
@@ -14855,8 +14858,10 @@ async function agentAndKeyboardInteractive({
   step("a profile naming the agent's key, alone, logged in with it");
   await sessionAction(evaluate, "disconnect");
   await editAgentKey("", false);
-  await until("the key cleared", async () =>
-    (await text(agentProfileRow)).endsWith("SSH agent"),
+  await until(
+    "the key cleared",
+    async () =>
+      (await text(`${agentProfileRow} small`)) === `${USERNAME}, SSH agent`,
   );
   await showSideView(evaluate, "hosts");
   await showDetails(evaluate);

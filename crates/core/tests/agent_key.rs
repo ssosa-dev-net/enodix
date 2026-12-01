@@ -116,8 +116,11 @@ async fn without_a_name_every_key_is_tried_in_the_agents_order() {
 
 #[tokio::test]
 async fn a_key_is_named_by_its_comment() {
+    // The server trusts the certificate and not the plain key: were the
+    // plain key tried first, it would show as a second try. The comment
+    // "plain" is the key's, not the certificate's.
     let server = TestSshServer::start().await;
-    let key = server.client_key().clone();
+    let key = random_key();
     let certificate =
         support::user_certificate(key.public_key(), CERT_USERNAME, support::user_ca());
     let agent = TestAgent::start_with_key_and_certificate(
@@ -128,11 +131,41 @@ async fn a_key_is_named_by_its_comment() {
     )
     .await;
 
-    // The agent lists the key as "plain", after another one.
-    let state = login(&server, USERNAME, named(&agent, "plain", false)).await;
+    let state = login(&server, CERT_USERNAME, named(&agent, "plain", true)).await;
 
     assert_eq!(state, SessionState::Connected);
     assert_eq!(server.quirks().keys_tried(), [fingerprint(&key)]);
+}
+
+#[tokio::test]
+async fn keys_sharing_a_comment_are_not_all_offered_by_only_this_key() {
+    let server = TestSshServer::start().await;
+    let first = random_key();
+    let second = random_key();
+    let certificate =
+        support::user_certificate(first.public_key(), CERT_USERNAME, support::user_ca());
+    let agent = TestAgent::start_with_commented_keys(
+        &[("work", &first), ("work", &second)],
+        &first,
+        certificate,
+    )
+    .await;
+
+    // "work" names the first key held; its certificate is tried first and
+    // the server takes it: the second key is never offered.
+    let state = login(&server, CERT_USERNAME, named(&agent, "work", true)).await;
+    assert_eq!(state, SessionState::Connected);
+    assert_eq!(server.quirks().keys_tried(), [fingerprint(&first)]);
+
+    // For a user the certificate does not serve, only that key and its
+    // certificate are offered, never the other key with the same comment.
+    let server = TestSshServer::start().await;
+    let state = login(&server, USERNAME, named(&agent, "work", true)).await;
+    assert_eq!(state, failed(AgentError::KeysRefused { tried: 2 }));
+    assert_eq!(
+        server.quirks().keys_tried(),
+        [fingerprint(&first), fingerprint(&first)]
+    );
 }
 
 #[tokio::test]

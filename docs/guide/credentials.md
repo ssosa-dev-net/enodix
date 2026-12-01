@@ -40,6 +40,10 @@ A profile has a name, a username and one way to log in:
   agent does not hold it, the login fails at once, without reaching the
   device. A failed login says how many keys were tried.
 
+  Scripts and the Python bridge (Nornir, Netmiko) do not follow the key you
+  pick: their library tries every key the agent holds, so **Only this key**
+  does not hold there.
+
 Any profile can also have an **Enable secret**, for devices that ask for a
 second password when you go into privileged mode. Jobs use it to answer that
 question, and scripts get it with the rest of the login (see below).
