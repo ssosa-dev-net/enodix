@@ -31,6 +31,7 @@ fn definition(name: &str, prompt: &str) -> PlatformDefinition {
         show_config: None,
         ignored_lines: None,
         file_folder: None,
+        error_patterns: None,
     }
 }
 

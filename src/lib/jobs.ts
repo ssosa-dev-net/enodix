@@ -20,6 +20,11 @@ export type JobStep =
       name: string;
       /** Values for the variables no host fills, the same for every host. */
       answers: Record<string, string>;
+      /**
+       * Carry on after errors: without it a host stops at the first output
+       * line its platform's error patterns match (#156).
+       */
+      carryOn: boolean;
     }
   /** Fetches each configuration and keeps it in the config history. */
   | { kind: "configBackup" }
@@ -127,12 +132,20 @@ export interface PlannedHost {
    * on this computer: the job cannot start with the host.
    */
   platformWarning?: string;
+  /** For a snippet job: what happens to the host when its device prints an error. */
+  onError?: ErrorRule;
   /**
    * Set when a host key its run checks is not trusted yet (#129): the run
    * will refuse it unless the key is trusted first. Advice; the run decides.
    */
   hostKeys?: HostKeyWarning;
 }
+
+/** The rule a snippet job applies to a host's errors (#156). */
+export type ErrorRule =
+  | { kind: "stop"; patterns: string }
+  | { kind: "carryOn" }
+  | { kind: "noPatterns" };
 
 /** A planned host's host keys that are not trusted yet. */
 export interface HostKeyWarning {

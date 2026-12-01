@@ -33,6 +33,7 @@ fn plan() -> JobPlan {
         &JobStep::Snippet {
             name: "Show version".into(),
             answers: BTreeMap::new(),
+            carry_on: false,
         },
     )
     .unwrap()

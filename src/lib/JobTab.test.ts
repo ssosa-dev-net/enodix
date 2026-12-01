@@ -21,13 +21,19 @@ const MINE: PlatformInUse = {
     privilegePrompt: null,
     showConfig: null,
     ignoredLines: null,
+    errorPatterns: null,
     fileFolder: "/stage",
   },
   source: "workspace",
   digest: "ab".repeat(32),
 };
 
-const SNIPPET: JobStep = { kind: "snippet", name: "Show", answers: {} };
+const SNIPPET: JobStep = {
+  kind: "snippet",
+  name: "Show",
+  answers: {},
+  carryOn: false,
+};
 const SEND: JobStep = {
   kind: "sendFile",
   file: "C:/images/image.bin",
@@ -157,4 +163,42 @@ test("the approve box writes out invisible characters of the definition's name (
     String.raw`mine\u{202E}gnp`,
   );
   expect(box?.textContent).not.toContain("\u202E");
+});
+
+test("pre-flight says which error rule applies to each snippet host (#156)", async () => {
+  const plan = planned(1, SNIPPET, true);
+  plan.hosts = [
+    { ...plan.hosts[0], onError: { kind: "stop", patterns: "^% \u202E" } },
+    {
+      ...plan.hosts[0],
+      id: "r2.yaml",
+      name: "r2",
+      onError: { kind: "carryOn" },
+    },
+    {
+      ...plan.hosts[0],
+      id: "r3.yaml",
+      name: "r3",
+      onError: { kind: "noPatterns" },
+    },
+  ];
+  const subject = addDraft({
+    kind: "snippet",
+    target: { kind: "folder", path: "" },
+    label: "lab",
+    planned: plan,
+  });
+  component = mount(JobTab, {
+    target: document.body.appendChild(document.createElement("div")),
+    props: { subject, onclose: () => {} },
+  });
+  await settle();
+
+  const text = (id: string) =>
+    document.querySelector(`[data-job-host="${id}"]`)?.textContent ?? "";
+  expect(text("r1.yaml")).toContain(
+    String.raw`Stops at the first error line matching ^% \u{202E}`,
+  );
+  expect(text("r2.yaml")).toContain("Carries on after errors");
+  expect(text("r3.yaml")).toContain("No error patterns");
 });

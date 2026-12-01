@@ -328,6 +328,7 @@ fn a_job_never_runs_a_snippet_with_steps() {
     let step = JobStep::Snippet {
         name: "Save the configuration".into(),
         answers: Default::default(),
+        carry_on: false,
     };
     let refused = job::plan(
         &lab.workspace,
@@ -343,6 +344,7 @@ fn a_job_never_runs_a_snippet_with_steps() {
     let lines = JobStep::Snippet {
         name: "Show version".into(),
         answers: Default::default(),
+        carry_on: false,
     };
     assert!(job::plan(
         &lab.workspace,

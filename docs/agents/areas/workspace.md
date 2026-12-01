@@ -421,9 +421,21 @@ platform: Option<Effective<String>>` (`None` when nothing sets it).
 - Platform definitions (#41, `src/platform.rs`, `src/workspace/platforms.rs`).
   `PlatformDefinition { name, other_names, prompt, disable_paging,
 privilege_command, privilege_prompt, show_config, ignored_lines,
-file_folder }`
+file_folder, error_patterns }`
   (camelCase over IPC; patterns = `prompt`, `privilege_prompt`,
-  `ignored_lines`, `regex` syntax; `check()` names each bad one).
+  `ignored_lines`, `error_patterns` (#156), `regex` syntax; `check()` names
+  each bad one). `error_patterns` is one regex matched per output line of
+  a snippet job (see `jobs.md`); built in for all six platforms
+  (`^% ` family for IOS/EOS/FRR/NX-OS, `^(Parsing error:|Error:)` for SR
+  Linux, `^(error:|syntax error|unknown command|...)` for Junos), `''` in
+  `_platforms.yaml` clears it. It is in the digest (a changed value asks
+  for approval again) and shown in `PlatformReview` and the Platforms
+  editor. The built-in values of a built-in definition the workspace
+  changes are not in the digest of one it does not change, but a changed
+  definition now carries them, so approvals of changed built-ins given
+  before #156 ask once more. Only checked against IOS-style output on
+  the in-process test server and, via `lab_error_stop`, on the lab
+  (not run by the implementer).
   `check()` since #89 also refuses `platform::invisible` characters
   (format characters, U+2028/U+2029, the blank-drawn letters and marks
   U+034F, U+115F/U+1160, U+17B4/U+17B5, U+2800, U+3164, U+FFA0, the

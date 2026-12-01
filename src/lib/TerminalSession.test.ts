@@ -547,6 +547,7 @@ describe("the backup on login's question (#89)", () => {
         privilegePrompt: "(?i)password:\\s*$",
         showConfig: "show running-config",
         ignoredLines: null,
+        errorPatterns: null,
         fileFolder: null,
       },
       source: "workspace",

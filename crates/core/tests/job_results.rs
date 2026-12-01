@@ -68,6 +68,7 @@ fn snippet(name: &str) -> JobStep {
     JobStep::Snippet {
         name: name.into(),
         answers: Default::default(),
+        carry_on: false,
     }
 }
 
@@ -666,6 +667,7 @@ fn answering(name: &str, answers: &[(&str, &str)]) -> JobStep {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
+        carry_on: false,
     }
 }
 

@@ -109,6 +109,14 @@ async fn lab_paging() {
     lab_check(Check::Paging).await;
 }
 
+/// A snippet job with one line wrong on purpose stops the host at it with
+/// the device's own error line, and sends nothing more (#156).
+#[tokio::test]
+#[ignore = "containerlab suite: needs a lab (npm run test:lab, docs/dev/containerlab.md)"]
+async fn lab_error_stop() {
+    lab_check(Check::ErrorStop).await;
+}
+
 #[tokio::test]
 #[ignore = "containerlab suite: needs a lab (npm run test:lab, docs/dev/containerlab.md)"]
 async fn lab_config_backup() {

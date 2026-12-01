@@ -41,7 +41,7 @@ fn a_definition_s_digest_changes_with_any_of_its_fields() {
     let base = eos();
     assert_eq!(base.digest(), eos().digest());
     assert_eq!(base.digest().len(), 64);
-    let changes: [fn(&mut PlatformDefinition); 10] = [
+    let changes: [fn(&mut PlatformDefinition); 11] = [
         |d| d.name = "eos2".into(),
         |d| d.other_names.push("mine".into()),
         |d| d.prompt.push('x'),
@@ -51,6 +51,7 @@ fn a_definition_s_digest_changes_with_any_of_its_fields() {
         |d| d.show_config = Some("show startup-config".into()),
         |d| d.ignored_lines = None,
         |d| d.file_folder = Some("/tmp".into()),
+        |d| d.error_patterns = Some("^oops".into()),
         // A value moved from one field to another is another definition.
         |d| {
             d.privilege_command = d.disable_paging.take();

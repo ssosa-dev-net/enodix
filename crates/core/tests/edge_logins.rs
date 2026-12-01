@@ -198,6 +198,7 @@ fn every_feature_says(
         JobStep::Snippet {
             name: "Show version".into(),
             answers: Default::default(),
+            carry_on: false,
         },
         JobStep::ConfigBackup,
         JobStep::Script {

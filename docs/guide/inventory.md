@@ -289,7 +289,7 @@ eos:
   disable_paging: terminal pager 0
 ```
 
-The optional keys are `other_names`, `disable_paging`, `privilege_command`, `privilege_prompt`, `show_config`, `ignored_lines` and `file_folder`. The **Platform definitions** button at the top of the Hosts view lists everything that applies, with the reason for any definition that cannot be used.
+The optional keys are `other_names`, `disable_paging`, `privilege_command`, `privilege_prompt`, `show_config`, `ignored_lines`, `error_patterns` and `file_folder`. The **Platform definitions** button at the top of the Hosts view lists everything that applies, with the reason for any definition that cannot be used.
 
 A `file_folder` must be a path SCP can take, even on a device that offers SFTP, because the same definition is used for devices with SCP only: letters and digits (A-Z, a-z, 0-9), spaces and `` . _ : / - # $ ( ) * + , ; = ? @ [ ] ` { } ~ ``, not starting with `-`. A folder with any other character, a letter outside ASCII included, makes the definition unusable, and the reason names the character. A definition that changes a built-in one is unusable as a whole: the hosts on that platform get neither the built-in definition nor your change (a config backup included), and a job says that the definition is refused, with the reason, when it skips them. The folder is checked without the spaces around it, as a job uses it (see [Files on a device](files.md#a-device-with-scp-only)).
 

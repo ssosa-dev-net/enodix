@@ -8,8 +8,10 @@
 //!   disable_paging: ...           # optional commands and patterns:
 //!   privilege_command: enable     #   disable_paging, privilege_command,
 //!   privilege_prompt: 'Password:' #   privilege_prompt, show_config,
-//!   show_config: /export          #   ignored_lines, file_folder
+//!   show_config: /export          #   ignored_lines, file_folder,
+//!                                 #   error_patterns
 //!   file_folder: 'flash:'         # where files belong on the device
+//!   error_patterns: '^% '         # lines that mean a command was refused
 //! eos:                            # a built-in name: changes only the keys
 //!   disable_paging: terminal pager 0  # given ('' clears a built-in value)
 //! ```
@@ -25,21 +27,22 @@ use serde_norway::{Mapping, Value};
 use super::scalar_text;
 use crate::platform::{
     built_in_platform, built_in_platforms, same, BuiltInPlatform, ListedPlatform,
-    PlatformDefinition, PlatformSource, DISABLE_PAGING, FILE_FOLDER, IGNORED_LINES, OTHER_NAMES,
-    PRIVILEGE_COMMAND, PRIVILEGE_PROMPT, PROMPT, SHOW_CONFIG,
+    PlatformDefinition, PlatformSource, DISABLE_PAGING, ERROR_PATTERNS, FILE_FOLDER, IGNORED_LINES,
+    OTHER_NAMES, PRIVILEGE_COMMAND, PRIVILEGE_PROMPT, PROMPT, SHOW_CONFIG,
 };
 
 /// The file at the workspace root holding its platform definitions.
 pub const PLATFORMS_FILE: &str = "_platforms.yaml";
 
 /// The optional text values, in file order after the prompt.
-const OPTIONAL: [&str; 6] = [
+const OPTIONAL: [&str; 7] = [
     DISABLE_PAGING,
     PRIVILEGE_COMMAND,
     PRIVILEGE_PROMPT,
     SHOW_CONFIG,
     IGNORED_LINES,
     FILE_FOLDER,
+    ERROR_PATTERNS,
 ];
 
 /// The definitions of the platforms file (`document`) and the built-in
@@ -177,7 +180,7 @@ fn optional_value(key: &str, value: Option<String>) -> Option<String> {
 }
 
 /// The optional values of `definition`, in [`OPTIONAL`] order.
-fn optional_values(definition: &mut PlatformDefinition) -> [&mut Option<String>; 6] {
+fn optional_values(definition: &mut PlatformDefinition) -> [&mut Option<String>; 7] {
     [
         &mut definition.disable_paging,
         &mut definition.privilege_command,
@@ -185,6 +188,7 @@ fn optional_values(definition: &mut PlatformDefinition) -> [&mut Option<String>;
         &mut definition.show_config,
         &mut definition.ignored_lines,
         &mut definition.file_folder,
+        &mut definition.error_patterns,
     ]
 }
 
@@ -202,6 +206,7 @@ fn own(name: &str, values: &Value) -> Result<PlatformDefinition, String> {
         show_config: None,
         ignored_lines: None,
         file_folder: None,
+        error_patterns: None,
     };
     for (key, value) in OPTIONAL.into_iter().zip(optional_values(&mut definition)) {
         *value = optional_value(key, text(fields, key)?);

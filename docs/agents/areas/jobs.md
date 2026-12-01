@@ -206,6 +206,47 @@ Cancelled`. A `HostKey` question is answered `Cancel` and a login
   `login_backup.rs`
   `a_pause_after_a_configuration_line_like_a_prompt_is_backed_up_whole`.
   Not verified on the lab devices yet (`docs/containerlab.md`).
+- Stopping at the first error (#156, `job.rs` `JobStep::Snippet.carry_on`,
+  `ErrorRule`, `job/run.rs` `ErrorWatch`). A snippet job sends the next
+  line whenever the prompt is back, so a refused line (`% Invalid input`)
+  used to be followed by the rest. Now `HostWork.error_patterns` (the
+  platform's `error_patterns`, only for a snippet whose `carry_on` is
+  false; `None` otherwise) is compiled into `Patterns.errors`, and while
+  each line is sent `HostRunner.watch` looks at every complete line the
+  device prints (`take`, before the echo rewriting): lines are trimmed and
+  matched whole; the first line after the send is skipped when it is the
+  echo (it starts with the prompt the line was typed at, or ends with the
+  line), so `description syntax error` typed in does not stop a host. The
+  first match fails the host (`refused_line`: the line sent as shown, "line
+  n of N", the printed line, how many lines were not sent) as soon as the
+  prompt (or a timeout, or the session closing) ends that send, before the
+  next line, so nothing more is sent; the failure beats "no prompt after".
+  A word of the line sent that `shown_lines` hides is hidden in the printed
+  line too. `JobStep::Snippet { carry_on }` is serialised `carryOn`
+  (`#[serde(default)]`: kept runs, live jobs and saved jobs written before
+  read as off); in `_jobs.yaml` it is `carry_on: true`, written only when
+  set (a script step with it, or a non-bool, is a problem on the file).
+  `PlannedHost.on_error: Option<ErrorRule>` (`Stop { patterns }`,
+  `CarryOn`, `NoPatterns`) is the pre-flight text; the Jobs tab shows it
+  in each host's details and the snippet step has the `job-carry-on`
+  checkbox. Config backups, files, scripts and the login backup are not
+  watched. The test device-mode server prints `% Unknown command: <line>`
+  for an unknown line, which frr's pattern matches: tests that send
+  unknown lines on purpose now set `carry_on`. Tests (`jobs.rs`):
+  `a_host_stops_at_the_first_error_the_device_prints_and_is_sent_nothing_more`,
+  `carrying_on_after_errors_sends_every_line`,
+  `pre_flight_says_which_error_rule_applies_to_each_host`,
+  `a_workspace_defined_error_pattern_stops_the_host_once_approved` (also
+  the echo not counting); `saved_jobs.rs`: `carry_on` round trip, old
+  jobs read as off; `JobTab.test.ts`: the pre-flight text; the lab:
+  `lab_error_stop` (`Check::ErrorStop`: device command, a line wrong on
+  purpose, the command again; expects "line 2 of 3" and one echo of the
+  command; NOT run by the implementer, the orchestrator runs it). Smoke:
+  the snippet step's checkbox is off and pre-flight names frr's rule.
+  Known limits: a pattern that matches a legitimate output line (a
+  `show` printing `% ...`) stops the host: carry on; an echo wrapped over
+  several lines is only skipped on its first line; a device that prints
+  its error only after the prompt is not seen.
 - Job results (#44, `src/job/results.rs`, `src/diff.rs`). `RunStore::
 new(root)` (shell: `DataFolders::jobs`, never a workspace; since #128
   the local data folder's `jobs` on Windows, `release-linux.md`):

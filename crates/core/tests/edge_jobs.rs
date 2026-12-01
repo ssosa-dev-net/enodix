@@ -141,6 +141,7 @@ async fn hosts_failing_in_every_way_at_once_each_end_with_their_own_reason() {
     let step = JobStep::Snippet {
         name: "Run".into(),
         answers: [("command".to_string(), "show hostname".to_string())].into(),
+        carry_on: false,
     };
     let plan = lab.plan(&folder(""), &step);
     let skipped: Vec<(&str, &SkipReason)> = plan
@@ -163,8 +164,11 @@ async fn hosts_failing_in_every_way_at_once_each_end_with_their_own_reason() {
     let reason = |id: &str| ran.failure(id);
     assert_eq!(*ran.state("ok.yaml"), HostState::Done);
     assert!(ran.result("ok.yaml").output.contains("\nr1\n"));
-    // A line the device does not know still got its prompt back.
-    assert_eq!(*ran.state("unknown-command.yaml"), HostState::Done);
+    // A line the device does not know got its prompt back, and an error
+    // line: the host stops there (#156).
+    let refused = reason("unknown-command.yaml");
+    assert!(refused.contains("the device refused"), "{refused}");
+    assert!(refused.contains("% Unknown command: "), "{refused}");
     let expect = [
         ("wrong-password.yaml", "authentication failed"),
         ("unknown-key.yaml", "is not trusted yet"),
@@ -239,7 +243,7 @@ async fn hosts_failing_in_every_way_at_once_each_end_with_their_own_reason() {
         .iter()
         .filter(|host| matches!(host.state, HostState::Failed { .. }))
         .count();
-    assert_eq!((done, failed), (2, hosts - 2), "{:#?}", ran.report.hosts);
+    assert_eq!((done, failed), (1, hosts - 1), "{:#?}", ran.report.hosts);
 
     // Nobody held the run open past its own timeout: 1 s of quiet, 2 s of
     // output, 1 s to connect, plus closing (2 s at most) and a busy machine.

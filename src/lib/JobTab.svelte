@@ -15,6 +15,7 @@
     planJob,
     SCRIPT_OUTPUT,
     stepTitle,
+    type ErrorRule,
     type HostState,
     type JobPlan,
     type JobStep,
@@ -82,6 +83,8 @@
   let filePath = $state(initialFile?.file ?? "");
   let destination = $state(initialFile?.destination ?? "");
   let overwrite = $state(initialFile?.overwrite ?? false);
+  /** Whether a snippet job carries on after errors the device prints. */
+  let carryOn = $state(initialStep?.carryOn ?? false);
 
   async function browseFile() {
     const chosen = await openDialog({
@@ -198,7 +201,12 @@
         overwrite,
       };
     }
-    return { kind: "snippet", name: snippet, answers: { ...answers } };
+    return {
+      kind: "snippet",
+      name: snippet,
+      answers: { ...answers },
+      carryOn,
+    };
   }
 
   // A config backup has nothing to choose first: straight to pre-flight.
@@ -262,6 +270,15 @@
   }
 
   /** Where a host's definition comes from, after its name. */
+  /** What pre-flight says of a snippet host's error rule. */
+  function errorRuleText(rule: ErrorRule | undefined): string {
+    if (!rule) return "";
+    if (rule.kind === "stop")
+      return `Stops at the first error line matching ${visible(rule.patterns)}`;
+    if (rule.kind === "carryOn") return "Carries on after errors";
+    return "No error patterns: carries on after errors";
+  }
+
   function sourceText(platform: PlatformInUse | undefined): string {
     if (platform?.source === "changed") return " (changed by the workspace)";
     if (platform?.source === "workspace") return " (the workspace's)";
@@ -481,11 +498,18 @@
         <pre class="text" data-job-snippet-text>{snippets.find(
             (entry) => entry.name === snippet,
           )?.text ?? ""}</pre>
-        <p class="note">
+        <label class="check">
+          <input type="checkbox" name="job-carry-on" bind:checked={carryOn} />
+          <span>Carry on after errors</span>
+        </label>
+        <p class="note" data-job-carry-on-note>
           Each host logs in with its own credential profile, over its own
           session (your terminals are not touched), and gets the snippet line by
-          line, waiting for its prompt after each. Nothing is sent before you
-          start.
+          line, waiting for its prompt after each. A host stops at the first
+          line its device prints that matches its platform's error patterns
+          (such as <code>% Invalid input</code>), fails with that line and is
+          sent nothing more; with the option on, every line is sent whatever the
+          device answers. Nothing is sent before you start.
         </p>
         <div class="actions">
           <button
@@ -653,6 +677,7 @@
                   host.platform
                     ? `Platform ${host.platform}${sourceText(host.platformInUse)}`
                     : "",
+                  errorRuleText(host.onError),
                   host.environment === "production" ? "production" : "",
                 ]
                   .filter(Boolean)
