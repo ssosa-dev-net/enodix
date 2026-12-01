@@ -572,7 +572,9 @@ fn invisible_and_bidi_characters_are_refused_in_commands_and_the_file_folder() {
         ("show_config", "show run\u{2029}reload"),
         ("show_config", "show\u{2066} run"),
         ("file_folder", "flash:\u{FEFF}"),
-        ("file_folder", "/tmp/x\n"),
+        // A line break at the end is trimmed, as the job does (#228); one
+        // inside the folder is refused.
+        ("file_folder", "/tmp/x\ny"),
     ] {
         let mut definition = eos();
         match field {
