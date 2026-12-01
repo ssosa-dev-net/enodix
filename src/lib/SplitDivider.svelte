@@ -98,6 +98,7 @@
   {onpointermove}
   {onpointerup}
   onpointercancel={onpointerup}
+  onlostpointercapture={onpointerup}
   ondblclick={() => {
     sent = null;
     oncommit(null);

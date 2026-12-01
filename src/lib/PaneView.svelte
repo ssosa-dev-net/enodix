@@ -455,6 +455,7 @@
               {onpointermove}
               {onpointerup}
               onpointercancel={() => (drag = null)}
+              onlostpointercapture={() => (drag = null)}
               onmousedown={(event) => {
                 // The keys stay with the terminal.
                 if (
