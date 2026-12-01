@@ -1052,3 +1052,70 @@ async fn a_group_paste_line_is_refused_on_the_member_with_a_run_only() {
     );
     assert!(!shown.text().contains("never"));
 }
+
+/// #224: a line (or answer) with a character the session's encoding cannot
+/// hold would go out as `?`, the help key, so the run is refused whole and
+/// nothing is sent. The encoding is the open session's, not the safety's.
+#[tokio::test]
+async fn steps_with_a_character_the_encoding_cannot_hold_are_refused_and_nothing_is_sent() {
+    use enodix_core::session::{Encoding, OpenOptions};
+    let server = TestSshServer::start_device("r1").await;
+    let manager = SessionManager::new(known_hosts());
+    let (id, mut events) = manager.open_with(
+        SessionTarget::Ssh(server.target()),
+        SIZE,
+        OpenOptions {
+            encoding: Encoding::Windows1252,
+            ..OpenOptions::default()
+        },
+    );
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    output_ending_with(&mut events, &device_prompt("r1")).await;
+    let shown = consume(events);
+    let runs = StepRuns::new();
+
+    // The safety says UTF-8 (a host edited meanwhile): the session decides.
+    let in_line = plan(Steps::new(vec![
+        Step::send("echo fine"),
+        Step::send("echo \u{65e5}\u{200b}\u{65e5}"),
+    ]));
+    assert_eq!(
+        in_line.unencodable(Encoding::Windows1252),
+        "\u{65e5}\u{200b}"
+    );
+    assert_eq!(
+        in_line.unencodable_shown(Encoding::Windows1252),
+        "\u{65e5} (U+65E5) U+200B"
+    );
+    assert_eq!(in_line.unencodable(Encoding::Utf8), "");
+    let error = start_refused(&runs, &manager, id, in_line).unwrap_err();
+    assert_eq!(
+        error,
+        StartError::Unencodable("\u{65e5} (U+65E5) U+200B".into())
+    );
+    assert!(error.to_string().contains("nothing was sent"));
+
+    // An answer is a line sent too; a pattern is not.
+    let in_answer = plan(
+        Steps::new(vec![
+            Step::send("echo fine").waiting(Wait::For("\u{65e5}".into()))
+        ])
+        .answering("[confirm]", "\u{20ac}\u{3b1}"),
+    );
+    assert_eq!(in_answer.unencodable(Encoding::Windows1252), "\u{3b1}");
+    assert!(matches!(
+        start_refused(&runs, &manager, id, in_answer),
+        Err(StartError::Unencodable(_))
+    ));
+
+    assert!(!runs.running(id));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!shown.text().contains("fine"), "{:?}", shown.text());
+
+    // What the encoding holds runs as usual.
+    let held = plan(Steps::new(vec![Step::send("echo caf\u{e9} \u{20ac}")]));
+    let mut events = start(&runs, &manager, id, held);
+    let (_, end) = ended(&mut events).await;
+    assert_eq!(end, RunEnd::Finished);
+}

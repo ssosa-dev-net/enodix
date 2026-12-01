@@ -32,6 +32,9 @@ pub(super) enum StepsPreview {
         /// What identifies these steps as shown: `steps_start` takes it
         /// back, and refuses steps that differ.
         digest: String,
+        /// The characters of the lines the session's encoding cannot hold,
+        /// by code (empty: none). The core refuses to run steps with any.
+        unencodable_shown: String,
     },
     /// Ask the user for these variables first.
     Missing { names: Vec<String> },
@@ -71,6 +74,7 @@ pub(super) fn steps_preview(
     shell: State<'_, Shell>,
     records: State<'_, SessionRecords>,
     preferred: State<'_, UserPreferences>,
+    manager: State<'_, SessionManager>,
     id: u64,
     name: String,
     answers: BTreeMap<String, String>,
@@ -83,6 +87,8 @@ pub(super) fn steps_preview(
             confirm: confirms_steps(&safety, preferred.lock().confirm_multi_line_paste),
             environment: safety.environment,
             digest: plan.digest(),
+            unencodable_shown: plan
+                .unencodable_shown(manager.encoding(SessionId(id)).unwrap_or(safety.encoding)),
         }),
         Err(ExpandError::Missing(missing)) => Ok(StepsPreview::Missing {
             names: missing.names,

@@ -305,7 +305,9 @@ connection, so it reconnects by itself; one the device closes does not.
   "Paste not sent: the session is closed", when the session ended before or
   while the paste was asked about, or when the host's `encoding` cannot hold
   a character of it, naming the characters by their Unicode code. A
-  character you type that the encoding cannot hold is still sent as `?`.
+  snippet's steps are checked the same way and refuse to run, nothing sent. A
+  character you type that the encoding cannot hold (an input method can
+  enter one) is still sent as `?`.
   Alt+click does not move the device's cursor.
 - **Cisco escape**: Ctrl+Shift+6 (Ctrl-^) and Ctrl+6 both send the byte
   0x1E to the device, on any keyboard layout (the key that prints `^`, or

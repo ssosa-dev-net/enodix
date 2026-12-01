@@ -844,8 +844,17 @@ plan asks), environment (strictest: production > staging > lab) }`;
   (`Encoding::unencodable`, what `encode` would send as `?`, the help key),
   `unencodableShown` the same by code (`U+200B`, `日 (U+65E5)`): never
   drawn, as an invisible or bidi character is outside every single-byte
-  encoding. A snippet's steps do not go through it (#224); typed input is
-  not checked (the guide says so). The note starts with CR LF, like the
+  encoding. A snippet's steps do not go through the paste plan, so the core checks
+  them itself (#224): `StepsPlan::unencodable(encoding)` /
+  `unencodable_shown` over the lines sent and the answers (patterns are
+  never sent), `StepRuns::start` refuses with `StartError::Unencodable` in
+  the open session's encoding (`SessionManager::encoding`, as the paste
+  gate), before the digest check, and `steps_preview` carries
+  `unencodableShown` so `runSteps` says it before asking. Steps are
+  refused in the multi-send group anyway, so there is no group case. Typed
+  input is not checked (an IME can enter such a character; it goes out as
+  `?`; the guide says so). Test: `tests/snippet_steps.rs`; no smoke step
+  (the smoke hosts are UTF-8). The note starts with CR LF, like the
   other terminal notes.
   `sendPaste` writes "Paste not sent: ..." on the terminal and sends
   nothing, and a group paste throws the same to the window's `failed`
