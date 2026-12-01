@@ -682,7 +682,7 @@
               data-skip-reason={host.reason.kind}
             >
               <td class="outcome">Skipped</td>
-              <td>{host.name}</td>
+              <td>{visible(host.name)}</td>
               <td></td>
               <td class="details">{visible(host.message)}</td>
             </tr>

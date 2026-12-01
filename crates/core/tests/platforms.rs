@@ -314,6 +314,7 @@ fn a_file_folder_is_checked_as_the_job_uses_it_trimmed() {
         "{dash}"
     );
     assert!(listed(&workspace, "amp").error.is_some());
+    // Loading already trimmed the folder; only `check()` itself is new.
     let mut direct = definition("direct", "x");
     direct.file_folder = Some(
         "	 /srv/images 

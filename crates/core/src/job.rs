@@ -1250,18 +1250,14 @@ fn file_runnable(
             .ok_or_else(|| {
                 // A definition the workspace file's problems refuse is not
                 // "without a folder" (#228).
-                if definition.is_none() {
-                    if let SkipReason::PlatformRefused { platform, error } =
-                        no_platform_reason(workspace, host)
-                    {
-                        return SkipReason::PlatformRefused { platform, error };
-                    }
-                }
-                SkipReason::NoDestination {
-                    platform: definition
-                        .as_ref()
-                        .map(|definition| definition.name.clone())
-                        .or_else(|| platform.clone()),
+                match no_platform_reason(workspace, host) {
+                    refused @ SkipReason::PlatformRefused { .. } => refused,
+                    _ => SkipReason::NoDestination {
+                        platform: definition
+                            .as_ref()
+                            .map(|definition| definition.name.clone())
+                            .or_else(|| platform.clone()),
+                    },
                 }
             })?;
         from_definition = listed.map(PlatformInUse::from);

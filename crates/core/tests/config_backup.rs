@@ -161,6 +161,52 @@ fn one_device(temp: &TempDir, server: &TestSshServer) -> (Workspace, MemoryStore
     (workspace, store)
 }
 
+/// A host on a changed built-in definition the workspace file's problems
+/// refuse is skipped for that, with the problem's text, not as "no
+/// platform" (#228).
+#[test]
+fn a_host_on_a_refused_definition_is_skipped_with_the_problems_text() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir_all(root.join("Site")).unwrap();
+    fs::write(
+        root.join("_platforms.yaml"),
+        "eos:
+  file_folder: 'flash:a|b'
+",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Site/_folder.yaml"),
+        "credential_profile: lab
+",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Site/r1.yaml"),
+        "address: 127.0.0.1
+platform: eos
+",
+    )
+    .unwrap();
+    let mut workspace = Workspace::open(&root).unwrap();
+    workspace.ensure_id().unwrap();
+    let store = store(&workspace);
+    let planned = plan(&workspace, &store, &site());
+    assert!(planned.hosts.is_empty());
+    assert_eq!(planned.skipped.len(), 1);
+    match &planned.skipped[0].reason {
+        SkipReason::PlatformRefused { platform, error } => {
+            assert_eq!(platform, "eos");
+            assert!(
+                error.contains("file_folder") && error.contains('|'),
+                "{error}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn a_backup_keeps_only_the_configuration_outside_the_workspace() {
     let server = TestSshServer::start_device("r1").await;

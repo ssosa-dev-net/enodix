@@ -2,6 +2,7 @@
   // The open workspace's platform definitions, in their tab (#72; one at a
   // time), so a prompt pattern can be edited next to a live terminal.
   import { deletePlatform, inventory, savePlatform } from "./inventory.svelte";
+  import { visible } from "./visible";
   import type { ListedPlatform, PlatformDefinition } from "./workspace";
 
   interface Props {
@@ -278,7 +279,7 @@
             class:unusable={listed.error}
           >
             <span class="text">
-              <strong>{definition.name}</strong>
+              <strong>{visible(definition.name)}</strong>
               {#if definition.otherNames.length > 0}
                 <small data-platform-other-names
                   >also {definition.otherNames.join(", ")}</small
@@ -293,7 +294,9 @@
                 >
               {/if}
               {#if listed.error}
-                <small class="error" data-platform-error>{listed.error}</small>
+                <small class="error" data-platform-error
+                  >{visible(listed.error)}</small
+                >
               {/if}
             </span>
             <small class="source">{SOURCES[listed.source]}</small>
