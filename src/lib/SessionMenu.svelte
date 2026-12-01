@@ -45,18 +45,29 @@
   let menu = $state<HTMLDivElement>();
   let left = $state(0);
   let top = $state(0);
+  /** False until the menu is clamped inside the window: it is measured
+   * but not shown at the raw corner. */
+  let placed = $state(false);
 
   // Inside the window, whatever the size of the menu.
   $effect(() => {
     left = x;
     top = y;
-    void tick().then(() => {
-      if (!menu) return;
-      const box = menu.getBoundingClientRect();
-      left = Math.max(4, Math.min(x, window.innerWidth - box.width - 4));
-      top = Math.max(4, Math.min(y, window.innerHeight - box.height - 4));
-      menu.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
-    });
+    placed = false;
+    void tick()
+      .then(() => {
+        if (!menu) return;
+        const box = menu.getBoundingClientRect();
+        left = Math.max(4, Math.min(x, window.innerWidth - box.width - 4));
+        top = Math.max(4, Math.min(y, window.innerHeight - box.height - 4));
+        placed = true;
+        return tick();
+      })
+      .then(() => {
+        menu
+          ?.querySelector<HTMLButtonElement>("button:not(:disabled)")
+          ?.focus();
+      });
   });
 </script>
 
@@ -83,6 +94,7 @@
   bind:this={menu}
   style:left="{left}px"
   style:top="{top}px"
+  style:visibility={placed ? "visible" : "hidden"}
 >
   {#each entries as entry (entry.id)}
     <button
@@ -114,6 +126,8 @@
     border-radius: var(--radius-md);
     box-shadow: var(--shadow);
     font-size: var(--text-sm);
+    max-height: calc(100vh - 8px);
+    overflow-y: auto;
   }
 
   button {

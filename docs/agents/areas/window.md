@@ -358,7 +358,7 @@ vault]` and JobTab's `[data-job-python-preferences]` call
   `disabled`, `attributes`, `run`), shown by `SessionMenu`
   (`[data-session-actions]`, entries `[data-session-action=details|
 duplicate|select-all|clear-scrollback|save-scrollback|disconnect|
-reconnect|new-connection|multi-send|end-group|send-break]`, Escape/outside click closes) from the header's button and
+reconnect|new-connection|multi-send|end-group|send-break]`, Escape/outside click closes; the menu is `visibility: hidden` until it is clamped inside the window, and scrolls if taller than it, so no entry is ever shown off screen) from the header's button and
   from the tab's context menu (`PaneHandlers.menu`, App's `tabMenu`,
   plus `close-tab`). Shortcuts unchanged (Ctrl+Shift+M/W, Enter
   reconnects). A closed session's `[data-session-ended]` bar (or

@@ -1710,6 +1710,12 @@ async function sessionAction(
       evaluate(`!!document.querySelector("[data-session-actions]")`),
     );
     const entry = `[data-session-actions] [data-session-action=${action}]`;
+    // The menu is hidden until it is placed inside the window.
+    await until("the session's menu placed", () =>
+      evaluate(
+        `getComputedStyle(document.querySelector("[data-session-actions]")).visibility === "visible"`,
+      ),
+    );
     const offered = await evaluate(`(() => {
       const entry = document.querySelector(${JSON.stringify(entry)});
       return !!entry && !entry.disabled;
