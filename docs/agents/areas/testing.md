@@ -911,7 +911,9 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   any folder; 3.15.1 from the install manager was used); the host's
   `%SystemRoot%\System32\OpenSSH` if it has `ssh.exe` (#260: the sandbox
   has no ssh client), at `C:\host-openssh`, put first on the PATH for the
-  smoke run so "Open with the system ssh" works; without it the smoke test
+  smoke run and on the sandbox's machine `Path` (a local session takes its
+  environment from the registry, through portable-pty, not from the
+  process that starts the app) so "Open with the system ssh" works; without it the smoke test
   prints a SKIPPED note and skips the system-ssh steps (`systemSshOnPath`
   in `scripts/smoke.mjs`, on any platform with no `ssh`); writable: `out/`.
   The logon command (`sandbox-inside.ps1`, run as `WDAGUtilityAccount`, an

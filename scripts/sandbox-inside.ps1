@@ -124,9 +124,13 @@ function Smoke($job) {
   Remove-Item (Join-Path $out "version*.txt") -ErrorAction SilentlyContinue
   $env:PATH = "$($f.node);$($f.python);$env:PATH"
   # The sandbox has no ssh client (#260): the host's OpenSSH folder, if it
-  # was mapped, is put on the PATH for the system ssh steps.
+  # was mapped, is put on the PATH for the system ssh steps. A local session
+  # takes its environment from the registry (portable-pty on Windows), not
+  # from this process, so the machine's Path gets the folder too.
   if ($job.openssh) {
     $env:PATH = "$($f.openssh);$env:PATH"
+    $machine = [Environment]::GetEnvironmentVariable("Path", "Machine")
+    [Environment]::SetEnvironmentVariable("Path", "$($f.openssh);$machine", "Machine")
     Say "the host's OpenSSH client is on the PATH ($($f.openssh))"
   } else {
     Say "no ssh client in the sandbox: the smoke test skips the system ssh steps"
