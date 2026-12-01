@@ -15117,6 +15117,27 @@ async function screensOf080({
     await clickButton(evaluate, "New connection", SHOWN_SESSION);
     await until("the connect view", () => exists(".slot.connect"));
   };
+  // Leaves the session shown whether or not it has ended by itself: by
+  // Disconnect while it is open, by its own New connection once it has
+  // ended (in Windows Sandbox the lent ssh exits at once, #265).
+  const leaveShown = async () => {
+    try {
+      await closeShown();
+    } catch (error) {
+      if (!(await status()).startsWith("Closed")) throw error;
+      // The session's menu may still be open.
+      await pressKey(evaluate, "Escape", "Escape");
+      await until(
+        "the menu closed",
+        async () => !(await exists("[data-session-actions]")),
+      );
+      await until("the New connection button", () =>
+        hasButton("New connection"),
+      );
+      await clickButton(evaluate, "New connection", SHOWN_SESSION);
+      await until("the connect view", () => exists(".slot.connect"));
+    }
+  };
   const connected = async (prompt = "test-ssh$") => {
     await until(
       "the Connected status",
@@ -15705,7 +15726,7 @@ async function screensOf080({
     step(
       "Open with the system ssh (insecure) replaced the failed tab with a local one marked Insecure",
     );
-    await closeShown();
+    await leaveShown();
   } else {
     console.log(
       "SKIPPED: no ssh client on the PATH, so the steps that open the system ssh are not run",
