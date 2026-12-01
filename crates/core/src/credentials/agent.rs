@@ -1180,7 +1180,13 @@ impl Drop for HostCredentials {
         let mut profile = CredentialProfile {
             name: String::new(),
             username: String::new(),
-            auth: std::mem::replace(&mut self.auth, ProfileAuth::Agent),
+            auth: std::mem::replace(
+                &mut self.auth,
+                ProfileAuth::Agent {
+                    key: None,
+                    only_this_key: false,
+                },
+            ),
             enable_secret: self.enable_secret.take(),
         };
         profile.wipe();

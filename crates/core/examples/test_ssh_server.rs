@@ -332,7 +332,10 @@ fn serve_credentials(
         CredentialProfile {
             name: "agent".into(),
             username: support::USERNAME.into(),
-            auth: ProfileAuth::Agent,
+            auth: ProfileAuth::Agent {
+                key: None,
+                only_this_key: false,
+            },
             enable_secret: None,
         },
     ];

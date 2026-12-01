@@ -137,7 +137,10 @@ impl ScriptWorkspace {
                             Some(password) => ProfileAuth::Password {
                                 password: password.clone(),
                             },
-                            None => ProfileAuth::Agent,
+                            None => ProfileAuth::Agent {
+                                key: None,
+                                only_this_key: false,
+                            },
                         },
                         enable_secret: device.enable_secret.clone(),
                     },

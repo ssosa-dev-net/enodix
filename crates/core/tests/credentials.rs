@@ -162,19 +162,31 @@ async fn an_agent_profile_logs_in_with_the_agents_keys_and_stores_no_secret() {
             &ProfileDraft {
                 name: "Key-Login".into(),
                 username: USERNAME.into(),
-                auth: AuthDraft::Agent,
+                auth: AuthDraft::Agent {
+                    key: None,
+                    only_this_key: false,
+                },
                 enable_secret: None,
             },
         )
         .unwrap();
-    assert_eq!(summary.auth, AuthSummary::Agent);
+    assert_eq!(
+        summary.auth,
+        AuthSummary::Agent {
+            key: None,
+            only_this_key: false
+        }
+    );
     assert_eq!(
         store
             .get(&workspace.credential_scope(), "key-login")
             .unwrap()
             .unwrap()
             .auth,
-        ProfileAuth::Agent
+        ProfileAuth::Agent {
+            key: None,
+            only_this_key: false
+        }
     );
 
     let target = profile_target(&profiles, "Lab/r2.yaml");
@@ -580,4 +592,108 @@ fn the_store_is_used_through_its_interface() {
     let profiles = Profiles::new(store.as_ref(), &workspace);
     profiles.save(None, &password_draft("p", "u", "s")).unwrap();
     assert_eq!(store.list(&workspace.credential_scope()).unwrap().len(), 1);
+}
+
+fn agent_draft(key: Option<&str>, only_this_key: bool) -> ProfileDraft {
+    ProfileDraft {
+        name: "Key-Login".into(),
+        username: USERNAME.into(),
+        auth: AuthDraft::Agent {
+            key: key.map(str::to_owned),
+            only_this_key,
+        },
+        enable_secret: None,
+    }
+}
+
+#[tokio::test]
+async fn an_agent_profile_names_its_key_and_logs_in_with_it_first() {
+    let server = TestSshServer::start().await;
+    let (_temp, workspace) = lab_workspace(server.port());
+    let store = MemoryStore::new();
+    let profiles = Profiles::new(&store, &workspace);
+    let right = server
+        .client_key()
+        .public_key()
+        .fingerprint(russh::keys::HashAlg::Sha256)
+        .to_string();
+
+    let summary = profiles
+        .save(None, &agent_draft(Some(&format!(" {right} ")), true))
+        .unwrap();
+    assert_eq!(
+        summary.auth,
+        AuthSummary::Agent {
+            key: Some(right.clone()),
+            only_this_key: true
+        }
+    );
+    let target = profile_target(&profiles, "Lab/r2.yaml");
+    let SshAuth::AgentKey(which, choice) = &target.auth else {
+        panic!("got {:?}", target.auth);
+    };
+    assert_eq!(*which, SshAgent::System);
+    assert_eq!((choice.key.as_str(), choice.only), (right.as_str(), true));
+
+    // The user's own agent stands aside for one inside the test.
+    let other =
+        russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+    let agent = TestAgent::start(&[other, server.client_key().clone()]).await;
+    connects(SshTarget {
+        auth: SshAuth::AgentKey(SshAgent::At(agent.path().to_path_buf()), choice.clone()),
+        ..target
+    })
+    .await;
+    assert_eq!(server.quirks().keys_tried(), [right]);
+}
+
+#[test]
+fn an_agent_profile_that_names_no_key_stays_a_plain_agent_login() {
+    let (_temp, workspace) = lab_workspace(22);
+    let store = MemoryStore::new();
+    let profiles = Profiles::new(&store, &workspace);
+
+    profiles
+        .save(None, &agent_draft(Some("  "), false))
+        .unwrap();
+
+    assert_eq!(
+        profile_target(&profiles, "Lab/r2.yaml").auth,
+        SshAuth::Agent(SshAgent::System)
+    );
+}
+
+#[test]
+fn only_this_key_needs_a_key() {
+    let (_temp, workspace) = lab_workspace(22);
+    let store = MemoryStore::new();
+    let profiles = Profiles::new(&store, &workspace);
+
+    let refused = profiles.save(None, &agent_draft(None, true));
+
+    assert!(
+        matches!(refused, Err(ProfileError::Invalid(_))),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn a_profile_kept_before_keys_could_be_named_reads_as_before() {
+    let old: ProfileAuth = serde_json::from_str(r#"{"kind":"agent"}"#).unwrap();
+    assert_eq!(
+        old,
+        ProfileAuth::Agent {
+            key: None,
+            only_this_key: false
+        }
+    );
+    // And one without a key writes nothing new, so an older build reads it.
+    assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"kind":"agent"}"#);
+
+    let named = ProfileAuth::Agent {
+        key: Some("work key".into()),
+        only_this_key: true,
+    };
+    let round: ProfileAuth = serde_json::from_str(&serde_json::to_string(&named).unwrap()).unwrap();
+    assert_eq!(round, named);
 }

@@ -16,7 +16,7 @@ export interface ProfileSummary {
   auth:
     | { kind: "password" }
     | { kind: "private_key"; key_file: string; has_passphrase: boolean }
-    | { kind: "agent" };
+    | { kind: "agent"; key: string | null; only_this_key: boolean };
   has_enable_secret: boolean;
 }
 
@@ -41,8 +41,26 @@ export interface ProfileDraft {
   auth:
     | { kind: "password"; password: string | null }
     | { kind: "private_key"; key_file: string; passphrase: string | null }
-    | { kind: "agent" };
+    /** `key`: the agent's key to try first (or alone with `only_this_key`),
+     * by fingerprint or comment; null tries them all (#122). */
+    | { kind: "agent"; key: string | null; only_this_key: boolean };
   enable_secret: string | null;
+}
+
+/** A key the SSH agent holds (#122). */
+export interface AgentKey {
+  /** `SHA256:...`; a certificate's is its key's. */
+  fingerprint: string;
+  algorithm: string;
+  /** What the agent keeps with the key; may be empty. */
+  comment: string;
+  certificate: boolean;
+}
+
+/** The keys of the SSH agent on this computer; rejects with why none could
+ * be listed (no agent running, say). */
+export function listAgentKeys() {
+  return invoke<AgentKey[]>("agent_keys");
 }
 
 /** How a host logs in. */

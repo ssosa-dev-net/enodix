@@ -260,7 +260,10 @@ fn a_profile_already_kept_under_the_identifier_is_not_replaced_by_an_old_one() {
             &CredentialProfile {
                 name: "Core".into(),
                 username: "stale".into(),
-                auth: ProfileAuth::Agent,
+                auth: ProfileAuth::Agent {
+                    key: None,
+                    only_this_key: false,
+                },
                 enable_secret: None,
             },
         )

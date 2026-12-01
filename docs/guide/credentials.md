@@ -31,6 +31,15 @@ A profile has a name, a username and one way to log in:
   key file), and the agent asks you to touch the key when a device asks
   for it. The app cannot read a `*_sk` key file itself.
 
+  An agent may hold more keys than a device lets you try (three, on many
+  network devices), and each wrong try is a failed login in the device's
+  log. Under **Key**, pick the one this profile uses from the agent's list
+  (its comment, its type and its fingerprint). It is tried first, with the
+  certificates the agent holds for it before it; the others follow in the
+  agent's order. Tick **Only this key** to try it and no other: if the
+  agent does not hold it, the login fails at once, without reaching the
+  device. A failed login says how many keys were tried.
+
 Any profile can also have an **Enable secret**, for devices that ask for a
 second password when you go into privileged mode. Jobs use it to answer that
 question, and scripts get it with the rest of the login (see below).
@@ -86,7 +95,9 @@ one you have not created yet, which is the next section.
   (**Username** and **Password**, then **Connect**). To keep it, name a
   profile in the host's **Credential profile** setting.
 - **The profile uses the SSH agent and the agent does not work**: the
-  window says why and offers a password login for that connection.
+  window says why (no agent running, no keys, the device accepted none of
+  the N keys tried, or the key the profile names is not in the agent) and
+  offers a password login for that connection.
 
 The first time you reach a device you will also be asked about its host key:
 **Trust once**, or **Trust and remember**. Check the fingerprint with the

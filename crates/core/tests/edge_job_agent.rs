@@ -30,7 +30,10 @@ async fn a_job_logs_in_with_an_agent_profile() {
     lab.put(CredentialProfile {
         name: "agent".into(),
         username: USERNAME.into(),
-        auth: ProfileAuth::Agent,
+        auth: ProfileAuth::Agent {
+            key: None,
+            only_this_key: false,
+        },
         enable_secret: None,
     });
     let plan = lab.plan(&folder(""), &snippet("Show"));

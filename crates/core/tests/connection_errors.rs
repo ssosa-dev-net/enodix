@@ -270,7 +270,7 @@ async fn a_failure_says_what_to_check_next() {
         CloseReason::Failed(OpenError::AuthenticationFailed),
         CloseReason::Failed(OpenError::Agent(AgentError::NotRunning("no agent".into()))),
         CloseReason::Failed(OpenError::Agent(AgentError::NoKeys)),
-        CloseReason::Failed(OpenError::Agent(AgentError::KeysRefused)),
+        CloseReason::Failed(OpenError::Agent(AgentError::KeysRefused { tried: 1 })),
         CloseReason::Failed(OpenError::HostKeyChanged),
         CloseReason::Failed(OpenError::JumpHost {
             name: "Site/bastion.yaml".into(),

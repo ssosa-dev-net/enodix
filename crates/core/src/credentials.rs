@@ -29,8 +29,8 @@ use std::sync::{Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 
 use crate::session::{
-    JumpHost, SerialTarget, SshAgent, SshAuth, SshTarget, SystemSshHost, TelnetTarget,
-    DEFAULT_SSH_PORT,
+    AgentKeyChoice, JumpHost, SerialTarget, SshAgent, SshAuth, SshTarget, SystemSshHost,
+    TelnetTarget, DEFAULT_SSH_PORT,
 };
 use crate::workspace::{Folder, HostId, JumpChainError, Protocol, ResolvedHost, Workspace};
 
@@ -83,8 +83,16 @@ pub enum ProfileAuth {
         passphrase: Option<String>,
     },
     /// The keys of the SSH agent this computer runs
-    /// ([`SshAgent::System`]); no secret is stored.
-    Agent,
+    /// ([`SshAgent::System`]); no secret is stored. `key` names the one to
+    /// try first (a fingerprint or a comment from the agent's list), or
+    /// alone with `only_this_key` (#122); both are optional, so profiles
+    /// kept before they existed read as before.
+    Agent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        only_this_key: bool,
+    },
 }
 
 impl ProfileAuth {
@@ -98,7 +106,17 @@ impl ProfileAuth {
                 key_file: key_file.clone(),
                 passphrase: passphrase.clone(),
             },
-            Self::Agent => SshAuth::Agent(SshAgent::System),
+            Self::Agent {
+                key: Some(key),
+                only_this_key,
+            } if !key.trim().is_empty() => SshAuth::AgentKey(
+                SshAgent::System,
+                AgentKeyChoice {
+                    key: key.trim().to_owned(),
+                    only: *only_this_key,
+                },
+            ),
+            Self::Agent { .. } => SshAuth::Agent(SshAgent::System),
         }
     }
 }
@@ -110,7 +128,7 @@ impl CredentialProfile {
         match &mut self.auth {
             ProfileAuth::Password { password } => password.zeroize(),
             ProfileAuth::PrivateKey { passphrase, .. } => passphrase.zeroize(),
-            ProfileAuth::Agent => {}
+            ProfileAuth::Agent { .. } => {}
         }
         self.enable_secret.zeroize();
     }
@@ -144,7 +162,11 @@ impl fmt::Debug for ProfileAuth {
                 .field("key_file", key_file)
                 .field("passphrase", &passphrase.as_ref().map(|_| HIDDEN))
                 .finish(),
-            Self::Agent => f.write_str("Agent"),
+            Self::Agent { key, only_this_key } => f
+                .debug_struct("Agent")
+                .field("key", key)
+                .field("only_this_key", only_this_key)
+                .finish(),
         }
     }
 }
@@ -423,16 +445,19 @@ pub struct ProfileDraft {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AuthDraft {
     /// `None` keeps the stored password (only a password profile has one).
-    Password {
-        password: Option<String>,
-    },
+    Password { password: Option<String> },
     /// `passphrase`: `None` keeps it (from a key profile), `Some("")`
     /// means the key has none.
     PrivateKey {
         key_file: PathBuf,
         passphrase: Option<String>,
     },
-    Agent,
+    /// `key`: the agent's key to try first (or alone), by fingerprint or
+    /// comment; `None` tries them all in the agent's order (#122).
+    Agent {
+        key: Option<String>,
+        only_this_key: bool,
+    },
 }
 
 impl fmt::Debug for ProfileDraft {
@@ -461,7 +486,10 @@ pub enum AuthSummary {
         key_file: PathBuf,
         has_passphrase: bool,
     },
-    Agent,
+    Agent {
+        key: Option<String>,
+        only_this_key: bool,
+    },
 }
 
 impl From<&CredentialProfile> for ProfileSummary {
@@ -478,7 +506,10 @@ impl From<&CredentialProfile> for ProfileSummary {
                     key_file: key_file.clone(),
                     has_passphrase: passphrase.is_some(),
                 },
-                ProfileAuth::Agent => AuthSummary::Agent,
+                ProfileAuth::Agent { key, only_this_key } => AuthSummary::Agent {
+                    key: key.clone(),
+                    only_this_key: *only_this_key,
+                },
             },
             has_enable_secret: profile.enable_secret.is_some(),
         }
@@ -908,7 +939,22 @@ fn auth(draft: &AuthDraft, current: Option<&ProfileAuth>) -> Result<ProfileAuth,
                 passphrase,
             })
         }
-        AuthDraft::Agent => Ok(ProfileAuth::Agent),
+        AuthDraft::Agent { key, only_this_key } => {
+            let key = key
+                .as_deref()
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+                .map(str::to_owned);
+            if *only_this_key && key.is_none() {
+                return Err(ProfileError::Invalid(
+                    "\"Only this key\" needs a key to be named".into(),
+                ));
+            }
+            Ok(ProfileAuth::Agent {
+                key,
+                only_this_key: *only_this_key,
+            })
+        }
     }
 }
 

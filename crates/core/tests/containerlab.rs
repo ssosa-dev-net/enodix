@@ -353,7 +353,7 @@ fn the_example_lab_file_parses_with_the_passwords_in_the_environment() {
     }
     // The server logs in with this computer's SSH agent.
     let jump = lab.jump_host.unwrap();
-    assert!(matches!(jump.auth, ProfileAuth::Agent));
+    assert!(matches!(jump.auth, ProfileAuth::Agent { .. }));
 }
 
 #[test]
@@ -381,7 +381,10 @@ devices:
     agent: true
 ";
     let lab = Lab::parse(text, &env_with(&[])).unwrap();
-    assert!(matches!(lab.jump_host.unwrap().auth, ProfileAuth::Agent));
+    assert!(matches!(
+        lab.jump_host.unwrap().auth,
+        ProfileAuth::Agent { .. }
+    ));
     assert_eq!(lab.devices[0].password, None);
 
     let text = "jump_host:

@@ -71,11 +71,26 @@ could not reach it ...")`. The jump connections live in `Shell.jumps`
   `Pageant` = the `pageant` crate (its named pipe, else the window).
   Agents are reached and their keys listed **before** connecting
   (failures: `OpenError::Agent(AgentError::NotRunning|NoKeys|
-KeysRefused|Failed)`; `CloseReason::offers_password_login()` is true for
+KeysRefused { tried }|KeyNotFound { key, tried }|Failed)`; `CloseReason::offers_password_login()` is true for
   these and the interface then offers a password prompt). Since #26 item 2
-  an agent's certificates are used too: `Agent.keys: Vec<Identity>`
-  (`Identity::Key | Certificate`, agent order), tried in `with_agents`
-  with `authenticate_certificate_with`. Hardware security keys (#26)
+  an agent's certificates are used too: `Agent.keys: Vec<Held>` (an
+  `Identity::Key | Certificate` and the agent's comment, agent order),
+  tried in `with_agents` with `authenticate_certificate_with`.
+  Naming a key (#122): `SshAuth::AgentKey(agent, AgentKeyChoice { key,
+  only })`; `agent::open(which, choice)` reorders in `choose`: the named
+  key's certificates, then the key, then (unless `only`) the rest in the
+  agent's order, and an agent holding the key before the others. A name
+  matches a fingerprint (prefix optional) or a comment, and a certificate
+  answers to its key's name. A key no agent holds: with `only`,
+  `AgentError::KeyNotFound { tried: 0 }` before connecting; without, the
+  others are tried and a failure is `KeyNotFound { tried: n }`. Every
+  refusal counts the keys tried (`KeysRefused { tried }`, "(3 keys
+  tried)"); a counter in `with_agents`. `list_agent_keys(&SshAgent)`
+  lists the keys (`AgentKey`) for the Credentials view. Tests:
+  `tests/agent_key.rs` (the test server records `keys_tried()`;
+  `TestAgent::start_with_key_and_certificate` holds plain keys, a key and
+  its certificate, with comments `before-N`, `plain`, `certificate`,
+  `after-N`). Hardware security keys (#26)
   work through the agent with no code of their own: an agent's
   `sk-ssh-ed25519@openssh.com` key is an `Identity::Key` like any other
   and the agent's signature is passed on (tested by
@@ -94,7 +109,7 @@ KeysRefused|Failed)`; `CloseReason::offers_password_login()` is true for
   `Hop.forward_agent`. The client
   handler's `server_channel_open_agent_forward` is refused unless
   `Client.forward_agent` is set (the target's own agent if its login is
-  `SshAuth::Agent`, else `SshAgent::System`; only a terminal's device
+  `SshAuth::Agent` or `AgentKey`, else `SshAgent::System`; only a terminal's device
   connection has one, which then asks in `shell_on`); each channel the device
   opens is joined to a fresh connection from `agent::connect_stream`
   (`copy_bidirectional`), so a non-running agent fails only that channel.

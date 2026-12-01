@@ -47,7 +47,23 @@ Credential profiles, named secrets, the vault, the credential agent and the Cred
 Prompt`, `profile_target(id)`. `SshTarget.auth` is `SshAuth::Password |
 PrivateKey` (the key is loaded before connecting; failures are
   `OpenError::PrivateKey`). `Debug` of all of these hides secrets.
-  `ProfileAuth::Agent` (no secret) → `SshAuth::Agent(SshAgent::System)`.
+  `ProfileAuth::Agent { key, only_this_key }` (no secret) →
+  `SshAuth::Agent(SshAgent::System)`, or, with a `key` (#122),
+  `SshAuth::AgentKey(System, AgentKeyChoice { key, only })`. Both fields
+  are optional on disk (`#[serde(default)]`, written only when set, so
+  `{"kind":"agent"}` still reads and writes as before). `key` is what the
+  agent lists: a fingerprint (`SHA256:...`, prefix optional) or a comment;
+  the Credentials view stores the fingerprint. `AuthDraft::Agent` /
+  `AuthSummary::Agent` carry the same two fields; a blank key is none,
+  and "only this key" without a key is `ProfileError::Invalid`.
+  The shell's `agent_keys` command (`list_agent_keys(&SshAgent::System)`)
+  lists the agent's keys for the form (`AgentKey { fingerprint, algorithm,
+  comment, certificate }`; an agent with no keys lists none, no agent is
+  an error string). `ProfileForm.svelte` shows them in a `Key` select
+  (`[data-agent-key]`, option value = fingerprint, a stored name the agent
+  no longer lists kept as "(not in the agent now)") and a `Only this key`
+  checkbox (`[name=profile-agent-only]`, off while no key is picked).
+  The list says "SSH agent, only key <name>" in `CredentialsView`.
 - Named secrets (#37, `src/credentials/secrets.rs`). A name (ASCII
   letters, digits, `-_.`, ≤ `MAX_SECRET_NAME` 100, trimmed, matched
   ignoring case) and a non-empty text value per credential scope.

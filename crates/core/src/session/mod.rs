@@ -42,6 +42,7 @@ use tokio::sync::{mpsc, watch};
 use crate::known_hosts::{HostKey, KnownHosts};
 use crate::logging::{LogFailure, Logger, SessionLog};
 pub use crate::workspace::{Encoding, TerminalType};
+pub use agent::{list_agent_keys, AgentKey};
 pub use agent_approval::{
     AgentApprovals, AgentForwardingDecision, AgentForwardingKey, AgentForwardingQuestion,
 };
@@ -252,10 +253,23 @@ pub enum SshAuth {
     /// Public-key authentication with the keys an SSH agent holds: the
     /// agent signs, and the private keys never leave it.
     Agent(SshAgent),
+    /// The same, naming the key to use (#122).
+    AgentKey(SshAgent, AgentKeyChoice),
     /// Ask the user for the password while connecting, once the host key
     /// is trusted (a [`SessionEvent::Prompt`]), and for the username too if
     /// the target's is empty. Used for jump hosts without a usable profile.
     Prompt,
+}
+
+/// The key of an SSH agent a login names (#122): an agent may hold more keys
+/// than a device lets a login try.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentKeyChoice {
+    /// The key's fingerprint (`SHA256:...`, with or without the prefix) or
+    /// its comment, as the agent lists them ([`list_agent_keys`]).
+    pub key: String,
+    /// Try this key and no other.
+    pub only: bool,
 }
 
 /// Which SSH agent to ask for keys.
@@ -285,6 +299,11 @@ impl fmt::Debug for SshAuth {
                 .field("passphrase", &passphrase.as_ref().map(|_| ".."))
                 .finish(),
             Self::Agent(agent) => f.debug_tuple("Agent").field(agent).finish(),
+            Self::AgentKey(agent, choice) => f
+                .debug_tuple("AgentKey")
+                .field(agent)
+                .field(choice)
+                .finish(),
             Self::Prompt => f.write_str("Prompt"),
         }
     }
@@ -681,9 +700,24 @@ pub enum AgentError {
     /// The agent runs but holds no keys.
     #[error("the SSH agent holds no keys")]
     NoKeys,
-    /// The server accepted none of the agent's keys.
-    #[error("the server accepted none of the SSH agent's keys")]
-    KeysRefused,
+    /// The server accepted none of the agent's keys; `tried` says how many
+    /// it was asked about.
+    #[error(
+        "the server accepted none of the SSH agent's keys ({tried} {} tried)",
+        if *.tried == 1 { "key" } else { "keys" }
+    )]
+    KeysRefused { tried: usize },
+    /// The profile names a key the agent does not hold. `tried` is how many
+    /// other keys were tried instead (none for "only this key").
+    #[error(
+        "the SSH agent holds no key named {key}{}",
+        if *.tried == 0 {
+            String::new()
+        } else {
+            format!(", and the server accepted none of its {} keys tried instead", .tried)
+        }
+    )]
+    KeyNotFound { key: String, tried: usize },
     /// The agent failed while signing (or refused to).
     #[error("the SSH agent failed: {0}")]
     Failed(String),
@@ -721,7 +755,11 @@ impl OpenError {
                  password."
                     .into()
             }
-            Self::Agent(AgentError::KeysRefused) => {
+            Self::Agent(AgentError::KeyNotFound { .. }) => {
+                "Pick the key again in the Credentials view, or add it to the SSH agent (ssh-add) and connect again."
+                    .into()
+            }
+            Self::Agent(AgentError::KeysRefused { .. }) => {
                 "Check the username, and that the device has your public key; or log in with a \
                  password."
                     .into()

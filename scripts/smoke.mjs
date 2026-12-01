@@ -14802,6 +14802,65 @@ async function agentAndKeyboardInteractive({
   step("a profile using the SSH agent logged in with the agent's key");
   await sessionAction(evaluate, "disconnect");
 
+  // The profile names its key, picked from the agent's list (#122): the
+  // key is shown with its fingerprint, "only this key" is kept, and the
+  // login still works with it.
+  const agentProfileRow = `${profilesDialog} [data-profile="agent-login"]`;
+  const editAgentKey = async (key, only) => {
+    await openProfiles(evaluate);
+    await mouseClick(evaluate, `${agentProfileRow} [data-profile-edit]`);
+    await until("the agent key list", () =>
+      evaluate(
+        `document.querySelectorAll("${profilesDialog} [data-agent-key] option").length > 1`,
+      ),
+    );
+    await evaluate(`(() => {
+      const form = document.querySelector("${profilesDialog} form.profile");
+      const select = form.querySelector("[data-agent-key]");
+      select.value = ${JSON.stringify(key)} || select.options[0].value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      const only = form.querySelector("[name=profile-agent-only]");
+      only.checked = ${only};
+      only.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await evaluate(
+      `document.querySelector("${profilesDialog} form.profile").requestSubmit()`,
+    );
+  };
+  await openProfiles(evaluate);
+  await mouseClick(evaluate, `${agentProfileRow} [data-profile-edit]`);
+  await until("the agent key list", () =>
+    evaluate(
+      `document.querySelectorAll("${profilesDialog} [data-agent-key] option").length > 1`,
+    ),
+  );
+  const keyOption = await evaluate(
+    `document.querySelectorAll("${profilesDialog} [data-agent-key] option")[1].value`,
+  );
+  if (!keyOption.startsWith("SHA256:"))
+    fail(`the agent's key is not listed by fingerprint (${keyOption})`);
+  await screenshot("agent-key-form");
+  await mouseClick(
+    evaluate,
+    `${profilesDialog} form.profile button[type=button]`,
+  );
+  await editAgentKey(keyOption, true);
+  await until("the named key listed", async () =>
+    (await text(agentProfileRow)).includes(`only key ${keyOption}`),
+  );
+  await showSideView(evaluate, "hosts");
+  await showDetails(evaluate);
+  await doubleClick(hostRow);
+  await connected();
+  step("a profile naming the agent's key, alone, logged in with it");
+  await sessionAction(evaluate, "disconnect");
+  await editAgentKey("", false);
+  await until("the key cleared", async () =>
+    (await text(agentProfileRow)).endsWith("SSH agent"),
+  );
+  await showSideView(evaluate, "hosts");
+  await showDetails(evaluate);
+
   // The server takes none of the agent's keys for this user: the user is
   // told why and logs in with a password instead.
   await useProfile("agent-stranger");

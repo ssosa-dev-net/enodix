@@ -845,7 +845,9 @@ enum Login<'a> {
     Password(&'a str),
     /// A key file, with the OpenSSH certificate beside it if there is one.
     Key(Arc<PrivateKey>, Option<Box<Certificate>>),
-    Agent(Vec<agent::Agent>),
+    /// The agents' keys in the order to try, and the key a profile named
+    /// that no agent holds.
+    Agent(Vec<agent::Agent>, Option<String>),
     /// Ask the user, once connected.
     Ask,
 }
@@ -856,9 +858,16 @@ async fn login(auth: &SshAuth) -> Result<Login<'_>, OpenError> {
     match auth {
         SshAuth::Password(password) => Ok(Login::Password(password)),
         SshAuth::Prompt => Ok(Login::Ask),
-        SshAuth::Agent(which) => Ok(Login::Agent(
-            agent::open(which).await.map_err(OpenError::Agent)?,
-        )),
+        SshAuth::Agent(which) => {
+            let (agents, missing) = agent::open(which, None).await.map_err(OpenError::Agent)?;
+            Ok(Login::Agent(agents, missing))
+        }
+        SshAuth::AgentKey(which, choice) => {
+            let (agents, missing) = agent::open(which, Some(choice))
+                .await
+                .map_err(OpenError::Agent)?;
+            Ok(Login::Agent(agents, missing))
+        }
         SshAuth::PrivateKey {
             key_file,
             passphrase,
@@ -938,7 +947,7 @@ async fn authenticate(
     };
 
     // A key or agent the server may accept as the first of two steps.
-    let key_first = matches!(login, Login::Key(..) | Login::Agent(_));
+    let key_first = matches!(login, Login::Key(..) | Login::Agent(..));
     let mut password_for_prompt = None;
     let mut agent_error = None;
     // Whether a refusal leads on to keyboard-interactive.
@@ -998,8 +1007,8 @@ async fn authenticate(
                 }
             }
         }
-        Login::Agent(agents) => {
-            let (result, error) = with_agents(connection, username, agents).await?;
+        Login::Agent(agents, missing) => {
+            let (result, error) = with_agents(connection, username, agents, missing).await?;
             agent_error = error;
             result
         }
@@ -1118,16 +1127,19 @@ async fn with_agents(
     connection: &mut Handle<Client>,
     username: &str,
     agents: Vec<agent::Agent>,
+    missing: Option<String>,
 ) -> Result<(AuthResult, Option<AgentError>), OpenError> {
     let mut last = AuthResult::Failure {
         remaining_methods: MethodSet::empty(),
         partial_success: false,
     };
     let mut signing_failed = None;
+    let mut tried_keys = 0;
     // The server is asked once, for the first RSA key.
     let mut rsa = None;
     for mut agent in agents {
-        for identity in agent.keys {
+        for held in agent.keys {
+            let identity = held.identity;
             let algorithm = identity.algorithm();
             let is_rsa = algorithm.clone().is_rsa();
             let hash = match rsa {
@@ -1140,6 +1152,7 @@ async fn with_agents(
                     hash
                 }
             };
+            tried_keys += 1;
             let tried = match identity {
                 agent::Identity::Key(key) => {
                     connection
@@ -1174,7 +1187,14 @@ async fn with_agents(
             }
         }
     }
-    let error = signing_failed.map_or(AgentError::KeysRefused, AgentError::Failed);
+    let error = match (signing_failed, missing) {
+        (Some(error), _) => AgentError::Failed(error),
+        (None, Some(key)) => AgentError::KeyNotFound {
+            key,
+            tried: tried_keys,
+        },
+        (None, None) => AgentError::KeysRefused { tried: tried_keys },
+    };
     Ok((last, Some(error)))
 }
 
@@ -1321,7 +1341,7 @@ fn is_password_question(text: &str, username: &str) -> bool {
 /// with, else the system's.
 fn forwarded_agent(target: &SshTarget) -> Option<SshAgent> {
     target.agent_forwarding.then(|| match &target.auth {
-        SshAuth::Agent(which) => which.clone(),
+        SshAuth::Agent(which) | SshAuth::AgentKey(which, _) => which.clone(),
         _ => SshAgent::System,
     })
 }
