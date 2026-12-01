@@ -12,6 +12,8 @@
   import { unserializedModes } from "./handover";
   import { giveKeys } from "./keys";
   import { typedLetter } from "./keyBindings";
+  import { scrollbackText } from "./scrollbackText";
+  import { saveScrollbackText } from "./scrollback";
   import { highlighting, highlightTerminal } from "./highlight.svelte";
   import AgentForwardingCheck from "./AgentForwardingCheck.svelte";
   import LoginBackupCheck from "./LoginBackupCheck.svelte";
@@ -903,6 +905,42 @@
         run: move.run,
       });
     }
+    list.push(
+      {
+        id: "select-all",
+        label: "Select all",
+        shortcut: "Ctrl+Shift+A",
+        title: "Select the scrollback and the screen, to copy them",
+        attributes: { "data-select-all": "" },
+        run: () => {
+          selectAll();
+          back();
+        },
+      },
+      {
+        id: "clear-scrollback",
+        label: "Clear scrollback",
+        shortcut: "Ctrl+Shift+K",
+        title:
+          "Empty the scrollback above the screen (the session log keeps it)",
+        attributes: { "data-clear-scrollback": "" },
+        run: () => {
+          clearScrollback();
+          back();
+        },
+      },
+      {
+        id: "save-scrollback",
+        label: "Save scrollback as text…",
+        shortcut: "Ctrl+Shift+X",
+        title: "Save the scrollback and the screen to a text file",
+        attributes: { "data-save-scrollback": "" },
+        run: () => {
+          void saveScrollback();
+          back();
+        },
+      },
+    );
     if (status.state === "closed") {
       list.push(
         {
@@ -1014,6 +1052,38 @@
       }
     }
     return list;
+  }
+
+  /** Selects the whole buffer, the scrollback and the screen (#105). */
+  function selectAll() {
+    xterm?.selectAll();
+  }
+
+  /**
+   * Empties the scrollback above the screen (#105). Only the terminal's
+   * own copy: what the session log recorded stays in its file.
+   */
+  function clearScrollback() {
+    xterm?.clear();
+  }
+
+  /**
+   * Saves the scrollback and the screen as text, wrapped lines joined
+   * (#105), to a file the user picks. A failure is said on the terminal.
+   */
+  async function saveScrollback() {
+    const terminal = xterm;
+    if (!terminal) return;
+    const text = scrollbackText(terminal.buffer.active);
+    try {
+      await saveScrollbackText(text, title);
+    } catch (error) {
+      // Said on the terminal, unless it is gone by now.
+      if (xterm === terminal)
+        terminal.write(
+          `\r\n\x1b[2mScrollback not saved: ${String(error)}\x1b[0m\r\n`,
+        );
+    }
   }
 
   function toggleMenu(event: MouseEvent) {
@@ -1325,6 +1395,9 @@
       if (ctrl && letter("v")) return () => void paste();
       if (!ctrl && shift && event.key === "Insert") return () => void paste();
       if (ctrl && shift && letter("f")) return openSearch;
+      if (ctrl && shift && letter("a")) return selectAll;
+      if (ctrl && shift && letter("k")) return clearScrollback;
+      if (ctrl && shift && letter("x")) return () => void saveScrollback();
       // Ctrl-^ (Cisco's escape): xterm.js sends nothing for Ctrl+Shift+6,
       // so the byte is sent here, as typed input (it reaches the group and
       // stops a snippet's steps like any key). The key that prints ^ with

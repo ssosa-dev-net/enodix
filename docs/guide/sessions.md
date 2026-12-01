@@ -285,6 +285,15 @@ connection, so it reconnects by itself; one the device closes does not.
   terminal. Enter goes to the next match, Shift+Enter to the previous one,
   Escape closes it. **Aa** matches case and **.\*** reads the text as a
   regular expression.
+- **Select all, clear and save the scrollback**: the session menu (and the
+  tab's right-click menu) has **Select all** (Ctrl+Shift+A: the scrollback
+  and the screen, to copy with Ctrl+Shift+C), **Clear scrollback**
+  (Ctrl+Shift+K: empties what is above the screen; the session log, if the
+  session keeps one, is not touched) and **Save scrollback as text...**
+  (Ctrl+Shift+X: asks for a file and writes the scrollback and the screen
+  as text, a line that wrapped at the window's edge joined back into one
+  line, trailing spaces and the empty end of the screen left out). A file
+  that cannot be written is said on the terminal.
 - **Copy**: Ctrl+Shift+C or Ctrl+Insert. Ctrl+C copies only while text is
   selected; otherwise it goes to the device as usual. In **Preferences**,
   **Copy text when it is selected** copies as soon as you select.
@@ -315,7 +324,8 @@ connection, so it reconnects by itself; one the device closes does not.
   Dvorak the key labelled K for Ctrl+K), and also to the key at that place on
   a QWERTY keyboard. When the two name different actions, the printed letter
   wins; one press never runs two things. Keys the app keeps (copy and paste,
-  search, the tab keys, the font size keys, the side view keys) cannot be
+  search, select all, clear and save scrollback, the tab keys, the font size
+  keys, the side view keys) cannot be
   bound: Preferences says why. A key bound to a snippet sends it once per
   press: holding it sends nothing more. Tooltips and the palette still name
   the default keys, and a separate session window keeps its own.

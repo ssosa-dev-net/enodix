@@ -3298,7 +3298,15 @@ async function main() {
   const headerEntries = await menuEntries(evaluate);
   if (
     JSON.stringify(headerEntries) !==
-    JSON.stringify(["duplicate", "open-in-window", "disconnect", "multi-send"])
+    JSON.stringify([
+      "duplicate",
+      "open-in-window",
+      "select-all",
+      "clear-scrollback",
+      "save-scrollback",
+      "disconnect",
+      "multi-send",
+    ])
   ) {
     fail(`the header's menu offers ${JSON.stringify(headerEntries)}`);
   }
@@ -13768,6 +13776,43 @@ async function terminalComforts({
       fail("Ctrl+C with a selection interrupted");
     }
     step("Ctrl+Shift+C and Ctrl+C (with a selection) copied to the clipboard");
+
+    // Select all, clear and save, from the session's menu and by key
+    // (#105). The save dialog is the system's: only that the entry is
+    // there is checked here (the file is the core's and the interface
+    // tests').
+    await evaluate(`${terminal}.clearSelection()`);
+    await sessionAction(evaluate, "select-all");
+    await until("everything selected (menu)", async () =>
+      (await evaluate(`${terminal}.getSelection()`)).includes("line 1500"),
+    );
+    await evaluate(`${terminal}.clearSelection()`);
+    await press("A", "KeyA", 65, CTRL | SHIFT);
+    await until("everything selected (Ctrl+Shift+A)", async () =>
+      (await evaluate(`${terminal}.getSelection()`)).includes("line 1500"),
+    );
+    await mouseClick(evaluate, `${SHOWN_SESSION} [data-session-menu]`);
+    await until("the session's menu", () => menuEntries(evaluate));
+    if (!(await menuEntries(evaluate)).includes("save-scrollback")) {
+      fail("the session menu does not offer Save scrollback as text");
+    }
+    await press("Escape", "Escape", 27);
+    await until(
+      "the menu closed",
+      async () =>
+        !(await evaluate(`!!document.querySelector("[data-session-actions]")`)),
+    );
+    await sessionAction(evaluate, "clear-scrollback");
+    await until(
+      "the scrollback cleared (menu)",
+      async () =>
+        (await evaluate(
+          `${terminal}.buffer.active.length - ${terminal}.rows`,
+        )) === 0,
+    );
+    step(
+      "Select all, Clear scrollback and Save scrollback are in the session menu",
+    );
 
     // `later 0 <text>` prints the text, before or after the next prompt.
     const ran = (marker) => async () =>
