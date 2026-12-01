@@ -206,11 +206,16 @@ fn files_under(root: &Path) -> Vec<(String, Vec<u8>)> {
         for entry in fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
             let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
-            if entry.file_type().unwrap().is_dir() {
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
                 out.push((format!("{name}/"), Vec::new()));
                 walk(&entry.path(), &format!("{name}/"), out);
-            } else {
+            } else if kind.is_file() {
                 out.push((name, fs::read(entry.path()).unwrap()));
+            } else {
+                // A socket or pipe (the credential agent's on Linux) cannot
+                // be read: listed by name only.
+                out.push((name, Vec::new()));
             }
         }
     }
