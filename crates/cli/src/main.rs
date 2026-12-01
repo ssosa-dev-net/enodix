@@ -18,6 +18,7 @@ use enodix_core::known_hosts::KnownHosts;
 use enodix_core::workspace::{folder_kind, FolderKind, Workspace};
 
 mod credentials;
+mod netbox;
 mod tunnel;
 
 use credentials::PRODUCT;
@@ -33,6 +34,9 @@ Usage:
   {NAME} secret <workspace folder> <name>
   {NAME} tunnel <workspace folder> [--folder <path> | --filter <name> | --host <id>...]
                 [--port <number>...]
+  {NAME} netbox preview|apply <workspace folder> --url <address> --token-secret <name>
+                [--nautobot] [--site <slug>...] [--role <slug>...] [--tag <slug>...]
+                [--status <name>...] [--folder <path>] [--ca-file <pem file>] [--update]
   {NAME} clear-keychain --yes
   {NAME} --approval-from-stdin <command> <arguments>
   {NAME} --help | --version
@@ -61,6 +65,23 @@ tunnel      opens a loopback tunnel to each host behind jump hosts (in the
             the same jump hosts; a listening host then has \"extra_ports\",
             from device port to the 127.0.0.1 port that reaches it. Nothing
             checks that the device listens on it.
+netbox      reads the devices of a NetBox (or, with --nautobot, a Nautobot) at
+            --url and writes them as host files into the workspace, one way:
+            the site (Nautobot: the location) is the folder; the name, primary
+            IP address, vendor, model, platform, role, rack, serial number,
+            tags and custom fields become the host's. The API token is the
+            workspace's named secret --token-secret, read as `secret` reads it.
+            preview writes nothing and prints, as JSON, what apply would do;
+            apply creates the new hosts and, with --update, takes the system's
+            values into the hosts that carry a device's id (netbox_id, or
+            nautobot_id: a host of the same name that someone wrote is never
+            replaced). Nothing is ever deleted: hosts whose device is gone or
+            no longer matches the filters are listed as no_longer_in_netbox.
+            --site, --role, --tag and --status (repeated: any of them) narrow
+            the devices; --folder is the workspace folder the site folders go
+            into. The address must be https (plain http only for this
+            computer) and its certificate is always checked: --ca-file adds a
+            PEM file of certificates to trust.
 clear-keychain
             removes every credential profile and named secret {PRODUCT}
             keeps in the system keychain, of every workspace, and says how
@@ -132,6 +153,7 @@ fn run(args: &[String]) -> Result<(), Failure> {
         Some("credentials") => credentials::host(&args[1..]),
         Some("secret") => credentials::secret(&args[1..]),
         Some("tunnel") => tunnel::run(&args[1..]),
+        Some("netbox") => netbox::run(&args[1..]),
         Some("clear-keychain") => credentials::clear_keychain(&args[1..]),
         Some(other) => Err(Failure::Usage(format!("unknown command {other:?}"))),
     }

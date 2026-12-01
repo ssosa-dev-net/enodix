@@ -457,3 +457,49 @@ cancel]`, rows `[data-preview-host][data-outcome]`, `[data-replace]`,
   settings file at its end; the collisions are not in the smoke). Not done:
   the Nornir and SSH config imports give no such settings (their own
   tickets); the shell commands are not covered by a shell test.
+- NetBox and Nautobot sync (#145, `src/import/netbox.rs`; the command is in
+  `cli.md`). Not built into the app: no shell command, no interface.
+  `NetBoxQuery { url, flavor: Flavor::NetBox|Nautobot, filters:
+  NetBoxFilters { sites, roles, tags, statuses }, ca_file, timeout }`,
+  `fetch(&SecretValue)` (async, the core's `reqwest`) gives the devices as JSON
+  `Value`s: `/api/dcim/devices/?limit=100` + filters (`site`/`tag` for
+  NetBox, `location`/`tags` and `depth=1` for Nautobot), `Authorization:
+  Token <t>` (`Bearer` for NetBox `nbt_` tokens), marked sensitive. https
+  only (plain http to loopback, for tests), no user:password in the
+  address, redirects NOT followed (reported), certificate always checked
+  (`tls_certs_merge` of `ca_file`; there is no skip). Paging follows only
+  the query of `next`, rebuilt on the address given (a proxy that writes
+  another host, and the token never leaving the host, both hold); the same
+  page twice, 200,000 devices (`MAX_DEVICES`) or 20,000 pages stop it. Errors
+  (`NetBoxError`) say what to do per status (401/403, 404, 400 with the
+  server's `detail`, 3xx, 5xx, not JSON, no `results`) and are cleaned of
+  the token. `NetBoxSync::from_devices(flavor, &devices, target)` maps each
+  device to a `sessions::Session` (so the planner of the session importers
+  is reused: preview, Exists/Create, folders, report, `write_planned`, the
+  `write_update` refusal of a host changed on disk). `Session` gained
+  `tags`, `custom` and `existing: Option<HostId>` (found by the marker:
+  written in place whatever its name and folder). Mapping: site/location
+  name (slash and backslash replaced by `-`) = folder; primary_ip, else
+  primary_ip4, else primary_ip6, `/prefix` cut = address (none: a Skip);
+  no name: a Skip; vendor = manufacturer, model, serial, platform = slug
+  else network_driver else name (`HostField::Platform`, which is
+  `settings.platform`), role = slug else name (`role` or NetBox 3's
+  `device_role`), rack, position (whole numbers without `.0`), description,
+  tags = slugs, custom fields as text (lists `, `-joined, objects by name,
+  null/empty left out, secret-named ones left out and put in
+  `report.skipped`), and the marker custom field `netbox_id` /
+  `nautobot_id`. `NetBoxSync::preview` gives `NetBoxPreview { hosts, skipped,
+  new_folders, no_longer_in_netbox: [MissingHost { id, name, device }] }`;
+  `run(ws, update)`: new hosts always; existing ones only with `update` and
+  only those found by the marker (a same-named hand-written host is never in
+  `replace`, so it is reported as skipped). Nothing is ever deleted. The
+  marker search covers the target folder and below; with a filter, hosts
+  outside it are listed as gone ("not in this result"). The "edited since
+  loaded" protection holds between the workspace read and the write of one
+  process (the CLI's `apply` plans and writes in one run): `apply` plans again
+  from what is on disk, it does not replay an earlier `preview`. Tests:
+  `tests/netbox_sync.rs` (a fake NetBox in the test process,
+  `support/http.rs` gained `TestHttpServer::handling` and `heads()`), and
+  `crates/cli/tests/netbox.rs`. Not verified: a real NetBox or Nautobot
+  (answers made up from their documented API), a private CA file against a
+  real TLS server, NetBox 3.x.

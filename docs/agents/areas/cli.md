@@ -150,3 +150,23 @@ secret <ws> <name>` prints `NamedSecret`, both pretty JSON, exit 1 with
   (#111): `build.rs` on a Windows target compiles them with `tauri-winres`
   (ProductName, FileDescription "enodix from the command line",
   CompanyName = `bundle.publisher`, the copyright line, version).
+
+- `netbox` (#145, `src/netbox.rs`; behaviour in the core, see
+  `import-export.md`): `enodix-cli netbox preview|apply <workspace> --url <a>
+  --token-secret <name> [--nautobot] [--site|--role|--tag|--status <v>...]
+  [--folder <path>] [--ca-file <pem>] [--update]` (`--update` only with
+  `apply`; every option also `--opt=<value>`; `--` ends options). The token
+  is the workspace's named secret, read through `open_store` as `secret`
+  does (app, else keychain or vault) and dropped after the request;
+  refused (exit 1) when `ENODIX_JOB_TARGETS` is set (it writes the
+  workspace). Stdout is one JSON document: preview `{ format: 1, flavor,
+  devices, preview: NetBoxPreview }`, apply `{ format: 1, flavor, devices,
+  report: ImportReport, no_longer_in_netbox }` (the core types keep their
+  camelCase keys). Summary and per-host problems on stderr; exit 1 for
+  everything fatal (no secret, API error, bad folder), 2 for the command
+  line; a host that fails to write is in `report.failed` and a warning, exit
+  0. Tests `crates/cli/tests/netbox.rs`: a fake NetBox on a thread, the app
+  = an `AgentServer` serving `netbox-token`; they check that preview writes
+  nothing, apply and `--update`, `no_longer_in_netbox`, no deletion, the
+  token in no output and in no file of the workspace or data folder, usage
+  errors and a script job.

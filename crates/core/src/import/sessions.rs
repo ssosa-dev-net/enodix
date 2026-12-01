@@ -23,7 +23,9 @@ use super::{
 };
 use crate::names;
 use crate::workspace::import::check_import_name;
-use crate::workspace::{bad_address, join, HostId, Settings, Workspace, HOST_EXTENSION};
+use crate::workspace::{
+    bad_address, join, CustomField, HostId, Settings, Workspace, HOST_EXTENSION,
+};
 
 /// One saved session of another tool.
 #[derive(Debug, Clone, Default)]
@@ -55,6 +57,14 @@ pub struct Session {
     pub left_out: Vec<String>,
     /// Why the session cannot be imported at all.
     pub unsupported: Option<String>,
+    /// Tags the host gets (a NetBox device's).
+    pub tags: Vec<String>,
+    /// Custom fields the host gets.
+    pub custom: Vec<CustomField>,
+    /// The host this session already is in the workspace (the NetBox sync
+    /// finds it by its device id): written in place, whatever its name and
+    /// folder are now.
+    pub existing: Option<HostId>,
 }
 
 /// An import that cannot run.
@@ -330,6 +340,39 @@ impl SessionImport {
             Ok(name) => name.to_string(),
             Err(reason) => return fail(reason),
         };
+        let mut imported = ImportedHost {
+            name: name.clone(),
+            address: address.to_string(),
+            folder: String::new(),
+            fields: session.fields.clone(),
+            settings: session.settings.clone(),
+            tags: session.tags.clone(),
+            custom: session.custom.clone(),
+        };
+        if let Some(id) = session
+            .existing
+            .as_ref()
+            .filter(|id| workspace.host(id).is_some())
+        {
+            // Found by what it is, not by where it is: written in place.
+            let folder = id
+                .as_str()
+                .rsplit_once('/')
+                .map_or("", |(folder, _)| folder);
+            imported.folder = folder.to_string();
+            let key = format!("{}/{}", names::folded(folder), names::folded(&name));
+            if let Some(first) = planned.get(&key) {
+                return fail(format!(
+                    "row {first} already imports {name} into this folder"
+                ));
+            }
+            planned.insert(key, row);
+            return result(
+                PreviewOutcome::Exists { id: id.clone() },
+                Some(imported),
+                session.username.clone(),
+            );
+        }
         let folder = match folders.resolve(workspace, &self.target, &session.folders) {
             Ok(folder) => folder,
             Err(reason) => return fail(format!("folder {}: {reason}", session.folders.join("/"))),
@@ -341,15 +384,8 @@ impl SessionImport {
             ));
         }
         planned.insert(key, row);
-        let host = ImportedHost {
-            name: name.clone(),
-            address: address.to_string(),
-            folder: folder.clone(),
-            fields: session.fields.clone(),
-            settings: session.settings.clone(),
-            tags: Vec::new(),
-            custom: Vec::new(),
-        };
+        imported.folder = folder.clone();
+        let host = imported;
         let clash = existing
             .entry(folder.clone())
             .or_insert_with(|| existing_hosts(workspace, &folder))
