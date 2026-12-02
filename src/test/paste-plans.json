@@ -12,7 +12,8 @@
       "markerRemoved": false,
       "shown": "show version",
       "unencodable": "",
-      "unencodableShown": ""
+      "unencodableShown": "",
+      "waitPromptSecs": 0
     },
     "text": "show version"
   },
@@ -29,7 +30,8 @@
       "markerRemoved": false,
       "shown": "show version",
       "unencodable": "",
-      "unencodableShown": ""
+      "unencodableShown": "",
+      "waitPromptSecs": 0
     },
     "text": "show version"
   },
@@ -47,7 +49,8 @@
       "markerRemoved": false,
       "shown": "show version\nshow clock\n",
       "unencodable": "",
-      "unencodableShown": ""
+      "unencodableShown": "",
+      "waitPromptSecs": 0
     },
     "text": "show version\nshow clock\n"
   },
@@ -65,7 +68,8 @@
       "markerRemoved": false,
       "shown": "conf t\nend\n",
       "unencodable": "",
-      "unencodableShown": ""
+      "unencodableShown": "",
+      "waitPromptSecs": 0
     },
     "text": "conf t\nend\n"
   },
@@ -82,7 +86,8 @@
       "markerRemoved": false,
       "shown": "show run\n",
       "unencodable": "",
-      "unencodableShown": ""
+      "unencodableShown": "",
+      "waitPromptSecs": 0
     },
     "text": "show run\n"
   },
@@ -99,7 +104,8 @@
       "markerRemoved": false,
       "shown": "reload\n",
       "unencodable": "",
-      "unencodableShown": ""
+      "unencodableShown": "",
+      "waitPromptSecs": 0
     },
     "text": "reload\n"
   },
@@ -116,7 +122,8 @@
       "markerRemoved": false,
       "shown": "reload\n",
       "unencodable": "",
-      "unencodableShown": ""
+      "unencodableShown": "",
+      "waitPromptSecs": 0
     },
     "text": "reload\n"
   },
@@ -133,7 +140,8 @@
       "markerRemoved": false,
       "shown": "reload^M\n",
       "unencodable": "",
-      "unencodableShown": ""
+      "unencodableShown": "",
+      "waitPromptSecs": 0
     },
     "text": "reload\r"
   },
@@ -150,7 +158,8 @@
       "markerRemoved": false,
       "shown": "show version^[[2K^H^H^H",
       "unencodable": "",
-      "unencodableShown": ""
+      "unencodableShown": "",
+      "waitPromptSecs": 0
     },
     "text": "show version\u001b[2K\b\b\b"
   },
@@ -168,7 +177,8 @@
       "markerRemoved": false,
       "shown": "show ver^M\nreload",
       "unencodable": "",
-      "unencodableShown": ""
+      "unencodableShown": "",
+      "waitPromptSecs": 0
     },
     "text": "show ver\rreload"
   },
@@ -185,7 +195,8 @@
       "markerRemoved": false,
       "shown": "show ver\\u{202e}sion",
       "unencodable": "",
-      "unencodableShown": ""
+      "unencodableShown": "",
+      "waitPromptSecs": 0
     },
     "text": "show ver‮sion"
   },
@@ -203,7 +214,8 @@
       "markerRemoved": true,
       "shown": "ok\nreload\n",
       "unencodable": "",
-      "unencodableShown": ""
+      "unencodableShown": "",
+      "waitPromptSecs": 0
     },
     "text": "ok\u001b[201~\nreload\n"
   },
@@ -220,7 +232,8 @@
       "markerRemoved": false,
       "shown": "show run\n",
       "unencodable": "",
-      "unencodableShown": ""
+      "unencodableShown": "",
+      "waitPromptSecs": 0
     },
     "text": "show run\n"
   },
@@ -237,7 +250,8 @@
       "markerRemoved": false,
       "shown": "x\\u{200b}\\u{202e}\\u{9d}y\n",
       "unencodable": "​‮",
-      "unencodableShown": "U+200B U+202E U+009D"
+      "unencodableShown": "U+200B U+202E U+009D",
+      "waitPromptSecs": 0
     },
     "text": "x​‮y\n"
   },
@@ -254,7 +268,8 @@
       "markerRemoved": false,
       "shown": "description café € 日\n",
       "unencodable": "€日",
-      "unencodableShown": "€ (U+20AC) 日 (U+65E5)"
+      "unencodableShown": "€ (U+20AC) 日 (U+65E5)",
+      "waitPromptSecs": 0
     },
     "text": "description café € 日\n"
   }

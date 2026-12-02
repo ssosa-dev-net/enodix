@@ -34,11 +34,13 @@ const ID = 7;
 const SAFE: PasteSafety = {
   environment: null,
   lineDelayMs: 0,
+  waitPromptSecs: 0,
   encoding: "utf-8",
 };
 const PRODUCTION: PasteSafety = {
   environment: "production",
   lineDelayMs: 0,
+  waitPromptSecs: 0,
   encoding: "utf-8",
 };
 
@@ -74,6 +76,7 @@ beforeEach(() => {
     return {
       ...found.plan,
       lineDelayMs: safety.lineDelayMs,
+      waitPromptSecs: safety.waitPromptSecs,
       token: `token-${planned}`,
     };
   });
@@ -1050,6 +1053,7 @@ describe("terminal input faults", () => {
   const LATIN1: PasteSafety = {
     environment: null,
     lineDelayMs: 0,
+    waitPromptSecs: 0,
     encoding: "iso-8859-1",
   };
 
@@ -2165,5 +2169,190 @@ describe("the scrollback actions", () => {
     await vi.waitFor(() =>
       expect(document.body.textContent).toContain("Scrollback not saved"),
     );
+  });
+});
+
+// A paste in flight (#115): a bar with its progress and a Stop, typing
+// stops it, and a host can make it wait for the device's prompt.
+describe("a paste in flight", () => {
+  const THREE = ["conf t\n", "hostname r1\n", "end\n"];
+  const bar = () => document.querySelector<HTMLElement>("[data-paste-run]");
+  const ended = () => document.querySelector<HTMLElement>("[data-paste-ended]");
+
+  /** What the terminal shows, line by line. */
+  function screenText() {
+    const xterm = (
+      document.querySelector(".terminal") as unknown as {
+        xterm: {
+          buffer: {
+            active: {
+              length: number;
+              getLine(i: number): { translateToString(t: boolean): string };
+            };
+          };
+        };
+      }
+    ).xterm;
+    const lines: string[] = [];
+    for (let i = 0; i < xterm.buffer.active.length; i++)
+      lines.push(xterm.buffer.active.getLine(i)!.translateToString(true));
+    return lines.join(String.fromCharCode(10));
+  }
+
+  /** The core's plan of THREE with the given wait for the prompt. */
+  function planWith(waitPromptSecs: number) {
+    shell.answer("paste_plan", () => ({
+      lines: THREE,
+      confirm: false,
+      lineDelayMs: 0,
+      waitPromptSecs,
+      shown: THREE.join(""),
+      controls: false,
+      markerRemoved: false,
+      unencodable: "",
+      unencodableShown: "",
+      token: "token-wait",
+    }));
+  }
+
+  /** The core waiting for the prompt after each line: each wait stays
+   * open until the test answers it; ending the paste cancels it. */
+  function waiting() {
+    const open: ((answer: unknown) => void)[] = [];
+    shell.answer("paste_wait_begin", () => true);
+    shell.answer(
+      "paste_wait_line",
+      () =>
+        new Promise((resolve) => {
+          open.push(resolve);
+        }),
+    );
+    shell.answer("paste_wait_end", () => {
+      open.splice(0).forEach((resolve) => resolve({ kind: "cancelled" }));
+    });
+    return {
+      answer: async (answer: unknown) => {
+        open.shift()!(answer);
+        await settle();
+      },
+    };
+  }
+
+  async function pasteThree(secs: number) {
+    planWith(secs);
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(THREE.join(""));
+    await settle();
+    return tab;
+  }
+
+  test("names the paste, counts the lines sent and waits for the prompt before the next", async () => {
+    const core = waiting();
+    await pasteThree(5);
+    // Line 1 went out; the core is asked to wait for the prompt after it.
+    expect(pasted().map((each) => each.text)).toEqual(["conf t\r"]);
+    expect(shell.called("paste_wait_begin")[0].args).toEqual({ id: ID });
+    expect(shell.called("paste_wait_line")[0].args).toEqual({
+      id: ID,
+      line: 1,
+    });
+    expect(bar()!.dataset.pasteSent).toBe("1");
+    expect(bar()!.dataset.pasteTotal).toBe("3");
+    expect(bar()!.dataset.pasteWaiting).toBe("true");
+    expect(bar()!.textContent).toContain("conf t");
+    expect(bar()!.textContent).toContain("1 of 3 lines sent");
+    expect(bar()!.textContent).toContain("waiting for the prompt");
+
+    await core.answer({ kind: "ready" });
+    expect(pasted()).toHaveLength(2);
+    expect(bar()!.dataset.pasteSent).toBe("2");
+    await core.answer({ kind: "ready" });
+    // Done: the bar is gone and the core's watch is dropped.
+    expect(pasted()).toHaveLength(3);
+    expect(bar()).toBeNull();
+    expect(shell.called("paste_wait_end")).toHaveLength(1);
+  });
+
+  test("Stop ends the paste and the rest is not sent", async () => {
+    waiting();
+    await pasteThree(5);
+    expect(bar()).not.toBeNull();
+    bar()!.querySelector<HTMLButtonElement>("[data-paste-stop]")!.click();
+    await settle();
+    expect(pasted()).toHaveLength(1);
+    expect(bar()).toBeNull();
+    expect(shell.called("paste_wait_end").length).toBeGreaterThan(0);
+    expect(screenText()).toContain("Paste stopped: 1 of 3 lines were sent.");
+  });
+
+  test("a key typed stops it and is not sent", async () => {
+    waiting();
+    const tab = await pasteThree(5);
+    tab.press({ key: "x", code: "KeyX", keyCode: 88 });
+    await settle();
+    expect(pasted()).toHaveLength(1);
+    expect(bar()).toBeNull();
+    expect(sent().filter((each) => each.origin === "typed")).toEqual([]);
+    // Typing goes on as before once it is over.
+    tab.press({ key: "y", code: "KeyY", keyCode: 89 });
+    await settle();
+    expect(sent().filter((each) => each.origin === "typed")).toHaveLength(1);
+  });
+
+  test("the delay alone stops at a key too", async () => {
+    planWith(0);
+    shell.answer("paste_plan", () => ({
+      lines: THREE,
+      confirm: false,
+      lineDelayMs: 5000,
+      waitPromptSecs: 0,
+      shown: THREE.join(""),
+      controls: false,
+      markerRemoved: false,
+      unencodable: "",
+      unencodableShown: "",
+      token: "token-delay",
+    }));
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal.sendText(THREE.join(""));
+    await settle();
+    expect(pasted()).toHaveLength(1);
+    expect(bar()!.dataset.pasteWaiting).toBe("false");
+    tab.press({ key: "x", code: "KeyX", keyCode: 88 });
+    await settle();
+    expect(pasted()).toHaveLength(1);
+    expect(bar()).toBeNull();
+    // It never asked the core to wait for a prompt.
+    expect(shell.called("paste_wait_begin")).toEqual([]);
+  });
+
+  test("a prompt that does not come stops the paste and says at which line", async () => {
+    const core = waiting();
+    await pasteThree(5);
+    await core.answer({ kind: "ready" });
+    await core.answer({
+      kind: "timedOut",
+      line: 2,
+      seconds: 5,
+      message:
+        "The device did not show its prompt within 5 s after line 2: the paste stopped there.",
+    });
+    expect(pasted()).toHaveLength(2);
+    expect(bar()).toBeNull();
+    expect(ended()!.dataset.pasteEnded).toBe("timedOut");
+    expect(ended()!.textContent).toContain("after line 2");
+    expect(screenText()).toContain("after line 2");
+    ended()!.querySelector<HTMLButtonElement>("[data-paste-dismiss]")!.click();
+    await settle();
+    expect(ended()).toBeNull();
+  });
+
+  test("a host that does not wait for the prompt sends the lines at once", async () => {
+    await pasteThree(0);
+    expect(pasted()).toHaveLength(3);
+    expect(shell.called("paste_wait_begin")).toEqual([]);
+    expect(bar()).toBeNull();
   });
 });

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
 use super::{detail_text, normalize, optional_text, EditError};
-use crate::paste::MAX_PASTE_LINE_DELAY_MS;
+use crate::paste::{MAX_PASTE_LINE_DELAY_MS, MAX_PASTE_WAIT_PROMPT_SECS};
 use crate::session::{PortForward, PortNameRule};
 
 /// File keys of the settings.
@@ -42,6 +42,7 @@ pub(super) const BACKUP_KEEP_VERSIONS: &str = "backup_keep_versions";
 pub(super) const BACKUP_KEEP_DAYS: &str = "backup_keep_days";
 pub(super) const ENVIRONMENT: &str = "environment";
 pub(super) const PASTE_LINE_DELAY: &str = "paste_line_delay";
+pub(super) const PASTE_WAIT_PROMPT: &str = "paste_wait_prompt";
 pub(super) const TERMINAL_TYPE: &str = "terminal_type";
 pub(super) const ENCODING: &str = "encoding";
 pub(super) const BACKSPACE: &str = "backspace";
@@ -192,6 +193,10 @@ pub struct Settings {
     /// Milliseconds to wait between pasted lines (0 to
     /// [`MAX_PASTE_LINE_DELAY_MS`]), for slow devices.
     pub paste_line_delay: Option<u32>,
+    /// Seconds a paste waits for the device's prompt after each line, at
+    /// most, before it stops (1 to [`MAX_PASTE_WAIT_PROMPT_SECS`]); 0 (or
+    /// nothing) does not wait for it, only for the line delay (#115).
+    pub paste_wait_prompt: Option<u32>,
     /// The terminal type sessions to the host announce (`TERM`).
     pub terminal_type: Option<TerminalType>,
     /// The character encoding of what the device sends and takes.
@@ -522,6 +527,8 @@ pub struct EffectiveSettings {
     pub environment: Option<Effective<Environment>>,
     /// In milliseconds; 0 (no delay) by default.
     pub paste_line_delay: Effective<u32>,
+    /// In seconds; 0 (do not wait for the prompt) by default.
+    pub paste_wait_prompt: Effective<u32>,
     /// `xterm-256color` by default.
     pub terminal_type: Effective<TerminalType>,
     /// UTF-8 by default.
@@ -658,6 +665,7 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         backup_keep_days: or_default(nearest(levels, |s| s.backup_keep_days), 0),
         environment: nearest(levels, |s| s.environment),
         paste_line_delay: or_default(nearest(levels, |s| s.paste_line_delay), 0),
+        paste_wait_prompt: or_default(nearest(levels, |s| s.paste_wait_prompt), 0),
         terminal_type: or_default(
             nearest(levels, |s| s.terminal_type),
             TerminalType::default(),
@@ -724,6 +732,7 @@ pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, Str
             Environment::expected,
         )?,
         paste_line_delay: read_paste_line_delay(document)?,
+        paste_wait_prompt: read_paste_wait_prompt(document)?,
         terminal_type: read_choice(
             document,
             TERMINAL_TYPE,
@@ -867,6 +876,25 @@ fn read_paste_line_delay(document: &Mapping) -> Result<Option<u32>, String> {
 
 fn paste_line_delay_error(what: &str) -> String {
     format!("{what} must be a number of milliseconds from 0 to {MAX_PASTE_LINE_DELAY_MS}")
+}
+
+fn read_paste_wait_prompt(document: &Mapping) -> Result<Option<u32>, String> {
+    let error = || paste_wait_prompt_error(&format!("`{PASTE_WAIT_PROMPT}`"));
+    match document.get(PASTE_WAIT_PROMPT) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .filter(|secs| *secs <= u64::from(MAX_PASTE_WAIT_PROMPT_SECS))
+            .map(|secs| Some(secs as u32))
+            .ok_or_else(error),
+        Some(_) => Err(error()),
+    }
+}
+
+fn paste_wait_prompt_error(what: &str) -> String {
+    format!(
+        "{what} must be a number of seconds from 0 (do not wait) to {MAX_PASTE_WAIT_PROMPT_SECS}"
+    )
 }
 
 fn serial_from_mapping(serial: &Mapping) -> Result<SerialSettings, String> {
@@ -1064,6 +1092,14 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
     {
         return Err(EditError::Invalid(paste_line_delay_error(
             "the paste line delay",
+        )));
+    }
+    if edit
+        .paste_wait_prompt
+        .is_some_and(|secs| secs > MAX_PASTE_WAIT_PROMPT_SECS)
+    {
+        return Err(EditError::Invalid(paste_wait_prompt_error(
+            "the paste wait for the prompt",
         )));
     }
     for (value, max, unit, what) in [
@@ -1301,6 +1337,11 @@ pub(super) fn apply_settings(
         PASTE_LINE_DELAY,
         current.paste_line_delay.map(Value::from),
         edit.paste_line_delay.map(Value::from),
+    );
+    update(
+        PASTE_WAIT_PROMPT,
+        current.paste_wait_prompt.map(Value::from),
+        edit.paste_wait_prompt.map(Value::from),
     );
 
     if edit.serial != current.serial {

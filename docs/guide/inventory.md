@@ -120,6 +120,7 @@ These keys can be written in a host file or in a `_folder.yaml`, and the nearest
 | `backup_keep_versions` | How many versions of the configuration the config history keeps, 0 to 100000; 0 keeps all | `0` |
 | `backup_keep_days` | Config history versions saved longer ago than this many days are deleted, 0 to 36500; 0 keeps all (the newest version always stays) | `0` |
 | `paste_line_delay` | Milliseconds to wait between pasted lines, 0 to 10000, for devices that drop fast input | 0 |
+| `paste_wait_prompt` | Seconds a paste waits, at most, for the device's prompt after each line before it stops, 0 to 3600; `paste_line_delay` is the least wait. 0 does not wait for the prompt | 0 |
 | `terminal_type` | The terminal type the session announces to the device: `xterm-256color`, `xterm`, `vt100`, `ansi` or `linux` | `xterm-256color` |
 | `backspace` | What the Backspace key sends: `delete` (DEL, `0x7F`) or `control-h` (`^H`, `0x08`), for devices that show `^?` on the line. Only the plain key (also with Shift) changes: Ctrl+Backspace still sends `^H` and Alt+Backspace `ESC DEL`. A session keeps what the host said when it connected | `delete` |
 | `delete_key` | What the Delete key sends: `vt220` (the sequence `ESC [ 3 ~`), `delete` (DEL) or `control-h` | `vt220` |
@@ -181,7 +182,7 @@ Keys that enodix does not know are kept as they are when the app saves a host, s
 
 ## Folders and inheritance
 
-A folder can hold a `_folder.yaml` file. It can set a `description`, `tags`, and any of the connection settings above (`platform`, `protocol`, `port`, `credential_profile`, `jump_host`, `legacy_crypto`, `agent_forwarding`, `connect_timeout`, `keepalive`, `keepalive_max`, `anti_idle`, `anti_idle_send`, `logging`, `verify_uploads`, `auto_reconnect`, `log_timestamps`, `backup_on_login`, `backup_keep_versions`, `backup_keep_days`, `environment`, `paste_line_delay`, `terminal_type`, `backspace`, `delete_key`, `encoding`, `serial`, `web_links` and `forwards`). Everything below the folder inherits them.
+A folder can hold a `_folder.yaml` file. It can set a `description`, `tags`, and any of the connection settings above (`platform`, `protocol`, `port`, `credential_profile`, `jump_host`, `legacy_crypto`, `agent_forwarding`, `connect_timeout`, `keepalive`, `keepalive_max`, `anti_idle`, `anti_idle_send`, `logging`, `verify_uploads`, `auto_reconnect`, `log_timestamps`, `backup_on_login`, `backup_keep_versions`, `backup_keep_days`, `environment`, `paste_line_delay`, `paste_wait_prompt`, `terminal_type`, `backspace`, `delete_key`, `encoding`, `serial`, `web_links` and `forwards`). Everything below the folder inherits them.
 
 ```yaml
 # Europe/_folder.yaml

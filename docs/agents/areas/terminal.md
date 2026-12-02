@@ -446,6 +446,45 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   snippets from the main window go to the terminal used last, whichever
   window it is in, and a session window fills and asks for them itself
   (`window.md`).
+- A paste in flight (#115, `crates/core/src/paste/wait.rs`, `src-tauri/src/paste_wait.rs`,
+  `pasteEach` in `TerminalSession`). Setting `paste_wait_prompt` (seconds,
+  0 off, max `MAX_PASTE_WAIT_PROMPT_SECS` 3,600, inherited; keys in
+  `HOST_KEY_ORDER`/`FOLDER_KEY_ORDER`, `ExportedSettings`, the Settings
+  panel) -> `PasteSafety.wait_prompt_secs` (`#[serde(default)]`; part of what
+  the gate compares) -> `PastePlan.wait_prompt_secs` (camelCase
+  `waitPromptSecs`; the interface fixture is regenerated with
+  `UPDATE_PASTE_PLANS=1`). Behaviour is the core's: `PasteWaits` (one per
+  session, cheap to clone) `begin(manager, session, prompt)` takes an
+  `OutputWatch` before the first line, `after_line(session, line, least,
+  timeout) -> LineWait::{Ready, TimedOut{line, seconds, message}, Cancelled,
+  SessionEnded}` waits for the prompt as the steps engine does (it shares
+  `steps::prompt_end` and `Screen`: the platform's prompt else
+  `DEFAULT_PROMPT`, at the end of the current line, output since the last
+  line, quiet `PROMPT_SETTLE`), never before `least` (the line delay) and
+  never past `timeout` (at least `least`); `end(session)` drops the watch and
+  ends a wait (`Cancelled`). `OutputWatch::take_now` drains what is already
+  there. Shell: `paste_wait_begin {id}` (false when the host's setting is 0;
+  prompt from `host_platform(..).prompt`), `paste_wait_line {id, line}`
+  (least and timeout from the session's own record, not the window),
+  `paste_wait_end {id}`; `PasteWaits` is managed. Interface: a paste of
+  more than one line sets `pasteRun` and shows the bar
+  `[data-paste-run][data-paste-sent][data-paste-total][data-paste-waiting]`
+  (named by the first line of the core's `shown`, with `[data-paste-stop]`
+  and the hint "Typing stops it"); stopping (the button, or a `typed` key in
+  the input callback, which is not sent) is read between lines and cuts the
+  delay or the core's wait short, and a dim terminal line says "Paste
+  stopped: n of m lines were sent."; a timeout shows
+  `[data-paste-ended=timedOut]` with the core's message and
+  `[data-paste-dismiss]`. Still every paste through `pasteText` with the
+  token and gates; the wait only paces `pasteEach`. A single line shows no
+  bar. Known limits: a group paste (`pasteLines`) keeps only the delay (each
+  member's prompt is its own); lines already sent to the core when Stop is
+  pressed are not recalled; `mouse` input does not stop a paste. Tests:
+  `tests/paste_wait.rs` (waits for the prompt against the device-mode SSH
+  server, least wait, timeout naming the line, platform prompt, end and
+  session close end a wait), `paste_safety.rs` (setting inherits, written,
+  checked), `src-tauri` `tests/paste.rs` (the commands), `TerminalSession.test.ts`
+  "a paste in flight". Smoke: in `pasteSafety` (bar and Stop).
 - Snippet steps (#23, `src/steps.rs`, `src/session/output_watch.rs`,
   `src-tauri/src/steps.rs`, `src/lib/steps.ts`, `StepsConfirm.svelte`).
   Decided for the ticket: snippets gain steps (no interpreter, no Python

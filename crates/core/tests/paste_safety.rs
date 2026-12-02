@@ -5,7 +5,9 @@
 
 use std::fs;
 
-use enodix_core::paste::{plan_paste, PasteRules, PasteSafety, MAX_PASTE_LINE_DELAY_MS};
+use enodix_core::paste::{
+    plan_paste, PasteRules, PasteSafety, MAX_PASTE_LINE_DELAY_MS, MAX_PASTE_WAIT_PROMPT_SECS,
+};
 use enodix_core::preferences::Preferences;
 use enodix_core::workspace::{
     EditError, Effective, Environment, HostId, Origin, Settings, Workspace,
@@ -16,6 +18,7 @@ fn safety(environment: Option<Environment>) -> PasteSafety {
     PasteSafety {
         environment,
         line_delay_ms: 0,
+        wait_prompt_secs: 0,
         ..PasteSafety::default()
     }
 }
@@ -160,6 +163,7 @@ fn the_confirmation_can_be_turned_off_except_for_production() {
     assert!(PasteSafety {
         environment: Some(Environment::Production),
         line_delay_ms: 0,
+        wait_prompt_secs: 0,
         ..PasteSafety::default()
     }
     .always_confirms());
@@ -171,6 +175,7 @@ fn the_plan_carries_the_line_delay_within_its_limit() {
     let slow = PasteSafety {
         environment: None,
         line_delay_ms: 250,
+        wait_prompt_secs: 0,
         ..PasteSafety::default()
     };
     assert_eq!(
@@ -180,6 +185,7 @@ fn the_plan_carries_the_line_delay_within_its_limit() {
     let too_slow = PasteSafety {
         environment: None,
         line_delay_ms: 1_000_000,
+        wait_prompt_secs: 0,
         ..PasteSafety::default()
     };
     assert_eq!(
@@ -299,6 +305,7 @@ fn each_host_has_the_environment_and_delay_its_sessions_use() {
     let production = |line_delay_ms| PasteSafety {
         environment: Some(Environment::Production),
         line_delay_ms,
+        wait_prompt_secs: 0,
         ..PasteSafety::default()
     };
     assert_eq!(of("Prod/Old/sw1.yaml"), Some(production(200)));
@@ -310,6 +317,7 @@ fn each_host_has_the_environment_and_delay_its_sessions_use() {
         Some(PasteSafety {
             environment: Some(Environment::Lab),
             line_delay_ms: 200,
+            wait_prompt_secs: 0,
             ..PasteSafety::default()
         })
     );
@@ -631,4 +639,97 @@ fn the_refused_characters_are_named_by_code_never_drawn() {
     // Nothing to name, nothing said.
     let plan = plan_paste("show run\n", &safety, PasteRules::OFF);
     assert_eq!(plan.unencodable_shown, "");
+}
+
+#[test]
+fn the_wait_for_the_prompt_inherits_is_written_and_checked() {
+    let temp = TempDir::new().unwrap();
+    let write = |path: &str, text: &str| {
+        let full = temp.path().join(path);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, text).unwrap();
+    };
+    write("Core/_folder.yaml", "paste_wait_prompt: 20\n");
+    write("Core/sw1.yaml", "address: 10.0.0.1\n");
+    write("Core/sw2.yaml", "address: 10.0.0.2\npaste_wait_prompt: 0\n");
+    write("lab.yaml", "address: 10.0.0.3\n");
+    let mut workspace = Workspace::open(temp.path()).unwrap();
+    assert!(
+        workspace.problems().is_empty(),
+        "{:?}",
+        workspace.problems()
+    );
+    let wait = |workspace: &Workspace, id: &str| {
+        workspace
+            .resolve_host(&HostId::new(id))
+            .unwrap()
+            .settings
+            .paste_wait_prompt
+    };
+    assert_eq!(
+        wait(&workspace, "Core/sw1.yaml"),
+        Effective {
+            value: 20,
+            origin: Origin::Folder {
+                path: "Core".into()
+            }
+        }
+    );
+    assert_eq!(wait(&workspace, "Core/sw2.yaml").value, 0);
+    assert_eq!(wait(&workspace, "lab.yaml").value, 0);
+    // It reaches the paste's plan.
+    let safety = workspace.host_paste_safety();
+    assert_eq!(safety[&HostId::new("Core/sw1.yaml")].wait_prompt_secs, 20);
+    let text = "a\nb\n";
+    let plan = plan_paste(
+        text,
+        &safety[&HostId::new("Core/sw1.yaml")],
+        PasteRules::OFF,
+    );
+    assert_eq!(plan.wait_prompt_secs, 20);
+    assert_eq!(
+        plan_paste(text, &safety[&HostId::new("lab.yaml")], PasteRules::OFF).wait_prompt_secs,
+        0
+    );
+
+    // Written after the line delay, and refused past the limit.
+    let settings = Settings {
+        paste_line_delay: Some(50),
+        paste_wait_prompt: Some(30),
+        ..Settings::default()
+    };
+    workspace.write_folder_settings("", &settings).unwrap();
+    assert_eq!(
+        fs::read_to_string(workspace.root().join("_folder.yaml")).unwrap(),
+        "paste_line_delay: 50\npaste_wait_prompt: 30\n"
+    );
+    let too_long = Settings {
+        paste_wait_prompt: Some(MAX_PASTE_WAIT_PROMPT_SECS + 1),
+        ..Settings::default()
+    };
+    let error = workspace.write_folder_settings("", &too_long).unwrap_err();
+    assert!(matches!(error, EditError::Invalid(_)), "{error}");
+    assert!(error.to_string().contains("wait for the prompt"), "{error}");
+}
+
+#[test]
+fn a_malformed_wait_for_the_prompt_is_reported_for_that_file() {
+    let temp = TempDir::new().unwrap();
+    fs::write(
+        temp.path().join("a.yaml"),
+        "address: 1.1.1.1\npaste_wait_prompt: soon\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("b.yaml"),
+        "address: 1.1.1.2\npaste_wait_prompt: 99999\n",
+    )
+    .unwrap();
+    let workspace = Workspace::open(temp.path()).unwrap();
+    let problems: Vec<String> = workspace.problems().iter().map(|p| p.to_string()).collect();
+    let message = "`paste_wait_prompt` must be a number of seconds from 0 (do not wait) to 3600";
+    assert_eq!(
+        problems,
+        [format!("a.yaml: {message}"), format!("b.yaml: {message}")]
+    );
 }

@@ -59,6 +59,7 @@ fn planned() -> Value {
                 let safety = PasteSafety {
                     environment,
                     line_delay_ms: 0,
+                    wait_prompt_secs: 0,
                     encoding,
                 };
                 json!({

@@ -431,3 +431,61 @@ fn a_pasted_line_waits_for_room_and_closing_the_session_stops_the_paste() {
     assert_eq!(session.closed()["state"], "closed");
     assert!(closing.elapsed() < Duration::from_secs(5));
 }
+
+// --- Waiting for the prompt between lines (#115) ---
+
+/// A host that makes pastes wait for the prompt: the plan says so, a line
+/// sent is waited on until the prompt is back, a host that does not wait
+/// says so at the start, and ending the paste ends a wait.
+#[test]
+fn a_paste_waits_for_the_prompt_as_the_hosts_setting_says() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "paste_wait_prompt: 20\n");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+    let planned = plan(&app, session.id, "one\ntwo\n", Value::Null);
+    assert_eq!(planned["waitPromptSecs"], 20);
+    assert_eq!(
+        app.call("paste_approve", json!({ "token": planned["token"] })),
+        true
+    );
+    assert_eq!(
+        app.call("paste_wait_begin", json!({ "id": session.id })),
+        true
+    );
+    session.send_with(b"one\r", "pasted", planned["token"].clone());
+    let waiting = app.invoke_later("paste_wait_line", json!({ "id": session.id, "line": 1 }));
+    // The shell's output is taken here, as the window does.
+    session.output_showing("one");
+    session.output_showing(&String::from_utf8_lossy(PROMPT));
+    match waiting.recv_timeout(Duration::from_secs(20)).unwrap() {
+        tauri::ipc::InvokeResponse::Ok(body) => {
+            assert_eq!(body.deserialize::<Value>().unwrap()["kind"], "ready")
+        }
+        tauri::ipc::InvokeResponse::Err(error) => panic!("{:?}", error.0),
+    }
+    app.call("paste_wait_end", json!({ "id": session.id }));
+    // With no paste begun, there is nothing to wait for.
+    assert_eq!(
+        app.call("paste_wait_line", json!({ "id": session.id, "line": 2 }))["kind"],
+        "cancelled"
+    );
+    session.close();
+}
+
+#[test]
+fn a_host_that_does_not_wait_for_the_prompt_begins_nothing() {
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "");
+    let app = TestApp::start();
+    let session = connect(&app, &root);
+    assert_eq!(
+        plan(&app, session.id, "one\ntwo\n", Value::Null)["waitPromptSecs"],
+        0
+    );
+    assert_eq!(
+        app.call("paste_wait_begin", json!({ "id": session.id })),
+        false
+    );
+    session.close();
+}
