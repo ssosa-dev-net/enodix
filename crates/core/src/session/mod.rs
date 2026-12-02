@@ -1671,7 +1671,7 @@ impl SessionManager {
             if let Some(manager) = manager.upgrade() {
                 manager.mark_closed(id);
             }
-            link.state(SessionState::Closed(reason));
+            link.close(reason).await;
         });
 
         SessionEvents::new(event_rx, flow, self.inner.output)
@@ -2422,15 +2422,24 @@ impl Link {
         let _ = self.events.send(SessionEvent::Algorithms(algorithms));
     }
 
+    /// Reports the session closed for `reason`. Watches end, and the log
+    /// is complete, before anybody learns the session closed; a log that
+    /// takes too long to finish is given up (reported) rather than waited
+    /// for (#155).
+    async fn close(&mut self, reason: CloseReason) {
+        self.log = None;
+        if let Some(logger) = self.logger.take() {
+            logger.finish().await;
+        }
+        self.state(SessionState::Closed(reason));
+    }
+
     fn state(&mut self, state: SessionState) {
         if let SessionState::Closed(_) = state {
-            // Watches end, and the log is complete, before anybody learns
-            // the session closed.
             self.watchers.close();
             self.log = None;
-            if let Some(logger) = self.logger.take() {
-                logger.finish();
-            }
+            // Finished by `close`; any other is left to write unwaited for.
+            self.logger = None;
         }
         let connected = state == SessionState::Connected;
         self.connected.store(connected, Ordering::Release);

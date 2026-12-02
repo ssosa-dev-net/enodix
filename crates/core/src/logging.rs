@@ -13,12 +13,16 @@
 //! within a line are applied ([`PlainText`]). Logs can hold secrets the
 //! device shows on screen.
 
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::Duration;
+
+use tokio::sync::oneshot;
 
 use crate::workspace::{forbidden_in_file_names, is_device_name, HostId, Workspace};
 
@@ -136,9 +140,24 @@ impl std::fmt::Debug for Sink {
     }
 }
 
-/// How much output may wait to be written before the log gives up (a disk
-/// or share that cannot keep up must not hold the session back, #155).
-const QUEUE_LIMIT: usize = 64 << 20;
+/// How much of one session's output may wait to be written before its log
+/// gives up (a disk or share that cannot keep up must not hold the session
+/// back, #155).
+const QUEUE_LIMIT: usize = 16 << 20;
+
+/// How much output all session logs together may hold waiting to be
+/// written: many sessions logging to one stalled share must not fill the
+/// memory. A log that would go beyond it gives up as when its own queue
+/// is full.
+const TOTAL_LIMIT: usize = 256 << 20;
+
+/// The output waiting to be written in all session logs, in bytes.
+static TOTAL_QUEUED: AtomicUsize = AtomicUsize::new(0);
+
+/// How long a closing session waits for its log to be written. A disk or
+/// share whose writes never return must not keep the session from
+/// closing: the log is then given up and left to its thread.
+const FINISH_LIMIT: Duration = Duration::from_secs(3);
 
 impl SessionLog {
     fn new(folder: PathBuf) -> Self {
@@ -164,7 +183,8 @@ impl SessionLog {
     }
 
     /// The same log, giving up ("Not logging") once more than `bytes` of
-    /// output wait to be written. The default is 64 MiB.
+    /// output wait to be written. The default is 16 MiB (and all logs
+    /// together hold at most 256 MiB).
     #[must_use]
     pub fn with_queue_limit(mut self, bytes: usize) -> Self {
         self.queue_limit = bytes;
@@ -246,26 +266,94 @@ impl LogReporter {
     }
 }
 
-/// What the logger's thread is told: output, and the time it was read
+/// What the logger's thread is given: output, and the time it was read
 /// (when lines are stamped).
 struct Message {
     bytes: Vec<u8>,
     at: Option<chrono::DateTime<chrono::Local>>,
 }
 
+/// The output waiting for the logger's thread, shared with the session.
+struct Queue {
+    messages: VecDeque<Message>,
+    /// Their bytes, counted in [`TOTAL_QUEUED`] too.
+    bytes: usize,
+    /// No more output comes: what is queued is written, then the file is
+    /// closed.
+    closed: bool,
+    /// The log was given up: what was queued is dropped (its memory freed
+    /// at once) and nothing more is written; the thread closes the file
+    /// once the write it is in returns, if ever.
+    abandoned: bool,
+}
+
+struct Shared {
+    queue: Mutex<Queue>,
+    ready: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn close(&self) {
+        self.lock().closed = true;
+        self.ready.notify_all();
+    }
+
+    fn abandon(&self) {
+        let dropped = {
+            let mut queue = self.lock();
+            queue.abandoned = true;
+            TOTAL_QUEUED.fetch_sub(queue.bytes, Ordering::AcqRel);
+            queue.bytes = 0;
+            std::mem::take(&mut queue.messages)
+        };
+        drop(dropped);
+        self.ready.notify_all();
+    }
+
+    /// The next output to write, waiting for it; `None` once closed and
+    /// written, or given up.
+    fn next(&self) -> Option<Message> {
+        let mut queue = self.lock();
+        loop {
+            if queue.abandoned {
+                return None;
+            }
+            if let Some(message) = queue.messages.pop_front() {
+                queue.bytes -= message.bytes.len();
+                TOTAL_QUEUED.fetch_sub(message.bytes.len(), Ordering::AcqRel);
+                return Some(message);
+            }
+            if queue.closed {
+                return None;
+            }
+            queue = self
+                .ready
+                .wait(queue)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
 /// Writes one connection's output to its log file, on a thread of its own:
 /// a slow disk or share never holds the reading of the device back (#155).
 /// Output waits in a queue of at most [`SessionLog::with_queue_limit`]
-/// bytes; a queue that stays full ends the logging, reported like any other
-/// failure. The file may be moved while it is open (with the host's logs):
-/// writing goes on into it there.
+/// bytes (and [`TOTAL_LIMIT`] for all logs); a queue that stays full ends
+/// the logging, reported like any other failure, and what it held is
+/// dropped. The file may be moved while it is open (with the host's
+/// logs): writing goes on into it there.
 pub(crate) struct Logger {
-    queue: Option<mpsc::Sender<Message>>,
-    queued: Arc<AtomicUsize>,
+    shared: Arc<Shared>,
+    /// The log gave up or failed: nothing more is queued.
+    stopped: bool,
     limit: usize,
     timestamps: bool,
     reporter: Arc<LogReporter>,
-    thread: Option<thread::JoinHandle<()>>,
+    /// Resolves once the thread has closed the file.
+    done: Option<oneshot::Receiver<()>>,
     /// The session's log, and the file's name in its folder.
     log: SessionLog,
     name: String,
@@ -310,8 +398,16 @@ impl Logger {
             None => Box::new(handle),
             Some(Sink(wrap)) => wrap(handle),
         };
-        let (queue, messages) = mpsc::channel();
-        let queued = Arc::new(AtomicUsize::new(0));
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(Queue {
+                messages: VecDeque::new(),
+                bytes: 0,
+                closed: false,
+                abandoned: false,
+            }),
+            ready: Condvar::new(),
+        });
+        let (done, finished) = oneshot::channel();
         let writer = Writer {
             file,
             sink,
@@ -320,20 +416,24 @@ impl Logger {
             text: PlainText::new(),
             reporter: reporter.clone(),
         };
-        let thread = thread::Builder::new()
+        // Detached: closing waits for it only so long (`finish`).
+        thread::Builder::new()
             .name("session log".into())
             .spawn({
-                let queued = queued.clone();
-                move || writer.run(&messages, &queued)
+                let shared = shared.clone();
+                move || {
+                    writer.run(&shared);
+                    let _ = done.send(());
+                }
             })
             .map_err(|error| failure(&error))?;
         Ok(Self {
-            queue: Some(queue),
-            queued,
+            shared,
+            stopped: false,
             limit: log.queue_limit,
             timestamps: log.timestamps,
             reporter,
-            thread: Some(thread),
+            done: Some(finished),
             log: log.clone(),
             name,
         })
@@ -348,51 +448,75 @@ impl Logger {
     /// log has stopped (the failure was reported), so there is no point in
     /// calling again.
     pub(crate) fn write(&mut self, bytes: &[u8]) -> bool {
-        let Some(queue) = &self.queue else {
-            return false;
-        };
-        let waiting = self.queued.load(Ordering::Acquire);
-        if waiting > 0 && waiting + bytes.len() > self.limit {
-            self.reporter.report(LogFailure {
-                path: self.path(),
-                reason: "the disk or share is too slow to keep up".into(),
-            });
-            // What is queued is still written, then the file is closed.
-            self.queue = None;
+        if self.stopped {
             return false;
         }
-        self.queued.fetch_add(bytes.len(), Ordering::AcqRel);
-        let at = self.timestamps.then(chrono::Local::now);
-        let message = Message {
-            bytes: bytes.to_vec(),
-            at,
-        };
-        if queue.send(message).is_err() {
+        let mut queue = self.shared.lock();
+        if queue.abandoned {
             // The thread stopped after a write failed (it reported that).
-            self.queue = None;
+            self.stopped = true;
             return false;
         }
+        let waiting = queue.bytes;
+        let full = waiting > 0
+            && (waiting + bytes.len() > self.limit
+                || TOTAL_QUEUED.load(Ordering::Acquire) + bytes.len() > TOTAL_LIMIT);
+        if full {
+            drop(queue);
+            self.give_up("the disk or share is too slow to keep up");
+            return false;
+        }
+        queue.bytes += bytes.len();
+        TOTAL_QUEUED.fetch_add(bytes.len(), Ordering::AcqRel);
+        queue.messages.push_back(Message {
+            bytes: bytes.to_vec(),
+            at: self.timestamps.then(chrono::Local::now),
+        });
+        drop(queue);
+        self.shared.ready.notify_one();
         true
     }
 
+    /// Stops logging: reports why, and drops what is queued.
+    fn give_up(&mut self, reason: &str) {
+        self.stopped = true;
+        self.reporter.report(LogFailure {
+            path: self.path(),
+            reason: reason.into(),
+        });
+        self.shared.abandon();
+    }
+
     /// Waits until everything queued is written, with the unfinished last
-    /// line, and the file is closed. A failure is reported.
-    pub(crate) fn finish(mut self) {
-        self.queue = None;
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+    /// line, and the file is closed; a failure is reported. Waits at most
+    /// [`FINISH_LIMIT`], without holding up the runtime: a disk or share
+    /// that takes longer is given up (reported, the rest dropped) and its
+    /// thread left to end when its write returns.
+    pub(crate) async fn finish(mut self) {
+        self.shared.close();
+        if let Some(done) = self.done.take() {
+            if tokio::time::timeout(FINISH_LIMIT, done).await.is_err() {
+                self.give_up("it was not finished writing when the session closed");
+            }
         }
     }
 }
 
+impl Drop for Logger {
+    /// Without `finish`: what is queued is still written, unwaited for.
+    fn drop(&mut self) {
+        self.shared.close();
+    }
+}
+
 impl Writer {
-    fn run(mut self, messages: &mpsc::Receiver<Message>, queued: &AtomicUsize) {
-        while let Ok(message) = messages.recv() {
-            queued.fetch_sub(message.bytes.len(), Ordering::AcqRel);
+    fn run(mut self, shared: &Shared) {
+        while let Some(message) = shared.next() {
             let lines = self.text.push(&message.bytes);
             if let Err(failure) = self.write_text(&lines, message.at) {
-                // The rest is dropped; the queue's sender finds out.
+                // The rest is dropped; the session finds out.
                 self.reporter.report(failure);
+                shared.abandon();
                 return;
             }
         }

@@ -988,19 +988,31 @@ path>/<host file stem>`, `host_log(&ws, id)` → `Option<SessionLog>`
   too, each connection its own file `YYYY-MM-DD_HH-MM-SS[_n].log` (local
   time, chrono), created on `Connected` (or earlier output). `Link`
   tees output to a `Logger` (#155): `Logger::write` only queues the chunk
-  (byte-bounded, `SessionLog::with_queue_limit`, default 64 MiB, `Writer`
+  (byte-bounded, `SessionLog::with_queue_limit`, default 16 MiB per
+  session and `TOTAL_LIMIT` 256 MiB for all logs together, `Writer`
   thread "session log" owns the file and `PlainText`; complete lines
   only, the unfinished last line on close) and never waits for the disk.
   A queue over the limit, or a write error on the thread, →
   `SessionEvent::LogFailed(LogFailure { path, reason })`, once
   (`LogReporter` guards it; queue full says "the disk or share is too slow
-  to keep up"); logging stops ("Not logging"), what was queued is still
-  written, the session goes on (`next_state` panics on it). `Logger::
-  finish` (on close, before `Closed`) joins the thread: flushed,
-  `sync_all`, closed. `[timestamp]`s are taken when the output is read.
+  to keep up"); logging stops ("Not logging"), what was queued is
+  dropped at once (its memory freed, so a writer stuck on a hung share
+  holds at most the chunk it is writing), the session goes on
+  (`next_state` panics on it). `Link::close` (async, before `Closed`)
+  awaits `Logger::finish`: the thread signals a tokio `oneshot` once
+  flushed, `sync_all`ed and closed, waited for at most `FINISH_LIMIT`
+  (3 s) with `tokio::time::timeout`, never blocking a runtime worker;
+  past it the log is given up ("it was not finished writing when the
+  session closed", unless a failure was already reported), its queue
+  dropped and the thread left detached to end when its write returns.
+  A `Logger` dropped without `finish` (overflow, write error) only
+  closes its queue. `move_logs` and reconnect never wait on a logger.
+  `[timestamp]`s are taken when the output is read.
   Test seam: `SessionLog::with_sink(|file| Box<dyn Write + Send>)` (a slow
   or failing disk on the log thread), `with_queue_limit`; tests
-  `a_slow_disk_does_not_hold_the_session_back_and_ends_the_log` and
+  `a_hung_disk_does_not_hold_the_session_back_and_ends_the_log`,
+  `a_disk_that_never_finishes_writing_does_not_keep_the_session_from_closing`
+  (both with a sink gated on a condvar, a hung share) and
   `a_disk_that_keeps_up_gets_every_byte_in_order_and_is_complete_at_close`. Text:
   `PlainText` (public; push → complete lines, finish → the rest) drops
   sequences and applies BS/CR/CSI K,X,P,@,C,D,G within a line (lines
@@ -1015,7 +1027,11 @@ path>/<host file stem>`, `host_log(&ws, id)` → `Option<SessionLog>`
   Interface: `[data-open-logs]` in HostDetails, `[data-setting-note=
 logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   TerminalSession. Known limits: two workspaces with the same folder
-  name share a log folder; closing a session waits for the log thread to finish its queue (a stalled disk delays `Closed`, not the reading);
+  name share a log folder; closing a session waits up to 3 s for the
+  log thread to finish its queue (a hung disk delays `Closed` that long,
+  then the log is reported unfinished); on app exit, output queued but
+  not yet written is lost (before #155 every complete line was on disk
+  as it came);
   nothing checks the log root is outside the workspace; the smoke does
   not click "Open log folder" (it would open Explorer). Tests:
   `tests/session_logging.rs` (temp folders only).
