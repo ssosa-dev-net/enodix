@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use enodix_core::app_state::{resolved_path, AppState, KnownWorkspace};
 use enodix_core::approvals::Approvals;
-use enodix_core::configs::{BackedUpHost, ConfigStore, ConfigVersion};
+use enodix_core::configs::{
+    BackedUpHost, ConfigSearch, ConfigSearchResults, ConfigStore, ConfigVersion, HostComparison,
+};
 use enodix_core::credentials::{
     prepare_workspace, vault_file, vault_record_file, ActiveStore, AgentAccess, AgentDecision,
     AgentEndpoint, AgentQuestion, AgentRequest, AgentServer, HostLogin, KeychainStore, MemoryStore,
@@ -2571,6 +2573,55 @@ fn config_diff(
     configs
         .0
         .diff(&workspace_id(&shell)?, &host, &old, &new)
+        .map_err(|error| error.to_string())
+}
+
+/// Searches the newest version of every host's configuration in the open
+/// workspace (in tree order) for a text or a regular expression; the
+/// files are read off the interface's thread (#163). Nothing without a
+/// workspace id.
+#[tauri::command]
+async fn config_search(
+    shell: State<'_, Shell>,
+    configs: State<'_, Configs>,
+    search: ConfigSearch,
+) -> Result<ConfigSearchResults, String> {
+    fn walk(folder: &enodix_core::workspace::Folder, ids: &mut Vec<HostId>) {
+        ids.extend(folder.hosts.iter().map(|host| host.id.clone()));
+        for child in &folder.folders {
+            walk(child, ids);
+        }
+    }
+    // The workspace's lock is let go before anything is awaited.
+    let (id, hosts) = {
+        let guard = shell.workspace();
+        let workspace = guard.as_ref().ok_or("no workspace is open")?;
+        let Some(id) = workspace.id() else {
+            return Ok(ConfigSearchResults::default());
+        };
+        let mut hosts = Vec::new();
+        walk(workspace.tree(), &mut hosts);
+        (id.to_string(), hosts)
+    };
+    configs
+        .0
+        .search(&id, &hosts, search)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// A line diff of the newest configurations of two hosts (`first` old,
+/// `second` new).
+#[tauri::command]
+fn config_compare_hosts(
+    shell: State<'_, Shell>,
+    configs: State<'_, Configs>,
+    first: HostId,
+    second: HostId,
+) -> Result<HostComparison, String> {
+    configs
+        .0
+        .compare_hosts(&workspace_id(&shell)?, &first, &second)
         .map_err(|error| error.to_string())
 }
 
@@ -5213,6 +5264,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             config_backed_up,
             config_version,
             config_diff,
+            config_search,
+            config_compare_hosts,
             config_export,
             scrollback_save,
             host_web_links,

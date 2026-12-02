@@ -135,6 +135,89 @@ pub struct BackedUpHost {
     pub last: LastBackup,
 }
 
+/// A search across the latest configuration of each host
+/// ([`ConfigStore::search`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ConfigSearch {
+    /// The text to find in a line: literal text, or a regular expression
+    /// when `regex` is set.
+    pub query: String,
+    /// `query` is a regular expression (the `regex` crate's syntax).
+    pub regex: bool,
+    /// Letter case counts. Off by default: a search ignores case.
+    pub case_sensitive: bool,
+    /// The most matching lines to return (0 = [`SEARCH_LIMIT`]; never more
+    /// than that).
+    pub limit: usize,
+    /// How many lines before and after a match to return with it (at most
+    /// [`SEARCH_CONTEXT`]).
+    pub context: usize,
+}
+
+impl Default for ConfigSearch {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            regex: false,
+            case_sensitive: false,
+            limit: 0,
+            context: 2,
+        }
+    }
+}
+
+/// The most matching lines a search returns.
+pub const SEARCH_LIMIT: usize = 500;
+/// The most lines of context a search returns around a match.
+pub const SEARCH_CONTEXT: usize = 5;
+
+/// A line of a host's latest configuration that matched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigMatch {
+    pub host: HostId,
+    /// The version searched: the host's newest.
+    pub version: String,
+    /// The line's number, from 1.
+    pub line: usize,
+    /// The matching line.
+    pub text: String,
+    /// The lines before it (up to the context asked for), in order.
+    pub before: Vec<String>,
+    /// The lines after it.
+    pub after: Vec<String>,
+}
+
+/// What [`ConfigStore::search`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigSearchResults {
+    /// The matching lines, host by host in the order given, then by line.
+    pub matches: Vec<ConfigMatch>,
+    /// More lines matched than were returned (the search stopped at the
+    /// limit).
+    pub capped: bool,
+    /// How many hosts with a backed-up configuration were searched (all of
+    /// them, unless `capped`: then those up to the one the limit was hit in).
+    pub hosts_searched: usize,
+    /// Hosts whose latest version could not be read, with why.
+    pub unreadable: Vec<String>,
+}
+
+/// The latest versions of two hosts and the diff between them
+/// ([`ConfigStore::compare_hosts`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostComparison {
+    /// The first host's newest version.
+    pub old_version: String,
+    /// The second host's newest version.
+    pub new_version: String,
+    /// The first host's lines are `old`, the second's `new`.
+    pub lines: Vec<DiffLine>,
+}
+
 /// Why kept configurations cannot be used.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -146,9 +229,18 @@ pub enum ConfigError {
     BadHostId(HostId),
     #[error("{host} has no configuration version {version}")]
     NoSuchVersion { host: HostId, version: String },
+    /// A host with nothing backed up yet, where its latest version is needed.
+    #[error("{0} has no backed-up configuration yet")]
+    NoVersions(HostId),
     /// The ignored-lines pattern cannot be used.
     #[error("the ignored-lines pattern cannot be used: {0}")]
     Pattern(String),
+    /// The search text or expression cannot be used.
+    #[error("the search cannot be used: {0}")]
+    SearchPattern(String),
+    /// An empty search.
+    #[error("there is nothing to search for")]
+    EmptySearch,
     #[error("{} is not a folder", .0.display())]
     NotAFolder(PathBuf),
     #[error("{}: {error}", .path.display())]
@@ -546,6 +638,126 @@ impl ConfigStore {
             .collect()
     }
 
+    /// Searches the newest version of each of `hosts`' configurations (those
+    /// with none are skipped) for `search`, off the caller's thread: the
+    /// files are read on a blocking thread. Only files named like a version
+    /// are read. Stops at the limit and says so (`capped`).
+    pub async fn search(
+        &self,
+        workspace: &str,
+        hosts: &[HostId],
+        search: ConfigSearch,
+    ) -> Result<ConfigSearchResults, ConfigError> {
+        let store = self.clone();
+        let workspace = workspace.to_string();
+        let hosts = hosts.to_vec();
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || store.search_blocking(&workspace, &hosts, &search))
+            .await
+            .map_err(|error| ConfigError::Io {
+                path: root,
+                error: io::Error::other(error),
+            })?
+    }
+
+    /// [`ConfigStore::search`] on the calling thread.
+    pub fn search_blocking(
+        &self,
+        workspace: &str,
+        hosts: &[HostId],
+        search: &ConfigSearch,
+    ) -> Result<ConfigSearchResults, ConfigError> {
+        if search.query.is_empty() {
+            return Err(ConfigError::EmptySearch);
+        }
+        let source = if search.regex {
+            search.query.clone()
+        } else {
+            regex::escape(&search.query)
+        };
+        let pattern = regex::RegexBuilder::new(&source)
+            .case_insensitive(!search.case_sensitive)
+            .size_limit(1 << 20)
+            .build()
+            .map_err(|error| ConfigError::SearchPattern(error.to_string()))?;
+        let limit = match search.limit {
+            0 => SEARCH_LIMIT,
+            n => n.min(SEARCH_LIMIT),
+        };
+        let context = search.context.min(SEARCH_CONTEXT);
+        let mut results = ConfigSearchResults::default();
+        for host in hosts {
+            let found = self
+                .host_folder(workspace, host)
+                .and_then(|folder| Ok((version_ids(&folder)?, folder)));
+            let (ids, folder) = match found {
+                Ok(found) => found,
+                Err(error) => {
+                    results.unreadable.push(format!("{host}: {error}"));
+                    continue;
+                }
+            };
+            let Some(version) = newest_version(ids) else {
+                continue;
+            };
+            let path = version_path(&folder, &version);
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    results.unreadable.push(format!("{host}: {error}"));
+                    continue;
+                }
+            };
+            results.hosts_searched += 1;
+            let text = String::from_utf8_lossy(&bytes);
+            let all = lines(&text);
+            for (index, line) in all.iter().enumerate() {
+                if !pattern.is_match(line) {
+                    continue;
+                }
+                if results.matches.len() >= limit {
+                    results.capped = true;
+                    return Ok(results);
+                }
+                let from = index.saturating_sub(context);
+                let to = (index + 1 + context).min(all.len());
+                results.matches.push(ConfigMatch {
+                    host: host.clone(),
+                    version: version.clone(),
+                    line: index + 1,
+                    text: line.to_string(),
+                    before: all[from..index].iter().map(ToString::to_string).collect(),
+                    after: all[index + 1..to].iter().map(ToString::to_string).collect(),
+                });
+            }
+        }
+        Ok(results)
+    }
+
+    /// A line diff of the newest versions of two hosts' configurations
+    /// (`first` is old, `second` new), every line included.
+    pub fn compare_hosts(
+        &self,
+        workspace: &str,
+        first: &HostId,
+        second: &HostId,
+    ) -> Result<HostComparison, ConfigError> {
+        let newest = |host: &HostId| {
+            newest_version(version_ids(&self.host_folder(workspace, host)?)?)
+                .ok_or_else(|| ConfigError::NoVersions(host.clone()))
+        };
+        let (old_version, new_version) = (newest(first)?, newest(second)?);
+        let lines = diff_lines(
+            &self.read(workspace, first, &old_version)?,
+            &self.read(workspace, second, &new_version)?,
+        );
+        Ok(HostComparison {
+            old_version,
+            new_version,
+            lines,
+        })
+    }
+
     /// The text of the version `version` of `host`'s configuration.
     pub fn read(
         &self,
@@ -745,6 +957,12 @@ const STAMP_FORMAT: &str = "%Y-%m-%d_%H-%M-%S";
 
 fn version_path(folder: &Path, version: &str) -> PathBuf {
     folder.join(format!("{version}.{VERSION_EXTENSION}"))
+}
+
+/// The newest of `ids` (newest first) that is a version name; a stray
+/// `notes.txt` in a host's folder is none.
+fn newest_version(ids: Vec<String>) -> Option<String> {
+    ids.into_iter().find(|id| split_id(id).is_some())
 }
 
 /// The versions kept in `folder`, newest first.
