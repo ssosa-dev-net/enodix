@@ -3331,6 +3331,8 @@ async function main() {
   if (
     JSON.stringify(headerEntries) !==
     JSON.stringify([
+      // A quick session can be saved as a host (#132).
+      "save-as-host",
       "duplicate",
       "open-in-window",
       "select-all",
