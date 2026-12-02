@@ -76,7 +76,11 @@ pub fn choose_root(
     let suggestion = workspace.and_then(|workspace| {
         let path = workspace.suggested_log_folder()?;
         let id = workspace.id();
-        let problem = if !Path::new(&path).is_absolute() {
+        let problem = if let Some(hidden) = hidden_characters(&path) {
+            Some(format!(
+                "it holds characters that cannot be seen ({hidden})"
+            ))
+        } else if !Path::new(&path).is_absolute() {
             Some("it is not a full path".to_owned())
         } else if id.is_none() {
             Some("the workspace has no id yet".to_owned())
@@ -112,6 +116,18 @@ pub fn choose_root(
     }
 }
 
+/// The code points of the characters in `path` that show as nothing or turn
+/// the text around (control and format characters), as `U+202E`, or `None`.
+fn hidden_characters(path: &str) -> Option<String> {
+    let mut found: Vec<String> = path
+        .chars()
+        .filter(|c| c.is_control() || super::template::is_format_character(*c))
+        .map(|c| format!("U+{:04X}", c as u32))
+        .collect();
+    found.dedup();
+    (!found.is_empty()).then(|| found.join(", "))
+}
+
 /// Approves the folder `workspace` suggests, as the user was shown it
 /// (`shown`): refused if the suggestion is another one now (the workspace
 /// changed meanwhile), has a problem, or the workspace has no id.
@@ -126,6 +142,11 @@ pub fn approve_suggestion(
     if path != shown.trim() {
         return Err(format!(
             "the workspace now suggests {path}, not the folder that was shown: read it again"
+        ));
+    }
+    if let Some(hidden) = hidden_characters(&path) {
+        return Err(format!(
+            "the suggested log folder holds characters that cannot be seen ({hidden})"
         ));
     }
     if !Path::new(&path).is_absolute() {

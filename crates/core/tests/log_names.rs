@@ -160,7 +160,7 @@ fn nothing_a_host_or_a_person_types_can_leave_the_folder_or_name_a_device() {
                 ..values(host, ticket)
             });
             assert!(plain_file_name(&name), "{value:?} gave {name:?}");
-            assert!(name.chars().count() <= 130, "{name}");
+            assert!(name.len() <= 255, "{name}");
         }
     }
     // Alone in a template, the things Windows takes for devices get a
@@ -596,4 +596,138 @@ async fn a_system_ssh_tab_is_logged_as_a_connection_to_its_host() {
     assert!(text.contains("# Protocol: system ssh\n"), "{text}");
     assert!(text.contains("# Address: 10.9.9.9\n"), "{text}");
     assert!(text.contains("from-the-device"), "{text}");
+}
+
+/// A long name in a script that takes three bytes a character still gives a
+/// name a file system takes (ext4 allows 255 bytes).
+#[test]
+fn long_values_in_wide_scripts_stay_within_the_bytes_a_file_name_may_have() {
+    let wide = "漢".repeat(200);
+    let emoji = "🚀".repeat(200);
+    let named = template("{ticket}_{host}_{user}_{address}");
+    for value in [&wide, &emoji] {
+        let name = named.render(&NameValues {
+            address: value,
+            user: value,
+            ..values(value, value)
+        });
+        assert!(name.len() <= 255, "{} bytes", name.len());
+        assert!(plain_file_name(&name));
+        assert!(name.starts_with('漢') || name.starts_with('🚀'));
+    }
+    // Every invisible format character is written out of a name.
+    let hidden = "a\u{ad}b\u{61c}c\u{2028}d\u{2029}e\u{180e}f\u{e0041}g\u{2066}h";
+    let name = template("{host}").render(&values(hidden, ""));
+    assert_eq!(name, "a_b_c_d_e_f_g_h.log");
+}
+
+/// A suggestion whose path hides characters is not offered for approval.
+#[test]
+fn a_suggested_folder_with_hidden_characters_is_refused() {
+    let default = TempDir::new().unwrap();
+    let approvals = Approvals::in_memory();
+    let (_temp, workspace) = workspace(&[(
+        "_workspace.yaml",
+        format!("id: {ID_A}\nlog_folder: \"/srv/logs\\u202Egpj\\u200B\"\n"),
+    )]);
+    let root = choose_root(default.path(), "", Some(&workspace), &approvals);
+    let suggestion = root.suggestion.unwrap();
+    let problem = suggestion.problem.unwrap();
+    assert!(
+        problem.contains("U+202E") && problem.contains("U+200B"),
+        "{problem}"
+    );
+    assert!(!suggestion.approved);
+    let shown = suggestion.path.clone();
+    assert!(approve_suggestion(&workspace, &shown, &approvals).is_err());
+    assert_eq!(
+        choose_root(default.path(), "", Some(&workspace), &approvals).source,
+        LogRootSource::Default
+    );
+}
+
+/// The ticket given when the session opened names the files of its later
+/// connections too.
+#[tokio::test]
+async fn a_reconnection_keeps_the_ticket_in_its_file_name() {
+    use enodix_core::credentials::{
+        CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
+    };
+    use enodix_core::session::{HostWay, OpenOptions, Reconnection, TypedLogin};
+
+    let server = TestSshServer::start().await;
+    let (_temp, mut workspace) = workspace(&[("r1.yaml", host_file(&server))]);
+    workspace.ensure_id().unwrap();
+    let store = MemoryStore::new();
+    store
+        .put(
+            &workspace.credential_scope(),
+            &CredentialProfile {
+                name: "lab".into(),
+                username: USERNAME.into(),
+                auth: ProfileAuth::Password {
+                    password: PASSWORD.into(),
+                },
+                enable_secret: None,
+            },
+        )
+        .unwrap();
+    let profiles = Profiles::new(&store, &workspace);
+    let log_root = TempDir::new().unwrap();
+    let logs = LogFolder::new(log_root.path()).with_name_template(template("{ticket}_{host}"));
+    let host = HostId::new("r1.yaml");
+    let log = || logs.host_log(&workspace, &host).unwrap();
+
+    let session = profiles
+        .host_session(
+            &host,
+            HostWay::Ssh {
+                typed: Some(TypedLogin {
+                    username: USERNAME.into(),
+                    password: PASSWORD.into(),
+                }),
+            },
+        )
+        .unwrap();
+    let manager = support::manager();
+    let (id, mut events) = manager.open_host(
+        session,
+        SIZE,
+        OpenOptions {
+            log: Some(log().with_ticket(Some("CHG42"))),
+            ..OpenOptions::default()
+        },
+    );
+    connected(&mut events).await;
+    manager.close(id).unwrap();
+    closed(&mut events).await;
+
+    // The shell works the host out again and builds its log with no ticket.
+    let origin = manager.origin(id).unwrap().unwrap();
+    let Reconnection::Again(again) = Reconnection::work_out(&origin, Some(&profiles)).unwrap()
+    else {
+        panic!("the host is in the open workspace");
+    };
+    let mut events = manager
+        .reconnect_host(
+            id,
+            again,
+            SIZE,
+            OpenOptions {
+                log: Some(log()),
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap();
+    connected(&mut events).await;
+    manager.close(id).unwrap();
+    closed(&mut events).await;
+
+    let folder = logs.host_folder(&workspace, &host).unwrap();
+    let mut names: Vec<_> = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["CHG42_r1.log", "CHG42_r1_2.log"]);
 }

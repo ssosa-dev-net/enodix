@@ -45,11 +45,23 @@ pub const FIELDS: &[(&str, &str)] = &[
 /// The longest template accepted, in characters.
 const MAX_TEMPLATE: usize = 200;
 
-/// The longest value a field puts into a name, in characters.
-const MAX_VALUE: usize = 64;
+/// The most bytes a field puts into a name. Bytes, not characters: file
+/// systems limit a name in bytes (ext4: 255), and a CJK character or an emoji
+/// takes three or four.
+const MAX_VALUE: usize = 100;
 
-/// The longest file name (before `.log`), in characters.
-const MAX_STEM: usize = 120;
+/// The most bytes in a file name before `.log` (255 less `.log` and the
+/// `_NNN` of a numbered name, with room to spare).
+const MAX_STEM: usize = 200;
+
+/// `text` cut at the last character boundary within `bytes`.
+fn cut(text: &str, bytes: usize) -> &str {
+    let mut end = bytes.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Field {
@@ -247,7 +259,7 @@ impl LogNameTemplate {
 /// A value as a part of a file name: whatever is not allowed becomes `_`,
 /// and it is cut short. Empty stays empty.
 fn part(value: &str) -> String {
-    value
+    let safe: String = value
         .trim()
         .chars()
         .map(|c| {
@@ -257,16 +269,37 @@ fn part(value: &str) -> String {
                 c
             }
         })
-        .take(MAX_VALUE)
-        .collect()
+        .collect();
+    cut(&safe, MAX_VALUE).to_owned()
 }
 
-/// Invisible characters that reorder or hide text (direction changes, zero
-/// width): a name must show what it is.
-fn is_format_character(c: char) -> bool {
+/// Characters that hide or reorder text, or end a line: every Unicode
+/// format character (Cf), line separator (Zl) and paragraph separator (Zp),
+/// the Cf ranges written out. A name must show what it is.
+pub(crate) fn is_format_character(c: char) -> bool {
     matches!(
         c,
-        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+        '\u{ad}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61c}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
     )
 }
 
@@ -275,7 +308,7 @@ fn is_format_character(c: char) -> bool {
 /// or space, not a Windows device name, not too long.
 fn finish(stem: &str) -> String {
     let trimmed = stem.trim_matches(|c: char| c == '.' || c == ' ' || c == '_' || c == '-');
-    let mut stem: String = trimmed.chars().take(MAX_STEM).collect();
+    let mut stem = cut(trimmed, MAX_STEM).to_owned();
     while stem.ends_with(['.', ' ']) {
         stem.pop();
     }

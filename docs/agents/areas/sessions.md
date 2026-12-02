@@ -1146,9 +1146,18 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
     folder in use and the app's own: `Nothing`, `Moved`, `Shared` (another
     known workspace has a folder of the same name: left alone, said on
     stderr, the user moves it), `Left { files }` (a file's place was taken:
-    nothing is overwritten). Idempotent. Known limit: the first workspace
-    with that name to open takes the tree when the others are not in the
-    known-workspaces list yet; a clone opened later gets none of it.
+    nothing is overwritten). Idempotent. Runs after the open on a blocking
+    task (a dead share must not stall it; a session started meanwhile writes
+    to the new folder and the move merges into it). Known limits: the first
+    workspace with that name to open takes the tree when the others are not
+    in the known-workspaces list yet, and once a same-named workspace is
+    forgotten (left the list) the next one opened takes the old tree; a
+    clone opened later gets none of it. Names are cut by bytes (a field 100,
+    the stem 200), so a CJK or emoji host name still fits ext4's 255. Every
+    Unicode Cf/Zl/Zp character becomes `_` in a name (`is_format_character`,
+    a written-out list), and a suggested folder holding one, or a control
+    character, has a `problem` listing the code points and cannot be
+    approved.
   - System ssh (#129, small enough to do here): `ConnectTarget::SystemSsh`
     gets `host_log(..).describing("system ssh", address)` (header protocol
     and address, file name `{protocol}`/`{address}`); the warning text and

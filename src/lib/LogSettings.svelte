@@ -12,6 +12,7 @@
   } from "./logs";
   import { changePreferences, preferences } from "./preferences.svelte";
   import { pickWorkspaceFolder } from "./workspace";
+  import { visible } from "./visible";
 
   const current = $derived(preferences.current);
 
@@ -158,21 +159,21 @@
     {#if suggestion}
       {#if suggestion.problem}
         <p class="hint" data-log-suggestion-problem>
-          This workspace suggests <code>{suggestion.path}</code> for its logs,
-          which cannot be used: {suggestion.problem}.
+          This workspace suggests <code>{visible(suggestion.path)}</code> for
+          its logs, which cannot be used: {suggestion.problem}.
         </p>
       {:else if suggestion.approved}
         <p class="hint" data-log-suggestion="approved">
-          This workspace suggests <code>{suggestion.path}</code> for its logs, and
-          you approved it.
+          This workspace suggests <code>{visible(suggestion.path)}</code> for its
+          logs, and you approved it.
         </p>
       {:else}
         <div class="suggestion" data-log-suggestion="asking">
           <p>
             This workspace suggests keeping its logs in
-            <code>{suggestion.path}</code>. Logs can hold what a device shows,
-            secrets included, so they go there only if you say yes. Until then
-            they go to {settings.root.folder}.
+            <code>{visible(suggestion.path)}</code>. Logs can hold what a device
+            shows, secrets included, so they go there only if you say yes. Until
+            then they go to {settings.root.folder}.
           </p>
           <button
             type="button"

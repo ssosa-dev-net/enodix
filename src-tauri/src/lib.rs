@@ -345,7 +345,8 @@ impl Shell {
         // folder if it has none yet). Without one they stay under its path;
         // the interface shows why with the files that could not be loaded.
         let unprepared = prepare_workspace(&*self.credentials, &mut workspace).err();
-        self.migrate_logs(&workspace);
+        // Moving old logs may touch a share: after the open, off its path.
+        let for_logs = workspace.clone();
         // Hosts whose config history changed folder (#127) get theirs
         // before anything reads it; what stays is said on stderr.
         let claimed = app
@@ -355,6 +356,12 @@ impl Shell {
         let root = workspace.root().to_path_buf();
         answer_for(app, &workspace);
         *self.workspace() = Some(workspace);
+        {
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                app.state::<Shell>().migrate_logs(&for_logs);
+            });
+        }
         // The plans on screen were the other workspace's (#121).
         if let Some(plans) = app.try_state::<JobPlans>() {
             plans.lock().clear();
