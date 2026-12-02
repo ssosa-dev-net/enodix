@@ -219,7 +219,7 @@ async fn a_nautobot_answer_maps_with_its_location_role_name_and_ipv4() {
         "name": "leaf-1",
         "device_type": { "model": "QFX5120", "manufacturer": { "name": "Juniper" } },
         "role": { "name": "Leaf" },
-        "platform": { "name": "Junos", "network_driver": "junos" },
+        "platform": { "name": "Junos", "network_driver": "juniper_junos" },
         "location": { "name": "Lab 1", "display": "Lab 1" },
         "primary_ip4": { "address": "192.0.2.10/32", "host": "192.0.2.10" },
         "tags": [ { "name": "lab" } ],
@@ -775,4 +775,159 @@ async fn server_texts_in_errors_are_shown_with_controls_escaped() {
         "{error:?}"
     );
     assert!(error.contains("\\u{1b}"), "{error}");
+}
+
+/// Device 1 was synced as `Site A/r1.yaml`, then renamed `r1-old` in NetBox,
+/// and a new device 2 is called `r1` in the same site. Returns the root and
+/// the sync of the second answer, with device 1 at `address`.
+async fn renamed_device_and_a_new_one_with_its_old_name(
+    address: &str,
+) -> (TempDir, PathBuf, NetBoxSync) {
+    let first = netbox(vec![device(1, "r1", "Site A", "10.0.0.1")]).await;
+    let (temp, root) = workspace();
+    let mut workspace = Workspace::open(&root).unwrap();
+    let devices = fetch(&first, Flavor::NetBox).await.unwrap();
+    NetBoxSync::from_devices(Flavor::NetBox, &devices, "")
+        .run(&mut workspace, false)
+        .unwrap();
+    let second = netbox(vec![
+        device(1, "r1-old", "Site A", address),
+        device(2, "r1", "Site A", "10.2.2.2"),
+    ])
+    .await;
+    let devices = fetch(&second, Flavor::NetBox).await.unwrap();
+    (
+        temp,
+        root,
+        NetBoxSync::from_devices(Flavor::NetBox, &devices, ""),
+    )
+}
+
+fn netbox_id_of(root: &Path, file: &str) -> String {
+    let workspace = Workspace::open(root).unwrap();
+    let host = workspace
+        .host(&enodix_core::workspace::HostId::new(file))
+        .unwrap();
+    host.custom
+        .iter()
+        .find(|field| field.key == "netbox_id")
+        .map(|field| field.value.clone())
+        .unwrap_or_default()
+}
+
+fn refused_as_another_devices_host(reason: Option<&str>) -> bool {
+    reason.is_some_and(|reason| {
+        reason.contains("Site A/r1.yaml") && reason.contains("belongs to NetBox device 1")
+    })
+}
+
+#[tokio::test]
+async fn a_new_device_with_a_renamed_devices_old_name_is_a_clash_in_the_preview() {
+    let (_temp, root, sync) = renamed_device_and_a_new_one_with_its_old_name("10.0.0.1").await;
+    let workspace = Workspace::open(&root).unwrap();
+    let preview = sync.preview(&workspace).unwrap();
+    assert!(preview.hosts[0].synced);
+    assert!(!preview.hosts[1].synced);
+    match &preview.hosts[1].outcome {
+        PreviewOutcome::Fail { reason } => {
+            assert!(refused_as_another_devices_host(Some(reason)), "{reason}")
+        }
+        other => panic!("device 2 should clash, not {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_new_device_never_writes_over_a_renamed_devices_unchanged_host() {
+    let (_temp, root, sync) = renamed_device_and_a_new_one_with_its_old_name("10.0.0.1").await;
+    let mut workspace = Workspace::open(&root).unwrap();
+    let report = sync.run(&mut workspace, true).unwrap();
+    assert!(
+        report.updated.iter().all(|entry| entry.name == "r1-old"),
+        "{report:?}"
+    );
+    let failed: Vec<_> = report.failed.iter().filter(|e| e.name == "r1").collect();
+    assert_eq!(failed.len(), 1, "{report:?}");
+    assert!(
+        refused_as_another_devices_host(failed[0].reason.as_deref()),
+        "{report:?}"
+    );
+    assert!(read(&root, "Site A/r1.yaml").contains("address: 10.0.0.1\n"));
+    assert_eq!(netbox_id_of(&root, "Site A/r1.yaml"), "1");
+    assert!(report.created.is_empty(), "{report:?}");
+}
+
+#[tokio::test]
+async fn a_new_device_never_writes_over_a_renamed_devices_changed_host() {
+    let (_temp, root, sync) = renamed_device_and_a_new_one_with_its_old_name("10.0.0.11").await;
+    let mut workspace = Workspace::open(&root).unwrap();
+    let report = sync.run(&mut workspace, true).unwrap();
+    assert_eq!(report.updated.len(), 1, "{report:?}");
+    assert_eq!(report.updated[0].name, "r1-old");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert!(
+        refused_as_another_devices_host(report.failed[0].reason.as_deref()),
+        "{report:?}"
+    );
+    assert!(!report.failed[0]
+        .reason
+        .as_deref()
+        .unwrap_or_default()
+        .contains("outside"));
+    assert!(read(&root, "Site A/r1.yaml").contains("address: 10.0.0.11\n"));
+    assert_eq!(netbox_id_of(&root, "Site A/r1.yaml"), "1");
+}
+
+#[tokio::test]
+async fn without_update_a_new_device_with_a_renamed_devices_old_name_is_a_clash() {
+    let (_temp, root, sync) = renamed_device_and_a_new_one_with_its_old_name("10.0.0.11").await;
+    let before = read(&root, "Site A/r1.yaml");
+    let mut workspace = Workspace::open(&root).unwrap();
+    let report = sync.run(&mut workspace, false).unwrap();
+    assert!(
+        report.updated.is_empty() && report.created.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert!(
+        refused_as_another_devices_host(report.failed[0].reason.as_deref()),
+        "{report:?}"
+    );
+    assert_eq!(read(&root, "Site A/r1.yaml"), before);
+}
+
+#[tokio::test]
+async fn a_slug_the_workspaces_own_platform_answers_to_is_kept() {
+    let mut one = device(1, "p1", "Site A", "10.0.0.1");
+    one["platform"] = json!({ "name": "Cisco IOS", "slug": "cisco-ios" });
+    let mut two = device(2, "p2", "Site A", "10.0.0.2");
+    two["platform"] = json!({ "name": "Arista EOS", "slug": "arista-eos" });
+    let (_temp, root) = workspace();
+    fs::write(
+        root.join("_platforms.yaml"),
+        "lab-ios:\n  other_names: [cisco-ios]\n  prompt: '[\\w.-]+[>#]'\n",
+    )
+    .unwrap();
+    let mut workspace = Workspace::open(&root).unwrap();
+    NetBoxSync::from_devices(Flavor::NetBox, &[one, two], "")
+        .run(&mut workspace, false)
+        .unwrap();
+    let workspace = Workspace::open(&root).unwrap();
+    let platform = |file: &str| {
+        workspace
+            .host(&enodix_core::workspace::HostId::new(file))
+            .unwrap()
+            .settings
+            .platform
+            .clone()
+    };
+    // The workspace's own definition answers to it: not rewritten to ios.
+    assert_eq!(platform("Site A/p1.yaml").as_deref(), Some("cisco-ios"));
+    assert_eq!(
+        workspace
+            .platform("cisco-ios")
+            .map(|found| found.name.as_str()),
+        Some("lab-ios")
+    );
+    // A slug only a built-in one answers to still finds it.
+    assert_eq!(platform("Site A/p2.yaml").as_deref(), Some("eos"));
 }

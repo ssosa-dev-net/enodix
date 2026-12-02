@@ -65,6 +65,9 @@ pub struct Session {
     /// finds it by its device id): written in place, whatever its name and
     /// folder are now.
     pub existing: Option<HostId>,
+    /// What owns `existing`, for the reason another session that lands on
+    /// that host is refused (`NetBox device 1`); its row when not set.
+    pub owner: Option<String>,
 }
 
 /// An import that cannot run.
@@ -170,12 +173,32 @@ impl SessionImport {
         let mut existing: HashMap<String, HashMap<String, HostId>> = HashMap::new();
         let mut planned: HashMap<String, usize> = HashMap::new();
         let mut hosts: Vec<SessionPreviewHost> = Vec::with_capacity(self.sessions.len());
+        // The hosts sessions already are (found by `existing`), with what owns
+        // each: only that session's row may ever write one of them.
+        let mut claimed: HashMap<HostId, Claim> = HashMap::new();
         for (index, session) in self.sessions.iter().enumerate() {
-            let row = session.line.unwrap_or(index + 1);
+            if let Some(id) = session
+                .existing
+                .as_ref()
+                .filter(|id| workspace.host(id).is_some())
+            {
+                claimed.entry(id.clone()).or_insert_with(|| Claim {
+                    index,
+                    owner: session.owner.clone().unwrap_or_else(|| {
+                        format!(
+                            "row {} ({})",
+                            session.line.unwrap_or(index + 1),
+                            session.name
+                        )
+                    }),
+                });
+            }
+        }
+        for (index, session) in self.sessions.iter().enumerate() {
             let outcome = self.plan_one(
                 workspace,
-                session,
-                row,
+                (index, session),
+                &claimed,
                 &mut folders,
                 &mut existing,
                 &mut planned,
@@ -294,12 +317,13 @@ impl SessionImport {
     fn plan_one(
         &self,
         workspace: &Workspace,
-        session: &Session,
-        row: usize,
+        (index, session): (usize, &Session),
+        claimed: &HashMap<HostId, Claim>,
         folders: &mut Folders,
         existing: &mut HashMap<String, HashMap<String, HostId>>,
         planned: &mut HashMap<String, usize>,
     ) -> SessionPreviewHost {
+        let row = session.line.unwrap_or(index + 1);
         let result = |outcome, host, username| SessionPreviewHost {
             line: row,
             source: session.source.clone(),
@@ -355,6 +379,9 @@ impl SessionImport {
             .filter(|id| workspace.host(id).is_some())
         {
             // Found by what it is, not by where it is: written in place.
+            if let Some(claim) = claimed.get(id).filter(|claim| claim.index != index) {
+                return fail(format!("the host {id} belongs to {}", claim.owner));
+            }
             let folder = id
                 .as_str()
                 .rsplit_once('/')
@@ -392,6 +419,14 @@ impl SessionImport {
             .get(&names::folded(&name))
             .cloned();
         let outcome = match clash {
+            // Another session already is that host: it is never this one's to
+            // write, with or without the user's confirmation.
+            Some(id) if claimed.get(&id).is_some_and(|claim| claim.index != index) => {
+                return fail(format!(
+                    "{name} has the name of the host {id}, which belongs to {}; rename one of them",
+                    claimed[&id].owner
+                ));
+            }
             Some(id) => PreviewOutcome::Exists { id },
             None => {
                 folders.note_new(workspace, &folder);
@@ -402,6 +437,14 @@ impl SessionImport {
         };
         result(outcome, Some(host), session.username.clone())
     }
+}
+
+/// A host a session already is (its `existing`).
+struct Claim {
+    /// The session's place in the import.
+    index: usize,
+    /// What owns the host, for a refusal's reason.
+    owner: String,
 }
 
 /// The folders of an import: matched to existing ones ignoring case, new

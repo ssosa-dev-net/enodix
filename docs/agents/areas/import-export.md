@@ -511,7 +511,14 @@ cancel]`, rows `[data-preview-host][data-outcome]`, `[data-replace]`,
   errors and by the CLI for every name or reason it prints; a name with such
   a character is a Skip, a tag or custom field with one is left out and
   listed. NetBox platform slugs match the built-ins with `-` = `_`
-  (`cisco-ios` = `ios`, `arista-eos` = `eos`; only in the netbox mapping).
+  (`cisco-ios` = `ios`, `arista-eos` = `eos`; only in the netbox mapping,
+  done in `NetBoxSync::import` against the workspace: a workspace-own
+  definition (`PlatformSource::Workspace`) answering to the slug keeps it).
+  A host a session already is (`Session::existing`) is claimed for that row
+  alone: the session planner refuses (`Fail`, "... belongs to NetBox device
+  N", from `Session::owner`) any other row that lands on it, by name clash
+  or by `existing`, so `replace` can stay a list of host ids. Only sessions
+  with `existing` claim, so the other session importers are unchanged.
   An `http` loopback client uses `no_proxy()`. `support/http.rs` gained
   `Reply::Redirect(code, location)`.
   `tests/netbox_sync.rs` (a fake NetBox in the test process,

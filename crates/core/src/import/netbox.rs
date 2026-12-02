@@ -43,6 +43,7 @@ use super::sessions::{Session, SessionImport, SessionImportError, SessionPreview
 use super::{cap_reason, is_secret_name, FieldValue, ImportReport, PreviewOutcome, ReportEntry};
 use crate::credentials::SecretValue;
 use crate::names;
+use crate::platform::PlatformSource;
 use crate::workspace::{CustomField, Folder, HostId, Workspace};
 
 use super::csv::HostField;
@@ -526,11 +527,36 @@ fn custom_text(value: &Value) -> Option<String> {
     }
 }
 
-/// The built-in platform a NetBox slug names, `-` and `_` told apart no
-/// more (`cisco-ios`, `arista-eos`, `juniper-junos`).
-fn built_in_platform_of(slug: &str) -> Option<String> {
+/// The platform a host gets for a NetBox slug. A definition of the
+/// workspace's own that answers to it (by name or other name, `-` and `_`
+/// told apart no more) keeps it: the slug as it is when it names that
+/// definition exactly, else the definition's name. Otherwise the built-in
+/// platform it names (`cisco-ios`, `arista-eos`, `juniper-junos`), else the
+/// slug as it is.
+fn platform_of(workspace: &Workspace, slug: &str) -> String {
     let flat = |text: &str| text.trim().to_lowercase().replace('-', "_");
     let wanted = flat(slug);
+    let own: Vec<_> = workspace
+        .platforms()
+        .iter()
+        .filter(|listed| listed.source == PlatformSource::Workspace)
+        .map(|listed| &listed.definition)
+        .collect();
+    if own
+        .iter()
+        .any(|definition| definition.is_named(slug) || definition.answers_to(slug))
+    {
+        return slug.to_string();
+    }
+    if let Some(definition) = own.iter().find(|definition| {
+        flat(&definition.name) == wanted
+            || definition
+                .other_names
+                .iter()
+                .any(|other| flat(other) == wanted)
+    }) {
+        return definition.name.clone();
+    }
     crate::platform::BUILT_IN_PLATFORMS
         .iter()
         .find(|platform| {
@@ -540,7 +566,7 @@ fn built_in_platform_of(slug: &str) -> Option<String> {
                     .iter()
                     .any(|other| flat(other) == wanted)
         })
-        .map(|platform| platform.name.to_string())
+        .map_or_else(|| slug.to_string(), |platform| platform.name.to_string())
 }
 
 fn folder_name(name: &str) -> String {
@@ -578,6 +604,7 @@ fn session_of(flavor: Flavor, device: &Value, index: usize) -> Session {
         ));
     }
     session.custom.push(CustomField::new(flavor.marker(), &id));
+    session.owner = Some(format!("{} device {id}", flavor.name()));
 
     session.address = ["primary_ip", "primary_ip4", "primary_ip6"]
         .iter()
@@ -606,8 +633,7 @@ fn session_of(flavor: Flavor, device: &Value, index: usize) -> Session {
             text_of(platform.get("slug"))
                 .or_else(|| text_of(platform.get("network_driver")))
                 .or_else(|| name_of(platform))
-        })
-        .map(|slug| built_in_platform_of(&slug).unwrap_or(slug));
+        });
     let role = device
         .get("role")
         .or_else(|| device.get("device_role"))
@@ -813,6 +839,11 @@ impl NetBoxSync {
             .iter()
             .map(|session| {
                 let mut session = session.clone();
+                for field in &mut session.fields {
+                    if field.field == HostField::Platform {
+                        field.value = platform_of(workspace, &field.value);
+                    }
+                }
                 if let Some(device) = device_of(&session) {
                     session.existing = by_device.get(device.as_str()).map(|id| (*id).clone());
                     present.insert(device);

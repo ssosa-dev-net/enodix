@@ -110,14 +110,19 @@ hosts that carry a device's id (`netbox_id`) that device's current values
 (what the device has; anything else in the host file is kept), even if the
 host was renamed or moved to another folder. A host with the same name that
 someone wrote is never replaced, and a host edited on disk since the
-workspace was read is refused, as in any import. Hosts whose device was
+workspace was read is refused, as in any import. A device whose name is that
+of another device's host (device 1 was renamed in NetBox and a new device took
+its old name) is a `fail` that names the device the host belongs to, with or
+without `--update`: rename one of them. Hosts whose device was
 removed, or no longer matches the filters, stay as they are: they are listed
 as `no_longer_in_netbox` for you to delete yourself.
 
 A platform whose slug names a built-in platform with `-` or `_` told apart no
 more (`cisco-ios`, `arista-eos`, `juniper-junos`, `cisco-nxos`) becomes that
 platform (`ios`, `eos`, `junos`, `nxos`), so the config backup and the
-other jobs find it; any other slug is kept as it is.
+other jobs find it, unless a platform of your workspace's own
+(`_platforms.yaml`) answers to the slug: then it is kept for that one. Any
+other slug is kept as it is.
 
 Hosts are found again by `netbox_id` only inside the `--folder` you sync
 into: a host moved out of it is created again. Two NetBox (or Nautobot)
