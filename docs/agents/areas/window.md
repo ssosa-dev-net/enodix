@@ -2,6 +2,19 @@
 
 The window around the terminals: the look, the interface's structure, tabs and panes, view tabs, the rail and side views, the details sheet and dialogs.
 
+- What loads when (#81). `main.ts` imports only the root of the window it is
+  in, with a dynamic `import()`: `SessionWindow`, `Detached` or `App` (each
+  its own chunk; the shared code, xterm and the Svelte runtime are common
+  chunks). In `App`, the view tabs (Preferences, job, run, config history,
+  Files, the imports, platforms, enrich review, Python setup) are loaded on
+  first open through `lib/Lazy.svelte` and the module-level loaders in
+  `lib/viewLoaders.ts` (a loader must be a stable function, not an inline
+  arrow). Until the chunk is there the slot shows `[data-view-loading]`
+  ("Loading…"), so a smoke step must wait (`until`) for a view's own marker,
+  never assume it is drawn at once. A new view tab is added to
+  `viewLoaders.ts` and rendered through `Lazy`. Chunks load from the app's
+  own origin (CSP `default-src 'self'`). Judged with `npm run measure:hidden
+  -- --against <main's folder>` (figures in the PR for #81).
 - Look (#62, redesign spec #61). `src/app.css` holds the design tokens,
   dark base + `:root[data-theme="light"]` (colours only): grounds `--bg`,
   `--surface`, `--surface-raised`, `--dialog`, `--input`, `--selected`,
