@@ -588,19 +588,18 @@ async fn the_file_being_written_is_never_deleted() {
     let folder = log.folder();
     let mut session = open(&server, log).await;
     output_ending_with(&mut session.events, PROMPT).await;
-    clock.advance(chrono::Duration::days(30));
+    // From the clock's day to 30 days past the real today, whatever it is.
+    clock.advance(Local::now() - clock.now() + chrono::Duration::days(30));
     session.run("lines 1").await;
     // Still written to after the clean-up.
     session.run("lines 2").await;
     session.close().await;
 
+    let part = clock.now().format("%Y-%m-%d_%H-%M-%S").to_string();
     let names = names(&folder);
     assert_eq!(
         names,
-        [
-            "2026-12-31_12-00-00_part002.log",
-            "2026-12-31_12-00-00_part002.raw"
-        ],
+        [format!("{part}_part002.log"), format!("{part}_part002.raw")],
         "the old part goes, the open ones stay"
     );
     assert!(read(&folder, &names[0]).contains("line 2"));
@@ -617,8 +616,9 @@ async fn a_clean_up_never_deletes_the_file_another_session_to_the_same_host_is_w
     let mut first = open(&server, first).await;
     output_ending_with(&mut first.events, PROMPT).await;
 
-    let second_clock = Clock::new(at(1, 12, 0));
-    second_clock.advance(chrono::Duration::days(30));
+    // A month past the real today, whatever it is: the first file's
+    // real write time is a month old by this clock.
+    let second_clock = Clock::new(Local::now() + chrono::Duration::days(30));
     let second = second_clock.tell(
         LogFolder::new(logs.path())
             .quick_log("r1")
@@ -664,6 +664,43 @@ async fn retention_never_follows_or_deletes_a_link() {
 
     assert!(fs::symlink_metadata(&link).is_ok(), "the link was deleted");
     assert!(target.exists());
+}
+
+/// A directory junction needs no privilege on Windows, unlike a symbolic
+/// link: one named like a log, to a folder with an old file in it.
+#[cfg(windows)]
+#[tokio::test]
+async fn retention_never_follows_or_deletes_a_directory_junction() {
+    let server = TestSshServer::start().await;
+    let logs = TempDir::new().unwrap();
+    let clock = Clock::new(at(1, 12, 0));
+    let log = clock
+        .tell(LogFolder::new(logs.path()).quick_log("r1"))
+        .with_keep_days(Some(1));
+    let folder = log.folder();
+    let now = clock.now();
+    let target = logs.path().join("elsewhere");
+    let inside = file_from(&target, "2026-10-01_10-00-00.log", now, 400);
+    fs::create_dir_all(&folder).unwrap();
+    let junction = folder.join("2026-10-01_10-00-00.log");
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(
+        made.status.success(),
+        "mklink /J failed: {}",
+        String::from_utf8_lossy(&made.stdout)
+    );
+    start_and_close(&server, log).await;
+
+    assert!(
+        fs::symlink_metadata(&junction).is_ok(),
+        "the junction was deleted"
+    );
+    assert!(inside.exists(), "a file behind the junction was deleted");
 }
 
 #[tokio::test]
