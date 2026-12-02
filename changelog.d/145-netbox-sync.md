@@ -5,4 +5,5 @@ New
   and the name, primary IP address, platform, role, rack, tags and custom
   fields become the host's. The API token is a named secret, the preview
   writes nothing, and hosts whose device is gone are listed and never
-  deleted [145].
+  deleted. The preview says which existing hosts `--update` would rewrite
+  [145].

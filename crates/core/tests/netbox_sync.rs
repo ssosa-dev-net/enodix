@@ -219,7 +219,7 @@ async fn a_nautobot_answer_maps_with_its_location_role_name_and_ipv4() {
         "name": "leaf-1",
         "device_type": { "model": "QFX5120", "manufacturer": { "name": "Juniper" } },
         "role": { "name": "Leaf" },
-        "platform": { "name": "Junos", "network_driver": "juniper_junos" },
+        "platform": { "name": "Junos", "network_driver": "junos" },
         "location": { "name": "Lab 1", "display": "Lab 1" },
         "primary_ip4": { "address": "192.0.2.10/32", "host": "192.0.2.10" },
         "tags": [ { "name": "lab" } ],
@@ -239,7 +239,7 @@ async fn a_nautobot_answer_maps_with_its_location_role_name_and_ipv4() {
         "address: 192.0.2.10",
         "vendor: Juniper",
         "role: Leaf",
-        "platform: juniper_junos",
+        "platform: junos",
         "nautobot_id: 0b1c8a52-6d5e-4f38-9d1a-0a7c0a9e1111",
         "owner: ops",
     ] {
@@ -475,16 +475,15 @@ async fn api_errors_say_what_to_do_and_never_show_the_token() {
 async fn a_redirect_is_reported_and_the_token_is_not_sent_on() {
     let other = TestHttpServer::serving("{}").await;
     let target = other.url("/api/dcim/devices/");
-    let server = TestHttpServer::handling(move |_: &Request| {
-        let _ = &target;
-        Reply::Status(302, Vec::new())
-    })
-    .await;
+    let sent_to = target.clone();
+    let server =
+        TestHttpServer::handling(move |_: &Request| Reply::Redirect(302, sent_to.clone())).await;
     let error = fetch(&server, Flavor::NetBox)
         .await
         .unwrap_err()
         .to_string();
     assert!(error.contains("redirects (HTTP 302)"), "{error}");
+    assert!(error.contains(&target), "{error}");
     assert_eq!(other.connections(), 0);
 }
 
@@ -572,4 +571,208 @@ async fn the_token_is_nowhere_in_the_workspace_the_preview_or_the_report() {
     for (name, text) in snapshot(&root) {
         assert!(!text.contains(TOKEN), "{name}");
     }
+}
+
+#[tokio::test]
+async fn a_device_with_the_name_of_another_devices_host_never_writes_over_it() {
+    // Device 1 "r1" was synced; it is gone and device 2 is now called "r1".
+    let first = netbox(vec![device(1, "r1", "Site A", "10.0.0.1")]).await;
+    let (_temp, root) = workspace();
+    let mut workspace = Workspace::open(&root).unwrap();
+    let devices = fetch(&first, Flavor::NetBox).await.unwrap();
+    NetBoxSync::from_devices(Flavor::NetBox, &devices, "")
+        .run(&mut workspace, false)
+        .unwrap();
+    let before = read(&root, "Site A/r1.yaml");
+
+    let second = netbox(vec![device(2, "r1", "Site A", "10.2.2.2")]).await;
+    let devices = fetch(&second, Flavor::NetBox).await.unwrap();
+    let sync = NetBoxSync::from_devices(Flavor::NetBox, &devices, "");
+    let mut workspace = Workspace::open(&root).unwrap();
+    let preview = sync.preview(&workspace).unwrap();
+    assert!(matches!(
+        preview.hosts[0].outcome,
+        PreviewOutcome::Exists { .. }
+    ));
+    assert!(!preview.hosts[0].synced);
+    assert_eq!(preview.no_longer_in_netbox.len(), 1);
+    let report = sync.run(&mut workspace, true).unwrap();
+    assert!(report.updated.is_empty(), "{report:?}");
+    assert_eq!(read(&root, "Site A/r1.yaml"), before);
+}
+
+#[tokio::test]
+async fn two_devices_with_one_name_update_the_one_host_once_by_its_own_device() {
+    let first = netbox(vec![device(1, "r1", "Site A", "10.0.0.1")]).await;
+    let (_temp, root) = workspace();
+    let mut workspace = Workspace::open(&root).unwrap();
+    let devices = fetch(&first, Flavor::NetBox).await.unwrap();
+    NetBoxSync::from_devices(Flavor::NetBox, &devices, "")
+        .run(&mut workspace, false)
+        .unwrap();
+
+    // Device 1 still exists (a new address); device 2 has the same name and
+    // comes first.
+    let second = netbox(vec![
+        device(2, "r1", "Site A", "10.2.2.2"),
+        device(1, "r1", "Site A", "10.0.0.11"),
+    ])
+    .await;
+    let devices = fetch(&second, Flavor::NetBox).await.unwrap();
+    let sync = NetBoxSync::from_devices(Flavor::NetBox, &devices, "");
+    let mut workspace = Workspace::open(&root).unwrap();
+    let preview = sync.preview(&workspace).unwrap();
+    let synced: Vec<bool> = preview.hosts.iter().map(|host| host.synced).collect();
+    assert_eq!(synced, [false, true]);
+    let report = sync.run(&mut workspace, true).unwrap();
+    assert_eq!(report.updated.len(), 1, "{report:?}");
+    let workspace = Workspace::open(&root).unwrap();
+    let host = workspace
+        .host(&enodix_core::workspace::HostId::new("Site A/r1.yaml"))
+        .unwrap();
+    assert_eq!(host.address, "10.0.0.11");
+    assert!(host
+        .custom
+        .iter()
+        .any(|field| field.key == "netbox_id" && field.value == "1"));
+}
+
+#[tokio::test]
+async fn the_preview_says_which_existing_hosts_an_update_would_rewrite() {
+    let first = netbox(vec![device(1, "r1", "Site A", "10.0.0.1")]).await;
+    let (_temp, root) = workspace();
+    let mut workspace = Workspace::open(&root).unwrap();
+    let devices = fetch(&first, Flavor::NetBox).await.unwrap();
+    NetBoxSync::from_devices(Flavor::NetBox, &devices, "")
+        .run(&mut workspace, false)
+        .unwrap();
+    fs::write(root.join("Site A/r9.yaml"), "address: 192.0.2.99\n").unwrap();
+    let second = netbox(vec![
+        device(1, "r1", "Site A", "10.0.0.1"),
+        device(9, "r9", "Site A", "10.9.9.9"),
+        device(3, "r3", "Site A", "10.3.3.3"),
+    ])
+    .await;
+    let devices = fetch(&second, Flavor::NetBox).await.unwrap();
+    let workspace = Workspace::open(&root).unwrap();
+    let preview = NetBoxSync::from_devices(Flavor::NetBox, &devices, "")
+        .preview(&workspace)
+        .unwrap();
+    let synced: Vec<bool> = preview.hosts.iter().map(|host| host.synced).collect();
+    assert_eq!(synced, [true, false, false]);
+    let json = serde_json::to_value(&preview).unwrap();
+    assert_eq!(json["hosts"][0]["synced"], true);
+    assert_eq!(json["hosts"][1]["synced"], false);
+    assert!(json["hosts"][0].get("outcome").is_some());
+}
+
+#[tokio::test]
+async fn the_pages_together_are_capped() {
+    let devices: Vec<Value> = (1..=6)
+        .map(|n| device(n, &format!("r{n}"), "Site A", &format!("10.0.0.{n}")))
+        .collect();
+    let server = netbox(devices).await;
+    let mut query = NetBoxQuery::new(server.url(""), Flavor::NetBox);
+    // Each page is about a kilobyte: the second goes over this.
+    query.max_total_bytes = 1024;
+    let error = query.fetch(&token()).await.unwrap_err();
+    assert!(matches!(error, NetBoxError::Unreadable(_)), "{error}");
+    assert!(error.to_string().contains("narrow it"), "{error}");
+    // Within the cap it reads all of them.
+    let devices = fetch(&server, Flavor::NetBox).await.unwrap();
+    assert_eq!(devices.len(), 6);
+}
+
+#[tokio::test]
+async fn netbox_platform_slugs_find_the_built_in_platforms() {
+    let mut devices = Vec::new();
+    for (id, slug) in [
+        (1, "cisco-ios"),
+        (2, "arista-eos"),
+        (3, "juniper-junos"),
+        (4, "Cisco_NXOS"),
+        (5, "my-own-platform"),
+    ] {
+        let mut one = device(id, &format!("p{id}"), "Site A", &format!("10.0.0.{id}"));
+        one["platform"] = json!({ "name": slug, "slug": slug });
+        devices.push(one);
+    }
+    let (_temp, root) = workspace();
+    let mut workspace = Workspace::open(&root).unwrap();
+    NetBoxSync::from_devices(Flavor::NetBox, &devices, "")
+        .run(&mut workspace, false)
+        .unwrap();
+    let workspace = Workspace::open(&root).unwrap();
+    let platform = |name: &str| {
+        workspace
+            .host(&enodix_core::workspace::HostId::new(format!(
+                "Site A/{name}.yaml"
+            )))
+            .unwrap()
+            .settings
+            .platform
+            .clone()
+    };
+    assert_eq!(platform("p1").as_deref(), Some("ios"));
+    assert_eq!(platform("p2").as_deref(), Some("eos"));
+    assert_eq!(platform("p3").as_deref(), Some("junos"));
+    assert_eq!(platform("p4").as_deref(), Some("nxos"));
+    assert_eq!(platform("p5").as_deref(), Some("my-own-platform"));
+}
+
+#[tokio::test]
+async fn names_tags_and_fields_that_hide_or_reorder_text_are_not_imported() {
+    let mut bidi_name = device(1, "r\u{202e}1", "Site A", "10.0.0.1");
+    bidi_name["tags"] = json!([]);
+    let mut one = device(2, "r2", "Site A", "10.0.0.2");
+    one["tags"] = json!([
+        { "name": "ok", "slug": "ok" },
+        { "name": "bad", "slug": "b\u{202e}ad" }
+    ]);
+    one["custom_fields"] = json!({
+        "owner": "net-team",
+        "val\u{200b}ue": "x",
+        "note": "a\u{2066}b",
+        "ctl": "a\u{1b}[31mb"
+    });
+    let devices = vec![bidi_name, one];
+    let (_temp, root) = workspace();
+    let mut workspace = Workspace::open(&root).unwrap();
+    let sync = NetBoxSync::from_devices(Flavor::NetBox, &devices, "");
+    let preview = sync.preview(&workspace).unwrap();
+    assert!(matches!(
+        preview.hosts[0].outcome,
+        PreviewOutcome::Skip { .. }
+    ));
+    let report = sync.run(&mut workspace, false).unwrap();
+    assert_eq!(report.created.len(), 1, "{report:?}");
+    let text = read(&root, "Site A/r2.yaml");
+    for bad in ["\u{202e}", "\u{200b}", "\u{2066}", "\u{1b}"] {
+        assert!(!text.contains(bad), "{text:?}");
+    }
+    assert!(text.contains("ok") && text.contains("owner"), "{text}");
+    let said: Vec<&str> = report
+        .skipped
+        .iter()
+        .filter_map(|entry| entry.reason.as_deref())
+        .collect();
+    assert!(
+        said.iter().any(|reason| reason.contains("\\u{202e}")),
+        "{said:?}"
+    );
+}
+
+#[tokio::test]
+async fn server_texts_in_errors_are_shown_with_controls_escaped() {
+    let error = failing(
+        400,
+        &json!({ "detail": "bad \u{1b}[31mred\u{202e}" }).to_string(),
+    )
+    .await
+    .to_string();
+    assert!(
+        !error.contains('\u{1b}') && !error.contains('\u{202e}'),
+        "{error:?}"
+    );
+    assert!(error.contains("\\u{1b}"), "{error}");
 }

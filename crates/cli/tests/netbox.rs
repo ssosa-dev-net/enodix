@@ -259,6 +259,7 @@ fn preview_prints_what_apply_would_do_and_writes_nothing() {
     assert_eq!(hosts[0]["outcome"]["kind"], "create");
     assert_eq!(hosts[0]["outcome"]["id"], "Site A/r1.yaml");
     assert_eq!(hosts[0]["host"]["address"], "10.0.0.1");
+    assert_eq!(hosts[0]["synced"], false);
     assert_eq!(answer["preview"]["newFolders"], json!(["Site A", "Site B"]));
     assert!(
         stderr(&output).contains("2 to create"),
@@ -477,4 +478,22 @@ fn it_does_not_run_from_a_script_job() {
         "{}",
         stderr(&output)
     );
+}
+
+#[test]
+fn names_and_server_texts_are_printed_with_controls_escaped() {
+    let setup = Setup::new();
+    let _app = setup.app();
+    let netbox = FakeNetBox::start(vec![
+        device(1, "r1", "Site A", "10.0.0.1"),
+        device(2, "r\u{1b}[31m2\u{202e}", "Site A", "10.0.0.2"),
+    ]);
+    let output = setup.netbox("preview", &netbox, &[]);
+    let text = stderr(&output);
+    assert!(
+        !text.contains('\u{1b}') && !text.contains('\u{202e}'),
+        "{text:?}"
+    );
+    assert!(text.contains("\\u{1b}"), "{text}");
+    assert!(text.contains("1 skipped"), "{text}");
 }

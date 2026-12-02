@@ -16,6 +16,8 @@ use tokio::net::TcpListener;
 pub enum Reply {
     /// A status code and a body (sent as `application/json`).
     Status(u16, Vec<u8>),
+    /// A redirect: the status code and the `Location` it names.
+    Redirect(u16, String),
     /// Accept the connection and never answer.
     Silence,
 }
@@ -112,6 +114,14 @@ impl TestHttpServer {
                                 );
                                 let _ = stream.write_all(head.as_bytes()).await;
                                 let _ = stream.write_all(&body).await;
+                                let _ = stream.shutdown().await;
+                            }
+                            Reply::Redirect(code, location) => {
+                                let head = format!(
+                                    "HTTP/1.1 {code} Test\r\nLocation: {location}\r\n\
+                                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(head.as_bytes()).await;
                                 let _ = stream.shutdown().await;
                             }
                             Reply::Silence => {

@@ -81,8 +81,14 @@ enodix-cli netbox apply   C:\Work\inventory --url https://netbox.example.com --t
 `preview` writes nothing and prints, as JSON, what `apply` would do: each
 device as `create`, `exists` (a host of that name is there), `skip` (no
 name or no primary IP address) or `fail` (with the reason), the folders it
-would create, and the hosts that are `noLongerInNetbox`. A summary and every
-problem go to standard error.
+would create, and the hosts that are `noLongerInNetbox`. Each device also
+has `synced`: `true` when its host carries the device's id, so
+`apply --update` would rewrite it; `false` for an `exists` host that only has
+the same name (never touched) and for every device that is not `exists`.
+A summary and every problem go to standard error. Names and texts from the
+system are shown with control characters and invisible or text-reordering
+characters as `\u{..}`; a device whose name holds one is skipped, and a tag
+or custom field that holds one is left out and listed.
 
 What a device becomes:
 
@@ -92,7 +98,7 @@ What a device becomes:
 | name | the host's name |
 | primary IP (else primary IPv4, else IPv6), without its prefix length | `address` |
 | manufacturer, device type's model, serial | `vendor`, `model`, `serial_number` |
-| platform (its slug; Nautobot: its network driver) | `platform` |
+| platform (its slug; Nautobot: its network driver) | `platform` (see below) |
 | role (its slug; Nautobot: its name) | `role` |
 | rack, position, description | `rack`, `rack_unit`, `description` |
 | tags (their slugs) | `tags` |
@@ -108,6 +114,17 @@ workspace was read is refused, as in any import. Hosts whose device was
 removed, or no longer matches the filters, stay as they are: they are listed
 as `no_longer_in_netbox` for you to delete yourself.
 
+A platform whose slug names a built-in platform with `-` or `_` told apart no
+more (`cisco-ios`, `arista-eos`, `juniper-junos`, `cisco-nxos`) becomes that
+platform (`ios`, `eos`, `junos`, `nxos`), so the config backup and the
+other jobs find it; any other slug is kept as it is.
+
+Hosts are found again by `netbox_id` only inside the `--folder` you sync
+into: a host moved out of it is created again. Two NetBox (or Nautobot)
+instances synced into one folder share one id namespace, so give each its own
+`--folder`. `--status` takes what the system's API takes: the name for
+Nautobot (`Active`), the lowercase value for NetBox (`active`).
+
 The filters `--site`, `--role`, `--tag` and `--status` (each can be repeated:
 any of them matches) narrow the devices, with the slugs NetBox shows; for
 Nautobot `--site` is its location. `--folder <path>` is the workspace folder
@@ -118,7 +135,9 @@ list as "not in this result".
 The address must be `https` (plain `http` only for this computer): the token
 goes to it. The certificate is always checked; if your NetBox uses your own
 certificate authority, give its PEM file with `--ca-file`. There is no way to
-turn the check off. Redirects are not followed.
+turn the check off. Redirects are not followed, and for `http` on this
+computer no proxy of the environment is used. An answer larger than 256 MiB
+in all is an error: narrow it with a filter.
 
 **Known limits.** Both sides follow the documented APIs (Nautobot 2.x:
 `location`, `role`, `tags`, nested objects) and were tested with made-up

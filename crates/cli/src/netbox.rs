@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 
 use enodix_core::app_state::resolved_path;
 use enodix_core::credentials::Secrets;
-use enodix_core::import::netbox::{Flavor, NetBoxFilters, NetBoxPreview, NetBoxQuery, NetBoxSync};
+use enodix_core::import::netbox::{
+    visible, Flavor, NetBoxFilters, NetBoxPreview, NetBoxQuery, NetBoxSync,
+};
 use enodix_core::import::{ImportReport, PreviewOutcome};
 use enodix_core::job::script::ScriptTargets;
 use enodix_core::workspace::Workspace;
@@ -115,15 +117,21 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
             for entry in &report.failed {
                 eprintln!(
                     "{NAME}: warning: {}: {}",
-                    entry.name,
-                    entry.reason.as_deref().unwrap_or("failed")
+                    visible(&entry.name),
+                    visible(entry.reason.as_deref().unwrap_or("failed"))
                 );
             }
             if let Some(reason) = &report.reload_error {
-                eprintln!("{NAME}: warning: the hosts were written but not reloaded: {reason}");
+                eprintln!(
+                    "{NAME}: warning: the hosts were written but not reloaded: {}",
+                    visible(reason)
+                );
             }
             for host in &gone {
-                eprintln!("{NAME}: {} is no longer in {name} (kept)", host.id);
+                eprintln!(
+                    "{NAME}: {} is no longer in {name} (kept)",
+                    visible(host.id.as_str())
+                );
             }
             eprintln!(
                 "{NAME}: {} created, {} updated, {} skipped, {} failed, {} no longer in {name}",
@@ -170,23 +178,34 @@ fn show(value: &impl Serialize) -> Result<(), Failure> {
 
 /// One line of what a preview shows, and every host it cannot write.
 fn summarise(preview: &NetBoxPreview) {
-    let (mut create, mut exists, mut skip, mut fail) = (0, 0, 0, 0);
+    let (mut create, mut exists, mut synced, mut skip, mut fail) = (0, 0, 0, 0, 0);
     for host in &preview.hosts {
         match &host.outcome {
             PreviewOutcome::Create { .. } => create += 1,
-            PreviewOutcome::Exists { .. } => exists += 1,
+            PreviewOutcome::Exists { .. } => {
+                exists += 1;
+                synced += usize::from(host.synced);
+            }
             PreviewOutcome::Skip { reason } => {
                 skip += 1;
-                eprintln!("{NAME}: warning: {}: {reason}", host.name);
+                eprintln!(
+                    "{NAME}: warning: {}: {}",
+                    visible(&host.name),
+                    visible(reason)
+                );
             }
             PreviewOutcome::Fail { reason } => {
                 fail += 1;
-                eprintln!("{NAME}: warning: {}: {reason}", host.name);
+                eprintln!(
+                    "{NAME}: warning: {}: {}",
+                    visible(&host.name),
+                    visible(reason)
+                );
             }
         }
     }
     eprintln!(
-        "{NAME}: {create} to create, {exists} existing, {skip} skipped, {fail} failing, {} no longer in the system (never deleted)",
+        "{NAME}: {create} to create, {exists} existing ({synced} of them from the system: apply --update would rewrite those), {skip} skipped, {fail} failing, {} no longer in the system (never deleted)",
         preview.no_longer_in_netbox.len()
     );
 }

@@ -498,6 +498,22 @@ cancel]`, rows `[data-preview-host][data-outcome]`, `[data-replace]`,
   loaded" protection holds between the workspace read and the write of one
   process (the CLI's `apply` plans and writes in one run): `apply` plans again
   from what is on disk, it does not replay an earlier `preview`. Tests:
+  Review fixes (#268): `run(update)` replaces only the rows whose own
+  `session.existing` is the previewed `Exists` id (`synced()` pairs preview
+  hosts with sessions); sessions that have a host are planned first (so a
+  same-named device cannot take a synced host's slot) and the preview is put
+  back in the system's order. `NetBoxPreview.hosts` are `NetBoxPreviewHost`
+  (derefs to `SessionPreviewHost`, JSON adds `synced`: the host carries the
+  device's id, so `--update` would rewrite it). The pages together are capped
+  (`max_total_bytes`, default `MAX_TOTAL_BYTES` 256 MiB; the field is public
+  so a test sets a small one). `visible()` escapes control and invisible or
+  bidi characters (`platform::invisible`) and is used for server texts in
+  errors and by the CLI for every name or reason it prints; a name with such
+  a character is a Skip, a tag or custom field with one is left out and
+  listed. NetBox platform slugs match the built-ins with `-` = `_`
+  (`cisco-ios` = `ios`, `arista-eos` = `eos`; only in the netbox mapping).
+  An `http` loopback client uses `no_proxy()`. `support/http.rs` gained
+  `Reply::Redirect(code, location)`.
   `tests/netbox_sync.rs` (a fake NetBox in the test process,
   `support/http.rs` gained `TestHttpServer::handling` and `heads()`), and
   `crates/cli/tests/netbox.rs`. Not verified: a real NetBox or Nautobot
