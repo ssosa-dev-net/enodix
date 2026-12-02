@@ -1088,7 +1088,10 @@ isolate` taken out, the run fails on the host-key question's Trust once
   opens the missing COM250 (quick and from a `protocol: serial` host) and
   checks the failure names it; its `tabsAndPanes` part (last) closes every
   tab, opens sessions in tabs, switches/moves them by keyboard and drag,
-  checks held output in a hidden tab, splits right and down, drags a tab
+  (cost of busy hidden tabs, #102: not measured; run `npm run measure:hidden`
+  with N hidden flooding tabs and read `LongestFrameMs`)
+  checks that a hidden tab parses its output and that over 3 MiB sent to
+  it is in its log while it is still hidden (#102, `later-lines`), splits right and down, drags a tab
   into a pane, forces a WebGL context loss, confirms closing, closes a pane
   and opens twenty sessions; its
   `liveReload` part changes files on disk and checks the tree and panel,

@@ -18,6 +18,7 @@
 //! | `lines <n>`  | prints `line 1` to `line <n>`, one per row          |
 //! | `flood`      | prints [`FLOOD_LINE`] without end until Ctrl+C    |
 //! | `later <s> <text>` | prompts at once, prints `<text>` `<s>` seconds later |
+//! | `later-lines <s> <n>` | prompts at once, prints `line 1` to `line <n>` `<s>` seconds later |
 //! | `exit [n]`   | ends the shell with exit status `n` (default 0)   |
 //! | `drop`       | drops the connection without ending the shell     |
 //! | `freeze`     | the connection stops answering anything (silent)  |
@@ -1844,6 +1845,17 @@ impl ScriptedShell {
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(seconds)).await;
                     let _ = handle.data(channel, text.into_bytes()).await;
+                });
+            }
+            // `lines <n>`, `<s>` seconds later (the smoke test's flood into a
+            // tab that is not shown, #102).
+            Some("later-lines") => {
+                let seconds: u64 = words.next().and_then(|n| n.parse().ok()).unwrap_or(1);
+                let count: u32 = words.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                let handle = session.handle();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(seconds)).await;
+                    let _ = handle.data(channel, numbered_lines(count)).await;
                 });
             }
             // The terminal's bell, at once or after the seconds given.

@@ -17821,7 +17821,8 @@ async function tabsAndPanes({
     "Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+PageUp switch tabs; tabs reorder by keyboard and drag",
   );
 
-  // A hidden terminal keeps its output aside, and shows it when shown.
+  // A hidden terminal parses its output out of sight, without drawing it
+  // (#102), and shows it when shown.
   await clickOn(`[data-tab="${a}"]`);
   await until("tab A shown", async () => (await activeTab()) === a);
   await type("later 2 hidden-update\r");
@@ -17834,21 +17835,91 @@ async function tabsAndPanes({
   await until("tab A marked for its output", () =>
     exists(`[data-tab="${a}"][data-tab-unseen=output]`),
   );
-  await sleep(3500);
   // It arrives after the new prompt: `test-ssh$ hidden-update`.
   const arrived = async () => /\$ hidden-update/.test(await screenOfTab(a));
-  if (await arrived()) {
-    fail("the hidden terminal was written to while out of sight");
+  await until("the output parsed while hidden", arrived);
+  if (
+    (await activeTab()) !== b ||
+    !(await evaluate(`document.querySelector('${slot(a)}').hidden`))
+  ) {
+    fail("tab A was shown before its output was checked");
   }
   await checkRenderers("one tab hidden");
   await previousTab();
-  await until("the held output written once shown", arrived);
-  step("a hidden terminal held its output and caught up when shown again");
+  await until("the output there once shown", arrived);
+  step(
+    "a hidden terminal parsed its output out of sight and showed it when shown",
+  );
   await until(
     "the mark gone once tab A was shown",
     async () => !(await exists(`[data-tab="${a}"][data-tab-unseen]`)),
   );
   step("a tab not shown was marked for its new output until it was shown");
+
+  // A session in a tab not shown keeps being read, and logged, for as long
+  // as it runs (#102): over 3 MiB sent to tab A while tab B is shown (the
+  // old limit stopped the device after about 1.25 MiB) is in A's log while
+  // A is still hidden, and its end is on A's screen once shown.
+  const FLOOD_LINES = 280000;
+  const FLOOD_BYTES = 3 << 20;
+  await type(`later-lines 5 ${FLOOD_LINES}\r`);
+  await until("the flood command echoed", async () =>
+    (await screenOfTab(a)).includes(`later-lines 5 ${FLOOD_LINES}`),
+  );
+  await nextTab();
+  await until(
+    "tab B shown for the flood",
+    async () => (await activeTab()) === b,
+  );
+  const quickLogs = join(appData, "logs", "quick connect", "127.0.0.1");
+  const floodLog = await until(
+    "the whole flood in tab A's log while it is hidden",
+    () => {
+      // The command is on a line of its own, without a prompt: `later`
+      // above printed its text after the prompt, and the shell prompts
+      // only after a command.
+      const seen = [];
+      for (const name of readdirSync(quickLogs)) {
+        const file = join(quickLogs, name);
+        const size = statSync(file).size;
+        seen.push(`${name} ${size} bytes`);
+        if (size < FLOOD_BYTES) continue;
+        const text = readFileSync(file, "utf8");
+        const command = text.includes(`\nlater-lines 5 ${FLOOD_LINES}\n`);
+        const end = text.includes(`\nline ${FLOOD_LINES}\n`);
+        if (command && end) return { file, size };
+        seen[seen.length - 1] += ` (command ${command}, last line ${end})`;
+      }
+      throw new Error(`no log of ${FLOOD_BYTES} bytes yet: ${seen.join("; ")}`);
+    },
+    90000,
+  );
+  if (
+    (await activeTab()) !== b ||
+    !(await evaluate(`document.querySelector('${slot(a)}').hidden`))
+  ) {
+    fail("tab A was shown before its log was checked");
+  }
+  await previousTab();
+  await until("the flood's end on tab A's screen", async () =>
+    (await screenOfTab(a)).includes(`line ${FLOOD_LINES}`),
+  );
+  // A hidden terminal parses its output too, so the end above can be there
+  // before tab A is shown: wait until it is shown and its terminal holds
+  // the keys, or the next keys reach tab B (still focused) or nothing.
+  await until(
+    "tab A shown after the flood",
+    async () => (await activeTab()) === a,
+  );
+  const terminalOfA = JSON.stringify(`${slot(a)} .terminal textarea`);
+  await until("tab A's terminal holding the keys", () =>
+    evaluate(
+      `document.activeElement === document.querySelector(${terminalOfA})`,
+    ),
+  );
+  step(
+    "over 3 MiB sent to a hidden tab was read and logged while it stayed hidden",
+  );
 
   // A bell marks a tab that is not shown, more than output does (#106).
   await type("bell 1\r");
@@ -18924,7 +18995,7 @@ async function multiSend({
     }
     await screenshot("multi-send-paste");
     await clickOn(`${slot(b)} [data-paste=send]`);
-    // Held output is written once a hidden tab is shown.
+    // Every member has the lines, shown or not.
     for (const tab of [b, a, d]) {
       await show(tab);
       await until(`the pasted lines in tab ${tab}`, async () => {

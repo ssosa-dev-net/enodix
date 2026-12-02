@@ -236,7 +236,7 @@ vault_*` (Unix). Smoke: `noKeychain` (after `vaultUpkeep`, restarts with
   `OPEN_RS_TARGET`, a folder as `\\wsl$\<distro>\…`). Deleting the
   WebDriver session leaves the app running: `quit` kills the driver's
   process tree. The multi-send check reads the first session after
-  Ctrl+PageUp (a hidden tab holds its output). Selectors are scoped to
+  Ctrl+PageUp (written when a hidden tab held its output, before #102). Selectors are scoped to
   the session's `.slot[data-tab=…]`: with two panes there are two
   `.slot[data-active]`. Fixes: `update::InstallKind::Package`
   (`PACKAGE_MARKER` `package.txt` in the resource folder;
