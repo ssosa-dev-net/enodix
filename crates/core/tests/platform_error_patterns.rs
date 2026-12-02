@@ -25,10 +25,27 @@ fn lines_that_refuse_a_command_match() {
                 "% Unknown command or computer name, or unable to find computer address",
                 "% Bad IP address or host name",
                 "Command rejected: Bad mask",
+                "% Please define a domain-name first.",
             ],
         ),
-        ("eos", &["% Invalid input", "% Incomplete command"]),
-        ("frr", &["% Unknown command: foo", "% Command incomplete"]),
+        (
+            "eos",
+            &[
+                "% Invalid input",
+                "% Incomplete command",
+                "% Unavailable command (not supported on this hardware platform)",
+            ],
+        ),
+        (
+            "frr",
+            &[
+                "% Unknown command: foo",
+                "% Command incomplete",
+                "% Specify remote-as or peer-group commands first",
+                "% Malformed address",
+                "% Can't find route-map foo",
+            ],
+        ),
         (
             "nxos",
             &[

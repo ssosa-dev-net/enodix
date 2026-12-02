@@ -300,7 +300,7 @@ const PASSWORD_PROMPT: &str = r"(?i)password:\s*$";
 /// command. Other `%` lines are informational (`% Interface Gi1 IPv4
 /// disabled ...`, `% Warning: ...`, `% Generating 2048 bit RSA keys`) and
 /// do not stop a host.
-const PERCENT_ERRORS: &str = r"^(% ?(Invalid|Incomplete|Ambiguous|Unknown|Unrecognized|Unrecognised|Bad|Error)|Command rejected)";
+const PERCENT_ERRORS: &str = r"^(% ?(Invalid|Incomplete|Ambiguous|Unknown|Unrecognized|Unrecognised|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Command rejected)";
 
 /// The definitions the app ships. Every value but NX-OS's passes the
 /// containerlab suite's platform checks (paging off, privileged mode, the
@@ -354,7 +354,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         file_folder: None,
         // vtysh: `% Unknown command: x`, `% Command incomplete`.
         error_patterns: Some(
-            r"^(% ?(Unknown|Command incomplete|Incomplete|Ambiguous|Invalid|Bad|Error)|Unknown command)",
+            r"^(% ?(Unknown|Command incomplete|Incomplete|Ambiguous|Invalid|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Unknown command)",
         ),
     },
     BuiltInPlatform {
@@ -391,7 +391,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         file_folder: Some("bootflash:"),
         // `% Invalid command at '^' marker.`, `Syntax error while parsing`, `ERROR: ...`.
         error_patterns: Some(
-            r"^(% ?(Invalid|Incomplete|Ambiguous|Unknown|Unrecognized|Bad|Error)|Syntax error|ERROR:|Invalid command|Unknown command)",
+            r"^(% ?(Invalid|Incomplete|Ambiguous|Unknown|Unrecognized|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Syntax error|ERROR:|Invalid command|Unknown command)",
         ),
     },
     BuiltInPlatform {

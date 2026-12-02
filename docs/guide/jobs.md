@@ -110,6 +110,11 @@ The built-in patterns match the messages that say a command was refused
 messages only inform and do not stop a host: warnings, syslog lines such as
 `%LINK-3-UPDOWN`, and `%` notes such as `% Interface ... IPv4 disabled`.
 
+A refusal whose message does not start with a refusal word is not caught,
+for example IOS `% 10.0.0.0 overlaps with Loopback0` or EOS
+`% Address 10.1.1.1/24 is already assigned to interface Ethernet2`. Add a
+pattern for it in `_platforms.yaml` if you need to stop at it.
+
 There are two ways out when a snippet is expected to print a matching line:
 
 - Tick **Carry on after errors** on the snippet step (or save the job with

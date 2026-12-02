@@ -244,9 +244,11 @@ Cancelled`. A `HostKey` question is answered `Cancel` and a login
   command; NOT run by the implementer, the orchestrator runs it). Smoke:
   the snippet step's checkbox is off and pre-flight names frr's rule.
   The built-in patterns match `%` lines only in their refusal forms
-  (`% Invalid|Incomplete|Ambiguous|Unknown|Bad|Error...`), so informational
+  (`% Invalid|Incomplete|Ambiguous|Unknown|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please...`), so informational
   `%` lines do not stop a host (`tests/platform_error_patterns.rs`).
-  Known limits: a pattern that matches a legitimate output line (a
+  Known limits: a refusal a prefix cannot catch (IOS `% 10.0.0.0
+  overlaps with Loopback0`, EOS `% Address ... is already assigned to
+  interface ...`) does not stop a host; a pattern that matches a legitimate output line (a
   `show` printing `% Invalid...`) stops the host: carry on, or change
   `error_patterns` in `_platforms.yaml`; an echo wrapped over
   several lines is only skipped on its first line; a device that prints
