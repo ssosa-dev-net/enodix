@@ -367,6 +367,16 @@ export interface PlatformDefinition {
    * command: a snippet job stops a host at the first (#156).
    */
   errorPatterns: string | null;
+  /**
+   * A pattern for the whole last line of a pager waiting for a key
+   * (`--More--`): a job answers it with a space and keeps nothing of it
+   * (#157).
+   */
+  pagerPattern: string | null;
+  /** Seconds a host may stay quiet before a job fails it, if the job sets none (#157). */
+  quietTimeout: string | null;
+  /** Seconds one command may take, if the job sets none (#157). */
+  commandTimeout: string | null;
   /** Where files belong on the device, as it writes the path (`flash:`). */
   fileFolder: string | null;
 }

@@ -22,6 +22,9 @@
     | "showConfig"
     | "ignoredLines"
     | "errorPatterns"
+    | "pagerPattern"
+    | "quietTimeout"
+    | "commandTimeout"
     | "fileFolder";
   const FIELDS: readonly {
     key: Field;
@@ -72,6 +75,30 @@
       note: "Output lines in which the device reports a refused command. A snippet job stops a host at the first such line, unless the job carries on after errors.",
     },
     {
+      key: "pagerPattern",
+      id: "pager-pattern",
+      label: "Pager",
+      mono: true,
+      placeholder: "optional, e.g. --More--",
+      note: "The whole last line of a pager waiting for a key. A job answers it with a space and keeps nothing of it; blank: pagers are not answered.",
+    },
+    {
+      key: "quietTimeout",
+      id: "quiet-timeout",
+      label: "Quiet time (seconds)",
+      mono: false,
+      placeholder: "optional, default 60",
+      note: "How long a host may stay quiet without its prompt before a job fails it, unless the job sets its own.",
+    },
+    {
+      key: "commandTimeout",
+      id: "command-timeout",
+      label: "Longest command (seconds)",
+      mono: false,
+      placeholder: "optional, default 1800",
+      note: "How long one command may go on showing output without getting back to the prompt, unless the job sets its own.",
+    },
+    {
       key: "fileFolder",
       id: "file-folder",
       label: "File folder",
@@ -115,6 +142,9 @@
         showConfig: definition.showConfig ?? "",
         ignoredLines: definition.ignoredLines ?? "",
         errorPatterns: definition.errorPatterns ?? "",
+        pagerPattern: definition.pagerPattern ?? "",
+        quietTimeout: definition.quietTimeout ?? "",
+        commandTimeout: definition.commandTimeout ?? "",
         fileFolder: definition.fileFolder ?? "",
       },
     };
@@ -135,6 +165,9 @@
       showConfig: value(form.values.showConfig),
       ignoredLines: value(form.values.ignoredLines),
       errorPatterns: value(form.values.errorPatterns),
+      pagerPattern: value(form.values.pagerPattern),
+      quietTimeout: value(form.values.quietTimeout),
+      commandTimeout: value(form.values.commandTimeout),
       fileFolder: value(form.values.fileFolder),
     };
   }
@@ -180,6 +213,9 @@
         showConfig: null,
         ignoredLines: null,
         errorPatterns: null,
+        pagerPattern: null,
+        quietTimeout: null,
+        commandTimeout: null,
         fileFolder: null,
       }),
     };

@@ -41,6 +41,8 @@
 //! | line                  | effect                                          |
 //! |-----------------------|-------------------------------------------------|
 //! | `lines <n>`           | paged: [`PAGE_LENGTH`] lines, then [`MORE`]; any key but `q` shows the next page |
+//! | `retype <ms> ...`     | redraws the prompt and the line as typed, no line break, then quiet for `<ms>`, then the line break and the prompt |
+//! | `splitmore <n> <ms>`  | like `lines <n>`, the pager line in two reads `<ms>` apart |
 //! | `terminal length <n>` | pages of `n` lines; `0` turns paging off        |
 //! | `enable`              | asks [`ENABLE_QUESTION`] (input not echoed); [`ENABLE_SECRET`] gives the `#` prompt, a wrong one asks again, three wrong print [`BAD_SECRETS`] |
 //! | `disable`             | back to the unprivileged prompt                 |
@@ -445,6 +447,9 @@ pub struct ServerQuirks {
     shell_banner: Mutex<Option<Vec<u8>>>,
     input_delay: Mutex<Option<Duration>>,
     refuse_forwarding: AtomicBool,
+    /// A device wipes its `--More--` as IOS does (backspaces, blanks,
+    /// backspaces) instead of with an escape sequence.
+    ios_erase: AtomicBool,
     print_before_shell_without_end: AtomicBool,
     /// Login attempts by the password method, and keyboard-interactive
     /// logins started, over all connections.
@@ -472,6 +477,12 @@ pub struct GroupSizes {
 }
 
 impl ServerQuirks {
+    /// From now on, a device-mode shell wipes its [`MORE`] as IOS does:
+    /// backspaces, blanks, backspaces.
+    pub fn erase_like_ios(&self) {
+        self.ios_erase.store(true, Ordering::SeqCst);
+    }
+
     /// How many times a client tried the password method.
     pub fn password_attempts(&self) -> usize {
         self.password_attempts.load(Ordering::SeqCst)
@@ -1780,6 +1791,26 @@ impl ScriptedShell {
                 }
                 session.data(channel, numbered_lines(count))?;
             }
+            // Like `lines`, but the pager line arrives in two reads, `<ms>`
+            // apart.
+            Some("splitmore") if device && state.page_length > 0 => {
+                let count: u32 = words.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                let millis: u64 = words.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                let page = state.page_length;
+                state.waiting = Waiting::More {
+                    next: page + 1,
+                    last: count.max(page + 1),
+                };
+                session.data(channel, numbered_range(1, page))?;
+                session.data(channel, b" --Mo".to_vec())?;
+                drip_lines(
+                    channel,
+                    session,
+                    vec![b"re-- ".to_vec()],
+                    Duration::from_millis(millis),
+                );
+                return Ok(());
+            }
             Some("flood") => {
                 let prompt = self.prompt(channel);
                 let state = self.channels.entry(channel).or_default();
@@ -2025,6 +2056,17 @@ impl ScriptedShell {
                 state.waiting = Waiting::Nothing;
                 return Ok(());
             }
+            // Redraws the prompt and the line as typed (as a line editor
+            // does), without a line break, and stays quiet for `<ms>`.
+            Some("retype") if device => {
+                let millis: u64 = words.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                let prompt = self.prompt(channel);
+                let redraw = [prompt.clone(), line.trim().as_bytes().to_vec()].concat();
+                let rest = [b"\r\n".to_vec(), prompt].concat();
+                session.data(channel, redraw)?;
+                drip_lines(channel, session, vec![rest], Duration::from_millis(millis));
+                return Ok(());
+            }
             Some("drip") if device => {
                 let count: u32 = words.next().and_then(|n| n.parse().ok()).unwrap_or(0);
                 let millis: u64 = words.next().and_then(|n| n.parse().ok()).unwrap_or(0);
@@ -2168,7 +2210,13 @@ impl ScriptedShell {
             Waiting::Login { typed } => typed.push(byte),
             Waiting::More { next, last } => {
                 let (next, last) = (*next, *last);
-                session.data(channel, ERASE_MORE)?;
+                if self.quirks.ios_erase.load(Ordering::SeqCst) {
+                    let back = vec![8u8; MORE.len()];
+                    let erase = [back.clone(), vec![b' '; MORE.len()], back].concat();
+                    session.data(channel, erase)?;
+                } else {
+                    session.data(channel, ERASE_MORE)?;
+                }
                 let end = next.saturating_add(state.page_length.max(1) - 1);
                 if byte == b'q' || end >= last {
                     if byte != b'q' {

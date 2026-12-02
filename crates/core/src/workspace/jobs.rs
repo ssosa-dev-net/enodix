@@ -14,6 +14,9 @@
 //! Push:
 //!   snippet: Banner
 //!   carry_on: true            # optional: carry on after errors (#156)
+//!   quiet_timeout: 120        # optional: seconds quiet before a host fails (#157)
+//!   command_timeout: 3600     # optional: seconds one command may take (#157)
+//!   parallel: 5               # optional: hosts at once (#157)
 //!   folder: Madrid
 //! Check r1:
 //!   script: scripts/check.py  # a Python script, relative to the root
@@ -32,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
 use super::{scalar_text, HostId};
-use crate::job::{JobStep, JobTarget};
+use crate::job::{JobSettings, JobStep, JobTarget};
 
 /// The file at the workspace root holding the saved jobs.
 pub const JOBS_FILE: &str = "_jobs.yaml";
@@ -41,6 +44,9 @@ const SNIPPET: &str = "snippet";
 const SCRIPT: &str = "script";
 const ANSWERS: &str = "answers";
 const CARRY_ON: &str = "carry_on";
+const QUIET_TIMEOUT: &str = "quiet_timeout";
+const COMMAND_TIMEOUT: &str = "command_timeout";
+const PARALLEL: &str = "parallel";
 const FOLDER: &str = "folder";
 const FILTER: &str = "filter";
 const HOST: &str = "host";
@@ -61,6 +67,11 @@ pub struct SavedJob {
     /// answers are never read into the job. Never written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ignored_answers: Vec<String>,
+    /// What the job sets for itself (#157): its quiet time, its longest
+    /// command, how many hosts run at once. A job saved before these
+    /// existed sets none.
+    #[serde(default, skip_serializing_if = "JobSettings::is_empty")]
+    pub settings: JobSettings,
 }
 
 impl SavedJob {
@@ -71,6 +82,7 @@ impl SavedJob {
             step,
             target,
             ignored_answers: Vec::new(),
+            settings: JobSettings::default(),
         }
     }
 }
@@ -162,6 +174,7 @@ fn parse(name: &str, definition: &Value) -> Result<SavedJob, String> {
     let mut targets = Vec::new();
     let mut answers = None;
     let mut carry_on = None;
+    let mut settings = JobSettings::default();
     for (key, value) in fields {
         let key = scalar_text(key).ok_or("keys must be text")?;
         let text = || scalar_text(value).ok_or_else(|| format!("`{key}` must be text"));
@@ -177,6 +190,12 @@ fn parse(name: &str, definition: &Value) -> Result<SavedJob, String> {
                     Value::Null => false,
                     _ => return Err(format!("`{key}` must be true or false")),
                 })
+            }
+            QUIET_TIMEOUT => settings.quiet_timeout = whole_number(&key, value)?,
+            COMMAND_TIMEOUT => settings.command_timeout = whole_number(&key, value)?,
+            PARALLEL => {
+                settings.parallel =
+                    whole_number(&key, value)?.map(|n| usize::try_from(n).unwrap_or(usize::MAX))
             }
             SCRIPT => steps.push(JobStep::Script { path: text()? }),
             FOLDER => targets.push(JobTarget::Folder {
@@ -231,7 +250,20 @@ fn parse(name: &str, definition: &Value) -> Result<SavedJob, String> {
         step,
         target,
         ignored_answers,
+        settings,
     })
+}
+
+/// A setting written as a whole number (`None` for null).
+fn whole_number(key: &str, value: &Value) -> Result<Option<u64>, String> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Number(number) => number
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("`{key}` must be a whole number")),
+        _ => Err(format!("`{key}` must be a whole number")),
+    }
 }
 
 /// A `folder` target's path: `folder:` alone is the root.
@@ -373,11 +405,13 @@ pub(super) fn clean(job: &SavedJob) -> Result<SavedJob, String> {
                 ),
             },
         };
+    job.settings.check()?;
     Ok(SavedJob {
         name: name.to_string(),
         step,
         target,
         ignored_answers: job.ignored_answers.clone(),
+        settings: job.settings.clone(),
     })
 }
 
@@ -407,6 +441,15 @@ fn to_value(job: &SavedJob) -> Value {
         }
         // Refused by `clean`.
         JobStep::ConfigBackup | JobStep::Enrich | JobStep::SendFile { .. } => {}
+    }
+    for (key, value) in [
+        (QUIET_TIMEOUT, job.settings.quiet_timeout),
+        (COMMAND_TIMEOUT, job.settings.command_timeout),
+        (PARALLEL, job.settings.parallel.map(|n| n as u64)),
+    ] {
+        if let Some(value) = value {
+            definition.insert(key.into(), value.into());
+        }
     }
     match &job.target {
         JobTarget::Folder { path } => definition.insert(FOLDER.into(), path.as_str().into()),

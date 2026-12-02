@@ -6,6 +6,7 @@
 import { untrack } from "svelte";
 import {
   planSavedJob,
+  type JobSettings,
   type JobStep,
   type ShownPlan,
   type JobTarget,
@@ -185,8 +186,9 @@ export async function saveJobAs(
   name: string,
   step: JobStep,
   target: JobTarget,
+  settings: JobSettings = {},
 ) {
-  apply(await api.saveJob(null, { name, step, target }));
+  apply(await api.saveJob(null, { name, step, target, settings }));
 }
 
 /** Asks for a new name for the saved job `job`. */
@@ -202,6 +204,7 @@ export function renameJob(job: SavedJob) {
             name: values.name,
             step: job.step,
             target: job.target,
+            settings: job.settings ?? {},
           }),
         );
       }),

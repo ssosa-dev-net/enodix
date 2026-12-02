@@ -257,6 +257,49 @@ Cancelled`. A `HostKey` question is answered `Cancel` and a login
   `error_patterns` in `_platforms.yaml`; an echo wrapped over
   several lines is only skipped on its first line; a device that prints
   its error only after the prompt is not seen.
+- Timeouts you can set and the pager (#157, `job/settings.rs`, `job/run.rs`).
+  `JobSettings { quiet_timeout, command_timeout, parallel }` (all
+  `Option`, seconds and a count; camelCase over IPC, `snake_case` keys in
+  `_jobs.yaml`, written only when set; `check()` holds seconds to 1..=86400
+  (`platform::MAX_TIMEOUT_SECONDS`) and `parallel` to 1..=`MAX_PARALLEL`).
+  `SavedJob.settings` (`#[serde(default)]`: older jobs read as none; a bad
+  value is a problem on the file / a refused save). `JobPlan::with_settings`
+  (shell `job_plan` takes `settings`; `plan_saved` applies the saved job's)
+  sets `default_parallel` and, for snippet and config backup hosts,
+  `PlannedHost.timeouts: HostTimeouts { quiet, longest }`, each a
+  `Timeout { seconds, source: job | platform | default }`: the job's over the
+  definition's (`quiet_timeout`, `command_timeout` in `HostWork.pace`) over the
+  app's. A host whose source is not `default` runs with that value
+  (`HostRunner::drive` overrides `options.command_timeout` / `command_limit`
+  for the host); `default` keeps the `JobOptions` value, so tests that pass a
+  short `JobOptions.command_timeout` still work and pre-flight shows the
+  app's 60 / 1800. Script, filling in and file jobs have no `timeouts`
+  (the Jobs tab hides the two inputs there; hosts at once stays). A change of
+  a setting in the Jobs tab plans again (`change` event), so pre-flight shows
+  the sources; saving the job (`SaveJobForm` `settings`) keeps them, and
+  the rename keeps them too. A pager: `HostWork.pace.pager` (the definition's
+  `pager_pattern`, built in `PAGER` for all six) is compiled whole-line into
+  `Patterns.pager`; `wait_for` treats the line being shown matching it, and
+  not ending with the line just sent (`last_sent`, set by `HostRunner::send`; prompt and typed text, or the typed text alone, is never a pager), as a pager once nothing
+  arrives for `PAGER_SETTLE` (200 ms): it writes a space to the session
+  (`HostRunner.session`), calls `PlainText::clear_line` (so the pager text is
+  never kept, whatever erase sequence the device sends after it) and counts
+  the answer as output for the quiet time. Applies to every `wait_for` (login,
+  privilege, paging off, each line, the backup). A definition with a blank
+  `pager_pattern` is never answered (the host fails as before after the quiet
+  time). Tests (`edge_jobs.rs`): quiet time and precedence, longest command,
+  hosts at once, settings checks and old saved jobs, built-in pager forms,
+  pager answered (output exactly the numbered lines), the IOS backspace erase
+  form, a pager line split across two reads (`splitmore`), `--More--(34%)`,
+  and not answered in a redrawn line that is the text sent (`retype`, which
+  fails without `last_sent`) or with the pattern cleared; `saved_jobs.rs` round trip;
+  `JobTab.test.ts`; the lab: `lab_pager` (`Check::Pager`: `paging_on` then
+  `paging_command`; passes against the device-mode server in
+  `containerlab.rs`, NOT run on the lab). Smoke: the two inputs and the
+  per-host timing text. Known limits: a pager whose line does not match
+  the pattern is not answered; a pager that appears only after output with
+  no pause is answered once the device is quiet for 200 ms; the answer is
+  always a space.
 - Job results (#44, `src/job/results.rs`, `src/diff.rs`). `RunStore::
 new(root)` (shell: `DataFolders::jobs`, never a workspace; since #128
   the local data folder's `jobs` on Windows, `release-linux.md`):

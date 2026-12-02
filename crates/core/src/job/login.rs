@@ -267,6 +267,7 @@ impl LoginBackup {
             lines: Vec::new(),
             shown_lines: Vec::new(),
             error_patterns: None,
+            pace: super::Pace::of(definition),
             backup: Some(BackupWork {
                 command,
                 ignored_lines: given(&definition.ignored_lines),
@@ -289,6 +290,10 @@ impl LoginBackup {
                 platform_in_use: Some(platform.clone()),
                 platform_warning: None,
                 on_error: None,
+                timeouts: Some(super::HostTimeouts::resolve(
+                    &work.pace,
+                    &super::JobSettings::default(),
+                )),
                 destination: None,
                 host_keys: None,
                 work,

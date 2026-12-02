@@ -8,16 +8,22 @@
   import { sizeText } from "./files";
   import {
     cancelJob,
+    DEFAULT_COMMAND_SECONDS,
     DEFAULT_PARALLEL,
+    DEFAULT_FILE_PARALLEL,
+    DEFAULT_QUIET_SECONDS,
     listScripts,
     MAX_PARALLEL,
+    MAX_TIMEOUT_SECONDS,
     outcomeText,
     planJob,
     SCRIPT_OUTPUT,
     stepTitle,
     type ErrorRule,
     type HostState,
+    type HostTimeouts,
     type JobPlan,
+    type JobSettings,
     type JobStep,
     type SaveOutcome,
     type ShownPlan,
@@ -137,15 +143,50 @@
    * planned again from here). */
   let refused = $state(false);
   /** How many hosts run at once. */
+  // Before a plan, the default for this kind of job: a file job's differs,
+  // and any other number would be sent as the job's own setting.
   let parallel = $state<number | null>(
-    initial?.defaultParallel ?? DEFAULT_PARALLEL,
+    initial?.settings?.parallel ??
+      initial?.defaultParallel ??
+      (sending ? DEFAULT_FILE_PARALLEL : DEFAULT_PARALLEL),
   );
+  /** What a saved job set for itself: kept even when it equals the default. */
+  const savedParallel = initial?.settings?.parallel ?? null;
   const parallelValid = $derived(
     parallel !== null &&
       Number.isInteger(parallel) &&
       parallel >= 1 &&
       parallel <= MAX_PARALLEL,
   );
+  /** The quiet time and the longest command the job sets, in seconds (null:
+   * the platform's, else the app's: #157). */
+  let quiet = $state<number | null>(initial?.settings?.quietTimeout ?? null);
+  let longest = $state<number | null>(
+    initial?.settings?.commandTimeout ?? null,
+  );
+  const timesValid = $derived(
+    [quiet, longest].every(
+      (seconds) =>
+        seconds === null ||
+        (Number.isInteger(seconds) &&
+          seconds >= 1 &&
+          seconds <= MAX_TIMEOUT_SECONDS),
+    ),
+  );
+  /** Whether the job has times of its own to set (it drives devices). */
+  const timed = $derived(!usesPython && !sending);
+  /** What the job sets for itself: what differs from the built-in defaults. */
+  const settings = $derived<JobSettings>({
+    ...(timed && quiet !== null ? { quietTimeout: quiet } : {}),
+    ...(timed && longest !== null ? { commandTimeout: longest } : {}),
+    ...(parallel !== null &&
+    // Against the app's own default, not the plan's: a replan with this
+    // job's settings reports its own hosts at once as the default.
+    (parallel === savedParallel ||
+      parallel !== (sending ? DEFAULT_FILE_PARALLEL : DEFAULT_PARALLEL))
+      ? { parallel }
+      : {}),
+  });
   let error = $state<string | null>(null);
   let busy = $state(false);
 
@@ -215,7 +256,7 @@
   /** Plans with the answers so far; asks for missing variables first. */
   function preflight() {
     return attempt(async () => {
-      const planned = await planJob(target, jobStep());
+      const planned = await planJob(target, jobStep(), settings);
       // The plan shown before is forgotten by the shell.
       showPlan(subject, planned.id);
       // A number the user changed is kept when planning again.
@@ -279,6 +320,19 @@
     return "No error patterns: carries on after errors";
   }
 
+  /** What pre-flight says of a host's two times, and where each is from. */
+  function timesText(timeouts: HostTimeouts | undefined): string {
+    if (!timeouts) return "";
+    const from = {
+      job: "the job's",
+      platform: "its platform's",
+      default: "the default",
+    };
+    const one = (name: string, time: HostTimeouts["quiet"]) =>
+      `${name} ${time.seconds} s (${from[time.source]})`;
+    return `${one("Quiet time", timeouts.quiet)}, ${one("longest command", timeouts.longest)}`;
+  }
+
   function sourceText(platform: PlatformInUse | undefined): string {
     if (platform?.source === "changed") return " (changed by the workspace)";
     if (platform?.source === "workspace") return " (the workspace's)";
@@ -298,6 +352,7 @@
       // value does (#89): approve it, or plan without its hosts.
       plan.unapprovedPlatforms.length === 0 &&
       parallelValid &&
+      timesValid &&
       scriptOff === null &&
       (plan.production.length === 0 || productionConfirmed),
   );
@@ -678,6 +733,7 @@
                     ? `Platform ${host.platform}${sourceText(host.platformInUse)}`
                     : "",
                   errorRuleText(host.onError),
+                  timesText(host.timeouts),
                   host.environment === "production" ? "production" : "",
                 ]
                   .filter(Boolean)
@@ -755,9 +811,49 @@
         <span class="hint">1 to {MAX_PARALLEL}</span>
       </label>
     {/if}
+    {#if timed}
+      <div class="times" data-job-times>
+        <label data-job-quiet>
+          <span>Quiet time</span>
+          <input
+            type="number"
+            name="job-quiet-timeout"
+            min="1"
+            max={MAX_TIMEOUT_SECONDS}
+            step="1"
+            placeholder={String(DEFAULT_QUIET_SECONDS)}
+            bind:value={quiet}
+            aria-invalid={!timesValid}
+            onchange={() => timesValid && void preflight()}
+          />
+          <span class="hint"
+            >seconds without output before a host fails; empty: its platform's,
+            else {DEFAULT_QUIET_SECONDS}</span
+          >
+        </label>
+        <label data-job-longest>
+          <span>Longest command</span>
+          <input
+            type="number"
+            name="job-command-timeout"
+            min="1"
+            max={MAX_TIMEOUT_SECONDS}
+            step="1"
+            placeholder={String(DEFAULT_COMMAND_SECONDS)}
+            bind:value={longest}
+            aria-invalid={!timesValid}
+            onchange={() => timesValid && void preflight()}
+          />
+          <span class="hint"
+            >seconds one command may take; empty: its platform's, else {DEFAULT_COMMAND_SECONDS}</span
+          >
+        </label>
+      </div>
+    {/if}
     {#if !backingUp && !enriching}
       <div class="save-row">
         <SaveJobForm
+          {settings}
           step={plan.step}
           {target}
           suggested={`${stepTitle(plan.step)} on ${label}`}
@@ -1114,6 +1210,27 @@
     font-weight: var(--weight-semibold);
   }
 
+  .times {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1-5);
+  }
+  .times label {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+  }
+  .times input {
+    width: 6rem;
+  }
+  .times input[aria-invalid="true"] {
+    border-color: var(--danger);
+  }
+  .times .hint {
+    color: var(--muted, inherit);
+    font-size: var(--text-sm);
+  }
   .parallel {
     display: flex;
     flex-wrap: wrap;

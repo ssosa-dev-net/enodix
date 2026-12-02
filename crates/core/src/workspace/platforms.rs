@@ -9,9 +9,13 @@
 //!   privilege_command: enable     #   disable_paging, privilege_command,
 //!   privilege_prompt: 'Password:' #   privilege_prompt, show_config,
 //!   show_config: /export          #   ignored_lines, file_folder,
-//!                                 #   error_patterns
+//!                                 #   error_patterns, pager_pattern,
+//!                                 #   quiet_timeout, command_timeout
 //!   file_folder: 'flash:'         # where files belong on the device
 //!   error_patterns: '^% '         # lines that mean a command was refused
+//!   pager_pattern: '--More--'     # a pager waiting for a key (answered)
+//!   quiet_timeout: 120            # seconds quiet before a host fails
+//!   command_timeout: 3600         # seconds one command may take
 //! eos:                            # a built-in name: changes only the keys
 //!   disable_paging: terminal pager 0  # given ('' clears a built-in value)
 //! ```
@@ -27,15 +31,16 @@ use serde_norway::{Mapping, Value};
 use super::scalar_text;
 use crate::platform::{
     built_in_platform, built_in_platforms, same, BuiltInPlatform, ListedPlatform,
-    PlatformDefinition, PlatformSource, DISABLE_PAGING, ERROR_PATTERNS, FILE_FOLDER, IGNORED_LINES,
-    OTHER_NAMES, PRIVILEGE_COMMAND, PRIVILEGE_PROMPT, PROMPT, SHOW_CONFIG,
+    PlatformDefinition, PlatformSource, COMMAND_TIMEOUT, DISABLE_PAGING, ERROR_PATTERNS,
+    FILE_FOLDER, IGNORED_LINES, OTHER_NAMES, PAGER_PATTERN, PRIVILEGE_COMMAND, PRIVILEGE_PROMPT,
+    PROMPT, QUIET_TIMEOUT, SHOW_CONFIG,
 };
 
 /// The file at the workspace root holding its platform definitions.
 pub const PLATFORMS_FILE: &str = "_platforms.yaml";
 
 /// The optional text values, in file order after the prompt.
-const OPTIONAL: [&str; 7] = [
+const OPTIONAL: [&str; 10] = [
     DISABLE_PAGING,
     PRIVILEGE_COMMAND,
     PRIVILEGE_PROMPT,
@@ -43,6 +48,9 @@ const OPTIONAL: [&str; 7] = [
     IGNORED_LINES,
     FILE_FOLDER,
     ERROR_PATTERNS,
+    PAGER_PATTERN,
+    QUIET_TIMEOUT,
+    COMMAND_TIMEOUT,
 ];
 
 /// The definitions of the platforms file (`document`) and the built-in
@@ -180,7 +188,7 @@ fn optional_value(key: &str, value: Option<String>) -> Option<String> {
 }
 
 /// The optional values of `definition`, in [`OPTIONAL`] order.
-fn optional_values(definition: &mut PlatformDefinition) -> [&mut Option<String>; 7] {
+fn optional_values(definition: &mut PlatformDefinition) -> [&mut Option<String>; 10] {
     [
         &mut definition.disable_paging,
         &mut definition.privilege_command,
@@ -189,6 +197,9 @@ fn optional_values(definition: &mut PlatformDefinition) -> [&mut Option<String>;
         &mut definition.ignored_lines,
         &mut definition.file_folder,
         &mut definition.error_patterns,
+        &mut definition.pager_pattern,
+        &mut definition.quiet_timeout,
+        &mut definition.command_timeout,
     ]
 }
 
@@ -207,6 +218,9 @@ fn own(name: &str, values: &Value) -> Result<PlatformDefinition, String> {
         ignored_lines: None,
         file_folder: None,
         error_patterns: None,
+        pager_pattern: None,
+        quiet_timeout: None,
+        command_timeout: None,
     };
     for (key, value) in OPTIONAL.into_iter().zip(optional_values(&mut definition)) {
         *value = optional_value(key, text(fields, key)?);

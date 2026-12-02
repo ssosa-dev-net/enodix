@@ -352,6 +352,13 @@ impl PlainText {
         out
     }
 
+    /// Forgets the unfinished last line (what a pager showed, once it is
+    /// answered): the cursor goes back to its start.
+    pub fn clear_line(&mut self) {
+        self.line.clear();
+        self.cursor = 0;
+    }
+
     /// The unfinished last line as it shows now, without trailing blanks
     /// (such as a prompt waiting for input). It stays unfinished.
     pub fn current_line(&self) -> String {

@@ -790,3 +790,42 @@ fn a_snippet_step_without_carry_on_reads_as_off() {
         serde_json::from_str(r#"{"kind":"snippet","name":"Show","carryOn":true}"#).unwrap();
     assert!(matches!(on, JobStep::Snippet { carry_on: true, .. }));
 }
+
+/// A job's own times and hosts at once (#157) are kept in the jobs file,
+/// written only when set; the saved job planned carries them; an edit
+/// out of range is refused.
+#[test]
+fn a_saved_job_keeps_its_times_and_hosts_at_once() {
+    use enodix_core::job::JobSettings;
+    let (_temp, root) = fixture_copy("jobs");
+    let mut workspace = Workspace::open(&root).unwrap();
+    let mut timed = job("Timed", snippet("Interface"), folder("Paris"));
+    timed.settings = JobSettings {
+        quiet_timeout: Some(120),
+        command_timeout: Some(900),
+        parallel: Some(3),
+    };
+    workspace.save_job(None, &timed).unwrap();
+    let text = read(&root, JOBS_FILE);
+    assert!(
+        text.contains(
+            "Timed:\n  snippet: Interface\n  quiet_timeout: 120\n  command_timeout: 900\n  parallel: 3\n  folder: Paris\n"
+        ),
+        "{text}"
+    );
+    let reloaded = Workspace::open(&root).unwrap();
+    assert_eq!(
+        reloaded.saved_job("Timed").unwrap().settings,
+        timed.settings
+    );
+    let planned = plan_saved(&reloaded, "Timed").unwrap();
+    assert_eq!(planned.settings, timed.settings);
+    assert_eq!(planned.default_parallel, 3);
+    assert!(planned.hosts.iter().all(|host| {
+        let times = host.timeouts.unwrap();
+        times.quiet.seconds == 120 && times.longest.seconds == 900
+    }));
+
+    timed.settings.parallel = Some(99);
+    assert!(workspace.save_job(Some("Timed"), &timed).is_err());
+}

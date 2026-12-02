@@ -161,6 +161,9 @@ struct Defaults {
     /// A command printing more lines than a job's terminal has rows, which
     /// a device that pages would stop in the middle of.
     paging_command: Option<&'static str>,
+    /// A command that turns paging on again (after the platform's turned it
+    /// off), for the check that a pager is answered (#157).
+    paging_on: Option<&'static str>,
 }
 
 impl Platform {
@@ -182,6 +185,7 @@ impl Platform {
             privilege_check: None,
             config_end: None,
             paging_command: None,
+            paging_on: None,
         };
         match self {
             Self::Srlinux => Defaults {
@@ -202,6 +206,8 @@ impl Platform {
                 privilege_check: None,
                 config_end: Some(r"^set / "),
                 paging_command: Some("info flat"),
+                // The CLI of SR Linux does not page.
+                paging_on: None,
             },
             Self::Ceos => Defaults {
                 username: Some("admin"),
@@ -221,6 +227,7 @@ impl Platform {
                 privilege_check: Some(("show privilege", r"(?i)privilege level is 15")),
                 config_end: Some(r"^end$"),
                 paging_command: Some("show running-config all"),
+                paging_on: Some("terminal length 24"),
             },
             Self::Frr => Defaults {
                 username: Some("root"),
@@ -247,6 +254,7 @@ impl Platform {
                 definition: Some("frr"),
                 config_end: Some(r"^end$"),
                 paging_command: Some("show memory"),
+                paging_on: Some("terminal paginate"),
                 ..NONE
             },
             Self::Ios => Defaults {
@@ -262,6 +270,7 @@ impl Platform {
                 privilege_check: Some(("show privilege", r"(?i)privilege level is 15")),
                 config_end: Some(r"^end$"),
                 paging_command: Some("show running-config all"),
+                paging_on: Some("terminal length 24"),
                 ..NONE
             },
             Self::Nxos => Defaults {
@@ -275,6 +284,7 @@ impl Platform {
                 exit: Some("exit"),
                 definition: Some("nxos"),
                 paging_command: Some("show running-config all"),
+                paging_on: Some("terminal length 24"),
                 ..NONE
             },
             Self::Junos => Defaults {
@@ -288,6 +298,7 @@ impl Platform {
                 definition: Some("junos"),
                 config_end: Some(r"^set "),
                 paging_command: Some("show system processes extensive"),
+                paging_on: Some("set cli screen-length 24"),
                 ..NONE
             },
             Self::Other => NONE,
@@ -355,6 +366,8 @@ struct DeviceFile {
     privilege_expect: Option<String>,
     config_end: Option<String>,
     paging_command: Option<String>,
+    /// The command that turns paging on again, for the pager check.
+    paging_on: Option<String>,
     /// The SSH login banner the device sends (`banner login`), as text.
     login_banner: Option<String>,
     /// What the device shows in the shell after the login, before the
@@ -440,6 +453,8 @@ pub struct Device {
     pub config_end: Option<Regex>,
     /// A command printing more lines than a job's terminal has rows.
     pub paging_command: Option<String>,
+    /// A command that turns paging on again (the pager check's first line).
+    pub paging_on: Option<String>,
     /// The lines of the SSH login banner the device sends ([`banner_lines`]);
     /// `None`: the login banner check is not made.
     pub login_banner: Option<Vec<String>>,
@@ -464,6 +479,46 @@ impl Device {
     pub fn host_id(&self) -> HostId {
         HostId::new(format!("{}.yaml", self.name))
     }
+
+    /// The host id of the same device driven by its definition with no
+    /// pager pattern (what the paging check runs).
+    fn plain_host_id(&self) -> HostId {
+        HostId::new(format!("{}.yaml", plain_name(&self.name)))
+    }
+}
+
+/// The name of the host file, and of the definition, with no pager pattern.
+fn plain_name(name: &str) -> String {
+    format!("plain-{name}")
+}
+
+/// The built-in definition `name` as a platforms file entry of its own
+/// (`plain-<name>`) with the pager pattern cleared: its name and the text.
+fn plain_platform(name: &str) -> Option<(String, String)> {
+    let built_in = enodix_core::platform::BUILT_IN_PLATFORMS.iter().find(|p| {
+        p.name.eq_ignore_ascii_case(name)
+            || p.other_names
+                .iter()
+                .any(|other| other.eq_ignore_ascii_case(name))
+    })?;
+    let plain = plain_name(built_in.name);
+    let mut text = format!("{plain}:\n  prompt: {}\n", yaml_text(built_in.prompt));
+    for (key, value) in [
+        ("disable_paging", built_in.disable_paging),
+        ("privilege_command", built_in.privilege_command),
+        ("privilege_prompt", built_in.privilege_prompt),
+        ("show_config", built_in.show_config),
+        ("ignored_lines", built_in.ignored_lines),
+        ("file_folder", built_in.file_folder),
+        ("error_patterns", built_in.error_patterns),
+        ("quiet_timeout", built_in.quiet_timeout),
+        ("command_timeout", built_in.command_timeout),
+    ] {
+        if let Some(value) = value {
+            text.push_str(&format!("  {key}: {}\n", yaml_text(value)));
+        }
+    }
+    Some((plain, text))
 }
 
 /// Compiles a prompt: `pattern`, then optional blanks, at the very end.
@@ -672,6 +727,9 @@ impl Lab {
             let paging_command = device
                 .paging_command
                 .or_else(|| defaults.paging_command.map(str::to_owned));
+            let paging_on = device
+                .paging_on
+                .or_else(|| defaults.paging_on.map(str::to_owned));
             let only = match device.checks {
                 None => None,
                 Some(names) => Some(
@@ -714,6 +772,7 @@ impl Lab {
                 motd,
                 only,
                 paging_command,
+                paging_on,
                 definition,
                 enable_secret,
                 privilege_check,
@@ -782,6 +841,7 @@ impl LabRun {
             )?;
         }
         let mut snippets = String::new();
+        let mut plain_platforms = String::new();
         for device in &lab.devices {
             let mut host = format!(
                 "address: {}\nport: {}\ncredential_profile: {}\n",
@@ -797,6 +857,26 @@ impl LabRun {
                 ));
             }
             write(&format!("{}.yaml", device.name), host)?;
+            // The same definition with its pager pattern cleared, for the
+            // paging check: a pager answered there would hide a paging
+            // command that did not work (#157).
+            if let (Some(definition), Some(_)) = (&device.definition, &device.paging_command) {
+                if let Some((plain, text)) = plain_platform(definition) {
+                    if !plain_platforms.contains(&format!("{plain}:")) {
+                        plain_platforms.push_str(&text);
+                    }
+                    write(
+                        &format!("{}.yaml", plain_name(&device.name)),
+                        format!(
+                            "address: {}\nport: {}\ncredential_profile: {}\nplatform: {}\n",
+                            yaml_text(&device.address),
+                            device.port,
+                            device.name,
+                            yaml_text(&plain),
+                        ),
+                    )?;
+                }
+            }
             if let Some((command, _)) = &device.privilege_check {
                 snippets.push_str(&format!(
                     "{}: {}\n",
@@ -811,6 +891,12 @@ impl LabRun {
                     yaml_text(command)
                 ));
             }
+            if let (Some(on), Some(command)) = (&device.paging_on, &device.paging_command) {
+                snippets.push_str(&format!(
+                    "{}: |\n  {on}\n  {command}\n",
+                    pager_snippet(device)
+                ));
+            }
             snippets.push_str(&format!(
                 "{}: |\n  {}\n  {WRONG_LINE}\n  {}\n",
                 error_snippet(device),
@@ -820,6 +906,9 @@ impl LabRun {
         }
         if !snippets.is_empty() {
             write("_snippets.yaml", snippets)?;
+        }
+        if !plain_platforms.is_empty() {
+            write("_platforms.yaml", plain_platforms)?;
         }
         let mut workspace = Workspace::open(&root).map_err(|error| error.to_string())?;
         // Config backups keep what they fetch under the workspace id.
@@ -945,21 +1034,43 @@ impl LabRun {
         configs: Option<ConfigStore>,
         profiles: &Profiles<'_>,
     ) -> Result<HostResult, String> {
+        self.host_result(manager, device.host_id(), step, configs, profiles)
+            .await
+    }
+
+    /// Runs a job of `step` on the host `id` alone.
+    async fn host_result(
+        &self,
+        manager: &SessionManager,
+        id: HostId,
+        step: JobStep,
+        configs: Option<ConfigStore>,
+        profiles: &Profiles<'_>,
+    ) -> Result<HostResult, String> {
         let plan = job::plan(
             &self.workspace,
             profiles,
-            &JobTarget::Hosts {
-                ids: vec![device.host_id()],
-            },
+            &JobTarget::Hosts { ids: vec![id] },
             &step,
         )
         .map_err(|error| format!("the job could not be planned: {error}"))?;
         if let Some(skipped) = plan.skipped.first() {
             return Err(format!("the job skipped the device: {skipped:?}"));
         }
+        // A definition of the workspace (the paging check runs one) is
+        // approved as the user would.
+        let approvals = enodix_core::approvals::Approvals::in_memory();
+        for platform in plan.hosts.iter().filter_map(|h| h.platform_in_use.as_ref()) {
+            if platform.source.from_workspace() {
+                approvals
+                    .approve_platform(&platform.definition)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
         let options = JobOptions {
             parallel: 1,
             command_timeout: self.timeout(),
+            approvals,
             configs,
             script: None,
             ..JobOptions::default()
@@ -1142,6 +1253,10 @@ pub enum Check {
     /// off: a command printing more lines than the job's terminal has rows
     /// shows no pager and ends at the prompt.
     Paging,
+    /// A job turns paging back on, then runs the command that prints more
+    /// lines than a page: the job answers each pager the device shows, ends
+    /// at the prompt with every line and keeps no pager line (#157).
+    Pager,
     /// A snippet job with one line wrong on purpose (between two good
     /// ones) stops the host there with the device's error line, sending
     /// the last line to nobody (#156).
@@ -1171,6 +1286,7 @@ pub const ALL_CHECKS: &[Check] = &[
     Check::LoginBanner,
     Check::Telnet,
     Check::Paging,
+    Check::Pager,
     Check::ErrorStop,
     Check::ConfigBackup,
     Check::Privilege,
@@ -1190,6 +1306,7 @@ impl Check {
             Check::LoginBanner => "login banner",
             Check::Telnet => "telnet",
             Check::Paging => "paging off",
+            Check::Pager => "pager answered",
             Check::ErrorStop => "stops at the first error",
             Check::ConfigBackup => "config backup",
             Check::Privilege => "privileged mode",
@@ -1241,6 +1358,7 @@ impl Check {
                 },
             },
             Check::Paging
+            | Check::Pager
             | Check::ErrorStop
             | Check::ConfigBackup
             | Check::Privilege
@@ -1259,6 +1377,12 @@ impl Check {
                     Check::Paging => match &device.paging_command {
                         None => Outcome::NotApplicable("no paging_command for this device".into()),
                         Some(_) => paging(run, device).await.into(),
+                    },
+                    Check::Pager => match (&device.paging_command, &device.paging_on) {
+                        (Some(_), Some(_)) => pager(run, device).await.into(),
+                        _ => Outcome::NotApplicable(
+                            "no paging_command and paging_on for this device".into(),
+                        ),
                     },
                     Check::ErrorStop => error_stop(run, device).await.into(),
                     Check::ConfigBackup => config_backup(run, device).await.into(),
@@ -1289,18 +1413,29 @@ const PAGER: &str = r"(?im)--\s*more\s*--|---\(more|\(END\)|^lines \d+-\d+";
 
 async fn paging(run: &LabRun, device: &Device) -> Result<String, String> {
     let manager = run.trusting_manager(device).await?;
+    // Driven by the definition with no pager pattern: a pager the job
+    // answered would hide a paging command that did not work (#157).
+    let step = JobStep::Snippet {
+        name: paging_snippet(device),
+        answers: Default::default(),
+        carry_on: false,
+    };
     let result = run
-        .run_job(
+        .host_result(
             &manager,
-            device,
-            JobStep::Snippet {
-                name: paging_snippet(device),
-                answers: Default::default(),
-                carry_on: false,
-            },
+            device.plain_host_id(),
+            step,
             None,
+            &run.profiles(),
         )
         .await?;
+    if !matches!(result.state, HostState::Done) {
+        return Err(format!(
+            "the job ended {:?}; its output ended: {:?}",
+            result.state,
+            tail(&result.output, 600)
+        ));
+    }
     let pager = Regex::new(PAGER).expect("the pager pattern");
     if let Some(found) = pager.find(&result.output) {
         return Err(format!(
@@ -1317,6 +1452,49 @@ async fn paging(run: &LabRun, device: &Device) -> Result<String, String> {
         ));
     }
     Ok(format!("{lines} lines"))
+}
+
+/// Paging is turned back on (`terminal length 24`), and the command that
+/// prints more than a page runs: the platform's pager pattern gets each
+/// `--More--` answered, so the job ends at the prompt with the whole output
+/// and no pager line in it (#157).
+async fn pager(run: &LabRun, device: &Device) -> Result<String, String> {
+    let manager = run.trusting_manager(device).await?;
+    let result = run
+        .run_job(
+            &manager,
+            device,
+            JobStep::Snippet {
+                name: pager_snippet(device),
+                answers: Default::default(),
+                carry_on: false,
+            },
+            None,
+        )
+        .await
+        .map_err(|error| {
+            format!("{error} (does the platform's pager pattern match the device's pager?)")
+        })?;
+    let pager = Regex::new(PAGER).expect("the pager pattern");
+    if let Some(found) = pager.find(&result.output) {
+        return Err(format!(
+            "the kept output holds a pager line ({:?})",
+            found.as_str()
+        ));
+    }
+    let lines = result.output.lines().count();
+    if lines <= 24 {
+        return Err(format!(
+            "the paging command printed {lines} lines, no more than a page of 24: \
+             set a paging_command with more output"
+        ));
+    }
+    Ok(format!("{lines} lines, no pager line"))
+}
+
+/// The name of the snippet that turns paging on and runs the long command.
+fn pager_snippet(device: &Device) -> String {
+    format!("lab-pager-{}", device.name)
 }
 
 /// The error snippet (the device's command, a line no device knows, the

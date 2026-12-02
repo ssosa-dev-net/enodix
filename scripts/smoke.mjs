@@ -8538,6 +8538,13 @@ async function jobs({
       input.value = ${json(String(value))};
       input.dispatchEvent(new Event("input", { bubbles: true }));
     })()`);
+  /** Sets the job's quiet time (the empty string clears it). */
+  const setQuiet = (value) =>
+    evaluate(`(() => {
+      const input = document.querySelector("${dialog} [name=job-quiet-timeout]");
+      input.value = ${json(String(value))};
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
   /**
    * Picks the snippet, answers the variable, and checks pre-flight: the
    * skipped hosts, and whether jobs-r1 is warned that its host key is not
@@ -8599,6 +8606,22 @@ async function jobs({
     );
     if (!rule.includes("Stops at the first error line matching ^(% "))
       fail(`pre-flight did not say the error rule: ${json(rule)}`);
+    // And its two times with where they come from (#157): the app's.
+    if (
+      !rule.includes(
+        "Quiet time 60 s (the default), longest command 1800 s (the default)",
+      )
+    )
+      fail(`pre-flight did not say the host's times: ${json(rule)}`);
+    const times = await evaluate(`(() => {
+      const d = document.querySelector("${dialog}");
+      return [
+        d.querySelector("[name=job-quiet-timeout]")?.placeholder ?? null,
+        d.querySelector("[name=job-command-timeout]")?.placeholder ?? null,
+      ];
+    })()`);
+    if (json(times) !== json(["60", "1800"]))
+      fail(`the time inputs show ${json(times)} as their defaults`);
     if (json(plan.skipped) !== json(expectSkipped)) {
       fail(`the job skips ${json(plan.skipped)}`);
     }
@@ -8651,6 +8674,9 @@ async function jobs({
     step(
       "the snippet step offers carry on after errors, off, and pre-flight says the host stops at its platform's error patterns (#156)",
     );
+    step(
+      "pre-flight shows each host's quiet time and longest command with where they come from, and the job's own inputs refuse 0 and more than a day (#157)",
+    );
 
     // Its host key was never trusted: the job refuses it.
     await clickOn(`${dialog} [data-job=start]`);
@@ -8692,6 +8718,12 @@ async function jobs({
       await setParallel(refused);
       await until(`${refused} hosts at once refused`, startDisabled);
     }
+    // The quiet time: 1 to 86400 seconds, or empty for the default (#157).
+    for (const refused of ["0", "86401"]) {
+      await setQuiet(refused);
+      await until(`a quiet time of ${refused} refused`, startDisabled);
+    }
+    await setQuiet("");
     await setParallel(1);
     await until(
       "one host at once accepted",
@@ -12226,6 +12258,78 @@ async function savedJobs({ evaluate, fillForm, text, screenshot, step }) {
     await showSideView(evaluate, "hosts");
     step(
       "a secret-looking variable's answer was not saved: the form said so and the saved job asks it at each run",
+    );
+
+    // The job's own settings are saved with it and come back (#157).
+    await clickOn('nav button[data-item=folder][data-path="Jobs"]');
+    await showDetails(evaluate);
+    await until("the Jobs folder's side panel", () =>
+      exists(".side [data-folder-run-snippet]"),
+    );
+    await clickOn(".side [data-folder-run-snippet]");
+    await until("the run-snippet tab", () => atStep("snippet"));
+    await evaluate(`(() => {
+      const select = document.querySelector("${dialog} [name=job-snippet]");
+      select.value = "Saved check";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    // The times and hosts at once are set on the pre-flight list, and a
+    // change plans again.
+    const setInput = async (name, value) => {
+      const input = `${dialog} [name=${name}]`;
+      await until(`the ${name} input`, () => exists(input));
+      await evaluate(`(() => {
+        const input = document.querySelector(${json(input)});
+        input.value = ${json(String(value))};
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+      })()`);
+    };
+    await clickOn(`${dialog} [data-job=plan]`);
+    await until("the pre-flight list", () => atStep("preflight"));
+    await setInput("job-quiet-timeout", 45);
+    await setInput("job-parallel", 5);
+    await until("the replanned pre-flight", async () =>
+      (
+        await evaluate(
+          `document.querySelector("${dialog} [data-job-host]")?.textContent ?? ""`,
+        )
+      ).includes("Quiet time 45 s"),
+    );
+    await clickOn(`${dialog} [data-save-job=open]`);
+    await until("the save-as-job form", () =>
+      exists(`${dialog} [data-save-job-form]`),
+    );
+    await fillForm(
+      { "save-job-name": "Timed check" },
+      `${dialog} [data-save-job-form]`,
+    );
+    await until("the timed job saved", () =>
+      exists(`${dialog} [data-save-job-saved="Timed check"]`),
+    );
+    if (
+      !jobsText().includes("Timed check:") ||
+      !jobsText().includes("quiet_timeout: 45") ||
+      !jobsText().includes("parallel: 5")
+    ) {
+      fail(`the jobs file holds ${json(jobsText())}`);
+    }
+    await clickOn(`${dialog} [data-job=dismiss]`);
+    await until("the job tab closed", async () => !(await exists(dialog)));
+    await showSideView(evaluate, "jobs");
+    await until("the timed job listed", () => exists(savedJob("Timed check")));
+    await clickOn(savedJob("Timed check"));
+    await until("the timed job's pre-flight", () => atStep("preflight"));
+    const kept = await evaluate(
+      `[document.querySelector("${dialog} [name=job-quiet-timeout]")?.value, document.querySelector("${dialog} [name=job-parallel]")?.value]`,
+    );
+    if (json(kept) !== json(["45", "5"])) {
+      fail(`the saved job reopened with ${json(kept)}`);
+    }
+    await closeTabOf(evaluate, dialog);
+    await showSideView(evaluate, "hosts");
+    step(
+      "a job's own quiet time and hosts at once were saved with it and came back when it was reopened (#157)",
     );
 
     // One click in the panel: pre-flight first, then it runs.
@@ -16993,6 +17097,15 @@ async function editInventory({
   // A built-in changed: only the difference is written; reset removes it.
   await clickOn(`${platformRow("eos")} [data-platform-action=edit]`);
   await until("the eos form", formOpen);
+  const timing = await evaluate(
+    `["platform-pager-pattern", "platform-quiet-timeout", "platform-command-timeout"].map((name) => !!document.querySelector(${JSON.stringify(platformForm)} + " [name=" + name + "]"))`,
+  );
+  if (JSON.stringify(timing) !== JSON.stringify([true, true, true])) {
+    fail(`the platform form lacks pager and timeout fields: ${timing}`);
+  }
+  step(
+    "the platform form shows the pager pattern, the quiet time and the longest command (#157)",
+  );
   await fillForm(
     {
       "platform-disable-paging": "terminal pager 0",

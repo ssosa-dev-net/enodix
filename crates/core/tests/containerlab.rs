@@ -109,6 +109,14 @@ async fn lab_paging() {
     lab_check(Check::Paging).await;
 }
 
+/// Paging turned back on, a long command: the job answers each pager and
+/// keeps no pager line (#157).
+#[tokio::test]
+#[ignore = "containerlab suite: needs a lab (npm run test:lab, docs/dev/containerlab.md)"]
+async fn lab_pager() {
+    lab_check(Check::Pager).await;
+}
+
 /// A snippet job with one line wrong on purpose stops the host at it with
 /// the device's own error line, and sends nothing more (#156).
 #[tokio::test]
@@ -768,6 +776,7 @@ devices:
     expect: r1
     exit: exit
     paging_command: lines 300
+    paging_on: terminal length 24
     privilege_check: show hostname
     privilege_expect: '(?m)^r1# show hostname'
     config_end: '^end$'
@@ -786,6 +795,7 @@ devices:
 
 const PLATFORM_CHECKS: &[Check] = &[
     Check::Paging,
+    Check::Pager,
     Check::ConfigBackup,
     Check::Privilege,
     Check::SecondChannel,

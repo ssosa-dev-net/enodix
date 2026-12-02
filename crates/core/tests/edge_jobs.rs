@@ -1125,3 +1125,468 @@ fn a_plan_for_a_target_that_is_gone_is_refused() {
         Err(job::StartError::NothingToRun)
     ));
 }
+
+// ---- Timeouts you can set, and a pager that gets answered (#157) ----
+
+use enodix_core::job::{JobPlan, JobSettings, TimeoutSource};
+
+/// `quick`, with room for a long wait.
+fn patient() -> JobOptions {
+    JobOptions {
+        command_limit: Duration::from_secs(20),
+        ..quick()
+    }
+}
+
+fn set(plan: JobPlan, settings: JobSettings) -> JobPlan {
+    plan.with_settings(&settings).unwrap()
+}
+
+fn one(id: &str) -> JobTarget {
+    JobTarget::Hosts {
+        ids: vec![HostId::new(id)],
+    }
+}
+
+/// A device that stays quiet longer than the app's quiet time but less than
+/// the job's passes; the same job without the setting fails. Precedence is
+/// the job's, then the platform's, then the app's, and pre-flight says which
+/// applies. (`quick`'s 1 s stands for the app's 60.)
+#[tokio::test]
+async fn a_job_can_set_how_long_a_host_may_stay_quiet() {
+    let device = TestSshServer::start_device("r1").await;
+    let lab = Lab::new(&[
+        (
+            "_platforms.yaml",
+            "patient:\n  prompt: '[\\w.\\-]+#'\n  quiet_timeout: 4\n".into(),
+        ),
+        (
+            "_snippets.yaml",
+            "Late: \"stall 2500 late answer\\necho after\"\n".into(),
+        ),
+        ("default.yaml", host(&device, "frr", "")),
+        ("platform.yaml", host(&device, "patient", "")),
+    ]);
+    let step = snippet("Late");
+    let too_quiet = "the device showed nothing more for 1 s";
+
+    let plan = lab.plan(&one("default.yaml"), &step);
+    let quiet = plan.hosts[0].timeouts.unwrap().quiet;
+    assert_eq!((quiet.seconds, quiet.source), (60, TimeoutSource::Default));
+    let ran = run(&support::manager(), plan.clone(), patient(), WAIT * 3).await;
+    assert!(ran.failure("default.yaml").contains(too_quiet));
+
+    let own = set(
+        plan,
+        JobSettings {
+            quiet_timeout: Some(4),
+            ..Default::default()
+        },
+    );
+    let quiet = own.hosts[0].timeouts.unwrap().quiet;
+    assert_eq!((quiet.seconds, quiet.source), (4, TimeoutSource::Job));
+    let ran = run(&support::manager(), own, patient(), WAIT * 3).await;
+    assert_eq!(
+        ran.state("default.yaml"),
+        &HostState::Done,
+        "{}",
+        ran.result("default.yaml").output
+    );
+
+    // The platform's own default, with the job setting nothing.
+    let plan = lab.plan(&one("platform.yaml"), &step);
+    let timeouts = plan.hosts[0].timeouts.unwrap();
+    assert_eq!(
+        (timeouts.quiet.seconds, timeouts.quiet.source),
+        (4, TimeoutSource::Platform)
+    );
+    assert_eq!(timeouts.longest.source, TimeoutSource::Default);
+    let approved = JobOptions {
+        approvals: approving(&plan),
+        ..patient()
+    };
+    let ran = run(
+        &support::manager(),
+        plan.clone(),
+        approved.clone(),
+        WAIT * 3,
+    )
+    .await;
+    assert_eq!(
+        ran.state("platform.yaml"),
+        &HostState::Done,
+        "{}",
+        ran.result("platform.yaml").output
+    );
+
+    // The job's setting wins over the platform's.
+    let strict = set(
+        plan,
+        JobSettings {
+            quiet_timeout: Some(1),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        strict.hosts[0].timeouts.unwrap().quiet.source,
+        TimeoutSource::Job
+    );
+    let ran = run(&support::manager(), strict, approved, WAIT * 3).await;
+    assert!(ran.failure("platform.yaml").contains(too_quiet));
+}
+
+/// A command that goes on past the job's longest command time fails its
+/// host with that time, though the app's allows more.
+#[tokio::test]
+async fn a_command_over_the_jobs_longest_time_fails() {
+    let device = TestSshServer::start_device("r1").await;
+    let lab = Lab::new(&[
+        ("_snippets.yaml", "Flood: flood\n".into()),
+        ("r1.yaml", host(&device, "frr", "")),
+    ]);
+    let options = JobOptions {
+        command_timeout: Duration::from_secs(5),
+        command_limit: Duration::from_secs(60),
+        ..JobOptions::default()
+    };
+    let plan = set(
+        lab.plan(&folder(""), &snippet("Flood")),
+        JobSettings {
+            command_timeout: Some(1),
+            ..Default::default()
+        },
+    );
+    let longest = plan.hosts[0].timeouts.unwrap().longest;
+    assert_eq!((longest.seconds, longest.source), (1, TimeoutSource::Job));
+    let ran = run(&support::manager(), plan, options, WAIT * 3).await;
+    assert_eq!(
+        ran.failure("r1.yaml"),
+        "no prompt after \"flood\": it was still showing output after 1 s, the most one command may take"
+    );
+}
+
+/// The most hosts of a run that were between connecting and their end at
+/// once.
+fn most_at_once(events: &[JobEvent]) -> usize {
+    let mut active = std::collections::BTreeSet::new();
+    let mut most = 0;
+    for event in events {
+        if let JobEvent::State { host, state } = event {
+            if matches!(state, HostState::Connecting | HostState::Running) {
+                active.insert(host.clone());
+            } else {
+                active.remove(host);
+            }
+            most = most.max(active.len());
+        }
+    }
+    most
+}
+
+/// The job's hosts at once is the plan's default, and the run keeps to it;
+/// settings out of range are refused.
+#[tokio::test]
+async fn a_jobs_hosts_at_once_is_honoured() {
+    let device = TestSshServer::start_device("r1").await;
+    let lab = Lab::new(&[
+        ("_snippets.yaml", "Wait: pause 400\n".into()),
+        ("a.yaml", host(&device, "frr", "")),
+        ("b.yaml", host(&device, "frr", "")),
+        ("c.yaml", host(&device, "frr", "")),
+        ("d.yaml", host(&device, "frr", "")),
+    ]);
+
+    let plan = lab.plan(&folder(""), &snippet("Wait"));
+    assert_eq!(plan.default_parallel, 10);
+    let two = set(
+        plan.clone(),
+        JobSettings {
+            parallel: Some(2),
+            ..Default::default()
+        },
+    );
+    assert_eq!(two.default_parallel, 2);
+    let options = JobOptions {
+        parallel: two.default_parallel,
+        command_timeout: Duration::from_secs(5),
+        ..JobOptions::default()
+    };
+    let ran = run(&support::manager(), two, options, WAIT * 3).await;
+    assert!(ran.report.hosts.iter().all(|h| h.state == HostState::Done));
+    assert_eq!(most_at_once(&ran.events), 2);
+
+    for bad in [
+        JobSettings {
+            parallel: Some(0),
+            ..Default::default()
+        },
+        JobSettings {
+            parallel: Some(job::MAX_PARALLEL + 1),
+            ..Default::default()
+        },
+        JobSettings {
+            quiet_timeout: Some(0),
+            ..Default::default()
+        },
+        JobSettings {
+            command_timeout: Some(86_401),
+            ..Default::default()
+        },
+    ] {
+        assert!(plan.clone().with_settings(&bad).is_err(), "{bad:?}");
+    }
+}
+
+/// A platform of the workspace that sets a time out of range is refused as
+/// a definition; a saved job's settings load from the file, and a job saved
+/// before settings existed still loads.
+#[test]
+fn settings_are_checked_and_old_saved_jobs_load() {
+    let mut lab = Lab::new(&[
+        (
+            "_snippets.yaml",
+            "Show: show version
+"
+            .into(),
+        ),
+        (
+            "_jobs.yaml",
+            "Old:
+  snippet: Show
+  folder: ''
+New:
+  snippet: Show
+  folder: ''
+  quiet_timeout: 90
+  command_timeout: 600
+  parallel: 4
+"
+            .into(),
+        ),
+    ]);
+    let root = lab.root().to_path_buf();
+    fs::write(
+        root.join("_platforms.yaml"),
+        "slow:
+  prompt: '#'
+  quiet_timeout: 0
+odd:
+  prompt: '#'
+  command_timeout: soon
+",
+    )
+    .unwrap();
+    let mut jobs = fs::read_to_string(root.join("_jobs.yaml")).unwrap();
+    jobs.push_str(
+        "Bad:
+  snippet: Show
+  folder: ''
+  parallel: 0
+",
+    );
+    fs::write(root.join("_jobs.yaml"), jobs).unwrap();
+    lab.reload();
+    let problems: Vec<String> = lab
+        .workspace
+        .problems()
+        .iter()
+        .map(|p| p.to_string())
+        .collect();
+    let problems = problems.join("\n");
+    assert!(problems.contains("`quiet_timeout`"), "{problems}");
+    assert!(problems.contains("`command_timeout`"), "{problems}");
+    assert!(problems.contains("saved job `Bad`"), "{problems}");
+    assert!(lab.workspace.saved_job("Old").unwrap().settings.is_empty());
+    let new = lab.workspace.saved_job("New").unwrap();
+    assert_eq!(
+        (
+            new.settings.quiet_timeout,
+            new.settings.command_timeout,
+            new.settings.parallel
+        ),
+        (Some(90), Some(600), Some(4))
+    );
+    // Planned from the saved job, the plan carries them.
+    let planned = job::plan_saved(
+        &lab.workspace,
+        &enodix_core::credentials::Profiles::new(&lab.store, &lab.workspace),
+        "New",
+    )
+    .unwrap()
+    .1;
+    assert_eq!(planned.default_parallel, 4);
+    assert_eq!(planned.settings, new.settings);
+    // A job kept before settings existed, as the interface sends it.
+    let old: enodix_core::workspace::SavedJob = serde_json::from_str(
+        r#"{"name":"x","step":{"kind":"snippet","name":"Show","answers":{}},"target":{"kind":"folder","path":""}}"#,
+    )
+    .unwrap();
+    assert!(old.settings.is_empty());
+}
+
+/// The pager forms the built-in platforms answer, and lines they do not.
+#[test]
+fn the_built_in_pager_pattern_matches_pager_lines_only() {
+    use enodix_core::platform::BUILT_IN_PLATFORMS;
+    for platform in BUILT_IN_PLATFORMS {
+        let pattern = regex::Regex::new(&format!(
+            r"\A[ \t]*(?:{})[ \t]*\z",
+            platform
+                .pager_pattern
+                .unwrap_or_else(|| panic!("{} has none", platform.name))
+        ))
+        .unwrap();
+        for line in [
+            "--More--",
+            " --More-- ",
+            "---(more)---",
+            "---(more 34%)---",
+            "--More--(34%)",
+            " --More--(5%) ",
+            "-- More --",
+            "<--- More --->",
+        ] {
+            assert!(pattern.is_match(line), "{}: {line:?}", platform.name);
+        }
+        for line in [
+            "r1# show more",
+            "r1# --More--",
+            "more",
+            "-- Moreover --",
+            "1 --More-- 2",
+            "--More--(x%)",
+        ] {
+            assert!(!pattern.is_match(line), "{}: {line:?}", platform.name);
+        }
+    }
+}
+
+/// A device that pages gets the key it waits for: the host is done, the
+/// kept output is the whole answer and holds no pager line. A platform
+/// that clears the pattern is not answered, and the pager text as input
+/// (the output of `echo --More--`) is never taken for a pager.
+#[tokio::test]
+async fn a_pager_is_answered_and_taken_out_of_the_output() {
+    let device = TestSshServer::start_device("r1").await;
+    let lab = Lab::new(&[
+        // Paging stays on: no disable-paging command.
+        (
+            "_platforms.yaml",
+            "frr:\n  disable_paging: ''\nquiet:\n  prompt: '[\\w.\\-]+#'\n  pager_pattern: ''\n"
+                .into(),
+        ),
+        (
+            "_snippets.yaml",
+            "Long: lines 60\nEcho: \"echo --More--\\nlines 30\"\n".into(),
+        ),
+        ("r1.yaml", host(&device, "frr", "")),
+        ("quiet.yaml", host(&device, "quiet", "")),
+    ]);
+
+    let plan = lab.plan(&one("r1.yaml"), &snippet("Long"));
+    let options = JobOptions {
+        approvals: approving(&plan),
+        ..quick()
+    };
+    let ran = run(&support::manager(), plan, options, WAIT * 3).await;
+    let host = ran.result("r1.yaml");
+    assert_eq!(host.state, HostState::Done, "{}", host.output);
+    let all: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+    assert_eq!(host.output, format!("r1# lines 60\n{all}r1#\n"));
+    assert!(!host.output.to_lowercase().contains("more"));
+
+    let plan = lab.plan(&one("r1.yaml"), &snippet("Echo"));
+    let options = JobOptions {
+        approvals: approving(&plan),
+        ..quick()
+    };
+    let ran = run(&support::manager(), plan, options, WAIT * 3).await;
+    let host = ran.result("r1.yaml");
+    assert_eq!(host.state, HostState::Done, "{}", host.output);
+    assert!(host.output.contains("\n--More--\n"), "{}", host.output);
+    assert!(host.output.contains("line 30\n"), "{}", host.output);
+
+    // With no pager pattern, the device waits and the host fails.
+    let plan = lab.plan(&one("quiet.yaml"), &snippet("Long"));
+    let options = JobOptions {
+        approvals: approving(&plan),
+        ..quick()
+    };
+    let ran = run(&support::manager(), plan, options, WAIT * 3).await;
+    assert!(ran
+        .failure("quiet.yaml")
+        .contains("the device showed nothing more for 1 s"));
+}
+
+/// Runs the snippet `name` on `r1.yaml` of `lab` with paging on, approving
+/// what the plan needs.
+async fn run_paged(lab: &Lab, name: &str) -> support::jobs::Ran {
+    let plan = lab.plan(&one("r1.yaml"), &snippet(name));
+    let options = JobOptions {
+        approvals: approving(&plan),
+        ..quick()
+    };
+    run(&support::manager(), plan, options, WAIT * 3).await
+}
+
+/// The platforms file of the tests below: paging stays on.
+const PAGING_ON: &str = "frr:\n  disable_paging: ''\n";
+
+/// An unfinished line that is the text just sent (a device that redraws
+/// the line and stays quiet) is never taken for a pager, even when the
+/// pattern matches the whole line, prompt and text.
+#[tokio::test]
+async fn a_pager_pattern_is_not_answered_in_the_echo_of_the_line_sent() {
+    let device = TestSshServer::start_device("r1").await;
+    let lab = Lab::new(&[
+        (
+            "_platforms.yaml",
+            "frr:\n  disable_paging: ''\n  pager_pattern: '.*--More--'\n".into(),
+        ),
+        // Quiet for longer than the settle time after the redraw.
+        ("_snippets.yaml", "Echo: \"retype 700 --More--\"\n".into()),
+        ("r1.yaml", host(&device, "frr", "")),
+    ]);
+    let ran = run_paged(&lab, "Echo").await;
+    let host = ran.result("r1.yaml");
+    assert_eq!(host.state, HostState::Done, "{}", host.output);
+    // Nothing was answered or cleared: the redrawn line is kept.
+    assert_eq!(
+        host.output,
+        "r1# retype 700 --More--\nr1# retype 700 --More--\nr1#\n"
+    );
+}
+
+/// IOS wipes its `--More--` with backspaces, blanks and backspaces: the
+/// pager is answered and nothing of it is kept.
+#[tokio::test]
+async fn a_pager_wiped_as_ios_does_is_answered_and_not_kept() {
+    let device = TestSshServer::start_device("r1").await;
+    device.quirks().erase_like_ios();
+    let lab = Lab::new(&[
+        ("_platforms.yaml", PAGING_ON.into()),
+        ("_snippets.yaml", "Long: lines 60\n".into()),
+        ("r1.yaml", host(&device, "frr", "")),
+    ]);
+    let ran = run_paged(&lab, "Long").await;
+    let host = ran.result("r1.yaml");
+    assert_eq!(host.state, HostState::Done, "{}", host.output);
+    let all: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+    assert_eq!(host.output, format!("r1# lines 60\n{all}r1#\n"));
+}
+
+/// A pager line that arrives in two reads is answered once it is whole.
+#[tokio::test]
+async fn a_pager_split_across_two_reads_is_answered() {
+    let device = TestSshServer::start_device("r1").await;
+    let lab = Lab::new(&[
+        ("_platforms.yaml", PAGING_ON.into()),
+        ("_snippets.yaml", "Split: splitmore 60 100\n".into()),
+        ("r1.yaml", host(&device, "frr", "")),
+    ]);
+    let ran = run_paged(&lab, "Split").await;
+    let host = ran.result("r1.yaml");
+    assert_eq!(host.state, HostState::Done, "{}", host.output);
+    let all: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+    assert_eq!(host.output, format!("r1# splitmore 60 100\n{all}r1#\n"));
+}

@@ -135,6 +135,11 @@ export interface PlannedHost {
   /** For a snippet job: what happens to the host when its device prints an error. */
   onError?: ErrorRule;
   /**
+   * For a snippet or config backup job: the quiet time and the longest
+   * command the host runs with, and where each comes from (#157).
+   */
+  timeouts?: HostTimeouts;
+  /**
    * Set when a host key its run checks is not trusted yet (#129): the run
    * will refuse it unless the key is trusted first. Advice; the run decides.
    */
@@ -146,6 +151,35 @@ export type ErrorRule =
   | { kind: "stop"; patterns: string }
   | { kind: "carryOn" }
   | { kind: "noPatterns" };
+
+/** Where a timeout comes from, by precedence: the job, its platform, the app. */
+export type TimeoutSource = "job" | "platform" | "default";
+
+/** The two times a host runs with (#157). */
+export interface HostTimeouts {
+  quiet: { seconds: number; source: TimeoutSource };
+  longest: { seconds: number; source: TimeoutSource };
+}
+
+/**
+ * What a job sets for itself, saved with it (#157): each optional, and
+ * unset ones come from the platform, then the app.
+ */
+export interface JobSettings {
+  /** Seconds a host may stay quiet without its prompt. */
+  quietTimeout?: number;
+  /** Seconds one command may take. */
+  commandTimeout?: number;
+  /** How many hosts run at once. */
+  parallel?: number;
+}
+
+/** What the app uses for a quiet time, in seconds. */
+export const DEFAULT_QUIET_SECONDS = 60;
+/** What the app uses for the longest command, in seconds. */
+export const DEFAULT_COMMAND_SECONDS = 30 * 60;
+/** The most seconds either time may be: a day. */
+export const MAX_TIMEOUT_SECONDS = 24 * 60 * 60;
 
 /** A planned host's host keys that are not trusted yet. */
 export interface HostKeyWarning {
@@ -176,6 +210,8 @@ export interface JobPlan {
   file?: { name: string; size: number };
   /** How many hosts run at once unless the run says otherwise. */
   defaultParallel: number;
+  /** What the job sets for itself (#157). */
+  settings: JobSettings;
   /**
    * The platform definitions from the workspace that drive a planned host
    * and are not approved on this computer (#89), each once: the job does
@@ -235,8 +271,12 @@ export interface ShownPlan extends JobPlan {
 }
 
 /** Works out the pre-flight list (connects to nothing). */
-export function planJob(target: JobTarget, step: JobStep) {
-  return invoke<ShownPlan>("job_plan", { target, step });
+export function planJob(
+  target: JobTarget,
+  step: JobStep,
+  settings: JobSettings = {},
+) {
+  return invoke<ShownPlan>("job_plan", { target, step, settings });
 }
 
 /** Lets the shell forget a plan no tab shows any more (closed, or planned
@@ -248,6 +288,8 @@ export function forgetPlan(plan: number) {
 /** How many hosts a job runs at once unless the user says otherwise (a
  * file job: its plan's `defaultParallel`, 3). */
 export const DEFAULT_PARALLEL = 10;
+/** The same for a file job. */
+export const DEFAULT_FILE_PARALLEL = 3;
 /** The most hosts a job may run at once. */
 export const MAX_PARALLEL = 50;
 
@@ -447,6 +489,8 @@ export interface SavedJob {
    * names looking like secrets (#126): asked at each run. Names only.
    */
   ignored_answers?: string[];
+  /** What the job sets for itself: its times and hosts at once (#157). */
+  settings?: JobSettings;
 }
 
 /** A saved job as the workspace lists it. */

@@ -2,7 +2,12 @@
   // "Save as job…": saves a step and its target under a name in the
   // workspace's jobs file, from a job tab's pre-flight or a past run's tab.
 
-  import { unsaveable, type JobStep, type JobTarget } from "./jobs";
+  import {
+    unsaveable,
+    type JobSettings,
+    type JobStep,
+    type JobTarget,
+  } from "./jobs";
   import { saveJobAs } from "./inventory.svelte";
   import { secretAnswers } from "./workspace";
 
@@ -11,9 +16,11 @@
     target: JobTarget;
     /** The name offered. */
     suggested: string;
+    /** What the job sets for itself, saved with it (#157). */
+    settings?: JobSettings;
   }
 
-  let { step, target, suggested }: Props = $props();
+  let { step, target, suggested, settings = {} }: Props = $props();
 
   let open = $state(false);
   let name = $state("");
@@ -53,7 +60,7 @@
     busy = true;
     error = null;
     try {
-      await saveJobAs(name, step, target);
+      await saveJobAs(name, step, target, settings);
       saved = name.trim();
       open = false;
     } catch (reason) {

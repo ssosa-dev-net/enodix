@@ -46,6 +46,9 @@ const EOS: PlatformDefinition = {
   showConfig: "show running-config",
   ignoredLines: "^!",
   errorPatterns: null,
+  pagerPattern: null,
+  quietTimeout: null,
+  commandTimeout: null,
   fileFolder: "/mnt/flash",
 };
 
