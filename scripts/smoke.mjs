@@ -12273,16 +12273,29 @@ async function savedJobs({ evaluate, fillForm, text, screenshot, step }) {
       select.value = "Saved check";
       select.dispatchEvent(new Event("change", { bubbles: true }));
     })()`);
-    const setInput = (name, value) =>
-      evaluate(`(() => {
-        const input = document.querySelector("${dialog} [name=${name}]");
+    // The times and hosts at once are set on the pre-flight list, and a
+    // change plans again.
+    const setInput = async (name, value) => {
+      const input = `${dialog} [name=${name}]`;
+      await until(`the ${name} input`, () => exists(input));
+      await evaluate(`(() => {
+        const input = document.querySelector(${json(input)});
         input.value = ${json(String(value))};
         input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.dispatchEvent(new Event("change", { bubbles: true }));
       })()`);
-    await setInput("job-quiet-timeout", 45);
-    await setInput("job-parallel", 5);
+    };
     await clickOn(`${dialog} [data-job=plan]`);
     await until("the pre-flight list", () => atStep("preflight"));
+    await setInput("job-quiet-timeout", 45);
+    await setInput("job-parallel", 5);
+    await until("the replanned pre-flight", async () =>
+      (
+        await evaluate(
+          `document.querySelector("${dialog} [data-job-host]")?.textContent ?? ""`,
+        )
+      ).includes("Quiet time 45 s"),
+    );
     await clickOn(`${dialog} [data-save-job=open]`);
     await until("the save-as-job form", () =>
       exists(`${dialog} [data-save-job-form]`),
