@@ -494,6 +494,8 @@
         "included, to a .raw file beside the text log. It rotates and is deleted " +
         "with it, and holds anything the device shows, passwords included if it " +
         "echoes them. Off by default.",
+    },
+    {
       key: "log_actions",
       label: "Log what the app did",
       input: { kind: "choice", options: ON_OFF },
