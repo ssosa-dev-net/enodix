@@ -323,9 +323,10 @@ export async function runSessionImport(
  * report. Errors propagate.
  */
 export async function runSshConfigImport(
+  profiles: api.ProfileChoice[],
   replace: string[],
 ): Promise<api.ImportReport> {
-  return apply(await api.importSshConfig(replace));
+  return apply(await api.importSshConfig(profiles, replace));
 }
 
 /**

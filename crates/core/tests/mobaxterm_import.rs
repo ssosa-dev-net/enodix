@@ -143,10 +143,12 @@ fn the_preview_and_the_files_follow_the_rules_of_every_import() {
         ProfileChoice {
             username: "netops".into(),
             name: "moba-netops".into(),
+            login: None,
         },
         ProfileChoice {
             username: "admin".into(),
             name: "moba-admin".into(),
+            login: None,
         },
     ];
     let preview = job.preview(&workspace).unwrap();

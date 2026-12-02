@@ -854,7 +854,15 @@ export type ColumnTarget =
 export interface ProfileChoice {
   username: string;
   name: string;
+  /** How the profile logs in, for the imports that know (SSH config): a
+   * username may then have a profile per login. */
+  login?: ProfileLogin | null;
 }
+
+/** How a proposed profile logs in: the SSH agent, or a key file that stays
+ * where it is. */
+export type ProfileLogin =
+  { kind: "agent" } | { kind: "keyFile"; path: string };
 
 /** A credential profile the username column proposes. */
 export interface ProposedProfile {
@@ -862,6 +870,8 @@ export interface ProposedProfile {
   suggestedName: string;
   /** How many rows give this username. */
   rows: number;
+  /** How it logs in, when the import knows (SSH config). */
+  login: ProfileLogin | null;
   /** The chosen name is a profile that exists with this username: nothing
    * is left to set up. */
   exists: boolean;
@@ -876,6 +886,11 @@ export interface ProfileToSetUp {
   username: string;
   /** How many written hosts use it. */
   hosts: number;
+  /** How it logs in, when the import knows (SSH config). */
+  login: ProfileLogin | null;
+  /** The import made the profile (a key file or the agent): nothing is
+   * left to set up. */
+  created: boolean;
 }
 
 /** A CSV file as read, before mapping. */
@@ -947,6 +962,9 @@ export interface ImportReport {
   /** Credential profiles the written hosts name that are still to be set
    * up: an import stores no password, so it creates none. */
   profiles: ProfileToSetUp[];
+  /** Files an SSH config import read besides the one it was given (its
+   * `Include`s), with why one was not read. */
+  files: ReportEntry[];
 }
 
 /** What importing a Nornir inventory would do. */
@@ -1073,16 +1091,27 @@ export function importSessions(
 export interface SshConfigPreview {
   /** One per name of a Host line, in file order. */
   hosts: SshConfigPreviewHost[];
-  /** Never imported: users, key files, Match blocks, other keywords, ... */
+  /** Never imported: Match blocks, ProxyCommand, other keywords, and what of
+   * a host's lines could not be kept. */
   skipped: ReportEntry[];
+  /** The files `Include` lines named, with why one was not read. */
+  included: ReportEntry[];
+  /** The credential profiles the users propose. */
+  proposedProfiles: ProposedProfile[];
 }
 
 export interface SshConfigPreviewHost {
   /** The line of the Host that gives the name. */
   line: number | null;
+  /** The included file that line is in; null for the file given. */
+  file: string | null;
   name: string;
   outcome: PreviewOutcome;
   host: ImportedHost | null;
+  username: string | null;
+  login: ProfileLogin | null;
+  /** Said of a host the import makes for a hop of a ProxyJump. */
+  note: string | null;
 }
 
 /** The user's own OpenSSH config file (`~/.ssh/config`) if it is there. */
@@ -1099,11 +1128,17 @@ export async function pickSshConfigFile(): Promise<string | null> {
 /**
  * Reads an OpenSSH config file and shows what importing its hosts into
  * `target` would do; writes nothing. The import then uses what this read.
+ * With no `path` the file read last is used again (a profile was named).
  */
-export function previewSshConfig(path: string, target: string) {
+export function previewSshConfig(
+  path: string | null,
+  target: string,
+  profiles: ProfileChoice[],
+) {
   return invoke<SshConfigPreview>("ssh_config_import_preview", {
     path,
     target,
+    profiles,
   });
 }
 
@@ -1112,8 +1147,11 @@ export function previewSshConfig(path: string, target: string) {
  * then, into its target). Existing hosts are only written if their id is
  * in `replace`.
  */
-export function importSshConfig(replace: string[]) {
-  return invoke<Edited<ImportReport>>("ssh_config_import_run", { replace });
+export function importSshConfig(profiles: ProfileChoice[], replace: string[]) {
+  return invoke<Edited<ImportReport>>("ssh_config_import_run", {
+    profiles,
+    replace,
+  });
 }
 
 /** Asks for a CSV file to import; null if none was picked. */

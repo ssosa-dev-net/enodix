@@ -177,10 +177,12 @@ fn the_preview_and_the_files_follow_the_rules_of_every_import() {
         ProfileChoice {
             username: "netops".into(),
             name: "lab-netops".into(),
+            login: None,
         },
         ProfileChoice {
             username: "admin".into(),
             name: "lab-admin".into(),
+            login: None,
         },
     ];
 
@@ -337,10 +339,12 @@ fn a_profile_that_exists_is_used_and_two_usernames_cannot_share_a_name() {
         ProfileChoice {
             username: "netops".into(),
             name: "lab-netops".into(),
+            login: None,
         },
         ProfileChoice {
             username: "admin".into(),
             name: "LAB-NETOPS".into(),
+            login: None,
         },
     ];
     let preview = job.preview(&workspace).unwrap();

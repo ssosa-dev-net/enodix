@@ -187,10 +187,12 @@ fn the_preview_and_the_files_follow_the_rules_of_every_import() {
         ProfileChoice {
             username: "netops".into(),
             name: "putty-netops".into(),
+            login: None,
         },
         ProfileChoice {
             username: "admin".into(),
             name: "putty-admin".into(),
+            login: None,
         },
     ];
     let preview = job.preview(&workspace).unwrap();

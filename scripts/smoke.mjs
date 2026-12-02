@@ -3861,6 +3861,8 @@ async function main() {
 
   await puttyImport({ evaluate, fillForm, text, screenshot, step });
 
+  await sshConfigImport({ evaluate, fillForm, text, screenshot, step });
+
   await nornirImport({
     evaluate,
     fillForm,
@@ -6824,6 +6826,108 @@ async function puttyImport({ evaluate, fillForm, text, screenshot, step }) {
   );
   step(
     "a PuTTY .reg export is previewed and imported with its port read as hexadecimal, an old cipher turning Legacy crypto on, a raw session listed, and its proxy password never read",
+  );
+}
+
+/**
+ * SSH config import (#143): a config with an `Include`, a user with a key
+ * file (proposed as a credential profile the user can name, the key never
+ * copied), a ProxyJump to another host of the file, a legacy algorithm, a
+ * forward and a keepalive; the files written say it all and the key path
+ * appears in no host file.
+ */
+async function sshConfigImport({ evaluate, fillForm, text, screenshot, step }) {
+  const json = (value) => JSON.stringify(value);
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const clickOn = (selector) => mouseClick(evaluate, selector);
+  const dialog = ".slot.view [data-view=ssh-config-import]";
+  const atStep = (name) => exists(`${dialog}[data-step=${name}]`);
+  const keyFile = join(userData, "smoke-ssh-key").replaceAll("\\", "/");
+  const included = join(userData, "smoke-ssh-included.conf").replaceAll(
+    "\\",
+    "/",
+  );
+  const configFile = join(userData, "smoke-ssh-config");
+  writeFileSync(included, "Host ssh-inc\n  HostName 192.0.2.62\n");
+  writeFileSync(
+    configFile,
+    [
+      `Include ${included}`,
+      "",
+      "Host ssh-core",
+      "  HostName 192.0.2.60",
+      "  User sshops",
+      `  IdentityFile ${keyFile}`,
+      "  ProxyJump ssh-gw",
+      "  HostKeyAlgorithms +ssh-rsa",
+      "  LocalForward 18443 192.0.2.60:443",
+      "  ServerAliveInterval 20",
+      "",
+      "Host ssh-gw",
+      "  HostName 192.0.2.61",
+      "",
+      "Match host *.corp",
+      "  User nobody",
+      "",
+    ].join("\n"),
+  );
+  await clickOn("[data-add-menu]");
+  await clickOn("[data-add-entries] [data-open-ssh-config-import]");
+  await until("the SSH config import tab", () => atStep("file"));
+  await evaluate(`(() => {
+    const target = document.querySelector("${dialog} select[name=ssh-config-target]");
+    target.value = "";
+    target.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await fillForm({ "ssh-config-file": configFile }, `${dialog} form`);
+  await until("the SSH config preview", () => atStep("preview"));
+  const rows = await evaluate(
+    `[...document.querySelectorAll("${dialog} [data-preview-host]")].map((row) => row.dataset.previewHost + ":" + row.dataset.outcome).join(" ")`,
+  );
+  const expected = "ssh-inc:create ssh-core:create ssh-gw:create";
+  if (rows !== expected) fail(`the SSH config preview rows ${json(rows)}`);
+  if (!(await exists(`${dialog} [data-preview-included-entry]`)))
+    fail("the preview does not list the included file");
+  if (!(await exists(`${dialog} [data-proposed-profile=sshops]`)))
+    fail("the preview proposes no credential profile for sshops");
+  const name = await evaluate(
+    `document.querySelector("${dialog} [data-proposed-profile=sshops] input").value`,
+  );
+  if (name !== "sshops") fail(`the proposed profile is named ${json(name)}`);
+  if (!(await exists(`${dialog} [data-preview-skipped-entry=Match]`)))
+    fail("the Match block is not listed as left out");
+  await screenshot("ssh-config-preview");
+  await clickOn(`${dialog} [data-ssh-config=import]`);
+  await until("the SSH config report", () => atStep("report"));
+  const core = readFileSync(join(workspace, "ssh-core.yaml"), "utf8");
+  for (const wanted of [
+    "address: 192.0.2.60",
+    "credential_profile: sshops",
+    "jump_host: ssh-gw.yaml",
+    "legacy_crypto: true",
+    "keepalive: 20",
+    "L 18443:192.0.2.60:443",
+  ]) {
+    if (!core.includes(wanted)) fail(`ssh-core.yaml lacks ${wanted}: ${core}`);
+  }
+  if (core.includes("smoke-ssh-key"))
+    fail("the key file path was written to the host");
+  if (!existsSync(join(workspace, "ssh-inc.yaml")))
+    fail("the included host was not imported");
+  if (!(await exists(`${dialog} [data-report-file]`)))
+    fail("the report does not list the included file");
+  if (!(await exists(`${dialog} [data-report-profile=sshops]`)))
+    fail("the report does not list the profile");
+  for (const file of ["ssh-core", "ssh-gw", "ssh-inc"])
+    rmSync(join(workspace, `${file}.yaml`));
+  await clickOn(`${dialog} [data-ssh-config=close]`);
+  await until(
+    "the SSH config import tab closed",
+    async () => !(await exists(dialog)),
+  );
+  step(
+    "an SSH config with an Include is previewed with its included file listed, the user and key file proposed as a credential profile, a Match block left out, then imported with the jump host, legacy crypto, forward and keepalive set and the key path in no host file",
   );
 }
 

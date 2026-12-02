@@ -435,12 +435,17 @@ As with CSV, you see a preview first, and existing hosts are replaced only if yo
 
 **Import from SSH config…** reads an OpenSSH client config, `~/.ssh/config` by default, so the hosts you reach with `ssh name` become hosts of the workspace.
 
-![The preview of an SSH config import: three new hosts, two of them behind a jump host, and the User line left out](../images/ssh-config-import.png)
+![The preview of an SSH config import: new hosts, two of them behind a jump host](../images/ssh-config-import.png)
 
 - Each name on a `Host` line becomes a host, unless it has a wildcard (`*`, `?`) or a `!`. Its values are worked out as `ssh` does: the lines before the first `Host`, then every `Host` block that matches the name, in order, with the first value of each keyword winning.
 - `HostName` becomes the address (the name itself when there is none, as for `ssh`; `%h` in it stands for the name). `Port` becomes the port.
-- A `ProxyJump` to one other host of the same file becomes the host's jump host. A user or port given with the hop is not kept, since the jump host logs in with its own settings, and the preview lists it. Several hops, a hop that is not a host of the file, and `ProxyCommand` are listed instead, for you to set the jump host by hand.
-- `User` and `IdentityFile` are not imported: set up a credential profile with that username and key file, and name it on the folder. `Match` blocks, `Include` and other keywords are not imported either. The preview lists each one once.
+- `ProxyJump` becomes the jump host chain: the last hop is the host's jump host, and each hop goes through the one before it (`ProxyJump a,b` makes `b` the jump host and `b` goes through `a`). A hop is a `Host` of the file; one that is not (`ops@gw.example.net:2222`) becomes a host of its own, named after its address, which the preview marks as made for the jump. A user or port on a hop goes to that host when it has none of its own (a user as a proposed profile); one that differs is listed and the host keeps its own. A hop that is not an SSH address, a hop naming the host itself, a loop of jump hosts and `ProxyCommand` are listed, for you to set the jump host by hand.
+- `User` becomes a **credential profile** the preview proposes: with the `IdentityFile` of the host when it has one (the profile refers to the key file where it is: no key is copied), else the SSH agent. Hosts with the same user and key share a proposal; a user with a key and the same user on the agent are two. Name each one in the preview (empty means none). The import then makes the profiles you named, with no password: a key with a passphrase asks for it when you connect. Only the first `IdentityFile` is used, and an `IdentityFile` with no `User` is listed, since a profile needs a username.
+- `KexAlgorithms`, `HostKeyAlgorithms` and `PubkeyAcceptedAlgorithms` that name an old algorithm (`+ssh-rsa`, `+diffie-hellman-group1-sha1`) turn **Legacy crypto** on for the host.
+- `LocalForward` and `DynamicForward` become the host's port forwards (`local-8443`, `socks-1080`). One that would listen on a non-loopback address is listed and left out, as the workspace allows only loopback.
+- `ServerAliveInterval` becomes the **keepalive** setting (`0` is off) and `ServerAliveCountMax` the unanswered keepalives allowed.
+- `Include` lines are followed: a relative path starts in `~/.ssh`, `~` is your home folder, and `*` and `?` match file names. Up to 16 levels are read, and a file that includes one being read is not read again. The preview and the report list each included file, and why one was not read (not found, a cycle, too deep). A `Host` in an included file is a host of the import; lines of an included file inside a `Host` block belong to it.
+- `Match` blocks are listed once each and their lines are not applied, since they test things `ssh` finds out when it connects. Other keywords are listed once each too.
 
 As with the other imports, you see a preview first, and existing hosts are replaced only if you tick them.
 

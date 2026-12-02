@@ -1299,10 +1299,12 @@ fn a_username_column_proposes_one_profile_per_username_and_the_user_names_them()
         ProfileChoice {
             username: "admin".into(),
             name: "lab-admin".into(),
+            login: None,
         },
         ProfileChoice {
             username: "netops".into(),
             name: "  ".into(),
+            login: None,
         },
     ];
     let report = job.run(&mut workspace, &[]).unwrap();
@@ -1528,6 +1530,7 @@ fn choice(username: &str, name: &str) -> ProfileChoice {
     ProfileChoice {
         username: username.into(),
         name: name.into(),
+        login: None,
     }
 }
 
