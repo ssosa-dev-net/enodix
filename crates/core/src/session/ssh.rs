@@ -29,7 +29,7 @@ use super::tcp;
 use super::PASSPHRASE_ATTEMPTS;
 use super::{
     agent, passphrase, AgentError, CloseReason, Command, ConnectStage, HostKeyAsker,
-    HostKeyDecision, HostKeyQuestion, JumpHost, Link, LoginPrompt, LoginQuestion,
+    HostKeyDecision, HostKeyQuestion, JumpHost, KeyOwner, Link, LoginPrompt, LoginQuestion,
     NegotiatedAlgorithms, OpenError, PassphraseAsk, Prompter, QuestionId, SessionEvent,
     SessionState, SshAgent, SshAuth, SshTarget, TerminalSize, TerminalType,
 };
@@ -854,7 +854,7 @@ enum Login<'a> {
     Ask,
     /// An encrypted key file that has no passphrase to open it: ask the
     /// user for one, once connected (#121).
-    Passphrase(&'a std::path::Path),
+    Passphrase(&'a std::path::Path, Option<&'a KeyOwner>),
 }
 
 /// Reads the private key, or reaches the agent, if the target logs in with
@@ -876,6 +876,7 @@ async fn login(auth: &SshAuth) -> Result<Login<'_>, OpenError> {
         SshAuth::PrivateKey {
             key_file,
             passphrase,
+            owner,
         } => {
             let unusable = |reason: String| OpenError::PrivateKey {
                 file: key_file.display().to_string(),
@@ -897,7 +898,7 @@ async fn login(auth: &SshAuth) -> Result<Login<'_>, OpenError> {
                     Ok(Login::Key(Arc::new(key), certificate))
                 }
                 Err(russh::keys::Error::KeyIsEncrypted) if passphrase.is_none() => {
-                    Ok(Login::Passphrase(key_file))
+                    Ok(Login::Passphrase(key_file, owner.as_deref()))
                 }
                 Err(russh::keys::Error::KeyIsEncrypted) => {
                     Err(unusable("it is encrypted and no passphrase is set".into()))
@@ -906,7 +907,7 @@ async fn login(auth: &SshAuth) -> Result<Login<'_>, OpenError> {
                 Err(_) if stored.is_none() && passphrase.is_some() => {
                     // The remembered one is stale.
                     passphrase::forget(key_file);
-                    Ok(Login::Passphrase(key_file))
+                    Ok(Login::Passphrase(key_file, owner.as_deref()))
                 }
                 Err(error) if passphrase.is_some() => Err(unusable(format!(
                     "wrong passphrase, or not a private key ({error})"
@@ -924,6 +925,7 @@ async fn login(auth: &SshAuth) -> Result<Login<'_>, OpenError> {
 /// user chose (#121).
 async fn ask_passphrase(
     key_file: &std::path::Path,
+    owner: Option<&KeyOwner>,
     prompter: &mut Prompter,
 ) -> Result<(Arc<PrivateKey>, Option<Box<Certificate>>), OpenError> {
     let file = key_file.display().to_string();
@@ -954,6 +956,7 @@ async fn ask_passphrase(
                 ],
                 passphrase: Some(PassphraseAsk {
                     key_file: file.clone(),
+                    profile: owner.map(|owner| owner.profile.clone()),
                     attempt,
                     attempts: PASSPHRASE_ATTEMPTS,
                     wrong,
@@ -970,7 +973,14 @@ async fn ask_passphrase(
                     passphrase::remember(key_file, &given);
                 }
                 if keep == passphrase::Keep::Profile {
-                    passphrase::save(key_file, &given);
+                    // Not being able to save is no failure of the login:
+                    // the user is told, and the key opens anyway.
+                    match passphrase::save(key_file, owner, &given) {
+                        Ok(()) => {}
+                        Err(why) => prompter.notice(&format!(
+                            "the passphrase could not be saved in the profile: {why}"
+                        )),
+                    }
                 }
                 let certificate = certificate_beside(key_file, &key).map(Box::new);
                 Some((Arc::new(key), certificate))
@@ -1040,8 +1050,13 @@ async fn authenticate(
             asked = ask_login(username, prompter).await?;
             Login::Password(asked.1.as_str())
         }
-        Login::Passphrase(key_file) => {
-            let (key, certificate) = ask_passphrase(key_file, prompter).await?;
+        Login::Passphrase(..) if !offered.contains(&MethodKind::PublicKey) => {
+            // A key cannot log in here: do not ask for what it would not
+            // be used for.
+            return Err(OpenError::AuthenticationFailed);
+        }
+        Login::Passphrase(key_file, owner) => {
+            let (key, certificate) = ask_passphrase(key_file, owner, prompter).await?;
             Login::Key(key, certificate)
         }
         login => login,
@@ -1083,7 +1098,7 @@ async fn authenticate(
                 partial_success: false,
             }
         }
-        Login::Passphrase(_) => unreachable!("asked for before the login method is chosen"),
+        Login::Passphrase(..) => unreachable!("asked for before the login method is chosen"),
         Login::Key(key, certificate) => {
             ask_after_refusal = true;
             let mut result = None;

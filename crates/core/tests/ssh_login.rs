@@ -352,6 +352,7 @@ async fn every_round_of_keyboard_interactive_questions_reaches_the_user() {
     let key = temp.path().join("id_ed25519");
     TestSshServer::start().await.write_client_key(&key, None);
     let auth = SshAuth::PrivateKey {
+        owner: None,
         key_file: key,
         passphrase: None,
     };
@@ -464,6 +465,7 @@ fn key_file_auth(server: &TestSshServer, temp: &tempfile::TempDir) -> SshAuth {
     let key = temp.path().join("id_ed25519");
     server.write_client_key(&key, None);
     SshAuth::PrivateKey {
+        owner: None,
         key_file: key,
         passphrase: None,
     }
@@ -531,6 +533,7 @@ async fn a_refused_key_is_not_followed_by_a_password_question() {
     let key = temp.path().join("id_ed25519");
     TestSshServer::start().await.write_client_key(&key, None);
     let auth = SshAuth::PrivateKey {
+        owner: None,
         key_file: key,
         passphrase: None,
     };
@@ -556,6 +559,7 @@ fn key_with_certificate(
         support::write_certificate_beside(&key_file, certificate);
     }
     SshAuth::PrivateKey {
+        owner: None,
         key_file,
         passphrase: None,
     }
@@ -597,6 +601,7 @@ async fn a_certificate_accepted_as_a_first_step_is_followed_by_the_password() {
     );
     support::write_certificate_beside(&key_file, &certificate);
     let auth = SshAuth::PrivateKey {
+        owner: None,
         key_file,
         passphrase: None,
     };
@@ -889,6 +894,7 @@ async fn a_second_answer_to_one_round_is_not_taken_for_the_next_round() {
     let key = temp.path().join("id_ed25519");
     TestSshServer::start().await.write_client_key(&key, None);
     let auth = SshAuth::PrivateKey {
+        owner: None,
         key_file: key,
         passphrase: None,
     };

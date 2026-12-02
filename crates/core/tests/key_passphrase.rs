@@ -7,15 +7,16 @@
 mod support;
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 
-use enodix_core::credentials::{CredentialStore, ProfileAuth, Profiles};
+use enodix_core::credentials::{ProfileAuth, Profiles};
 use enodix_core::job::{JobStep, JobTarget, SkipReason};
 use enodix_core::session::{
-    on_save_key_passphrase, CloseReason, LoginPrompt, OpenError, SessionEvents, SessionId,
-    SessionManager, SessionState, SessionTarget, SshAuth, SshTarget, TerminalSize,
-    PASSPHRASE_ATTEMPTS,
+    on_save_key_passphrase, CloseReason, KeyOwner, LoginPrompt, OpenError, SessionEvent,
+    SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshAuth, SshTarget,
+    TerminalSize, PASSPHRASE_ATTEMPTS,
 };
+use enodix_core::workspace::HostId;
 use support::jobs::{host, profile, Lab};
 use support::{next_prompt, next_state, output_ending_with, TestSshServer, PROMPT, USERNAME};
 
@@ -34,9 +35,20 @@ fn open(
     server: &TestSshServer,
     key: &Path,
 ) -> (SessionId, SessionEvents) {
+    open_for(manager, server, key, None)
+}
+
+/// [`open`], with the key coming from the profile `owner` names.
+fn open_for(
+    manager: &SessionManager,
+    server: &TestSshServer,
+    key: &Path,
+    owner: Option<KeyOwner>,
+) -> (SessionId, SessionEvents) {
     let target = SshTarget {
         username: USERNAME.into(),
         auth: SshAuth::PrivateKey {
+            owner: owner.map(Box::new),
             key_file: key.to_path_buf(),
             passphrase: None,
         },
@@ -220,38 +232,136 @@ async fn a_remembered_passphrase_that_no_longer_opens_the_key_is_asked_for_again
     connected(&mut events).await;
 }
 
-/// What the saver below was asked to save.
-static SAVED: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+/// Everything the session prints until the shell's prompt, once connected:
+/// the notices that come before the connection included.
+async fn shown_until_prompt(events: &mut SessionEvents) -> String {
+    let mut shown = Vec::new();
+    let mut connected = false;
+    while !(connected && shown.ends_with(PROMPT)) {
+        match tokio::time::timeout(std::time::Duration::from_secs(10), events.next())
+            .await
+            .expect("the session went quiet")
+        {
+            Some(SessionEvent::Output(bytes)) => {
+                events.acknowledge(bytes.len());
+                shown.extend_from_slice(&bytes);
+            }
+            Some(SessionEvent::State(SessionState::Connected)) => connected = true,
+            Some(_) => {}
+            None => panic!("the session ended"),
+        }
+    }
+    String::from_utf8_lossy(&shown).into_owned()
+}
+
+/// What the saver was asked to save: key file, profile, passphrase.
+static SAVED: Mutex<Vec<(PathBuf, String, String)>> = Mutex::new(Vec::new());
+
+/// Installs the saver every test of this file shares (it is one per
+/// process): it notes what it is given and refuses a key file whose name
+/// starts with `locked`, as a locked vault would.
+fn install_saver() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        on_save_key_passphrase(|key, owner, passphrase| {
+            if key
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("locked"))
+            {
+                return Err("the vault is locked".into());
+            }
+            SAVED.lock().unwrap().push((
+                key.to_path_buf(),
+                owner.profile.clone(),
+                passphrase.to_owned(),
+            ));
+            Ok(())
+        });
+    });
+}
+
+fn saved_for(key: &Path) -> Vec<(PathBuf, String, String)> {
+    SAVED
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(file, ..)| file == key)
+        .cloned()
+        .collect()
+}
+
+fn owner(profile: &str) -> KeyOwner {
+    KeyOwner {
+        scope: "scope".into(),
+        profile: profile.into(),
+    }
+}
 
 #[tokio::test]
 async fn saving_in_the_profile_hands_the_passphrase_to_the_saver_once_it_opens_the_key() {
-    on_save_key_passphrase(|key, passphrase| {
-        SAVED
-            .lock()
-            .unwrap()
-            .push((key.to_path_buf(), passphrase.to_owned()));
-        true
-    });
+    install_saver();
     let server = TestSshServer::start().await;
     let temp = tempfile::TempDir::new().unwrap();
     let key = encrypted_key(&server, &temp);
     let manager = support::manager();
-    let (id, mut events) = open(&manager, &server, &key);
+    let (id, mut events) = open_for(&manager, &server, &key, Some(owner("keyed")));
     assert_eq!(next_state(&mut events).await, SessionState::Connecting);
 
     // A wrong one is never saved.
     let first = next_prompt(&mut events).await;
+    assert_eq!(
+        first.passphrase.as_ref().unwrap().profile.as_deref(),
+        Some("keyed")
+    );
     answer(&manager, id, &first, "nope", "profile");
     let second = next_prompt(&mut events).await;
     answer(&manager, id, &second, PASSPHRASE, "profile");
     connected(&mut events).await;
 
-    let saved = SAVED.lock().unwrap().clone();
-    assert_eq!(saved, vec![(key, PASSPHRASE.to_owned())]);
+    // Into the profile the session used, by name.
+    assert_eq!(
+        saved_for(&key),
+        vec![(key.clone(), "keyed".to_owned(), PASSPHRASE.to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn a_save_that_fails_is_told_in_the_session_without_the_passphrase() {
+    install_saver();
+    let server = TestSshServer::start().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let key = temp.path().join("locked_key");
+    server.write_client_key(&key, Some(PASSPHRASE));
+    let manager = support::manager();
+    let (id, mut events) = open_for(&manager, &server, &key, Some(owner("keyed")));
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let prompt = next_prompt(&mut events).await;
+    answer(&manager, id, &prompt, PASSPHRASE, "profile");
+
+    // The login goes on; the pane says why nothing was saved.
+    let shown = shown_until_prompt(&mut events).await;
+    assert!(
+        shown.contains("could not be saved in the profile: the vault is locked"),
+        "{shown}"
+    );
+    assert!(!shown.contains(PASSPHRASE), "{shown}");
+
+    // A login with no profile behind it says so too.
+    let plain = temp.path().join("plain_key");
+    server.write_client_key(&plain, Some(PASSPHRASE));
+    let (id, mut events) = open(&manager, &server, &plain);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let prompt = next_prompt(&mut events).await;
+    answer(&manager, id, &prompt, PASSPHRASE, "profile");
+    let shown = shown_until_prompt(&mut events).await;
+    assert!(
+        shown.contains("does not come from a credential profile"),
+        "{shown}"
+    );
 }
 
 #[test]
-fn a_saved_passphrase_goes_to_the_profiles_using_the_key_and_no_others() {
+fn a_saved_passphrase_goes_to_the_profile_the_session_used_and_no_other() {
     let temp = tempfile::TempDir::new().unwrap();
     let key = temp.path().join("id_ed25519");
     std::fs::write(&key, "x").unwrap();
@@ -265,20 +375,187 @@ fn a_saved_passphrase_goes_to_the_profiles_using_the_key_and_no_others() {
         keyed
     };
     lab.put(keyed("bare", &key, None));
+    lab.put(keyed("twin", &key, None));
     lab.put(keyed("elsewhere", &temp.path().join("other"), None));
     lab.put(keyed("stored", &key, Some("already")));
     let profiles = Profiles::new(&lab.store, &lab.workspace);
+    let used = KeyOwner {
+        scope: lab.workspace.credential_scope(),
+        profile: "bare".into(),
+    };
 
-    assert_eq!(profiles.save_key_passphrase(&key, PASSPHRASE).unwrap(), 1);
+    profiles
+        .save_key_passphrase(&used, &key, PASSPHRASE)
+        .unwrap();
 
     let passphrase_of = |name: &str| match profiles.profile(name).unwrap().unwrap().auth {
         ProfileAuth::PrivateKey { passphrase, .. } => passphrase,
         other => panic!("{other:?}"),
     };
     assert_eq!(passphrase_of("bare").as_deref(), Some(PASSPHRASE));
+    assert_eq!(
+        passphrase_of("twin"),
+        None,
+        "another profile with the same key"
+    );
     assert_eq!(passphrase_of("elsewhere"), None);
     assert_eq!(passphrase_of("stored").as_deref(), Some("already"));
-    let _ = lab.store.list(&lab.workspace.credential_scope());
+
+    // A profile that no longer uses the key file is refused.
+    let moved = KeyOwner {
+        profile: "elsewhere".into(),
+        ..used.clone()
+    };
+    assert!(profiles
+        .save_key_passphrase(&moved, &key, PASSPHRASE)
+        .is_err());
+    assert_eq!(passphrase_of("elsewhere"), None);
+
+    // The session's workspace is no longer the open one: nothing is saved,
+    // not even into a profile of the same name.
+    let other_workspace = KeyOwner {
+        scope: "another workspace".into(),
+        profile: "twin".into(),
+    };
+    assert!(profiles
+        .save_key_passphrase(&other_workspace, &key, PASSPHRASE)
+        .is_err());
+    assert_eq!(passphrase_of("twin"), None);
+}
+
+#[test]
+fn the_targets_of_a_workspace_name_the_profile_each_key_comes_from() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let key = temp.path().join("id_ed25519");
+    std::fs::write(&key, "x").unwrap();
+    let lab = Lab::new(&[
+        (
+            "bastion.yaml",
+            "address: 10.0.0.1\ncredential_profile: hop\n".into(),
+        ),
+        (
+            "router.yaml",
+            "address: 10.0.0.2\ncredential_profile: own\njump_host: bastion.yaml\n".into(),
+        ),
+    ]);
+    for name in ["hop", "own"] {
+        let mut keyed = profile(name, USERNAME);
+        keyed.auth = ProfileAuth::PrivateKey {
+            key_file: key.clone(),
+            passphrase: None,
+        };
+        lab.put(keyed);
+    }
+    let target = Profiles::new(&lab.store, &lab.workspace)
+        .profile_target(&HostId::new("router.yaml"))
+        .unwrap();
+    let owner_of = |auth: &SshAuth| match auth {
+        SshAuth::PrivateKey { owner, .. } => (**owner.as_ref().unwrap()).clone(),
+        other => panic!("{other:?}"),
+    };
+    let scope = lab.workspace.credential_scope();
+    assert_eq!(
+        owner_of(&target.auth),
+        KeyOwner {
+            scope: scope.clone(),
+            profile: "own".into()
+        }
+    );
+    assert_eq!(
+        owner_of(&target.jump_hosts[0].auth),
+        KeyOwner {
+            scope,
+            profile: "hop".into()
+        }
+    );
+}
+
+/// A router behind a bastion whose profile has an encrypted key.
+fn behind_a_keyed_bastion(bastion: &TestSshServer, router: &TestSshServer, key: &Path) -> Lab {
+    let lab = Lab::new(&[
+        (
+            "bastion.yaml",
+            host(bastion, "frr", "credential_profile: hop\n"),
+        ),
+        (
+            "router.yaml",
+            host(router, "frr", "jump_host: bastion.yaml\n"),
+        ),
+        ("scripts/show.py", "print('hello')\n".into()),
+        ("_snippets.yaml", "Run: echo hi\n".into()),
+    ]);
+    let mut keyed = profile("hop", USERNAME);
+    keyed.auth = ProfileAuth::PrivateKey {
+        key_file: key.to_path_buf(),
+        passphrase: None,
+    };
+    lab.put(keyed);
+    lab
+}
+
+#[tokio::test]
+async fn a_jump_hosts_key_asks_naming_the_hop_and_the_answer_reaches_that_hop() {
+    install_saver();
+    let bastion = TestSshServer::start().await;
+    let router = TestSshServer::start().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let key = encrypted_key(&bastion, &temp);
+    let lab = behind_a_keyed_bastion(&bastion, &router, &key);
+    let target = Profiles::new(&lab.store, &lab.workspace)
+        .profile_target(&HostId::new("router.yaml"))
+        .unwrap();
+    let manager = support::manager();
+    let (id, mut events) = manager.open(SessionTarget::Ssh(target), SIZE);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+
+    let prompt = next_prompt(&mut events).await;
+    assert!(
+        prompt.name.starts_with("Jump host bastion.yaml"),
+        "{}",
+        prompt.name
+    );
+    let ask = prompt.passphrase.clone().expect("a passphrase question");
+    assert_eq!(ask.key_file, key.display().to_string());
+    assert_eq!(ask.profile.as_deref(), Some("hop"));
+    answer(&manager, id, &prompt, PASSPHRASE, "profile");
+
+    connected(&mut events).await;
+    assert_eq!(bastion.forwarded(), 1);
+    // Saved for the hop's profile.
+    assert_eq!(
+        saved_for(&key),
+        vec![(key.clone(), "hop".to_owned(), PASSPHRASE.to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn jobs_leave_out_a_host_behind_a_jump_host_whose_key_needs_a_passphrase() {
+    let bastion = TestSshServer::start().await;
+    let router = TestSshServer::start().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let key = encrypted_key(&bastion, &temp);
+    let lab = behind_a_keyed_bastion(&bastion, &router, &key);
+    let target = JobTarget::Hosts {
+        ids: vec![HostId::new("router.yaml")],
+    };
+    let expected = SkipReason::KeyNeedsPassphrase {
+        key_file: key.display().to_string(),
+    };
+
+    // A snippet job reaches the device through the hop.
+    let plan = lab.plan(&target, &support::jobs::snippet("Run"));
+    assert!(plan.hosts.is_empty(), "{:?}", plan.hosts);
+    assert_eq!(plan.skipped[0].reason, expected);
+
+    // So does a script, through its tunnel.
+    let plan = lab.plan(
+        &target,
+        &JobStep::Script {
+            path: "scripts/show.py".into(),
+        },
+    );
+    assert!(plan.hosts.is_empty(), "{:?}", plan.hosts);
+    assert_eq!(plan.skipped[0].reason, expected);
 }
 
 #[tokio::test]

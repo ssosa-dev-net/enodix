@@ -15016,11 +15016,23 @@ async function agentAndKeyboardInteractive({
   if (!(await text(passphraseCard)).includes("Try 2 of 3; Cancel stops.")) {
     fail(`the second try is not said: ${await text(passphraseCard)}`);
   }
+  // The boxes are ticked on the right try: "Save in the profile" keeps it.
+  await evaluate(
+    `document.querySelector(${JSON.stringify(`${passphraseCard} [data-passphrase-save]`)}).click()`,
+  );
   await fillForm({ "answer-0": KEY_PASSPHRASE }, passphraseCard);
   await connected();
   step(
     "an encrypted key with no stored passphrase asked for it, twice, and logged in",
   );
+  await sessionAction(evaluate, "disconnect");
+  // Saved in the profile, the next connection asks nothing.
+  await doubleClick(hostRow);
+  await connected();
+  if (await exists(passphraseCard)) {
+    fail("the saved passphrase was asked for again");
+  }
+  step("a passphrase saved in the profile is not asked for again");
   await sessionAction(evaluate, "disconnect");
 
   // The profile names its key, picked from the agent's list (#122): the

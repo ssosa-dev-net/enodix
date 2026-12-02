@@ -1,3 +1,10 @@
+<script lang="ts" module>
+  // What the user ticked on the last passphrase try, by key file: a wrong
+  // passphrase asks again, and the boxes stay as they were (#121).
+  let carried: { keyFile: string; remember: boolean; save: boolean } | null =
+    null;
+</script>
+
 <script lang="ts">
   import { onMount, untrack } from "svelte";
   import type { LoginPrompt } from "./session";
@@ -23,8 +30,12 @@
     prompt.passphrase ? prompt.questions.slice(0, 1) : prompt.questions,
   );
   let answers = $state(untrack(() => prompt.questions).map(() => ""));
-  let remember = $state(false);
-  let save = $state(false);
+  // A first try starts clean; a retry of the same key keeps the boxes.
+  const kept = untrack(() =>
+    ask && ask.attempt > 1 && carried?.keyFile === ask.keyFile ? carried : null,
+  );
+  let remember = $state(kept?.remember ?? false);
+  let save = $state(kept?.save ?? false);
   let form: HTMLFormElement;
 
   // The terminal has focus; take it, so the user can type at once.
@@ -34,6 +45,7 @@
     event.preventDefault();
     if (ask) {
       answers[1] = save ? "profile" : remember ? "session" : "";
+      carried = { keyFile: ask.keyFile, remember, save };
     }
     onanswer(answers);
   }

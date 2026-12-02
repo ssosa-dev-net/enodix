@@ -195,15 +195,21 @@ KeysRefused { tried }|KeyNotFound { key, tried }|Failed)`; `CloseReason::offers_
   no vault lock to clear it with, so it lives until the app closes), and
   `profile` also calls the saver installed with
   `on_save_key_passphrase` (the shell installs it in `setup`: locks the
-  workspace and runs `Profiles::save_key_passphrase`, which fills every
-  profile with that key file and no passphrase). Jump hosts ask the same
-  way (their prompt name says which). Passphrases are never logged: the
+  workspace and runs `Profiles::save_key_passphrase` for the `KeyOwner`
+  the session's `SshAuth::PrivateKey` carries: that profile only, and only
+  while the owner's workspace is the open one; the saver returns
+  `Result<(), String>` and a failure is shown in the pane as a dim notice
+  line, never with the passphrase, and the login goes on). The question is
+  not asked when the server offers no publickey method. Jump hosts ask the
+  same way (their prompt name says which; `PassphraseAsk::profile` names the
+  profile) and jobs skip a host whose jump host's key needs one too (also
+  scripts and enrich jobs, in `tunnelled`). Passphrases are never logged: the
   `Debug` of `SshAuth` hides them, copies are zeroized. A remembered
   passphrase also serves jobs, file connections and backups on login.
   `key_needing_passphrase(&SshTarget)` is what jobs check. Tests:
   `key_passphrase.rs` (asked and hidden, wrong asks again, bounded, a
   stale answer, once vs remembered vs stale remembered, the saver, the
-  profiles that take a saved passphrase, job and file job pre-flight and
+  the saved passphrase going to the session's profile only, the failed-save notice, a jump host's key, job and file job pre-flight and
   the skip lifted once remembered); the example server's
   `--encrypted-key <file>` gives the smoke test its encrypted key. Known
   limit: the global memory is shared by every test in a binary, so tests

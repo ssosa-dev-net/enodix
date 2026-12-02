@@ -80,7 +80,12 @@ what to do with a passphrase that opens the key:
 - **Remember until the app closes** keeps it in memory, by key file, so the
   next connection with that key asks nothing. Closing the app forgets it.
 - **Save in the profile** stores it with the profile's other secrets (the
-  keychain or the vault), as if you had typed it in the profile form.
+  keychain or the vault), as if you had typed it in the profile form. It
+  goes into the profile that connection used (for a jump host, the jump
+  host's profile) and no other, even if another profile names the same key
+  file; if you opened another workspace meanwhile, nothing is saved. If it
+  cannot be saved (the vault is locked, say), the terminal says so and the
+  login goes on.
 
 With neither box ticked the passphrase is used once. A remembered passphrase
 that stops opening the key (you changed it) is asked for again.

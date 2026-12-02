@@ -15,7 +15,7 @@ use std::sync::{Mutex, PoisonError};
 use russh::keys::load_secret_key;
 use zeroize::Zeroize;
 
-use super::{SshAuth, SshTarget};
+use super::{KeyOwner, SshAuth, SshTarget};
 
 /// How many passphrases a login asks for before it gives up.
 pub const PASSPHRASE_ATTEMPTS: u32 = 3;
@@ -42,7 +42,7 @@ impl Keep {
     }
 }
 
-type Saver = Box<dyn Fn(&Path, &str) -> bool + Send + Sync>;
+type Saver = Box<dyn Fn(&Path, &KeyOwner, &str) -> Result<(), String> + Send + Sync>;
 
 static REMEMBERED: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::new(None);
 static SAVER: Mutex<Option<Saver>> = Mutex::new(None);
@@ -60,6 +60,16 @@ pub(crate) fn remembered(key_file: &Path) -> Option<String> {
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
         .and_then(|kept| kept.get(&named(key_file)).cloned())
+}
+
+/// Whether a passphrase was given for `key_file` in this run of the app
+/// (copies nothing).
+pub(crate) fn has_remembered(key_file: &Path) -> bool {
+    REMEMBERED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|kept| kept.contains_key(&named(key_file)))
 }
 
 /// Keeps `passphrase` for `key_file` until the app closes.
@@ -91,19 +101,33 @@ pub fn forget_key_passphrases() {
 }
 
 /// Sets what saves a passphrase the user chose to save in the profile: it
-/// gets the key file and the passphrase, and says whether a profile took
-/// it. The shell installs it once; a second call replaces the first.
-pub fn on_save_key_passphrase(saver: impl Fn(&Path, &str) -> bool + Send + Sync + 'static) {
+/// gets the key file, the profile the key came from and the passphrase, and
+/// says why it could not (never with the passphrase in the message). The
+/// shell installs it once; a second call replaces the first.
+pub fn on_save_key_passphrase(
+    saver: impl Fn(&Path, &KeyOwner, &str) -> Result<(), String> + Send + Sync + 'static,
+) {
     *SAVER.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(saver));
 }
 
-/// Saves `passphrase` through the installed saver; whether a profile took it.
-pub(crate) fn save(key_file: &Path, passphrase: &str) -> bool {
-    SAVER
+/// Saves `passphrase` through the installed saver into the profile `owner`
+/// names; why not, if it could not.
+pub(crate) fn save(
+    key_file: &Path,
+    owner: Option<&KeyOwner>,
+    passphrase: &str,
+) -> Result<(), String> {
+    let Some(owner) = owner else {
+        return Err("this login does not come from a credential profile".into());
+    };
+    match SAVER
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
-        .is_some_and(|saver| saver(key_file, passphrase))
+    {
+        Some(saver) => saver(key_file, owner, passphrase),
+        None => Err("nothing here can save it".into()),
+    }
 }
 
 /// Whether the key file is encrypted (it reads, but only with a passphrase).
@@ -124,8 +148,9 @@ pub fn key_needing_passphrase(target: &SshTarget) -> Option<PathBuf> {
             SshAuth::PrivateKey {
                 key_file,
                 passphrase,
+                ..
             } if passphrase.as_deref().is_none_or(str::is_empty)
-                && remembered(key_file).is_none()
+                && !has_remembered(key_file)
                 && encrypted(key_file) =>
             {
                 Some(key_file.clone())

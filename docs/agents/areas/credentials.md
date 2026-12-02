@@ -3,10 +3,14 @@
 Credential profiles, named secrets, the vault, the credential agent and the Credentials view.
 
 - Key passphrase not stored (#121): a key profile may have no passphrase;
-  the session asks (`sessions.md`). `Profiles::save_key_passphrase(key_file,
-  passphrase)` is what "Save in the profile" ends in (every profile with
-  that key file and no passphrase stored, through `CredentialStore::put`;
-  returns how many). Remembered-until-close passphrases live in memory in
+  the session asks (`sessions.md`). `Profiles::save_key_passphrase(owner, key_file,
+  passphrase)` is what "Save in the profile" ends in: only the profile the
+  session used (`KeyOwner { scope, profile }`, put on `SshAuth::PrivateKey`
+  by `Profiles` for the target and for each jump host; a hop's passphrase
+  goes into the hop's profile). Refused, with nothing stored, when the
+  owner's scope is not the open workspace's, the profile is gone or no
+  longer uses that key file; a profile with a passphrase is left as it is.
+  Remembered-until-close passphrases live in memory in
   `session/passphrase.rs`, not in the store; the vault has no re-lock, so
   nothing clears them but closing the app. The Credentials view is not
   refreshed by a save made from a terminal until it is reopened.

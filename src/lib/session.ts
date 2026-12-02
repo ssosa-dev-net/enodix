@@ -180,6 +180,8 @@ export interface LoginPrompt {
 /** An encrypted private key's passphrase being asked for. */
 export interface PassphraseAsk {
   keyFile: string;
+  /** The credential profile the key belongs to, if it comes from one. */
+  profile?: string | null;
   /** Which try this is, from 1, of `attempts`. */
   attempt: number;
   attempts: number;

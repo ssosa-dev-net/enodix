@@ -1513,6 +1513,55 @@ describe("the login's questions are answered by their id (#98)", () => {
     ]);
   });
 
+  test("a wrong passphrase asks again with the boxes as they were (#121)", async () => {
+    const tab = await openTab();
+    await tab.answerOpen();
+    const ask = (id: number, attempt: number) =>
+      tab.events.prompt({
+        id,
+        name: "Key passphrase",
+        instructions: "",
+        questions: [
+          { text: "Passphrase: ", echo: false },
+          { text: "Keep: ", echo: true },
+        ],
+        passphrase: {
+          keyFile: "retry-key",
+          attempt,
+          attempts: 3,
+          wrong: attempt > 1,
+        },
+      });
+    const form = () =>
+      document.querySelector<HTMLFormElement>("[data-login-prompt]")!;
+    ask(41, 1);
+    await settle();
+    const first = form();
+    first.querySelector<HTMLInputElement>("[data-passphrase-save]")!.click();
+    await settle();
+    first.requestSubmit();
+    await settle();
+
+    ask(42, 2);
+    await settle();
+    const second = form();
+    expect(
+      second.querySelector<HTMLInputElement>("[data-passphrase-save]")!.checked,
+    ).toBe(true);
+    expect(
+      second.querySelector<HTMLInputElement>("[data-passphrase-remember]")!
+        .checked,
+    ).toBe(true);
+    second.requestSubmit();
+    await settle();
+    expect(
+      shell.called("session_answer").map((call) => call.args.answers),
+    ).toEqual([
+      ["", "profile"],
+      ["", "profile"],
+    ]);
+  });
+
   test("after a reconnect, the card sends the new connection's question id", async () => {
     let channels: SessionChannels | null = null;
     shell.answer("session_reconnect", (args) => {

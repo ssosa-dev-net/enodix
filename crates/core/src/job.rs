@@ -1395,6 +1395,12 @@ fn tunnelled(
             // As `tunnel::plan` looks the device's key up.
             let mut target = host.ssh_target_with(String::new(), SshAuth::Prompt);
             target.jump_hosts = jump_hosts.clone();
+            // The tunnel cannot ask for a hop's key passphrase either.
+            if let Some(key_file) = crate::session::key_needing_passphrase(&target) {
+                return Err(SkipReason::KeyNeedsPassphrase {
+                    key_file: key_file.display().to_string(),
+                });
+            }
             Ok(KeyPlace::of(&target))
         }
     }

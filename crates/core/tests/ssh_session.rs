@@ -252,6 +252,7 @@ async fn state_after_connecting(server: &TestSshServer, auth: SshAuth) -> Sessio
 
 fn key_login(key_file: impl Into<std::path::PathBuf>, passphrase: Option<&str>) -> SshAuth {
     SshAuth::PrivateKey {
+        owner: None,
         key_file: key_file.into(),
         passphrase: passphrase.map(Into::into),
     }
