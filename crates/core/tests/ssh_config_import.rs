@@ -1337,5 +1337,5 @@ Match host *.corp
         .reason
         .as_deref()
         .unwrap()
-        .contains("inside a Match block is not followed"));
+        .contains("an Include inside a Match block is not followed: the lines of a Match block are not applied"));
 }

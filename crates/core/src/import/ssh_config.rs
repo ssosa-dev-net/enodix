@@ -1163,7 +1163,7 @@ impl SshConfigImport {
                         name: config.at(line, "Include"),
                         host: None,
                         reason: Some(
-                            "an Include inside a Match block is not followed: the lines of a                              Match block are not applied"
+                            "an Include inside a Match block is not followed: the lines of a Match block are not applied"
                                 .into(),
                         ),
                     });
