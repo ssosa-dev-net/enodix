@@ -47,6 +47,7 @@ use crate::session::{
 };
 use crate::template::{MissingVariables, Variables};
 
+mod buttons;
 mod depth;
 mod filters;
 mod highlights;
@@ -67,6 +68,7 @@ mod watch;
 mod web_links;
 
 use crate::paste::PasteSafety;
+pub use buttons::{ButtonSnippet, ButtonSource, HostButton, BUTTONS_FILE};
 pub use filters::{Condition, SavedFilter, FILTERS_FILE};
 pub use highlights::HIGHLIGHTS_FILE;
 pub use identity::WORKSPACE_FILE;
@@ -82,9 +84,10 @@ use search::SearchIndex;
 pub use search::{FieldMatch, FilterView, SearchHit, SearchResults};
 use settings::{
     apply_settings, settings_from_document, Level, AGENT_FORWARDING, ANTI_IDLE, ANTI_IDLE_SEND,
-    AUTO_RECONNECT, BACKSPACE, BACKUP_ON_LOGIN, CONNECT_TIMEOUT, CREDENTIAL_PROFILE, DELETE_KEY,
-    ENCODING, ENVIRONMENT, FORWARDS, JUMP_HOST, KEEPALIVE, KEEPALIVE_MAX, LEGACY_CRYPTO, LOGGING,
-    LOG_TIMESTAMPS, PASTE_LINE_DELAY, PLATFORM, PORT, PROTOCOL, SERIAL, TERMINAL_TYPE, WEB_LINKS,
+    AUTO_RECONNECT, BACKSPACE, BACKUP_ON_LOGIN, BUTTONS, CONNECT_TIMEOUT, CREDENTIAL_PROFILE,
+    DELETE_KEY, ENCODING, ENVIRONMENT, FORWARDS, JUMP_HOST, KEEPALIVE, KEEPALIVE_MAX,
+    LEGACY_CRYPTO, LOGGING, LOG_TIMESTAMPS, PASTE_LINE_DELAY, PLATFORM, PORT, PROTOCOL, SERIAL,
+    TERMINAL_TYPE, WEB_LINKS,
 };
 pub use settings::{
     BackspaceKey, DeleteKey, Effective, EffectiveSerial, EffectiveSettings, Encoding, Environment,
@@ -120,7 +123,7 @@ const CUSTOM: &str = "custom";
 /// Where the app puts a built-in key that a host file does not have yet:
 /// right after the nearest key before it in this list that the file has.
 /// Keys the app does not know stay where they are.
-pub const HOST_KEY_ORDER: [&str; 39] = [
+pub const HOST_KEY_ORDER: [&str; 40] = [
     NAME,
     ADDRESS,
     PROTOCOL,
@@ -159,11 +162,12 @@ pub const HOST_KEY_ORDER: [&str; 39] = [
     TAGS,
     WEB_LINKS,
     FORWARDS,
+    BUTTONS,
     CUSTOM,
 ];
 
 /// The same for a folder's settings file.
-pub const FOLDER_KEY_ORDER: [&str; 27] = [
+pub const FOLDER_KEY_ORDER: [&str; 28] = [
     DESCRIPTION,
     TAGS,
     PLATFORM,
@@ -191,6 +195,7 @@ pub const FOLDER_KEY_ORDER: [&str; 27] = [
     SERIAL,
     WEB_LINKS,
     FORWARDS,
+    BUTTONS,
 ];
 
 /// The most files of a batch [`Workspace::agrees_with_disk`] reads: a save
@@ -219,6 +224,8 @@ pub struct Workspace {
     platforms: Vec<ListedPlatform>,
     /// The snippets, in file order.
     snippets: Vec<Snippet>,
+    /// The snippets each platform pins to the button bar (#107).
+    buttons: Vec<buttons::PlatformButtons>,
     /// The saved jobs, in file order.
     jobs: Vec<SavedJob>,
     index: SearchIndex,
@@ -692,6 +699,7 @@ impl Workspace {
         let highlighter = compile_highlights(&highlights);
         let platforms = load_platforms(&root, &mut problems);
         let snippets = load_snippets(&root, &mut problems);
+        let buttons = load_buttons(&root, &mut problems);
         let jobs = load_jobs(&root, &mut problems);
         let index = SearchIndex::build(&tree, |id| roles::find(&roles, id).map(|r| r.name.clone()));
         let places = Places::of(&tree);
@@ -706,6 +714,7 @@ impl Workspace {
             highlighter,
             platforms,
             snippets,
+            buttons,
             jobs,
             index,
             places,
@@ -1887,6 +1896,7 @@ impl Workspace {
             || fresh.highlights != self.highlights
             || fresh.platforms != self.platforms
             || fresh.snippets != self.snippets
+            || fresh.buttons != self.buttons
             || fresh.jobs != self.jobs
             || fresh.problems != self.problems;
         if changed {
@@ -2447,6 +2457,30 @@ fn load_snippets(root: &Path, problems: &mut Vec<Problem>) -> Vec<Snippet> {
             let (snippets, errors) = snippets::load(&document);
             problems.extend(errors.into_iter().map(problem));
             snippets
+        }
+        Err(message) => {
+            problems.push(problem(message));
+            Vec::new()
+        }
+    }
+}
+
+/// The snippets the platforms pin to the button bar, if the workspace has
+/// a buttons file. A bad file or list becomes a problem; the rest load.
+fn load_buttons(root: &Path, problems: &mut Vec<Problem>) -> Vec<buttons::PlatformButtons> {
+    let path = root.join(BUTTONS_FILE);
+    if !path.is_file() {
+        return Vec::new();
+    }
+    let problem = |message| Problem {
+        file: BUTTONS_FILE.into(),
+        message,
+    };
+    match read_mapping(&path) {
+        Ok(document) => {
+            let (lists, errors) = buttons::load(&document);
+            problems.extend(errors.into_iter().map(problem));
+            lists
         }
         Err(message) => {
             problems.push(problem(message));

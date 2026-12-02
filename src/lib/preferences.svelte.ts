@@ -46,6 +46,8 @@ export interface Preferences {
   leftPanelWidth: number;
   /** The side view folded away, for a wider terminal. */
   leftPanelHidden: boolean;
+  /** The main window's button bar folded to a strip (#107). */
+  buttonBarHidden: boolean;
   /** The local shell a new local session opens (`LocalShell.id`); empty:
    * the first one the computer lists. */
   localShell: string;
@@ -103,6 +105,7 @@ export const preferences = $state({
     sideView: "hosts",
     leftPanelWidth: PANEL_WIDTHS.left,
     leftPanelHidden: false,
+    buttonBarHidden: false,
     localShell: "",
     colorScheme: "default",
     bell: "mark",

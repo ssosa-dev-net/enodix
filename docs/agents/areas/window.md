@@ -562,6 +562,15 @@ reconnect|new-connection|multi-send|end-group|send-break]`, Escape/outside click
   changes in `pending` and reapplies them over every answer from the
   core, so an older answer cannot undo a newer change. Smoke:
   `sidePanels` (widens the window to 1400 px).
+- Button bar (#107): `ButtonBar.svelte` in a row between the panes and
+  `StatusLine` in both windows (grid rows `1fr auto auto`); details in
+  `terminal.md`. Hidden per window (main: `button_bar_hidden` preference; session windows: in memory); `interface.md`
+  lists it. It follows the active pane (`buttonHost` in `App`, from
+  `snippetTab`, as the Snippets view's target does): with a view tab in
+  front (a snippet's editor, Jobs, Files) there is no bar, even when a
+  session to a host with pins is open in another tab. That is meant: the
+  bar sends to the session in front, so a smoke step that checks it puts
+  the session's tab in front first (`showSessionTab` in `smoke.mjs`).
 - Details sheet (#64). No right column: `DetailsSheet.svelte`
   (`section.side[data-details-sheet=host|folder]`, so smoke selectors
   `.side …` still reach the details) lies over the lower part of the

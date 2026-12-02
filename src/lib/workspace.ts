@@ -123,6 +123,8 @@ export interface Settings {
   /** Port forwards set here (#21): `L [address:]port:host:port`,
    * `D [address:]port`, or `off` to drop one set further up. */
   forwards: ForwardSetting[];
+  /** Snippets pinned to the button bar here, by name (#107). */
+  buttons: string[];
   serial: SerialSettings;
 }
 
@@ -185,6 +187,8 @@ export interface EffectiveSettings {
   platform: Effective<string> | null;
   web_links: Effective<WebLink>[];
   forwards: Effective<ForwardSetting>[];
+  /** The pins that apply, nearest level first, each name once. */
+  buttons: Effective<string>[];
   serial: {
     /** Null when nothing sets a port. */
     port: Effective<string> | null;
@@ -689,6 +693,40 @@ export interface HostWebLink {
   url: string | null;
   /** Why it is refused (not an http/https URL, a field without a value). */
   refused: string | null;
+}
+
+/** What a button of the bar sends: the snippet it names (#107). */
+export interface ButtonSnippet {
+  /** The snippet's own name, as the workspace spells it. */
+  name: string;
+  /** The first line of its text (variables unfilled); empty with steps. */
+  firstLine: string;
+  /** The number of steps, for a snippet with steps. */
+  steps: number | null;
+}
+
+/** One button of a host's bar, in the order it is shown. */
+export interface HostButton {
+  /** The name the pin gives. */
+  pin: string;
+  source:
+    | { kind: "host" }
+    | { kind: "folder"; path: string }
+    | { kind: "platform"; name: string };
+  /** Null when the workspace has no snippet of that name. */
+  snippet: ButtonSnippet | null;
+  /** Why it cannot be sent. */
+  problem: string | null;
+}
+
+/** The bar's buttons for a session to the host `id` (null: no bar). */
+export function snippetButtons(id: string | null) {
+  return invoke<HostButton[]>("snippet_buttons", { host: id });
+}
+
+/** The bar's buttons for the session `id`, as a session window shows. */
+export function sessionButtons(id: number) {
+  return invoke<HostButton[]>("session_buttons", { id });
 }
 
 /** The web links that apply to the host `id`, merged down the tree. */

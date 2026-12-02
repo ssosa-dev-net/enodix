@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use super::{
-    check_root, read_mapping, yaml_stem, OpenError, ADDRESS, FILTERS_FILE, FOLDER_SETTINGS_FILE,
-    HIGHLIGHTS_FILE, JOBS_FILE, PLATFORMS_FILE, ROLES_FILE, SNIPPETS_FILE, WORKSPACE_FILE,
+    check_root, read_mapping, yaml_stem, OpenError, ADDRESS, BUTTONS_FILE, FILTERS_FILE,
+    FOLDER_SETTINGS_FILE, HIGHLIGHTS_FILE, JOBS_FILE, PLATFORMS_FILE, ROLES_FILE, SNIPPETS_FILE,
+    WORKSPACE_FILE,
 };
 
 /// What a folder holds, as far as opening it as a workspace goes.
@@ -33,7 +34,8 @@ pub enum FolderKind {
 }
 
 /// The workspace-wide files only a workspace's root holds.
-const ROOT_FILES: [&str; 8] = [
+const ROOT_FILES: [&str; 9] = [
+    BUTTONS_FILE,
     WORKSPACE_FILE,
     FOLDER_SETTINGS_FILE,
     ROLES_FILE,

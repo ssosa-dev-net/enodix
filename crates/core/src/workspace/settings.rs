@@ -49,6 +49,7 @@ pub(super) const PLATFORM: &str = "platform";
 pub(super) const SERIAL: &str = "serial";
 pub(super) const WEB_LINKS: &str = "web_links";
 pub(super) const FORWARDS: &str = "forwards";
+pub(super) const BUTTONS: &str = "buttons";
 
 /// Serial parameter keys, inside `serial`.
 const SERIAL_PORT: &str = "port";
@@ -200,6 +201,8 @@ pub struct Settings {
     pub web_links: Vec<WebLink>,
     /// Port forwards set here, in file order; names are unique (#21).
     pub forwards: Vec<ForwardSetting>,
+    /// The snippets pinned to the button bar here, by name, in order (#107).
+    pub buttons: Vec<String>,
     pub serial: SerialSettings,
 }
 
@@ -525,6 +528,9 @@ pub struct EffectiveSettings {
     pub web_links: Vec<Effective<WebLink>>,
     /// Merged by name as web links are; a nearer `off` drops one.
     pub forwards: Vec<Effective<ForwardSetting>>,
+    /// The pins that apply, the nearest level's first (host, then its
+    /// folder, then each parent), each name once ignoring case (#107).
+    pub buttons: Vec<Effective<String>>,
     pub serial: EffectiveSerial,
     /// Every tag from the root down, once each, from its nearest origin.
     pub tags: Vec<Effective<String>>,
@@ -573,6 +579,20 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
     let mut web_links: Vec<Effective<WebLink>> = Vec::new();
     let mut tags: Vec<Effective<String>> = Vec::new();
     let mut forwards: Vec<Effective<ForwardSetting>> = Vec::new();
+    let mut buttons: Vec<Effective<String>> = Vec::new();
+    for level in levels.iter().rev() {
+        for pin in &level.settings.buttons {
+            if !buttons
+                .iter()
+                .any(|seen| super::snippets::same(&seen.value, pin))
+            {
+                buttons.push(Effective {
+                    value: pin.clone(),
+                    origin: level.origin.clone(),
+                });
+            }
+        }
+    }
     for level in levels {
         for forward in &level.settings.forwards {
             forwards.retain(|f| f.value.name != forward.name);
@@ -640,6 +660,7 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         platform: nearest(levels, |s| s.platform.clone()),
         web_links,
         forwards,
+        buttons,
         serial: EffectiveSerial {
             port: nearest(levels, |s| s.serial.port.clone()),
             baud_rate: or_default(nearest(levels, |s| s.serial.baud_rate), DEFAULT_BAUD_RATE),
@@ -712,6 +733,7 @@ pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, Str
         platform: detail_text(document, PLATFORM)?,
         web_links: read_web_links(document)?,
         forwards: read_forwards(document)?,
+        buttons: read_buttons(document)?,
         serial,
     })
 }
@@ -935,6 +957,14 @@ fn read_web_links(document: &Mapping) -> Result<Vec<WebLink>, String> {
     }
 }
 
+fn read_buttons(document: &Mapping) -> Result<Vec<String>, String> {
+    match document.get(BUTTONS) {
+        None => Ok(Vec::new()),
+        Some(value) => super::buttons::names(value)
+            .map_err(|()| format!("`{BUTTONS}` must be a snippet name or a list of names")),
+    }
+}
+
 fn read_forwards(document: &Mapping) -> Result<Vec<ForwardSetting>, String> {
     let error = || {
         format!(
@@ -1107,6 +1137,7 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
         anti_idle_send: edit.anti_idle_send.clone().filter(|text| !text.is_empty()),
         web_links,
         forwards,
+        buttons: super::buttons::clean(&edit.buttons),
         serial: SerialSettings {
             port: normalize(edit.serial.port.as_deref()),
             ..edit.serial.clone()
@@ -1298,6 +1329,15 @@ pub(super) fn apply_settings(
                 .map(|link| (link.name.into(), link.url.into()))
                 .collect();
             set(document, WEB_LINKS, Value::Mapping(links));
+        }
+    }
+
+    if edit.buttons != current.buttons {
+        if edit.buttons.is_empty() {
+            document.shift_remove(BUTTONS);
+        } else {
+            let pins = edit.buttons.iter().map(|name| Value::from(name.as_str()));
+            set(document, BUTTONS, Value::Sequence(pins.collect()));
         }
     }
 

@@ -69,9 +69,9 @@ use enodix_core::template::Variables;
 use enodix_core::update::{InstallKind, UpdateChecker, UpdateSource, UpdateStatus};
 use enodix_core::workspace::{
     folder_kind, EditError, EffectiveSettings, ExpandError, FilterView, Folder, FolderDeletion,
-    FolderKind, Host, HostId, HostMove, HostWebLink, Moved, Problem, Protocol, ResolvedHost, Role,
-    SavedFilter, SavedJob, SearchResults, Settings, Snippet, Unavailable, WatchOptions, Workspace,
-    WorkspaceWatcher, WORKSPACE_FILE,
+    FolderKind, Host, HostButton, HostId, HostMove, HostWebLink, Moved, Problem, Protocol,
+    ResolvedHost, Role, SavedFilter, SavedJob, SearchResults, Settings, Snippet, Unavailable,
+    WatchOptions, Workspace, WorkspaceWatcher, WORKSPACE_FILE,
 };
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -1504,6 +1504,33 @@ fn session_snippet_expand(
         session_windows::snippet_host(&records, workspace, id)
     })?;
     snippet_expand(shell, name, host, answers)
+}
+
+/// The button bar's buttons for a session to `host` (none: not an
+/// inventory host, so no bar), #107.
+#[tauri::command]
+fn snippet_buttons(
+    shell: State<'_, Shell>,
+    host: Option<HostId>,
+) -> Result<Vec<HostButton>, String> {
+    let Some(host) = host else {
+        return Ok(Vec::new());
+    };
+    read(&shell, |workspace| workspace.host_buttons(&host))
+}
+
+/// The buttons for the session `id`'s host, while the open workspace is
+/// the one it came from: a session window's bar.
+#[tauri::command]
+fn session_buttons(
+    shell: State<'_, Shell>,
+    records: State<'_, SessionRecords>,
+    id: u64,
+) -> Result<Vec<HostButton>, String> {
+    let host = read(&shell, |workspace| {
+        session_windows::snippet_host(&records, workspace, id)
+    })?;
+    snippet_buttons(shell, host)
 }
 
 /// A snippet made ready to send to every member of the multi-send group.
@@ -5141,6 +5168,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_windows::session_windows_live,
             session_windows::session_windows_close_workspace,
             session_snippet_expand,
+            snippet_buttons,
+            session_buttons,
             jobs_live,
             jobs_forget_finished,
             enrich_apply,

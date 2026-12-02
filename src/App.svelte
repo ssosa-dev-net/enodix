@@ -91,6 +91,7 @@
   import TerminalSession from "./lib/TerminalSession.svelte";
   import SessionMenu, { type SessionAction } from "./lib/SessionMenu.svelte";
   import StatusLine from "./lib/StatusLine.svelte";
+  import ButtonBar from "./lib/ButtonBar.svelte";
   import { jumpHostOf } from "./lib/ways";
   import UnlockVault from "./lib/UnlockVault.svelte";
   import UpdateNotice from "./lib/UpdateNotice.svelte";
@@ -588,6 +589,17 @@
       ? session.hostId
       : null;
   }
+
+  /** Whose pins the button bar lists: the active pane's session's host (the
+   * bar spans the window, above the status line, and follows the active
+   * pane). Derived in two steps so that only a change of host, not of
+   * `sessions`, makes the bar ask the core again. */
+  const buttonHost = $derived(
+    snippetTab === null ? undefined : liveHost(sessions[snippetTab]),
+  );
+  const buttonSource = $derived(
+    buttonHost === undefined ? null : { host: buttonHost },
+  );
 
   /** What applies to the session's pastes and colours: its host's, as the
    * workspace now sets them (live), else as they were when it opened. */
@@ -2754,6 +2766,18 @@
       </div>
     {/if}
   </div>
+  <ButtonBar
+    source={buttonSource}
+    hidden={preferences.current.buttonBarHidden}
+    onhidden={(buttonBarHidden) => void changePreferences({ buttonBarHidden })}
+    onsend={async (name) => {
+      await sendSnippet(name);
+    }}
+    onkeys={(mark) => {
+      // A question about variables is the window's now.
+      if (!asking) requestKeys(mark);
+    }}
+  />
   <StatusLine
     vault={profiles.vault}
     session={statusSession}
@@ -2970,7 +2994,7 @@
   .window {
     height: 100%;
     display: grid;
-    grid-template-rows: minmax(0, 1fr) auto;
+    grid-template-rows: minmax(0, 1fr) auto auto;
   }
 
   .layout {

@@ -32,6 +32,7 @@
   } from "./lib/SessionMenu.svelte";
   import SnippetVariables from "./lib/SnippetVariables.svelte";
   import StatusLine from "./lib/StatusLine.svelte";
+  import ButtonBar from "./lib/ButtonBar.svelte";
   import TerminalSession from "./lib/TerminalSession.svelte";
   import {
     editLayout,
@@ -762,6 +763,18 @@
     void closeSessionWindow().catch((reason) => (error = String(reason)));
   }
 
+  /** The active terminal's session, while connected: whose pins the button
+   * bar shows (#107). */
+  const buttonSession = $derived(
+    activeTab !== null && states[activeTab] === "connected"
+      ? (terminals[activeTab]?.sessionId() ?? null)
+      : null,
+  );
+
+  /** The button bar is folded (#107). Kept for this run only: the labels of
+   * session windows are numbered per run, so no preference can name one. */
+  let barHidden = $state(false);
+
   /** The palette's snippets go to the active terminal, while connected. */
   const snippetTarget = $derived(
     activeTab !== null && states[activeTab] === "connected"
@@ -1174,6 +1187,17 @@
       <p class="note" role="alert" data-session-window-error>{error}</p>
     {/if}
   </div>
+  <ButtonBar
+    source={buttonSession === null ? null : { session: buttonSession }}
+    hidden={barHidden}
+    onhidden={(hidden) => (barHidden = hidden)}
+    onsend={async (name) => {
+      if (activeTab !== null) await sendSnippet(activeTab, name);
+    }}
+    onkeys={(mark) => {
+      if (!asking) requestKeys(mark);
+    }}
+  />
   <StatusLine
     vault={null}
     session={statusSession}
@@ -1229,7 +1253,7 @@
     position: fixed;
     inset: 0;
     display: grid;
-    grid-template-rows: minmax(0, 1fr) auto;
+    grid-template-rows: minmax(0, 1fr) auto auto;
     background: var(--bg);
   }
 
