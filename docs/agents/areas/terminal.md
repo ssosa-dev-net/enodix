@@ -59,6 +59,13 @@ What happens inside a terminal: preferences, rendering, highlighting, snippets, 
   modes, alternate screen and colours are right when the tab is shown.
   `reveal` fits the pane only after what was written so far is parsed
   (`catchingUp`), as that output was sent for the size the terminal had.
+  The keyword highlighter is paused while hidden (`setVisible(false)` from
+  `conceal`; `terminal.onScroll` fires for output parsed out of sight, and
+  each pass asks the core): no `highlightLines` while hidden, one pass on
+  `reveal` (`TerminalSession.test.ts`, "a tab that is not shown").
+  Not measured: the cost of many busy hidden tabs (parsing is on the page's
+  main thread). To measure: `npm run measure:hidden` with N hidden tabs each
+  flooding, and read `LongestFrameMs` of the shown tab.
   Until #102 hidden output was held in the page, acknowledged at once up to
   1 MiB and then not at all, so the device stopped after about 1.25 MiB
   and with it the log, keepalives and forwards. Why this and not a ring of

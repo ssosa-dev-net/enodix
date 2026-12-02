@@ -1206,6 +1206,7 @@
     reveal = () => {
       if (live) return;
       live = true;
+      highlights.setVisible(true);
       webgl.show();
       // Output written while hidden was sent for the terminal's size then:
       // the terminal fits its pane once it is parsed.
@@ -1218,6 +1219,7 @@
     conceal = () => {
       if (!live) return;
       live = false;
+      highlights.setVisible(false);
       webgl.hide();
     };
     if (untrack(() => shown)) reveal();

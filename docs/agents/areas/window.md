@@ -180,7 +180,8 @@ pane, index)` (index among the other tabs), `split` (moves the shown tab
   found in the raw bytes by `BellScanner` (`bell.ts`: a search for one byte
   when there is no ESC in the chunk, else a walk that skips the BEL that
   ends an OSC, and CAN and SUB abort a string as in xterm) and not by
-  xterm.js, which parses a hidden tab's output only when it is shown; with
+  xterm.js's drawing (hidden tabs are parsed since #102, but the raw bytes
+  are the cheaper and surer place to read it); with
   the preference `off` nothing is scanned (`TerminalSession.test.ts` states
   the wiring). `TabInfo.unseen` draws `[data-tab-mark=output|bell]` and
   `[data-tab-unseen]`. `[data-tab-list]` (a pane with several tabs;

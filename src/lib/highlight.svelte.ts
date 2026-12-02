@@ -77,6 +77,12 @@ interface Line {
 export interface TerminalHighlighter {
   /** Highlights (or stops), after the preference, theme or rules changed. */
   update(enabled: boolean, dark: boolean): void;
+  /**
+   * Whether the terminal is on screen. Out of sight nothing is drawn or
+   * asked (output scrolls the terminal all the time); one pass is made when
+   * it is shown. A highlighter starts out of sight.
+   */
+  setVisible(visible: boolean): void;
   /** The highlighted cells on screen, by buffer line (for the smoke test). */
   shown(): { line: number; col: number; width: number; color: string }[];
   dispose(): void;
@@ -92,6 +98,7 @@ export function highlightTerminal(terminal: Terminal): TerminalHighlighter {
   let scheduled = false;
   let asking = false;
   let disposed = false;
+  let visible = false;
   const cell = terminal.buffer.active.getNullCell();
 
   const undraw = (row: Drawn) => {
@@ -104,7 +111,7 @@ export function highlightTerminal(terminal: Terminal): TerminalHighlighter {
   };
 
   const schedule = () => {
-    if (scheduled || disposed) return;
+    if (scheduled || disposed || !visible) return;
     scheduled = true;
     requestAnimationFrame(() => {
       scheduled = false;
@@ -266,6 +273,11 @@ export function highlightTerminal(terminal: Terminal): TerminalHighlighter {
   ];
 
   return {
+    setVisible(on) {
+      if (on === visible) return;
+      visible = on;
+      if (visible) schedule();
+    },
     update(on, isDark) {
       const colours = paletteKey();
       const changed =

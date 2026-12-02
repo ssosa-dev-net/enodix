@@ -5,6 +5,7 @@
 // says, and the terminal's input is not lost while the session opens.
 
 import { flushSync, mount, unmount } from "svelte";
+import { SvelteMap } from "svelte/reactivity";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import TerminalSession from "./TerminalSession.svelte";
 import { groupView } from "./groupState.svelte";
@@ -131,6 +132,7 @@ async function openTab(
     return open.promise;
   });
   const target = document.body.appendChild(document.createElement("div"));
+  const visibility = new SvelteMap([["shown", props.shown ?? true]]);
   component = mount(TerminalSession, {
     target,
     props: {
@@ -149,7 +151,9 @@ async function openTab(
       role: null,
       safety: props.safety ?? SAFE,
       name: "edge-1",
-      shown: props.shown ?? true,
+      get shown() {
+        return visibility.get("shown")!;
+      },
       focused: props.focused ?? true,
       onbell: props.onbell,
       onactivity: props.onactivity,
@@ -163,6 +167,10 @@ async function openTab(
   const textarea = target.querySelector("textarea")!;
   return {
     events,
+    show() {
+      visibility.set("shown", true);
+      flushSync();
+    },
     terminal: component as unknown as Terminal,
     textarea,
     async answerOpen() {
@@ -1666,6 +1674,18 @@ describe("a tab that is not shown", () => {
       terminal.options.scrollback + terminal.rows,
     );
   }, 30_000);
+
+  test("asks nothing of the core for highlights while hidden, and once when shown", async () => {
+    const tab = await openTab({ shown: false });
+    await tab.connect();
+    await tab.output("error: something failed\r\n".repeat(200));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(shell.called("highlight_lines")).toEqual([]);
+    tab.show();
+    await vi.waitFor(() =>
+      expect(shell.called("highlight_lines").length).toBeGreaterThan(0),
+    );
+  });
 
   test("its modes and alternate screen follow the output while hidden", async () => {
     const tab = await openTab({ shown: false });

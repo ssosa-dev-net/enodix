@@ -17809,9 +17809,9 @@ async function tabsAndPanes({
   // as it runs (#102): over 5 MiB sent to tab A while tab B is shown is in
   // A's log while A is still hidden, and its end is on A's screen once shown.
   const FLOOD_LINES = 450000;
-  await type(`later-lines 2 ${FLOOD_LINES}\r`);
+  await type(`later-lines 5 ${FLOOD_LINES}\r`);
   await until("the flood command echoed", async () =>
-    (await screenOfTab(a)).includes(`later-lines 2 ${FLOOD_LINES}`),
+    (await screenOfTab(a)).includes(`later-lines 5 ${FLOOD_LINES}`),
   );
   await nextTab();
   await until(
@@ -17827,7 +17827,7 @@ async function tabsAndPanes({
         if (statSync(file).size < 5 << 20) continue;
         const text = readFileSync(file, "utf8");
         if (
-          text.includes(`test-ssh$ later-lines 2 ${FLOOD_LINES}\n`) &&
+          text.includes(`test-ssh$ later-lines 5 ${FLOOD_LINES}\n`) &&
           text.includes(`\nline ${FLOOD_LINES}\n`)
         )
           return { file, size: text.length };
@@ -17836,8 +17836,6 @@ async function tabsAndPanes({
     },
     90000,
   );
-  if (floodLog.size < 5 << 20)
-    fail(`the flood's log is ${floodLog.size} bytes`);
   if (
     (await activeTab()) !== b ||
     !(await evaluate(`document.querySelector('${slot(a)}').hidden`))
