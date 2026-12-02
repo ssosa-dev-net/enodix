@@ -1700,3 +1700,71 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   is the same code; the telnet tests show it in the core, and the shell
   test on SSH), and a typed key or reply refused past the limit, which
   nothing says.
+
+## Quick connect: telnet, key, agent, jump host, legacy crypto (#132)
+
+- Core (`quick.rs`, behaviour here, not in the shell or the form):
+  `quick_ssh_target(Option<&Profiles>, QuickSsh)` and
+  `quick_telnet_target(Option<&Profiles>, QuickTelnet)` build the targets a
+  quick session opens (connect timeout, keepalive and the rest at the
+  defaults, `agent_forwarding` always off). `QuickLogin` is `Password`,
+  `KeyFile(path)` (`SshAuth::PrivateKey` with no passphrase and `owner:
+  None`: an encrypted key asks through the #121 question, and "save in the
+  profile" has no profile to save into) or `Agent(SshAgent)` (the shell
+  passes `SshAgent::System`, as a profile's agent login does; tests pass
+  the in-process agent). `Profiles::jump_hosts_through(id)` is the jump
+  host picked from the workspace: `id`'s own `jump_hosts(id)` chain, then
+  `id` itself, each through `jump_host_of` (its profile, else `Prompt`); a
+  host that is not SSH is `ProfileError::JumpChain(NotSsh)`, an unknown one
+  `NotFound`, and a jump host with no workspace open `Invalid`. The
+  profiles are `None` when no workspace is open (the Welcome view): only a
+  jump host needs them.
+- `Workspace::save_quick_host(folder, name, &QuickHost)` creates the host
+  (`create_host`) and writes its settings with `write_host`: protocol when
+  each of protocol, port, `jump_host`, `legacy_crypto` and `terminal_type`
+  only when it differs from what the new host inherits from its folders
+  (so a quick session saved into a folder that sets another protocol or
+  port still connects as it did; `false` is written explicitly). A folder's
+  jump host cannot be switched off by a host, so a quick connection without
+  one is refused in that folder. It checks the jump host first (in the
+  workspace, SSH, written by its canonical id) and deletes the host again
+  if the write fails. Never a username, password, passphrase or key file.
+- Shell: `ConnectTarget::Quick { host, port, username, login, jump_host,
+  legacy_crypto, terminal_type }` with `login` tagged `password` / `key {
+  key_file }` / `agent`, and `QuickTelnet { host, port, jump_host,
+  terminal_type }` (the enum has `rename_all_fields = "camelCase"`). The
+  target is built in a block that takes `shell.workspace()` once and lets
+  it go before the open (no await while held). Command `host_save_quick`
+  (folder, name, address, protocol, port, jump_host, legacy_crypto,
+  terminal_type) returns `Edited<HostId>`. Logs: `quick_log(host)` as
+  before. A quick target is kept by the manager, so reconnect repeats it.
+- Interface: `QuickConnect.svelte` modes `[data-quick-mode=ssh|telnet|
+  serial|local]`; SSH has `select[name=login]` (password, key, agent),
+  `input[name=key-file]` + `[data-quick-browse]` (`pickKeyFile`),
+  `select[name=jump-host]` (only when the `jumpHosts` prop, the open
+  workspace's hosts not set to another protocol, is not empty),
+  `input[name=legacy-crypto]`, `select[name=terminal-type]`; telnet is
+  `form[data-quick-telnet]` with `telnet-host` and `telnet-port`.
+  `QuickConnectTarget` is a union on `protocol`; `ConnectTarget` has
+  `quick` and `quickTelnet`. "Save as host..." is the session action
+  `[data-session-action=save-as-host]` (`TerminalSession` `onsaveashost`,
+  given by `App.saveAsHostOf` for a quick session while a workspace is
+  open; a duplicate has `source.kind` `duplicate` and offers none), which
+  opens the `Dialog` of `inventory.saveQuickHost` (name, address; the
+  selected folder).
+- Tests: `tests/quick_connect.rs` (password and terminal type via the
+  `term` command, key file and the passphrase question, the in-process
+  agent and one that lacks the key, legacy crypto against a CBC-only
+  server, a jump host with its own jump host, refused and missing jump
+  hosts, no workspace, telnet direct and through a bastion, the saved
+  host's file and what a fresh open reads, telnet defaults left out, a
+  refused save leaving no file); shell tests in `src-tauri/src/tests/
+  sessions.rs` (`quick_connect_by_telnet_and_by_key_through_a_jump_host_...`,
+  `a_host_saved_from_a_quick_connection_...`); `QuickConnect.test.ts`.
+  Smoke: `quickConnectModes` (written, not yet run: agent, key file,
+  legacy crypto on `OLD_DEVICE_PORT`, telnet, a jump host, Save as host).
+- Known limits: the jump host list filters on the host's own protocol
+  setting only, so one that inherits telnet is listed and refused when
+  connecting; Save as host drops the username and the login (use a
+  credential profile); no keepalive, anti-idle, encoding or forward
+  settings for a quick session.

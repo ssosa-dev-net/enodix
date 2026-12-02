@@ -1249,3 +1249,10 @@ isolate` taken out, the run fails on the host-key question's Trust once
   logon (the sandbox is thrown away; the host is untouched); `Facts` logs
   the state and the enforced policies, and a failed run logs the latest
   code-integrity events (`CodeIntegrity`).
+
+- Quick connect modes (#132): `quickConnectModes` in `scripts/smoke.mjs`
+  runs after `agentAndKeyboardInteractive` (the test server's agent through
+  `SSH_AUTH_SOCK`, the `--encrypted-key` file, `OLD_DEVICE_PORT`,
+  `TELNET_PORT`, a `Lab/quick-bastion.yaml` it writes and removes). It was
+  written but not run when the ticket landed; the first run may need the
+  selectors adjusted.

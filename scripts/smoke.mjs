@@ -3331,6 +3331,8 @@ async function main() {
   if (
     JSON.stringify(headerEntries) !==
     JSON.stringify([
+      // A quick session can be saved as a host (#132).
+      "save-as-host",
       "duplicate",
       "open-in-window",
       "select-all",
@@ -3705,6 +3707,18 @@ async function main() {
     fillForm,
     changeField,
     doubleClick,
+    status,
+    screen,
+    screenshot,
+    step,
+  });
+
+  await quickConnectModes({
+    evaluate,
+    text,
+    click,
+    hostKeyCheck,
+    decideHostKey,
     status,
     screen,
     screenshot,
@@ -15561,6 +15575,215 @@ async function credentialProfiles({
     "the profile cleared from the host file",
     () => !readFileSync(hostFile, "utf8").includes("credential_profile"),
   );
+}
+
+/** Quick connect's other ways in (#132): the agent, a key file and legacy
+ * crypto over SSH, and telnet; a jump host picked from the open workspace;
+ * and "Save as host" writing what a quick session used, with no secret.
+ * (A key whose passphrase was kept earlier logs in without asking: the
+ * passphrase question itself is checked in agentAndKeyboardInteractive.) */
+async function quickConnectModes({
+  evaluate,
+  text,
+  click,
+  hostKeyCheck,
+  decideHostKey,
+  status,
+  screen,
+  screenshot,
+  step,
+}) {
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${JSON.stringify(selector)})`);
+  const form = (selector) => `form:has(${selector})`;
+  const set = (name, value, event = "input") =>
+    evaluate(`(() => {
+      const field = document.querySelector("[name=${name}]");
+      field.value = ${JSON.stringify(value)};
+      field.dispatchEvent(new Event(${JSON.stringify(event)}, { bubbles: true }));
+    })()`);
+  const submit = (selector) =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(selector)}).requestSubmit()`,
+    );
+  const newConnection = async () => {
+    await sessionAction(evaluate, "disconnect", SHOWN_SESSION, 0).catch(
+      () => {},
+    );
+    // The button may not be there yet while the tab closes: click until the
+    // form shows.
+    await until("the quick-connect form", async () => {
+      if (await exists("[data-quick-mode]")) return true;
+      await click("New connection").catch(() => {});
+      return false;
+    });
+  };
+  // A host key not met before is trusted once.
+  const answerHostKey = async () => {
+    if (await exists("[data-host-key]")) {
+      await hostKeyCheck(
+        (await exists("[data-host-key=first-use]")) ? "first-use" : "changed",
+      );
+      await decideHostKey("trustOnce");
+    }
+  };
+  const connected = async (prompt) => {
+    await until("connected, or the host key asked", async () => {
+      await answerHostKey();
+      return (await status()) === "Connected";
+    });
+    await until(`the prompt ${prompt}`, async () =>
+      (await screen()).includes(prompt),
+    );
+  };
+  const sshForm = async (port, fields) => {
+    await set("host", "127.0.0.1");
+    await set("port", String(port));
+    await set("username", USERNAME);
+    for (const [name, value, event] of fields) await set(name, value, event);
+  };
+
+  // The agent: the test server's, through SSH_AUTH_SOCK; no password field.
+  await newConnection();
+  await sshForm(SSH_PORT, [["login", "agent", "change"]]);
+  if ((await exists("[name=password]")) || (await exists("[name=key-file]"))) {
+    fail("quick connect asks for a password or a key beside the agent");
+  }
+  await screenshot("quick-connect-agent");
+  await submit(form("[name=login]"));
+  await connected("test-ssh$");
+  step("quick connect logged in with the SSH agent");
+
+  // A key file (its passphrase asked, or remembered from an earlier step).
+  await newConnection();
+  await sshForm(SSH_PORT, [
+    ["login", "key", "change"],
+    ["key-file", encryptedKey],
+  ]);
+  await submit(form("[name=login]"));
+  let asked = false;
+  await until("the key's login", async () => {
+    await answerHostKey();
+    const card = "[data-login-prompt][data-passphrase-prompt]";
+    if (!asked && (await exists(card))) {
+      asked = true;
+      await evaluate(`(() => {
+        const card = document.querySelector(${JSON.stringify(card)});
+        const input = card.querySelector("input[name=answer-0]");
+        input.value = ${JSON.stringify(KEY_PASSPHRASE)};
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        card.requestSubmit();
+      })()`);
+    }
+    return (await status()) === "Connected";
+  });
+  step("quick connect logged in with a key file");
+
+  // Legacy crypto: the old device refuses without the tick and takes it with.
+  await newConnection();
+  await sshForm(OLD_DEVICE_PORT, [["password", PASSWORD]]);
+  await submit(form("[name=login]"));
+  await until("the old device's refusal", async () => {
+    await answerHostKey();
+    return (await status()).startsWith("Closed");
+  });
+  await newConnection();
+  await sshForm(OLD_DEVICE_PORT, [["password", PASSWORD]]);
+  await evaluate(`document.querySelector("[name=legacy-crypto]").click()`);
+  await submit(form("[name=login]"));
+  await until("connected to the old device", async () => {
+    await answerHostKey();
+    return (await status()) === "Connected";
+  });
+  step(
+    "legacy crypto in quick connect reached a device that offers only old algorithms",
+  );
+
+  // Telnet: host and port, then the device's own login in the terminal.
+  await newConnection();
+  await evaluate(`document.querySelector("[data-quick-mode=telnet]").click()`);
+  await until("the telnet form", () => exists("[data-quick-telnet]"));
+  await set("telnet-host", "127.0.0.1");
+  await set("telnet-port", String(TELNET_PORT));
+  await screenshot("quick-connect-telnet");
+  await submit("[data-quick-telnet]");
+  await until("the telnet device's login prompt", async () =>
+    (await screen()).includes("Username:"),
+  );
+  if (!(await exists(`${SHOWN_SESSION} [data-unencrypted]`))) {
+    fail("the quick telnet session is not marked unencrypted");
+  }
+  step("quick connect opened a telnet session");
+
+  // A jump host from the workspace: the test server is its own bastion.
+  const bastion = join(workspace, "Lab", "quick-bastion.yaml");
+  writeFileSync(
+    bastion,
+    `name: quick-bastion\naddress: 127.0.0.1\nport: ${SSH_PORT}\n`,
+  );
+  await newConnection();
+  await until("the bastion in the jump host choice", () =>
+    exists("[name=jump-host] option[value='Lab/quick-bastion.yaml']"),
+  );
+  await sshForm(SSH_PORT, [
+    ["password", PASSWORD],
+    ["jump-host", "Lab/quick-bastion.yaml", "change"],
+  ]);
+  await submit(form("[name=login]"));
+  // The bastion has no profile: it asks for its login, then the device is
+  // reached through it.
+  let loggedIn = false;
+  await until("through the jump host", async () => {
+    await answerHostKey();
+    if (
+      !loggedIn &&
+      (await exists("[data-login-prompt]:not([data-passphrase-prompt])"))
+    ) {
+      loggedIn = true;
+      await evaluate(`(() => {
+        const card = document.querySelector("[data-login-prompt]");
+        [...card.querySelectorAll("input")].forEach((input, index) => {
+          input.value = index === 0 ? ${JSON.stringify(USERNAME)} : ${JSON.stringify(PASSWORD)};
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        card.requestSubmit();
+      })()`);
+    }
+    return (await status()) === "Connected";
+  });
+  await screenshot("quick-connect-jump-host");
+
+  // Save as host…: what the session used, and no secret.
+  await sessionAction(evaluate, "save-as-host");
+  await until("the Save as host dialog", () =>
+    exists("[role=dialog] [name=address]"),
+  );
+  if (!(await text("[role=dialog]")).includes("no password is stored")) {
+    fail("the dialog does not say no password is stored");
+  }
+  await set("name", "saved-from-quick");
+  await submit("[role=dialog] form");
+  // In the folder selected in the tree, whichever an earlier step left.
+  const places = [workspace, join(workspace, "Lab")].map((folder) =>
+    join(folder, "saved-from-quick.yaml"),
+  );
+  const saved = await until("the saved host's file", () =>
+    places.find((file) => existsSync(file)),
+  );
+  const written = readFileSync(saved, "utf8");
+  if (
+    !written.includes("jump_host: Lab/quick-bastion.yaml") ||
+    !written.includes("address: 127.0.0.1") ||
+    written.includes(PASSWORD)
+  ) {
+    fail(`the host saved from a quick session reads: ${written}`);
+  }
+  step(
+    "Save as host wrote the quick session's host (jump host included, no password)",
+  );
+  rmSync(saved, { force: true });
+  rmSync(bastion, { force: true });
+  await sessionAction(evaluate, "disconnect", SHOWN_SESSION, 0).catch(() => {});
 }
 
 /** A one-time code the server asks for is shown and answered; a profile

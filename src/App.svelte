@@ -130,6 +130,7 @@
     inventory,
     newFolder,
     newHost,
+    saveQuickHost,
     onHostsMoved,
     openBackup,
     openConfigHistory,
@@ -209,6 +210,7 @@
   import { askForKeys, givingKeys, keyMark, keysAsked } from "./lib/keys";
   import { bindingOf, typedLetter } from "./lib/keyBindings";
   import {
+    allHosts,
     expandSnippet,
     findHost,
     folderKind,
@@ -1793,13 +1795,51 @@
     return switchWorkspace(() => openWorkspace(path, kind === "other"));
   }
 
-  /** Quick connect over SSH, without an inventory host. */
+  /** Quick connect over SSH or telnet, without an inventory host (#132). */
   function quickConnect(target: QuickConnectTarget) {
-    connect(
-      { kind: "quick", ...target },
-      target.host,
-      `${target.username}@${target.host}:${target.port}`,
-    );
+    if (target.protocol === "telnet") {
+      connect(
+        { kind: "quickTelnet", ...target },
+        target.host,
+        `telnet ${target.host}:${target.port}`,
+      );
+    } else {
+      connect(
+        { kind: "quick", ...target },
+        target.host,
+        `${target.username}@${target.host}:${target.port}`,
+      );
+    }
+  }
+
+  /** The hosts of the open workspace quick connect can go through: the
+   * ones that are not set to another protocol than SSH themselves (the
+   * core refuses one that inherits it). */
+  const quickJumpHosts = $derived(
+    inventory.workspace
+      ? allHosts(inventory.workspace.tree)
+          .filter((host) => (host.settings.protocol ?? "ssh") === "ssh")
+          .map((host) => ({ id: host.id, name: host.name }))
+      : [],
+  );
+
+  /** "Save as host…" for a quick session, when a workspace is open to take
+   * the host (#132). */
+  function saveAsHostOf(session: OpenSession) {
+    const source = session.source;
+    if (!inventory.workspace || source.kind !== "target") return undefined;
+    const target = source.target;
+    if (target.kind !== "quick" && target.kind !== "quickTelnet")
+      return undefined;
+    return () =>
+      saveQuickHost(targetFolder(), target.host, {
+        address: target.host,
+        protocol: target.protocol,
+        port: target.port,
+        jumpHost: target.jumpHost,
+        legacyCrypto: target.kind === "quick" && target.legacyCrypto,
+        terminalType: target.terminalType,
+      });
   }
 
   /** A serial console on `port`, without an inventory host. */
@@ -2481,6 +2521,7 @@
                 onpasswordlogin={passwordLogin(tab, session)}
                 onsystemssh={systemSsh(tab, session)}
                 ondetails={detailsOf(session)}
+                onsaveashost={saveAsHostOf(session)}
                 onfiles={filesOf(session)}
                 moves={windowMoves(
                   (into) => void openInWindow(tab, into),
@@ -2748,6 +2789,7 @@
             {:else}
               <QuickConnect
                 {name}
+                jumpHosts={quickJumpHosts}
                 onpalette={() => (inventory.palette = true)}
                 onconnect={quickConnect}
                 onserial={quickSerial}

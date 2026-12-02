@@ -886,31 +886,52 @@ impl<'a> Profiles<'a> {
         self.workspace
             .jump_chain(&host)?
             .into_iter()
-            .map(|jump| {
-                let name = jump.host.id.to_string();
-                let profile = match jump.settings.credential_profile.as_ref() {
-                    Some(profile) => self.profile(&profile.value)?,
-                    None => None,
-                };
-                let (username, auth) = profile.map_or((String::new(), SshAuth::Prompt), |p| {
-                    let owner = KeyOwner {
-                        scope: self.scope.clone(),
-                        profile: p.name.clone(),
-                    };
-                    (p.username, p.auth.ssh_auth(Some(Box::new(owner))))
-                });
-                let target = jump.ssh_target_with(username, auth);
-                Ok(JumpHost {
-                    name,
-                    host: target.host,
-                    port: target.port,
-                    username: target.username,
-                    auth: target.auth,
-                    legacy_crypto: target.legacy_crypto,
-                    connect_timeout: target.connect_timeout,
-                })
-            })
+            .map(|jump| self.jump_host_of(&jump))
             .collect()
+    }
+
+    /// The jump hosts a quick connection (one that is no workspace host)
+    /// goes through when the user picks the host `id` as its jump host:
+    /// `id`'s own jump hosts, then `id` itself, each logging in as in
+    /// [`Self::jump_hosts`]. `id` must speak SSH.
+    pub fn jump_hosts_through(&self, id: &HostId) -> Result<Vec<JumpHost>, ProfileError> {
+        let host = self.resolve(id)?;
+        if host.settings.protocol.value != Protocol::Ssh {
+            return Err(JumpChainError::NotSsh {
+                jump_host: id.clone(),
+            }
+            .into());
+        }
+        let mut chain = self.jump_hosts(id)?;
+        chain.push(self.jump_host_of(&host)?);
+        Ok(chain)
+    }
+
+    /// `jump` as a jump host, logging in with its own profile; without a
+    /// usable one it asks for its username and password while connecting.
+    fn jump_host_of(&self, jump: &ResolvedHost) -> Result<JumpHost, ProfileError> {
+        let name = jump.host.id.to_string();
+        let profile = match jump.settings.credential_profile.as_ref() {
+            Some(profile) => self.profile(&profile.value)?,
+            None => None,
+        };
+        let (username, auth) = profile.map_or((String::new(), SshAuth::Prompt), |p| {
+            let owner = KeyOwner {
+                scope: self.scope.clone(),
+                profile: p.name.clone(),
+            };
+            (p.username, p.auth.ssh_auth(Some(Box::new(owner))))
+        });
+        let target = jump.ssh_target_with(username, auth);
+        Ok(JumpHost {
+            name,
+            host: target.host,
+            port: target.port,
+            username: target.username,
+            auth: target.auth,
+            legacy_crypto: target.legacy_crypto,
+            connect_timeout: target.connect_timeout,
+        })
     }
 
     fn resolve(&self, id: &HostId) -> Result<ResolvedHost, ProfileError> {

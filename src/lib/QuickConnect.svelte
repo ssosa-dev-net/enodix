@@ -1,6 +1,7 @@
 <script lang="ts">
   import Search from "@lucide/svelte/icons/search";
   import SerialPortList from "./SerialPortList.svelte";
+  import { pickKeyFile } from "./credentials";
   import {
     DEFAULT_SERIAL_PARAMETERS,
     localShells,
@@ -8,7 +9,7 @@
     type QuickConnectTarget,
     type SerialParameters,
   } from "./session";
-  import type { FlowControl, Parity } from "./workspace";
+  import type { FlowControl, Parity, TerminalType } from "./workspace";
 
   interface Props {
     name: string;
@@ -16,6 +17,9 @@
     embedded?: boolean;
     /** Opens the palette (hosts, snippets, commands); offered when given. */
     onpalette?: () => void;
+    /** The hosts of the open workspace a connection can go through: none
+     * without a workspace, which hides the choice (#132). */
+    jumpHosts?: { id: string; name: string }[];
     onconnect: (target: QuickConnectTarget) => void;
     /** Opens a serial session on `port`, without an inventory host. */
     onserial: (port: string, parameters: SerialParameters) => void;
@@ -31,9 +35,10 @@
     onserial,
     onlocal,
     onpalette,
+    jumpHosts = [],
   }: Props = $props();
 
-  let mode = $state<"ssh" | "serial" | "local">("ssh");
+  let mode = $state<"ssh" | "telnet" | "serial" | "local">("ssh");
 
   /** The shells this computer has; null until it answers. */
   let shells = $state<LocalShell[] | null>(null);
@@ -51,8 +56,29 @@
 
   let host = $state("");
   let port = $state(22);
+  let telnetPort = $state(23);
   let username = $state("");
   let password = $state("");
+  /** How SSH logs in (#132). */
+  let login = $state<"password" | "key" | "agent">("password");
+  let keyFile = $state("");
+  /** The id of the jump host picked; empty: none. */
+  let jumpHost = $state("");
+  let legacyCrypto = $state(false);
+  let terminalType = $state<TerminalType>("xterm-256color");
+
+  const TERMINAL_TYPES: TerminalType[] = [
+    "xterm-256color",
+    "xterm",
+    "vt100",
+    "ansi",
+    "linux",
+  ];
+
+  async function browse() {
+    const file = await pickKeyFile();
+    if (file !== null) keyFile = file;
+  }
 
   let serialPort = $state("");
   let baudRate = $state(DEFAULT_SERIAL_PARAMETERS.baudRate);
@@ -67,7 +93,32 @@
 
   function submit(event: SubmitEvent) {
     event.preventDefault();
-    onconnect({ host: host.trim(), port, username, password });
+    onconnect({
+      protocol: "ssh",
+      host: host.trim(),
+      port,
+      username,
+      login:
+        login === "password"
+          ? { kind: "password", password }
+          : login === "key"
+            ? { kind: "key", keyFile: keyFile.trim() }
+            : { kind: "agent" },
+      jumpHost: jumpHost || null,
+      legacyCrypto,
+      terminalType,
+    });
+  }
+
+  function submitTelnet(event: SubmitEvent) {
+    event.preventDefault();
+    onconnect({
+      protocol: "telnet",
+      host: host.trim(),
+      port: telnetPort,
+      jumpHost: jumpHost || null,
+      terminalType,
+    });
   }
 
   function submitSerial(event: SubmitEvent) {
@@ -116,6 +167,28 @@
   </main>
 {/if}
 
+{#snippet shared()}
+  {#if jumpHosts.length > 0}
+    <label>
+      Jump host
+      <select name="jump-host" bind:value={jumpHost}>
+        <option value="">None</option>
+        {#each jumpHosts as each (each.id)}
+          <option value={each.id}>{each.name}</option>
+        {/each}
+      </select>
+    </label>
+  {/if}
+  <label>
+    Terminal type
+    <select name="terminal-type" bind:value={terminalType}>
+      {#each TERMINAL_TYPES as each (each)}
+        <option value={each}>{each}</option>
+      {/each}
+    </select>
+  </label>
+{/snippet}
+
 {#snippet body()}
   <div class="modes" role="group" aria-label="Quick connect by">
     <button
@@ -123,6 +196,12 @@
       data-quick-mode="ssh"
       aria-pressed={mode === "ssh"}
       onclick={() => (mode = "ssh")}>SSH</button
+    >
+    <button
+      type="button"
+      data-quick-mode="telnet"
+      aria-pressed={mode === "telnet"}
+      onclick={() => (mode = "telnet")}>Telnet</button
     >
     <button
       type="button"
@@ -178,15 +257,86 @@
         />
       </label>
       <label>
-        Password
+        Log in with
+        <select name="login" bind:value={login}>
+          <option value="password">Password</option>
+          <option value="key">Key file</option>
+          <option value="agent">SSH agent</option>
+        </select>
+      </label>
+      {#if login === "password"}
+        <label>
+          Password
+          <input
+            name="password"
+            type="password"
+            bind:value={password}
+            autocomplete="off"
+          />
+        </label>
+      {:else if login === "key"}
+        <label>
+          Key file
+          <span class="pick">
+            <input
+              name="key-file"
+              bind:value={keyFile}
+              required
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Path to a private key"
+            />
+            <button type="button" data-quick-browse onclick={browse}
+              >Browse…</button
+            >
+          </span>
+          <small
+            >An encrypted key asks for its passphrase while connecting.</small
+          >
+        </label>
+      {:else}
+        <small>Logs in with the keys your SSH agent holds.</small>
+      {/if}
+      {@render shared()}
+      <label class="check">
         <input
-          name="password"
-          type="password"
-          bind:value={password}
-          autocomplete="off"
+          name="legacy-crypto"
+          type="checkbox"
+          bind:checked={legacyCrypto}
         />
+        Legacy crypto (for old equipment)
       </label>
 
+      <button type="submit">Connect</button>
+    </form>
+  {:else if mode === "telnet"}
+    <form onsubmit={submitTelnet} data-quick-telnet>
+      <p>Quick connect over Telnet (not encrypted)</p>
+      <div class="row">
+        <label class="host">
+          Host
+          <input
+            name="telnet-host"
+            bind:value={host}
+            required
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="192.0.2.10 or console1.example.net"
+          />
+        </label>
+        <label class="port">
+          Port
+          <input
+            name="telnet-port"
+            type="number"
+            bind:value={telnetPort}
+            required
+            min="1"
+            max="65535"
+          />
+        </label>
+      </div>
+      {@render shared()}
       <button type="submit">Connect</button>
     </form>
   {:else if mode === "local"}
@@ -377,6 +527,27 @@
   select:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: -1px;
+  }
+
+  .pick {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: var(--space-2);
+  }
+
+  small {
+    color: var(--muted);
+    font-weight: normal;
+  }
+
+  label.check {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  input[type="checkbox"] {
+    padding: 0;
   }
 
   button[type="submit"] {

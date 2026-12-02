@@ -53,16 +53,19 @@ use enodix_core::paste::{
 };
 use enodix_core::platform::{ListedPlatform, PlatformDefinition, PlatformName};
 use enodix_core::preferences::{FontZoom, Preferences, Theme};
+use enodix_core::quick::{
+    quick_ssh_target, quick_telnet_target, QuickHost, QuickLogin, QuickSsh, QuickTelnet,
+};
 use enodix_core::session::{
     ask_client_algorithms, list_agent_keys, local_environment, local_shell_for, local_shells,
     local_start_folder, system_ssh_target, AgentApprovals, AgentForwardingDecision,
     AgentForwardingQuestion, AlgorithmKind, AlgorithmLists, AutoReconnects, Consumer, ConsumerGone,
-    ConsumerKey, ForwardStatus, HostKeyDecision, HostKeyQuestion, HostSession, HostWay, Keepalive,
+    ConsumerKey, ForwardStatus, HostKeyDecision, HostKeyQuestion, HostSession, HostWay,
     LoginPrompt, NegotiatedAlgorithms, OpenOptions, OutputOptions, QuestionId, Reconnection,
     SerialParameters, SerialPortInfo, SerialPorts, SerialTarget, SessionEvent, SessionId,
     SessionManager, SessionRecord, SessionRecords, SessionRelays, SessionState, SessionTarget,
-    SshAuth, SshTarget, TerminalSize, TerminalType, TransferRequest, TransferStatus, Transport,
-    TypedLogin, WhenConnected, DEFAULT_CONNECT_TIMEOUT, DEFAULT_KEEPALIVE_MAX, SYSTEM_SSH_WARNING,
+    SshAgent, TerminalSize, TerminalType, TransferRequest, TransferStatus, Transport, TypedLogin,
+    WhenConnected, SYSTEM_SSH_WARNING,
 };
 use enodix_core::steps::StepRuns;
 use enodix_core::template::Variables;
@@ -476,14 +479,29 @@ impl Drop for WorkspaceGuard<'_> {
 
 /// What to connect to, as the interface sends it.
 #[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 enum ConnectTarget {
-    /// The quick-connect form.
+    /// The quick-connect form over SSH (#132).
     Quick {
         host: String,
         port: u16,
         username: String,
-        password: String,
+        login: QuickLoginArg,
+        /// A host of the open workspace to connect through.
+        jump_host: Option<HostId>,
+        legacy_crypto: bool,
+        terminal_type: TerminalType,
+    },
+    /// The quick-connect form over telnet (#132).
+    QuickTelnet {
+        host: String,
+        port: u16,
+        jump_host: Option<HostId>,
+        terminal_type: TerminalType,
     },
     /// A host of the open workspace: with the credentials prompted for, or
     /// without, to log in with its credential profile.
@@ -509,6 +527,35 @@ enum ConnectTarget {
     /// local shell (#27): for a device the app's own SSH cannot negotiate
     /// with. Marked insecure; not logged.
     SystemSsh { id: HostId },
+}
+
+/// How the quick-connect form logs in over SSH.
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum QuickLoginArg {
+    Password {
+        password: String,
+    },
+    /// A private key file; its passphrase is asked for while connecting.
+    Key {
+        key_file: PathBuf,
+    },
+    /// The keys the system's SSH agent holds.
+    Agent,
+}
+
+impl From<QuickLoginArg> for QuickLogin {
+    fn from(login: QuickLoginArg) -> Self {
+        match login {
+            QuickLoginArg::Password { password } => Self::Password(password),
+            QuickLoginArg::Key { key_file } => Self::KeyFile(key_file),
+            QuickLoginArg::Agent => Self::Agent(SshAgent::System),
+        }
+    }
 }
 
 /// A username and password the user typed.
@@ -1640,6 +1687,37 @@ fn hosts_move(
 #[tauri::command]
 fn hosts_delete(shell: State<'_, Shell>, ids: Vec<HostId>) -> Result<Edited<HostsDeleted>, String> {
     edit(&shell, |workspace| workspace.delete_hosts(&ids))
+}
+
+/// Saves a host from a quick connection (#132): what it used, never a
+/// secret. `protocol` is `ssh` or `telnet`.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn host_save_quick(
+    shell: State<'_, Shell>,
+    folder: String,
+    name: String,
+    address: String,
+    protocol: Protocol,
+    port: u16,
+    jump_host: Option<HostId>,
+    legacy_crypto: bool,
+    terminal_type: TerminalType,
+) -> Result<Edited<HostId>, String> {
+    edit(&shell, |workspace| {
+        workspace.save_quick_host(
+            &folder,
+            &name,
+            &QuickHost {
+                address,
+                protocol,
+                port,
+                jump_host,
+                legacy_crypto,
+                terminal_type,
+            },
+        )
+    })
 }
 
 /// Saves a host's fields, as edited in the side panel.
@@ -2834,26 +2912,57 @@ async fn session_open(
             host,
             port,
             username,
-            password,
+            login,
+            jump_host,
+            legacy_crypto,
+            terminal_type,
         } => {
             let log = Some(shell.logs.quick_log(&host));
-            let target = SessionTarget::Ssh(SshTarget {
+            let quick = QuickSsh {
                 host,
                 port,
                 username,
-                auth: SshAuth::Password(password),
-                jump_hosts: Vec::new(),
-                // Quick connections have no settings to switch it on.
-                legacy_crypto: false,
-                agent_forwarding: false,
-                connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-                keepalive: Keepalive::PerConnectTimeout,
-                keepalive_max: DEFAULT_KEEPALIVE_MAX,
-                anti_idle: None,
-                terminal_type: TerminalType::default(),
-            });
+                login: login.into(),
+                jump_host,
+                legacy_crypto,
+                terminal_type,
+            };
+            let target = {
+                // Locked once, here: the target is built under it.
+                let guard = shell.workspace();
+                let profiles = guard
+                    .as_ref()
+                    .map(|workspace| Profiles::new(&*shell.credentials, workspace));
+                quick_ssh_target(profiles.as_ref(), quick).map_err(|error| error.to_string())?
+            };
             (
-                Made::Quick(target),
+                Made::Quick(SessionTarget::Ssh(target)),
+                quick_options(log),
+                SessionRecord::new(&name, &title),
+            )
+        }
+        ConnectTarget::QuickTelnet {
+            host,
+            port,
+            jump_host,
+            terminal_type,
+        } => {
+            let log = Some(shell.logs.quick_log(&host));
+            let quick = QuickTelnet {
+                host,
+                port,
+                jump_host,
+                terminal_type,
+            };
+            let target = {
+                let guard = shell.workspace();
+                let profiles = guard
+                    .as_ref()
+                    .map(|workspace| Profiles::new(&*shell.credentials, workspace));
+                quick_telnet_target(profiles.as_ref(), quick).map_err(|error| error.to_string())?
+            };
+            (
+                Made::Quick(SessionTarget::Telnet(target)),
                 quick_options(log),
                 SessionRecord::new(&name, &title),
             )
@@ -5361,6 +5470,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             job_run_export,
             job_run_delete,
             host_create,
+            host_save_quick,
             host_rename,
             host_move,
             host_delete,
