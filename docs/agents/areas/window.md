@@ -1371,7 +1371,12 @@ split-right|split-down|close-pane` (new tab and multi-send only where
   files}`). A workspace switch closes Files tabs; a host renamed or moved
   retargets its tab (`retargetView`, as for configs) and its connection
   stays. `FilesTab.svelte` (`[data-view=files][data-host][data-files-state=
-  connecting|credentials|connected|transfer-only|failed|lost]`): on mount
+  connecting|credentials|connected|transfer-only|failed|lost]`; the free-space
+  line above the listing, #167: `FreeSpace.svelte` `[data-files-space=known|
+  unknown]`, nothing while not asked, cleared when the folder changes or the
+  connection is lost, read again after each listing; a failed upload that did
+  not fit shows only `NotEnoughSpace.svelte` plus Try anyway, not the raw
+  reason): on mount
   `hostLogin(host, "ssh")`; a profile opens at once, otherwise
   `LoginQuestions` asks username and password (`[data-files-login]`), the
   login kept for Reconnect once it got in. `HostKeyCheck` and

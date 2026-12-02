@@ -1769,16 +1769,24 @@ async fn sftp_upload(
     // written, so the user can cancel or send anyway. A device that does
     // not say is never blocked. A file that is there has its own check
     // below, for the second copy.
-    if resumed.is_none() && old_mode.is_none() && !options.ignore_space {
-        if let Some(needed) = total {
+    // A part gone on from needs only the rest.
+    if old_mode.is_none() && !options.ignore_space {
+        if let Some(needed) = total.map(|total| total.saturating_sub(had)) {
             let folder = remote_folder(remote);
             if let Ok(Some(free)) = device_step(sftp, sftp.free_bytes(folder)).await {
                 if free < needed {
-                    return failed(TransferError::NotEnoughSpace {
-                        folder: folder.to_owned(),
-                        free,
-                        needed,
-                    });
+                    // A part that was kept stays, to go on from.
+                    return Outcome::Failed {
+                        error: TransferError::NotEnoughSpace {
+                            folder: folder.to_owned(),
+                            free,
+                            needed,
+                        },
+                        partial: match &resumed {
+                            Some(part) => Partial::Kept { part: part.clone() },
+                            None => Partial::Nothing,
+                        },
+                    };
                 }
             }
         }

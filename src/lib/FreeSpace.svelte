@@ -4,11 +4,12 @@
   import { sizeText, type Space } from "./files";
 
   interface Props {
-    /** Null when the device cannot tell. */
-    space: Space | null;
+    /** Null when the device cannot tell; undefined while not asked yet
+     * (nothing is shown). */
+    space?: Space | null;
   }
 
-  let { space }: Props = $props();
+  let { space = undefined }: Props = $props();
 </script>
 
 {#if space}
@@ -16,7 +17,7 @@
     <span data-files-space-free>{sizeText(space.free)}</span> free of
     <span data-files-space-total>{sizeText(space.total)}</span>
   </p>
-{:else}
+{:else if space === null}
   <p class="space" data-files-space="unknown">
     Free space: the device does not say
   </p>

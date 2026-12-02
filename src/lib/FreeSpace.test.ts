@@ -61,3 +61,8 @@ test("the not enough space question gives both numbers and says nothing was writ
   );
   expect(target.textContent).toContain("Nothing was written");
 });
+
+test("nothing is shown while the space is not asked yet", () => {
+  const target = show(FreeSpace, {});
+  expect(target.querySelector("[data-files-space]")).toBeNull();
+});

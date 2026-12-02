@@ -129,8 +129,9 @@
   let questions = 0;
 
   let listing = $state<Listing | null>(null);
-  /** The free space of the folder shown (#167); null is unknown. */
-  let space = $state<Space | null>(null);
+  /** The free space of the folder shown (#167); null is unknown, undefined
+   * is not asked yet (a new folder, or the connection is lost). */
+  let space = $state<Space | null | undefined>(undefined);
   let path = $state("");
   let notice = $state<string | null>(null);
   let error = $state<string | null>(null);
@@ -361,6 +362,7 @@
         naming = null;
         confirming = null;
         transferQuestion = null;
+        space = undefined;
         phase = { kind: "lost", reason: event.reason };
         break;
       case "questionClosed":
@@ -376,6 +378,7 @@
       selected = selected.filter((name) =>
         next.entries.some((entry) => entry.name === name),
       );
+    if (next.folder !== listing?.folder) space = undefined;
     listing = next;
     path = next.folder;
     void refreshSpace(next.folder);
@@ -1357,16 +1360,20 @@
                 </dl>
               {/if}
             {:else if state.kind === "failed"}
-              <p class="outcome error" data-transfer-outcome>
-                <span data-transfer-reason>{state.reason}</span>
-              </p>
+              {#if !state.notEnoughSpace}
+                <p class="outcome error" data-transfer-outcome>
+                  <span data-transfer-reason>{state.reason}</span>
+                </p>
+              {/if}
               <TransferVerification mismatch={state.checksum} />
               {#if state.hint}
                 <p class="outcome note" data-transfer-hint>{state.hint}</p>
               {/if}
-              <p class="outcome note" data-transfer-partial>
-                {sentence(state.partial)}
-              </p>
+              {#if !state.notEnoughSpace || state.resumable}
+                <p class="outcome note" data-transfer-partial>
+                  {sentence(state.partial)}
+                </p>
+              {/if}
               {#if state.resumable && !row.retried}
                 <button
                   type="button"

@@ -408,7 +408,9 @@ Which device platforms and versions this was tried on is in the
   It is the figure for the folder shown, not the whole device: flash and
   bootflash are separate file systems. The check before an upload is only
   for a new file; a file that replaces another has its own check for the
-  second copy (see above). A file job does not check free space yet.
+  second copy (see above). Several files are checked one by one as each
+  starts, not together: two files that each fit but not both fail the
+  second when its turn comes. A file job does not check free space yet.
 - No whole folders, no editing in place, no change of
   permissions, no fetching a file from many hosts.
   A Files tab lives in the main window only.

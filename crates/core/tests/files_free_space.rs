@@ -185,3 +185,107 @@ async fn over_scp_the_space_is_unknown() {
     }
     assert_eq!(browsers.space(id, "/flash").await.unwrap(), None);
 }
+
+#[tokio::test]
+async fn a_resumed_upload_needs_room_only_for_the_rest() {
+    let remote = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    let total = 2 * 1024 * 1024u64;
+    let file = local.path().join("big.bin");
+    fs::write(&file, vec![3u8; total as usize]).unwrap();
+    let (server, browsers, id, _events) =
+        connected(remote.path(), Some((10 * total, 40 * total))).await;
+    server.sftp_quirks().hold_from(512 * 1024);
+    let (added, mut watch) = browsers.upload(id, "/", vec![file]).unwrap().remove(0);
+    tokio::time::timeout(WAIT, async {
+        while !matches!(
+            TransferState::from(&watch.status()),
+            TransferState::Running { done, .. } if done > 0
+        ) {
+            watch.changed().await;
+        }
+    })
+    .await
+    .expect("the upload runs");
+    assert!(browsers.cancel_transfer(added.id));
+    server.sftp_quirks().release();
+    assert!(matches!(
+        last(watch).await,
+        TransferState::Cancelled {
+            resumable: true,
+            ..
+        }
+    ));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let offer = browsers.check_resume(added.id).await.unwrap();
+    let rest = offer.total - offer.bytes;
+    assert!(rest < total && rest > 0, "{offer:?}");
+
+    // Less room than the rest: the question, with the rest as the need,
+    // and the part is kept.
+    server.sftp_quirks().report_space(rest - 1, 40 * total);
+    let (again, watch) = browsers.resume(added.id).unwrap();
+    match last(watch).await {
+        TransferState::Failed {
+            not_enough_space,
+            resumable,
+            ..
+        } => {
+            assert_eq!(
+                not_enough_space,
+                Some(NotEnoughSpace {
+                    free: rest - 1,
+                    needed: rest
+                })
+            );
+            assert!(resumable, "the part stays to go on from");
+        }
+        other => panic!("expected the question, got {other:?}"),
+    }
+    // Room for the rest, though not for the whole file: it goes on.
+    server.sftp_quirks().report_space(rest, 40 * total);
+    let (_, watch) = browsers.resume(again.id).unwrap();
+    assert!(matches!(last(watch).await, TransferState::Done { .. }));
+    assert_eq!(
+        fs::read(remote.path().join("big.bin")).unwrap().len() as u64,
+        total
+    );
+}
+
+#[tokio::test]
+async fn a_file_that_is_there_gets_the_second_copy_question_not_this_one() {
+    let remote = TempDir::new().unwrap();
+    fs::write(remote.path().join("old.bin"), b"old").unwrap();
+    let (_server, browsers, id, _events) = connected(remote.path(), Some((1_000, 4_000))).await;
+    let local = TempDir::new().unwrap();
+    let file = local_file(&local, "old.bin", 5_000);
+    let (_, watch) = browsers
+        .upload(id, "/", vec![file.clone()])
+        .unwrap()
+        .remove(0);
+    match last(watch).await {
+        TransferState::Failed {
+            in_place_only,
+            not_enough_space,
+            ..
+        } => {
+            assert!(in_place_only, "the second copy has no room");
+            assert_eq!(not_enough_space, None);
+        }
+        other => panic!("expected no room for a copy, got {other:?}"),
+    }
+    // Trying anyway does not switch that check off.
+    let (_, watch) = browsers.send_anyway(id, file, "/old.bin").unwrap();
+    match last(watch).await {
+        TransferState::Failed {
+            in_place_only,
+            not_enough_space,
+            ..
+        } => {
+            assert!(in_place_only);
+            assert_eq!(not_enough_space, None);
+        }
+        other => panic!("expected no room for a copy, got {other:?}"),
+    }
+    assert_eq!(fs::read(remote.path().join("old.bin")).unwrap(), b"old");
+}
