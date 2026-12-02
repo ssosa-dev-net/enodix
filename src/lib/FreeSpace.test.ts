@@ -5,6 +5,7 @@ import { flushSync, mount, unmount } from "svelte";
 import { afterEach, expect, test } from "vitest";
 import FreeSpace from "./FreeSpace.svelte";
 import NotEnoughSpace from "./NotEnoughSpace.svelte";
+import { sizeTexts } from "./files";
 
 let component: ReturnType<typeof mount> | null = null;
 
@@ -65,4 +66,23 @@ test("the not enough space question gives both numbers and says nothing was writ
 test("nothing is shown while the space is not asked yet", () => {
   const target = show(FreeSpace, {});
   expect(target.querySelector("[data-files-space]")).toBeNull();
+});
+
+test("a question whose two sizes round alike shows exact bytes", () => {
+  const free = 1024 * 1024 * 10 + 100;
+  const needed = 1024 * 1024 * 10 + 400;
+  expect(sizeTexts(free, needed)).toEqual(["10,485,860 B", "10,486,160 B"]);
+  const target = show(NotEnoughSpace, { space: { free, needed } });
+  expect(target.querySelector("[data-space-free]")?.textContent).not.toBe(
+    target.querySelector("[data-space-needed]")?.textContent,
+  );
+});
+
+test("a question on a resumable row says the part was kept", () => {
+  const target = show(NotEnoughSpace, {
+    space: { free: 1024, needed: 4096 },
+    kept: true,
+  });
+  expect(target.textContent).toContain("part already there was kept");
+  expect(target.textContent).not.toContain("Nothing was written");
 });

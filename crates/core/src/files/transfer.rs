@@ -1046,6 +1046,17 @@ impl Transfers {
     /// match fails the transfer with [`TransferError::ResumeRefused`] and
     /// is removed.
     pub fn resume(&self, id: TransferId) -> Result<(TransferId, TransferWatch), ResumeError> {
+        self.resume_with(id, false)
+    }
+
+    /// As [`Transfers::resume`], with the free-space check off when
+    /// `ignore_space`: the answer to a resumed upload that failed with
+    /// [`TransferError::NotEnoughSpace`] (#167).
+    pub fn resume_with(
+        &self,
+        id: TransferId,
+        ignore_space: bool,
+    ) -> Result<(TransferId, TransferWatch), ResumeError> {
         let (host, transfer) = {
             let mut state = self.state.lock().unwrap();
             let Some(at) = state.ended.iter().position(|(ended, _)| *ended == id) else {
@@ -1062,6 +1073,7 @@ impl Transfers {
             let mut transfer = ended.transfer.clone();
             transfer.resume = Some(part);
             transfer.keep_part = true;
+            transfer.ignore_space = transfer.ignore_space || ignore_space;
             let (_, ended) = state.ended.remove(at).expect("just found");
             (ended.host, transfer)
         };

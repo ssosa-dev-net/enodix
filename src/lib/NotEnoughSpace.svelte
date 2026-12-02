@@ -4,21 +4,28 @@
   // written), which is leaving it; the button that tries anyway is the
   // Files tab's, given as `children`.
   import type { Snippet } from "svelte";
-  import { sizeText, type NotEnoughSpace } from "./files";
+  import { sizeTexts, type NotEnoughSpace } from "./files";
 
   interface Props {
     space: NotEnoughSpace;
+    /** A part of the upload was kept on the device (a resumed upload): the
+     * numbers are for the rest. */
+    kept?: boolean;
     children?: Snippet;
   }
 
-  let { space, children }: Props = $props();
+  let { space, kept = false, children }: Props = $props();
+  const [free, needed] = $derived(sizeTexts(space.free, space.needed));
 </script>
 
 <div class="question" data-transfer-space-question>
   <p>
-    The device has <span data-space-free>{sizeText(space.free)}</span> free here
-    and the file is <span data-space-needed>{sizeText(space.needed)}</span>. It
-    may not fit. Nothing was written.
+    The device has <span data-space-free>{free}</span> free here and
+    {kept ? "the rest of the file is" : "the file is"}
+    <span data-space-needed>{needed}</span>. It may not fit.
+    {kept
+      ? "Nothing more was sent; the part already there was kept."
+      : "Nothing was written."}
   </p>
   {@render children?.()}
 </div>

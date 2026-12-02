@@ -133,6 +133,14 @@ export function sizeText(bytes: number | null): string {
   return `${value.toFixed(value < 10 ? 1 : 0)} ${units[unit]}`;
 }
 
+/** Two sizes to set side by side: as `sizeText`, but exact bytes when they
+ * would round to the same text, so the two are never shown as equal. */
+export function sizeTexts(a: number, b: number): [string, string] {
+  const [x, y] = [sizeText(a), sizeText(b)];
+  if (a === b || x !== y) return [x, y];
+  return [`${a.toLocaleString("en-US")} B`, `${b.toLocaleString("en-US")} B`];
+}
+
 /** A modification time in the computer's own format. */
 export function timeText(seconds: number | null): string {
   return seconds === null ? "" : new Date(seconds * 1000).toLocaleString();
@@ -325,6 +333,16 @@ export interface ResumeOffer {
 
 export const checkResume = (transfer: number) =>
   invoke<ResumeOffer>("files_check_resume", { transfer });
+
+/** As `resumeTransfer`, whatever the device says about its free space (#167). */
+export const resumeTransferAnyway = (
+  transfer: number,
+  onupdate: (update: TransferUpdate) => void,
+) =>
+  invoke<Added>("files_resume_anyway", {
+    transfer,
+    onUpdate: updates(onupdate),
+  });
 
 /** Goes on with a failed or cancelled transfer from its kept part. */
 export const resumeTransfer = (

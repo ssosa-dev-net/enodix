@@ -62,6 +62,7 @@
     sendFile,
     sendFileInPlace,
     sendFileAnyway,
+    resumeTransferAnyway,
     folderSpace,
     sizeText,
     timeText,
@@ -713,6 +714,12 @@
     const id = browser;
     if (id === null || row.state.kind !== "failed") return;
     row.retried = true;
+    if (row.state.resumable) {
+      // The kept part already takes room: go on from it, not from scratch.
+      const was = row.added.id;
+      void startTransfers(async () => [await resumeTransferAnyway(was, track)]);
+      return;
+    }
     const { local, remote } = row.added;
     void startTransfers(async () => [
       await sendFileAnyway(id, local, remote, track),
@@ -1388,7 +1395,10 @@
                 </p>
               {/if}
               {#if state.notEnoughSpace}
-                <NotEnoughSpace space={state.notEnoughSpace}>
+                <NotEnoughSpace
+                  space={state.notEnoughSpace}
+                  kept={state.resumable}
+                >
                   {#if !row.retried}
                     <button
                       type="button"

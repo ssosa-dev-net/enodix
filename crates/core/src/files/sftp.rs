@@ -120,6 +120,21 @@ pub enum EntryKind {
     Other,
 }
 
+/// What a statvfs answer says in bytes: the fragment size is the unit of
+/// the counts, the block size stands in when a server leaves it 0, and a
+/// server that gives neither says nothing (`None`: never a guess).
+fn space_of(info: &russh_sftp::extensions::Statvfs) -> Option<Space> {
+    let unit = match (info.fragment_size, info.block_size) {
+        (0, 0) => return None,
+        (0, block) => block,
+        (fragment, _) => fragment,
+    };
+    Some(Space {
+        free: info.blocks_avail.saturating_mul(unit),
+        total: info.blocks.saturating_mul(unit),
+    })
+}
+
 /// The free and total space of a file system on the device, as the device
 /// says it (#167).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -521,10 +536,7 @@ impl Sftp {
             .map_err(|error| {
                 shared.failed(error, path, || format!("ask the free space of {path}"))
             })?;
-        Ok(info.map(|info| Space {
-            free: info.blocks_avail.saturating_mul(info.fragment_size),
-            total: info.blocks.saturating_mul(info.fragment_size),
-        }))
+        Ok(info.and_then(|info| space_of(&info)))
     }
 
     /// Sets the permission bits of `path`.
@@ -856,5 +868,54 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Answered<S> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod space_tests {
+    use super::{space_of, Space};
+    use russh_sftp::extensions::Statvfs;
+
+    fn answer(block_size: u64, fragment_size: u64) -> Statvfs {
+        Statvfs {
+            block_size,
+            fragment_size,
+            blocks: 100,
+            blocks_free: 40,
+            blocks_avail: 30,
+            inodes: 0,
+            inodes_free: 0,
+            inodes_avail: 0,
+            fs_id: 0,
+            flags: 0,
+            name_max: 255,
+        }
+    }
+
+    #[test]
+    fn the_fragment_size_is_the_unit() {
+        assert_eq!(
+            space_of(&answer(4096, 512)),
+            Some(Space {
+                free: 30 * 512,
+                total: 100 * 512
+            })
+        );
+    }
+
+    #[test]
+    fn a_zero_fragment_size_falls_back_to_the_block_size() {
+        assert_eq!(
+            space_of(&answer(4096, 0)),
+            Some(Space {
+                free: 30 * 4096,
+                total: 100 * 4096
+            })
+        );
+    }
+
+    #[test]
+    fn with_neither_size_the_space_is_unknown() {
+        assert_eq!(space_of(&answer(0, 0)), None);
     }
 }

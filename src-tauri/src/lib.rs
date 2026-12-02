@@ -5744,6 +5744,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             files::files_send_in_place,
             files::files_send_anyway,
             files::files_space,
+            files::files_resume_anyway,
             files::files_fetch,
             files::files_present,
             files::files_existing_locally,

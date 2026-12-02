@@ -265,11 +265,17 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   platform command for it: none is defined anywhere safe, so SCP and
   devices without the extension are "unknown" and are never blocked. The
   engine's check is in `sftp_upload`, once `old_mode` says the target is
-  new (an existing target has the `NoRoomForCopy` check) and the transfer is
-  not a resume: free below the file's size fails the transfer before any
-  byte or temporary file with `TransferError::NotEnoughSpace { folder, free,
-  needed }` and `Partial::Nothing`. `Transfer::ignore_space(true)` skips
-  it. `TransferState::Failed.not_enough_space` carries `{ free, needed }`
+  new (an existing target has the `NoRoomForCopy` check): free below what is
+  left to send (the file's size, or for a resume the size minus the part
+  there) fails the transfer before any byte or temporary file with
+  `TransferError::NotEnoughSpace { folder, free, needed }`, `Partial::Nothing`
+  (a resumed one keeps its part: `Partial::Kept`, so Resume still shows).
+  `Transfer::ignore_space(true)` skips it; `Transfers::resume_with(id,
+  true)` / `FileBrowsers::resume_anyway` (shell `files_resume_anyway`) go on
+  from the kept part with it off, which the tab's Try anyway does on a
+  resumable row (not a new upload beside the old part). `space_of` reads the
+  statvfs answer: fragment size, else block size when it is 0, else unknown
+  (unit tests in `sftp.rs`). `TransferState::Failed.not_enough_space` carries `{ free, needed }`
   (`NotEnoughSpace`, public); `FileBrowsers::send_anyway(id, local, remote)`
   sends again with `ignore_space`. Shell: `files_space { id, folder }` and
   `files_send_anyway`. Interface: `FreeSpace.svelte` (`data-files-space` =
@@ -280,15 +286,15 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   (`data-transfer-action=send-anyway`, once per row like Overwrite in
   place). Tests: `tests/files_free_space.rs` (reports free and total,
   without the extension unknown and an upload goes, the question with the
-  numbers and nothing written, send anyway, a fit, SCP unknown), with the
+  numbers and nothing written, send anyway, a fit, SCP unknown, resume
+  checked for the rest only, resume anyway, `NoRoomForCopy` kept), with the
   test server's `sftp_quirks().report_space(free, total)` (offers and
   answers `statvfs`; off by default) and the example server's `--sftp-space
   <free> <total>`; `FreeSpace.test.ts`; the smoke's `fileTransfers` step
   (the verify host's tab: "16 MiB free of 64 MiB", a 20 MiB file asks, Try
   anyway sends it). Known limits: not tried on a lab device (OpenSSH
   servers answer; IOS-XE, cEOS, SR Linux and Junos untested); the figure
-  is per file system of the folder shown; the file job does not check;
-  resumed uploads are not checked.
+  is per file system of the folder shown; the file job does not check.
 - Shell (`src-tauri/src/files.rs`, managed `FileTabs { browsers,
   known_hosts }`, the same `KnownHosts` as the `SessionManager`):
   `files_open { host, credentials?, folder?, onEvent }` (main window only;

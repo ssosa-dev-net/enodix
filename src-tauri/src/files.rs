@@ -329,6 +329,20 @@ pub(super) async fn files_resume(
     Ok(forward(vec![added], on_update).remove(0))
 }
 
+/// As `files_resume`, whatever the device says about its free space (#167).
+#[tauri::command]
+pub(super) async fn files_resume_anyway(
+    files: State<'_, FileTabs>,
+    transfer: TransferId,
+    on_update: Channel<TransferUpdate>,
+) -> Result<Added, String> {
+    let added = files
+        .browsers
+        .resume_anyway(transfer)
+        .map_err(|error| error.to_string())?;
+    Ok(forward(vec![added], on_update).remove(0))
+}
+
 #[tauri::command]
 pub(super) fn files_cancel_transfer(files: State<'_, FileTabs>, transfer: TransferId) -> bool {
     files.browsers.cancel_transfer(transfer)

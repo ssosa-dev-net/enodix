@@ -242,9 +242,45 @@ async fn a_resumed_upload_needs_room_only_for_the_rest() {
         }
         other => panic!("expected the question, got {other:?}"),
     }
+    // Trying anyway goes on from the part with the check off.
+    let (_, watch) = browsers.resume_anyway(again.id).unwrap();
+    assert!(matches!(last(watch).await, TransferState::Done { .. }));
+    assert_eq!(
+        fs::read(remote.path().join("big.bin")).unwrap().len() as u64,
+        total
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_upload_with_room_for_the_rest_goes_on() {
+    let remote = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    let total = 2 * 1024 * 1024u64;
+    let file = local.path().join("big.bin");
+    fs::write(&file, vec![3u8; total as usize]).unwrap();
+    let (server, browsers, id, _events) =
+        connected(remote.path(), Some((10 * total, 40 * total))).await;
+    server.sftp_quirks().hold_from(512 * 1024);
+    let (added, mut watch) = browsers.upload(id, "/", vec![file]).unwrap().remove(0);
+    tokio::time::timeout(WAIT, async {
+        while !matches!(
+            TransferState::from(&watch.status()),
+            TransferState::Running { done, .. } if done > 0
+        ) {
+            watch.changed().await;
+        }
+    })
+    .await
+    .expect("the upload runs");
+    assert!(browsers.cancel_transfer(added.id));
+    server.sftp_quirks().release();
+    last(watch).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let offer = browsers.check_resume(added.id).await.unwrap();
+    let rest = offer.total - offer.bytes;
     // Room for the rest, though not for the whole file: it goes on.
     server.sftp_quirks().report_space(rest, 40 * total);
-    let (_, watch) = browsers.resume(again.id).unwrap();
+    let (_, watch) = browsers.resume(added.id).unwrap();
     assert!(matches!(last(watch).await, TransferState::Done { .. }));
     assert_eq!(
         fs::read(remote.path().join("big.bin")).unwrap().len() as u64,

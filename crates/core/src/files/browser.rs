@@ -790,11 +790,29 @@ impl FileBrowsers {
     /// Goes on with a failed or cancelled transfer from its kept partial
     /// file, as a new transfer after the host's others (#164).
     pub fn resume(&self, transfer: TransferId) -> Result<(Added, TransferWatch), BrowseError> {
+        self.resume_with(transfer, false)
+    }
+
+    /// As [`Self::resume`], whatever the device says about its free space
+    /// (the answer to a resumed upload that failed with
+    /// `TransferError::NotEnoughSpace`, #167).
+    pub fn resume_anyway(
+        &self,
+        transfer: TransferId,
+    ) -> Result<(Added, TransferWatch), BrowseError> {
+        self.resume_with(transfer, true)
+    }
+
+    fn resume_with(
+        &self,
+        transfer: TransferId,
+        ignore_space: bool,
+    ) -> Result<(Added, TransferWatch), BrowseError> {
         let old = self
             .transfers
             .ended_transfer(transfer)
             .ok_or(ResumeError::Nothing)?;
-        let (id, watch) = self.transfers.resume(transfer)?;
+        let (id, watch) = self.transfers.resume_with(transfer, ignore_space)?;
         let name = match old.direction {
             Direction::Upload => remote_name(&old.remote).to_owned(),
             Direction::Download => local_name(&old.local)?,
