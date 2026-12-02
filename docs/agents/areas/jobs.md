@@ -1133,9 +1133,11 @@ NewLiveJob { id, workspace (root), run, label, target, plan })`,
   asks), the paging command once, the snippet's lines (`shown_lines`, the
   secret-looking answers hidden), or the backup's show command (`Show`).
   Both come from `PlannedHost::sent`, which also gives the unhidden text.
-- `differs`: a host's unhidden sending differs from the commonest one
-  (earliest group on a tie). Compared unhidden, shown as a bool only.
-- `JobPlan::digest()`: SHA-256 over each host's id, its unhidden sent
+- `differs`: a host's shown lines (the hidden text, plus each line's kind)
+  differ from the commonest group (earliest on a tie, counted in one pass).
+  Hosts that differ only in a hidden secret are not marked.
+- `JobPlan::digest()`: HMAC-SHA256, under a random key made once per
+  process and never sent, over each host's id, its unhidden sent
   lines and kinds (the enable secret included, as hash input), its error
   patterns and its pager pattern. Not serialised by the core; the shell's
   `ShownPlan` adds `digest`, the interface keeps it (`ShownPlan.digest`)

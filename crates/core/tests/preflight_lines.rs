@@ -247,5 +247,9 @@ fn hosts_that_differ_only_in_a_hidden_secret_are_not_marked() {
     // being a hash anyone can check a guessed secret against.
     let digest = plan.digest();
     assert_eq!(digest.len(), 64);
-    assert!(!digest.contains("secret"));
+    // A change of the secret alone changes what is sent, so the digest.
+    lab.put(enable_profile("two", "changed secret"));
+    let again = lab.plan(&folder(""), &with_answers("Show", &[]));
+    assert_eq!(texts(&again, "b.yaml"), texts(&plan, "b.yaml"));
+    assert_ne!(again.digest(), digest);
 }
