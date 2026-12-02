@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { ENVIRONMENT_NAMES } from "./paste";
+  import GuardedLines from "./GuardedLines.svelte";
+  import { ENVIRONMENT_NAMES, type GuardedLine } from "./paste";
   import type { Environment } from "./workspace";
 
   interface Props {
@@ -13,18 +14,32 @@
     /** The session's name, such as its host's. */
     target: string;
     environment: Environment | null;
+    /** The lines sent that run a command that can take a device down
+     * (#120). */
+    guarded?: GuardedLine[];
     onrun: () => void;
     oncancel: () => void;
   }
 
-  let { snippet, preview, count, target, environment, onrun, oncancel }: Props =
-    $props();
+  let {
+    snippet,
+    preview,
+    count,
+    target,
+    environment,
+    guarded = [],
+    onrun,
+    oncancel,
+  }: Props = $props();
 
   let cancel: HTMLButtonElement;
   let run: HTMLButtonElement;
 
-  // Taken from the terminal; on a production host Enter by reflex cancels.
-  onMount(() => (environment === "production" ? cancel : run).focus());
+  // Taken from the terminal; on a production host, or with a line that
+  // takes a device down, Enter by reflex cancels.
+  onMount(() =>
+    (environment === "production" || guarded.length > 0 ? cancel : run).focus(),
+  );
 
   function onkeydown(event: KeyboardEvent) {
     if (event.key === "Escape") {
@@ -61,6 +76,9 @@
         This is a {ENVIRONMENT_NAMES[environment].toLowerCase()} device. Check that
         it is the right one.
       </p>
+    {/if}
+    {#if guarded.length > 0}
+      <GuardedLines lines={guarded} />
     {/if}
     <ol class="preview" data-steps-preview>
       {#each preview as line, index (index)}

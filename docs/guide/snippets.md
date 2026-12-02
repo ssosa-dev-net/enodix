@@ -117,6 +117,11 @@ Save the configuration:
 Click the snippet as any other. You first see what it will do, step by step,
 and **Run** it (the same rule as a paste: asked unless you turned **Ask
 before pasting more than one line** off, and always on a production host).
+Steps that send a command able to take a device down (`reload`, `write
+erase`) ask first on a production host, and elsewhere when **Ask before a
+line that can take a device down** is on in Preferences (it is by default);
+the question names the line (see [commands that take a device
+down](sessions.md#commands-that-take-a-device-down)).
 While it runs, a bar under the terminal shows the step and what it waits
 for, with **Stop**. **Typing in the terminal also stops it**, and the key you
 typed is not sent, so you can always take over. So does a paste (or a

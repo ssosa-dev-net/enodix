@@ -9,6 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use enodix_core::activity::{ActivityKind, ActivityLog};
+use enodix_core::guard::CommandGuard;
 use enodix_core::job::results::RunStore;
 use enodix_core::logging::LogFolder;
 use enodix_core::paste::{PasteGate, PasteRules, PasteSafety, SessionNow};
@@ -129,6 +130,8 @@ async fn run_upgrade(lab: &Lab, runs: &StepRuns) -> RunEnd {
         previewed: plan.digest(),
         confirmed: true,
         in_group: false,
+        guard: CommandGuard::everywhere(),
+        guard_outside_production: false,
     };
     let (report, mut events) = mpsc::unbounded_channel();
     runs.start(&lab.manager, lab.session, plan, &permission, move |event| {
@@ -150,6 +153,7 @@ async fn run_upgrade(lab: &Lab, runs: &StepRuns) -> RunEnd {
 fn now(lab: &Lab) -> SessionNow {
     SessionNow {
         safety: PasteSafety::default(),
+        guard: CommandGuard::everywhere(),
         connection: lab.manager.connection(lab.session),
     }
 }

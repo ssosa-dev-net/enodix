@@ -22,8 +22,10 @@ import type { Layout, TabId } from "./layout";
 import {
   approvePaste,
   forgetPaste,
+  guardedLines,
   planGroupPaste,
   planSessionsPaste,
+  type GuardedLine,
 } from "./paste";
 import type { PasteMember } from "./PasteConfirm.svelte";
 import type { Environment, PasteSafety } from "./workspace";
@@ -103,6 +105,9 @@ export interface GroupPasteQuestion {
   /** Any member's text holds control characters (shown as marks). */
   controls: boolean;
   markerRemoved: boolean;
+  /** The lines that run a command that can take a device down (#120),
+   * with the sessions they go to. */
+  guarded: GuardedLine[];
   /** Whose members they are: the group's, or the sessions the window
    * shows (#119). */
   scope: "group" | "shown";
@@ -285,6 +290,12 @@ export class GroupPaste {
         environment: plan.environment,
         controls: plan.members.some((each) => each.controls),
         markerRemoved: plan.members.some((each) => each.markerRemoved),
+        guarded: guardedLines(
+          sessions.map((each, index) => ({
+            name: each.name,
+            guarded: plan.members[index].guarded,
+          })),
+        ),
         members: sessions.map((each, index) => ({
           name: each.name,
           environment: each.safety.environment,
@@ -360,6 +371,12 @@ export class GroupPaste {
             environment: plan.environment,
             controls: plan.members.some((each) => each.controls),
             markerRemoved: plan.members.some((each) => each.markerRemoved),
+            guarded: guardedLines(
+              members.map((member, index) => ({
+                name: member.name,
+                guarded: plan.members[index].guarded,
+              })),
+            ),
             members: members.map((member, index) => {
               const text = plan.members[index].shown;
               return {

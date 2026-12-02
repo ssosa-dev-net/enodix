@@ -304,6 +304,9 @@ impl LoginBackup {
                 host_keys: None,
                 lines: Vec::new(),
                 differs: false,
+                // It sends the show-config command only.
+                guarded: Vec::new(),
+                guard: crate::guard::CommandGuard::everywhere(),
                 work,
             },
             store,

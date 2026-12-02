@@ -29,9 +29,52 @@ export interface PastePlan {
   /** Those characters as the user can read them (`€ (U+20AC)`, `U+200B`):
    * an invisible or right-to-left one is named by its code, never drawn. */
   unencodableShown: string;
+  /** The lines, sent with their line break, that run a command the
+   * command guard knows (#120): when it asks, the question names them. */
+  guarded: GuardHit[];
   /** What every line goes out with: the core sends no pasted line without
    * its plan's token, nor before the yes when the plan asks (#116). */
   token: string;
+}
+
+/** A line that runs a command the command guard knows (#120; the core's
+ * `guard::GuardHit`). */
+export interface GuardHit {
+  /** Which line, from 1. */
+  number: number;
+  /** The line, without its line break. */
+  line: string;
+  /** The guarded command it matched, as written (`rel[oad]`). */
+  command: string;
+  /** Where that command comes from: every host's, the host's built-in
+   * platform's, or what the workspace's definition adds. */
+  source: "everywhere" | "platform" | "workspace";
+}
+
+/** A guarded line as a question names it: in a paste to several sessions,
+ * the sessions it goes to. */
+export interface GuardedLine extends GuardHit {
+  /** Empty for a paste into one session. */
+  sessions: string[];
+}
+
+/** The guarded lines of a paste to several sessions (each with its own
+ * plan's hits), each line once with the sessions it goes to, in line
+ * order. */
+export function guardedLines(
+  members: { name: string; guarded: GuardHit[] }[],
+): GuardedLine[] {
+  const lines: GuardedLine[] = [];
+  for (const member of members) {
+    for (const hit of member.guarded) {
+      const same = lines.find(
+        (line) => line.number === hit.number && line.line === hit.line,
+      );
+      if (same) same.sessions.push(member.name);
+      else lines.push({ ...hit, sessions: [member.name] });
+    }
+  }
+  return lines.sort((a, b) => a.number - b.number);
 }
 
 /** For sessions without an inventory host (quick connect). */

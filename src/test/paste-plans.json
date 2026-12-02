@@ -5,6 +5,7 @@
     "plan": {
       "confirm": false,
       "controls": false,
+      "guarded": [],
       "lineDelayMs": 0,
       "lines": [
         "show version"
@@ -23,6 +24,7 @@
     "plan": {
       "confirm": false,
       "controls": false,
+      "guarded": [],
       "lineDelayMs": 0,
       "lines": [
         "show version"
@@ -41,6 +43,7 @@
     "plan": {
       "confirm": true,
       "controls": false,
+      "guarded": [],
       "lineDelayMs": 0,
       "lines": [
         "show version\n",
@@ -60,6 +63,7 @@
     "plan": {
       "confirm": true,
       "controls": false,
+      "guarded": [],
       "lineDelayMs": 0,
       "lines": [
         "conf t\n",
@@ -79,6 +83,14 @@
     "plan": {
       "confirm": true,
       "controls": false,
+      "guarded": [
+        {
+          "command": "rel[oad]",
+          "line": "reload",
+          "number": 2,
+          "source": "everywhere"
+        }
+      ],
       "lineDelayMs": 0,
       "lines": [
         "conf t\n",
@@ -98,6 +110,14 @@
     "plan": {
       "confirm": true,
       "controls": false,
+      "guarded": [
+        {
+          "command": "rel[oad]",
+          "line": "reload",
+          "number": 2,
+          "source": "everywhere"
+        }
+      ],
       "lineDelayMs": 0,
       "lines": [
         "conf t\n",
@@ -117,6 +137,7 @@
     "plan": {
       "confirm": false,
       "controls": false,
+      "guarded": [],
       "lineDelayMs": 0,
       "lines": [
         "show run\n"
@@ -133,8 +154,16 @@
     "encoding": "utf-8",
     "environment": null,
     "plan": {
-      "confirm": false,
+      "confirm": true,
       "controls": false,
+      "guarded": [
+        {
+          "command": "rel[oad]",
+          "line": "reload",
+          "number": 1,
+          "source": "everywhere"
+        }
+      ],
       "lineDelayMs": 0,
       "lines": [
         "reload\n"
@@ -153,6 +182,14 @@
     "plan": {
       "confirm": true,
       "controls": false,
+      "guarded": [
+        {
+          "command": "rel[oad]",
+          "line": "reload",
+          "number": 1,
+          "source": "everywhere"
+        }
+      ],
       "lineDelayMs": 0,
       "lines": [
         "reload\n"
@@ -171,6 +208,14 @@
     "plan": {
       "confirm": true,
       "controls": true,
+      "guarded": [
+        {
+          "command": "rel[oad]",
+          "line": "reload",
+          "number": 1,
+          "source": "everywhere"
+        }
+      ],
       "lineDelayMs": 0,
       "lines": [
         "reload\r"
@@ -189,6 +234,7 @@
     "plan": {
       "confirm": true,
       "controls": true,
+      "guarded": [],
       "lineDelayMs": 0,
       "lines": [
         "show version\u001b[2K\b\b\b"
@@ -207,6 +253,7 @@
     "plan": {
       "confirm": true,
       "controls": true,
+      "guarded": [],
       "lineDelayMs": 0,
       "lines": [
         "show ver\r",
@@ -226,6 +273,7 @@
     "plan": {
       "confirm": true,
       "controls": true,
+      "guarded": [],
       "lineDelayMs": 0,
       "lines": [
         "show ver‮sion"
@@ -244,6 +292,14 @@
     "plan": {
       "confirm": true,
       "controls": true,
+      "guarded": [
+        {
+          "command": "rel[oad]",
+          "line": "reload",
+          "number": 2,
+          "source": "everywhere"
+        }
+      ],
       "lineDelayMs": 0,
       "lines": [
         "ok\n",
@@ -263,6 +319,7 @@
     "plan": {
       "confirm": false,
       "controls": false,
+      "guarded": [],
       "lineDelayMs": 0,
       "lines": [
         "show run\n"
@@ -281,6 +338,7 @@
     "plan": {
       "confirm": true,
       "controls": true,
+      "guarded": [],
       "lineDelayMs": 0,
       "lines": [
         "x​‮y\n"
@@ -299,6 +357,7 @@
     "plan": {
       "confirm": false,
       "controls": false,
+      "guarded": [],
       "lineDelayMs": 0,
       "lines": [
         "description café € 日\n"

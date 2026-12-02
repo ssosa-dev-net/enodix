@@ -29,7 +29,9 @@
     type SaveOutcome,
     type ShownPlan,
     allLinesText,
+    guardAsks,
     hostLinesText,
+    jobGuardedLines,
     lineLabel,
     type UploadVerification,
   } from "./jobs";
@@ -38,6 +40,8 @@
   import { jobDrafts, showPlan, started } from "./jobTabs.svelte";
   import { inventory } from "./inventory.svelte";
   import PlatformReview from "./PlatformReview.svelte";
+  import GuardedLines from "./GuardedLines.svelte";
+  import { preferences } from "./preferences.svelte";
   import { visible } from "./visible";
   import SaveJobForm from "./SaveJobForm.svelte";
   import { approvePlatform, type PlatformInUse } from "./workspace";
@@ -145,6 +149,8 @@
    * Start runs exactly it (#121). */
   let plan = $state<ShownPlan | null>(initial);
   let productionConfirmed = $state(false);
+  /** The user's yes to the lines that can take a device down (#120). */
+  let guardedConfirmed = $state(false);
   /** Whether the shell refused to start the plan shown (then it can be
    * planned again from here). */
   let refused = $state(false);
@@ -272,6 +278,7 @@
       }
       plan = planned;
       productionConfirmed = false;
+      guardedConfirmed = false;
       refused = false;
       if (planned.missingVariables.length > 0) {
         for (const name of planned.missingVariables) answers[name] ??= "";
@@ -297,6 +304,7 @@
           target,
           label,
           parallel ?? plan.defaultParallel,
+          guardedConfirmed,
         );
       } catch (reason) {
         refused = true;
@@ -363,6 +371,15 @@
     plan?.hosts.filter((host) => host.hostKeys).length ?? 0,
   );
 
+  /** The lines that can take a device down (#120), and whether the start
+   * needs the user's yes to them (production: always; elsewhere the
+   * preference). */
+  const guardedLines = $derived(plan ? jobGuardedLines(plan) : []);
+  const guarding = $derived(
+    plan !== null &&
+      guardAsks(plan, preferences.current.guardOutsideProduction),
+  );
+
   const ready = $derived(
     plan !== null &&
       plan.hosts.length > 0 &&
@@ -373,7 +390,8 @@
       parallelValid &&
       timesValid &&
       scriptOff === null &&
-      (plan.production.length === 0 || productionConfirmed),
+      (plan.production.length === 0 || productionConfirmed) &&
+      (!guarding || guardedConfirmed),
   );
 
   /** The production hosts that will run, by name (their id if names clash). */
@@ -848,6 +866,21 @@
         </tbody>
       </table>
     </div>
+    {#if guardedLines.length > 0}
+      <div class="guarded" data-job-guarded>
+        <GuardedLines lines={guardedLines} />
+        {#if guarding}
+          <label class="production-confirm">
+            <input
+              type="checkbox"
+              name="job-confirm-guarded"
+              bind:checked={guardedConfirmed}
+            />
+            <span>Send these lines</span>
+          </label>
+        {/if}
+      </div>
+    {/if}
     {#if plan.production.length > 0}
       <label class="production-confirm" data-job-production>
         <input
@@ -1378,6 +1411,11 @@
     color: var(--muted, inherit);
     font-size: var(--text-sm);
   }
+  .guarded {
+    display: grid;
+    gap: var(--space-2);
+  }
+
   .production-confirm {
     display: flex;
     gap: var(--space-2);

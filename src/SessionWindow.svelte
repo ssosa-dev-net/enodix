@@ -43,7 +43,7 @@
   } from "./lib/layout";
   import { askForKeys, givingKeys, keyMark, keysAsked } from "./lib/keys";
   import { PaneRects, sessionWindowSize } from "./lib/paneRects.svelte";
-  import { joinConfirmations, NO_SAFETY } from "./lib/paste";
+  import { joinConfirmations, NO_SAFETY, type GuardedLine } from "./lib/paste";
   import {
     expandForMembers,
     GroupPaste,
@@ -169,6 +169,7 @@
     members: PasteMember[];
     controls: boolean;
     markerRemoved: boolean;
+    guarded: GuardedLine[];
     answer: (send: boolean) => void;
   } | null>(null);
 
@@ -1112,6 +1113,7 @@
               members={question.members}
               controls={question.controls}
               markerRemoved={question.markerRemoved}
+              guarded={question.guarded}
               onsend={() => question.answer(true)}
               oncancel={() => question.answer(false)}
             />

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use enodix_core::credentials::Profiles;
+use enodix_core::guard::CommandGuard;
 use enodix_core::job::{self, JobStep, JobTarget, PlanError};
 use enodix_core::layout::InputOrigin;
 use enodix_core::paste::{confirms_steps, PasteSafety};
@@ -492,6 +493,8 @@ fn allowed(plan: &StepsPlan) -> Permission {
         previewed: plan.digest(),
         confirmed: true,
         in_group: false,
+        guard: CommandGuard::everywhere(),
+        guard_outside_production: false,
     }
 }
 
@@ -913,6 +916,8 @@ async fn a_run_starts_only_as_its_safety_allows() {
             previewed: plan.digest(),
             confirmed,
             in_group,
+            guard: CommandGuard::everywhere(),
+            guard_outside_production: false,
         };
         runs.start(&manager, id, plan, &permission, |_| {})
     };
@@ -949,6 +954,8 @@ async fn a_run_starts_only_as_its_safety_allows() {
             previewed: plan.digest(),
             confirmed,
             in_group: false,
+            guard: CommandGuard::everywhere(),
+            guard_outside_production: false,
         };
         let (report, mut events) = mpsc::unbounded_channel();
         runs.start(&manager, id, plan, &permission, move |event| {

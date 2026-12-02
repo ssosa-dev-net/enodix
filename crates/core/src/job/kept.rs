@@ -39,6 +39,20 @@ pub enum PlanRefused {
     /// The plan has production hosts the start did not say were confirmed.
     #[error("{}", not_confirmed(.0))]
     ProductionNotConfirmed(Vec<String>),
+    /// The plan sends a line that runs a command the command guard asks
+    /// about (#120), and the start did not say it was confirmed.
+    #[error("this job sends a command that can take a device down, and it was not confirmed: confirm it in its pre-flight")]
+    GuardedNotConfirmed,
+}
+
+/// What the start says about the lines the command guard asks about
+/// (#120, [`super::JobPlan::guard_asks`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuardAnswer {
+    /// The user confirmed them in the plan's pre-flight.
+    pub confirmed: bool,
+    /// The user's preference: they ask outside production too.
+    pub outside_production: bool,
 }
 
 /// "the production host r1 was not confirmed for this job: …".
@@ -88,10 +102,16 @@ impl KeptPlans {
 
     /// The plan kept under `id`, if it may start: every production host
     /// it runs must be among `confirmed` (the production hosts its
-    /// pre-flight's user confirmed). Refused if it is not kept, or names
-    /// the production hosts not confirmed. Keeps it: [`Self::forget`] it
-    /// once its job has started.
-    pub fn ready(&self, id: PlanId, confirmed: &[HostId]) -> Result<&KeptPlan, PlanRefused> {
+    /// pre-flight's user confirmed), and its lines the command guard asks
+    /// about must be confirmed (`guard`, #120). Refused if it is not kept,
+    /// or names the production hosts not confirmed. Keeps it:
+    /// [`Self::forget`] it once its job has started.
+    pub fn ready(
+        &self,
+        id: PlanId,
+        confirmed: &[HostId],
+        guard: GuardAnswer,
+    ) -> Result<&KeptPlan, PlanRefused> {
         let kept = self.get(id).ok_or(PlanRefused::Gone)?;
         let unconfirmed: Vec<String> = kept
             .plan
@@ -106,11 +126,13 @@ impl KeptPlans {
                     .map_or_else(|| host.as_str().to_string(), |planned| planned.name.clone())
             })
             .collect();
-        if unconfirmed.is_empty() {
-            Ok(kept)
-        } else {
-            Err(PlanRefused::ProductionNotConfirmed(unconfirmed))
+        if !unconfirmed.is_empty() {
+            return Err(PlanRefused::ProductionNotConfirmed(unconfirmed));
         }
+        if !guard.confirmed && kept.plan.guard_asks(guard.outside_production) {
+            return Err(PlanRefused::GuardedNotConfirmed);
+        }
+        Ok(kept)
     }
 
     /// Forgets the plan kept under `id` (its job started, or its tab

@@ -522,6 +522,13 @@ checksum_command, checksum_algorithm }`
   passes the rule), `a_file_folder_is_checked_as_the_job_uses_it_trimmed`;
   `tests/file_jobs.rs` `a_host_on_a_refused_definition_...`. `src/lib/visible.ts` holds the same set as
   `platform::invisible`; change both together.
+  `guarded_commands` (#120): commands the command guard adds on the
+  platform's hosts (text, one per line or comma-separated; a YAML list is
+  read as one per line), in the digest, `check()` and `PlatformReview`
+  ("Guarded commands (added)"), the Platforms editor field
+  `platform-guarded-commands` (commas). The app's own guarded commands are
+  `BuiltInPlatform::guarded_commands`, not in the definition: see
+  `terminal.md` "Command guard".
   `PlatformDefinition::digest()` (#89): SHA-256 hex over each set field
   as length-prefixed (key, value) pairs in a fixed order (other names one
   pair each); an unset field adds nothing, so a new optional field leaves

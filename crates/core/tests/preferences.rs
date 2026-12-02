@@ -429,6 +429,7 @@ right_panel_hidden: true
             highlighting: false,
             confirm_multi_line_paste: false,
             confirm_line_break_paste: false,
+            guard_outside_production: true,
             check_for_updates: false,
             reconnect_restored_tabs: false,
             bell: Bell::Mark,

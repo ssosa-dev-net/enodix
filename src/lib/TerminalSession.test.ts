@@ -446,6 +446,36 @@ describe("every paste goes through the paste path", () => {
     expect(pasted().map((each) => each.text)).toEqual(["reload\r"]);
   });
 
+  test("a line that takes a device down is named in the one question, Cancel focused (#120)", async () => {
+    // Not production: the guard asks by the preference (on by default).
+    const tab = await openTab();
+    await tab.connect();
+    expect(tab.terminal.sendText("conf t\nreload\n")).toBe(true);
+    await settle();
+    expect(question()).not.toBeNull();
+    const guarded = document.querySelector("[data-guarded]");
+    expect(guarded?.getAttribute("data-guarded")).toBe("1");
+    const line = document.querySelector("[data-guarded-line='2']");
+    expect(line?.textContent).toContain("reload");
+    expect(line?.textContent).toContain("rel[oad]");
+    expect(document.activeElement?.getAttribute("data-paste")).toBe("cancel");
+    expect(pasted()).toEqual([]);
+    await answerQuestion("send");
+    // One yes for both reasons: one approval, every line sent.
+    expect(shell.called("paste_approve")).toHaveLength(1);
+    expect(pasted().map((each) => each.text)).toEqual(["conf t\r", "reload\r"]);
+  });
+
+  test("a paste with no such line names none", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    expect(tab.terminal.sendText("conf t\nend\n")).toBe(true);
+    await settle();
+    expect(question()).not.toBeNull();
+    expect(document.querySelector("[data-guarded]")).toBeNull();
+    expect(document.activeElement?.getAttribute("data-paste")).toBe("send");
+  });
+
   test("a snippet with control characters shows them as marks", async () => {
     const tab = await openTab();
     await tab.connect();
@@ -579,6 +609,7 @@ describe("the backup on login's question (#89)", () => {
         checksumCommand: null,
         checksumAlgorithm: null,
         fileFolder: null,
+        guardedCommands: null,
       },
       source: "workspace",
       digest: "ab".repeat(32),
@@ -704,6 +735,7 @@ describe("the card shows what is sent", () => {
     markerRemoved: true,
     unencodable: "",
     unencodableShown: "",
+    guarded: [],
   });
 
   for (const { name, start } of CLIPBOARD_PASTES) {
@@ -2272,6 +2304,7 @@ describe("a paste in flight", () => {
       markerRemoved: false,
       unencodable: "",
       unencodableShown: "",
+      guarded: [],
       token: "token-wait",
     }));
   }
@@ -2374,6 +2407,7 @@ describe("a paste in flight", () => {
       markerRemoved: false,
       unencodable: "",
       unencodableShown: "",
+      guarded: [],
       token: "token-delay",
     }));
     const tab = await openTab();

@@ -1,0 +1,446 @@
+//! The command guard (#120): a question before a line that takes a device
+//! down (`reload`, `write erase`, `request system reboot`) is sent.
+//!
+//! What is guarded on a host is the union of three lists:
+//!
+//! - [`EVERYWHERE`]: a short list that applies to every host, those with no
+//!   platform and those on a workspace's own definition included;
+//! - the commands the app ships for the host's built-in platform
+//!   (`BuiltInPlatform::guarded_commands`): those of the built-in
+//!   definition the host's platform finds in the workspace (as the
+//!   workspace changes it, or not), and those of every built-in definition
+//!   whose shipped name or other names the platform setting gives, so that
+//!   renaming a built-in definition's other names does not drop them;
+//! - the commands the definition's `guarded_commands` field adds.
+//!
+//! The first two are code, outside every definition and its digest: a
+//! workspace cannot remove them, approved or not (a `''` in
+//! `_platforms.yaml` clears only what the workspace added). The third is a
+//! definition field like the others: in the digest, so a definition from
+//! the workspace that adds commands asks for approval again. Additions are
+//! used whether approved or not: they only add questions and send nothing.
+//!
+//! # How a command is written
+//!
+//! A command is words separated by blanks. A word may give its shortest
+//! accepted form and the rest in brackets: `rel[oad]` matches `rel`,
+//! `relo`, `reloa` and `reload`; `wr[ite] e[rase]` matches `wr e`,
+//! `write erase` and `wri era`. A word without brackets must be given in
+//! full, except one in angle brackets (`<asn>`), which stands for any one
+//! word. Matching ignores case. A line matches when its first words match
+//! the command's words, whatever follows (`reload in 5` is `reload`).
+//!
+//! Before matching, a line is cut at `;`, `&` and `|` (each part is checked:
+//! `show clock; reload`) and loses the words that run another command
+//! (`do` in IOS configuration mode, `run` in Junos configuration mode,
+//! `sudo` and its options, `env` and its `NAME=value` words, `exec`,
+//! `nohup`, `command`, `bash`), a leading `\` and the path of its first
+//! word (`\reboot` and `/sbin/reboot` are `reboot`; `/tools` is SR Linux's
+//! absolute path), and `systemctl`'s options (`systemctl -i reboot`).
+//!
+//! Some lines that begin as one of the app's guarded commands are left
+//! alone: `reload cancel` (it stops a scheduled reload), a `clear` with the
+//! word `soft` in it, not as a VRF's name (a soft BGP reset keeps the
+//! sessions up), and `format` after a single `|` (an output filter, as in
+//! `show run | format`). A workspace's own commands are matched as written.
+//!
+//! # What it does not catch
+//!
+//! Typed keys: a line typed in the terminal is the user's own, and the app
+//! cannot tell a command from its arguments as it is typed. Abbreviations
+//! shorter than the shortest form given (`re` for `reload`: IOS takes it as
+//! ambiguous anyway). Aliases (`alias exec r reload`), macros, EEM applets,
+//! scripts on the device, and commands written inside quotes or another
+//! shell's syntax (`bash -c "reboot"`, `'reboot'`, `r\eboot`). A command split over
+//! two lines. A configuration change that cuts the device off (an ACL, `shutdown` on
+//! the management interface) is not a command the guard knows; a workspace
+//! adds such commands to its definitions.
+
+use serde::Serialize;
+
+use crate::platform::{
+    built_in_platform, find_listed, invisible, same, ListedPlatform, BUILT_IN_PLATFORMS,
+};
+use crate::workspace::Environment;
+
+/// The commands guarded on every host, whatever its platform.
+pub const EVERYWHERE: &[&str] = &[
+    "rel[oad]",
+    "wr[ite] e[rase]",
+    "era[se] st[artup-config]",
+    "era[se] nv[ram:]",
+    "req[uest] sys[tem] reb[oot]",
+    "req[uest] sys[tem] hal[t]",
+    "req[uest] sys[tem] pow[er-off]",
+    "req[uest] sys[tem] zer[oize]",
+    "form[at]",
+    "reboot",
+    "poweroff",
+    "halt",
+    // With any argument: `shutdown` alone is an interface's, in IOS.
+    "shutdown <when>",
+    "init 0",
+    "init 6",
+    "telinit 0",
+    "telinit 6",
+    "systemctl reboot",
+    "systemctl poweroff",
+    "systemctl halt",
+    "systemctl isolate reboot.target",
+    "systemctl isolate poweroff.target",
+    "systemctl isolate halt.target",
+    "systemctl start reboot.target",
+    "systemctl start poweroff.target",
+    "systemctl start halt.target",
+    // The issue's own example: one line drops every BGP session (EOS and
+    // FRR take it without the AS number).
+    "no rou[ter] bgp",
+];
+
+/// Lines that begin as a guarded command but do not take a device down.
+const NOT_GUARDED: &[&str] = &["rel[oad] can[cel]"];
+
+/// Words that run the command after them: dropped before matching, with
+/// the options that follow them (see [`command_words`]).
+const RUNS_ANOTHER: &[&str] = &[
+    "do", "ru[n]", "sudo", "bash", "env", "exec", "nohup", "command",
+];
+
+/// The options of `sudo` that take the next word as their value (lower
+/// case: a line is matched in lower case).
+const SUDO_VALUES: &[&str] = &["-u", "-g", "-h", "-p", "-c", "-d"];
+
+/// Where a guarded command comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GuardSource {
+    /// [`EVERYWHERE`]: every host.
+    Everywhere,
+    /// The host's built-in platform, as shipped.
+    Platform,
+    /// The definition's `guarded_commands`: what the workspace adds.
+    Workspace,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Word {
+    /// The shortest accepted form; empty for any word (`<asn>`).
+    least: String,
+    /// The whole word.
+    full: String,
+}
+
+impl Word {
+    fn parse(text: &str) -> Result<Self, String> {
+        let text = text.to_lowercase();
+        if text.len() > 2 && text.starts_with('<') && text.ends_with('>') {
+            return Ok(Self {
+                least: String::new(),
+                full: String::new(),
+            });
+        }
+        let (least, full) = match text.find('[') {
+            None => (text.clone(), text.clone()),
+            Some(open) => {
+                let Some(rest) = text[open + 1..].strip_suffix(']') else {
+                    return Err(format!(
+                        "{text:?}: the rest of a word goes in brackets at its end, as in rel[oad]"
+                    ));
+                };
+                let least = &text[..open];
+                (least.to_string(), format!("{least}{rest}"))
+            }
+        };
+        if least.is_empty() {
+            return Err(format!(
+                "{text:?}: a word needs at least one letter before its brackets"
+            ));
+        }
+        if full[least.len()..].contains(['[', ']']) || least.contains(']') {
+            return Err(format!("{text:?}: a word has one pair of brackets at most"));
+        }
+        Ok(Self { least, full })
+    }
+
+    /// Whether `given` (lower case) is this word or a form of it at least
+    /// as long as the shortest.
+    fn takes(&self, given: &str) -> bool {
+        self.full.is_empty() || (given.len() >= self.least.len() && self.full.starts_with(given))
+    }
+}
+
+/// A command the guard asks about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuardedCommand {
+    /// The command as written (`rel[oad]`).
+    pub command: String,
+    pub source: GuardSource,
+    #[serde(skip)]
+    words: Vec<Word>,
+}
+
+impl GuardedCommand {
+    /// The command written as `text` (see the module), or why it cannot be
+    /// used.
+    pub fn parse(text: &str, source: GuardSource) -> Result<Self, String> {
+        let text = text.trim();
+        if text.chars().any(|c| c.is_control() || invisible(c)) {
+            return Err(format!(
+                "{text:?}: a command cannot hold a control character or one that shows as nothing"
+            ));
+        }
+        let words = text
+            .split_whitespace()
+            .map(Word::parse)
+            .collect::<Result<Vec<_>, _>>()?;
+        if words.is_empty() {
+            return Err("a guarded command is empty".into());
+        }
+        if words[0].full.is_empty() {
+            return Err(format!(
+                "{text:?}: a command cannot begin with a word in angle brackets, which stands for any word: it would ask before every line"
+            ));
+        }
+        Ok(Self {
+            command: text.split_whitespace().collect::<Vec<_>>().join(" "),
+            source,
+            words,
+        })
+    }
+
+    /// Whether `words` (lower case) begin with this command.
+    fn matches(&self, words: &[&str]) -> bool {
+        words.len() >= self.words.len()
+            && self
+                .words
+                .iter()
+                .zip(words)
+                .all(|(word, given)| word.takes(given))
+    }
+}
+
+/// The commands of a `guarded_commands` field: separated by line breaks or
+/// commas, blank ones left out; why not, if one cannot be used.
+pub fn parse_commands(text: &str, source: GuardSource) -> Result<Vec<GuardedCommand>, String> {
+    text.split(['\n', '\r', ','])
+        .filter(|command| !command.trim().is_empty())
+        .map(|command| GuardedCommand::parse(command, source))
+        .collect()
+}
+
+/// A line that matched a guarded command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuardHit {
+    /// Which line, from 1, among the lines checked.
+    pub number: usize,
+    /// The line, without its line break and surrounding blanks.
+    pub line: String,
+    /// The command it matched, as written.
+    pub command: String,
+    pub source: GuardSource,
+}
+
+/// What is guarded on one host: see the module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CommandGuard {
+    commands: Vec<GuardedCommand>,
+}
+
+impl Default for CommandGuard {
+    /// [`Self::everywhere`]: never nothing.
+    fn default() -> Self {
+        Self::everywhere()
+    }
+}
+
+impl CommandGuard {
+    /// What is guarded on a host with no platform: [`EVERYWHERE`].
+    pub fn everywhere() -> Self {
+        let mut guard = Self {
+            commands: Vec::new(),
+        };
+        guard.add_all(EVERYWHERE, GuardSource::Everywhere);
+        guard
+    }
+
+    /// What is guarded on a host whose platform setting is `platform`,
+    /// among the workspace's definitions `listed`: see the module.
+    pub fn for_platform(platform: Option<&str>, listed: &[ListedPlatform]) -> Self {
+        let mut guard = Self::everywhere();
+        let Some(text) = platform.map(str::trim).filter(|text| !text.is_empty()) else {
+            return guard;
+        };
+        for shipped in &BUILT_IN_PLATFORMS {
+            if same(shipped.name, text) || shipped.other_names.iter().any(|n| same(n, text)) {
+                guard.add_all(shipped.guarded_commands, GuardSource::Platform);
+            }
+        }
+        if let Some(found) = find_listed(listed, text) {
+            if let Some(shipped) = built_in_platform(&found.definition.name) {
+                guard.add_all(shipped.guarded_commands, GuardSource::Platform);
+            }
+            // Even from a definition that cannot be used, or is not
+            // approved: an addition only asks.
+            if let Some(added) = &found.definition.guarded_commands {
+                for command in added.split(['\n', '\r', ',']) {
+                    if let Ok(command) = GuardedCommand::parse(command, GuardSource::Workspace) {
+                        guard.add(command);
+                    }
+                }
+            }
+        }
+        guard
+    }
+
+    /// The commands, in the order they were added (every host's first).
+    pub fn commands(&self) -> &[GuardedCommand] {
+        &self.commands
+    }
+
+    fn add_all(&mut self, commands: &[&str], source: GuardSource) {
+        for command in commands {
+            let command = GuardedCommand::parse(command, source)
+                .expect("the shipped guarded commands are well written");
+            self.add(command);
+        }
+    }
+
+    fn add(&mut self, command: GuardedCommand) {
+        if !self.commands.iter().any(|kept| kept.words == command.words) {
+            self.commands.push(command);
+        }
+    }
+
+    /// The guarded command `line` runs, if it runs one (see the module for
+    /// how a line is read).
+    pub fn matching(&self, line: &str) -> Option<&GuardedCommand> {
+        let line = line.to_lowercase();
+        parts(&line).into_iter().find_map(|(part, piped)| {
+            let words = command_words(part)?;
+            let left_alone = left_alone(&words, piped);
+            self.commands.iter().find(|command| {
+                (command.source == GuardSource::Workspace || !left_alone) && command.matches(&words)
+            })
+        })
+    }
+
+    /// Each of `lines` that runs a guarded command, numbered from 1 in the
+    /// order given.
+    pub fn check<'a>(&self, lines: impl IntoIterator<Item = &'a str>) -> Vec<GuardHit> {
+        lines
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, line)| {
+                let command = self.matching(line)?;
+                Some(GuardHit {
+                    number: index + 1,
+                    line: line.trim().to_string(),
+                    command: command.command.clone(),
+                    source: command.source,
+                })
+            })
+            .collect()
+    }
+}
+
+/// The parts of `line` cut at `;`, `&` and `|`, each with whether a single
+/// `|` comes before it (an output filter or a shell pipe; `||` is not).
+fn parts(line: &str) -> Vec<(&str, bool)> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut piped = false;
+    let bytes = line.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        let next_piped = match bytes[at] {
+            b';' | b'&' => false,
+            b'|' if bytes.get(at + 1) == Some(&b'|') => {
+                parts.push((&line[start..at], piped));
+                at += 2;
+                start = at;
+                piped = false;
+                continue;
+            }
+            b'|' => true,
+            _ => {
+                at += 1;
+                continue;
+            }
+        };
+        parts.push((&line[start..at], piped));
+        at += 1;
+        start = at;
+        piped = next_piped;
+    }
+    parts.push((&line[start..], piped));
+    parts
+}
+
+fn takes(word: &str, given: &str) -> bool {
+    Word::parse(word).is_ok_and(|word| word.takes(given))
+}
+
+/// The words of the command `part` (lower case) runs: see the module for
+/// what is dropped. `None` when it has none.
+fn command_words(part: &str) -> Option<Vec<&str>> {
+    let mut words: Vec<&str> = part.split_whitespace().collect();
+    loop {
+        let first = words.first()?.trim_start_matches('\\');
+        let first = first.rsplit('/').next().unwrap_or(first);
+        if first.is_empty() {
+            // `/` alone: no command to find.
+            return Some(words);
+        }
+        words[0] = first;
+        let runs_another = RUNS_ANOTHER.iter().any(|word| takes(word, first));
+        if !runs_another || words.len() == 1 {
+            break;
+        }
+        words.remove(0);
+        // The wrapper's own options and settings, never its last word.
+        while words.len() > 1 {
+            let next = words[0];
+            if first == "sudo" && SUDO_VALUES.contains(&next) {
+                let value = 2.min(words.len() - 1);
+                words.drain(..value);
+            } else if next.starts_with('-') || (first == "env" && next.contains('=')) {
+                words.remove(0);
+            } else {
+                break;
+            }
+        }
+    }
+    if words[0] == "systemctl" {
+        let mut first = true;
+        words.retain(|word| std::mem::take(&mut first) || !word.starts_with('-'));
+    }
+    Some(words)
+}
+
+/// Whether `words` begin as one of the app's guarded commands but do not
+/// take a device down: see the module.
+fn left_alone(words: &[&str], piped: bool) -> bool {
+    let Some(first) = words.first() else {
+        return false;
+    };
+    let soft_reset = || {
+        words
+            .windows(2)
+            .any(|pair| pair[1] == "soft" && pair[0] != "vrf")
+    };
+    (piped && takes("form[at]", first))
+        || (takes("cle[ar]", first) && soft_reset())
+        || NOT_GUARDED.iter().any(|command| {
+            GuardedCommand::parse(command, GuardSource::Everywhere)
+                .is_ok_and(|command| command.matches(words))
+        })
+}
+
+/// Whether lines that match (`hits`) ask on a host in `environment`: on
+/// production always; elsewhere when the user's preference
+/// ([`crate::preferences::Preferences::guard_outside_production`]) says so.
+pub fn asks(hits: &[GuardHit], environment: Option<Environment>, outside_production: bool) -> bool {
+    !hits.is_empty() && (environment == Some(Environment::Production) || outside_production)
+}

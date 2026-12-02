@@ -731,6 +731,24 @@
       </label>
 
       <span></span>
+      <label
+        class="check"
+        title="Production hosts always ask, whatever this is set to"
+      >
+        <input
+          type="checkbox"
+          name="preference-guard-outside-production"
+          checked={current.guardOutsideProduction}
+          onchange={(event) =>
+            changePreferences({
+              guardOutsideProduction: event.currentTarget.checked,
+            })}
+        />
+        Ask before a line that can take a device down, such as reload (production
+        hosts always ask)
+      </label>
+
+      <span></span>
       <span class="check">
         <label class="check">
           <input

@@ -40,8 +40,12 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::{plan_group_paste, plan_paste, GroupPastePlan, PastePlan, PasteRules, PasteSafety};
+use super::{
+    plan_guarded_group_paste, plan_guarded_paste, GroupPastePlan, PastePlan, PasteRules,
+    PasteSafety,
+};
 use crate::activity::{paste_text, ActivityLog};
+use crate::guard::CommandGuard;
 use crate::session::{Encoding, SessionId, SessionManager, SessionRecords};
 use crate::workspace::Workspace;
 
@@ -87,11 +91,16 @@ impl fmt::Debug for PasteToken {
     }
 }
 
-/// A session as the core knows it now: its host's safety and its
-/// connection. A plan keeps it; a line goes out only while it is the same.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A session as the core knows it now: its host's safety, its command
+/// guard and its connection. A plan keeps it; a line goes out only while it
+/// is the same (a guard that changed since, too: what the user was asked
+/// is what was guarded, #120).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionNow {
     pub safety: PasteSafety,
+    /// What the command guard asks about on the session's host
+    /// ([`SessionRecords::command_guard`]).
+    pub guard: CommandGuard,
     /// [`crate::session::SessionManager::connection`].
     pub connection: Option<u64>,
 }
@@ -116,6 +125,7 @@ impl SessionNow {
         }
         Self {
             safety,
+            guard: records.command_guard(session, workspace),
             connection: manager.connection(session),
         }
     }
@@ -213,7 +223,7 @@ impl PasteGate {
         now: SessionNow,
         rules: PasteRules,
     ) -> GatedPastePlan {
-        let mut plan = plan_paste(text, &now.safety, rules);
+        let mut plan = plan_guarded_paste(text, &now.safety, rules, &now.guard);
         controls_once_encoded(&mut plan, &now.safety);
         let refused = !plan.unencodable.is_empty();
         let token = self.keep(
@@ -256,7 +266,7 @@ impl PasteGate {
     ) -> GatedGroupPastePlan {
         let members: Vec<(SessionId, Option<&str>, SessionNow)> = members
             .iter()
-            .map(|(session, text, now)| (*session, Some(*text), *now))
+            .map(|(session, text, now)| (*session, Some(*text), now.clone()))
             .collect();
         self.plan_many(&members, rules, None)
     }
@@ -268,20 +278,20 @@ impl PasteGate {
         revision: Option<u64>,
     ) -> GatedGroupPastePlan {
         let common = members.iter().find_map(|(_, text, _)| *text).unwrap_or("");
-        let all: Vec<(&str, PasteSafety)> = members
+        let all: Vec<(&str, PasteSafety, &CommandGuard)> = members
             .iter()
-            .map(|(_, text, now)| (text.unwrap_or(common), now.safety))
+            .map(|(_, text, now)| (text.unwrap_or(common), now.safety, &now.guard))
             .collect();
-        let asked = plan_group_paste(&all, rules);
+        let asked = plan_guarded_group_paste(&all, rules);
         let sending: Vec<&(SessionId, Option<&str>, SessionNow)> = members
             .iter()
             .filter(|(_, text, _)| text.is_some())
             .collect();
-        let texts: Vec<(&str, PasteSafety)> = sending
+        let texts: Vec<(&str, PasteSafety, &CommandGuard)> = sending
             .iter()
-            .map(|(_, text, now)| (text.unwrap_or(""), now.safety))
+            .map(|(_, text, now)| (text.unwrap_or(""), now.safety, &now.guard))
             .collect();
-        let mut plan = plan_group_paste(&texts, rules);
+        let mut plan = plan_guarded_group_paste(&texts, rules);
         for (member, (_, _, now)) in plan.members.iter_mut().zip(&sending) {
             controls_once_encoded(member, &now.safety);
         }
@@ -295,7 +305,7 @@ impl PasteGate {
         let sessions = sending
             .iter()
             .zip(&plan.members)
-            .map(|((session, _, now), member)| (*session, (member.lines.clone(), *now)))
+            .map(|((session, _, now), member)| (*session, (member.lines.clone(), now.clone())))
             .collect();
         let token = self.keep(sessions, revision, !plan.confirm, refused);
         GatedGroupPastePlan { plan, token }

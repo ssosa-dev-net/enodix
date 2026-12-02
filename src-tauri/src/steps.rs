@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use enodix_core::paste::confirms_steps;
+use enodix_core::guard::{CommandGuard, GuardHit};
 use enodix_core::session::{SessionId, SessionManager, SessionRecords};
 use enodix_core::steps::{Permission, RunEvent, StepRuns, StepsPlan};
 use enodix_core::template::Variables;
@@ -26,8 +26,11 @@ pub(super) enum StepsPreview {
         /// How many steps there are.
         count: usize,
         /// Whether the user confirms them first (the paste rule: always on
-        /// production).
+        /// production; and a line the command guard knows, #120).
         confirm: bool,
+        /// The lines sent that run a command the command guard knows
+        /// (#120), for the question to name.
+        guarded: Vec<GuardHit>,
         environment: Option<Environment>,
         /// What identifies these steps as shown: `steps_start` takes it
         /// back, and refuses steps that differ.
@@ -40,29 +43,33 @@ pub(super) enum StepsPreview {
     Missing { names: Vec<String> },
 }
 
+/// A snippet's steps as planned, and the safety and command guard of the
+/// session's host.
+type Planned = (
+    Result<StepsPlan, ExpandError>,
+    enodix_core::paste::PasteSafety,
+    CommandGuard,
+);
+
 /// The snippet `name`'s steps for the session `id`, filled from its host
-/// (while the open workspace is its own) and `answers`, and the safety of
-/// the session's host.
+/// (while the open workspace is its own) and `answers`, and the safety and
+/// command guard of the session's host.
 fn plan(
     shell: &Shell,
     records: &SessionRecords,
     id: u64,
     name: &str,
     answers: BTreeMap<String, String>,
-) -> Result<
-    (
-        Result<StepsPlan, ExpandError>,
-        enodix_core::paste::PasteSafety,
-    ),
-    String,
-> {
+) -> Result<Planned, String> {
     let answers: Variables = answers.into_iter().collect();
     read(shell, |workspace| {
         let host = session_windows::snippet_host(records, workspace, id);
         let safety = records.paste_safety(SessionId(id), Some(workspace));
+        let guard = records.command_guard(SessionId(id), Some(workspace));
         (
             workspace.plan_snippet_steps(name, host.as_ref(), &answers),
             safety,
+            guard,
         )
     })
 }
@@ -79,12 +86,22 @@ pub(super) fn steps_preview(
     name: String,
     answers: BTreeMap<String, String>,
 ) -> Result<StepsPreview, String> {
-    let (planned, safety) = plan(&shell, &records, id, &name, answers)?;
+    let (planned, safety, guard) = plan(&shell, &records, id, &name, answers)?;
     match planned {
         Ok(plan) => Ok(StepsPreview::Ready {
             preview: plan.preview(),
             count: plan.len(),
-            confirm: confirms_steps(&safety, preferred.lock().confirm_multi_line_paste),
+            // The core's rule, as `steps_start` holds it to.
+            confirm: permission(
+                &preferred,
+                safety,
+                guard.clone(),
+                String::new(),
+                false,
+                false,
+            )
+            .asks(&plan),
+            guarded: plan.guarded(&guard),
             environment: safety.environment,
             digest: plan.digest(),
             unencodable_shown: plan
@@ -119,19 +136,35 @@ pub(super) async fn steps_start(
     confirmed: bool,
     on_event: Channel<RunEvent>,
 ) -> Result<(), String> {
-    let (planned, safety) = plan(&shell, &records, id, &name, answers)?;
+    let (planned, safety, guard) = plan(&shell, &records, id, &name, answers)?;
     let plan = planned.map_err(|error| error.to_string())?;
-    let permission = Permission {
-        safety,
-        confirm_multi_line: preferred.lock().confirm_multi_line_paste,
-        previewed,
-        confirmed,
-        in_group: tabs.lock().member_showing(SessionId(id)).is_some(),
-    };
+    let in_group = tabs.lock().member_showing(SessionId(id)).is_some();
+    let permission = permission(&preferred, safety, guard, previewed, confirmed, in_group);
     runs.start(&manager, SessionId(id), plan, &permission, move |event| {
         let _ = on_event.send(event);
     })
     .map_err(|error| error.to_string())
+}
+
+/// What a run of steps may start on, with the user's preferences.
+fn permission(
+    preferred: &UserPreferences,
+    safety: enodix_core::paste::PasteSafety,
+    guard: CommandGuard,
+    previewed: String,
+    confirmed: bool,
+    in_group: bool,
+) -> Permission {
+    let preferences = preferred.lock();
+    Permission {
+        safety,
+        confirm_multi_line: preferences.confirm_multi_line_paste,
+        previewed,
+        confirmed,
+        in_group,
+        guard,
+        guard_outside_production: preferences.guard_outside_production,
+    }
 }
 
 /// Stops the steps running on the session `id`; false if none were.

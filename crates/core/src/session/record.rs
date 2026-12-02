@@ -10,6 +10,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use serde::Serialize;
 
 use super::{SessionId, Transport};
+use crate::guard::CommandGuard;
 use crate::keys::KeyMap;
 use crate::layout::InputOrigin;
 use crate::paste::PasteSafety;
@@ -35,6 +36,10 @@ pub struct SessionRecord {
     pub workspace: Option<PathBuf>,
     /// The host's environment and paste line delay.
     pub safety: PasteSafety,
+    /// What the command guard asks about on the host (#120), as it was
+    /// when the session opened; the core's, not shown.
+    #[serde(skip)]
+    pub guard: CommandGuard,
     /// What the host's Backspace and Delete keys send (#100); the interface
     /// does not need it, the core rewrites the keys.
     #[serde(skip)]
@@ -59,6 +64,7 @@ impl SessionRecord {
             host: None,
             workspace: None,
             safety: PasteSafety::default(),
+            guard: CommandGuard::everywhere(),
             keys: KeyMap::default(),
             role: None,
             insecure: None,
@@ -102,6 +108,7 @@ impl SessionRecord {
             host: Some(id.clone()),
             workspace: Some(workspace.root().to_path_buf()),
             safety: resolved.paste_safety(),
+            guard: workspace.command_guard(id),
             keys: match transport {
                 // Only these announce the terminal type (#109).
                 Transport::Ssh | Transport::Telnet => KeyMap::of(&resolved.settings),
@@ -138,6 +145,17 @@ impl SessionRecord {
         self.host_in(workspace)
             .and_then(|host| workspace.resolve_host(host))
             .map_or(self.safety, |resolved| resolved.paste_safety())
+    }
+
+    /// What the command guard asks about on the session's host (#120), as
+    /// `workspace` sets it now, while that is the workspace it came from
+    /// and has the host; otherwise what it opened with (as
+    /// [`Self::safety_in`]).
+    pub fn guard_in(&self, workspace: &Workspace) -> CommandGuard {
+        match self.host_in(workspace) {
+            Some(host) => workspace.command_guard(host),
+            None => self.guard.clone(),
+        }
     }
 }
 
@@ -182,6 +200,20 @@ impl SessionRecords {
             return PasteSafety::default();
         };
         workspace.map_or(record.safety, |workspace| record.safety_in(workspace))
+    }
+
+    /// What the command guard asks about on `session`'s host (#120): its
+    /// record's [`SessionRecord::guard_in`] the open `workspace`, or what it
+    /// opened with when none is open; every host's commands for a session
+    /// without a record.
+    pub fn command_guard(&self, session: SessionId, workspace: Option<&Workspace>) -> CommandGuard {
+        let Some(record) = self.get(session) else {
+            return CommandGuard::everywhere();
+        };
+        match workspace {
+            Some(workspace) => record.guard_in(workspace),
+            None => record.guard,
+        }
     }
 
     /// `session` connects again (a reconnect by hand, Enter on a closed

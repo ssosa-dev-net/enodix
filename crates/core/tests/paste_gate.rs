@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use enodix_core::guard::CommandGuard;
 use enodix_core::paste::{
     is_mouse_report, is_typing, PasteGate, PasteRefused, PasteRules, PasteSafety, PasteToken,
     SessionNow, MAX_TYPED_BYTES,
@@ -36,6 +37,7 @@ const R3: SessionId = SessionId(3);
 fn on(safety: PasteSafety) -> SessionNow {
     SessionNow {
         safety,
+        guard: CommandGuard::everywhere(),
         connection: Some(1),
     }
 }
@@ -194,6 +196,7 @@ fn a_plan_made_before_a_reconnect_is_not_sent_after_it() {
     let planned = gate.plan(R1, "show run\n", lab(), PasteRules::OFF);
     let reconnected = SessionNow {
         safety: LAB,
+        guard: CommandGuard::everywhere(),
         connection: Some(2),
     };
     assert_eq!(
@@ -371,6 +374,7 @@ fn a_paste_to_several_sessions_stops_for_one_that_reconnected() {
     );
     let reconnected = SessionNow {
         safety: LAB,
+        guard: CommandGuard::everywhere(),
         connection: Some(2),
     };
     assert_eq!(
@@ -453,7 +457,7 @@ fn a_paste_the_devices_encoding_cannot_hold_is_never_sent() {
     let gate = PasteGate::new();
     // `€` has no place in ISO-8859-1: it would go out as `?`.
     let latin = in_encoding(Encoding::Iso8859_1);
-    let planned = gate.plan(R1, "price 5€\n", latin, PasteRules::OFF);
+    let planned = gate.plan(R1, "price 5€\n", latin.clone(), PasteRules::OFF);
     assert_eq!(planned.plan.unencodable, "€");
     // The window cannot say yes to it, and no line goes out.
     assert!(!gate.approve(&planned.token));
@@ -463,7 +467,7 @@ fn a_paste_the_devices_encoding_cannot_hold_is_never_sent() {
             R1,
             "price 5€\r".as_bytes(),
             None,
-            latin
+            latin.clone()
         ),
         Err(PasteRefused::NotApproved)
     );
@@ -501,7 +505,7 @@ fn a_group_paste_one_members_encoding_cannot_hold_is_never_sent() {
 fn a_planned_line_is_checked_as_the_bytes_that_go_out() {
     let gate = PasteGate::new();
     let latin = in_encoding(Encoding::Iso8859_1);
-    let planned = gate.plan(R1, "café\n", latin, PasteRules::OFF);
+    let planned = gate.plan(R1, "café\n", latin.clone(), PasteRules::OFF);
     assert!(planned.plan.unencodable.is_empty());
     // The window sends UTF-8; what reaches the device is one byte for é.
     gate.pasted(Some(&planned.token), R1, "café\r".as_bytes(), None, latin)

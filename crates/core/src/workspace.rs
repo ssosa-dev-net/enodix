@@ -1048,6 +1048,18 @@ impl Workspace {
         found.error.is_none().then_some(found)
     }
 
+    /// What the command guard asks about on host `id` (#120): every host's
+    /// commands, its built-in platform's as shipped, and what its
+    /// definition adds (`crate::guard::CommandGuard::for_platform`). A
+    /// host not in the workspace gets every host's.
+    pub fn command_guard(&self, id: &HostId) -> crate::guard::CommandGuard {
+        let platform = self
+            .resolve_host(id)
+            .and_then(|resolved| resolved.settings.platform)
+            .map(|platform| platform.value);
+        crate::guard::CommandGuard::for_platform(platform.as_deref(), &self.platforms)
+    }
+
     /// How an upload to host `id` is checked on the device (#166): its
     /// platform's checksum command, unless the host's `verify_uploads` is
     /// off, or unavailable with why (no platform, no command, a

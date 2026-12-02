@@ -25,6 +25,12 @@
 //! looked for in what the device showed since the line was sent (the echo of
 //! the line itself aside), as plain text ([`crate::logging::PlainText`]).
 //!
+//! Steps that send a line the command guard knows (`reload`, #120,
+//! [`crate::guard`]) are confirmed before they run, the question naming the
+//! line ([`StepsPlan::guarded`], [`Permission::asks`]): on production
+//! always, elsewhere as the user's preference says. It is the steps' own
+//! question, never a second one.
+//!
 //! The steps of a snippet are a template like its text: `{{variables}}` in
 //! the lines sent and the answers given are filled from the session's host
 //! and the user's answers ([`Steps::fill`]).
@@ -39,6 +45,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::activity::ActivityLog;
+use crate::guard::{CommandGuard, GuardHit};
 use crate::layout::InputOrigin;
 use crate::logging::PlainText;
 use crate::paste::{confirms_steps, shown_characters, PasteSafety};
@@ -534,6 +541,16 @@ impl StepsPlan {
         shown_characters(&self.unencodable(encoding))
     }
 
+    /// The lines sent (the steps' lines, then the answers) that run a
+    /// command `guard` knows (#120), numbered from 1 in that order.
+    pub fn guarded(&self, guard: &CommandGuard) -> Vec<GuardHit> {
+        guard.check(
+            self.lines()
+                .into_iter()
+                .chain(self.answers.iter().map(|answer| answer.send.as_str())),
+        )
+    }
+
     /// The lines sent by the steps, in order (answers aside).
     pub fn lines(&self) -> Vec<&str> {
         self.steps
@@ -755,6 +772,25 @@ pub struct Permission {
     pub confirmed: bool,
     /// Whether the session is shown by a tab of the multi-send group.
     pub in_group: bool,
+    /// What the command guard asks about on the session's host (#120).
+    pub guard: CommandGuard,
+    /// The user's preference: a guarded line asks outside production too.
+    pub guard_outside_production: bool,
+}
+
+impl Permission {
+    /// Whether `plan` is confirmed before it runs: as a paste of several
+    /// lines ([`crate::paste::confirms_steps`]: always on production), or
+    /// because it sends a line the command guard asks about
+    /// ([`crate::guard::asks`]). One question either way.
+    pub fn asks(&self, plan: &StepsPlan) -> bool {
+        confirms_steps(&self.safety, self.confirm_multi_line)
+            || crate::guard::asks(
+                &plan.guarded(&self.guard),
+                self.safety.environment,
+                self.guard_outside_production,
+            )
+    }
 }
 
 /// Why a run could not start.
@@ -859,9 +895,7 @@ impl StepRuns {
         if permission.previewed != plan.digest() {
             return Err(StartError::Changed);
         }
-        if !permission.confirmed
-            && confirms_steps(&permission.safety, permission.confirm_multi_line)
-        {
+        if !permission.confirmed && permission.asks(&plan) {
             return Err(StartError::NotConfirmed);
         }
         let line_delay = Duration::from_millis(u64::from(

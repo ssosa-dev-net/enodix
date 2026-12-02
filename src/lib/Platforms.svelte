@@ -27,7 +27,8 @@
     | "commandTimeout"
     | "checksumCommand"
     | "checksumAlgorithm"
-    | "fileFolder";
+    | "fileFolder"
+    | "guardedCommands";
   const FIELDS: readonly {
     key: Field;
     id: string;
@@ -124,6 +125,14 @@
       placeholder: "optional, e.g. flash: or /mnt/flash",
       note: "Where files belong on the device, with the path written as the device writes it (flash:, /mnt/flash).",
     },
+    {
+      key: "guardedCommands",
+      id: "guarded-commands",
+      label: "Guarded commands",
+      mono: true,
+      placeholder: "optional, e.g. sys[tem] res[et], clear all",
+      note: "Commands that ask before a paste, a snippet or the command window sends them, on top of those the app always guards (reload, write erase and the like), which cannot be removed. Separate them with commas; the part in brackets may be left out.",
+    },
   ];
 
   /** A definition as the form edits it: every value as text. */
@@ -166,6 +175,10 @@
         checksumCommand: definition.checksumCommand ?? "",
         checksumAlgorithm: definition.checksumAlgorithm ?? "",
         fileFolder: definition.fileFolder ?? "",
+        guardedCommands: (definition.guardedCommands ?? "")
+          .split(/\r?\n/)
+          .filter((line) => line.trim() !== "")
+          .join(", "),
       },
     };
   }
@@ -191,6 +204,7 @@
       checksumCommand: value(form.values.checksumCommand),
       checksumAlgorithm: value(form.values.checksumAlgorithm),
       fileFolder: value(form.values.fileFolder),
+      guardedCommands: value(form.values.guardedCommands),
     };
   }
 
@@ -241,6 +255,7 @@
         checksumCommand: null,
         checksumAlgorithm: null,
         fileFolder: null,
+        guardedCommands: null,
       }),
     };
   }

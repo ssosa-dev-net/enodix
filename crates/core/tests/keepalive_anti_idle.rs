@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use enodix_core::credentials::{
     CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
 };
+use enodix_core::guard::CommandGuard;
 use enodix_core::job::{self, HostState, JobEvent, JobOptions, JobStep, JobTarget};
 use enodix_core::layout::{WindowId, Windows};
 use enodix_core::paste::PasteSafety;
@@ -353,6 +354,8 @@ async fn anti_idle_is_not_typed_while_snippet_steps_run() {
         previewed: plan.digest(),
         confirmed: true,
         in_group: false,
+        guard: CommandGuard::everywhere(),
+        guard_outside_production: false,
     };
     let runs = StepRuns::new();
     runs.start(&manager, id, plan, &permission, |_| {}).unwrap();

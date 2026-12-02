@@ -120,6 +120,7 @@ fn one_line_with_its_line_break_asks_in_a_group_of_unmarked_hosts() {
     let multi_only = PasteRules {
         confirm_multi_line: true,
         confirm_line_break: false,
+        guard_outside_production: false,
     };
     assert!(plan_group_paste(&two, multi_only).confirm);
     // A single session of it would not ask.

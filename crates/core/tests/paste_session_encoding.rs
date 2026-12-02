@@ -89,14 +89,14 @@ async fn a_host_edited_while_its_session_is_open_keeps_the_sessions_encoding_for
 
     let now = SessionNow::of(&manager, &records, id, Some(&before));
     assert_eq!(now.safety.encoding, Encoding::Windows1252);
-    let planned = gate.plan(id, C1_IN_1252, now, PasteRules::OFF);
+    let planned = gate.plan(id, C1_IN_1252, now.clone(), PasteRules::OFF);
     assert!(planned.plan.controls && planned.plan.confirm, "{planned:?}");
 
     write_host(&temp, "utf-8");
     let after = Workspace::open(temp.path()).unwrap();
     let now = SessionNow::of(&manager, &records, id, Some(&after));
     assert_eq!(now.safety.encoding, Encoding::Windows1252);
-    let planned = gate.plan(id, C1_IN_1252, now, PasteRules::OFF);
+    let planned = gate.plan(id, C1_IN_1252, now.clone(), PasteRules::OFF);
     assert!(planned.plan.controls && planned.plan.confirm, "{planned:?}");
     // Not sent before the yes.
     assert_eq!(
@@ -127,10 +127,16 @@ async fn the_planned_line_is_compared_in_the_sessions_encoding() {
 
     let now = SessionNow::of(&manager, &records, id, Some(&workspace));
     assert_eq!(now.safety.encoding, Encoding::Utf8);
-    let planned = gate.plan(id, "show ?\n", now, PasteRules::OFF);
+    let planned = gate.plan(id, "show ?\n", now.clone(), PasteRules::OFF);
     assert!(!planned.plan.confirm);
     assert_eq!(
-        gate.pasted(Some(&planned.token), id, "show 漢\r".as_bytes(), None, now),
+        gate.pasted(
+            Some(&planned.token),
+            id,
+            "show 漢\r".as_bytes(),
+            None,
+            now.clone()
+        ),
         Err(PasteRefused::NotThePlannedLine)
     );
     assert_eq!(
@@ -195,6 +201,6 @@ async fn a_local_session_pastes_in_utf_8() {
 
     let now = SessionNow::of(&manager, &records, id, Some(&workspace));
     assert_eq!(now.safety.encoding, Encoding::Utf8);
-    let planned = gate.plan(id, C1_IN_1252, now, PasteRules::OFF);
+    let planned = gate.plan(id, C1_IN_1252, now.clone(), PasteRules::OFF);
     assert!(!planned.plan.controls, "{planned:?}");
 }

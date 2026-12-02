@@ -284,6 +284,13 @@ pub struct Preferences {
     /// A single line that ends with its line break asks first (#113). Off by
     /// default, as before; a production host always asks.
     pub confirm_line_break_paste: bool,
+    /// A paste, a snippet or a command window line that runs a command the
+    /// command guard knows (`reload`, `write erase`: `crate::guard`, #120)
+    /// asks first on hosts not marked production; production hosts always
+    /// ask. On by default: most hosts are not marked (an import marks none),
+    /// so off by default would leave them unguarded, and the question comes
+    /// up only for the few commands that take a device down.
+    pub guard_outside_production: bool,
     /// A restored layout connects its tabs at once (#104), except production
     /// hosts, which are never reconnected but by their own tab. Off by
     /// default: each tab then waits, closed.
@@ -363,6 +370,7 @@ impl Default for Preferences {
             highlighting: true,
             confirm_multi_line_paste: true,
             confirm_line_break_paste: false,
+            guard_outside_production: true,
             reconnect_restored_tabs: false,
             check_for_updates: true,
             side_view: SideView::Hosts,
@@ -392,6 +400,7 @@ impl Preferences {
         crate::paste::PasteRules {
             confirm_multi_line: self.confirm_multi_line_paste,
             confirm_line_break: self.confirm_line_break_paste,
+            guard_outside_production: self.guard_outside_production,
         }
     }
 
@@ -417,6 +426,8 @@ impl Preferences {
                 .unwrap_or(defaults.confirm_multi_line_paste),
             confirm_line_break_paste: read(&mapping, "confirm_line_break_paste")
                 .unwrap_or(defaults.confirm_line_break_paste),
+            guard_outside_production: read(&mapping, "guard_outside_production")
+                .unwrap_or(defaults.guard_outside_production),
             reconnect_restored_tabs: read(&mapping, "reconnect_restored_tabs")
                 .unwrap_or(defaults.reconnect_restored_tabs),
             check_for_updates: read(&mapping, "check_for_updates")
@@ -480,6 +491,10 @@ impl Preferences {
         put(
             "confirm_line_break_paste",
             preferences.confirm_line_break_paste.into(),
+        );
+        put(
+            "guard_outside_production",
+            preferences.guard_outside_production.into(),
         );
         put(
             "reconnect_restored_tabs",

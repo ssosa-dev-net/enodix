@@ -77,6 +77,12 @@ pub struct PlatformDefinition {
     /// (`flash:`, `/mnt/flash`): where the Files tab starts, and the
     /// default path of copies to the device.
     pub file_folder: Option<String>,
+    /// Commands the command guard asks about on this platform's hosts, on
+    /// top of those the app always guards (#120, [`crate::guard`]): one
+    /// per line or separated by commas, written as `rel[oad]`. Only adds:
+    /// the built-in ones are not in the definition and cannot be cleared.
+    #[serde(default)]
+    pub guarded_commands: Option<String>,
 }
 
 impl PlatformDefinition {
@@ -124,6 +130,7 @@ impl PlatformDefinition {
             (COMMAND_TIMEOUT, &self.command_timeout),
             (CHECKSUM_COMMAND, &self.checksum_command),
             (CHECKSUM_ALGORITHM, &self.checksum_algorithm),
+            (GUARDED_COMMANDS, &self.guarded_commands),
         ] {
             if let Some(value) = value {
                 field(key, value);
@@ -199,6 +206,13 @@ impl PlatformDefinition {
                 errors.push(format!("`{FILE_FOLDER}`: {refused}"));
             }
         }
+        if let Some(commands) = &self.guarded_commands {
+            if let Err(error) =
+                crate::guard::parse_commands(commands, crate::guard::GuardSource::Workspace)
+            {
+                errors.push(format!("`{GUARDED_COMMANDS}`: {error}"));
+            }
+        }
         if self.prompt.trim().is_empty() {
             errors.push(format!("`{PROMPT}`: the pattern is empty"));
         } else if let Err(error) = check_pattern(&self.prompt) {
@@ -249,6 +263,7 @@ pub(crate) const QUIET_TIMEOUT: &str = "quiet_timeout";
 pub(crate) const COMMAND_TIMEOUT: &str = "command_timeout";
 pub(crate) const CHECKSUM_COMMAND: &str = "checksum_command";
 pub(crate) const CHECKSUM_ALGORITHM: &str = "checksum_algorithm";
+pub(crate) const GUARDED_COMMANDS: &str = "guarded_commands";
 
 /// The most seconds a timeout may be: a day.
 pub const MAX_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
@@ -351,6 +366,10 @@ pub struct BuiltInPlatform {
     pub command_timeout: Option<&'static str>,
     pub checksum_command: Option<&'static str>,
     pub checksum_algorithm: Option<&'static str>,
+    /// What the command guard asks about on this platform's hosts, on top
+    /// of [`crate::guard::EVERYWHERE`] (#120). Not part of the definition
+    /// (nor its digest): no workspace can take them away.
+    pub guarded_commands: &'static [&'static str],
 }
 
 impl BuiltInPlatform {
@@ -376,6 +395,7 @@ impl BuiltInPlatform {
             command_timeout: text(self.command_timeout),
             checksum_command: text(self.checksum_command),
             checksum_algorithm: text(self.checksum_algorithm),
+            guarded_commands: None,
         }
     }
 }
@@ -426,6 +446,11 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         checksum_algorithm: Some("sha256"),
         // `Parsing error: Unknown token 'x'`, `Error: ...` (a refused path or commit).
         error_patterns: Some(r"^(Parsing error:|Error:)"),
+        guarded_commands: &[
+            "too[ls] pla[tform] cha[ssis] reb[oot]",
+            "too[ls] pla[tform] cha[ssis] pow[er-off]",
+            "too[ls] sys[tem] reb[oot]",
+        ],
     },
     BuiltInPlatform {
         name: "eos",
@@ -445,6 +470,12 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         checksum_algorithm: Some("sha256"),
         // `% Invalid input`, `% Incomplete command`, `% Ambiguous command`.
         error_patterns: Some(PERCENT_ERRORS),
+        guarded_commands: &[
+            "zer[otouch] can[cel]",
+            "conf[igure] rep[lace]",
+            "cle[ar] ip bgp *",
+            "cle[ar] bgp *",
+        ],
     },
     BuiltInPlatform {
         name: "frr",
@@ -466,6 +497,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         error_patterns: Some(
             r"^(% ?(Unknown|Command incomplete|Incomplete|Ambiguous|Invalid|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Unknown command)",
         ),
+        guarded_commands: &["cle[ar] ip bgp *", "cle[ar] bgp *"],
     },
     BuiltInPlatform {
         name: "ios",
@@ -493,6 +525,16 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         checksum_algorithm: Some("md5"),
         // `% Invalid input detected at '^' marker.` (the marker line above it is not matched: the `%` line is always there), `Command rejected: ...`.
         error_patterns: Some(PERCENT_ERRORS),
+        guarded_commands: &[
+            "era[se] fla[sh:]",
+            "era[se] boo[tflash:]",
+            "era[se] /all",
+            "conf[igure] rep[lace]",
+            "fac[tory-reset]",
+            "ins[tall] act[ivate]",
+            "cle[ar] ip bgp *",
+            "cle[ar] bgp *",
+        ],
     },
     BuiltInPlatform {
         name: "nxos",
@@ -513,6 +555,14 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         error_patterns: Some(
             r"^(% ?(Invalid|Incomplete|Ambiguous|Unknown|Unrecognized|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Syntax error|ERROR:|Invalid command|Unknown command)",
         ),
+        guarded_commands: &[
+            "ini[t] sys[tem]",
+            "ins[tall] all",
+            "no fea[ture] bgp",
+            "conf[igure] rep[lace]",
+            "cle[ar] ip bgp *",
+            "cle[ar] bgp *",
+        ],
     },
     BuiltInPlatform {
         name: "junos",
@@ -534,6 +584,14 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         error_patterns: Some(
             r"^(error:|syntax error|unknown command|missing argument|statement not found|invalid (command|value))",
         ),
+        guarded_commands: &[
+            "req[uest] vmh[ost] reb[oot]",
+            "req[uest] vmh[ost] hal[t]",
+            "req[uest] vmh[ost] pow[er-off]",
+            "req[uest] sys[tem] sof[tware] add",
+            "loa[d] fac[tory-default]",
+            "res[tart] rou[ting]",
+        ],
     },
 ];
 
