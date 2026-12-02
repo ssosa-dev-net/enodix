@@ -326,6 +326,9 @@ vault]` and JobTab's `[data-job-python-preferences]` call
   `terminalComforts` checks the tab's look, Ctrl+Shift+PageUp/PageDown
   and Ctrl+PageUp/PageDown on it, splits it into its own pane and checks
   theme and font on the terminal beside it, closes it with Ctrl+Shift+W.
+  Pre-flight in a short window (#158): the job tab scrolls as a whole;
+  the host list (`.scroll`) keeps `min-height: 9rem` and never shrinks
+  to nothing, and the `.actions` row (Back/Run) is sticky at the bottom.
   Job tabs (#121): each pre-flight's plan is kept by the shell under its
   own id (the root's `data-plan`), so several job tabs (and a config
   history window's Back up now, which opens one in the main window) can

@@ -1199,7 +1199,11 @@
 
   .scroll {
     overflow: auto;
-    min-height: 0;
+    /* In a short window the tab scrolls as a whole: the list never
+       shrinks below a few rows (#158). */
+    flex: 0 0 auto;
+    min-height: 9rem;
+    max-height: 24rem;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
   }
@@ -1451,6 +1455,14 @@
     display: flex;
     justify-content: flex-end;
     gap: var(--space-2);
+  }
+
+  /* The buttons stay in reach while the tab scrolls. */
+  .actions {
+    position: sticky;
+    bottom: 0;
+    padding-block: var(--space-2);
+    background: var(--bg);
   }
 
   .error {
