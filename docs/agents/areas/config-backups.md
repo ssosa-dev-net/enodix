@@ -395,8 +395,7 @@ left: [(HostId, String)] }`, under the save lock, gives each host whose
   `tests/login_backup.rs` (commit and bad repository on login),
   `tests/preferences.rs`, `jobs.test.ts`. Smoke: a step sets, keeps and clears
   the folder in Preferences.
-  Known limits: secrets are in the repository as in the history (masking on
-  export is part 4); a hook outliving its killed git may keep running; one
+  Known limits: a hook outliving its killed git may keep running; one
   repository per workspace (paths carry no workspace id); a host removed from
   the workspace keeps its file.
 - Search and compare two hosts (#163, part 2). `ConfigStore::search(ws,
@@ -434,3 +433,43 @@ left: [(HostId, String)] }`, under the save lock, gives each host whose
   not indexed (reads every host's newest file each time); the window's
   search hits cannot open a host's tab; `unreadable` is shown as a line, not
   per host.
+
+- Masking secrets on export (#163, part 4, `configs/mask.rs`).
+  `mask_secrets(&str) -> String` and `MASK` (`<masked>`): line by line (a
+  `` stays, no line added or dropped), `rules()` is a list of regexes whose
+  first group is kept and second (`VALUE`: quoted or a word up to `;`) is
+  replaced: `password|secret [type|sha512] x`, Junos `encrypted-password`,
+  `key-string`, `authentication-key` (also ntp `1 md5 x`),
+  `message-digest-key`, `snmp community`, `snmp-server host ... x`, snmp
+  `auth md5 x` / `priv aes 128 x`, pre-shared keys (`isakmp key`,
+  `pre-shared-key [local|ascii-text]`), `ascii-text`, any `$1$ $5$ $6$ $8$
+  $9$ $y$` hash; plus `key [7] x` on a line that names tacacs, radius or
+  `server-private` or that starts with `key `. Lines starting `!`/`#` and
+  `description|remark|alias|banner|comment` are free text, left alone.
+  Idempotent. The regex crate has no look-around: do not add any. Leaving
+  paths: the git store (`set_git_masking(bool)` / `git_masking()`, shared by
+  clones, ON as it starts: decided because a repository is shared and kept
+  for ever and the store is new, so masking is no breaking surprise; applied in
+  `commit_run_in` to the bytes written, so `write_if_changed` and git's own
+  diff see masked text and a changed secret alone is no commit),
+  `ConfigStore::export_masked(.., masked)` (`export` = unmasked) and
+  `read_for_export(.., masked)` (the clipboard). Preferences
+  `config_git_mask_secrets` (default true) and `config_export_mask_secrets`
+  (default false: a copy is usually asked for as it is); the shell sets
+  the first in `adopt_preferences` and at start, `config_export` and the new
+  `config_text_for_export` read the second. Kept versions, `read`, `diff`,
+  search and compare are never masked (the app shows real changes). Not
+  masked: job run export (`job_run_export`, it is output of any command, not
+  a configuration), the scrollback save, the inventory export. Interface:
+  PreferencesView `preference-config-git-mask` and
+  `preference-config-export-mask`; ConfigHistory Copy text calls
+  `configTextForExport`. Tests: `tests/config_masking.rs` (each vendor
+  pattern, free text, line endings, masked export, kept text unchanged, git
+  commit masked by default and raw when off),
+  `tests/preferences.rs`, `ConfigHistory.test.ts`. Smoke: the two boxes at
+  their defaults and the second one saved and cleared (written, not run).
+  Known limits: known commands only (a secret in an unknown command, a
+  banner or Junos braces `community x {` stays); turning masking on does
+  not rewrite earlier commits; a masked repository cannot restore a device.
+  Version ids: part 1 (#163) already moved them to UTC with a `Z`
+  (`stamp_of`), local-time ids are still read (`stamp_instant`).

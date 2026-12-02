@@ -14,6 +14,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::{mpsc, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -86,6 +87,19 @@ impl ConfigStore {
             .unwrap_or_else(PoisonError::into_inner) = timeout;
     }
 
+    /// Whether what the git store commits has its secrets masked
+    /// ([`super::mask_secrets`]): on as it starts, because a repository is
+    /// meant to be read and shared. The kept versions stay as they are.
+    /// Clones share it.
+    pub fn set_git_masking(&self, masked: bool) {
+        self.git_mask.store(masked, Ordering::Relaxed);
+    }
+
+    /// The setting of [`ConfigStore::set_git_masking`].
+    pub fn git_masking(&self) -> bool {
+        self.git_mask.load(Ordering::Relaxed)
+    }
+
     /// The repository set with [`ConfigStore::set_git_repository`].
     pub fn git_repository(&self) -> Option<PathBuf> {
         self.git
@@ -128,6 +142,7 @@ impl ConfigStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
 
+        let masked = self.git_masking();
         let mut paths = Vec::new();
         {
             let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
@@ -145,6 +160,11 @@ impl ConfigStore {
                 let path = version_path(&folder, &newest);
                 let text = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
                 let relative = self.repository_path(workspace, host, &folder)?;
+                let text = if masked {
+                    super::mask_secrets(&String::from_utf8_lossy(&text)).into_bytes()
+                } else {
+                    text
+                };
                 write_if_changed(repository, &relative, &text)?;
                 paths.push(relative);
             }

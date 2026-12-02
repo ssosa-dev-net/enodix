@@ -13,6 +13,7 @@
     configVersions,
     diffConfigs,
     exportConfig,
+    configTextForExport,
     versionTime,
     type BackedUpHost,
     type ConfigVersion,
@@ -187,7 +188,10 @@
 
   function copy() {
     return attempt(async () => {
-      await navigator.clipboard.writeText(text);
+      const version = selected;
+      if (!version) return;
+      const leaving = await configTextForExport(host, version);
+      await navigator.clipboard.writeText(leaving);
       notice = `Version ${versionTime(selected ?? "")} copied`;
     });
   }

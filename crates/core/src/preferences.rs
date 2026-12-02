@@ -298,6 +298,13 @@ pub struct Preferences {
     /// none, as it starts. A preference, not a workspace setting: a shared
     /// workspace must not choose a folder on someone's disk.
     pub config_git_repository: String,
+    /// The git store (#163) commits configurations with their secrets
+    /// masked. On as it starts.
+    pub config_git_mask_secrets: bool,
+    /// A configuration saved to a folder or copied out of the history
+    /// window has its secrets masked (#163). Off as it starts: the user
+    /// asks for a copy of the real thing.
+    pub config_export_mask_secrets: bool,
     /// The terminal's colour scheme (#24).
     pub color_scheme: ColorScheme,
     /// What a terminal's bell does (#106).
@@ -333,6 +340,8 @@ impl Default for Preferences {
             button_bar_hidden: false,
             local_shell: String::new(),
             config_git_repository: String::new(),
+            config_git_mask_secrets: true,
+            config_export_mask_secrets: false,
             color_scheme: ColorScheme::Default,
             bell: Bell::default(),
             custom_colors: BTreeMap::new(),
@@ -387,6 +396,10 @@ impl Preferences {
             local_shell: read(&mapping, "local_shell").unwrap_or(defaults.local_shell),
             config_git_repository: read(&mapping, "config_git_repository")
                 .unwrap_or(defaults.config_git_repository),
+            config_git_mask_secrets: read(&mapping, "config_git_mask_secrets")
+                .unwrap_or(defaults.config_git_mask_secrets),
+            config_export_mask_secrets: read(&mapping, "config_export_mask_secrets")
+                .unwrap_or(defaults.config_export_mask_secrets),
             color_scheme: read(&mapping, "color_scheme").unwrap_or(defaults.color_scheme),
             bell: read(&mapping, "bell").unwrap_or(defaults.bell),
             custom_colors: read::<BTreeMap<String, Value>>(&mapping, "custom_colors")
@@ -445,6 +458,14 @@ impl Preferences {
         put(
             "config_git_repository",
             Value::String(preferences.config_git_repository),
+        );
+        put(
+            "config_git_mask_secrets",
+            preferences.config_git_mask_secrets.into(),
+        );
+        put(
+            "config_export_mask_secrets",
+            preferences.config_export_mask_secrets.into(),
         );
         put(
             "bell",

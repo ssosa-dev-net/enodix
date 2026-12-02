@@ -30,6 +30,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, LocalResult, NaiveDateTime, TimeZone, Utc};
@@ -40,7 +41,9 @@ use crate::diff::{diff_lines, lines, DiffLine};
 use crate::workspace::{Host, HostId, Workspace};
 
 mod git;
+mod mask;
 pub use git::{GitOutcome, GIT_FILE_EXTENSION};
+pub use mask::{mask_secrets, MASK};
 
 /// The extension of a version's file.
 pub const VERSION_EXTENSION: &str = "txt";
@@ -270,6 +273,9 @@ pub struct ConfigStore {
     git_running: Arc<Mutex<()>>,
     /// How long one `git` call may take (#163).
     git_timeout: Arc<Mutex<std::time::Duration>>,
+    /// Secrets are masked in what the git store commits (#163, part 4):
+    /// on as it starts.
+    git_mask: Arc<AtomicBool>,
 }
 
 /// What tells the store the time (tests set it).
@@ -292,6 +298,7 @@ impl ConfigStore {
             git: Arc::default(),
             git_running: Arc::default(),
             git_timeout: Arc::new(Mutex::new(git::GIT_TIMEOUT)),
+            git_mask: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -782,6 +789,19 @@ impl ConfigStore {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
+    /// The text of a version as it leaves the app: with its secrets
+    /// masked ([`mask_secrets`]) when `masked`.
+    pub fn read_for_export(
+        &self,
+        workspace: &str,
+        host: &HostId,
+        version: &str,
+        masked: bool,
+    ) -> Result<String, ConfigError> {
+        let text = self.read(workspace, host, version)?;
+        Ok(if masked { mask_secrets(&text) } else { text })
+    }
+
     /// A line diff of two versions of `host`'s configuration (`old` first),
     /// every line included (ignored ones too).
     pub fn diff(
@@ -807,6 +827,19 @@ impl ConfigStore {
         version: &str,
         to: &Path,
     ) -> Result<PathBuf, ConfigError> {
+        self.export_masked(workspace, host, version, to, false)
+    }
+
+    /// [`ConfigStore::export`], with the secrets of the copy masked
+    /// ([`mask_secrets`]) when `masked`; the kept version is not changed.
+    pub fn export_masked(
+        &self,
+        workspace: &str,
+        host: &HostId,
+        version: &str,
+        to: &Path,
+        masked: bool,
+    ) -> Result<PathBuf, ConfigError> {
         let path = self.existing(workspace, host, version)?;
         if !to.is_dir() {
             return Err(ConfigError::NotAFolder(to.to_path_buf()));
@@ -827,7 +860,13 @@ impl ConfigStore {
                 Err(error) => return Err(io_error(&copy)(error)),
                 Ok(file) => {
                     drop(file);
-                    fs::copy(&path, &copy).map_err(io_error(&copy))?;
+                    if masked {
+                        let bytes = fs::read(&path).map_err(io_error(&path))?;
+                        let text = mask_secrets(&String::from_utf8_lossy(&bytes));
+                        fs::write(&copy, text).map_err(io_error(&copy))?;
+                    } else {
+                        fs::copy(&path, &copy).map_err(io_error(&copy))?;
+                    }
                     return Ok(copy);
                 }
             }

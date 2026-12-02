@@ -54,6 +54,10 @@ export interface Preferences {
   /** A local git repository each config backup run is committed to (#163);
    * empty: none. */
   configGitRepository: string;
+  /** The git store commits configurations with secrets masked (#163). */
+  configGitMaskSecrets: boolean;
+  /** A configuration saved or copied out of the history is masked (#163). */
+  configExportMaskSecrets: boolean;
   /** The terminal's colour scheme (#24). */
   colorScheme: ColorScheme;
   /** What a terminal's bell does: nothing, mark a tab that is not shown, or
@@ -111,6 +115,8 @@ export const preferences = $state({
     buttonBarHidden: false,
     localShell: "",
     configGitRepository: "",
+    configGitMaskSecrets: true,
+    configExportMaskSecrets: false,
     colorScheme: "default",
     bell: "mark",
     customColors: {},

@@ -438,6 +438,8 @@ right_panel_hidden: true
             side_view: SideView::Hosts,
             local_shell: String::new(),
             config_git_repository: String::new(),
+            config_git_mask_secrets: true,
+            config_export_mask_secrets: false,
             color_scheme: ColorScheme::Default,
             custom_colors: BTreeMap::new(),
             shortcuts: BTreeMap::new(),
@@ -680,4 +682,23 @@ fn the_git_store_repository_is_off_by_default_and_remembered() {
         Preferences::load(data.path()).config_git_repository,
         "/srv/configs"
     );
+}
+
+#[test]
+fn masking_secrets_is_on_for_the_git_store_and_off_for_copies_and_remembered() {
+    let data = TempDir::new().unwrap();
+    let defaults = Preferences::load(data.path());
+    assert!(defaults.config_git_mask_secrets);
+    assert!(!defaults.config_export_mask_secrets);
+
+    let chosen = Preferences {
+        config_git_mask_secrets: false,
+        config_export_mask_secrets: true,
+        ..Preferences::default()
+    };
+    chosen.save(data.path()).unwrap();
+
+    let loaded = Preferences::load(data.path());
+    assert!(!loaded.config_git_mask_secrets);
+    assert!(loaded.config_export_mask_secrets);
 }

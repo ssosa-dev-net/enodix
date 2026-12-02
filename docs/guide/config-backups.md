@@ -94,12 +94,49 @@ commit.
   tab, or a bar under the terminal for a backup on login, says why the
   repository was not updated.
 - One repository per workspace: file names do not carry the workspace.
-- The repository holds exactly what the history holds, unencrypted: passwords
-  and keys in a configuration are in every commit, and stay in git's history
-  even after a later commit removes them. Keep the repository as private as
-  the devices: do not put it in a synced folder (OneDrive, Dropbox and the
-  like) and do not push it to a shared or public remote. Masking secrets
-  comes in a later part.
+- **Secrets are masked in the repository by default** (see
+  [Mask secrets](#mask-secrets)). A repository is made to be read, shared and
+  kept forever, and a password committed once stays in git's history even
+  after a later commit removes it, so the git store starts with **Mask
+  secrets in the git store** ticked. Clear it in **Preferences** and the
+  repository holds exactly what the history holds, unencrypted: then keep it
+  as private as the devices, out of a synced folder (OneDrive, Dropbox and
+  the like) and off a shared or public remote. Commits made while masking
+  was off are not rewritten when you turn it on.
+- A masked repository is not a way to restore a device: the secrets are not
+  in it. Restore from the history, or from a copy saved with masking off.
+
+## Mask secrets
+
+When a configuration leaves the app, the app can replace its secrets with
+`<masked>`. The line stays as it was, so the file still reads and compares
+like the real one: `enable secret 5 <masked>`,
+`snmp-server community <masked> RO`. This applies to:
+
+- the **git store** (ticked as it starts);
+- **Save to…** and **Copy text** in the history window (**Mask secrets in
+  configurations saved or copied from the history**, cleared as it starts,
+  because there you usually ask for the real thing).
+
+Both are in **Preferences**, for this computer. The versions the app keeps are
+never changed, and the history window shows and compares the real text, so a
+changed password still shows as a change there. In a masked file or
+repository a changed password alone is no change: it makes no new commit.
+
+What is masked, on Cisco IOS, IOS XE and NX-OS, Arista EOS and Junos: the
+value after `password` and `secret` (types 0, 5, 7, 8, 9 and `sha512`),
+`enable`, `username` and line passwords, BGP and OSPF passwords and keys,
+`key-string`, `authentication-key`, `message-digest-key`, SNMP community
+strings and SNMPv3 keys, TACACS+ and RADIUS `key`, pre-shared keys (`crypto
+isakmp key`, `pre-shared-key`), Junos `encrypted-password`, `ascii-text` and
+any `$1$`, `$5$`, `$6$`, `$8$`, `$9$` hash. Description, remark and comment
+lines are left alone.
+
+The rules are a list of known commands, not a guarantee. A secret in a
+command they do not know, in a banner, or in free text stays, and so does
+the Junos `community public {` of the braces form. Read a masked file before
+you share it. Export of a job run's output is not a configuration and is not
+masked.
 
 ## Keep fewer versions
 
@@ -207,7 +244,8 @@ narrower to see the rest. Characters that show as nothing or turn text around
 
 Type a folder, or press **Browse…**, then **Save to…**. The version is copied
 into that folder as `<host file name without .yaml>_<version>.txt`, with a number added if
-that name is taken.
+that name is taken. With masking ticked in Preferences the copy has its
+secrets masked (see [Mask secrets](#mask-secrets)).
 
 ## Limits
 
@@ -217,7 +255,7 @@ that name is taken.
 - Backups run over SSH only. Hosts reached over telnet or serial are skipped.
 - A backup cannot be saved as a job (see [Jobs](jobs.md#saved-jobs)).
 - Versions are deleted only by the retention settings above, and are not
-  encrypted; delete the files yourself if you need to.
+  encrypted or masked; delete the files yourself if you need to.
 - A history is never merged into another host's. If a renamed host lands on a
   name that already has history, its own history stays where it was and the
   app tells you.
