@@ -10,6 +10,8 @@
     /** More about it, as the entry's tooltip. */
     title?: string;
     disabled?: boolean;
+    /** Set for a switch: whether it is on (the entry is then a checkbox). */
+    checked?: boolean;
     /** Extra attributes for the entry (markers the smoke test uses). */
     attributes?: Record<string, string>;
     run: () => void;
@@ -98,7 +100,8 @@
 >
   {#each entries as entry (entry.id)}
     <button
-      role="menuitem"
+      role={entry.checked === undefined ? "menuitem" : "menuitemcheckbox"}
+      aria-checked={entry.checked}
       data-session-action={entry.id}
       disabled={entry.disabled}
       title={entry.title}

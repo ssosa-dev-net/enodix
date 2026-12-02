@@ -14,6 +14,8 @@
   import { typedLetter } from "./keyBindings";
   import { scrollbackText } from "./scrollbackText";
   import { saveScrollbackText } from "./scrollback";
+  import { HexCapture } from "./hexdump";
+  import HexView from "./HexView.svelte";
   import { highlighting, highlightTerminal } from "./highlight.svelte";
   import AgentForwardingCheck from "./AgentForwardingCheck.svelte";
   import LoginBackupCheck from "./LoginBackupCheck.svelte";
@@ -716,6 +718,41 @@
     );
   }
 
+  /**
+   * The last bytes the session sent, for the hex view (#108). It exists only
+   * while the view is open, so a session nobody looks at keeps no copy of
+   * what it shows; a copy only: it never holds an acknowledgement back.
+   */
+  let hexCapture = $state<HexCapture | null>(null);
+  let hexOpen = $state(false);
+  /** Whether the open view has stopped capturing (its Pause). */
+  let hexPaused = $state(false);
+  /** Bumped (at most every 200 ms) while the hex view is open. */
+  let hexRevision = $state(0);
+  let hexTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function hexChanged() {
+    if (!hexOpen || hexTimer !== undefined) return;
+    hexTimer = setTimeout(() => {
+      hexTimer = undefined;
+      hexRevision++;
+    }, 200);
+  }
+
+  function toggleHex() {
+    hexOpen = !hexOpen;
+    hexPaused = false;
+    clearTimeout(hexTimer);
+    hexTimer = undefined;
+    if (hexOpen) {
+      hexCapture = new HexCapture();
+      hexRevision++;
+    } else {
+      hexCapture = null;
+      xterm?.focus();
+    }
+  }
+
   /** Whether the scrollback search bar is open. */
   let searching = $state(false);
   let query = $state("");
@@ -940,6 +977,18 @@
         attributes: { "data-save-scrollback": "" },
         run: () => {
           void saveScrollback();
+          back();
+        },
+      },
+      {
+        id: "hex-view",
+        label: "Hex view",
+        checked: hexOpen,
+        title:
+          "Show the raw bytes this session received (offset, hex, ASCII); display only",
+        attributes: { "data-hex-toggle": "" },
+        run: () => {
+          toggleHex();
           back();
         },
       },
@@ -1656,6 +1705,10 @@
           if (preferences.current.bell !== "off" && bells.feed(bytes))
             onbell?.();
           if (status.state === "connecting") bannerShown = true;
+          if (hexCapture && !hexPaused) {
+            hexCapture.push(bytes);
+            hexChanged();
+          }
           deliver(bytes, consumed);
         },
         onState: (state) => {
@@ -1760,6 +1813,7 @@
         else if (adopted.kind === "adopt") discardSession(adopted.id);
       }
       stopCountdown();
+      clearTimeout(hexTimer);
       highlights.dispose();
       input?.dispose();
       webgl.dispose();
@@ -1963,6 +2017,16 @@
   {/if}
   <div class="body" data-group-frame={groupSize !== null ? "" : undefined}>
     <div class="terminal" bind:this={container}></div>
+    {#if hexOpen && hexCapture}
+      <!-- Below the terminal, which shrinks and refits: both stay visible. -->
+      <HexView
+        capture={hexCapture}
+        revision={hexRevision}
+        paused={hexPaused}
+        ontogglepause={() => (hexPaused = !hexPaused)}
+        onclose={toggleHex}
+      />
+    {/if}
     {#if groupSize !== null}
       <!-- A dashed frame in the multi-send colour, inside the environment's
            border: the terminal of a member cannot pass for any other, and a

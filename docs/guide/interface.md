@@ -82,7 +82,9 @@ it, and the terminals in tabs and split panes.
   shown, and a pane with several tabs has a list of them (see Sessions).
   Each session has one header line (role, name, address, jump host,
   protocol, markers, status) and a menu with its actions; the same menu is
-  the tab's context menu. While an SSH session forwards ports, its header
+  the tab's context menu. Its **Hex view** entry opens a panel below the
+  terminal with the last 64 KiB the session received, from then on, as
+  offset, hex and ASCII (see [Sessions](sessions.md)). While an SSH session forwards ports, its header
   shows **Forwarding n**; clicking it lists every open forward of every
   session, each with **Stop** (see [Port forwards](sessions.md#port-forwards)). With back up on login, the header says **Back up?** while the backup asks its first question (a bar under the terminal names the lines it would send), **Backing up** while it runs out of sight, then **Backed up** or **Not backed up** (see [Back up on login](config-backups.md#back-up-on-login)). An empty pane offers the palette and quick
   connect (SSH, serial or a local shell on your own computer; so the **+**

@@ -3316,6 +3316,7 @@ async function main() {
       "select-all",
       "clear-scrollback",
       "save-scrollback",
+      "hex-view",
       "disconnect",
       "multi-send",
     ])
@@ -13994,6 +13995,42 @@ async function terminalComforts({
     step(
       "Select all, Clear scrollback and Save scrollback are in the session menu",
     );
+
+    // The hex view (#108): the bytes the session received, as offset, hex
+    // and ASCII, shown from the session's menu; display only.
+    await sessionAction(evaluate, "hex-view");
+    await until("the hex view", () =>
+      evaluate(`!!document.querySelector("[data-hex-view] [data-hex-dump]")`),
+    );
+    // Only what arrives after it opened is captured.
+    await type("lines 5\r");
+    await until("received bytes in the hex view", async () => {
+      const dump = await evaluate(
+        `document.querySelector("[data-hex-dump]").textContent`,
+      );
+      // The hex column of every line (after the offset, before the ASCII),
+      // joined: the bytes of "line " (the test server's output) are in it.
+      const hex = dump
+        .split("\n")
+        .map((row) => row.slice(10, 58).replace(/\s+/g, ""))
+        .join("");
+      return /^[0-9a-f]{8} {2}/.test(dump) && hex.includes("6c696e6520");
+    });
+    await mouseClick(evaluate, "[data-hex-clear]");
+    await until(
+      "the hex view cleared",
+      async () =>
+        (await evaluate(
+          `document.querySelector("[data-hex-dump]").textContent.trim()`,
+        )) === "",
+    );
+    await mouseClick(evaluate, "[data-hex-close]");
+    await until(
+      "the hex view closed",
+      async () =>
+        !(await evaluate(`!!document.querySelector("[data-hex-view]")`)),
+    );
+    step("The hex view shows the received bytes, clears and closes");
 
     // `later 0 <text>` prints the text, before or after the next prompt.
     const ran = (marker) => async () =>

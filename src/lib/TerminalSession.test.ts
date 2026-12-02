@@ -98,7 +98,12 @@ afterEach(() => {
 interface Terminal {
   sendText(text: string): boolean;
   sessionId(): number | null;
-  actions(): { id: string; shortcut?: string; run(): void }[];
+  actions(): {
+    id: string;
+    shortcut?: string;
+    checked?: boolean;
+    run(): void;
+  }[];
   moveRefusal(): string | null;
   handOver(): Promise<{ id: number; snapshot: string } | null>;
 }
@@ -1810,6 +1815,119 @@ describe("the multi-send warning is the focused member's (#117)", () => {
 
     expect(document.querySelector("[data-group-warning]")).toBeNull();
     expect(document.querySelector(".group-frame")).not.toBeNull();
+  });
+});
+
+// The hex view of what the session received (#108).
+describe("the hex view", () => {
+  const dumpText = () =>
+    document.querySelector<HTMLElement>("[data-hex-dump]")?.textContent ?? "";
+  const press = (id: string) =>
+    document.querySelector<HTMLElement>(`[data-hex-${id}]`)!.click();
+
+  const openHex = (tab: Awaited<ReturnType<typeof openTab>>) => {
+    tab.terminal
+      .actions()
+      .find((each) => each.id === "hex-view")!
+      .run();
+    flushSync();
+  };
+  const shownText = () => {
+    const xterm = (
+      document.querySelector(".terminal") as unknown as {
+        xterm: {
+          buffer: {
+            active: {
+              length: number;
+              getLine(i: number): { translateToString(t: boolean): string };
+            };
+          };
+        };
+      }
+    ).xterm;
+    let all = "";
+    for (let i = 0; i < xterm.buffer.active.length; i++)
+      all += xterm.buffer.active.getLine(i).translateToString(true) + "\n";
+    return all;
+  };
+  const acknowledgedBytes = () =>
+    shell
+      .called("session_acknowledge")
+      .reduce((sum, call) => sum + (call.args as { bytes: number }).bytes, 0);
+  const settle = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    flushSync();
+  };
+
+  test("shows the bytes received from then on, not those from before", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await tab.output("before\r\n");
+    expect(
+      tab.terminal.actions().find((each) => each.id === "hex-view")?.checked,
+    ).toBe(false);
+    openHex(tab);
+    expect(
+      tab.terminal.actions().find((each) => each.id === "hex-view")?.checked,
+    ).toBe(true);
+    await tab.output("hello\x1b[1m!\r\n");
+    await settle();
+
+    expect(dumpText()).toContain(
+      "00000000  68 65 6c 6c 6f 1b 5b 31  6d 21 0d 0a",
+    );
+    expect(dumpText()).toContain("|hello.[1m!..|");
+    expect(dumpText()).not.toContain("62 65 66 6f 72 65");
+    expect(document.querySelector("[data-hex-note]")?.textContent).toContain(
+      "64 KiB",
+    );
+    expect(sent()).toEqual([]);
+  });
+
+  test("Pause stops capturing, Clear forgets, and the terminal is unchanged", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    openHex(tab);
+    const acknowledgedBefore = acknowledgedBytes();
+    await tab.output("one");
+    press("pause");
+    flushSync();
+    await tab.output("two");
+    press("pause");
+    flushSync();
+    await tab.output("three");
+    await settle();
+
+    const dump = dumpText().replace(/\s/g, "");
+    expect(dump).toContain("6f6e65");
+    expect(dump).toContain("7468726565");
+    expect(dump).not.toContain("74776f");
+    expect(shownText()).toContain("onetwothree");
+    expect(acknowledgedBytes() - acknowledgedBefore).toBe(11);
+
+    press("copy");
+    press("clear");
+    await tab.output("x");
+    await settle();
+    expect(dumpText()).toContain("00000000  78");
+    expect(dumpText()).not.toContain("74 77");
+    expect(sent()).toEqual([]);
+  });
+
+  test("closing while paused and reopening captures again", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    openHex(tab);
+    press("pause");
+    flushSync();
+    press("close");
+    flushSync();
+    expect(document.querySelector("[data-hex-view]")).toBeNull();
+    openHex(tab);
+    expect(document.querySelector("[data-hex-paused]")).toBeNull();
+    await tab.output("again");
+    await settle();
+    expect(dumpText()).toContain("61 67 61 69 6e");
   });
 });
 
