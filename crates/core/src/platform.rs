@@ -44,6 +44,12 @@ pub struct PlatformDefinition {
     pub show_config: Option<String>,
     /// A pattern matching output lines to ignore.
     pub ignored_lines: Option<String>,
+    /// A pattern matching a whole output line in which the device reports
+    /// that it refused a command (`% Invalid input detected`): a job
+    /// that sends a snippet stops a host at the first such line, unless
+    /// the job carries on after errors (#156). Matched against each line
+    /// the device prints, never the echo of the line sent.
+    pub error_patterns: Option<String>,
     /// Where files belong on the device, as the device writes the path
     /// (`flash:`, `/mnt/flash`): where the Files tab starts, and the
     /// default path of copies to the device.
@@ -89,6 +95,7 @@ impl PlatformDefinition {
             (SHOW_CONFIG, &self.show_config),
             (IGNORED_LINES, &self.ignored_lines),
             (FILE_FOLDER, &self.file_folder),
+            (ERROR_PATTERNS, &self.error_patterns),
         ] {
             if let Some(value) = value {
                 field(key, value);
@@ -156,6 +163,7 @@ impl PlatformDefinition {
         for (key, pattern) in [
             (PRIVILEGE_PROMPT, &self.privilege_prompt),
             (IGNORED_LINES, &self.ignored_lines),
+            (ERROR_PATTERNS, &self.error_patterns),
         ] {
             if let Some(pattern) = pattern {
                 if let Err(error) = check_pattern(pattern) {
@@ -180,6 +188,7 @@ pub(crate) const PRIVILEGE_PROMPT: &str = "privilege_prompt";
 pub(crate) const SHOW_CONFIG: &str = "show_config";
 pub(crate) const IGNORED_LINES: &str = "ignored_lines";
 pub(crate) const FILE_FOLDER: &str = "file_folder";
+pub(crate) const ERROR_PATTERNS: &str = "error_patterns";
 
 /// Where a definition of a workspace comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -257,6 +266,7 @@ pub struct BuiltInPlatform {
     pub show_config: Option<&'static str>,
     pub ignored_lines: Option<&'static str>,
     pub file_folder: Option<&'static str>,
+    pub error_patterns: Option<&'static str>,
 }
 
 impl BuiltInPlatform {
@@ -276,12 +286,21 @@ impl BuiltInPlatform {
             show_config: text(self.show_config),
             ignored_lines: text(self.ignored_lines),
             file_folder: text(self.file_folder),
+            error_patterns: text(self.error_patterns),
         }
     }
 }
 
 /// A Cisco-style privilege password question.
 const PASSWORD_PROMPT: &str = r"(?i)password:\s*$";
+
+/// IOS-style error lines: a `%` message that says the command was refused
+/// (`% Invalid input`, `% Incomplete command`, `% Ambiguous command`,
+/// `% Unknown command or computer name`, `% Bad IP address`), or a rejected
+/// command. Other `%` lines are informational (`% Interface Gi1 IPv4
+/// disabled ...`, `% Warning: ...`, `% Generating 2048 bit RSA keys`) and
+/// do not stop a host.
+const PERCENT_ERRORS: &str = r"^(% ?(Invalid|Incomplete|Ambiguous|Unknown|Unrecognized|Unrecognised|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Command rejected)";
 
 /// The definitions the app ships. Every value but NX-OS's passes the
 /// containerlab suite's platform checks (paging off, privileged mode, the
@@ -305,6 +324,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         show_config: Some("info flat"),
         ignored_lines: Some(r"^--\{.*\}--"),
         file_folder: None,
+        // `Parsing error: Unknown token 'x'`, `Error: ...` (a refused path or commit).
+        error_patterns: Some(r"^(Parsing error:|Error:)"),
     },
     BuiltInPlatform {
         name: "eos",
@@ -317,6 +338,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         show_config: Some("show running-config"),
         ignored_lines: Some(r"^! (Command|Time|device):"),
         file_folder: Some("/mnt/flash"),
+        // `% Invalid input`, `% Incomplete command`, `% Ambiguous command`.
+        error_patterns: Some(PERCENT_ERRORS),
     },
     BuiltInPlatform {
         name: "frr",
@@ -329,6 +352,10 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         show_config: Some("show running-config"),
         ignored_lines: Some(r"^Building configuration"),
         file_folder: None,
+        // vtysh: `% Unknown command: x`, `% Command incomplete`.
+        error_patterns: Some(
+            r"^(% ?(Unknown|Command incomplete|Incomplete|Ambiguous|Invalid|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Unknown command)",
+        ),
     },
     BuiltInPlatform {
         name: "ios",
@@ -349,6 +376,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
             r"^(Building configuration|Current configuration :|! Last configuration change|! NVRAM config last updated|ntp clock-period)",
         ),
         file_folder: Some("flash:"),
+        // `% Invalid input detected at '^' marker.` (the marker line above it is not matched: the `%` line is always there), `Command rejected: ...`.
+        error_patterns: Some(PERCENT_ERRORS),
     },
     BuiltInPlatform {
         name: "nxos",
@@ -360,6 +389,10 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         show_config: Some("show running-config"),
         ignored_lines: Some(r"^!(Command|Running configuration last done at|Time):"),
         file_folder: Some("bootflash:"),
+        // `% Invalid command at '^' marker.`, `Syntax error while parsing`, `ERROR: ...`.
+        error_patterns: Some(
+            r"^(% ?(Invalid|Incomplete|Ambiguous|Unknown|Unrecognized|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Syntax error|ERROR:|Invalid command|Unknown command)",
+        ),
     },
     BuiltInPlatform {
         name: "junos",
@@ -372,6 +405,10 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         show_config: Some("show configuration | display set"),
         ignored_lines: Some(r"^(## Last commit:|\{master)"),
         file_folder: Some("/var/tmp"),
+        // `syntax error, expecting <command>.`, `unknown command.`, `error: ...`.
+        error_patterns: Some(
+            r"^(error:|syntax error|unknown command|missing argument|statement not found|invalid (command|value))",
+        ),
     },
 ];
 

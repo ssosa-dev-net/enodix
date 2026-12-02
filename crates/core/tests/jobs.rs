@@ -18,7 +18,7 @@ use enodix_core::job::{
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::SessionManager;
 use enodix_core::workspace::{HostId, Protocol, Workspace};
-use support::{TestSshServer, CODE_QUESTION, OTP_USERNAME, PASSWORD, USERNAME, WAIT};
+use support::{EchoStyle, TestSshServer, CODE_QUESTION, OTP_USERNAME, PASSWORD, USERNAME, WAIT};
 use tempfile::TempDir;
 
 /// A workspace made of `files` (relative path, text), whose
@@ -82,6 +82,7 @@ fn snippet(name: &str, answers: &[(&str, &str)]) -> JobStep {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
+        carry_on: false,
     }
 }
 
@@ -544,7 +545,14 @@ async fn an_unreachable_host_fails_and_the_others_run() {
         ("_snippets.yaml", "Odd: frobnicate now\n".into()),
     ]);
     let store = store(&workspace, &[profile("lab", USERNAME)]);
-    let planned = plan(&workspace, &store, &folder(""), &snippet("Odd", &[]));
+    // Carrying on: the device refuses the line, which this test wants it
+    // to print.
+    let step = JobStep::Snippet {
+        name: "Odd".into(),
+        answers: BTreeMap::new(),
+        carry_on: true,
+    };
+    let planned = plan(&workspace, &store, &folder(""), &step);
     assert_eq!(planned.hosts.len(), 2);
 
     let (report, states) = run(&support::manager(), planned).await;
@@ -1067,4 +1075,216 @@ async fn no_more_hosts_than_the_parallel_limit_connect_at_once() {
     }
     assert_eq!(job::DEFAULT_PARALLEL, 10);
     assert_eq!(job::MAX_PARALLEL, 50);
+}
+
+// --- Stopping at the first error the device prints (#156) ---
+
+/// What `server`'s running configuration holds now: the lines the
+/// snippets' `configure` lines added.
+fn configured(server: &TestSshServer) -> String {
+    server.running_config(0)
+}
+
+/// A device that does not echo prints an error line that ends with the
+/// line sent (`% Unknown command: bogus line`): that is its answer, not an
+/// echo, so the host stops at it.
+#[tokio::test]
+async fn an_error_ending_with_the_line_sent_counts_on_a_device_that_does_not_echo() {
+    let bad = TestSshServer::start_device("r1").await;
+    bad.quirks().echo(EchoStyle::Off);
+    let (_temp, workspace) = workspace(&[
+        (
+            "_folder.yaml",
+            "credential_profile: lab
+"
+            .into(),
+        ),
+        ("r1.yaml", device(&bad, "")),
+        ("_snippets.yaml", REFUSED_IN_THE_MIDDLE.into()),
+    ]);
+    let store = store(&workspace, &[profile("lab", USERNAME)]);
+    let planned = plan(&workspace, &store, &folder(""), &snippet("Push", &[]));
+    let (report, _) = run(&support::manager(), planned).await;
+
+    let reason = failure(&report, "r1.yaml");
+    assert!(reason.contains("line 2 of 4"), "{reason}");
+    assert!(reason.contains("% Unknown command: bogus line"), "{reason}");
+    let kept = configured(&bad);
+    assert!(kept.contains("first") && !kept.contains("second"), "{kept}");
+}
+
+/// A snippet whose second line the device refuses (`% Unknown command`)
+/// and whose other lines each add a line to its configuration.
+const REFUSED_IN_THE_MIDDLE: &str =
+    "Push: |\n  configure first\n  bogus line\n  configure second\n  configure third\n";
+
+/// The device prints an error on the second of four lines: the host fails
+/// with that line and what was sent, and is sent nothing more; a host
+/// whose lines all go through is done.
+#[tokio::test]
+async fn a_host_stops_at_the_first_error_the_device_prints_and_is_sent_nothing_more() {
+    let bad = TestSshServer::start_device("r1").await;
+    let good = TestSshServer::start_device("r2").await;
+    let (_temp, workspace) = workspace(&[
+        ("_folder.yaml", "credential_profile: lab\n".into()),
+        ("r1.yaml", device(&bad, "custom:\n  second: bogus line\n")),
+        (
+            "r2.yaml",
+            device(&good, "custom:\n  second: configure fine\n"),
+        ),
+        (
+            "_snippets.yaml",
+            "Push: |\n  configure first\n  {{second}}\n  configure second\n  configure third\n"
+                .into(),
+        ),
+    ]);
+    let store = store(&workspace, &[profile("lab", USERNAME)]);
+    let planned = plan(&workspace, &store, &folder(""), &snippet("Push", &[]));
+    assert!(planned.ready(), "{:?}", planned.missing_variables);
+    let (report, _) = run(&support::manager(), planned).await;
+
+    let reason = failure(&report, "r1.yaml");
+    assert!(reason.contains("\"bogus line\""), "{reason}");
+    assert!(reason.contains("line 2 of 4"), "{reason}");
+    assert!(reason.contains("% Unknown command: bogus line"), "{reason}");
+    assert!(
+        reason.contains("the 2 lines after it were not sent"),
+        "{reason}"
+    );
+    let output = &result(&report, "r1.yaml").output;
+    assert!(output.contains("% Unknown command: bogus line"), "{output}");
+    assert!(
+        !output.contains("second") && !output.contains("third"),
+        "{output}"
+    );
+    let kept = configured(&bad);
+    assert!(kept.contains("first"), "{kept}");
+    assert!(
+        !kept.contains("second") && !kept.contains("third"),
+        "{kept}"
+    );
+
+    assert_eq!(result(&report, "r2.yaml").state, HostState::Done);
+    let kept = configured(&good);
+    assert!(kept.contains("fine") && kept.contains("third"), "{kept}");
+}
+
+/// With "carry on after errors" every line is sent, errors or not.
+#[tokio::test]
+async fn carrying_on_after_errors_sends_every_line() {
+    let server = TestSshServer::start_device("r1").await;
+    let (_temp, workspace) = workspace(&[
+        ("r1.yaml", device(&server, "credential_profile: lab\n")),
+        ("_snippets.yaml", REFUSED_IN_THE_MIDDLE.into()),
+    ]);
+    let store = store(&workspace, &[profile("lab", USERNAME)]);
+    let step = JobStep::Snippet {
+        name: "Push".into(),
+        answers: BTreeMap::new(),
+        carry_on: true,
+    };
+    let planned = plan(&workspace, &store, &folder(""), &step);
+    assert_eq!(planned.hosts[0].on_error, Some(job::ErrorRule::CarryOn));
+    let (report, _) = run(&support::manager(), planned).await;
+    let host = result(&report, "r1.yaml");
+    assert_eq!(host.state, HostState::Done, "{}", host.output);
+    assert!(host.output.contains("% Unknown command: bogus line"));
+    let kept = configured(&server);
+    for line in ["first", "second", "third"] {
+        assert!(kept.contains(line), "{kept}");
+    }
+}
+
+/// Pre-flight says which rule applies to each host: the platform's error
+/// patterns, carrying on, or none to go by.
+#[tokio::test]
+async fn pre_flight_says_which_error_rule_applies_to_each_host() {
+    let one = TestSshServer::start_device("r1").await;
+    let two = TestSshServer::start_device("r2").await;
+    // EOS with its error patterns cleared by the workspace.
+    let (_temp, workspace) = workspace(&[
+        ("_folder.yaml", "credential_profile: lab\n".into()),
+        ("_platforms.yaml", "eos:\n  error_patterns: ''\n".into()),
+        ("r1.yaml", device_on(&one, "ios", "")),
+        ("r2.yaml", device_on(&two, "eos", "")),
+        ("_snippets.yaml", REFUSED_IN_THE_MIDDLE.into()),
+    ]);
+    let store = store(&workspace, &[profile("lab", USERNAME)]);
+    let planned = plan(&workspace, &store, &folder(""), &snippet("Push", &[]));
+    let ios = enodix_core::platform::built_in_platform("ios").unwrap();
+    let rules: Vec<_> = planned.hosts.iter().map(|h| h.on_error.clone()).collect();
+    assert_eq!(
+        rules,
+        [
+            Some(job::ErrorRule::Stop {
+                patterns: ios.error_patterns.unwrap().into()
+            }),
+            Some(job::ErrorRule::NoPatterns)
+        ]
+    );
+    // Not a snippet: no rule.
+    let backup = plan(&workspace, &store, &folder(""), &JobStep::ConfigBackup);
+    assert!(backup.hosts.iter().all(|h| h.on_error.is_none()));
+}
+
+/// A workspace changes a platform's error patterns in `_platforms.yaml`
+/// (part of the definition, approved by digest like the rest): its
+/// pattern stops the host and the built-in one no longer does. A line
+/// that only holds the pattern's words is the echo of what was sent, not
+/// an error. Unapproved, the plan lists the definition with its patterns
+/// and the job does not start.
+#[tokio::test]
+async fn a_workspace_defined_error_pattern_stops_the_host_once_approved() {
+    let server = TestSshServer::start_device("r1").await;
+    let (_temp, workspace) = workspace(&[
+        ("_folder.yaml", "credential_profile: lab\n".into()),
+        (
+            "_platforms.yaml",
+            "frr:\n  error_patterns: 'Unknown command: zap'\n".into(),
+        ),
+        ("r1.yaml", device(&server, "")),
+        (
+            "_snippets.yaml",
+            "Push: |\n  configure see Unknown command: zap\n  bogus\n  zap\n  configure after\n"
+                .into(),
+        ),
+    ]);
+    let store = store(&workspace, &[profile("lab", USERNAME)]);
+    let mut planned = plan(&workspace, &store, &folder(""), &snippet("Push", &[]));
+    assert_eq!(
+        planned.hosts[0].on_error,
+        Some(job::ErrorRule::Stop {
+            patterns: "Unknown command: zap".into()
+        })
+    );
+    let approvals = enodix_core::approvals::Approvals::in_memory();
+    planned.check_platforms(&approvals);
+    let definition = planned.unapproved_platforms[0].definition.clone();
+    assert_eq!(
+        definition.error_patterns.as_deref(),
+        Some("Unknown command: zap")
+    );
+    let options = JobOptions {
+        approvals: approvals.clone(),
+        ..JobOptions::default()
+    };
+    assert!(matches!(
+        job::start(&support::manager(), planned.clone(), options.clone()),
+        Err(StartError::NotApproved(_))
+    ));
+    // Another pattern is another definition: it asks again.
+    let mut other = definition.clone();
+    other.error_patterns = Some("Unknown".into());
+    assert_ne!(other.digest(), definition.digest());
+    approvals.approve_platform(&definition).unwrap();
+
+    let report = run_with(&support::manager(), planned, options).await;
+    // `bogus` printed `% Unknown command: bogus`, which this platform no
+    // longer counts as an error; `zap` is one.
+    let reason = failure(&report, "r1.yaml");
+    assert!(reason.contains("\"zap\""), "{reason}");
+    assert!(reason.contains("% Unknown command: zap"), "{reason}");
+    let kept = configured(&server);
+    assert!(kept.contains("see Unknown command: zap"), "{kept}");
+    assert!(!kept.contains("after"), "{kept}");
 }

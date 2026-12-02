@@ -24,6 +24,7 @@ fn snippet(name: &str) -> JobStep {
     JobStep::Snippet {
         name: name.into(),
         answers: BTreeMap::new(),
+        carry_on: false,
     }
 }
 
@@ -120,6 +121,7 @@ fn saved_jobs_load_in_file_order_with_their_step_and_target() {
             JobStep::Snippet {
                 name: "Interface".into(),
                 answers: BTreeMap::from([("interface".into(), "Ethernet1".into())]),
+                carry_on: false,
             },
             JobTarget::Filter {
                 name: "Core".into()
@@ -319,6 +321,7 @@ fn a_new_saved_job_goes_after_the_others_and_reloads() {
                 JobStep::Snippet {
                     name: " Interface ".into(),
                     answers: BTreeMap::from([("interface".into(), "Ethernet2".into())]),
+                    carry_on: false,
                 },
                 folder("/Paris/"),
             ),
@@ -332,6 +335,7 @@ fn a_new_saved_job_goes_after_the_others_and_reloads() {
             JobStep::Snippet {
                 name: "Interface".into(),
                 answers: BTreeMap::from([("interface".into(), "Ethernet2".into())]),
+                carry_on: false,
             },
             folder("Paris"),
         )
@@ -582,6 +586,7 @@ fn which_answers_look_like_secrets_follows_the_imports_rule() {
             ("interface", "Ethernet1"),
             ("keychain", "x"),
         ]),
+        carry_on: false,
     };
     assert_eq!(
         secret_answers(&step),
@@ -602,6 +607,7 @@ fn a_secret_looking_answer_is_not_saved_and_is_asked_at_each_run() {
     let step = JobStep::Snippet {
         name: "Vlan".into(),
         answers: answers(&[("vlan", "10"), ("enable_password", "hunter2")]),
+        carry_on: false,
     };
     workspace
         .save_job(None, &job("Vlan ten", step, folder("Madrid")))
@@ -618,6 +624,7 @@ fn a_secret_looking_answer_is_not_saved_and_is_asked_at_each_run() {
         JobStep::Snippet {
             name: "Vlan".into(),
             answers: answers(&[("vlan", "10")]),
+            carry_on: false,
         }
     );
     assert!(saved.ignored_answers.is_empty());
@@ -648,6 +655,7 @@ fn a_secret_looking_answer_already_in_the_file_is_ignored_and_left_there() {
         JobStep::Snippet {
             name: "Vlan".into(),
             answers: answers(&[("vlan", "20")]),
+            carry_on: false,
         }
     );
     assert!(!format!("{saved:?}").contains("hunter2"));
@@ -685,4 +693,100 @@ fn a_secret_looking_answer_already_in_the_file_is_ignored_and_left_there() {
         plan_saved(&workspace, "Vlan 20").unwrap().missing_variables,
         ["enable_password"]
     );
+}
+
+/// "Carry on after errors" (#156) is kept in the jobs file as `carry_on`,
+/// written only when set; a job saved before it existed, or without the
+/// key, reads as off; it only goes with a snippet.
+#[test]
+fn a_saved_job_keeps_carry_on_after_errors_and_old_ones_read_as_off() {
+    let (_temp, root) = fixture_copy("jobs");
+    let mut workspace = Workspace::open(&root).unwrap();
+    let step = |carry_on| JobStep::Snippet {
+        name: "Interface".into(),
+        answers: BTreeMap::new(),
+        carry_on,
+    };
+    workspace
+        .save_job(None, &job("Careless", step(true), folder("Paris")))
+        .unwrap();
+    workspace
+        .save_job(None, &job("Careful", step(false), folder("Paris")))
+        .unwrap();
+    let text = read(&root, JOBS_FILE);
+    assert!(
+        text.contains("Careless:\n  snippet: Interface\n  carry_on: true\n  folder: Paris\n"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("Careful:\n  snippet: Interface\n  folder: Paris\n"),
+        "{text}"
+    );
+
+    let reloaded = Workspace::open(&root).unwrap();
+    assert_eq!(reloaded.saved_job("careless").unwrap().step, step(true));
+    assert_eq!(reloaded.saved_job("careful").unwrap().step, step(false));
+    // Jobs of the fixture, written before the key existed.
+    assert!(reloaded
+        .saved_jobs()
+        .iter()
+        .filter(|saved| saved.name != "Careless")
+        .all(|saved| !matches!(saved.step, JobStep::Snippet { carry_on: true, .. })));
+
+    // The job planned says which rule applies to its hosts.
+    let planned = plan_saved(&reloaded, "Careless").unwrap();
+    assert!(matches!(
+        planned.step,
+        JobStep::Snippet { carry_on: true, .. }
+    ));
+    assert!(planned
+        .hosts
+        .iter()
+        .all(|host| host.on_error == Some(job::ErrorRule::CarryOn)));
+    let planned = plan_saved(&reloaded, "Careful").unwrap();
+    assert!(planned.hosts.iter().all(|host| matches!(
+        host.on_error,
+        Some(job::ErrorRule::Stop { .. } | job::ErrorRule::NoPatterns)
+    )));
+
+    // A script cannot carry on; a bad value is a problem on the file.
+    fs::write(
+        root.join(JOBS_FILE),
+        "Odd:\n  script: scripts/check.py\n  carry_on: true\n  folder: Paris\nBad:\n  snippet: Interface\n  carry_on: maybe\n  folder: Paris\nOk:\n  snippet: Interface\n  carry_on: true\n  folder: Paris\n",
+    )
+    .unwrap();
+    let odd = Workspace::open(&root).unwrap();
+    assert_eq!(names(&odd), ["Ok"]);
+    let problems = problems(&odd);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("`carry_on` only goes with")),
+        "{problems:?}"
+    );
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("`carry_on` must be true or false")),
+        "{problems:?}"
+    );
+}
+
+/// A step kept as JSON before the option existed (a kept run, a live job)
+/// reads as off.
+#[test]
+fn a_snippet_step_without_carry_on_reads_as_off() {
+    let step: JobStep =
+        serde_json::from_str(r#"{"kind":"snippet","name":"Show","answers":{"a":"b"}}"#).unwrap();
+    assert_eq!(
+        step,
+        JobStep::Snippet {
+            name: "Show".into(),
+            answers: BTreeMap::from([("a".into(), "b".into())]),
+            carry_on: false
+        }
+    );
+    let on: JobStep =
+        serde_json::from_str(r#"{"kind":"snippet","name":"Show","carryOn":true}"#).unwrap();
+    assert!(matches!(on, JobStep::Snippet { carry_on: true, .. }));
 }

@@ -11,6 +11,10 @@
 //!   answers:                  # optional: values for variables no host fills
 //!     interface: Ethernet1
 //!   filter: Core              # the hosts of a saved filter, by name
+//! Push:
+//!   snippet: Banner
+//!   carry_on: true            # optional: carry on after errors (#156)
+//!   folder: Madrid
 //! Check r1:
 //!   script: scripts/check.py  # a Python script, relative to the root
 //!   host: Madrid/r1.yaml      # one host, by id
@@ -36,6 +40,7 @@ pub const JOBS_FILE: &str = "_jobs.yaml";
 const SNIPPET: &str = "snippet";
 const SCRIPT: &str = "script";
 const ANSWERS: &str = "answers";
+const CARRY_ON: &str = "carry_on";
 const FOLDER: &str = "folder";
 const FILTER: &str = "filter";
 const HOST: &str = "host";
@@ -89,9 +94,14 @@ pub fn secret_answers(step: &JobStep) -> Vec<String> {
 /// variables left out (see [`secret_answers`]); any other step as it is.
 pub fn without_secret_answers(step: &JobStep) -> JobStep {
     match step {
-        JobStep::Snippet { name, answers } => JobStep::Snippet {
+        JobStep::Snippet {
+            name,
+            answers,
+            carry_on,
+        } => JobStep::Snippet {
             name: name.clone(),
             answers: kept_answers(answers),
+            carry_on: *carry_on,
         },
         other => other.clone(),
     }
@@ -151,6 +161,7 @@ fn parse(name: &str, definition: &Value) -> Result<SavedJob, String> {
     let mut steps = Vec::new();
     let mut targets = Vec::new();
     let mut answers = None;
+    let mut carry_on = None;
     for (key, value) in fields {
         let key = scalar_text(key).ok_or("keys must be text")?;
         let text = || scalar_text(value).ok_or_else(|| format!("`{key}` must be text"));
@@ -158,7 +169,15 @@ fn parse(name: &str, definition: &Value) -> Result<SavedJob, String> {
             SNIPPET => steps.push(JobStep::Snippet {
                 name: text()?,
                 answers: BTreeMap::new(),
+                carry_on: false,
             }),
+            CARRY_ON => {
+                carry_on = Some(match value {
+                    Value::Bool(on) => *on,
+                    Value::Null => false,
+                    _ => return Err(format!("`{key}` must be true or false")),
+                })
+            }
             SCRIPT => steps.push(JobStep::Script { path: text()? }),
             FOLDER => targets.push(JobTarget::Folder {
                 path: folder_text(value).ok_or_else(|| format!("`{key}` must be text"))?,
@@ -187,6 +206,12 @@ fn parse(name: &str, definition: &Value) -> Result<SavedJob, String> {
             ))
         }
     };
+    if let Some(on) = carry_on {
+        let JobStep::Snippet { carry_on, .. } = &mut step else {
+            return Err(format!("`{CARRY_ON}` only goes with a `{SNIPPET}`"));
+        };
+        *carry_on = on;
+    }
     let mut ignored_answers = Vec::new();
     if let Some(given) = answers {
         let JobStep::Snippet { answers, .. } = &mut step else {
@@ -288,7 +313,11 @@ pub(super) fn clean(job: &SavedJob) -> Result<SavedJob, String> {
         return Err("it has no name".into());
     }
     let step = match &job.step {
-        JobStep::Snippet { name, answers } => {
+        JobStep::Snippet {
+            name,
+            answers,
+            carry_on,
+        } => {
             let name = name.trim();
             if name.is_empty() {
                 return Err("it names no snippet".into());
@@ -297,6 +326,7 @@ pub(super) fn clean(job: &SavedJob) -> Result<SavedJob, String> {
                 name: name.to_string(),
                 // Never kept: asked at each run (#126).
                 answers: kept_answers(answers),
+                carry_on: *carry_on,
             }
         }
         JobStep::Script { path } => {
@@ -355,8 +385,15 @@ pub(super) fn clean(job: &SavedJob) -> Result<SavedJob, String> {
 fn to_value(job: &SavedJob) -> Value {
     let mut definition = Mapping::new();
     match &job.step {
-        JobStep::Snippet { name, answers } => {
+        JobStep::Snippet {
+            name,
+            answers,
+            carry_on,
+        } => {
             definition.insert(SNIPPET.into(), name.as_str().into());
+            if *carry_on {
+                definition.insert(CARRY_ON.into(), Value::Bool(true));
+            }
             if !answers.is_empty() {
                 let answers: Mapping = answers
                     .iter()

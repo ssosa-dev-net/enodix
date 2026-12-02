@@ -149,6 +149,7 @@ pub fn snippet(name: &str) -> JobStep {
     JobStep::Snippet {
         name: name.into(),
         answers: BTreeMap::new(),
+        carry_on: false,
     }
 }
 

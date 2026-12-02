@@ -70,6 +70,7 @@ fn kept(workspace: &Workspace, store: &MemoryStore, folder: &str) -> KeptPlan {
         &JobStep::Snippet {
             name: "Reload".into(),
             answers: Default::default(),
+            carry_on: false,
         },
     )
     .unwrap();

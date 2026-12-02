@@ -8544,6 +8544,11 @@ async function jobs({
         "echo site {{site}}",
       ),
     );
+    // "Carry on after errors" is offered, and off unless set (#156).
+    const carryOn = await evaluate(
+      `document.querySelector("${dialog} [name=job-carry-on]")?.checked ?? null`,
+    );
+    if (carryOn !== false) fail(`carry on after errors starts as ${carryOn}`);
     await clickOn(`${dialog} [data-job=plan]`);
     await until("the variables step", () => atStep("variables"));
     const asked = await evaluate(
@@ -8581,6 +8586,13 @@ async function jobs({
     } else if (plan.keyWarning !== null || plan.untrusted !== null) {
       fail(`pre-flight warns of a trusted key: ${json(plan)}`);
     }
+    // Pre-flight says which error rule applies to the host (#156): frr's
+    // built-in error patterns.
+    const rule = await evaluate(
+      `document.querySelector('${dialog} [data-job-host="Jobs/jobs-r1.yaml"]')?.textContent ?? ""`,
+    );
+    if (!rule.includes("Stops at the first error line matching ^(% "))
+      fail(`pre-flight did not say the error rule: ${json(rule)}`);
     if (json(plan.skipped) !== json(expectSkipped)) {
       fail(`the job skips ${json(plan.skipped)}`);
     }
@@ -8629,6 +8641,9 @@ async function jobs({
     );
     step(
       "pre-flight warns that the device's host key is not trusted yet and counts it in the summary (#129)",
+    );
+    step(
+      "the snippet step offers carry on after errors, off, and pre-flight says the host stops at its platform's error patterns (#156)",
     );
 
     // Its host key was never trusted: the job refuses it.

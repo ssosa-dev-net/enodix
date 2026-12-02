@@ -221,6 +221,7 @@ fn edit(workspace: &mut Workspace, kind: &Kind) -> Option<Result<(), EditError>>
                 show_config: None,
                 ignored_lines: None,
                 file_folder: None,
+                error_patterns: None,
             },
         ),
         "_filters.yaml" => workspace.save_filter(&SavedFilter {
@@ -234,6 +235,7 @@ fn edit(workspace: &mut Workspace, kind: &Kind) -> Option<Result<(), EditError>>
                 step: JobStep::Snippet {
                     name: "Show version".into(),
                     answers: Default::default(),
+                    carry_on: false,
                 },
                 target: JobTarget::Folder {
                     path: String::new(),

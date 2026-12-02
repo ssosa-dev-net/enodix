@@ -111,6 +111,12 @@ pub enum JobStep {
         name: String,
         #[serde(default)]
         answers: BTreeMap<String, String>,
+        /// Carry on after errors (#156): without it, a host stops at the
+        /// first output line its platform's error patterns match, fails
+        /// with that line and is sent nothing more. Off unless set; a job
+        /// kept before it existed reads as off.
+        #[serde(default, rename = "carryOn")]
+        carry_on: bool,
     },
     /// Fetches the configuration with the platform definition's
     /// show-config command and keeps it in the config history if it
@@ -423,6 +429,10 @@ pub struct PlannedHost {
     /// For sending a file: the path it gets on the host.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
+    /// For a snippet job: what happens to the host when its device prints
+    /// an error (#156).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_error: Option<ErrorRule>,
     /// Set by [`JobPlan::check_host_keys`] when a host key the run checks
     /// is not trusted yet: advice only, the run decides.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -430,6 +440,20 @@ pub struct PlannedHost {
     /// What the job sends and how it connects: not shown.
     #[serde(skip)]
     work: HostWork,
+}
+
+/// The rule a snippet job applies to a host's errors, as pre-flight shows
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ErrorRule {
+    /// The host stops at the first output line this pattern (its
+    /// platform's error patterns) matches.
+    Stop { patterns: String },
+    /// The job carries on after errors: nothing stops the host.
+    CarryOn,
+    /// The platform has no error patterns: nothing stops the host.
+    NoPatterns,
 }
 
 /// Why a planned host will be refused at run time as the known host keys
@@ -526,6 +550,10 @@ struct HostWork {
     /// hidden: what a failure reason and the kept output may show of them
     /// (#94). Equal to `lines` when there are none.
     shown_lines: Vec<String>,
+    /// For a snippet that does not carry on after errors: the pattern of
+    /// the platform's error lines (#156). `None`: nothing stops the host
+    /// (carry on, or the platform has none).
+    error_patterns: Option<String>,
     /// For a config backup: what fetches the configuration.
     backup: Option<BackupWork>,
     /// For filling in from devices: the NAPALM driver.
@@ -842,6 +870,16 @@ pub fn plan(
                     platform_warning: None,
                     destination: work.remote.clone(),
                     host_keys: None,
+                    on_error: match step {
+                        JobStep::Snippet { carry_on: true, .. } => Some(ErrorRule::CarryOn),
+                        JobStep::Snippet { .. } => Some(match &work.error_patterns {
+                            Some(patterns) => ErrorRule::Stop {
+                                patterns: patterns.clone(),
+                            },
+                            None => ErrorRule::NoPatterns,
+                        }),
+                        _ => None,
+                    },
                     work,
                 });
             }
@@ -858,7 +896,7 @@ pub fn plan(
         script.profiles = script_profiles(workspace, &plan.hosts);
     }
 
-    let JobStep::Snippet { name, answers } = step else {
+    let JobStep::Snippet { name, answers, .. } = step else {
         return Ok(plan);
     };
     // Whatever hosts it runs on, none at all included.
@@ -1073,6 +1111,12 @@ fn runnable(
         disable_paging: given(&definition.disable_paging),
         lines: Vec::new(),
         shown_lines: Vec::new(),
+        error_patterns: match step {
+            JobStep::Snippet {
+                carry_on: false, ..
+            } => given(&definition.error_patterns),
+            _ => None,
+        },
         backup,
         napalm_driver: None,
         remote: None,
@@ -1114,6 +1158,7 @@ fn script_runnable(
         disable_paging: None,
         lines: Vec::new(),
         shown_lines: Vec::new(),
+        error_patterns: None,
         backup: None,
         napalm_driver: None,
         remote: None,
@@ -1175,6 +1220,7 @@ fn enrich_runnable(
         disable_paging: None,
         lines: Vec::new(),
         shown_lines: Vec::new(),
+        error_patterns: None,
         backup: None,
         napalm_driver: Some(driver),
         remote: None,
@@ -1285,6 +1331,7 @@ fn file_runnable(
         disable_paging: None,
         lines: Vec::new(),
         shown_lines: Vec::new(),
+        error_patterns: None,
         backup: None,
         napalm_driver: None,
         remote: Some(crate::files::join_path(&folder, name)),

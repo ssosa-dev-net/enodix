@@ -45,6 +45,7 @@ const EOS: PlatformDefinition = {
   privilegePrompt: "(?i)password:",
   showConfig: "show running-config",
   ignoredLines: "^!",
+  errorPatterns: null,
   fileFolder: "/mnt/flash",
 };
 

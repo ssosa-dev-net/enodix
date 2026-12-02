@@ -349,7 +349,7 @@ export interface HighlightSpan {
 
 /**
  * How the app drives a kind of device. Patterns (`prompt`,
- * `privilege_prompt`, `ignored_lines`) are regular expressions of the
+ * `privilege_prompt`, `ignored_lines`, `error_patterns`) are regular expressions of the
  * core's syntax; null values are not set.
  */
 export interface PlatformDefinition {
@@ -362,6 +362,11 @@ export interface PlatformDefinition {
   privilegePrompt: string | null;
   showConfig: string | null;
   ignoredLines: string | null;
+  /**
+   * A pattern for the output lines in which the device reports a refused
+   * command: a snippet job stops a host at the first (#156).
+   */
+  errorPatterns: string | null;
   /** Where files belong on the device, as it writes the path (`flash:`). */
   fileFolder: string | null;
 }

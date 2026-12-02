@@ -21,6 +21,7 @@
     | "privilegePrompt"
     | "showConfig"
     | "ignoredLines"
+    | "errorPatterns"
     | "fileFolder";
   const FIELDS: readonly {
     key: Field;
@@ -61,6 +62,14 @@
       id: "ignored-lines",
       label: "Ignored lines",
       mono: true,
+    },
+    {
+      key: "errorPatterns",
+      id: "error-patterns",
+      label: "Error patterns",
+      mono: true,
+      placeholder: "optional, e.g. ^% ",
+      note: "Output lines in which the device reports a refused command. A snippet job stops a host at the first such line, unless the job carries on after errors.",
     },
     {
       key: "fileFolder",
@@ -105,6 +114,7 @@
         privilegePrompt: definition.privilegePrompt ?? "",
         showConfig: definition.showConfig ?? "",
         ignoredLines: definition.ignoredLines ?? "",
+        errorPatterns: definition.errorPatterns ?? "",
         fileFolder: definition.fileFolder ?? "",
       },
     };
@@ -124,6 +134,7 @@
       privilegePrompt: value(form.values.privilegePrompt),
       showConfig: value(form.values.showConfig),
       ignoredLines: value(form.values.ignoredLines),
+      errorPatterns: value(form.values.errorPatterns),
       fileFolder: value(form.values.fileFolder),
     };
   }
@@ -168,6 +179,7 @@
         privilegePrompt: null,
         showConfig: null,
         ignoredLines: null,
+        errorPatterns: null,
         fileFolder: null,
       }),
     };

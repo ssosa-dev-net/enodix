@@ -94,6 +94,35 @@ On each device a job:
 3. turns paging off, if the platform needs it;
 4. sends the snippet one line at a time, waiting for the prompt after each.
 
+### Stopping at the first error
+
+A device that refuses a line (`% Invalid input detected`) still shows its
+prompt, so lines sent after it would land out of context. So a host stops at
+the first line its device prints that matches its platform's **Error
+patterns**: it fails with that line, what was sent and how many lines were
+left, and is sent nothing more. Only what the device prints counts, never the
+echo of the line you sent. The pre-flight list says, for each host, which
+rule applies: the patterns it stops at, or that the job carries on.
+
+The built-in patterns match the messages that say a command was refused
+(`% Invalid input`, `% Incomplete command`, `% Ambiguous command`,
+`% Unknown command`, `syntax error`, `Error:` and the like). Some device
+messages only inform and do not stop a host: warnings, syslog lines such as
+`%LINK-3-UPDOWN`, and `%` notes such as `% Interface ... IPv4 disabled`.
+
+A refusal whose message does not start with a refusal word is not caught,
+for example IOS `% 10.0.0.0 overlaps with Loopback0` or EOS
+`% Address 10.1.1.1/24 is already assigned to interface Ethernet2`. Add a
+pattern for it in `_platforms.yaml` if you need to stop at it.
+
+There are two ways out when a snippet is expected to print a matching line:
+
+- Tick **Carry on after errors** on the snippet step (or save the job with
+  it) to send every line whatever the device answers. It is off unless you
+  set it, and a saved job keeps it.
+- Change `error_patterns` for the platform in `_platforms.yaml`. A platform
+  with no error patterns never stops a host.
+
 If a secret was typed for you (such as an enable password), it is hidden in
 the output as `********`.
 
@@ -157,6 +186,7 @@ Core interfaces:
   snippet: Interface
   answers:                  # optional: values for variables no host fills
     interface: Ethernet1
+  carry_on: true            # optional: carry on after errors (off if missing)
   filter: Core              # the hosts of a saved filter, by name
 Check one router:
   script: scripts/check.py  # a Python script, relative to the workspace root
@@ -194,6 +224,9 @@ A definition holds:
   backups.
 - **Ignored lines**: a pattern for lines to leave out when comparing
   configurations (see [Config backups](config-backups.md)).
+- **Error patterns**: a pattern for the output lines in which the device says
+  it refused a command, such as `^% `. A snippet job stops a host at the first
+  such line (see [Stopping at the first error](#stopping-at-the-first-error)).
 - **File folder**: where files belong on the device, such as `flash:` (see
   [Files on a device](files.md)).
 - **Other names**: names a host may use for the same platform, such as

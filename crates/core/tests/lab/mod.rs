@@ -811,6 +811,12 @@ impl LabRun {
                     yaml_text(command)
                 ));
             }
+            snippets.push_str(&format!(
+                "{}: |\n  {}\n  {WRONG_LINE}\n  {}\n",
+                error_snippet(device),
+                device.command,
+                device.command
+            ));
         }
         if !snippets.is_empty() {
             write("_snippets.yaml", snippets)?;
@@ -1017,6 +1023,15 @@ fn paging_snippet(device: &Device) -> String {
     format!("lab-paging-{}", device.name)
 }
 
+/// The name of the snippet whose middle line is wrong on purpose.
+fn error_snippet(device: &Device) -> String {
+    format!("lab-error-{}", device.name)
+}
+
+/// The line every device refuses as a command: its middle line. (A single
+/// unknown word is not it: IOS takes one for a host name to connect to.)
+const WRONG_LINE: &str = "show enodix-no-such-thing";
+
 /// The name of the snippet that shows `device`'s privilege level.
 fn privilege_snippet(device: &Device) -> String {
     format!("lab-privilege-{}", device.name)
@@ -1127,6 +1142,10 @@ pub enum Check {
     /// off: a command printing more lines than the job's terminal has rows
     /// shows no pager and ends at the prompt.
     Paging,
+    /// A snippet job with one line wrong on purpose (between two good
+    /// ones) stops the host there with the device's error line, sending
+    /// the last line to nobody (#156).
+    ErrorStop,
     /// A config backup job fetches the whole configuration (and only it);
     /// a second backup of the unchanged device keeps nothing new (its
     /// ignored lines cover what changes by itself).
@@ -1152,6 +1171,7 @@ pub const ALL_CHECKS: &[Check] = &[
     Check::LoginBanner,
     Check::Telnet,
     Check::Paging,
+    Check::ErrorStop,
     Check::ConfigBackup,
     Check::Privilege,
     Check::SecondChannel,
@@ -1170,6 +1190,7 @@ impl Check {
             Check::LoginBanner => "login banner",
             Check::Telnet => "telnet",
             Check::Paging => "paging off",
+            Check::ErrorStop => "stops at the first error",
             Check::ConfigBackup => "config backup",
             Check::Privilege => "privileged mode",
             Check::SecondChannel => "second channel and backup on login",
@@ -1219,7 +1240,11 @@ impl Check {
                     Some(password) => telnet(run, device, port, password).await.into(),
                 },
             },
-            Check::Paging | Check::ConfigBackup | Check::Privilege | Check::SecondChannel => {
+            Check::Paging
+            | Check::ErrorStop
+            | Check::ConfigBackup
+            | Check::Privilege
+            | Check::SecondChannel => {
                 let Some(definition) = &device.definition else {
                     return Outcome::NotApplicable(
                         "no built-in platform definition for this device".into(),
@@ -1235,6 +1260,7 @@ impl Check {
                         None => Outcome::NotApplicable("no paging_command for this device".into()),
                         Some(_) => paging(run, device).await.into(),
                     },
+                    Check::ErrorStop => error_stop(run, device).await.into(),
                     Check::ConfigBackup => config_backup(run, device).await.into(),
                     Check::Privilege => match (&found.privilege_command, &device.privilege_check) {
                         (None, _) => Outcome::NotApplicable(format!(
@@ -1270,6 +1296,7 @@ async fn paging(run: &LabRun, device: &Device) -> Result<String, String> {
             JobStep::Snippet {
                 name: paging_snippet(device),
                 answers: Default::default(),
+                carry_on: false,
             },
             None,
         )
@@ -1290,6 +1317,53 @@ async fn paging(run: &LabRun, device: &Device) -> Result<String, String> {
         ));
     }
     Ok(format!("{lines} lines"))
+}
+
+/// The error snippet (the device's command, a line no device knows, the
+/// command again) fails the host at the second line with the device's own
+/// error line, and the third line is never sent: the command's echo is in
+/// the output once.
+async fn error_stop(run: &LabRun, device: &Device) -> Result<String, String> {
+    let manager = run.trusting_manager(device).await?;
+    let result = run
+        .job_result(
+            &manager,
+            device,
+            JobStep::Snippet {
+                name: error_snippet(device),
+                answers: Default::default(),
+                carry_on: false,
+            },
+            None,
+            &run.profiles(),
+        )
+        .await?;
+    let reason = match &result.state {
+        HostState::Failed { reason } => reason.clone(),
+        other => {
+            return Err(format!(
+                "the job ended {other:?}, not stopped at the wrong line {WRONG_LINE:?}; its output ended: {:?}",
+                tail(&result.output, 600)
+            ))
+        }
+    };
+    if !reason.contains(WRONG_LINE) || !reason.contains("line 2 of 3") {
+        return Err(format!(
+            "the host failed, but not at the wrong line (the platform's error patterns may not match the device's error): {reason}"
+        ));
+    }
+    let echoes = result
+        .output
+        .lines()
+        .filter(|line| line.trim_end().ends_with(device.command.trim()))
+        .count();
+    if echoes != 1 {
+        return Err(format!(
+            "the command was typed {echoes} times, not once: the line after the wrong one was sent; output ended: {:?}",
+            tail(&result.output, 600)
+        ));
+    }
+    Ok(format!("stopped: {}", tail(&reason, 160)))
 }
 
 async fn config_backup(run: &LabRun, device: &Device) -> Result<String, String> {
@@ -1397,6 +1471,7 @@ async fn privilege(
     let step = || JobStep::Snippet {
         name: privilege_snippet(device),
         answers: Default::default(),
+        carry_on: false,
     };
     let result = run.run_job(&manager, device, step(), None).await?;
     let Some(found) = expect.find(&result.output) else {

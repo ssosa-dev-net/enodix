@@ -265,6 +265,7 @@ impl LoginBackup {
             disable_paging: given(&definition.disable_paging),
             lines: Vec::new(),
             shown_lines: Vec::new(),
+            error_patterns: None,
             backup: Some(BackupWork {
                 command,
                 ignored_lines: given(&definition.ignored_lines),
@@ -286,6 +287,7 @@ impl LoginBackup {
                 platform: definition.name.clone(),
                 platform_in_use: Some(platform.clone()),
                 platform_warning: None,
+                on_error: None,
                 destination: None,
                 host_keys: None,
                 work,

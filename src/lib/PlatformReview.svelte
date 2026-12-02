@@ -22,6 +22,7 @@
     ["Show config", "showConfig"],
     ["Prompt", "prompt"],
     ["Ignored lines", "ignoredLines"],
+    ["Error patterns", "errorPatterns"],
     ["File folder", "fileFolder"],
   ];
 

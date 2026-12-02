@@ -450,6 +450,47 @@ struct HostRunner {
     /// otherwise (a pattern written for the end of the line only, such as
     /// `[>#]`) the pattern at the end of the line, as before #136.
     whole_lines: bool,
+    /// While a snippet line is being sent, the watch for the device's
+    /// error lines in what it answers (#156).
+    watch: Option<ErrorWatch>,
+}
+
+/// The watch for error lines in the output after one snippet line.
+struct ErrorWatch {
+    pattern: Regex,
+    /// The line sent, to tell the device's echo of it from its answer.
+    sent: String,
+    /// Whether the device's echo of the line sent has gone by.
+    echo_done: bool,
+    /// The first output line the pattern matched, trimmed.
+    found: Option<String>,
+}
+
+impl ErrorWatch {
+    /// Looks at the complete lines `text` of output: the first line that is
+    /// the echo of the line sent (it starts with the prompt the line was
+    /// typed at, or is exactly the line) is not the device's answer and is
+    /// never matched. Blank lines and redraws before it do not use that up.
+    fn lines(&mut self, text: &str, prompt: &str) {
+        for line in text.lines() {
+            let line = line.trim();
+            if self.found.is_some() || line.is_empty() {
+                continue;
+            }
+            if !self.echo_done {
+                let sent = self.sent.trim();
+                let echo = (!prompt.is_empty() && line.starts_with(prompt))
+                    || (!sent.is_empty() && line == sent);
+                if echo {
+                    self.echo_done = true;
+                    continue;
+                }
+            }
+            if self.pattern.is_match(line) {
+                self.found = Some(line.to_string());
+            }
+        }
+    }
 }
 
 /// The host's session, once opened.
@@ -485,6 +526,8 @@ struct Patterns {
     prompt_line: Regex,
     /// The privilege password question, at the end of the line.
     privilege_prompt: Option<Regex>,
+    /// The platform's error lines, for a snippet that stops at them.
+    errors: Option<Regex>,
 }
 
 /// What came back after something was sent.
@@ -600,6 +643,7 @@ impl HostRunner {
             echo: None,
             at: None,
             whole_lines: false,
+            watch: None,
         }
     }
 
@@ -768,8 +812,19 @@ impl HostRunner {
             } else {
                 Expect::Same
             };
+            self.watch = patterns.errors.clone().map(|pattern| ErrorWatch {
+                pattern,
+                sent: line.clone(),
+                echo_done: false,
+                found: None,
+            });
             let sent = self.send(id, events, line, &patterns, expect).await;
             self.end_echo();
+            // The first error the device printed ends the host, whatever
+            // came after it: nothing more is sent (#156).
+            if let Some(found) = self.watch.take().and_then(|watch| watch.found) {
+                return failed(refused_line(line, shown, &found, index + 1, count));
+            }
             match sent {
                 Ok(Shown::Prompt) => {}
                 // A job never types into a password question.
@@ -887,6 +942,10 @@ impl HostRunner {
                     format!(r"(?:{pattern})[ \t]*\z"),
                     "privilege password",
                 )?),
+                None => None,
+            },
+            errors: match &host.work.error_patterns {
+                Some(pattern) => Some(compile(pattern.clone(), "error")?),
                 None => None,
             },
         })
@@ -1235,6 +1294,10 @@ impl HostRunner {
     fn take(&mut self, events: &SessionEvents, bytes: &[u8]) {
         events.acknowledge(bytes.len());
         let lines = self.text.push(bytes);
+        if let Some(watch) = &mut self.watch {
+            let prompt = self.at.as_deref().unwrap_or("");
+            watch.lines(&lines, prompt);
+        }
         self.add_output(lines);
     }
 
@@ -1482,6 +1545,30 @@ fn only_an_error(config: &str) -> Option<String> {
         .iter()
         .all(|line| line.starts_with('%') || line.chars().all(|c| c == '^'));
     (all && !messages.is_empty()).then(|| messages.join(" "))
+}
+
+/// Why a host stopped at the line `found`, which the device printed after
+/// the snippet's line number `number` of `count`, `line` (`shown`: the
+/// same with the answers to secret-looking variables hidden). A word of
+/// `line` that `shown` hides is hidden in `found` too.
+fn refused_line(line: &str, shown: &str, found: &str, number: usize, count: usize) -> String {
+    let mut found = found.to_string();
+    if line != shown {
+        for word in line.split_whitespace() {
+            if !shown.split_whitespace().any(|kept| kept == word) {
+                found = found.replace(word, HIDDEN_SECRET);
+            }
+        }
+    }
+    let rest = match count - number {
+        0 => "it was the last line".to_string(),
+        1 => "the 1 line after it was not sent".to_string(),
+        left => format!("the {left} lines after it were not sent"),
+    };
+    format!(
+        "the device refused {} (line {number} of {count}): it printed {found:?}; {rest}. Stopped at the first line the platform's error patterns match (the job's \"carry on after errors\" option turns this off)",
+        quoted(shown),
+    )
 }
 
 fn failed(reason: String) -> HostState {
