@@ -1,9 +1,9 @@
 // Finds the terminal's bell in the raw output of a session (#106): a BEL
 // byte that is not the end of an operating system command (a window title
-// is set with `ESC ] 0 ; title BEL`). It reads the bytes before xterm.js
-// does, because a tab that is not shown holds its output aside and xterm.js
-// rings only when it parses it, which is when the tab is shown and there is
-// nothing left to mark.
+// is set with `ESC ] 0 ; title BEL`). It reads the bytes as they arrive,
+// whether the tab is shown or not; it was written when a tab not shown held
+// its output aside, so that xterm.js rang only once the tab was shown (a
+// hidden terminal has parsed its output since #102).
 
 type State =
   "ground" | "escape" | "osc" | "oscEscape" | "string" | "stringEscape";

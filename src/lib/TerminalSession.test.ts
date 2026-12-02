@@ -1607,12 +1607,88 @@ describe("the login's questions are answered by their id (#98)", () => {
   });
 });
 
+// #102: a terminal not shown parses its output without drawing it, and
+// acknowledges it once parsed, so the core keeps reading (and logging) the
+// session for as long as it runs; the scrollback bounds what it keeps.
+describe("a tab that is not shown", () => {
+  /** The tab's xterm.js terminal (the smoke test reads it the same way). */
+  const xtermOf = () =>
+    (
+      document.querySelector(".terminal") as unknown as {
+        xterm: {
+          rows: number;
+          options: { scrollback: number };
+          modes: { bracketedPasteMode: boolean };
+          buffer: {
+            active: {
+              type: string;
+              length: number;
+              getLine(i: number): { translateToString(t: boolean): string };
+            };
+          };
+        };
+      }
+    ).xterm;
+  const lastLines = (count: number) => {
+    const buffer = xtermOf().buffer.active;
+    const lines: string[] = [];
+    for (let i = 0; i < buffer.length; i++)
+      lines.push(buffer.getLine(i)!.translateToString(true));
+    while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+    return lines.slice(-count);
+  };
+  const acknowledged = () =>
+    shell
+      .called("session_acknowledge")
+      .reduce((sum, call) => sum + (call.args.bytes as number), 0);
+
+  test("keeps acknowledging its output past any held amount, as it parses it", async () => {
+    const tab = await openTab({ shown: false });
+    await tab.connect();
+    // 3 MiB in 64 KiB batches, as the core delivers them: the old held
+    // output stopped being acknowledged at 1 MiB.
+    let sent = 0;
+    let n = 0;
+    while (sent < 3 << 20) {
+      let batch = "";
+      while (batch.length < 64 * 1024) batch += `line ${++n}\r\n`;
+      tab.events.output(batch);
+      sent += batch.length;
+    }
+    await vi.waitFor(() => expect(acknowledged()).toBe(sent), {
+      timeout: 20_000,
+    });
+    // Parsed while hidden: the end is in the terminal, and only the
+    // scrollback's worth of it.
+    expect(lastLines(2)).toEqual([`line ${n - 1}`, `line ${n}`]);
+    const terminal = xtermOf();
+    expect(terminal.buffer.active.length).toBeLessThanOrEqual(
+      terminal.options.scrollback + terminal.rows,
+    );
+  }, 30_000);
+
+  test("its modes and alternate screen follow the output while hidden", async () => {
+    const tab = await openTab({ shown: false });
+    await tab.connect();
+    // A full-screen program starts while the tab is not shown.
+    await tab.output("\x1b[?1049h\x1b[?2004h\x1b[31mtop\x1b[0m");
+    await vi.waitFor(() =>
+      expect(xtermOf().buffer.active.type).toBe("alternate"),
+    );
+    expect(xtermOf().modes.bracketedPasteMode).toBe(true);
+    // A device's question is answered at once, not when the tab is shown.
+    await tab.output("\x1b[6n");
+    await vi.waitFor(() =>
+      expect(sent()).toEqual([{ id: ID, text: "\x1b[1;4R", origin: "reply" }]),
+    );
+  });
+});
+
 describe("what a tab tells the page (#106)", () => {
   test("output is activity, and a bell in it rings, even in a tab that is not shown", async () => {
     const onactivity = vi.fn();
     const onbell = vi.fn();
-    // Not shown: the terminal holds its output and parses nothing, so
-    // only the raw bytes can tell.
+    // Not shown: the bell is read from the raw bytes, not from a drawing.
     const tab = await openTab({ shown: false, onactivity, onbell });
     await tab.connect();
 

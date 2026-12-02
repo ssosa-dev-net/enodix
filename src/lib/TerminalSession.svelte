@@ -272,9 +272,6 @@
     await session.reattach();
   }
 
-  /** Output held for a hidden terminal, acknowledged at once (see `deliver`). */
-  const HIDDEN_BUFFER_BYTES = 1 << 20;
-
   let container: HTMLDivElement;
   /** For focusing the terminal again after a login prompt. */
   let xterm: Terminal | null = null;
@@ -840,9 +837,9 @@
 
   $effect(() => onstate?.(status));
 
-  /** Brings the terminal up to date and on screen; set up on mount. */
+  /** Puts the terminal on screen and fits it; set up on mount. */
   let reveal: () => void = () => {};
-  /** Keeps the terminal's output aside while it is out of sight. */
+  /** Gives up the terminal's WebGL renderer while it is out of sight. */
   let conceal: () => void = () => {};
   /** Sends text as pasted (set up on mount); see `sendText`. `alone`: the
    * paste was begun for this tab alone (outside the group), whatever the
@@ -1192,35 +1189,26 @@
     /** Input with its origin; set up below, once the session handlers are. */
     let input: TerminalInput | null = null;
 
-    // Output reaches the terminal only while it is on screen; meanwhile it
-    // is held, and written when the terminal is shown again. Held output is
-    // acknowledged at once up to `HIDDEN_BUFFER_BYTES`, so the device keeps
-    // sending; beyond that only once written, so flow control then pauses
-    // the device instead of the buffer growing without end.
+    // Output is written to xterm.js whether the terminal is shown or not
+    // (#102). Out of sight it is parsed without being drawn (xterm.js
+    // pauses its renderer while the terminal is not on screen) and
+    // acknowledged once parsed, as on screen: a session in a background
+    // tab keeps being read, and logged, for as long as it runs; the
+    // scrollback bounds what the terminal keeps; and its modes, alternate
+    // screen and colours are right when it is shown.
     let live = false;
-    /** Set while held output is parsed at the old size (no fitting). */
+    /** Set while output written before the reveal is still being parsed
+     * at the size it was sent for (no fitting until then). */
     let catchingUp = false;
-    let held: { bytes: Uint8Array; consumed: (() => void) | undefined }[] = [];
-    let heldBytes = 0;
     const deliver = (bytes: Uint8Array, consumed: () => void) => {
-      if (live) {
-        terminal.write(bytes, consumed);
-        return;
-      }
-      const early = heldBytes < HIDDEN_BUFFER_BYTES;
-      if (early) consumed();
-      held.push({ bytes, consumed: early ? undefined : consumed });
-      heldBytes += bytes.length;
+      terminal.write(bytes, consumed);
     };
     reveal = () => {
       if (live) return;
       live = true;
       webgl.show();
-      // The held output was sent for the terminal's old size: it is parsed
-      // at that size, and the terminal fits its pane after it.
-      for (const { bytes, consumed } of held) terminal.write(bytes, consumed);
-      held = [];
-      heldBytes = 0;
+      // Output written while hidden was sent for the terminal's size then:
+      // the terminal fits its pane once it is parsed.
       catchingUp = true;
       terminal.write("", () => {
         catchingUp = false;
@@ -1668,8 +1656,6 @@
               : `Its input was not sent within ${MOVE_WAIT_MS / 1000} seconds, so the session did not move.`;
           return null;
         }
-        // Held output goes into xterm first, or the snapshot would miss it.
-        reveal();
         await giving.release();
         await new Promise<void>((resolve) => terminal.write("", resolve));
         // A paste or a question may have begun meanwhile: it stays here.
@@ -1701,7 +1687,7 @@
         // never queues up faster than the terminal can show it.
         onOutput: (bytes, consumed) => {
           onactivity?.();
-          // Read here, not from xterm.js: a tab not shown holds its output.
+          // Read from the bytes as they arrive, shown or not.
           if (preferences.current.bell !== "off" && bells.feed(bytes))
             onbell?.();
           if (status.state === "connecting") bannerShown = true;

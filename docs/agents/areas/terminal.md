@@ -50,9 +50,27 @@ What happens inside a terminal: preferences, rendering, highlighting, snippets, 
   the terminal behind the card.
 
 - Hidden terminals and WebGL (`TerminalSession`, `src/lib/renderer.ts`).
-  While hidden, output is held (acknowledged at once up to 1 MiB, then
-  only once written, so flow control pauses the device), written when
-  shown, and the terminal fits its pane only after that output is parsed.
+  A hidden terminal is written to like a shown one (#102): xterm.js parses
+  its output without drawing it (its render service pauses off screen; the
+  WebGL addon is gone) and `consumed` (the acknowledgement) runs from
+  `terminal.write`'s callback, once parsed. So a session in a background
+  tab keeps being read and logged for as long as it runs, the scrollback
+  bounds the memory, a device's queries are answered at once, and the
+  modes, alternate screen and colours are right when the tab is shown.
+  `reveal` fits the pane only after what was written so far is parsed
+  (`catchingUp`), as that output was sent for the size the terminal had.
+  Until #102 hidden output was held in the page, acknowledged at once up to
+  1 MiB and then not at all, so the device stopped after about 1.25 MiB
+  and with it the log, keepalives and forwards. Why this and not a ring of
+  raw bytes in the core acknowledging for the terminal: a ring cut at an
+  arbitrary point breaks escape sequences and loses the alternate screen
+  and modes, and fixing that means a terminal emulator in the core;
+  xterm.js already is one, and parsing without drawing is cheap. The
+  bell is still read from the raw bytes (`BellScanner`). Tests: vitest
+  `a tab that is not shown` in `TerminalSession.test.ts`; core
+  `session_logging.rs`
+  `a_session_whose_output_is_only_parked_is_read_and_logged_to_the_end`;
+  smoke `tabsAndPanes` (5 MiB, `later-lines` in the scripted shell).
   `webglRenderer(terminal)`: WebGL addon only while shown, at most 8 at
   once (others DOM renderer, queued for a freed context); a hidden
   terminal's context is released with `WEBGL_lose_context` (the addon's
@@ -70,7 +88,8 @@ canvas:not(.xterm-link-layer)` (the link layer is a 2D canvas). Smoke
   through `mouseClick`, and `reachable(evaluate, selector)` fails when
   `elementFromPoint` at a control's centre is something else (also the
   login question and the negotiation failure card). The scripted shell has
-  `later <s> <text>` (output after a delay) for the hidden-tab check.
+  `later <s> <text>` (output after a delay) for the hidden-tab check,
+  and `later-lines <s> <n>` (`lines <n>` after a delay) for the 5 MiB one.
 - Key bindings (#24). Core: `Preferences.shortcuts` (action id → chord,
   only moved ones; ids and defaults in `SHORTCUT_ACTIONS`, in priority
   order) and `snippet_keys` (chord → snippet name); `normalize_chord` is the
@@ -864,8 +883,7 @@ plan asks), environment (strictest: production > staging > lab) }`;
   open, the window's own question about it (`windowQuestion` prop:
   snippet variables, a group paste), or a paste still being sent:
   `pastes`, counted from queueing to the last line in `pasteText` and
-  `pasteLines`) reveals a hidden terminal (its held output into xterm),
-  calls `Session.release()` (the shell's `session_release`, then waits
+  `pasteLines`) calls `Session.release()` (the shell's `session_release`, then waits
   until the channels have received up to the returned offset), lets
   xterm finish parsing, checks `moveRefusal()` again (a paste begun
   meanwhile stays: it reattaches and returns null), and serialises with `@xterm/addon-serialize`

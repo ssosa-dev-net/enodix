@@ -21,7 +21,15 @@ The core's session manager and its transports (`crates/core/src/session/`), SSH 
   as in the app), or reading
   stops after `OutputOptions::window` (256 KiB). A transport only reads from
   the device inside `flow.room_to_read()` and keeps taking commands meanwhile
-  (see `ssh.rs`); telnet/serial do the same.
+  (see `ssh.rs`); telnet/serial do the same. The interface acknowledges
+  once xterm.js has parsed the output, whether its tab is shown or not
+  (#102, `terminal.md` "Hidden terminals"): a terminal that is not drawn
+  keeps its session read, so its log, keepalives, forwards and second
+  channels go on and a serial line without flow control is drained as
+  fast as a terminal parses. Test: `session_logging.rs`
+  `a_session_whose_output_is_only_parked_is_read_and_logged_to_the_end`
+  (a consumer that only parks the output and acknowledges it, 5.5 MiB,
+  all logged while the session runs).
 - `src/session/output_watch.rs` (#23) — `SessionManager::watch_output(id)`
   gives an `OutputWatch`: a copy of a connected session's output from then
   on (fed in `Link::forward_counted`, beside the log), ended when that

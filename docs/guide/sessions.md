@@ -418,6 +418,13 @@ sequences. A password you type is not echoed by the device, so it is not in
 the log; anything a device does print is, including configurations with
 secrets. [Trust](../trust.md) lists where every file is kept.
 
+A session in a tab you are not looking at goes on as if it were shown: its
+output is read and logged as it arrives, for as long as it runs, so a long
+`show tech`, a debug or `terminal monitor` left in another tab is all in the
+log, and its keepalives and port forwards carry on. When you show the tab,
+the terminal has the last of the output, as much as its scrollback holds
+(**Preferences → Scrollback lines**); the rest is in the log.
+
 Logging is on by default. Turn it off for a host, or for a folder of hosts, with the
 **Logging** setting. If a log cannot be written, the session carries on and
 its header shows **Not logging**.
@@ -628,13 +635,8 @@ the app shows when negotiation fails.
   question is open on it, while a paste is still being sent or while a file
   transfer runs on it.
 - Port forwards share the terminal's connection: while the terminal is
-  paused (its window too busy to draw), they pause with it. A duplicate or a
+  paused (its window cannot keep up with the output), they pause with it. A duplicate or a
   second channel of a session opens none. Remote forwards (`ssh -R`) are not
   supported.
-- A session in a background tab (a terminal that is not shown) keeps
-  receiving output up to about 1.25 MiB (1 MiB the app holds for the tab,
-  plus the 256 KiB flow-control window). Then its device is paused until you
-  show the tab again, and the held output is written then. Its port forwards
-  pause with it.
 - Session windows have been checked on Windows; on Linux they are built but
   not yet tried on a desktop.
