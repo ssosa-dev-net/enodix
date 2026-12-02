@@ -344,6 +344,7 @@ impl client::Handler for Client {
             key: HostKey::of(key),
             stored,
             certificate,
+            moved: None,
         };
         let changed = question.changed();
         let decision = self.asker.lock().await.ask(question).await;

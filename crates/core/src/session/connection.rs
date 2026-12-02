@@ -139,6 +139,7 @@ impl FileConnection {
             decisions,
             user,
             ids,
+            moves: std::sync::Arc::from([]),
         };
         let task = tokio::spawn(async move {
             let opened = {

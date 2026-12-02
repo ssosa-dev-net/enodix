@@ -1883,3 +1883,21 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   connecting; Save as host drops the username and the login (use a
   credential profile); no keepalive, anti-idle, encoding or forward
   settings for a quick session.
+
+- A host's address changed (#93; `credentials.md` has the store).
+  `HostOrigin` keeps `reached` (the host's and each jump host's address and
+  port when worked out; not for serial) and `moves` (`address_moves()`:
+  `Profiles::address_changes` before the target was built). `Link.moves`
+  (from the origin) goes to `HostKeyAsker`, which fills
+  `HostKeyQuestion.moved` ("r1 was … and is now …") for the question whose
+  host and port are a move's new place; `HostKeyCheck.svelte` shows it
+  (`[data-host-key-moved]`). `Reconnection::work_out_automatically` (the
+  shell's `session_reconnect { automatic: true }`, which `TerminalSession`'s
+  countdown sends) refuses with `ReconnectRefused::AddressChanged { name,
+  changes }` ("…: it does not reconnect by itself to a new address";
+  advice: press Enter) when any reached place differs now, whatever the
+  login; then `work_out`. `work_out` maps `ProfileError::AddressChanged` to
+  `ReconnectRefused::AddressToConfirm(AddressChanges)`, which the shell
+  passes as `ReconnectFailure.confirm`; the terminal shows `AddressCheck`
+  and on "Send it there" calls `login_address_accept` then reconnects.
+  Tests in `tests/login_address.rs`.

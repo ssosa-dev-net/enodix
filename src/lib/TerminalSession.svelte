@@ -38,6 +38,8 @@
   import LoginBackupCheck from "./LoginBackupCheck.svelte";
   import HostKeyCheck from "./HostKeyCheck.svelte";
   import LogTicketQuestion from "./LogTicketQuestion.svelte";
+  import AddressCheck from "./AddressCheck.svelte";
+  import { acceptLoginAddress, type AddressChanges } from "./credentials";
   import LoginQuestions from "./LoginQuestions.svelte";
   import RoleIcon from "./RoleIcon.svelte";
   import SessionMenu, {
@@ -266,6 +268,7 @@
       prompt ||
       hostKey ||
       agentQuestion ||
+      addressQuestion ||
       pasteQuestion ||
       stepsQuestion ||
       ticketQuestion
@@ -327,6 +330,9 @@
   let prompts = 0;
   /** The host key waiting for a decision, with a new key each. */
   let hostKey = $state<{ question: HostKeyQuestion; key: number } | null>(null);
+  /** A reconnect by hand whose stored password would go to a new address
+   * (#93): asked before anything is sent. */
+  let addressQuestion = $state<AddressChanges | null>(null);
   /** Whether to forward the SSH agent, waiting for an answer, with a new
    * key each. */
   /** The question for the log file name's ticket (#151), asked before the
@@ -708,7 +714,8 @@
         retry = { ...retry, seconds: retry.seconds - 1 };
       } else {
         stopCountdown();
-        reconnect();
+        // The automatic one follows no change of the host's address (#93).
+        reconnect(true);
       }
     }, 1000);
   }
@@ -740,13 +747,16 @@
   let noteReconnect: (note: string) => void = () => {};
 
   /** Opens the closed session again in this terminal: a host's session
-   * with the host's settings and profile as they are now (#130). */
-  function reconnect() {
+   * with the host's settings and profile as they are now (#130).
+   * `automatic`: the automatic reconnect (#24), refused when the host's
+   * address changed while it waited (#93). */
+  function reconnect(automatic = false) {
     if (!session || status.state !== "closed") return;
     const reconnecting = session;
     status = { state: "connecting" };
     prompt = null;
     hostKey = null;
+    addressQuestion = null;
     agentQuestion = null;
     algorithms = [];
     bannerShown = false;
@@ -757,7 +767,7 @@
     backupNotKept = null;
     markReconnect();
     const requested = currentSize();
-    reconnecting.reconnect(requested).then(
+    reconnecting.reconnect(requested, automatic).then(
       (note) => {
         if (note) noteReconnect(note);
         // The terminal may have changed size while the shell was
@@ -769,8 +779,9 @@
         }
       },
       (error) => {
-        // Not tried: the host is gone, or no longer reached this way.
-        const { reason, advice } = reconnectFailure(error);
+        // Not tried: the host is gone, or no longer reached this way, or
+        // its stored password waits for the user's yes (#93).
+        const { reason, advice, confirm } = reconnectFailure(error);
         status = {
           state: "closed",
           reason,
@@ -778,6 +789,7 @@
           negotiation: null,
           advice,
         };
+        addressQuestion = confirm;
       },
     );
   }
@@ -892,6 +904,7 @@
       !prompt &&
       !hostKey &&
       !agentQuestion &&
+      !addressQuestion &&
       !closedCard &&
       !searching &&
       !pasteQuestion &&
@@ -2581,6 +2594,32 @@
           ondecide={decideAgentForwarding}
         />
       {/key}
+    {/if}
+    {#if addressQuestion}
+      {@const asked = addressQuestion}
+      <AddressCheck
+        changes={asked.changes}
+        ongo={() =>
+          void acceptLoginAddress(asked.host).then(
+            () => {
+              addressQuestion = null;
+              reconnect();
+            },
+            (error) => {
+              addressQuestion = null;
+              status = {
+                state: "closed",
+                reason: `The new address could not be kept: ${error}`,
+                offersPasswordLogin: false,
+                negotiation: null,
+              };
+            },
+          )}
+        onstop={() => {
+          addressQuestion = null;
+          xterm?.focus();
+        }}
+      />
     {/if}
     {#if hostKey}
       {#key hostKey.key}

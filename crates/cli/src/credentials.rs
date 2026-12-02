@@ -21,8 +21,8 @@ use std::sync::OnceLock;
 use enodix_core::app_state::resolved_path;
 use enodix_core::credentials::{
     vault_file, vault_missing, vault_record_file, AgentApproval, AgentEndpoint, AgentStore,
-    CredentialStore, HostCredentials, KeychainStore, NamedSecret, Profiles, RemovedEntries,
-    Secrets, StoreError, Vault, VaultError, VaultStatus,
+    CredentialStore, HostCredentials, KeychainStore, LoginPlaces, NamedSecret, Profiles,
+    RemovedEntries, Secrets, StoreError, Vault, VaultError, VaultStatus,
 };
 use enodix_core::data_folders::{name_in_use, NameFolders, NameInUse, FORMER_IDENTIFIERS};
 use enodix_core::job::script::ScriptTargets;
@@ -115,7 +115,10 @@ pub fn host(args: &[String]) -> Result<(), Failure> {
         )));
     }
     let store = open_store()?;
+    // A password the host's address changed under is not handed out (#93).
+    let places = LoginPlaces::in_data_folder(&data_folder()?);
     let profile = Profiles::new(store.store(), &workspace)
+        .with_places(places)
         .host_profile(&id)
         .map_err(|error| Failure::Error(error.to_string()))?;
     print_secret(

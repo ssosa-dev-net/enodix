@@ -54,6 +54,20 @@ also hold an enable secret. A **named secret** is a name and a text value
 the workspace's id (in its `_workspace.yaml`) keeps them apart from every
 other workspace's.
 
+The id is no secret: it is written in the workspace's files, so a copy of
+the workspace, or another workspace that writes the same id, would reach
+the same profiles. The first folder an id is opened from on this computer
+may use its profiles; the same id opened from another folder shows a card
+asking whether it may, and until you say yes its hosts ask for the login as
+if no profile were stored (the profiles are neither used nor changed from
+there, and the credential agent answers nothing for it). Likewise a
+host's address is written in its file, so the app keeps, per workspace
+and host, the address and port its profile last logged in at: a stored
+password (or the enable secret a job types) is not sent to another address
+until you confirm it ("r1 was 10.0.0.1 and is now 203.0.113.9"), see "A
+workspace from someone else" below. Both are kept in
+`<data folder>\login-places.json`, never in the workspace.
+
 The workspace's YAML files hold only a profile's name
 (`credential_profile: core-login`). A private key stays in its own file
 where you keep it; the profile holds its path and its passphrase, never a
@@ -262,6 +276,7 @@ readable by anyone who can read your files:
 | The workspace (hosts, folders, snippets, web links, jobs) | the folder you chose                  | No                                      |
 | Trusted host keys                         | `<data folder>\known_hosts`                           | No (public keys)                        |
 | The lock that saves of trusted keys take  | `<data folder>\known_hosts.lock`                      | No (it holds nothing)                   |
+| Where each host's login last went, approved folders | `<data folder>\login-places.json`          | No (addresses and folders)              |
 | Preferences, the list of workspaces       | `<data folder>\preferences.yaml`, `state.yaml`        | No                                      |
 | The Python environment and its choice     | `<local folder>\python`, `<data folder>\python.yaml`  | No                                      |
 | Files you download from devices           | where you save them                                   | No                                      |
@@ -802,7 +817,23 @@ check imports nothing before it has taken that folder off Python's path.
   lines were run under `sh`, `dash`, `bash`, Windows PowerShell,
   PowerShell 7 and `cmd.exe` without running a second command; zsh, fish
   and csh were checked against their documented quoting rules only. Its
-  hosts' addresses decide where your logins go. Its serial ports are only
+  hosts' addresses decide where your logins go: a changed address (a pull,
+  live reload) points a stored login at another machine. The app keeps, on
+  this computer, where each host's profile last logged in. A stored
+  password, a jump host's included, is not sent to a new address or port
+  until you confirm it: a connect asks in the pane, the automatic
+  reconnect stops (and says why) when the address changed while it waited,
+  and a job skips the host with the reason. A login with a private key or
+  the SSH agent goes on, as it gives the device nothing it can use again;
+  the host-key card then says where the host was (it shows only when that
+  address's key is not trusted yet). A host that is new to this computer,
+  or whose stored profile it uses for the first time, has nothing to
+  compare with: its first login is kept without a word. A typed password
+  goes where you typed it. `enodix-cli` hands a script no password whose
+  host moved, and its tunnels refuse such a jump host. A workspace that
+  writes the id of another workspace you use reaches that workspace's
+  profiles only once you approve its folder (see "Where logins are kept").
+  Its serial ports are only
   ever port names (`COM3`, `\\.\COM3`, or a terminal device under
   `/dev/tty*`, `/dev/cu*`, `/dev/pts/` or `/dev/serial/`, at most 256
   bytes): a network path or any other file is refused, as Windows would

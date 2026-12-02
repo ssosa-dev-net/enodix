@@ -37,6 +37,7 @@ use crate::workspace::{Folder, HostId, JumpChainError, Protocol, ResolvedHost, W
 mod access;
 mod agent;
 mod keychain;
+mod places;
 mod secrets;
 mod vault;
 
@@ -50,6 +51,10 @@ pub use agent::{
     AgentEndpoint, AgentError, AgentServer, AgentStore, HostCredentials, NamedSecret, AGENT_SOCKET,
 };
 pub use keychain::{CopiedEntries, KeychainStore, RemovedEntries};
+pub use places::{
+    AddressChange, AddressChanges, FolderAccess, LoginPlace, LoginPlaces,
+    FILE_NAME as LOGIN_PLACES_FILE,
+};
 pub use secrets::{SecretError, SecretValue, Secrets, MAX_SECRET_NAME};
 pub use vault::{
     vault_file, vault_missing, vault_record_file, ActiveStore, KdfParams, OlderVaultFile, Vault,
@@ -541,6 +546,11 @@ pub enum HostLogin {
     /// Over its serial console: like telnet, the device asks for any login
     /// in the terminal. Connect with [`Profiles::serial_target`].
     Serial,
+    /// Over SSH, and the host (or a jump host on the way) is at another
+    /// address than its stored password last went to on this computer
+    /// (#93): nothing is sent until the user confirms the new address
+    /// ([`Profiles::accept_address`]); then ask again.
+    Moved(AddressChanges),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -561,6 +571,15 @@ pub enum ProfileError {
     /// The host's settings name no serial port to open.
     #[error("{0} has no serial port set; choose one in its serial line settings")]
     NoSerialPort(HostId),
+    /// A stored password would go to another address than it last went to
+    /// on this computer (#93): see [`HostLogin::Moved`].
+    #[error("{0}")]
+    AddressChanged(AddressChanges),
+    /// The workspace's identifier was approved at another folder on this
+    /// computer, and not at this one (#93): its stored profiles are neither
+    /// used nor changed from here.
+    #[error("this folder is not approved to use the credential profiles stored on this computer for the workspace {0}: approve it first")]
+    FolderNotApproved(String),
 }
 
 /// The credential profiles of one workspace.
@@ -568,6 +587,23 @@ pub struct Profiles<'a> {
     store: &'a dyn CredentialStore,
     workspace: &'a Workspace,
     scope: String,
+    /// Where logins went before, and which folders may use the profiles
+    /// (#93); `None`: neither is checked (tests, tools that keep nothing).
+    places: Option<LoginPlaces>,
+    /// The workspace's folder may use the profiles stored under its
+    /// identifier ([`LoginPlaces::folder_access`]).
+    approved: bool,
+}
+
+/// One login on the way to a host that uses a stored profile: the host, or
+/// a jump host.
+struct Leg {
+    host: HostId,
+    name: String,
+    profile: String,
+    now: LoginPlace,
+    sends_secret: bool,
+    jump_host: bool,
 }
 
 impl<'a> Profiles<'a> {
@@ -576,6 +612,34 @@ impl<'a> Profiles<'a> {
             store,
             workspace,
             scope: workspace.credential_scope(),
+            places: None,
+            approved: true,
+        }
+    }
+
+    /// These profiles, checked against where logins went before on this
+    /// computer and which folders may use them (#93): a stored password
+    /// going to another address waits for [`Self::accept_address`]
+    /// ([`HostLogin::Moved`], [`ProfileError::AddressChanged`]), and a
+    /// workspace whose folder is not approved for its identifier logs in
+    /// as if no profile were stored ([`HostLogin::NotSetUp`]).
+    pub fn with_places(mut self, places: LoginPlaces) -> Self {
+        self.approved = places.folder_access(self.workspace).approved();
+        self.places = Some(places);
+        self
+    }
+
+    /// Whether the workspace's folder may use its stored profiles (always,
+    /// without [`Self::with_places`]).
+    pub fn folder_approved(&self) -> bool {
+        self.approved
+    }
+
+    fn refuse_unapproved(&self) -> Result<(), ProfileError> {
+        if self.approved {
+            Ok(())
+        } else {
+            Err(ProfileError::FolderNotApproved(self.scope.clone()))
         }
     }
 
@@ -594,7 +658,15 @@ impl<'a> Profiles<'a> {
     /// The profile called `name` (ignoring case, and Unicode form: a host
     /// file written on a Mac names `Café` with a combining accent, #132),
     /// secrets included.
+    /// None while the workspace's folder is not approved for them (#93).
     pub fn profile(&self, name: &str) -> Result<Option<CredentialProfile>, ProfileError> {
+        if !self.approved {
+            return Ok(None);
+        }
+        self.stored_profile(name)
+    }
+
+    fn stored_profile(&self, name: &str) -> Result<Option<CredentialProfile>, ProfileError> {
         let name = name.trim();
         if let Some(profile) = self.store.get(&self.scope, name)? {
             return Ok(Some(profile));
@@ -632,6 +704,7 @@ impl<'a> Profiles<'a> {
         previous: Option<&str>,
         draft: &ProfileDraft,
     ) -> Result<ProfileSummary, ProfileError> {
+        self.refuse_unapproved()?;
         // Stored in one Unicode form, the one hosts are looked up in.
         let name = names::composed(draft.name.trim());
         let name = name.as_str();
@@ -731,6 +804,7 @@ impl<'a> Profiles<'a> {
 
     /// Deletes the profile called `name` (ignoring case).
     pub fn delete(&self, name: &str) -> Result<(), ProfileError> {
+        self.refuse_unapproved()?;
         if self.store.delete(&self.scope, name.trim())? {
             Ok(())
         } else {
@@ -761,6 +835,16 @@ impl<'a> Profiles<'a> {
         host: &ResolvedHost,
         protocol: Protocol,
     ) -> Result<HostLogin, ProfileError> {
+        if protocol != Protocol::Serial {
+            // The host's own profile only over SSH; jump hosts either way.
+            let waiting = self.waiting(host, protocol == Protocol::Ssh)?;
+            if !waiting.is_empty() {
+                return Ok(HostLogin::Moved(AddressChanges {
+                    host: host.host.id.clone(),
+                    changes: waiting,
+                }));
+            }
+        }
         match protocol {
             Protocol::Telnet => return Ok(HostLogin::Telnet),
             Protocol::Serial => return Ok(HostLogin::Serial),
@@ -788,9 +872,17 @@ impl<'a> Profiles<'a> {
 
     /// The profile the host `id` logs in with over SSH, secrets included
     /// (what the headless binary hands to scripts); an error says why there
-    /// is none (an unknown host, no profile, or one not set up here).
+    /// is none (an unknown host, no profile, or one not set up here, or its
+    /// address changed since its stored password last went there: #93).
     pub fn host_profile(&self, id: &HostId) -> Result<CredentialProfile, ProfileError> {
         let host = self.resolve(id)?;
+        let waiting = self.waiting(&host, true)?;
+        if !waiting.is_empty() {
+            return Err(ProfileError::AddressChanged(AddressChanges {
+                host: id.clone(),
+                changes: waiting,
+            }));
+        }
         let Some(name) = host.settings.credential_profile.as_ref() else {
             return Err(ProfileError::Invalid(format!(
                 "{id} has no credential profile"
@@ -803,11 +895,15 @@ impl<'a> Profiles<'a> {
     /// The target the host `id` logs in with through its profile, jump
     /// hosts included, for connecting without a prompt; an error says why
     /// it cannot (no profile, or one that is not set up here, or a jump
-    /// host that cannot be used).
+    /// host that cannot be used, or a stored password that would go to a
+    /// new address: [`ProfileError::AddressChanged`], #93).
     pub fn profile_target(&self, id: &HostId) -> Result<SshTarget, ProfileError> {
-        let mut target = match self.login_with(id, Protocol::Ssh)? {
+        let host = self.resolve(id)?;
+        self.settle(&host, true)?;
+        let mut target = match self.login_over(&host, Protocol::Ssh)? {
             HostLogin::Profile { target, .. } => target,
             HostLogin::NotSetUp { profile } => return Err(ProfileError::NotSetUp(profile)),
+            HostLogin::Moved(changes) => return Err(ProfileError::AddressChanged(changes)),
             HostLogin::Prompt | HostLogin::Telnet | HostLogin::Serial => {
                 return Err(ProfileError::Invalid(format!(
                     "{id} has no credential profile"
@@ -880,11 +976,13 @@ impl<'a> Profiles<'a> {
     /// are connected, each logging in with its own profile. A jump host
     /// without a usable profile (none, or one not set up here) asks for
     /// its username and password while connecting ([`SshAuth::Prompt`],
-    /// empty username).
+    /// empty username). A jump host whose stored password would go to a
+    /// new address is [`ProfileError::AddressChanged`] (#93).
     pub fn jump_hosts(&self, id: &HostId) -> Result<Vec<JumpHost>, ProfileError> {
         let host = self.resolve(id)?;
-        self.workspace
-            .jump_chain(&host)?
+        let chain = self.workspace.jump_chain(&host)?;
+        self.settle(&host, false)?;
+        chain
             .into_iter()
             .map(|jump| self.jump_host_of(&jump))
             .collect()
@@ -903,6 +1001,7 @@ impl<'a> Profiles<'a> {
             .into());
         }
         let mut chain = self.jump_hosts(id)?;
+        self.settle(&host, true)?;
         chain.push(self.jump_host_of(&host)?);
         Ok(chain)
     }
@@ -938,6 +1037,147 @@ impl<'a> Profiles<'a> {
         self.workspace
             .resolve_host(id)
             .ok_or_else(|| ProfileError::NotFound(id.to_string()))
+    }
+
+    /// The address changes of the host `id` (with its own profile) and of
+    /// the jump hosts on the way, each against where its stored profile
+    /// last logged in on this computer (#93): those with
+    /// [`AddressChange::sends_secret`] wait for [`Self::accept_address`],
+    /// the others are only said (on the host-key card). Empty without
+    /// [`Self::with_places`], and for hosts never logged in to here.
+    pub fn address_changes(&self, id: &HostId) -> Result<Vec<AddressChange>, ProfileError> {
+        let host = self.resolve(id)?;
+        Ok(self.changes_of(&self.legs(&host, true)?))
+    }
+
+    /// The user confirmed the addresses of now: logins to the host `id`
+    /// and its jump hosts with their stored profiles go there from now on,
+    /// without asking again (#93).
+    pub fn accept_address(&self, id: &HostId) -> Result<(), ProfileError> {
+        let host = self.resolve(id)?;
+        let Some(places) = &self.places else {
+            return Ok(());
+        };
+        for leg in self.legs(&host, true)? {
+            places
+                .remember(&self.scope, &leg.host, &leg.now)
+                .map_err(|error| {
+                    StoreError(format!(
+                        "the new address of {} could not be kept: {error}",
+                        leg.name
+                    ))
+                })?;
+        }
+        Ok(())
+    }
+
+    /// The logins with a stored profile on the way to `host`: `host`'s own
+    /// (if `target`), then its jump hosts'. A jump chain that cannot be
+    /// worked out adds none (connecting says why).
+    fn legs(&self, host: &ResolvedHost, target: bool) -> Result<Vec<Leg>, ProfileError> {
+        let mut legs = Vec::new();
+        if self.places.is_none() {
+            return Ok(legs);
+        }
+        if target {
+            legs.extend(self.leg(host, false)?);
+        }
+        if let Ok(chain) = self.workspace.jump_chain(host) {
+            for jump in &chain {
+                legs.extend(self.leg(jump, true)?);
+            }
+        }
+        Ok(legs)
+    }
+
+    fn leg(&self, host: &ResolvedHost, jump_host: bool) -> Result<Option<Leg>, ProfileError> {
+        let Some(named) = host.settings.credential_profile.as_ref() else {
+            return Ok(None);
+        };
+        let Some(mut profile) = self.profile(&named.value)? else {
+            return Ok(None);
+        };
+        // A jump host is never sent the enable secret.
+        let enable = !jump_host
+            && profile
+                .enable_secret
+                .as_deref()
+                .is_some_and(|secret| !secret.is_empty());
+        let leg = Leg {
+            host: host.host.id.clone(),
+            name: host.host.name.clone(),
+            profile: profile.name.clone(),
+            now: LoginPlace::new(host.host.address.trim(), host.port_or(DEFAULT_SSH_PORT)),
+            sends_secret: enable || matches!(profile.auth, ProfileAuth::Password { .. }),
+            jump_host,
+        };
+        profile.wipe();
+        Ok(Some(leg))
+    }
+
+    fn changes_of(&self, legs: &[Leg]) -> Vec<AddressChange> {
+        let Some(places) = &self.places else {
+            return Vec::new();
+        };
+        legs.iter()
+            .filter_map(|leg| {
+                let was = places.last(&self.scope, &leg.host)?;
+                (!was.same(&leg.now)).then(|| AddressChange {
+                    host: leg.host.clone(),
+                    name: leg.name.clone(),
+                    profile: leg.profile.clone(),
+                    was,
+                    now: leg.now.clone(),
+                    sends_secret: leg.sends_secret,
+                    jump_host: leg.jump_host,
+                })
+            })
+            .collect()
+    }
+
+    /// The changes on the way to `host` that wait for the user.
+    fn waiting(
+        &self,
+        host: &ResolvedHost,
+        target: bool,
+    ) -> Result<Vec<AddressChange>, ProfileError> {
+        let mut changes = self.changes_of(&self.legs(host, target)?);
+        changes.retain(|change| change.sends_secret);
+        Ok(changes)
+    }
+
+    /// Before a login to `host` (with its own profile if `target`) is
+    /// handed out: refused while a stored password would go to a new
+    /// address; else where each login goes now is kept (the first one
+    /// here, or the new address of a key or agent login, said and not
+    /// waited on).
+    fn settle(&self, host: &ResolvedHost, target: bool) -> Result<(), ProfileError> {
+        let Some(places) = &self.places else {
+            return Ok(());
+        };
+        let legs = self.legs(host, target)?;
+        let waiting: Vec<AddressChange> = self
+            .changes_of(&legs)
+            .into_iter()
+            .filter(|change| change.sends_secret)
+            .collect();
+        if !waiting.is_empty() {
+            return Err(ProfileError::AddressChanged(AddressChanges {
+                host: host.host.id.clone(),
+                changes: waiting,
+            }));
+        }
+        for leg in &legs {
+            let known = places
+                .last(&self.scope, &leg.host)
+                .is_some_and(|was| was.same(&leg.now));
+            if !known {
+                // A place not kept only makes the next login a first one
+                // again: nothing better to do here.
+                let _ = places.remember(&self.scope, &leg.host, &leg.now);
+            }
+        }
+        Ok(())
     }
 }
 

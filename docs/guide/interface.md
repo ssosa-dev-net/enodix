@@ -245,12 +245,18 @@ it, and the terminals in tabs and split panes.
   when the vault file just unlocked is older than the one this computer
   last saw (**Use this file as it is**, **Not now**). It blocks nothing;
   Preferences, Security says the same about a missing file.
+- **Folder approval card** (bottom right, among the bottom notices): when
+  the open workspace's id was approved for its stored profiles at another
+  folder on this computer (a copy, or another workspace writing the same
+  id). **Use them here** approves this folder; **Not now** leaves its hosts
+  asking for the login. It blocks nothing.
 - **Palette** (Ctrl+K): hosts, snippets (`>`), and every action that has
   no button of its own any more: each side view, fold the side view, new
   host or folder, a new local shell, both imports, switch workspace, Preferences, platform
   definitions, highlight rules, Python setup.
 - **Questions**: those about one terminal (host key, login questions, the
   ticket for the log file's name,
+  a host whose address changed since its stored password last went there,
   paste confirmation, a snippet's variables, a snippet's steps, closing a
   live tab, joining multi-send) cover only that terminal's pane; the other panes stay usable.
   So do a Files tab's (its login, host key, names, production, upload

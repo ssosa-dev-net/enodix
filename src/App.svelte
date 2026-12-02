@@ -35,6 +35,8 @@
   import { addressBesides, hostConnection } from "./lib/hostConnect";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import CredentialsPrompt from "./lib/CredentialsPrompt.svelte";
+  import AddressCheck from "./lib/AddressCheck.svelte";
+  import FolderApprovalNotice from "./lib/FolderApprovalNotice.svelte";
   import CredentialsView from "./lib/CredentialsView.svelte";
   import Dialog from "./lib/Dialog.svelte";
   import DetailsSheet from "./lib/DetailsSheet.svelte";
@@ -144,7 +146,11 @@
     workspaceChanged,
     type Item,
   } from "./lib/inventory.svelte";
-  import { hostLogin } from "./lib/credentials";
+  import {
+    acceptLoginAddress,
+    hostLogin,
+    type AddressChange,
+  } from "./lib/credentials";
   import { trackHighlightRules } from "./lib/highlight.svelte";
   import { profiles, refreshProfiles } from "./lib/profiles.svelte";
   import { joinConfirmations, NO_SAFETY } from "./lib/paste";
@@ -233,6 +239,14 @@
         missingProfile: string | null;
         /** Why the host's profile could not log in, and its username. */
         fallback?: { reason: string; username: string };
+      }
+    | {
+        /** Its stored password would go to a new address (#93): asked
+         * in the pane before anything is sent. */
+        kind: "moved";
+        host: Host;
+        protocol: Protocol | null;
+        changes: AddressChange[];
       };
 
   /** A tab's session with its terminal, shown or kept running out of sight. */
@@ -2152,6 +2166,17 @@
       inventory.editError = `Cannot read the credential profiles: ${error}`;
       login = { kind: "prompt" } as const;
     }
+    if (login.kind === "moved") {
+      // Several at once: not opened, and not asked about here.
+      if (quiet) return false;
+      void showConnectView({
+        kind: "moved",
+        host,
+        protocol,
+        changes: login.changes,
+      });
+      return true;
+    }
     const connection = hostConnection(host, login);
     if (connection) {
       const { target, title, username } = connection;
@@ -2883,7 +2908,24 @@
             style:width="{connectRect.width}px"
             style:height="{connectRect.height}px"
           >
-            {#if view.kind === "prompt"}
+            {#if view.kind === "moved"}
+              {@const host = view.host}
+              {@const protocol = view.protocol}
+              {#key host.id}
+                <AddressCheck
+                  changes={view.changes}
+                  ongo={() =>
+                    void acceptLoginAddress(host.id).then(
+                      () => prompt(host, protocol),
+                      (error) => {
+                        inventory.editError = `The new address of ${host.name} could not be kept: ${error}`;
+                        view = { kind: "quick" };
+                      },
+                    )}
+                  onstop={() => (view = { kind: "quick" })}
+                />
+              {/key}
+            {:else if view.kind === "prompt"}
               {@const host = view.host}
               {@const protocol = view.protocol}
               {#key host.id}
@@ -3069,6 +3111,11 @@
   {/if}
   <UpdateNotice live={liveSessions} />
   <AgentRequestNotice />
+  <FolderApprovalNotice
+    root={inventory.workspace?.root ?? null}
+    revision={inventory.workspace?.revision ?? null}
+    onapproved={() => void refreshProfiles()}
+  />
   <VaultNotice
     unlocks={vaultUnlocks}
     onlocked={() => {

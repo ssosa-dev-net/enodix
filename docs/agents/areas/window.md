@@ -1589,3 +1589,10 @@ interface.md` says the empty pane offers SSH (password, key, agent), Telnet,
 serial and a local shell. Not verified: the look of the form at narrow
 widths (the layout is the old grid; no screenshot taken, the smoke was not
 run).
+
+- Address and folder questions (#93; `credentials.md`). `AddressCheck.svelte`
+  is pane-scoped: in App's connect slot (`View` kind `moved`) and over a
+  terminal (`TerminalSession`'s `addressQuestion`, which `moveRefusal` and
+  the focus rule count as an open question). `FolderApprovalNotice.svelte`
+  sits in the bottom notices after `AgentRequestNotice`. The host-key card
+  has `[data-host-key-moved]`.

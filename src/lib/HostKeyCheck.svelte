@@ -76,6 +76,12 @@
         </dd>
       </dl>
     {/if}
+    {#if question.moved}
+      <p class="moved" data-host-key-moved>
+        {question.moved}: its stored login last went to the address before.
+        Connect only if you know why the address changed.
+      </p>
+    {/if}
     {#if question.certificate}
       <p class="certificate" data-host-certificate>
         The device also presented a host certificate, which was not accepted:
@@ -152,6 +158,13 @@
 
   .certificate {
     color: var(--muted);
+  }
+
+  .moved {
+    padding: var(--space-2);
+    border-left: 3px solid var(--warning);
+    font-weight: var(--weight-semibold);
+    overflow-wrap: anywhere;
   }
 
   dl {

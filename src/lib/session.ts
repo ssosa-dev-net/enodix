@@ -3,6 +3,7 @@
 // shell, which forwards to the core.
 
 import { Channel, invoke } from "@tauri-apps/api/core";
+import type { AddressChanges } from "./credentials";
 import type { GitOutcome } from "./jobs";
 import type { TabId } from "./layout";
 import type { InputOrigin } from "./terminalInput";
@@ -238,6 +239,9 @@ export interface HostKeyQuestion {
   /** Why the host certificate the server presented was not accepted, if
    * it presented one: the question is then about the key inside it. */
   certificate: string | null;
+  /** The host was at another address when its stored profile last logged
+   * in on this computer (#93): "r1 was 10.0.0.1 and is now 203.0.113.9". */
+  moved?: string | null;
 }
 
 export type HostKeyDecision = "trustAndRemember" | "trustOnce" | "cancel";
@@ -322,7 +326,9 @@ export interface Session {
    * with a `ReconnectFailure` when the host is gone or can no longer be
    * reached that way, or the session is still open.
    */
-  reconnect(size: TerminalSize): Promise<string | null>;
+  /** `automatic`: the automatic reconnect, which follows no change of
+   * the host's address (#93). */
+  reconnect(size: TerminalSize, automatic?: boolean): Promise<string | null>;
   /** Forgets the session (closing it if open), when its terminal goes. */
   discard(): void;
   /**
@@ -386,18 +392,25 @@ export interface SessionRecord {
 export interface ReconnectFailure {
   reason: string;
   advice: string | null;
+  /** A stored password would go to a new address (#93): asked first. */
+  confirm?: AddressChanges | null;
 }
 
 /** A reconnect's failure as the closed state shows it. */
 export function reconnectFailure(error: unknown): {
   reason: string;
   advice: string | null;
+  confirm: AddressChanges | null;
 } {
   if (typeof error === "object" && error !== null && "reason" in error) {
     const failure = error as ReconnectFailure;
-    return { reason: String(failure.reason), advice: failure.advice ?? null };
+    return {
+      reason: String(failure.reason),
+      advice: failure.advice ?? null,
+      confirm: failure.confirm ?? null,
+    };
   }
-  return { reason: String(error), advice: null };
+  return { reason: String(error), advice: null, confirm: null };
 }
 
 /** What the interface does with a session's events. */
@@ -818,7 +831,7 @@ export async function openSession(
       send(id, "session_decide_login_backup", { decision }),
     resize: (size) => send(id, "session_resize", { size }),
     close: () => stopSession(id, "session_close"),
-    async reconnect(size) {
+    async reconnect(size, automatic = false) {
       // What waits for the old connection is dropped; what is on its way
       // has been answered before the new one starts (#220).
       connections.set(id, (connections.get(id) ?? 0) + 1);
@@ -833,6 +846,7 @@ export async function openSession(
       }>("session_reconnect", {
         id,
         size,
+        automatic,
         ...eventsOf(current),
       });
       current.ready(id, reconnected.consumer);

@@ -710,3 +710,78 @@ profile|secret]` (`[data-profile-action=delete]` /
   environment before `clear-keychain --yes` (`hooks.nsh`; the sandbox
   installer check sets it to the other program's prefix and requires that
   program's entry to stay).
+
+- Where a stored login goes (#93, `src/credentials/places.rs`).
+  `LoginPlaces` (`in_data_folder(dir)` = `<data folder>/login-places.json`,
+  `LOGIN_PLACES_FILE`; `in_memory()`; read on every call, an unreadable
+  file counts as empty and is never written over, as `approvals.json`):
+  `hosts` = per credential scope + host id the `LoginPlace { address, port }`
+  its profile last logged in at (`last`, `remember`; `same` ignores the
+  address's case), `folders` = per workspace id the approved folders
+  (`resolved_path`). `folder_access(&ws)` → `FolderAccess::Approved |
+  Unapproved { id, approved }` (no id, or no folder kept yet for the id, or
+  this folder kept = approved; reads only), `note_folder(&ws)` (the shell,
+  at every open and reload: keeps the folder when the id has none yet, so
+  the first folder seen is approved by itself), `approve_folder(&ws)`.
+  `Profiles::with_places(places)` (without it nothing is checked: tests,
+  `Profiles::new`): an unapproved folder → `profile()` is `None` (so
+  `login` is `NotSetUp`, jump hosts ask, `host_profile`/`profile_target`
+  `NotSetUp`), `save`/`delete` → `ProfileError::FolderNotApproved`
+  (`list`/`missing` unchanged); `folder_approved()`. Legs: the host's own
+  profile login (over SSH) and each jump host's with a usable profile;
+  `sends_secret` = password auth, or (the host only) a non-empty enable
+  secret. `address_changes(id)` → every `AddressChange { host, name,
+  profile, was, now, sends_secret, jump_host }` (Display "r1 was 10.0.0.1
+  and is now 203.0.113.9", ports said when they differ or are not 22, "the
+  jump host bastion was …"). `login_with` (not serial) →
+  `HostLogin::Moved(AddressChanges { host, changes })` when a leg that
+  sends a secret moved (the host's own leg only over SSH; telnet checks
+  the jump hosts). `profile_target`, `jump_hosts` (so `prompted_target`,
+  `telnet_target`, `jump_hosts_through`) `settle`: refused with
+  `ProfileError::AddressChanged` while one waits, else every leg's place is
+  kept (first login, or a key/agent login's new address: said, not waited
+  on). `host_profile` refuses a waiting one and keeps nothing.
+  `accept_address(id)` keeps every leg's place of now (the user's yes). A
+  failed write of a place is ignored (the next login is a first one).
+  Decision on keys and the agent: not waited on, as neither gives the
+  device anything reusable (the agent's forwarding has its own approval,
+  per address); `HostKeyQuestion.moved` says it (`sessions.md`). Shell:
+  `Shell.places`, `shell.profiles(ws)` (every `Profiles` of the shell;
+  locks nothing), `login_address_accept { id }`, `workspace_folder_access`,
+  `workspace_folder_approve` (emits `profiles-changed`); `answer_for` opens
+  the agent's scope only for an approved folder; `host_login` →
+  `LoginView::Moved`. Cli: `credentials <ws> <host>` and `tunnel` use
+  `with_places` on the data folder. Interface: `credentials.ts`
+  (`HostLogin` kind `moved`, `addressChangeText`, `acceptLoginAddress`,
+  `folderAccess`, `approveFolder`), `AddressCheck.svelte`
+  (`[data-address-check]`, items `[data-address-change=<host id>]`, buttons
+  `[data-address-check=stop|go]`, Stop focused, Escape stops), shown by
+  App's connect view (`view.kind === "moved"`, pane-scoped; `quiet`
+  connects skip the host) and by `TerminalSession` for a refused reconnect
+  (`ReconnectFailure.confirm`); `FolderApprovalNotice.svelte` in the
+  bottom notices (`[data-folder-approval]`, `[data-folder-approval-folders]`,
+  `[data-folder-approval-action=approve|dismiss]`; asked again on each
+  workspace revision unless dismissed for that root and id). FilesTab: a
+  `moved` login asks for a typed login, saying why. Tests:
+  `tests/login_address.rs` (password waits, nothing reaches the new
+  address, yes connects and is kept; typed login not held back; enable
+  secret waits with a key; key login goes on and the host-key card says
+  it; a jump host's password, telnet through it; a job skips the host;
+  automatic reconnect refused, by hand asks, after the yes reconnects; a
+  moved jump host stops the automatic one whatever the login; a second
+  folder with the same id; the file kept and an unreadable one left;
+  nothing without places), `src/lib/AddressCheck.test.ts`,
+  `src/lib/FolderApprovalNotice.test.ts`, `TerminalSession.test.ts` ("a
+  host whose address changed"). Smoke: `credentialProfiles` (smoke-r1
+  moved to `localhost`: Enter's reconnect asks, Stop; double-click asks in
+  the connect view, Send it there, host key trusted once; moved back the
+  same way), `workspaces` (a copy of the smoke workspace's
+  `_workspace.yaml` in `customers/copy-of-smoke`: the card, approve).
+  Known limits: a new host naming an existing profile, or a host whose
+  profile never logged in here, has nothing to compare with (its first
+  login is kept silently); the places are per host id, so a host moved or
+  renamed in the app (new id) is a first login again; two app copies
+  writing `login-places.json` at the same moment can lose one entry (no
+  file lock, as `approvals.json`); the Credentials view lists an
+  unapproved folder's profiles (names only) though they are not used.
+  Not verified: the smoke steps (written, not run in this lane).

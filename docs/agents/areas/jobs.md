@@ -1179,3 +1179,12 @@ NewLiveJob { id, workspace (root), run, label, target, plan })`,
   job pre-flight section (open lines, filled variable, copy all). Not
   verified: the smoke test (not run in this lane).
 
+
+- A host whose stored password would go to a new address (#93) is skipped
+  at planning: `HostLogin::Moved` / `ProfileError::AddressChanged` →
+  `SkipReason::AddressChanged { changes }` ("r1 was … and is now …: a job
+  does not send its stored password to a new address; connect to it once
+  from the Hosts view and confirm the address"). Planning keeps the place
+  of a first login (`Profiles::profile_target`). Test:
+  `tests/login_address.rs`
+  `a_job_skips_a_host_whose_stored_password_would_go_to_a_new_address`.

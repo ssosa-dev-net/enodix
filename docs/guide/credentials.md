@@ -135,6 +135,40 @@ The first time you reach a device you will also be asked about its host key:
 **Trust once**, or **Trust and remember**. Check the fingerprint with the
 device before you trust it.
 
+## When a host's address changes
+
+The host file says where a host is, so a pulled change (or an edit by
+anyone who can write the workspace) can point a stored login at another
+machine. The app remembers, on this computer, the address and port each
+host's profile last logged in at:
+
+- **A profile with a password** (or an enable secret) asks before it is
+  sent to the new address, in the pane: "r1 was 10.0.0.1 and is now
+  203.0.113.9". **Stop** sends nothing; **Send it there** connects and
+  remembers the new address, so it is not asked again. A jump host's
+  profile is checked the same way.
+- **A profile with a private key or the SSH agent** connects without asking
+  (the device gets nothing it can use again), and the host-key card says
+  where the host was when it asks about the new address's key.
+- **The automatic reconnect** stops when the address changed while it
+  waited, and says why; press Enter to connect, and be asked as above.
+- **A job** skips such a host, with the reason: connect to it once from the
+  Hosts view to confirm the address.
+
+A host whose profile has never logged in on this computer has nothing to
+compare with: its first login is remembered without a question.
+
+## A copy of a workspace
+
+A workspace's profiles are kept under the id in its `_workspace.yaml`. A
+copy of the folder, or another workspace that writes the same id, would
+reach them. The first folder an id is opened from may use its profiles;
+the same id opened from another folder shows a card at the bottom of the
+window: **Use them here** lets that folder use them from now on, **Not
+now** leaves its hosts asking for the login as if no profile were set up.
+To make a copy a workspace of its own instead, delete its
+`_workspace.yaml`.
+
 ## Named secrets
 
 A **named secret** is a name and a text value, such as an API token for your
@@ -222,6 +256,9 @@ system keychain itself.
 
 - Profiles and secrets belong to this computer. They do not travel with the
   workspace, so each person on a team sets up their own.
+- A new host that names an existing profile is not asked about: its first
+  login is to whatever address its file gives. Read a pulled change that
+  adds hosts as you would any other.
 - A forgotten master password cannot be recovered.
 - A vault that is not unlocked in the running app cannot be used by an
   unattended script run with no terminal; it is refused with a message

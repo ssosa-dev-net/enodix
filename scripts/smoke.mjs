@@ -13568,6 +13568,66 @@ async function workspaces({
     "a folder of other things typed in the switcher is asked about (Escape cancels it, nothing written), and made a workspace on yes",
   );
 
+  // A copy of the smoke workspace, its identifier with it (#93): its folder
+  // is not the one the stored profiles were approved for, so a card asks;
+  // "Use them here" approves it.
+  const copy = join(userData, "customers", "copy-of-smoke");
+  mkdirSync(copy, { recursive: true });
+  cpSync(join(workspace, "_workspace.yaml"), join(copy, "_workspace.yaml"));
+  writeFileSync(
+    join(copy, "copied-r1.yaml"),
+    `address: 127.0.0.1\nport: ${SSH_PORT}\ncredential_profile: lab-login\n`,
+  );
+  await openSwitcher();
+  await fillForm({ "workspace-folder": copy }, "[data-workspace-form=add]");
+  await until(
+    "the copy open",
+    async () => (await openName()) === "copy-of-smoke",
+  );
+  const approval = await until("the folder approval card", () =>
+    text("[data-folder-approval]"),
+  );
+  if (!approval.includes(idOf(workspace)))
+    fail(`the folder approval card says: ${approval}`);
+  if (
+    !(await text("[data-folder-approval-folders]")).includes("smoke-workspace")
+  )
+    fail("the card does not name the folder the profiles were approved for");
+  const access = () =>
+    evaluate(
+      `window.__TAURI_INTERNALS__.invoke("workspace_folder_access").then((access) => access.kind)`,
+    );
+  if ((await access()) !== "unapproved") fail("the copy may use the profiles");
+  await screenshot("folder-approval");
+  await clickOn("[data-folder-approval-action=approve]");
+  await until(
+    "the card gone",
+    async () => !(await exists("[data-folder-approval]")),
+  );
+  if ((await access()) !== "approved")
+    fail("the copy's folder was not approved");
+  await openSwitcher();
+  await clickOn(`[data-workspace=${json(second)}]`);
+  await until(
+    "customer-b open after the copy",
+    async () => (await openName()) === "customer-b",
+  );
+  await openSwitcher();
+  await clickOn(`[data-workspace=${json(copy)}] [data-workspace-remove]`);
+  await until(
+    "the copy off the list",
+    async () => json(await known()) === json([`${second} (open)`, workspace]),
+  );
+  await devtools.send("Input.dispatchKeyEvent", { type: "keyDown", ...escape });
+  await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...escape });
+  await until(
+    "the switcher closed after the copy",
+    async () => !(await exists("[data-dialog=workspaces]")),
+  );
+  step(
+    "a copy of the workspace (same identifier, another folder) asked before using the stored profiles, and was approved",
+  );
+
   // Removed from the list, the smoke workspace keeps its folder; added
   // again as an existing folder, it opens.
   await openSwitcher();
@@ -15679,6 +15739,81 @@ async function credentialProfiles({
   await showDetails(evaluate);
   step(
     "a profile's password corrected in the Credentials view was used by Enter's reconnect",
+  );
+
+  // A pulled change gives the host another address (#93): Enter's
+  // reconnect asks in the pane before the stored password goes there, and
+  // Stop sends nothing; a double-click asks the same in the connect view,
+  // and "Send it there" connects and keeps the new address.
+  const loginKind = () =>
+    evaluate(
+      `window.__TAURI_INTERNALS__.invoke("host_login", { id: "Lab/smoke-r1.yaml", protocol: null }).then((login) => login.kind)`,
+    );
+  const moveHost = async (from, to) => {
+    writeFileSync(
+      hostFile,
+      readFileSync(hostFile, "utf8").replace(
+        `address: ${from}\n`,
+        `address: ${to}\n`,
+      ),
+    );
+    await until(
+      `the move to ${to} seen`,
+      async () => (await loginKind()) === "moved",
+    );
+  };
+  const addressCheck = (where) => `${where} [data-address-check]`;
+  await sessionAction(evaluate, "disconnect");
+  await until("the session closed again", async () =>
+    (await status()).startsWith("Closed"),
+  );
+  await moveHost("127.0.0.1", "localhost");
+  await pressEnter();
+  const asked = await until("the address question in the pane", () =>
+    text(addressCheck(SHOWN_SESSION)),
+  );
+  if (
+    !asked.includes(
+      `smoke-r1 was 127.0.0.1 port ${SSH_PORT} and is now localhost port ${SSH_PORT}`,
+    )
+  ) {
+    fail(`the address question says: ${asked}`);
+  }
+  await screenshot("address-changed");
+  await clickOn(`${addressCheck(SHOWN_SESSION)} [data-address-check=stop]`);
+  await until(
+    "the question gone",
+    async () => !(await exists(addressCheck(SHOWN_SESSION))),
+  );
+  if (!(await status()).startsWith("Closed")) {
+    fail(`after Stop the session is ${await status()}`);
+  }
+  if ((await loginKind()) !== "moved") fail("Stop kept the new address");
+  await showSideView(evaluate, "hosts");
+  await doubleClick(hostRow);
+  await until("the address question in the connect view", () =>
+    exists(addressCheck(".slot.connect")),
+  );
+  await clickOn(`${addressCheck(".slot.connect")} [data-address-check=go]`);
+  // localhost's key is not known yet.
+  await until("the host-key card", () =>
+    exists(`${SHOWN_SESSION} [data-decision=trustOnce]:not([disabled])`),
+  );
+  await clickOn(`${SHOWN_SESSION} [data-decision=trustOnce]`);
+  await connected();
+  if ((await loginKind()) !== "profile") fail("the new address was not kept");
+  // Back where it was, confirmed the same way, for the steps after.
+  await sessionAction(evaluate, "disconnect");
+  await moveHost("localhost", "127.0.0.1");
+  await doubleClick(hostRow);
+  await until("the address question again", () =>
+    exists(addressCheck(".slot.connect")),
+  );
+  await clickOn(`${addressCheck(".slot.connect")} [data-address-check=go]`);
+  await connected();
+  await showDetails(evaluate);
+  step(
+    "a host's changed address was asked about before its stored password went there, in the session and in the connect view",
   );
 
   // A profile the workspace names but this computer lacks is asked for by
