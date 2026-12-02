@@ -896,3 +896,92 @@ async fn a_file_connection_s_host_key_card_says_the_host_moved_too() {
     );
     opening.decide_host_key(HostKeyDecision::Cancel);
 }
+
+#[test]
+fn a_yes_goes_through_when_a_key_jump_host_moved_too() {
+    let mut lab = Lab::new(&[
+        ("bastion.yaml", host(2201, "credential_profile: hop\n")),
+        (
+            "router.yaml",
+            host(2202, "credential_profile: lab\njump_host: bastion.yaml\n"),
+        ),
+    ]);
+    lab.put(
+        "hop",
+        ProfileAuth::PrivateKey {
+            key_file: lab._temp.path().join("id_ed25519"),
+            passphrase: None,
+        },
+        None,
+    );
+    lab.password_profile("lab");
+    let router = host_id("router.yaml");
+    lab.profiles().profile_target(&router).unwrap();
+    lab.rewrite("bastion.yaml", &host(2203, "credential_profile: hop\n"));
+    lab.rewrite(
+        "router.yaml",
+        &host(2204, "credential_profile: lab\njump_host: bastion.yaml\n"),
+    );
+
+    // The card shows the password's move only; the key's is not asked.
+    let HostLogin::Moved(shown) = lab.profiles().login(&router).unwrap() else {
+        panic!("expected the router's move to be asked");
+    };
+    assert_eq!(shown.changes.len(), 1);
+    assert_eq!(shown.changes[0].host, router);
+    // That yes is enough.
+    lab.profiles()
+        .accept_address(&router, &shown.changes)
+        .unwrap();
+    let target = lab.profiles().profile_target(&router).unwrap();
+    assert_eq!(target.port, 2204);
+    assert_eq!(target.jump_hosts[0].port, 2203);
+}
+
+#[test]
+fn a_typed_reconnect_asks_once_for_the_host_and_a_moved_password_jump_host() {
+    let mut lab = Lab::new(&[
+        ("bastion.yaml", host(2201, "credential_profile: hop\n")),
+        ("router.yaml", host(2202, "jump_host: bastion.yaml\n")),
+    ]);
+    lab.password_profile("hop");
+    let router = host_id("router.yaml");
+    let typed = HostWay::Ssh {
+        typed: Some(TypedLogin {
+            username: USERNAME.into(),
+            password: PASSWORD.into(),
+        }),
+    };
+    let origin = lab.profiles().host_session(&router, typed).unwrap().origin;
+    lab.rewrite("bastion.yaml", &host(2203, "credential_profile: hop\n"));
+    lab.rewrite("router.yaml", &host(2204, "jump_host: bastion.yaml\n"));
+
+    let refused = Reconnection::work_out(&origin, Some(&lab.profiles()))
+        .err()
+        .unwrap();
+    let ReconnectRefused::AddressToConfirm(changes) = refused else {
+        panic!("expected the addresses to be confirmed, got {refused:?}");
+    };
+    let said: Vec<String> = changes.changes.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        said,
+        [
+            "router was 127.0.0.1 port 2202 and is now 127.0.0.1 port 2204",
+            "the jump host bastion was 127.0.0.1 port 2201 and is now 127.0.0.1 port 2203",
+        ]
+    );
+    // One yes, and the reconnect goes on.
+    lab.profiles()
+        .accept_address(&changes.host, &changes.changes)
+        .unwrap();
+    let Reconnection::Again(session) =
+        Reconnection::work_out_confirmed(&origin, Some(&lab.profiles()), &changes.changes).unwrap()
+    else {
+        panic!("the workspace is open");
+    };
+    let SessionTarget::Ssh(target) = &session.target else {
+        panic!("expected SSH");
+    };
+    assert_eq!(target.port, 2204);
+    assert_eq!(target.jump_hosts[0].port, 2203);
+}

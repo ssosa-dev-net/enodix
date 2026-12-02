@@ -440,9 +440,13 @@ impl Reconnection {
                             })
                             .collect();
                         if !moved.is_empty() {
+                            // With the jump hosts' stored passwords that
+                            // wait too: one yes for all of them.
+                            let mut changes = moved;
+                            changes.extend(profiles.jump_hosts_waiting(&host).map_err(unusable)?);
                             return Err(ReconnectRefused::AddressToConfirm(AddressChanges {
                                 host: id.clone(),
-                                changes: moved,
+                                changes,
                             }));
                         }
                         let mut session = profiles

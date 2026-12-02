@@ -1903,7 +1903,9 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   reconnects with `session_reconnect { confirmed: changes }`
   (`Reconnection::work_out_confirmed`). A typed login reused by hand
   (`OriginLogin::Typed`, no profile taking over) whose host's reached place
-  differs now is `AddressToConfirm` too (`sends_secret`, no profile) until
+  differs now is `AddressToConfirm` too (`sends_secret`, no profile; with
+  the jump hosts' waiting changes, `Profiles::jump_hosts_waiting`, so one
+  yes covers all) until
   `confirmed` holds that host at that place. File connections:
   `FileConnection::open_moved(target, known_hosts, moves)` and
   `FileBrowsers::open_checking(.., moves)`; the shell's `files_open` works

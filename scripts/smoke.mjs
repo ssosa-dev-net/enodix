@@ -4232,6 +4232,24 @@ function evaluateIn(devtools) {
   return evaluate;
 }
 
+/** What the shell's command `command` answers to `args`, through the page
+ * of `evaluate` (`evaluateIn`): awaited, as `evaluate` itself does not. */
+async function invokeShell(evaluate, command, args = {}) {
+  const { result, exceptionDetails } = await evaluate.devtools.send(
+    "Runtime.evaluate",
+    {
+      expression: `window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)})`,
+      awaitPromise: true,
+      returnByValue: true,
+    },
+  );
+  if (exceptionDetails) {
+    const detail = exceptionDetails.exception?.description ?? "";
+    fail(`${command} failed: ${exceptionDetails.text} ${detail}`);
+  }
+  return result.value;
+}
+
 /** Ends `app` and starts it again (with `env` added to its environment);
  * resolves to the new one and its page. */
 async function restartApp(app, devtools, env = {}) {
@@ -13593,10 +13611,8 @@ async function workspaces({
     !(await text("[data-folder-approval-folders]")).includes("smoke-workspace")
   )
     fail("the card does not name the folder the profiles were approved for");
-  const access = () =>
-    evaluate(
-      `window.__TAURI_INTERNALS__.invoke("workspace_folder_access").then((access) => access.kind)`,
-    );
+  const access = async () =>
+    (await invokeShell(evaluate, "workspace_folder_access"))?.kind;
   if ((await access()) !== "unapproved") fail("the copy may use the profiles");
   await screenshot("folder-approval");
   await clickOn("[data-folder-approval-action=approve]");
@@ -15748,10 +15764,12 @@ async function credentialProfiles({
   // server listens on 127.0.0.1 only, so the new address (127.0.0.2) is
   // one nothing answers at: the try fails, and the move back is confirmed
   // the same way and connects.
-  const loginKind = () =>
-    evaluate(
-      `window.__TAURI_INTERNALS__.invoke("host_login", { id: "Lab/smoke-r1.yaml", protocol: null }).then((login) => login.kind)`,
-    );
+  const hostLogin = () =>
+    invokeShell(evaluate, "host_login", {
+      id: "Lab/smoke-r1.yaml",
+      protocol: null,
+    });
+  const loginKind = async () => (await hostLogin())?.kind;
   const moveHost = async (from, to) => {
     writeFileSync(
       hostFile,

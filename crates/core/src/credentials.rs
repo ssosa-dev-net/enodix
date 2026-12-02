@@ -1058,12 +1058,15 @@ impl<'a> Profiles<'a> {
             return Ok(());
         };
         let legs = self.legs(&host, true)?;
-        let now = self.changes_of(&legs);
+        // What the card shows: the changes that send a secret. A key or
+        // agent login's move is not asked about (settling keeps it).
+        let mut now = self.changes_of(&legs);
+        now.retain(|change| change.sends_secret);
         let unseen = legs.iter().any(|leg| {
             match shown.iter().find(|change| change.host == leg.host) {
                 // Shown, at another place than the workspace says now.
                 Some(change) => !change.now.same(&leg.now),
-                // Not shown, yet moved.
+                // Not shown, yet waiting.
                 None => now.iter().any(|change| change.host == leg.host),
             }
         });
@@ -1148,6 +1151,15 @@ impl<'a> Profiles<'a> {
                 })
             })
             .collect()
+    }
+
+    /// The changes of the jump hosts on the way to `host` that wait for the
+    /// user (#93): asked with a typed login's own move.
+    pub(crate) fn jump_hosts_waiting(
+        &self,
+        host: &ResolvedHost,
+    ) -> Result<Vec<AddressChange>, ProfileError> {
+        self.waiting(host, false)
     }
 
     /// The changes on the way to `host` that wait for the user.

@@ -745,7 +745,8 @@ profile|secret]` (`[data-profile-action=delete]` /
   kept (first login, or a key/agent login's new address: said, not waited
   on). `host_profile` settles too, so a host only scripts or the cli
   reach is kept and guarded. `accept_address(id, shown)` keeps every leg's
-  place of now only if each moved leg is in `shown` (the changes the user
+  place of now only if each waiting leg (`sends_secret`; key and agent
+  moves are kept by settling, never asked) is in `shown` (the changes the user
   was shown) at the same `now`, and no shown leg is elsewhere now; else
   `ProfileError::AddressChanged` with the changes of now (a reload between
   the card and the click). A
@@ -798,6 +799,10 @@ profile|secret]` (`[data-profile-action=delete]` /
   login is kept silently); the places are per host id, so a host moved or
   renamed in the app (new id) is a first login again; two app copies
   writing `login-places.json` at the same moment can lose one entry (no
-  file lock, as `approvals.json`); the Credentials view lists an
+  file lock, as `approvals.json`); an unreadable file holds no place
+  (`last` is `None`), so address checks start over until it is mended,
+  and a workspace with no identifier (profiles under its path) is never
+  asked about its folder: for it the unreadable file still fails open;
+  the Credentials view lists an
   unapproved folder's profiles (names only) though they are not used.
   Not verified: the smoke steps (written, not run in this lane).

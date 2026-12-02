@@ -512,3 +512,75 @@ fn a_reconnect_by_hand_or_after_a_drop_takes_the_keys_the_host_has_now() {
     app.workspace_answers();
     session.close();
 }
+
+/// #93: the place a profile logged in at is kept, so a host moved on disk
+/// says so before its stored password goes there (the smoke test's layout:
+/// the port is the folder's).
+#[test]
+fn a_host_moved_after_a_profile_login_asks_before_it_goes_there() {
+    let server = block_on(TestSshServer::start());
+    let text = |address: &str| {
+        format!(
+            "name: smoke-r1
+address: {address}
+role: lab_router
+credential_profile: lab
+"
+        )
+    };
+    let (_temp, root) = workspace(&[]);
+    fs::create_dir_all(root.join("Lab")).unwrap();
+    fs::write(
+        root.join("Lab").join("_folder.yaml"),
+        format!(
+            "description: Lab
+port: {}
+",
+            server.port()
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("Lab").join("smoke-r1.yaml"), text("127.0.0.1")).unwrap();
+    let app = TestApp::start();
+    open(&app, &root);
+    app.call(
+        "profile_save",
+        json!({
+            "previous": null,
+            "draft": {
+                "name": "lab",
+                "username": USERNAME,
+                "auth": { "kind": "password", "password": PASSWORD },
+            },
+        }),
+    );
+    let id = "Lab/smoke-r1.yaml";
+    let login = |app: &TestApp| app.call("host_login", json!({ "id": id, "protocol": null }));
+    assert_eq!(login(&app)["kind"], "profile");
+    let mut session = app.open_session(json!({ "kind": "host", "id": host(id) }));
+    let question = session.host_key_question();
+    app.call(
+        "session_decide_host_key",
+        json!({ "id": session.id, "question": question["id"], "decision": "trustOnce" }),
+    );
+    session.connected();
+    session.type_text("exit\r");
+    session.closed();
+    session.reconnect().unwrap();
+    // Trusted once only: asked again.
+    let question = session.host_key_question();
+    app.call(
+        "session_decide_host_key",
+        json!({ "id": session.id, "question": question["id"], "decision": "trustOnce" }),
+    );
+    session.connected();
+    session.type_text("exit\r");
+    session.closed();
+    let places = fs::read_to_string(app.data_folder().join("login-places.json"));
+    eprintln!("places: {places:?}");
+
+    fs::write(root.join("Lab").join("smoke-r1.yaml"), text("127.0.0.2")).unwrap();
+    open(&app, &root);
+    let login = login(&app);
+    assert_eq!(login["kind"], "moved", "{login}");
+}
