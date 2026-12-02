@@ -5,6 +5,7 @@
 //! single test seam (see `CONTRIBUTING.md`: tests check what a user would see,
 //! through this API).
 
+pub mod activity;
 pub mod app_state;
 pub mod approvals;
 pub mod configs;

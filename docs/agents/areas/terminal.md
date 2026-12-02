@@ -1245,3 +1245,58 @@ plan asks), environment (strictest: production > staging > lab) }`;
   the snippet key (Ctrl+V refused in the Keymap field, F5 mapped to
   `later 0 keymap-f5-ok\r` typed once, the `keys` command receiving 0x16
   after Ctrl+Shift+Q then Ctrl+V and the hint gone, the mapping removed).
+
+## Who ran what: steps, confirmed pastes, the day's list (#153, part 1)
+
+Core (`crates/core/src/activity.rs`, `logging.rs`, `steps.rs`,
+`paste/gate.rs`):
+
+- `ActivityLog::new(RunStore)`: JSON lines per local day in
+  `<jobs folder>/.activity/YYYY-MM-DD.jsonl` (beside the runs; dot-named so
+  the run store never lists it). `steps_started` and `paste_confirmed`
+  append; `day("YYYY-MM-DD")` returns `ActivityEntry`s newest first: those
+  lines plus the runs of every workspace started that day (`RunStore::started_on`, which reads only run folders named for the day and skips what it cannot read).
+  Entries hold the operator, what ("snippet Upgrade, steps 1 to 7", "paste
+  of 12 lines to 3 sessions"), the host or session names, a digest of the
+  lines, never the text. Only pastes have a digest: an HMAC-SHA-256 under a
+  random per-install key in `.activity/.key` (a plain hash of a one-line
+  password could be guessed offline; the key sits beside the file, so it
+  protects a copied day file, not the whole folder). Steps keep none:
+  `StepsPlan::digest` covers typed answers, which can be secrets. A group
+  paste makes one entry per distinct text.
+  The key is never replaced (linked into place, a wrong-length one means no
+  digest); on unix it is 0600 in a 0700 folder (an `.activity` folder that
+  exists already keeps its permissions). Digests compare only on the
+  same install and only while `.key` lasts.
+  A line that does not parse (a crash) is skipped. A day that is not
+  `YYYY-MM-DD` is refused (it names a file).
+- Session log lines: `SessionManager::log_note(id, text)` queues a raw line
+  through the logger (after the unfinished device line, no timestamp, one
+  line, never seen by the terminal or watchers). `LogNotes` is set by the
+  logger when its file starts, only if the host's `log_actions` setting is
+  on (new workspace setting, on by default: the log is already a record of
+  everything the device echoed, so who ran what belongs in it; it has no
+  effect while `logging` is off). Returns `false` when nothing was written.
+- Steps: `StepRuns::start` writes "--- snippet Upgrade, steps 1 to 7,
+  started ---" before the first line, and "--- ..., ended: every step ran
+  ---" (`RunEnd::summary`, no line quoted) at the end, and appends the
+  activity entry (`StepRuns::with_activity`). `StepsPlan::named` carries the
+  snippet name (`Workspace::plan_snippet_steps` sets it; not in the digest).
+  The gates are untouched.
+- Pastes: `PasteGate::approve_noted(token, manager, Some(activity))` is the
+  core entry point the interface calls on the user's yes (the shell's
+  `paste_approve` now calls it): same result as `approve`, plus "--- paste
+  of 12 lines confirmed ---" in each session's log and an activity entry. A
+  plan that did not ask, a cancelled or refused one, and a second yes write
+  nothing. The paste path of the interface needed no change (only the
+  Settings panel got the `log_actions` row).
+- Shell: `activity_day(day?)` command (today by default); `ActivityLog` is
+  managed state, `StepRuns` is built with it.
+- Tests: `tests/who_ran_what.rs` (log lines before the first line and after
+  the end, off by setting, confirmed vs cancelled vs unasked pastes, list
+  order, bad day, torn line), `tests/job_results.rs`.
+- Known limits / left for part 2 of #153: the small view in the app that
+  shows the day's list (and its vitest and smoke steps); 
+  A session opened by hand (no workspace host) is named
+  "session N" in the list. Steps record only their start (their end is in
+  the session log).

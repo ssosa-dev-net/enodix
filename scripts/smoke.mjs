@@ -3645,7 +3645,7 @@ async function main() {
     fail("the logging setting does not warn that logs can contain secrets");
   }
   // The Backspace and Delete settings are among the connection settings.
-  for (const key of ["backspace", "delete_key"]) {
+  for (const key of ["backspace", "delete_key", "log_actions"]) {
     if (
       !(await evaluate(
         `!!document.querySelector(${JSON.stringify(`${HOST_EDITOR} [data-setting=${key}]`)})`,

@@ -582,6 +582,16 @@ password a device echoes is in it, unmasked and unfiltered: treat it like the
 text log, with more care. If a log file cannot be
 written, the session goes on and says "Not logging", as for any log.
 
+When snippet steps run in a session, or you confirm a paste (to one session
+or to several), the log gets a line of its own saying so, for example
+`--- snippet Upgrade, steps 1 to 7, started ---` and `--- paste of 12 lines
+confirmed ---`, so you can tell what you sent from what the device showed. The
+text sent is not repeated there. Turn these lines off for a host or a folder
+with the **Log what the app did** setting (`log_actions`, on by default).
+Job runs say who ran them in their own `run.yaml`: the operating system
+user, the computer, the app version, each host's start and end, and a digest
+of the lines it was sent.
+
 **Log timestamps** puts the time before each line; **Log time zone**
 (`log_time_zone`) chooses how: **Local time** (as before),
 **Local time with its offset** (`+02:00`) or **UTC** (`Z`).

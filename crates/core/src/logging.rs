@@ -180,7 +180,8 @@ impl LogFolder {
                     mib => Some(u64::from(mib) << 20),
                 })
                 .with_keep_days(Some(resolved.settings.log_keep_days.value))
-                .with_raw(resolved.settings.log_raw.value),
+                .with_raw(resolved.settings.log_raw.value)
+                .with_actions(resolved.settings.log_actions.value),
         )
     }
 
@@ -244,6 +245,62 @@ pub struct SessionLog {
     raw: bool,
     /// What tells the time, if not the computer's clock (tests).
     clock: Option<Clock>,
+    /// Whether the log takes the notes the app writes of what it did in
+    /// the session: a snippet's steps, a confirmed paste (#153).
+    actions: bool,
+}
+
+/// Where notes for a connection's log are handed in (#153): the logger
+/// puts itself here once its file is started, and takes itself out when the
+/// connection ends. Shared between the session and its manager's handle.
+#[derive(Default)]
+pub(crate) struct LogNotes {
+    /// The logger's queue, and whether the log stamps its lines.
+    shared: Mutex<Option<(Arc<Shared>, bool)>>,
+}
+
+impl std::fmt::Debug for LogNotes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LogNotes")
+    }
+}
+
+impl LogNotes {
+    fn set(&self, shared: Option<(Arc<Shared>, bool)>) {
+        *self.shared.lock().unwrap_or_else(PoisonError::into_inner) = shared;
+    }
+
+    /// Writes `text` as a line of its own into the log, after the line the
+    /// device left unfinished, never taken for output. `false`: the
+    /// connection has no log that takes notes (not logged, the setting off,
+    /// the log not started, or it gave up).
+    pub(crate) fn note(&self, text: &str) -> bool {
+        let shared = self
+            .shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some((shared, stamped)) = shared else {
+            return false;
+        };
+        let text = format!("{}\n", one_line(text));
+        let mut queue = shared.lock();
+        if queue.abandoned || queue.closed {
+            return false;
+        }
+        queue.bytes += text.len();
+        TOTAL_QUEUED.fetch_add(text.len(), Ordering::AcqRel);
+        queue.messages.push_back(Message {
+            bytes: text.into_bytes(),
+            received: None,
+            at: chrono::Local::now(),
+            stamped,
+            raw: true,
+        });
+        drop(queue);
+        shared.ready.notify_one();
+        true
+    }
 }
 
 /// Where a log gets the time from: a function, so a test can move it.
@@ -311,6 +368,7 @@ impl SessionLog {
             keep_days: None,
             raw: false,
             clock: None,
+            actions: true,
         }
     }
 
@@ -437,6 +495,15 @@ impl SessionLog {
     #[must_use]
     pub fn with_header(mut self, header: bool) -> Self {
         self.header = header;
+        self
+    }
+
+    /// The same log, with or without the notes of what the app did in the
+    /// session ("--- paste of 12 lines confirmed ---", #153). On by
+    /// default.
+    #[must_use]
+    pub fn with_actions(mut self, actions: bool) -> Self {
+        self.actions = actions;
         self
     }
 
@@ -914,6 +981,16 @@ impl Logger {
         self.log.folder().join(self.shared.name())
     }
 
+    /// Whether this log takes notes of what the app did (#153), and where
+    /// they go.
+    pub(crate) fn offer_notes(&self, notes: &LogNotes) {
+        notes.set(
+            self.log
+                .actions
+                .then(|| (self.shared.clone(), self.log.timestamps)),
+        );
+    }
+
     /// Queues output to be logged; never waits for the disk. `false`: the
     /// log has stopped (the failure was reported), so there is no point in
     /// calling again.
@@ -1056,9 +1133,10 @@ impl Writer {
             let rest = self.plain.finish();
             let at = self.log.timestamps.then(|| self.log.now());
             let text = String::from_utf8_lossy(&message.bytes).into_owned();
+            // A note of the app's (#153) is stamped as the lines are.
             return self
                 .write_text(&rest, at)
-                .and_then(|()| self.write_text(&text, None));
+                .and_then(|()| self.write_text(&text, message.stamped.then_some(message.at)));
         }
         if let Some(why) = self.rotation_due(message.at) {
             self.rotate(message.at, why)?;
@@ -1289,7 +1367,7 @@ impl LogDetails {
 /// The operating system user and the computer's name, from what every
 /// system sets (the environment, then the files that hold the
 /// name), looked up once.
-fn this_machine() -> &'static (String, String) {
+pub(crate) fn this_machine() -> &'static (String, String) {
     static MACHINE: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
     MACHINE.get_or_init(|| {
         let var = |names: &[&str]| {

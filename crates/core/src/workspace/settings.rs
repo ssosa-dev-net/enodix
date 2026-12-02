@@ -43,6 +43,7 @@ pub(super) const LOG_ROTATE_DAILY: &str = "log_rotate_daily";
 pub(super) const LOG_MAX_SIZE: &str = "log_max_size";
 pub(super) const LOG_KEEP_DAYS: &str = "log_keep_days";
 pub(super) const LOG_RAW: &str = "log_raw";
+pub(super) const LOG_ACTIONS: &str = "log_actions";
 pub(super) const BACKUP_ON_LOGIN: &str = "backup_on_login";
 pub(super) const BACKUP_KEEP_VERSIONS: &str = "backup_keep_versions";
 pub(super) const BACKUP_KEEP_DAYS: &str = "backup_keep_days";
@@ -208,6 +209,9 @@ pub struct Settings {
     /// Whether a session also writes what the device sent, byte for byte,
     /// to a raw log beside the text log (#152); off unless set.
     pub log_raw: Option<bool>,
+    /// Whether a session log gets a line for each snippet steps run and
+    /// confirmed paste in the session (#153); on unless set.
+    pub log_actions: Option<bool>,
     /// Whether every SSH session to the host saves its configuration in
     /// the config history once connected (see [`crate::job::LoginBackup`]).
     pub backup_on_login: Option<bool>,
@@ -577,6 +581,7 @@ pub struct EffectiveSettings {
     pub log_keep_days: Effective<u32>,
     /// Off by default.
     pub log_raw: Effective<bool>,
+    pub log_actions: Effective<bool>,
     /// Off by default.
     pub backup_on_login: Effective<bool>,
     /// 0 (keep every version) by default.
@@ -728,6 +733,7 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         ),
         log_keep_days: or_default(nearest(levels, |s| s.log_keep_days), 0),
         log_raw: or_default(nearest(levels, |s| s.log_raw), false),
+        log_actions: or_default(nearest(levels, |s| s.log_actions), true),
         backup_on_login: or_default(nearest(levels, |s| s.backup_on_login), false),
         backup_keep_versions: or_default(nearest(levels, |s| s.backup_keep_versions), 0),
         backup_keep_days: or_default(nearest(levels, |s| s.backup_keep_days), 0),
@@ -796,6 +802,7 @@ pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, Str
         log_max_size: read_log_max_size(document)?,
         log_keep_days: read_keep(document, LOG_KEEP_DAYS, MAX_LOG_KEEP_DAYS, "days")?,
         log_raw: read_flag(document, LOG_RAW)?,
+        log_actions: read_flag(document, LOG_ACTIONS)?,
         backup_on_login: read_flag(document, BACKUP_ON_LOGIN)?,
         backup_keep_versions: read_keep(
             document,
@@ -1401,6 +1408,7 @@ pub(super) fn apply_settings(
         (AUTO_RECONNECT, current.auto_reconnect, edit.auto_reconnect),
         (LOG_TIMESTAMPS, current.log_timestamps, edit.log_timestamps),
         (LOG_HEADER, current.log_header, edit.log_header),
+        (LOG_ACTIONS, current.log_actions, edit.log_actions),
         (
             LOG_ROTATE_DAILY,
             current.log_rotate_daily,

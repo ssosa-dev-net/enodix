@@ -76,6 +76,36 @@ pub struct StoredRun {
     /// closed while it ran ([`super::APP_CLOSED`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_reason: Option<String>,
+    /// Who ran it, on which computer and with which version of the app
+    /// (#153). `None` for a run kept before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<Operator>,
+}
+
+/// Who ran something, as the operating system and the app say (#153): what
+/// a record of a run, a snippet's steps or a group paste holds so that it
+/// can be told apart from another operator's on a shared workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Operator {
+    /// The operating system user.
+    pub user: String,
+    /// The computer's name.
+    pub computer: String,
+    /// The app's version.
+    pub app_version: String,
+}
+
+impl Operator {
+    /// This operating system user on this computer, running the app
+    /// `app_version`.
+    pub fn here(app_version: &str) -> Self {
+        let (user, computer) = crate::logging::this_machine();
+        Self {
+            user: user.clone(),
+            computer: computer.clone(),
+            app_version: app_version.to_string(),
+        }
+    }
 }
 
 /// A host a script run ran for.
@@ -121,6 +151,17 @@ pub struct RunHost {
     /// For sending a file: the bytes sent, once it went through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
+    /// When the host started (left waiting), RFC 3339 in local time (#153).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<String>,
+    /// When the host ended, the same way (#153).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<String>,
+    /// A digest of the lines the host was sent, as pre-flight showed them
+    /// (secrets hidden): SHA-256 in hex. For a snippet or config backup
+    /// run (#153).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_digest: Option<String>,
 }
 
 /// A host pre-flight skipped, and why.
@@ -226,6 +267,8 @@ fn io_error(path: &Path) -> impl FnOnce(io::Error) -> ResultsError + '_ {
 #[derive(Debug, Clone)]
 pub struct RunStore {
     root: PathBuf,
+    /// The app's version a run is recorded with (#153).
+    app_version: String,
     active: Active,
     listed: Listed,
 }
@@ -289,9 +332,18 @@ impl RunStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
             active: Active::default(),
             listed: Listed::default(),
         }
+    }
+
+    /// The same store, recording runs as made by the app version
+    /// `version` (the core's own version by default).
+    #[must_use]
+    pub fn with_app_version(mut self, version: &str) -> Self {
+        self.app_version = version.to_string();
+        self
     }
 
     /// The runs of `workspace` still being recorded (their jobs run).
@@ -337,7 +389,11 @@ impl RunStore {
             exit_status: None,
             destination: None,
             bytes: None,
+            started: None,
+            ended: None,
+            sent_digest: None,
         };
+        let missing = !plan.missing_variables.is_empty();
         let (hosts, targets) = match &plan.step {
             step @ (JobStep::Script { .. } | JobStep::Enrich) => (
                 vec![run_host(
@@ -362,6 +418,7 @@ impl RunStore {
                     .iter()
                     .map(|host| RunHost {
                         destination: host.destination.clone(),
+                        sent_digest: host.sent_digest(missing),
                         ..run_host(&host.id, &host.name, &host.address)
                     })
                     .collect(),
@@ -394,6 +451,7 @@ impl RunStore {
                 hashes: None,
             }),
             cancel_reason: None,
+            operator: Some(Operator::here(&self.app_version)),
         };
         let mut recorder = RunRecorder {
             folder,
@@ -477,6 +535,39 @@ impl RunStore {
         });
         list.damaged.sort_by(|a, b| b.id.cmp(&a.id));
         Ok(list)
+    }
+
+    /// The runs of every workspace that started on `day` (`YYYY-MM-DD`,
+    /// local time), newest first (#153). Only the folders whose id starts
+    /// with the day are read (a run id is its local start time); a
+    /// workspace or run that cannot be read is left out, so one damaged
+    /// folder never hides the day.
+    pub fn started_on(&self, day: &str) -> Vec<StoredRun> {
+        let Ok(workspaces) = fs::read_dir(&self.root) else {
+            return Vec::new();
+        };
+        let mut runs = Vec::new();
+        for workspace in workspaces.flatten() {
+            let id = workspace.file_name().to_string_lossy().into_owned();
+            if !is_plain_name(&id) {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(workspace.path()) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(day) && entry.path().is_dir() {
+                    if let Ok(run) = read_run(&entry.path(), &name) {
+                        if run.started.starts_with(day) {
+                            runs.push(run);
+                        }
+                    }
+                }
+            }
+        }
+        runs.sort_by(|a, b| b.started.cmp(&a.started));
+        runs
     }
 
     /// The run `run` of `workspace`.
@@ -760,7 +851,11 @@ impl RunRecorder {
                 if let Some(entry) = self.run.hosts.iter_mut().find(|h| &h.id == host) {
                     entry.state = state.clone();
                     self.unsaved = true;
+                    if *state != HostState::Waiting && entry.started.is_none() {
+                        entry.started = Some(now());
+                    }
                     if state.is_final() {
+                        entry.ended.get_or_insert_with(now);
                         ended = Some(entry.file.clone());
                     }
                 }
@@ -814,6 +909,12 @@ impl RunRecorder {
                         continue;
                     };
                     entry.state = result.state.clone();
+                    if entry.state != HostState::Waiting && entry.started.is_none() {
+                        entry.started = Some(now());
+                    }
+                    if entry.state.is_final() {
+                        entry.ended.get_or_insert_with(now);
+                    }
                     entry.backup.clone_from(&result.backup);
                     entry.exit_status = result.exit_status;
                     entry.bytes = result.bytes;

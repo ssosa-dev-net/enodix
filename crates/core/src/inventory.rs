@@ -188,6 +188,8 @@ pub struct ExportedSettings {
     pub log_keep_days: u32,
     /// Whether the bytes as received are logged beside the text (#152).
     pub log_raw: bool,
+    /// Whether the session log notes the steps and pastes run in it (#153).
+    pub log_actions: bool,
     pub backup_on_login: bool,
     /// How many config history versions are kept; 0 keeps all.
     pub backup_keep_versions: u32,
@@ -491,6 +493,7 @@ fn exported_settings(resolved: &ResolvedHost) -> ExportedSettings {
         log_max_size: settings.log_max_size.value,
         log_keep_days: settings.log_keep_days.value,
         log_raw: settings.log_raw.value,
+        log_actions: settings.log_actions.value,
         backup_on_login: settings.backup_on_login.value,
         backup_keep_versions: settings.backup_keep_versions.value,
         backup_keep_days: settings.backup_keep_days.value,

@@ -504,6 +504,20 @@ pub enum LineKind {
     Show,
 }
 
+impl LineKind {
+    /// A fixed name for what the digests hash: renaming a variant must not
+    /// change a digest kept in a run.
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Privilege => "privilege",
+            Self::EnableSecret => "enable-secret",
+            Self::Paging => "paging",
+            Self::Line => "line",
+            Self::Show => "show",
+        }
+    }
+}
+
 /// One thing a host will be sent, as pre-flight shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -517,6 +531,31 @@ pub struct PlannedLine {
 type Sent = (LineKind, String, String);
 
 impl PlannedHost {
+    /// A digest of what the host is sent as pre-flight shows it, secrets
+    /// hidden, for the record of a run (#153): SHA-256 in hex over each
+    /// line's kind and shown text. `None` for a job that sends no lines (a
+    /// script, a file) or while variables are missing.
+    fn sent_digest(&self, missing: bool) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let sent = self.sent(missing);
+        if sent.is_empty() {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        for (kind, shown, _) in &sent {
+            for text in [kind.tag().to_string(), shown.clone()] {
+                hash.update((text.len() as u64).to_le_bytes());
+                hash.update(text.as_bytes());
+            }
+        }
+        Some(
+            hash.finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        )
+    }
+
     /// What the run sends, in the order it sends it.
     fn sent(&self, missing: bool) -> Vec<Sent> {
         let work = &self.work;
@@ -628,7 +667,7 @@ impl JobPlan {
             field("\0host");
             field(&host.id.to_string());
             for (kind, _, text) in host.sent(missing) {
-                field(&format!("{kind:?}"));
+                field(kind.tag());
                 field(&text);
             }
             field(host.work.error_patterns.as_deref().unwrap_or("\0none"));

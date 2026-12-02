@@ -1188,3 +1188,26 @@ NewLiveJob { id, workspace (root), run, label, target, plan })`,
   of a first login (`Profiles::profile_target`). Test:
   `tests/login_address.rs`
   `a_job_skips_a_host_whose_stored_password_would_go_to_a_new_address`.
+
+## Who ran it: operator, host times, sent digest (#153, part 1)
+
+- `StoredRun.operator: Option<Operator>` (`user`, `computer`, `app_version`),
+  written by `RunStore::begin` from `Operator::here` (the log header's
+  `logging::this_machine`, looked up once) and the store's app version
+  (`RunStore::with_app_version`; the shell passes the package version, the
+  core's own is the default). `RunHost` gets `started`, `ended` (RFC 3339,
+  set by the recorder at the first non-waiting state and at the final one,
+  and again from the report) and `sent_digest`
+  (`PlannedHost::sent_digest`: SHA-256 hex over each sent line's kind and
+  its shown text, so secrets are hidden and the digest is stable across
+  processes, unlike `JobPlan::digest`; `None` for scripts, files, enrich).
+  All fields are `serde(default, skip_serializing_if)`: a `run.yaml` from
+  before loads with `None`s.
+- `RunStore::started_on(day)` lists the runs of every workspace started that day (the activity list's
+  source).
+- The day's list is `activity.rs` (see `terminal.md`, "Who ran what"): a
+  run is listed from the store, never copied.
+- Tests: `tests/job_results.rs` (`a_run_says_who_ran_it_*`,
+  `a_run_kept_before_operators_were_recorded_still_loads`,
+  `the_days_list_holds_the_runs_*`). Not verified: the interface (no view
+  yet, see terminal.md).

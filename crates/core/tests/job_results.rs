@@ -1411,3 +1411,144 @@ async fn a_cancelled_run_keeps_no_secret_answer() {
         assert!(!text.contains("s3cr3tcomm"), "{file}: {text}");
     }
 }
+
+// --- Who ran it (#153) ---
+
+/// `Site` with two snippets, planned for each.
+fn two_snippets(temp: &TempDir) -> (Workspace, JobPlan, JobPlan) {
+    let workspace = workspace(
+        temp,
+        &[
+            ("Site/_folder.yaml", "credential_profile: lab\n".into()),
+            ("Site/r1.yaml", host(1)),
+            ("Site/Core/r2.yaml", host(2)),
+            (
+                "_snippets.yaml",
+                "show: show version\nclock: show clock\n".into(),
+            ),
+        ],
+    );
+    let store = store(&workspace);
+    let show = plan(&workspace, &store, &folder("Site"), &snippet("show"));
+    let clock = plan(&workspace, &store, &folder("Site"), &snippet("clock"));
+    (workspace, show, clock)
+}
+
+#[test]
+fn a_run_says_who_ran_it_when_each_host_ran_and_a_digest_of_what_it_was_sent() {
+    let temp = TempDir::new().unwrap();
+    let (workspace, show, clock) = two_snippets(&temp);
+    let runs = RunStore::new(temp.path().join("jobs")).with_app_version("9.8.7");
+
+    let mut recorder = runs.begin(id(&workspace), &folder("Site"), &show).unwrap();
+    let begun = recorder.run().clone();
+    let operator = begun.operator.clone().expect("a new run has its operator");
+    assert_eq!(operator.app_version, "9.8.7");
+    assert!(!operator.user.trim().is_empty(), "{operator:?}");
+    assert!(!operator.computer.trim().is_empty(), "{operator:?}");
+    // No host has started: no times yet. Both are to be sent the same lines.
+    assert!(begun
+        .hosts
+        .iter()
+        .all(|host| host.started.is_none() && host.ended.is_none()));
+    let digests: Vec<String> = begun
+        .hosts
+        .iter()
+        .map(|host| {
+            host.sent_digest
+                .clone()
+                .expect("a snippet run has a digest")
+        })
+        .collect();
+    assert_eq!(digests[0], digests[1]);
+    assert_eq!(digests[0].len(), 64, "{}", digests[0]);
+
+    record_finished(&mut recorder, &show, &["one\n", "two\n"]);
+    let run = runs.run(id(&workspace), recorder.id()).unwrap();
+    assert_eq!(run.operator, Some(operator));
+    for host in &run.hosts {
+        let (started, ended) = (host.started.as_ref().unwrap(), host.ended.as_ref().unwrap());
+        assert!(started <= ended, "{started} {ended}");
+        assert!(started.as_str() >= run.started.as_str(), "{started}");
+        assert!(ended.as_str() <= run.ended.as_deref().unwrap(), "{ended}");
+        assert_eq!(host.sent_digest.as_ref(), Some(&digests[0]));
+    }
+
+    // Another snippet sends other lines: another digest.
+    let other = runs.begin(id(&workspace), &folder("Site"), &clock).unwrap();
+    assert_ne!(other.run().hosts[0].sent_digest, Some(digests[0].clone()));
+}
+
+#[test]
+fn a_run_kept_before_operators_were_recorded_still_loads() {
+    let temp = TempDir::new().unwrap();
+    let (workspace, show, _clock) = two_snippets(&temp);
+    let runs = RunStore::new(temp.path().join("jobs"));
+    let mut recorder = runs.begin(id(&workspace), &folder("Site"), &show).unwrap();
+    record_finished(&mut recorder, &show, &["one\n", "two\n"]);
+    let run_id = recorder.id().to_string();
+    let file = runs
+        .root()
+        .join(id(&workspace))
+        .join(&run_id)
+        .join(RUN_FILE);
+
+    // As an older version wrote it: none of the new fields.
+    let mut document: serde_norway::Value =
+        serde_norway::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let map = document.as_mapping_mut().unwrap();
+    assert!(map.remove("operator").is_some());
+    for host in map.get_mut("hosts").unwrap().as_sequence_mut().unwrap() {
+        let host = host.as_mapping_mut().unwrap();
+        for key in ["started", "ended", "sent_digest"] {
+            assert!(host.remove(key).is_some(), "{key}");
+        }
+    }
+    fs::write(&file, serde_norway::to_string(&document).unwrap()).unwrap();
+
+    let run = RunStore::new(runs.root())
+        .run(id(&workspace), &run_id)
+        .unwrap();
+    assert!(run.ended());
+    assert_eq!(run.operator, None);
+    assert!(run
+        .hosts
+        .iter()
+        .all(|host| host.started.is_none() && host.ended.is_none() && host.sent_digest.is_none()));
+    let list = RunStore::new(runs.root()).list(id(&workspace)).unwrap();
+    assert!(list.damaged.is_empty());
+    assert_eq!(list.runs.len(), 1);
+}
+
+#[test]
+fn the_days_list_holds_the_runs_started_that_day_with_their_operator() {
+    let temp = TempDir::new().unwrap();
+    let (workspace, show, _clock) = two_snippets(&temp);
+    let runs = RunStore::new(temp.path().join("jobs"));
+    let mut recorder = runs.begin(id(&workspace), &folder("Site"), &show).unwrap();
+    record_finished(&mut recorder, &show, &["one\n", "two\n"]);
+    // Another workspace's run is in the list too: it is the user's day.
+    runs.begin("another-workspace", &folder("Site"), &show)
+        .unwrap();
+
+    let activity = enodix_core::activity::ActivityLog::new(runs.clone());
+    let day = enodix_core::activity::ActivityLog::today();
+    let entries = activity.day(&day).unwrap();
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    let ended = entries
+        .iter()
+        .find(|entry| entry.workspace.as_deref() == Some(id(&workspace)))
+        .unwrap();
+    assert_eq!(ended.what, "snippet show on folder Site");
+    assert_eq!(ended.outcome.as_deref(), Some("2 done"));
+    assert_eq!(ended.operator, recorder.run().operator);
+    assert_eq!(ended.workspace.as_deref(), Some(id(&workspace)));
+    assert_eq!(ended.hosts.len(), 2);
+    let unfinished = entries
+        .iter()
+        .find(|entry| entry.workspace.as_deref() == Some("another-workspace"))
+        .unwrap();
+    assert_eq!(unfinished.outcome.as_deref(), Some("not finished"));
+    // Not the day before.
+    assert!(activity.day("2001-02-03").unwrap().is_empty());
+}

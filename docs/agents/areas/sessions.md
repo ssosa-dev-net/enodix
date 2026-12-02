@@ -1957,3 +1957,5 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   `address_changes` out before the target, so the Files tab's host-key
   card says the move.
   Tests in `tests/login_address.rs`.
+
+- Session log notes (#153): `SessionManager::log_note` and the `log_actions` setting are described in `terminal.md`, "Who ran what".
