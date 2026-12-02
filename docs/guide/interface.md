@@ -365,6 +365,7 @@ it, and the terminals in tabs and split panes.
 | Ctrl+Shift+W                          | Close the tab                       |
 | Ctrl+Shift+M                          | Join or leave multi-send            |
 | Ctrl+Shift+Y                          | Open or close the command window    |
+| Ctrl+Shift+Q                          | Send the next key as it is (Ctrl+V sends ^V) |
 | Ctrl+Shift+N                          | Open the session in a window / Dock back |
 | Ctrl+= / Ctrl+- / Ctrl+0, Ctrl+scroll | Terminal font size                  |
 | Ctrl+Shift+F                          | Search the terminal's scrollback    |

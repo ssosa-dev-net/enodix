@@ -446,6 +446,8 @@ right_panel_hidden: true
             custom_colors: BTreeMap::new(),
             shortcuts: BTreeMap::new(),
             snippet_keys: BTreeMap::new(),
+            keymap: BTreeMap::new(),
+            keymap_resolved: BTreeMap::new(),
         }
     );
 }

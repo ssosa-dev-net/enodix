@@ -358,6 +358,47 @@ connection, so it reconnects by itself; one the device closes does not.
   bound: Preferences says why. A key bound to a snippet sends it once per
   press: holding it sends nothing more. Tooltips and the palette still name
   the default keys, and a separate session window keeps its own.
+- **Keymap**: under **Key bindings**, the **Keymap** maps any key to what you
+  choose: **text** typed into the session, a **snippet**, **Break** (serial and
+  telnet sessions; on others the terminal says there is none), or one of the
+  app's actions (a second key for it). Click the key field, press the keys,
+  choose what it does and press **Add**. It is yours alone, kept with your
+  other preferences on this computer; a workspace cannot remap keys.
+  - **Which keys.** A key with Ctrl or Alt, or a function key (F1 to F24) on
+    its own. Plain letters, digits and Shift alone are never mapped, so a
+    mapping cannot take over typing.
+  - **Text** is read with escapes: `\r` (Enter), `\n`, `\t`, `\e` (Escape),
+    `\a`, `\b`, `\f`, `\v`, `\0`, `\\` (a backslash), `\^` (a caret) and
+    `\xNN` (a byte; the bytes together must be UTF-8). `^C` style writes a
+    control character (`^V` is 0x16, `^[` Escape, `^?` DEL); a caret before
+    anything else is a caret. At most 256 bytes. `show version\r` types the
+    command and presses Enter. A slip (`\q`) is shown on the entry, which is
+    not in force until it is fixed.
+  - **It is typing.** A mapped text goes to the session as keys you pressed:
+    it reaches every member of the multi-send group, stops a paste or a
+    snippet's steps in progress, and is not asked about. A text that is
+    exactly one key's sequence (`\e[15~` is F5) is rewritten for the host's
+    terminal type like that key. A held key sends once.
+  - **A snippet** goes the way the snippet key does (a snippet with steps runs
+    its steps, with their checks).
+  - **Where it works.** In a connected terminal. A key pressed in a text field
+    (the command bar, a dialog) stays that field's. With no connected session
+    the key does what it did before.
+  - **Clashes.** Your keymap wins over the app's default keys: mapping Ctrl+K
+    takes it from the palette, whose action is then left without a key (the
+    key fields show it). A key you set for a shortcut or a snippet key, and the
+    keys the app keeps, stay theirs: the mapping is kept, marked **Not in
+    force** with the reason, and works once the clash is gone. Nothing you
+    entered is dropped.
+- **Send the next key as it is**: Ctrl+Shift+Q (movable under **Key bindings**
+  like the other shortcuts, or give it a mapping) makes the next key go to the
+  session as the terminal sends it: Ctrl+V is then 0x16 (`^V`), not a paste,
+  and Ctrl+C is 0x03 even with text selected. The terminal says "The next key
+  is sent as it is" while it waits. Modifier keys alone (Ctrl, Shift, Alt) do
+  not count. It ends with that key, or without sending anything when you
+  press Ctrl+Shift+Q again, click, switch tab or window, open a dialog or the
+  session closes. Escape does not cancel it, because Escape may be the key
+  you want to send.
 - **Colour scheme**: Preferences offers Solarized Dark and Light, Dracula,
   Nord and Gruvbox Dark besides the app's own colours (which follow its
   light or dark theme). **Own colours** sets the background, text, cursor,

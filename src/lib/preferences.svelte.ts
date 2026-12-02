@@ -12,6 +12,8 @@ import {
   type ColorScheme,
 } from "./colorSchemes";
 
+import type { KeyAction, ResolvedKey } from "./keyBindings";
+
 export type { ColorScheme };
 
 export type Theme = "system" | "light" | "dark";
@@ -75,6 +77,11 @@ export interface Preferences {
   shortcuts: Record<string, string>;
   /** Keys that send a snippet to the active session: chord → snippet name. */
   snippetKeys: Record<string, string>;
+  /** The keymap: chord → what the key does (#101). */
+  keymap: Record<string, KeyAction>;
+  /** What the core made of each keymap entry: the writes a string types,
+   * and why an entry is not in force. Read-only: worked out by the core. */
+  keymapResolved: Record<string, ResolvedKey>;
 }
 
 /** The core's limits (`enodix_core::preferences`), for the form. */
@@ -130,6 +137,8 @@ export const preferences = $state({
     customColors: {},
     shortcuts: {},
     snippetKeys: {},
+    keymap: {},
+    keymapResolved: {},
   } as Preferences,
   /** Whether the operating system is set to dark. */
   systemDark: systemDark.matches,

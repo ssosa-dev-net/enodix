@@ -1166,3 +1166,71 @@ plan asks), environment (strictest: production > staging > lab) }`;
   `TerminalSession.test.ts` ("a part of a paste to the sessions shown").
   Smoke: the end of `multiSend` (shortcut, written-not-sent, this session,
   group, Up recall, shown, Escape); written, not run (the orchestrator runs it).
+- Keymap and "send the next key as it is" (#101). Decision: one keymap per
+  user, in the preferences file (`keymap:` chord → `{kind: send|snippet|break|
+  action, ...}`); no workspace keymap (a shared file that remaps keys is one
+  more thing a workspace could misuse; a later issue). Core `keymap.rs`:
+  `KeyAction`, `decode_escapes` (`\r \n \t \e \a \b \f \v \0 \ \^ \xNN`, `^X`
+  notation with `^?` DEL; a caret before anything else is a caret; at most
+  `MAX_SEND_BYTES` = 256 bytes; the bytes must be UTF-8; empty and a lone
+  backslash are errors), `typed_chunks` (cuts the decoded text so that every
+  write is `paste::is_typing`: each CR, LF, CRLF, `ESC O M` and `ESC`+break
+  alone) and `resolve`. `Preferences.keymap` is what the user wrote;
+  `Preferences.keymap_resolved` (`chord → {chunks, problem}`) is derived in
+  `normalized()`, `skip_deserializing`, never saved, and is what the
+  interface acts on, so the interface holds no rule. Chords are
+  `normalize_chord`'s, so only Ctrl or Alt chords and F1–F24 alone can be
+  mapped (never plain letters, digits or Shift alone: no mapping can take
+  over typing; Insert/Home/PageUp bare are not offered for the same reason).
+  Clashes never drop an entry; `problem` says why it is not in force: a key
+  in `RESERVED_KEYS`, a chord of a moved shortcut or a snippet key (the older
+  bindings keep it), an unreadable string, an unknown action id. A default
+  shortcut key is not a clash: the user's mapping in force wins, and
+  `effective_shortcuts()` (and `chordFor(..., mapped)` in `keyBindings.ts`)
+  leaves that action without a key. Load drops only what is no mapping at all
+  (a value of the wrong shape, an unreadable chord, an empty text/name).
+  The editor refuses reserved chords as it records them (as for shortcuts);
+  the core still keeps one read from a hand-edited file, flagged.
+  Interface: `App.shortcut()` asks `mappedKey(event, keymap, keymapResolved,
+  reserved)` first (printed key, then position, only entries without a
+  `problem`). `send` is `TerminalSession.typeKeys(chunks)`: each chunk is a
+  `terminal.input(chunk, true)`, so it is typed input exactly like a key (the
+  core routes it to the multi-send group, a typed key stops a paste and a
+  snippet's steps, `isTyping` holds). Mapped bytes are NOT translated on
+  purpose beyond what typing gets: `keys.rs::route_input` rewrites input that
+  is exactly one special key's sequence for the host's terminal type (#109),
+  so a mapping `\e[15~` behaves as F5 on a vt100 host; longer text is sent as
+  it is. `snippet` goes to `sendSnippet` (the snippet path: `sendText` /
+  `runSteps` through the core's gates); `break` is `sendBreakKey()` (the
+  menu's `session.sendBreak()`; says "no break on this kind of session" on
+  others); `action` runs the shortcut action. Only while the tab is
+  connected, never from a text field outside `.xterm` (`typingElsewhere`),
+  and a held key (`repeat`) sends once (swallowed, not passed on).
+  "Send the next key as it is" is the shortcut action `send-next-key`
+  (default Ctrl+Shift+Q, `YIELDING_ACTIONS`, free in `RESERVED_KEYS`; Q for
+  quoted-insert, which is ^V/^Q in readline). `App.nextKey` holds the armed
+  tab; the capture handler lets the next non-modifier key through marked
+  `markRawKey(event)` (a `WeakSet`), and `TerminalSession`'s custom key
+  handler returns true for a raw key before `terminalKey`, so xterm.js
+  sends it (Ctrl+V is 0x16, Ctrl+C 0x03 with a selection, Ctrl+Shift+V
+  0x16). Ends with that key; the arming chord again (a held, repeating one
+  is swallowed, not a cancel); a click (`mousedown` capture), window blur, a
+  key outside the terminal, another tab, a dialog or palette, the session
+  leaving `connected`. Escape does not cancel (it may be the key to send).
+  Modifier presses (`isModifierKey`) keep it armed. Hint:
+  `[data-next-key-hint]` (prop `nextKeyArmed`). The Preferences editor is the
+  Keymap block of `PreferencesView.svelte` (`[data-keymap]`,
+  `[data-keymap-row=<chord>]`, `[data-keymap-problem]`, `[data-keymap-clash]`,
+  `[data-keymap-add]`, `name=preference-new-keymap-{key,kind,text,snippet,
+  action}`): kind of an entry is fixed (remove and add to change it). Known
+  limits: no keymap in session windows beyond what the shortcut path already
+  has; no per-host keymap; Insert/Home/End/PageUp/Down and the keypad cannot
+  be mapped bare; mapped text with a line break types each break as its own
+  write, so `\r` after text in a multi-send group follows the group's line
+  rules. Tests: core `user_keymap.rs`, `preferences.rs` (struct literal),
+  `keyBindings.test.ts` ("the keymap"), `PreferencesKeymap.test.ts`,
+  `TerminalSession.test.ts` ("keymap strings and the next key as it is").
+  Smoke (written, not run): in the key bindings block of `smoke.mjs`, after
+  the snippet key (Ctrl+V refused in the Keymap field, F5 mapped to
+  `later 0 keymap-f5-ok\r` typed once, the `keys` command receiving 0x16
+  after Ctrl+Shift+Q then Ctrl+V and the hint gone, the mapping removed).

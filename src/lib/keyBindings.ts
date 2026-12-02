@@ -48,7 +48,92 @@ export const SHORTCUT_ACTIONS: ShortcutAction[] = [
     chord: "Ctrl+Shift+Y",
     yields: true,
   },
+  {
+    id: "send-next-key",
+    name: "Send the next key as it is",
+    chord: "Ctrl+Shift+Q",
+    yields: true,
+  },
 ];
+
+/** What a mapped key does (`KeyAction` in the core, `keymap.rs`). */
+export type KeyAction =
+  | { kind: "send"; text: string }
+  | { kind: "snippet"; name: string }
+  | { kind: "break" }
+  | { kind: "action"; id: string };
+
+/** A mapping as the core settled it: what a string types, and why an entry
+ * is not in force (`problem`). */
+export interface ResolvedKey {
+  chunks: string[];
+  problem: string | null;
+}
+
+/** The mappings in force: those the core found no problem with. */
+export function activeKeys(
+  keymap: Record<string, KeyAction>,
+  resolved: Record<string, ResolvedKey>,
+): Record<string, KeyAction> {
+  return Object.fromEntries(
+    Object.entries(keymap).filter(
+      ([chord]) => resolved[chord] !== undefined && !resolved[chord].problem,
+    ),
+  );
+}
+
+/**
+ * The mapping a press runs, with the chord it was found by, or null. The
+ * printed key wins, then the key's place, like the other bindings; a key
+ * the app keeps (`reserved`) is never reached through its place.
+ */
+export function mappedKey(
+  event: KeyboardEvent,
+  keymap: Record<string, KeyAction>,
+  resolved: Record<string, ResolvedKey>,
+  reserved: string[] = [],
+): { chord: string; action: KeyAction; chunks: string[] } | null {
+  for (const chord of chordsOf(event)) {
+    const action = keymap[chord];
+    const found = resolved[chord];
+    if (action !== undefined && found && !found.problem) {
+      return { chord, action, chunks: found.chunks };
+    }
+    if (reserved.includes(chord)) break;
+  }
+  return null;
+}
+
+// "Send the next key as it is" (#101): the window marks the press that
+// follows, and the terminal leaves a marked press to xterm.js (so Ctrl+V is
+// ^V and Ctrl+C is ^C, not paste and copy).
+const rawKeys = new WeakSet<KeyboardEvent>();
+
+export function markRawKey(event: KeyboardEvent) {
+  rawKeys.add(event);
+}
+
+export function isRawKey(event: KeyboardEvent): boolean {
+  return rawKeys.has(event);
+}
+
+/** A press of a modifier key alone: it does not end "send the next key as
+ * it is", which waits for the key the modifiers are for. */
+export function isModifierKey(event: KeyboardEvent): boolean {
+  return [
+    "Shift",
+    "Control",
+    "Alt",
+    "AltGraph",
+    "Meta",
+    "OS",
+    "CapsLock",
+    "NumLock",
+    "ScrollLock",
+    "Fn",
+    "Dead",
+  ].includes(event.key);
+}
 
 const CODE_KEYS: Record<string, string> = {
   Comma: ",",
@@ -150,9 +235,10 @@ export function bindingOf(
   moved: Record<string, string>,
   snippetKeys: Record<string, string>,
   reserved: string[],
+  mapped: Record<string, unknown> = {},
 ): { action: string | null; snippet: string | null } {
   for (const chord of chordsOf(event)) {
-    const action = actionFor(chord, moved, snippetKeys);
+    const action = actionFor(chord, moved, snippetKeys, mapped);
     const snippet = snippetKeys[chord] ?? null;
     if (action !== null || snippet !== null) return { action, snippet };
     if (reserved.includes(chord)) break;
@@ -166,24 +252,30 @@ export function actionFor(
   chord: string,
   moved: Record<string, string>,
   snippetKeys: Record<string, string> = {},
+  mapped: Record<string, unknown> = {},
 ): string | null {
   for (const action of SHORTCUT_ACTIONS) {
-    if (chordFor(action.id, moved, snippetKeys) === chord) return action.id;
+    if (chordFor(action.id, moved, snippetKeys, mapped) === chord)
+      return action.id;
   }
   return null;
 }
 
 /** The key an action has now: its own if the user moved it, else its
  * default, which an action that yields gives up (empty) when the user's
- * snippet key or another moved action has it. */
+ * snippet key or another moved action has it, and any action when a mapping
+ * in force (`mapped`) has it. */
 export function chordFor(
   id: string,
   moved: Record<string, string>,
   snippetKeys: Record<string, string> = {},
+  mapped: Record<string, unknown> = {},
 ): string {
   if (moved[id] !== undefined) return moved[id];
   const action = SHORTCUT_ACTIONS.find((each) => each.id === id);
   if (!action) return "";
+  // A mapping in force is the user's own key, which wins over any default.
+  if (mapped[action.chord] !== undefined) return "";
   if (
     action.yields &&
     (snippetKeys[action.chord] !== undefined ||

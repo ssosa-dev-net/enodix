@@ -9,6 +9,7 @@ import { SvelteMap } from "svelte/reactivity";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import TerminalSession from "./TerminalSession.svelte";
 import { groupView } from "./groupState.svelte";
+import { markRawKey } from "./keyBindings";
 import { preferences } from "./preferences.svelte";
 import type { PasteSafety } from "./workspace";
 import plans from "../test/paste-plans.json";
@@ -108,6 +109,8 @@ interface Terminal {
     checked?: boolean;
     run(): void;
   }[];
+  typeKeys(chunks: string[]): boolean;
+  sendBreakKey(): boolean;
   moveRefusal(): string | null;
   handOver(): Promise<{ id: number; snapshot: string } | null>;
 }
@@ -126,6 +129,7 @@ async function openTab(
     focused?: boolean;
     onbell?: () => void;
     onactivity?: () => void;
+    nextKeyArmed?: boolean;
   } = {},
 ) {
   const open = pending<unknown>();
@@ -160,6 +164,9 @@ async function openTab(
       focused: props.focused ?? true,
       onbell: props.onbell,
       onactivity: props.onactivity,
+      get nextKeyArmed() {
+        return props.nextKeyArmed ?? false;
+      },
       ondismiss: () => {},
     },
   });
@@ -2542,5 +2549,95 @@ describe("a host whose address changed (#93)", () => {
     expect(document.querySelector("[data-session-advice]")?.textContent).toBe(
       "Confirm the new address",
     );
+  });
+});
+
+// A keymap string and "send the next key as it is" (#101): the window
+// decides which key it is; the terminal types the string as keys (typed
+// input, in the writes typing is made of) and leaves a marked key to xterm.js.
+describe("keymap strings and the next key as it is (#101)", () => {
+  /** A press of Ctrl and `letter`, the window's mark on it if `raw`. */
+  function ctrl(letter: string, code: string, keyCode: number, raw: boolean) {
+    const event = new KeyboardEvent("keydown", {
+      key: letter,
+      code,
+      keyCode,
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    if (raw) markRawKey(event);
+    return event;
+  }
+
+  test("a mapped string is typed input, each write on its own", async () => {
+    const tab = await openTab();
+    await tab.connect();
+
+    expect(tab.terminal.typeKeys(["show version", "\r"])).toBe(true);
+    await settle();
+
+    expect(sent()).toEqual([
+      { id: ID, text: "show version", origin: "typed" },
+      { id: ID, text: "\r", origin: "typed" },
+    ]);
+  });
+
+  test("nothing is typed into a session that is not connected", async () => {
+    const tab = await openTab();
+    expect(tab.terminal.typeKeys(["x"])).toBe(false);
+    await tab.connect();
+    expect(sent()).toEqual([]);
+  });
+
+  test("a marked Ctrl+V is ^V to the session, not a paste", async () => {
+    clipboard = "show version";
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.textarea.dispatchEvent(ctrl("v", "KeyV", 86, true));
+    await settle();
+
+    expect(sent()).toEqual([{ id: ID, text: "\x16", origin: "typed" }]);
+    expect(shell.called("paste_plan")).toEqual([]);
+  });
+
+  test("an unmarked Ctrl+V still pastes", async () => {
+    clipboard = "show version";
+    const tab = await openTab();
+    await tab.connect();
+
+    tab.textarea.dispatchEvent(ctrl("v", "KeyV", 86, false));
+    await settle();
+
+    expect(sent().map((each) => each.text)).not.toContain("\x16");
+    expect(pasted().map((each) => each.text)).toEqual(["show version"]);
+  });
+
+  test("a marked Ctrl+C is ^C", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    tab.textarea.dispatchEvent(ctrl("c", "KeyC", 67, true));
+    await settle();
+    expect(sent().map((each) => each.text)).toEqual(["\x03"]);
+  });
+
+  test("while armed the terminal says so", async () => {
+    await openTab({ nextKeyArmed: true });
+    const hint = document.querySelector("[data-next-key-hint]");
+    expect(hint?.textContent).toContain("The next key is sent as it is");
+  });
+
+  test("it says nothing when not armed", async () => {
+    await openTab();
+    expect(document.querySelector("[data-next-key-hint]")).toBeNull();
+  });
+
+  test("a mapped Break on a session with no break sends none", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    expect(tab.terminal.sendBreakKey()).toBe(true);
+    await settle();
+    expect(shell.called("session_break")).toEqual([]);
   });
 });

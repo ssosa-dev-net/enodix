@@ -19,9 +19,11 @@
   } from "./colorSchemes";
   import {
     actionFor,
+    activeKeys,
     chordFor,
     chordOf,
     SHORTCUT_ACTIONS,
+    type KeyAction,
   } from "./keyBindings";
   import { inventory } from "./inventory.svelte";
   import { localShells, type LocalShell } from "./session";
@@ -71,6 +73,9 @@
     void changePreferences({ customColors: rest });
   }
 
+  /** The keymap entries in force: they take their keys from the defaults. */
+  const inForce = $derived(activeKeys(current.keymap, current.keymapResolved));
+
   const snippetNames = $derived(
     (inventory.workspace?.snippets ?? []).map((snippet) => snippet.name),
   );
@@ -102,7 +107,12 @@
 
   /** What a chord is bound to now, for a warning on a clash. */
   function boundTo(chord: string, except: string): string | null {
-    const action = actionFor(chord, current.shortcuts, current.snippetKeys);
+    const action = actionFor(
+      chord,
+      current.shortcuts,
+      current.snippetKeys,
+      inForce,
+    );
     if (action !== null && action !== except) {
       return SHORTCUT_ACTIONS.find((each) => each.id === action)!.name;
     }
@@ -133,6 +143,68 @@
 
   let newChord = $state("");
   let newSnippet = $state("");
+
+  // The keymap (#101).
+  type Kind = KeyAction["kind"];
+  const KINDS: [Kind, string][] = [
+    ["send", "Sends text"],
+    ["snippet", "Sends a snippet"],
+    ["break", "Sends Break"],
+    ["action", "Runs an action"],
+  ];
+  let mapChord = $state("");
+  let mapKind = $state<Kind>("send");
+  let mapValue = $state("");
+
+  /** The mapping a kind and its value make; null while the value is
+   * missing. */
+  function actionOf(kind: Kind, value: string): KeyAction | null {
+    if (kind === "break") return { kind };
+    if (value === "") return null;
+    if (kind === "send") return { kind, text: value };
+    if (kind === "snippet") return { kind, name: value };
+    return { kind, id: value };
+  }
+
+  function setMapping(chord: string, action: KeyAction) {
+    void changePreferences({ keymap: { ...current.keymap, [chord]: action } });
+  }
+
+  function removeMapping(chord: string) {
+    const { [chord]: _gone, ...rest } = current.keymap;
+    void changePreferences({ keymap: rest });
+  }
+
+  /** Which default key a mapping has taken over, for its row. */
+  function takenDefault(chord: string): string | null {
+    return (
+      SHORTCUT_ACTIONS.find(
+        (each) =>
+          each.chord === chord && current.shortcuts[each.id] === undefined,
+      )?.name ?? null
+    );
+  }
+
+  /** What a key to map would take over: another mapping, a key the user set
+   * or a default key of the app's. */
+  function mappingClash(chord: string): string | null {
+    if (chord === "") return null;
+    if (current.keymap[chord] !== undefined)
+      return `Replaces the mapping already on ${chord}`;
+    const name = takenDefault(chord);
+    if (name) return `Takes the key of ${name}`;
+    const taken = boundTo(chord, "");
+    return taken !== null
+      ? `${chord} is now ${taken}: the mapping waits`
+      : null;
+  }
+
+  function bytesOf(chord: string): number {
+    return (current.keymapResolved[chord]?.chunks ?? []).reduce(
+      (total, chunk) => total + new TextEncoder().encode(chunk).length,
+      0,
+    );
+  }
 
   const SHORTCUTS: [string, string][] = [
     ["Copy", "Ctrl+Shift+C, Ctrl+Insert, or Ctrl+C with text selected"],
@@ -233,7 +305,8 @@
       <details class="colors" data-key-bindings>
         <summary>
           Key bindings{Object.keys(current.shortcuts).length +
-            Object.keys(current.snippetKeys).length >
+            Object.keys(current.snippetKeys).length +
+            Object.keys(current.keymap).length >
           0
             ? " (changed)"
             : ""}
@@ -255,6 +328,7 @@
               action.id,
               current.shortcuts,
               current.snippetKeys,
+              inForce,
             )}
             <label for="preference-key-{action.id}">{action.name}</label>
             <span class="binding">
@@ -329,6 +403,156 @@
                 newSnippet = "";
               }}>Add</button
             >
+          </span>
+        </div>
+        <h3>Keymap</h3>
+        <p class="hint">
+          Any key with Ctrl or Alt, or a function key on its own, can send text,
+          a snippet or Break, or run an action. Text is typed into the session
+          as keys are, so it also reaches the multi-send group. Write a line
+          break as \r; the escapes are \r \n \t \e \a \b \f \v \0 \\ \xNN and ^C
+          style for control keys (\^ for a caret). A key of yours takes the
+          default key of an app action; the key of a shortcut or snippet key
+          above, and the keys the app keeps, stay theirs, and the mapping waits
+          with its reason shown. Use the key for "Send the next key as it is" to
+          send a key such as Ctrl+V as it is.
+        </p>
+        <div class="bindings" data-keymap>
+          {#each Object.entries(current.keymap) as [chord, action] (chord)}
+            {@const resolved = current.keymapResolved[chord]}
+            <span class="chord" data-keymap-chord={chord}>{chord}</span>
+            <span class="binding" data-keymap-row={chord}>
+              <span class="kind"
+                >{KINDS.find(([kind]) => kind === action.kind)?.[1]}</span
+              >
+              {#if action.kind === "send"}
+                <input
+                  name="preference-keymap-text-{chord}"
+                  aria-label="Text {chord} sends"
+                  value={action.text}
+                  spellcheck="false"
+                  onchange={(event) => {
+                    const text = event.currentTarget.value;
+                    if (text === "") event.currentTarget.value = action.text;
+                    else setMapping(chord, { kind: "send", text });
+                  }}
+                />
+                {#if resolved && !resolved.problem}
+                  <span class="hint">{bytesOf(chord)} bytes</span>
+                {/if}
+              {:else if action.kind === "snippet"}
+                <select
+                  name="preference-keymap-snippet-{chord}"
+                  aria-label="Snippet {chord} sends"
+                  value={action.name}
+                  onchange={(event) =>
+                    setMapping(chord, {
+                      kind: "snippet",
+                      name: event.currentTarget.value,
+                    })}
+                >
+                  {#if !snippetNames.includes(action.name)}
+                    <option value={action.name}>{action.name || "…"}</option>
+                  {/if}
+                  {#each snippetNames as name (name)}
+                    <option value={name}>{name}</option>
+                  {/each}
+                </select>
+                {#if !snippetNames.includes(action.name)}
+                  <span class="clash">no such snippet</span>
+                {/if}
+              {:else if action.kind === "action"}
+                <select
+                  name="preference-keymap-action-{chord}"
+                  aria-label="Action {chord} runs"
+                  value={action.id}
+                  onchange={(event) =>
+                    setMapping(chord, {
+                      kind: "action",
+                      id: event.currentTarget.value,
+                    })}
+                >
+                  {#each SHORTCUT_ACTIONS as each (each.id)}
+                    <option value={each.id}>{each.name}</option>
+                  {/each}
+                  {#if !SHORTCUT_ACTIONS.some((each) => each.id === action.id)}
+                    <option value={action.id}>{action.id}</option>
+                  {/if}
+                </select>
+              {/if}
+              <button type="button" onclick={() => removeMapping(chord)}
+                >Remove</button
+              >
+              {#if resolved?.problem}
+                <span class="clash" role="status" data-keymap-problem
+                  >Not in force: {resolved.problem}</span
+                >
+              {:else if takenDefault(chord)}
+                <span class="clash" data-keymap-takes
+                  >Takes the key of {takenDefault(chord)}</span
+                >
+              {/if}
+            </span>
+          {/each}
+          <input
+            name="preference-new-keymap-key"
+            data-chord-capture
+            readonly
+            placeholder="Press keys"
+            value={mapChord}
+            onkeydown={(event) => {
+              const next = allowed(captureChord(event));
+              if (next !== null) mapChord = next;
+            }}
+          />
+          <span class="binding">
+            <select name="preference-new-keymap-kind" bind:value={mapKind}>
+              {#each KINDS as [kind, label] (kind)}
+                <option value={kind}>{label}</option>
+              {/each}
+            </select>
+            {#if mapKind === "send"}
+              <input
+                name="preference-new-keymap-text"
+                placeholder={"Text, as in show version\\r"}
+                spellcheck="false"
+                bind:value={mapValue}
+              />
+            {:else if mapKind === "snippet"}
+              <select
+                name="preference-new-keymap-snippet"
+                bind:value={mapValue}
+              >
+                <option value="">Snippet…</option>
+                {#each snippetNames as name (name)}
+                  <option value={name}>{name}</option>
+                {/each}
+              </select>
+            {:else if mapKind === "action"}
+              <select name="preference-new-keymap-action" bind:value={mapValue}>
+                <option value="">Action…</option>
+                {#each SHORTCUT_ACTIONS as each (each.id)}
+                  <option value={each.id}>{each.name}</option>
+                {/each}
+              </select>
+            {/if}
+            <button
+              type="button"
+              data-keymap-add
+              disabled={mapChord === "" || actionOf(mapKind, mapValue) === null}
+              onclick={() => {
+                const made = actionOf(mapKind, mapValue);
+                if (made === null) return;
+                setMapping(mapChord, made);
+                mapChord = "";
+                mapValue = "";
+              }}>Add</button
+            >
+            {#if mappingClash(mapChord)}
+              <span class="clash" role="status" data-keymap-clash
+                >{mappingClash(mapChord)}</span
+              >
+            {/if}
           </span>
         </div>
       </details>

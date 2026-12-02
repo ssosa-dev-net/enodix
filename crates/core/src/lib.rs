@@ -19,6 +19,7 @@ pub mod history;
 pub mod import;
 pub mod inventory;
 pub mod job;
+pub mod keymap;
 pub mod keys;
 pub mod known_hosts;
 pub mod layout;

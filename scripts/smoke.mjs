@@ -209,6 +209,7 @@ async function pressKey(evaluate, key, code = key, modifiers = 0) {
     Home: 36,
     End: 35,
     Tab: 9,
+    F5: 116,
   };
   const press = {
     key,
@@ -17480,6 +17481,102 @@ async function screensOf080({
   step(
     "a key bound to a one-line snippet sent it once to the connected session",
   );
+
+  // ---- The keymap (#101): F5 mapped to a string reaches the device once; a
+  // key the app keeps is refused in the editor; "send the next key as it
+  // is" makes Ctrl+V reach the device as 0x16 instead of pasting.
+  await openPreferences(evaluate);
+  if (!(await exists(`${bindings}[open]`)))
+    await mouseClick(evaluate, `${bindings} summary`);
+  const mapKey = `${bindings} [name=preference-new-keymap-key]`;
+  await mouseClick(evaluate, mapKey);
+  await pressKey(evaluate, "V", "KeyV", CTRL);
+  await until("Ctrl+V refused in the keymap", async () =>
+    (await text(`${bindings} [data-key-refused]`)).includes(
+      "Ctrl+V is kept by the app: it pastes.",
+    ),
+  );
+  if ((await valueOf(mapKey)) !== "") {
+    fail(`a refused key was recorded: ${await valueOf(mapKey)}`);
+  }
+  await pressKey(evaluate, "F5", "F5");
+  await until("F5 recorded", async () => (await valueOf(mapKey)) === "F5");
+  await evaluate(`(() => {
+    const input = document.querySelector(${JSON.stringify(`${bindings} [name=preference-new-keymap-text]`)});
+    input.value = "later 0 keymap-f5-ok\\r";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await mouseClick(evaluate, `${bindings} [data-keymap-add]`);
+  await until("the F5 mapping listed", () =>
+    exists(`${bindings} [data-keymap-row="F5"]`),
+  );
+  await screenshot("keymap");
+  await closePreferences(evaluate);
+  await evaluate(
+    `document.querySelector("${SHOWN_SESSION} .xterm textarea")?.focus()`,
+  );
+  await until("the session's terminal has the keys", () =>
+    evaluate(`!!document.activeElement?.closest("${SHOWN_SESSION}")`),
+  );
+  const mapSends = async () => {
+    const shownNow = await screen();
+    return {
+      typed: shownNow.split("later 0 keymap-f5-ok").length - 1,
+      output: [...shownNow.matchAll(/(?<!later 0 )keymap-f5-ok/g)].length,
+    };
+  };
+  await pressKey(evaluate, "F5", "F5");
+  await until(
+    "the mapped string's output",
+    async () => (await mapSends()).output >= 1,
+  );
+  await sleep(1500);
+  const mapped = await mapSends();
+  if (mapped.typed !== 1 || mapped.output !== 1) {
+    fail(`F5 sent its string ${JSON.stringify(mapped)}`);
+  }
+  step("F5 mapped to a string typed it once into the connected session");
+
+  // Send the next key as it is: Ctrl+V is 0x16 (the keys command shows each
+  // chunk the device receives in hex).
+  await type("keys\r");
+  await until("the keys command running", async () =>
+    /keys\s*$/.test((await screen()).trimEnd()),
+  );
+  const keyLines = async () => (await screen()).match(/key [0-9a-f]+/g) ?? [];
+  const keysBefore = (await keyLines()).length;
+  await pressKey(evaluate, "Q", "KeyQ", CTRL | SHIFT);
+  await until("the hint that the next key goes as it is", () =>
+    exists("[data-next-key-hint]"),
+  );
+  await pressKey(evaluate, "V", "KeyV", CTRL);
+  await until("Ctrl+V reached the device as 0x16", async () => {
+    const lines = await keyLines();
+    return lines.length > keysBefore && lines.at(-1) === "key 16";
+  });
+  await until(
+    "the hint gone after the key",
+    async () => !(await exists("[data-next-key-hint]")),
+  );
+  await type("q");
+  await until("the prompt after keys", async () =>
+    /q\s*test-ssh\$/.test(await screen()),
+  );
+  step("send the next key as it is sent Ctrl+V to the device as 0x16");
+
+  await openPreferences(evaluate);
+  if (!(await exists(`${bindings}[open]`)))
+    await mouseClick(evaluate, `${bindings} summary`);
+  await mouseClickElement(
+    evaluate,
+    `document.querySelector(${JSON.stringify(`${bindings} [data-keymap-row="F5"] button`)})`,
+    "the F5 mapping's Remove",
+  );
+  await until(
+    "the F5 mapping removed",
+    async () => !(await exists(`${bindings} [data-keymap-row="F5"]`)),
+  );
+  await closePreferences(evaluate);
 
   // Everything back as it was, for the parts after this one.
   await openPreferences(evaluate);
