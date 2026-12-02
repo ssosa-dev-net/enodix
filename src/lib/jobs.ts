@@ -605,7 +605,15 @@ export function compareHostConfigs(first: string, second: string) {
   return invoke<HostComparison>("config_compare_hosts", { first, second });
 }
 
-/** Copies a version into `folder`; the copy's path. */
+/**
+ * The text of a version as it leaves the app for the clipboard: with its
+ * secrets masked when the preference "mask secrets in copies" is on.
+ */
+export function configTextForExport(host: string, version: string) {
+  return invoke<string>("config_text_for_export", { host, version });
+}
+
+/** Copies a version into `folder`; the copy's path (masked per the preference). */
 export function exportConfig(host: string, version: string, folder: string) {
   return invoke<string>("config_export", { host, version, folder });
 }

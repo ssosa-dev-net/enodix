@@ -397,7 +397,7 @@
           name="preference-config-git-repository"
           placeholder="Off: no repository"
           value={current.configGitRepository}
-          title="A local git repository folder: each config backup run writes the newest configuration of its hosts there and makes one commit. Never pushed. Holds what the history holds, passwords included."
+          title="A local git repository folder: each config backup run writes the newest configuration of its hosts there and makes one commit. Never pushed. Secrets are masked unless the box below is cleared."
           onchange={(event) =>
             changePreferences({
               configGitRepository: event.currentTarget.value.trim(),
@@ -407,6 +407,34 @@
           >Browse…</button
         >
       </span>
+
+      <span></span>
+      <label class="check">
+        <input
+          type="checkbox"
+          name="preference-config-git-mask"
+          checked={current.configGitMaskSecrets}
+          onchange={(event) =>
+            changePreferences({
+              configGitMaskSecrets: event.currentTarget.checked,
+            })}
+        />
+        Mask secrets in the git store
+      </label>
+
+      <span></span>
+      <label class="check">
+        <input
+          type="checkbox"
+          name="preference-config-export-mask"
+          checked={current.configExportMaskSecrets}
+          onchange={(event) =>
+            changePreferences({
+              configExportMaskSecrets: event.currentTarget.checked,
+            })}
+        />
+        Mask secrets in configurations saved or copied from the history
+      </label>
 
       <span></span>
       <label class="check">

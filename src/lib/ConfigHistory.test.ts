@@ -233,3 +233,27 @@ test("the search opens from the history and needs a click", async () => {
   flushSync();
   expect(document.querySelector("[data-config-search]")).not.toBeNull();
 });
+
+test("copying a version asks the core for its text to leave the app", async () => {
+  shell.answer("config_versions", () => [
+    { id: "2026-05-01_10-00-00Z", lines: 2, bytes: 20 },
+  ]);
+  shell.answer("config_version", () => "enable secret 5 $1$abc\n");
+  shell.answer("config_text_for_export", () => "enable secret 5 <masked>\n");
+  shell.answer("config_backed_up", () => []);
+  component = mount(ConfigHistory, {
+    target: document.body,
+    props: { host: "r1.yaml" },
+  });
+  await settle();
+  await settle();
+  flushSync();
+  document
+    .querySelector<HTMLButtonElement>("[data-config-action=copy]")!
+    .click();
+  await settle();
+  expect(shell.called("config_text_for_export")[0].args).toEqual({
+    host: "r1.yaml",
+    version: "2026-05-01_10-00-00Z",
+  });
+});

@@ -2692,14 +2692,33 @@ fn config_compare_hosts(
 fn config_export(
     shell: State<'_, Shell>,
     configs: State<'_, Configs>,
+    preferred: State<'_, UserPreferences>,
     host: HostId,
     version: String,
     folder: PathBuf,
 ) -> Result<String, String> {
+    let masked = preferred.lock().config_export_mask_secrets;
     configs
         .0
-        .export(&workspace_id(&shell)?, &host, &version, &folder)
+        .export_masked(&workspace_id(&shell)?, &host, &version, &folder, masked)
         .map(|copy| copy.display().to_string())
+        .map_err(|error| error.to_string())
+}
+
+/// The text of one kept version as it leaves the app for the clipboard
+/// (#163): with its secrets masked when the preference says so.
+#[tauri::command]
+fn config_text_for_export(
+    shell: State<'_, Shell>,
+    configs: State<'_, Configs>,
+    preferred: State<'_, UserPreferences>,
+    host: HostId,
+    version: String,
+) -> Result<String, String> {
+    let masked = preferred.lock().config_export_mask_secrets;
+    configs
+        .0
+        .read_for_export(&workspace_id(&shell)?, &host, &version, masked)
         .map_err(|error| error.to_string())
 }
 
@@ -4321,6 +4340,9 @@ fn adopt_preferences(
     app.state::<Configs>()
         .0
         .set_git_repository(git_repository_of(&next));
+    app.state::<Configs>()
+        .0
+        .set_git_masking(next.config_git_mask_secrets);
     // Saved: from here on these are the preferences, whatever the frame does.
     *current = next.clone();
     if theme_changed {
@@ -5085,6 +5107,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.state::<Configs>()
                 .0
                 .set_git_repository(git_repository_of(&preferences));
+            app.state::<Configs>()
+                .0
+                .set_git_masking(preferences.config_git_mask_secrets);
             let theme = window_theme(preferences.theme);
             app.manage(UserPreferences(Mutex::new(preferences)));
             let program_folder = std::env::current_exe()?
@@ -5346,6 +5371,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             config_search,
             config_compare_hosts,
             config_export,
+            config_text_for_export,
             scrollback_save,
             host_web_links,
             web_link_open,

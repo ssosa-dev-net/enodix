@@ -4882,6 +4882,33 @@ async function updateCheck({ evaluate, text, screenshot, step }) {
         `document.querySelector(${JSON.stringify(gitField)})?.value`,
       )) === gitFolder,
   );
+  // Masking secrets (#163): on for the git store as it starts, off for
+  // copies; ticking the second is saved.
+  await until(
+    "the mask boxes at their defaults",
+    async () =>
+      (await evaluate(`(() => {
+        const git = document.querySelector("[name=preference-config-git-mask]");
+        const out = document.querySelector("[name=preference-config-export-mask]");
+        return !!git && !!out && git.checked && !out.checked;
+      })()`)) === true,
+  );
+  await evaluate(
+    `document.querySelector("[name=preference-config-export-mask]").click()`,
+  );
+  await until("the export mask saved", () =>
+    readFileSync(join(appData, "preferences.yaml"), "utf8").includes(
+      "config_export_mask_secrets: true",
+    ),
+  );
+  await evaluate(
+    `document.querySelector("[name=preference-config-export-mask]").click()`,
+  );
+  await until("the export mask cleared again", () =>
+    readFileSync(join(appData, "preferences.yaml"), "utf8").includes(
+      "config_export_mask_secrets: false",
+    ),
+  );
   await setGitFolder("");
   await until("the git folder cleared", () =>
     evaluate(
