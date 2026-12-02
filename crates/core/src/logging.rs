@@ -13,10 +13,16 @@
 //! within a line are applied ([`PlainText`]). Logs can hold secrets the
 //! device shows on screen.
 
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+use tokio::sync::oneshot;
 
 use crate::workspace::{forbidden_in_file_names, is_device_name, HostId, Workspace};
 
@@ -117,14 +123,72 @@ pub struct SessionLog {
     folder: Arc<Mutex<PathBuf>>,
     /// Write the time before each line.
     timestamps: bool,
+    /// What each log file is written through, if not the file itself.
+    sink: Option<Sink>,
+    /// The most output waiting to be written, in bytes.
+    queue_limit: usize,
 }
+
+/// How a log file is written: a function from the file to what the logger
+/// writes to (see [`SessionLog::with_sink`]).
+#[derive(Clone)]
+struct Sink(Arc<dyn Fn(File) -> Box<dyn Write + Send> + Send + Sync>);
+
+impl std::fmt::Debug for Sink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sink")
+    }
+}
+
+/// How much of one session's output may wait to be written before its log
+/// gives up (a disk or share that cannot keep up must not hold the session
+/// back, #155).
+const QUEUE_LIMIT: usize = 16 << 20;
+
+/// How much output all session logs together may hold waiting to be
+/// written: many sessions logging to one stalled share must not fill the
+/// memory. A log that would go beyond it gives up as when its own queue
+/// is full.
+const TOTAL_LIMIT: usize = 256 << 20;
+
+/// The output waiting to be written in all session logs, in bytes.
+static TOTAL_QUEUED: AtomicUsize = AtomicUsize::new(0);
+
+/// How long a closing session waits for its log to be written. A disk or
+/// share whose writes never return must not keep the session from
+/// closing: the log is then given up and left to its thread.
+const FINISH_LIMIT: Duration = Duration::from_secs(3);
 
 impl SessionLog {
     fn new(folder: PathBuf) -> Self {
         Self {
             folder: Arc::new(Mutex::new(folder)),
             timestamps: false,
+            sink: None,
+            queue_limit: QUEUE_LIMIT,
         }
+    }
+
+    /// The same log, writing through `sink` instead of straight to each
+    /// file: it gets the open file and returns what is written to. For
+    /// tests of a slow or failing disk; the writes are on the log's own
+    /// thread.
+    #[must_use]
+    pub fn with_sink(
+        mut self,
+        sink: impl Fn(File) -> Box<dyn Write + Send> + Send + Sync + 'static,
+    ) -> Self {
+        self.sink = Some(Sink(Arc::new(sink)));
+        self
+    }
+
+    /// The same log, giving up ("Not logging") once more than `bytes` of
+    /// output wait to be written. The default is 16 MiB (and all logs
+    /// together hold at most 256 MiB).
+    #[must_use]
+    pub fn with_queue_limit(mut self, bytes: usize) -> Self {
+        self.queue_limit = bytes;
+        self
     }
 
     /// The same log, writing the local time (`YYYY-MM-DD HH:MM:SS`, in
@@ -181,47 +245,198 @@ impl LogFailure {
     }
 }
 
-/// Writes one connection's output to its log file. The file may be moved
-/// while it is open (with the host's logs): writing goes on into it there.
+/// Tells the session's owner that logging stopped, once.
+pub(crate) struct LogReporter {
+    report: Box<dyn Fn(LogFailure) + Send + Sync>,
+    reported: AtomicBool,
+}
+
+impl LogReporter {
+    pub(crate) fn new(report: impl Fn(LogFailure) + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            report: Box::new(report),
+            reported: AtomicBool::new(false),
+        })
+    }
+
+    fn report(&self, failure: LogFailure) {
+        if !self.reported.swap(true, Ordering::AcqRel) {
+            (self.report)(failure);
+        }
+    }
+}
+
+/// What the logger's thread is given: output, and the time it was read
+/// (when lines are stamped).
+struct Message {
+    bytes: Vec<u8>,
+    at: Option<chrono::DateTime<chrono::Local>>,
+}
+
+/// The output waiting for the logger's thread, shared with the session.
+struct Queue {
+    messages: VecDeque<Message>,
+    /// Their bytes, counted in [`TOTAL_QUEUED`] too.
+    bytes: usize,
+    /// No more output comes: what is queued is written, then the file is
+    /// closed.
+    closed: bool,
+    /// The log was given up: what was queued is dropped (its memory freed
+    /// at once) and nothing more is written; the thread closes the file
+    /// once the write it is in returns, if ever.
+    abandoned: bool,
+}
+
+struct Shared {
+    queue: Mutex<Queue>,
+    ready: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn close(&self) {
+        self.lock().closed = true;
+        self.ready.notify_all();
+    }
+
+    fn abandon(&self) {
+        let dropped = {
+            let mut queue = self.lock();
+            queue.abandoned = true;
+            TOTAL_QUEUED.fetch_sub(queue.bytes, Ordering::AcqRel);
+            queue.bytes = 0;
+            std::mem::take(&mut queue.messages)
+        };
+        drop(dropped);
+        self.ready.notify_all();
+    }
+
+    /// The next output to write, waiting for it; `None` once closed and
+    /// written, or given up.
+    fn next(&self) -> Option<Message> {
+        let mut queue = self.lock();
+        loop {
+            if queue.abandoned {
+                return None;
+            }
+            if let Some(message) = queue.messages.pop_front() {
+                queue.bytes -= message.bytes.len();
+                TOTAL_QUEUED.fetch_sub(message.bytes.len(), Ordering::AcqRel);
+                return Some(message);
+            }
+            if queue.closed {
+                return None;
+            }
+            queue = self
+                .ready
+                .wait(queue)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// Writes one connection's output to its log file, on a thread of its own:
+/// a slow disk or share never holds the reading of the device back (#155).
+/// Output waits in a queue of at most [`SessionLog::with_queue_limit`]
+/// bytes (and [`TOTAL_LIMIT`] for all logs); a queue that stays full ends
+/// the logging, reported like any other failure, and what it held is
+/// dropped. The file may be moved while it is open (with the host's
+/// logs): writing goes on into it there.
 pub(crate) struct Logger {
-    file: File,
+    shared: Arc<Shared>,
+    /// The log gave up or failed: nothing more is queued.
+    stopped: bool,
+    limit: usize,
+    timestamps: bool,
+    reporter: Arc<LogReporter>,
+    /// Resolves once the thread has closed the file.
+    done: Option<oneshot::Receiver<()>>,
     /// The session's log, and the file's name in its folder.
     log: SessionLog,
     name: String,
+}
+
+/// The logger's thread: owns the file and the text.
+struct Writer {
+    file: File,
+    sink: Box<dyn Write + Send>,
+    log: SessionLog,
+    name: String,
     text: PlainText,
-    timestamps: bool,
+    reporter: Arc<LogReporter>,
 }
 
 impl Logger {
-    /// Creates the log file for a connection starting now.
-    pub(crate) fn start(log: &SessionLog) -> Result<Self, LogFailure> {
+    /// Creates the log file for a connection starting now, and the thread
+    /// that writes it. Failures after this are given to `reporter`.
+    pub(crate) fn start(log: &SessionLog, reporter: Arc<LogReporter>) -> Result<Self, LogFailure> {
         let folder = log.folder();
         fs::create_dir_all(&folder).map_err(|error| LogFailure::new(&folder, &error))?;
         let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
         let mut attempt = 1;
-        loop {
+        let (file, name) = loop {
             let name = match attempt {
                 1 => format!("{stamp}.log"),
                 n => format!("{stamp}_{n}.log"),
             };
             let path = folder.join(&name);
             match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => {
-                    return Ok(Self {
-                        file,
-                        log: log.clone(),
-                        name,
-                        text: PlainText::new(),
-                        timestamps: log.timestamps,
-                    })
-                }
+                Ok(file) => break (file, name),
                 // Another connection started in the same second.
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempt < 1000 => {
                     attempt += 1;
                 }
                 Err(error) => return Err(LogFailure::new(&path, &error)),
             }
-        }
+        };
+        let failure = |error: &io::Error| LogFailure::new(&folder.join(&name), error);
+        let handle = file.try_clone().map_err(|error| failure(&error))?;
+        let sink: Box<dyn Write + Send> = match &log.sink {
+            None => Box::new(handle),
+            Some(Sink(wrap)) => wrap(handle),
+        };
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(Queue {
+                messages: VecDeque::new(),
+                bytes: 0,
+                closed: false,
+                abandoned: false,
+            }),
+            ready: Condvar::new(),
+        });
+        let (done, finished) = oneshot::channel();
+        let writer = Writer {
+            file,
+            sink,
+            log: log.clone(),
+            name: name.clone(),
+            text: PlainText::new(),
+            reporter: reporter.clone(),
+        };
+        // Detached: closing waits for it only so long (`finish`).
+        thread::Builder::new()
+            .name("session log".into())
+            .spawn({
+                let shared = shared.clone();
+                move || {
+                    writer.run(&shared);
+                    let _ = done.send(());
+                }
+            })
+            .map_err(|error| failure(&error))?;
+        Ok(Self {
+            shared,
+            stopped: false,
+            limit: log.queue_limit,
+            timestamps: log.timestamps,
+            reporter,
+            done: Some(finished),
+            log: log.clone(),
+            name,
+        })
     }
 
     /// Where the file is now.
@@ -229,28 +444,110 @@ impl Logger {
         self.log.folder().join(&self.name)
     }
 
-    /// Logs output: the lines it completes are written at once.
-    pub(crate) fn write(&mut self, bytes: &[u8]) -> Result<(), LogFailure> {
-        let lines = self.text.push(bytes);
-        self.write_text(&lines)
+    /// Queues output to be logged; never waits for the disk. `false`: the
+    /// log has stopped (the failure was reported), so there is no point in
+    /// calling again.
+    pub(crate) fn write(&mut self, bytes: &[u8]) -> bool {
+        if self.stopped {
+            return false;
+        }
+        let mut queue = self.shared.lock();
+        if queue.abandoned {
+            // The thread stopped after a write failed (it reported that).
+            self.stopped = true;
+            return false;
+        }
+        let waiting = queue.bytes;
+        let full = waiting > 0
+            && (waiting + bytes.len() > self.limit
+                || TOTAL_QUEUED.load(Ordering::Acquire) + bytes.len() > TOTAL_LIMIT);
+        if full {
+            drop(queue);
+            self.give_up("the disk or share is too slow to keep up");
+            return false;
+        }
+        queue.bytes += bytes.len();
+        TOTAL_QUEUED.fetch_add(bytes.len(), Ordering::AcqRel);
+        queue.messages.push_back(Message {
+            bytes: bytes.to_vec(),
+            at: self.timestamps.then(chrono::Local::now),
+        });
+        drop(queue);
+        self.shared.ready.notify_one();
+        true
     }
 
-    /// Writes the unfinished last line and closes the file.
-    pub(crate) fn finish(mut self) -> Result<(), LogFailure> {
+    /// Stops logging: reports why, and drops what is queued.
+    fn give_up(&mut self, reason: &str) {
+        self.stopped = true;
+        self.reporter.report(LogFailure {
+            path: self.path(),
+            reason: reason.into(),
+        });
+        self.shared.abandon();
+    }
+
+    /// Waits until everything queued is written, with the unfinished last
+    /// line, and the file is closed; a failure is reported. Waits at most
+    /// [`FINISH_LIMIT`], without holding up the runtime: a disk or share
+    /// that takes longer is given up (reported, the rest dropped) and its
+    /// thread left to end when its write returns.
+    pub(crate) async fn finish(mut self) {
+        self.shared.close();
+        if let Some(done) = self.done.take() {
+            if tokio::time::timeout(FINISH_LIMIT, done).await.is_err() {
+                self.give_up("it was not finished writing when the session closed");
+            }
+        }
+    }
+}
+
+impl Drop for Logger {
+    /// Without `finish`: what is queued is still written, unwaited for.
+    fn drop(&mut self) {
+        self.shared.close();
+    }
+}
+
+impl Writer {
+    fn run(mut self, shared: &Shared) {
+        while let Some(message) = shared.next() {
+            let lines = self.text.push(&message.bytes);
+            if let Err(failure) = self.write_text(&lines, message.at) {
+                // The rest is dropped; the session finds out.
+                self.reporter.report(failure);
+                shared.abandon();
+                return;
+            }
+        }
         let rest = self.text.finish();
-        self.write_text(&rest)?;
-        self.file
-            .sync_all()
-            .map_err(|error| LogFailure::new(&self.path(), &error))
+        let at = self.log.timestamps.then(chrono::Local::now);
+        let result = self.write_text(&rest, at).and_then(|()| {
+            self.sink
+                .flush()
+                .and_then(|()| self.file.sync_all())
+                .map_err(|error| LogFailure::new(&self.path(), &error))
+        });
+        if let Err(failure) = result {
+            self.reporter.report(failure);
+        }
     }
 
-    fn write_text(&mut self, text: &str) -> Result<(), LogFailure> {
+    fn path(&self) -> PathBuf {
+        self.log.folder().join(&self.name)
+    }
+
+    fn write_text(
+        &mut self,
+        text: &str,
+        at: Option<chrono::DateTime<chrono::Local>>,
+    ) -> Result<(), LogFailure> {
         if text.is_empty() {
             return Ok(());
         }
         let stamped;
-        let text = if self.timestamps {
-            let stamp = chrono::Local::now().format("[%Y-%m-%d %H:%M:%S] ");
+        let text = if let Some(at) = at {
+            let stamp = at.format("[%Y-%m-%d %H:%M:%S] ");
             stamped = text
                 .split_inclusive('\n')
                 .map(|line| format!("{stamp}{line}"))
@@ -259,7 +556,7 @@ impl Logger {
         } else {
             text
         };
-        self.file
+        self.sink
             .write_all(text.as_bytes())
             .map_err(|error| LogFailure::new(&self.path(), &error))
     }

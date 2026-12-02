@@ -458,6 +458,237 @@ async fn a_log_that_cannot_be_written_is_reported_and_the_session_goes_on() {
     assert_eq!(fs::read_to_string(&blocked).unwrap(), "not a folder");
 }
 
+/// A disk that takes `delay` for each write.
+fn slow_disk(log: SessionLog, delay: std::time::Duration) -> SessionLog {
+    struct Slow(std::fs::File, std::time::Duration);
+    impl std::io::Write for Slow {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            std::thread::sleep(self.1);
+            self.0.write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+    log.with_sink(move |file| Box::new(Slow(file, delay)))
+}
+
+/// A disk or share whose writes do not return until the gate opens (a hung
+/// share): every write and flush waits on it.
+#[derive(Clone, Default)]
+struct Gate(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+impl Gate {
+    fn wait(&self) {
+        let (open, opened) = &*self.0;
+        let mut open = open.lock().unwrap();
+        while !*open {
+            open = opened.wait(open).unwrap();
+        }
+    }
+
+    /// Lets the writes through, so that the log threads end.
+    fn open(&self) {
+        let (open, opened) = &*self.0;
+        *open.lock().unwrap() = true;
+        opened.notify_all();
+    }
+
+    fn disk(&self, log: SessionLog) -> SessionLog {
+        struct Hung(std::fs::File, Gate);
+        impl std::io::Write for Hung {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.1.wait();
+                self.0.write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.1.wait();
+                self.0.flush()
+            }
+        }
+        let gate = self.clone();
+        log.with_sink(move |file| Box::new(Hung(file, gate.clone())))
+    }
+}
+
+/// Reads and acknowledges a session's output until it ends with `end`,
+/// collecting the log failures reported meanwhile.
+async fn output_and_failures(
+    events: &mut SessionEvents,
+    end: &[u8],
+    failures: &mut Vec<enodix_core::logging::LogFailure>,
+) {
+    let mut kept = Vec::new();
+    tokio::time::timeout(4 * WAIT, async {
+        while !kept.ends_with(end) {
+            match events.next().await {
+                Some(SessionEvent::Output(bytes)) => {
+                    kept.extend_from_slice(&bytes);
+                    if kept.len() > 64 * 1024 {
+                        kept.drain(..kept.len() - 64 * 1024);
+                    }
+                    events.acknowledge(bytes.len());
+                }
+                Some(SessionEvent::LogFailed(failure)) => failures.push(failure),
+                other => panic!("expected output, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the session stopped being read");
+}
+
+/// Waits for the session to close, collecting the log failures reported
+/// before; fails if that takes longer than the logger may wait for a hung
+/// disk, with room to spare.
+async fn closed_despite_the_disk(
+    events: &mut SessionEvents,
+    failures: &mut Vec<enodix_core::logging::LogFailure>,
+) -> CloseReason {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match events.next().await {
+                Some(SessionEvent::State(SessionState::Closed(reason))) => return reason,
+                Some(SessionEvent::LogFailed(failure)) => failures.push(failure),
+                Some(SessionEvent::Output(bytes)) => events.acknowledge(bytes.len()),
+                Some(_) => {}
+                None => panic!("the events ended without Closed"),
+            }
+        }
+    })
+    .await
+    .expect("a hung disk kept the session from closing")
+}
+
+/// A session to `r1.yaml` logging through `disk`, connected.
+async fn open_on_disk(
+    disk: impl FnOnce(SessionLog) -> SessionLog,
+) -> (
+    TestSshServer,
+    (TempDir, Workspace, TempDir),
+    SessionManager,
+    SessionId,
+    SessionEvents,
+) {
+    let server = TestSshServer::start().await;
+    let (temp, workspace) = workspace(&[("r1.yaml", host(&server, ""))]);
+    let log_root = TempDir::new().unwrap();
+    let logs = LogFolder::new(log_root.path());
+    let manager = support::manager();
+    let id = HostId::new("r1.yaml");
+    let target = workspace
+        .resolve_host(&id)
+        .unwrap()
+        .ssh_target(USERNAME.into(), PASSWORD.into());
+    let log = disk(logs.host_log(&workspace, &id).unwrap());
+    let (id, mut events) = manager.open_logged(SessionTarget::Ssh(target), SIZE, Some(log));
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    (server, (temp, workspace, log_root), manager, id, events)
+}
+
+#[tokio::test]
+async fn a_hung_disk_does_not_hold_the_session_back_and_ends_the_log() {
+    let gate = Gate::default();
+    // Room for 64 KiB: the 5 MiB listing cannot wait for this disk.
+    let (_server, _folders, manager, id, mut events) =
+        open_on_disk(|log| gate.disk(log).with_queue_limit(64 * 1024)).await;
+    let mut failures = Vec::new();
+    output_and_failures(&mut events, PROMPT, &mut failures).await;
+
+    const COUNT: u32 = 450_000;
+    let listing = numbered_lines(COUNT);
+    manager
+        .write(id, format!("lines {COUNT}\r").into_bytes())
+        .unwrap();
+    // The device is read to its prompt all the same.
+    let end = [&listing[listing.len() - 1024..], PROMPT].concat();
+    output_and_failures(&mut events, &end, &mut failures).await;
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].to_string().contains("too slow"),
+        "{}",
+        failures[0]
+    );
+    assert!(failures[0].to_string().contains("not logged"));
+
+    // And it closes, with the disk still hung, reporting nothing more.
+    manager.write(id, b"exit\r".to_vec()).unwrap();
+    assert_eq!(
+        closed_despite_the_disk(&mut events, &mut failures).await,
+        CloseReason::RemoteExited {
+            exit_status: Some(0)
+        }
+    );
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    gate.open();
+}
+
+#[tokio::test]
+async fn a_disk_that_never_finishes_writing_does_not_keep_the_session_from_closing() {
+    let gate = Gate::default();
+    let (_server, _folders, manager, id, mut events) = open_on_disk(|log| gate.disk(log)).await;
+    let mut failures = Vec::new();
+    output_and_failures(&mut events, PROMPT, &mut failures).await;
+    assert!(failures.is_empty(), "{failures:?}");
+
+    // The prompt's write never returns: the log cannot be finished.
+    manager.write(id, b"exit\r".to_vec()).unwrap();
+    assert_eq!(
+        closed_despite_the_disk(&mut events, &mut failures).await,
+        CloseReason::RemoteExited {
+            exit_status: Some(0)
+        }
+    );
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].to_string().contains("not finished writing"),
+        "{}",
+        failures[0]
+    );
+    gate.open();
+}
+
+#[tokio::test]
+async fn a_disk_that_keeps_up_gets_every_byte_in_order_and_is_complete_at_close() {
+    let server = TestSshServer::start().await;
+    let (_temp, workspace) = workspace(&[("r1.yaml", host(&server, ""))]);
+    let log_root = TempDir::new().unwrap();
+    let logs = LogFolder::new(log_root.path());
+    let manager = support::manager();
+    let id = HostId::new("r1.yaml");
+    let target = workspace
+        .resolve_host(&id)
+        .unwrap()
+        .ssh_target(USERNAME.into(), PASSWORD.into());
+    // A little slow, with room for what the listing sends meanwhile.
+    let log = slow_disk(
+        logs.host_log(&workspace, &id).unwrap(),
+        std::time::Duration::from_millis(2),
+    );
+    let (id, mut events) = manager.open_logged(SessionTarget::Ssh(target), SIZE, Some(log));
+    connected(&mut events).await;
+
+    const COUNT: u32 = 20_000;
+    manager
+        .write(id, format!("lines {COUNT}\r").into_bytes())
+        .unwrap();
+    output_ending_with(&mut events, PROMPT).await;
+    manager.write(id, b"exit\r".to_vec()).unwrap();
+    closed(&mut events).await;
+
+    // Complete the moment the session reports closed.
+    let folder = log_root.path().join("workspaces").join("lab").join("r1");
+    let text = fs::read_to_string(&logs_in(&folder)[0]).unwrap();
+    let expected: String = std::iter::once(format!("test-ssh$ lines {COUNT}\n"))
+        .chain((1..=COUNT).map(|n| format!("line {n}\n")))
+        .collect();
+    assert!(
+        text.starts_with(&expected),
+        "the log lost or reordered output"
+    );
+}
+
 #[tokio::test]
 async fn quick_connections_are_logged_by_their_address() {
     let server = TestSshServer::start().await;

@@ -42,7 +42,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 use crate::known_hosts::{HostKey, KnownHosts};
-use crate::logging::{LogFailure, Logger, SessionLog};
+use crate::logging::{LogFailure, LogReporter, Logger, SessionLog};
 pub use crate::workspace::{Encoding, TerminalType};
 pub use agent::{list_agent_keys, AgentKey};
 pub use agent_approval::{
@@ -1671,7 +1671,7 @@ impl SessionManager {
             if let Some(manager) = manager.upgrade() {
                 manager.mark_closed(id);
             }
-            link.state(SessionState::Closed(reason));
+            link.close(reason).await;
         });
 
         SessionEvents::new(event_rx, flow, self.inner.output)
@@ -2330,9 +2330,9 @@ impl Link {
         };
         self.start_log();
         if let Some(logger) = &mut self.logger {
-            if let Err(failure) = logger.write(&bytes) {
+            // Queued for the log's own thread: never waits for the disk.
+            if !logger.write(&bytes) {
                 self.logger = None;
-                self.log_failed(failure);
             }
         }
         self.watchers.output(&bytes);
@@ -2343,7 +2343,11 @@ impl Link {
     /// once connected, or on output that comes earlier.
     fn start_log(&mut self) {
         if let Some(log) = self.log.take() {
-            match Logger::start(&log) {
+            let events = self.events.clone();
+            let reporter = LogReporter::new(move |failure| {
+                let _ = events.send(SessionEvent::LogFailed(failure));
+            });
+            match Logger::start(&log, reporter) {
                 Ok(logger) => self.logger = Some(logger),
                 Err(failure) => self.log_failed(failure),
             }
@@ -2418,15 +2422,26 @@ impl Link {
         let _ = self.events.send(SessionEvent::Algorithms(algorithms));
     }
 
+    /// Reports the session closed for `reason`. Watches end, and the log
+    /// is complete, before anybody learns the session closed; a log that
+    /// takes too long to finish is given up (reported) rather than waited
+    /// for (#155).
+    async fn close(&mut self, reason: CloseReason) {
+        self.log = None;
+        // Watchers end now, not after the log's wait.
+        self.watchers.close();
+        if let Some(logger) = self.logger.take() {
+            logger.finish().await;
+        }
+        self.state(SessionState::Closed(reason));
+    }
+
     fn state(&mut self, state: SessionState) {
         if let SessionState::Closed(_) = state {
-            // Watches end, and the log is complete, before anybody learns
-            // the session closed.
             self.watchers.close();
             self.log = None;
-            if let Some(Err(failure)) = self.logger.take().map(Logger::finish) {
-                self.log_failed(failure);
-            }
+            // Finished by `close`; any other is left to write unwaited for.
+            self.logger = None;
         }
         let connected = state == SessionState::Connected;
         self.connected.store(connected, Ordering::Release);
