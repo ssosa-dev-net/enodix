@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Layout, LayoutError, PaneId, TabId};
 use crate::paste::PasteSafety;
-use crate::session::{SessionId, Transport};
+use crate::session::{MultiSendSessions, SessionId, Transport};
 
 /// Where input in a terminal came from (#34), which decides which sessions
 /// it reaches (#123); as the interface names it.
@@ -110,6 +110,9 @@ pub struct Windows {
     last_used: Option<SessionId>,
     /// Raised by every change to the group's members (#87).
     group_revision: u64,
+    /// Where the sessions in the group are published for the session
+    /// manager (#111), once [`Windows::share_group_with`] gave it.
+    shared: Option<MultiSendSessions>,
 }
 
 /// The terminal used last (#86): where snippets from the main window's
@@ -233,8 +236,29 @@ impl Windows {
             next_window: WindowId::MAIN.0 + 1,
             group: Group::default(),
             group_revision: 0,
+            shared: None,
             snapshots: HashMap::new(),
             last_used: None,
+        }
+    }
+
+    /// Keeps `sessions` current with the sessions whose tabs are in the
+    /// group, from now on (#111): the session manager's
+    /// `multi_send_sessions()`, so that anti-idle strings are never sent
+    /// to a member.
+    pub fn share_group_with(&mut self, sessions: MultiSendSessions) {
+        self.shared = Some(sessions);
+        self.publish_group();
+    }
+
+    fn publish_group(&self) {
+        if let Some(shared) = &self.shared {
+            shared.set(
+                self.group
+                    .members
+                    .iter()
+                    .filter_map(|member| self.group.sessions.get(member).copied()),
+            );
         }
     }
 
@@ -653,6 +677,7 @@ impl Windows {
     ) -> Result<(), LayoutError> {
         self.existing(window)?.find_session_tab(tab)?;
         self.group.sessions.insert(Member { window, tab }, session);
+        self.publish_group();
         Ok(())
     }
 
@@ -811,6 +836,7 @@ impl Windows {
         if from != WindowId::MAIN && self.emptied(from) {
             self.close_window(from)?;
         }
+        self.publish_group();
         Ok(moved)
     }
 
@@ -949,6 +975,7 @@ impl Windows {
     /// revision rises, and the group's own.
     fn group_changed(&mut self) {
         self.group_revision += 1;
+        self.publish_group();
         for layout in self.layouts.values_mut() {
             layout.changed();
         }

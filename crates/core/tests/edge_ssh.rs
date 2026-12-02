@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use enodix_core::logging::LogFolder;
 use enodix_core::paste::{plan_paste, PasteSafety};
 use enodix_core::session::{
-    CloseReason, ConnectStage, OpenError, OutputOptions, SessionEvent, SessionEvents, SessionId,
-    SessionManager, SessionState, SessionTarget, SshAuth, SshTarget, TerminalSize,
+    CloseReason, ConnectStage, Keepalive, OpenError, OutputOptions, SessionEvent, SessionEvents,
+    SessionId, SessionManager, SessionState, SessionTarget, SshAuth, SshTarget, TerminalSize,
 };
 use russh::MethodKind;
 use support::proxy::LinkProxy;
@@ -27,8 +27,9 @@ use tempfile::TempDir;
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
 
-/// A connect timeout short enough for tests about silence: keepalives go
-/// out this often, and a link is lost after about three of them.
+/// A connect timeout and a keepalive interval short enough for tests about
+/// silence (#111, each set by its own setting): a link is lost after about
+/// three keepalives.
 const SHORT: Duration = Duration::from_secs(1);
 
 /// How long a session may take to notice a link that went silent with
@@ -38,6 +39,7 @@ const NOTICED: Duration = Duration::from_secs(12);
 fn short(target: SshTarget) -> SshTarget {
     SshTarget {
         connect_timeout: SHORT,
+        keepalive: Keepalive::Every(SHORT),
         ..target
     }
 }
@@ -481,7 +483,7 @@ async fn an_idle_session_kept_alive_for_many_keepalive_rounds_stays_connected() 
     let link = LinkProxy::to_ssh(&server).await;
     let manager = support::manager();
     let target = SshTarget {
-        keepalive_interval: Some(Duration::from_millis(400)),
+        keepalive: Keepalive::Every(Duration::from_millis(400)),
         ..link.target()
     };
     let (id, mut events) = open(&manager, target).await;

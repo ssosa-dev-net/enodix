@@ -128,6 +128,10 @@ ws, replace)`. Resolution as Nornir: host, then its groups depth first
   `select[name=nornir-folder-pick]`, `[data-preview-folders]`). Tests:
   `nornir_import.rs`. Smoke: `ansibleImport`. Not verified: a real Ansible
   inventory (made-up files).
+- For the SSH config import (#143, later): `ServerAliveInterval` maps to the
+  `keepalive` setting (seconds; `0` there means no keepalives: `off`) and
+  `ServerAliveCountMax` to `keepalive_max` (#111). `Settings.keepalive` is
+  `Option<Interval>`, `keepalive_max` `Option<u32>`.
 - SSH config import (#26 item 6, `src/import/ssh_config.rs`; Sosa chose
   an import over quick connect reading it). `SshConfig::parse(text)` /
   `read(path)` (`SshConfigError::Io`, `read_reason` words): `Keyword

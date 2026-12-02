@@ -62,6 +62,8 @@ fn parenthesised(message: &str) -> String {
 
 /// What a file connection being opened reports ([`Opening::next`]).
 #[derive(Debug)]
+// A `FileConnection` is large and the event is sent once per connection.
+#[allow(clippy::large_enum_variant)]
 pub enum OpeningEvent {
     /// A host key that is not trusted for its host: decide with
     /// [`Opening::decide_host_key`]. Nothing goes on until then.

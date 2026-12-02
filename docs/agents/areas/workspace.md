@@ -56,6 +56,18 @@ The workspace folder format and everything read from it (`crates/core/src/worksp
   host files and `_folder.yaml`: `protocol` (ssh/telnet/serial), `port`,
   `platform` (any text; #40), `credential_profile` (a name), `jump_host` (a host id; see `jumps.rs`), `legacy_crypto`, `agent_forwarding` (#26, off by default), `logging`, `backup_on_login` (#46, off by default) (bools), `backup_keep_versions` (0-100000) and `backup_keep_days` (0-36500) (#163: the config history retention, 0 = keep all, the default; `configs::Retention::from_settings`),
   `connect_timeout` (seconds, 1–3600, default 15 = `session::DEFAULT_CONNECT_TIMEOUT`),
+  `keepalive` (#111: seconds 1–86400 or `off`, as `Interval::Seconds|Off`: a
+  number or `"off"` in the file and over the IPC (own `Serialize`); unset =
+  `None` in `EffectiveSettings`, meaning one per connect timeout),
+  `keepalive_max` (1–100, default 2 = `session::DEFAULT_KEEPALIVE_MAX`),
+  `anti_idle` (same `Interval`, default off) and `anti_idle_send` (text
+  kept as written, never trimmed, at most 256 bytes; blank = unset; the
+  interface shows `\r \n \t \\` for control characters). They inherit
+  like the others. `ResolvedHost::ssh_target_with` makes them
+  `SshTarget.keepalive/keepalive_max/anti_idle`, `telnet_target` makes
+  `TelnetTarget.anti_idle` (`anti_idle` without a string: `send: None`).
+  Not in the inventory export (`ExportedSettings`) yet. Tests
+  `tests/keepalive_anti_idle.rs`,
   `backspace` (`delete` default | `control-h`) and `delete_key` (`vt220` default | `delete` | `control-h`) (#100: `BackspaceKey`, `DeleteKey`; the keys are rewritten in the core by `keys::KeyMap::translate`, only for a lone `Typed` chunk `0x7F` or `ESC [ 3 ~`, per target, from `SessionRecord::keys` (set when the session opens and again in `session_reconnect`, which every reconnect goes through: by hand, Enter, or the automatic tries; `SessionRecords::reconnected`; a duplicate copies its original's, a session moved to another window keeps its record; so typing never takes the workspace lock) through `SessionRecords::route_input`, which the shell's `session_input` calls; pastes, replies and mouse reports never change; not in the inventory export; tests `tests/key_map.rs` and the shell's `backspace_and_delete_send_what_the_host_wants_and_only_when_typed`),
   `terminal_type` (#24: `xterm-256color` default, `xterm`, `vt100`, `ansi`, `linux`;
   `TerminalType`, carried by `SshTarget` and `TelnetTarget` and used for the pty

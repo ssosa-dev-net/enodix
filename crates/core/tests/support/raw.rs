@@ -146,6 +146,7 @@ impl RawDevice {
     /// A telnet target for it.
     pub fn telnet_target(&self) -> TelnetTarget {
         TelnetTarget {
+            anti_idle: None,
             host: "127.0.0.1".into(),
             port: self.port,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,

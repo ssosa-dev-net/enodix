@@ -465,11 +465,45 @@ legacy_crypto })` with `legacy_crypto_would_help()` /
   `deadline` in `ssh.rs`). Time spent waiting for the user (host key,
   login questions) does not count: `UserWait`, shared by `Prompter` and
   `HostKeyAsker`, flags it and the clock restarts after each answer.
-  Open sessions send SSH keepalives every connect timeout, or every
-  `SshTarget::keepalive_interval` when that is set (`None`, the default
-  everywhere, keeps the connect timeout; jump hosts always use their own
-  connect timeout; #74, a user setting follows in #111); 2 unanswered
-  (`KEEPALIVES_UNANSWERED`, ~3 intervals of silence) → `ConnectionLost`.
+  Open sessions send SSH keepalives per `SshTarget::keepalive`
+  (`Keepalive::PerConnectTimeout`, the default: one per connect timeout;
+  `Off`: none, so a silent link is never noticed; `Every(d)`), the
+  `keepalive` setting (#111, which replaced #74's test-only
+  `keepalive_interval`, so no test borrows the connect timeout any more);
+  jump hosts always use their own connect timeout. `keepalive_max`
+  unanswered (default `DEFAULT_KEEPALIVE_MAX` = 2, russh's `keepalive_max`,
+  ~3 intervals of silence; jump hosts 2) → `ConnectionLost`. Applies to the
+  target only; telnet keeps its own probe and TCP keepalive (connect
+  timeout).
+- Anti-idle (#111, `session/anti_idle.rs`). `SshTarget.anti_idle` and
+  `TelnetTarget.anti_idle`: `AntiIdle { every, send: Option<Vec<u8>> }`.
+  `AntiIdleTimer` ticks once per `every` (first one a whole interval after
+  connecting, `MissedTickBehavior::Delay`) in `ssh::pump` (the session's
+  own channel only: a duplicated terminal's second channel has none) and
+  telnet's `run` loop. Without a string: SSH sends a `keepalive@openssh.com`
+  global request that asks for no reply (`Handle::send_keepalive(false)`;
+  russh 0.65 cannot send an `SSH_MSG_IGNORE`; the device shows nothing, and
+  russh counts no unanswered keepalive for it), telnet `IAC NOP`. With a
+  string: `Link::anti_idle_input` gives `Input::free(bytes)` in the device's
+  encoding (SSH: pushed to `unsent`; telnet: through `Telnet::input`, whose
+  echo is dropped), and `None` while the session is in the multi-send group.
+  The group is known through `MultiSendSessions` (an `Arc` set of session
+  ids): every `SessionManager` has one (`multi_send_sessions()`), the layout
+  publishes into it (`Windows::share_group_with`, kept current by
+  `group_changed`, `attach_session` and `move_session`), the shell wires
+  the two in setup. Anti-idle never goes through `route_input`, input
+  origins or `StepRuns::user_input` (it stops no snippet run and is not
+  recorded as typed), and is counted against no `InputQueue`. Known limits:
+  the string lands in a half-typed command line (the settings editor warns);
+  a device that only resets its idle timer on a shell byte is not helped
+  by the no-string form; the device's echo of a string is ordinary output
+  (the tab shows activity). Tests `tests/keepalive_anti_idle.rs`: keepalive
+  off sends nothing and a silent link is not noticed, the interval (15 s
+  default connect timeout, 1 s keepalive), the unanswered count, the
+  default values, the no-string SSH message and telnet NOP, the string
+  typed at the interval, never in the group (SSH and telnet, and typed
+  again after leaving), the settings (inheritance, targets, file, limits,
+  IPC).
   Failure kinds: `OpenError::NameNotResolved | Unreachable |
 ConnectionRefused | TimedOut { after, stage } | AuthenticationFailed`
   (`stage`: `ConnectStage`, #140, below),
@@ -1066,7 +1100,7 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   flooding at once; fifty opened and closed in a row (tasks, handles,
   device connections and log files all back where they were); rekeying
   every 64 KiB and 500 ms (dozens of key exchanges, output whole); 12
-  keepalive rounds on an idle session (a 400 ms `keepalive_interval` over
+  keepalive rounds on an idle session (a 400 ms `keepalive` setting over
   5 s, with the normal connect timeout so the login cannot miss it under
   load, #74); a 57 KiB login banner full of
   control sequences; a megabyte before the shell is confirmed; text that

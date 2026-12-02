@@ -1,0 +1,627 @@
+//! Keepalives with a setting of their own, and anti-idle (#111): how often
+//! an SSH session checks that the link answers, how many unanswered checks
+//! it takes to lose it, and what a session sends the device every so often
+//! to keep it from logging the user out. Observed on the wire (a link that
+//! counts what crosses it) and as what the in-process devices receive. The
+//! settings are read from workspace files through the public API.
+
+mod support;
+
+use std::fs;
+use std::time::{Duration, Instant};
+
+use enodix_core::credentials::{MemoryStore, Profiles};
+use enodix_core::layout::{WindowId, Windows};
+use enodix_core::session::{
+    AntiIdle, CloseReason, Keepalive, SessionEvent, SessionEvents, SessionId, SessionManager,
+    SessionState, SessionTarget, SshTarget, TelnetTarget, TerminalSize, DEFAULT_KEEPALIVE_MAX,
+};
+use enodix_core::workspace::{
+    EditError, Effective, HostId, Interval, Origin, Settings, Workspace, MAX_ANTI_IDLE_SEND_BYTES,
+    MAX_INTERVAL_SECONDS, MAX_KEEPALIVE_MAX,
+};
+use support::proxy::LinkProxy;
+use support::telnet::{TestTelnetServer, PASSWORD_PROMPT, TELNET_PROMPT, USERNAME_PROMPT};
+use support::{
+    next_state, output_ending_with, output_until_closed, TestSshServer, PASSWORD, PROMPT, USERNAME,
+};
+use tempfile::TempDir;
+
+const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
+
+/// How long a session may take to notice a silent link with a keepalive of
+/// 300 ms and the default count of two: room for a loaded machine.
+const NOTICED: Duration = Duration::from_secs(12);
+
+async fn open(manager: &SessionManager, target: SshTarget) -> (SessionId, SessionEvents) {
+    let (id, mut events) = manager.open(SessionTarget::Ssh(target), SIZE);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    output_ending_with(&mut events, PROMPT).await;
+    (id, events)
+}
+
+/// What the session outputs during `duration`, acknowledged; panics if it
+/// closes meanwhile.
+async fn output_for(events: &mut SessionEvents, duration: Duration) -> Vec<u8> {
+    let deadline = tokio::time::Instant::now() + duration;
+    let mut received = Vec::new();
+    while let Ok(next) = tokio::time::timeout_at(deadline, events.next()).await {
+        match next {
+            Some(SessionEvent::Output(bytes)) => {
+                events.acknowledge(bytes.len());
+                received.extend_from_slice(&bytes);
+            }
+            other => panic!("expected output or quiet, got {other:?}"),
+        }
+    }
+    received
+}
+
+fn count(haystack: &[u8], needle: u8) -> usize {
+    haystack.iter().filter(|&&byte| byte == needle).count()
+}
+
+fn typed_z(every: Duration) -> Option<AntiIdle> {
+    Some(AntiIdle {
+        every,
+        send: Some(b"Z".to_vec()),
+    })
+}
+
+// What the keepalive setting does to a session.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_keepalive_off_the_session_sends_nothing_while_idle() {
+    let server = TestSshServer::start().await;
+    let link = LinkProxy::to_ssh(&server).await;
+    let manager = support::manager();
+    // A connect timeout of a second: by default a keepalive would go out
+    // about every second.
+    let target = SshTarget {
+        connect_timeout: Duration::from_secs(1),
+        keepalive: Keepalive::Off,
+        ..link.target()
+    };
+    let (_id, mut events) = open(&manager, target).await;
+    let (sent, answered) = (link.writes_to_server(), link.writes_to_client());
+
+    let output = output_for(&mut events, Duration::from_millis(3500)).await;
+
+    assert_eq!(output, b"");
+    assert_eq!(
+        link.writes_to_server(),
+        sent,
+        "the session sent a keepalive"
+    );
+    assert_eq!(link.writes_to_client(), answered);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_keepalive_off_a_silent_link_is_not_noticed() {
+    let server = TestSshServer::start().await;
+    let link = LinkProxy::to_ssh(&server).await;
+    let manager = support::manager();
+    let target = SshTarget {
+        connect_timeout: Duration::from_secs(1),
+        keepalive: Keepalive::Off,
+        ..link.target()
+    };
+    let (_id, mut events) = open(&manager, target).await;
+
+    link.stall();
+
+    // By default it would be lost in about three seconds.
+    assert_eq!(output_for(&mut events, Duration::from_secs(5)).await, b"");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_keepalive_interval_is_what_the_setting_says_not_the_connect_timeout() {
+    let server = TestSshServer::start().await;
+    let link = LinkProxy::to_ssh(&server).await;
+    let manager = support::manager();
+    // The default connect timeout, 15 s: only the setting can make this
+    // many keepalives go out.
+    let target = SshTarget {
+        keepalive: Keepalive::Every(Duration::from_secs(1)),
+        ..link.target()
+    };
+    assert_eq!(target.connect_timeout, Duration::from_secs(15));
+    let (_id, mut events) = open(&manager, target).await;
+    let (sent, answered) = (link.writes_to_server(), link.writes_to_client());
+
+    let output = output_for(&mut events, Duration::from_millis(3500)).await;
+
+    assert_eq!(output, b"");
+    let keepalives = link.writes_to_server() - sent;
+    assert!(
+        (2..=6).contains(&keepalives),
+        "{keepalives} keepalives in 3.5 s"
+    );
+    assert!(link.writes_to_client() > answered);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_link_is_lost_after_the_number_of_unanswered_keepalives_the_setting_allows() {
+    let server = TestSshServer::start().await;
+    let link = LinkProxy::to_ssh(&server).await;
+    let manager = support::manager();
+    let target = SshTarget {
+        keepalive: Keepalive::Every(Duration::from_millis(300)),
+        keepalive_max: 8,
+        ..link.target()
+    };
+    let (_id, mut events) = open(&manager, target).await;
+
+    link.stall();
+    let started = Instant::now();
+    // The default of two would end it in about a second.
+    assert_eq!(
+        output_for(&mut events, Duration::from_millis(1800)).await,
+        b""
+    );
+    let (_, reason) = output_until_closed(&mut events, NOTICED).await;
+
+    assert_eq!(reason, CloseReason::ConnectionLost);
+    assert!(
+        started.elapsed() >= Duration::from_millis(2400),
+        "lost after {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_defaults_are_a_keepalive_per_connect_timeout_and_two_unanswered() {
+    let server = TestSshServer::start().await;
+    let target = server.target();
+    assert_eq!(target.keepalive, Keepalive::PerConnectTimeout);
+    assert_eq!(target.keepalive_max, DEFAULT_KEEPALIVE_MAX);
+    assert_eq!(DEFAULT_KEEPALIVE_MAX, 2);
+    assert_eq!(target.anti_idle, None);
+}
+
+// Anti-idle over SSH.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn anti_idle_without_a_string_sends_something_the_device_does_not_show() {
+    let server = TestSshServer::start().await;
+    let link = LinkProxy::to_ssh(&server).await;
+    let manager = support::manager();
+    let target = SshTarget {
+        // Nothing else crosses the link.
+        keepalive: Keepalive::Off,
+        anti_idle: Some(AntiIdle {
+            every: Duration::from_millis(300),
+            send: None,
+        }),
+        ..link.target()
+    };
+    let (_id, mut events) = open(&manager, target).await;
+    let sent = link.writes_to_server();
+
+    let output = output_for(&mut events, Duration::from_millis(1800)).await;
+
+    assert_eq!(output, b"", "the device showed it");
+    let messages = link.writes_to_server() - sent;
+    assert!(
+        (3..=8).contains(&messages),
+        "{messages} messages in 1.8 s at 300 ms"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn anti_idle_with_a_string_types_it_into_the_device_at_the_interval() {
+    let server = TestSshServer::start().await;
+    let manager = support::manager();
+    let target = SshTarget {
+        anti_idle: typed_z(Duration::from_millis(300)),
+        ..server.target()
+    };
+    let (_id, mut events) = open(&manager, target).await;
+
+    let output = output_for(&mut events, Duration::from_millis(1700)).await;
+
+    // The device echoes what it is typed: about five rounds in 1.7 s.
+    let typed = count(&output, b'Z');
+    assert!((3..=7).contains(&typed), "{typed} strings in {output:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_anti_idle_nothing_is_typed() {
+    let server = TestSshServer::start().await;
+    let manager = support::manager();
+    let (_id, mut events) = open(&manager, server.target()).await;
+
+    assert_eq!(
+        output_for(&mut events, Duration::from_millis(800)).await,
+        b""
+    );
+}
+
+/// A session in the multi-send group is never typed into by anti-idle: the
+/// string waits for the session to leave the group.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_anti_idle_string_is_never_sent_to_a_session_in_the_multi_send_group() {
+    let server = TestSshServer::start().await;
+    let manager = support::manager();
+    let mut windows = Windows::new();
+    windows.share_group_with(manager.multi_send_sessions());
+    let target = SshTarget {
+        anti_idle: typed_z(Duration::from_millis(200)),
+        ..server.target()
+    };
+    let (id, mut events) = open(&manager, target).await;
+    let tab = windows.layout_mut(WindowId::MAIN).unwrap().open_tab();
+    windows.attach_session(WindowId::MAIN, tab, id).unwrap();
+
+    windows.join_group(WindowId::MAIN, tab).unwrap();
+    assert!(manager.multi_send_sessions().contains(id));
+    let output = output_for(&mut events, Duration::from_millis(1200)).await;
+    assert_eq!(count(&output, b'Z'), 0, "typed into a member: {output:?}");
+
+    windows.leave_group(WindowId::MAIN, tab).unwrap();
+    assert!(!manager.multi_send_sessions().contains(id));
+    let output = output_for(&mut events, Duration::from_millis(1000)).await;
+    assert!(count(&output, b'Z') >= 2, "{output:?}");
+
+    // A tab that joins before its session is known joins it once it is.
+    windows.join_group(WindowId::MAIN, tab).unwrap();
+    windows.end_group();
+    assert!(!manager.multi_send_sessions().contains(id));
+}
+
+/// Without a string the group does not matter: nothing is typed anywhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn anti_idle_without_a_string_goes_on_in_the_multi_send_group() {
+    let server = TestSshServer::start().await;
+    let link = LinkProxy::to_ssh(&server).await;
+    let manager = support::manager();
+    let mut windows = Windows::new();
+    windows.share_group_with(manager.multi_send_sessions());
+    let target = SshTarget {
+        keepalive: Keepalive::Off,
+        anti_idle: Some(AntiIdle {
+            every: Duration::from_millis(300),
+            send: None,
+        }),
+        ..link.target()
+    };
+    let (id, mut events) = open(&manager, target).await;
+    let tab = windows.layout_mut(WindowId::MAIN).unwrap().open_tab();
+    windows.attach_session(WindowId::MAIN, tab, id).unwrap();
+    windows.join_group(WindowId::MAIN, tab).unwrap();
+    let sent = link.writes_to_server();
+
+    let output = output_for(&mut events, Duration::from_millis(1500)).await;
+
+    assert_eq!(output, b"");
+    assert!(link.writes_to_server() >= sent + 3);
+}
+
+/// Anti-idle is not the user typing: it is counted against no input queue,
+/// so the user's own input goes on working beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn anti_idle_does_not_get_in_the_way_of_what_the_user_types() {
+    let server = TestSshServer::start().await;
+    let manager = support::manager();
+    let target = SshTarget {
+        anti_idle: Some(AntiIdle {
+            every: Duration::from_millis(100),
+            send: None,
+        }),
+        ..server.target()
+    };
+    let (id, mut events) = open(&manager, target).await;
+
+    output_for(&mut events, Duration::from_millis(500)).await;
+
+    manager.write(id, b"size\r".to_vec()).unwrap();
+    let output = output_for(&mut events, Duration::from_millis(600)).await;
+    assert!(String::from_utf8_lossy(&output).contains("80x24"));
+}
+
+// Anti-idle over telnet.
+
+async fn telnet_shell(
+    manager: &SessionManager,
+    target: TelnetTarget,
+) -> (SessionId, SessionEvents) {
+    let (id, mut events) = manager.open(SessionTarget::Telnet(target), SIZE);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    output_ending_with(&mut events, USERNAME_PROMPT).await;
+    manager
+        .write(id, format!("{USERNAME}\r").into_bytes())
+        .unwrap();
+    output_ending_with(&mut events, PASSWORD_PROMPT).await;
+    manager
+        .write(id, format!("{PASSWORD}\r").into_bytes())
+        .unwrap();
+    output_ending_with(&mut events, TELNET_PROMPT).await;
+    (id, events)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn telnet_anti_idle_without_a_string_sends_a_nop_the_device_does_not_show() {
+    let server = TestTelnetServer::start().await;
+    let manager = support::manager();
+    let target = TelnetTarget {
+        anti_idle: Some(AntiIdle {
+            every: Duration::from_millis(300),
+            send: None,
+        }),
+        ..server.target()
+    };
+    let (_id, mut events) = telnet_shell(&manager, target).await;
+    let before = server.nops();
+
+    let output = output_for(&mut events, Duration::from_millis(1700)).await;
+
+    assert_eq!(output, b"");
+    let nops = server.nops() - before;
+    assert!((3..=7).contains(&nops), "{nops} NOPs in 1.7 s");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn telnet_anti_idle_with_a_string_types_it_except_in_the_multi_send_group() {
+    let server = TestTelnetServer::start().await;
+    let manager = support::manager();
+    let mut windows = Windows::new();
+    windows.share_group_with(manager.multi_send_sessions());
+    let target = TelnetTarget {
+        anti_idle: typed_z(Duration::from_millis(200)),
+        ..server.target()
+    };
+    let (id, mut events) = telnet_shell(&manager, target).await;
+    let tab = windows.layout_mut(WindowId::MAIN).unwrap().open_tab();
+    windows.attach_session(WindowId::MAIN, tab, id).unwrap();
+
+    windows.join_group(WindowId::MAIN, tab).unwrap();
+    let output = output_for(&mut events, Duration::from_millis(1000)).await;
+    assert_eq!(count(&output, b'Z'), 0, "typed into a member: {output:?}");
+
+    windows.leave_group(WindowId::MAIN, tab).unwrap();
+    let output = output_for(&mut events, Duration::from_millis(1000)).await;
+    assert!(count(&output, b'Z') >= 2, "{output:?}");
+}
+
+// The settings.
+
+fn workspace_of(files: &[(&str, &str)]) -> (TempDir, Workspace) {
+    let temp = TempDir::new().unwrap();
+    for (file, text) in files {
+        let path = temp.path().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let workspace = Workspace::open(temp.path()).unwrap();
+    (temp, workspace)
+}
+
+fn from<T>(value: T, origin: Origin) -> Effective<T> {
+    Effective { value, origin }
+}
+
+fn folder(path: &str) -> Origin {
+    Origin::Folder { path: path.into() }
+}
+
+#[test]
+fn the_settings_inherit_like_the_others_and_default_to_how_it_always_was() {
+    let (_temp, workspace) = workspace_of(&[
+        (
+            "Far/_folder.yaml",
+            "keepalive: 60\nkeepalive_max: 5\nanti_idle: 120\nanti_idle_send: \"\\r\"\n",
+        ),
+        ("Far/a.yaml", "address: 10.9.0.1\n"),
+        (
+            "Far/b.yaml",
+            "address: 10.9.0.2\nkeepalive: off\nkeepalive_max: 1\nanti_idle: off\n",
+        ),
+        ("c.yaml", "address: 10.0.0.3\n"),
+    ]);
+    assert!(
+        workspace.problems().is_empty(),
+        "{:?}",
+        workspace.problems()
+    );
+    let settings = |id: &str| workspace.resolve_host(&HostId::new(id)).unwrap().settings;
+
+    let a = settings("Far/a.yaml");
+    assert_eq!(
+        a.keepalive,
+        Some(from(Interval::Seconds(60), folder("Far")))
+    );
+    assert_eq!(a.keepalive_max, from(5, folder("Far")));
+    assert_eq!(a.anti_idle, from(Interval::Seconds(120), folder("Far")));
+    assert_eq!(
+        a.anti_idle_send,
+        Some(from("\r".to_string(), folder("Far")))
+    );
+
+    let b = settings("Far/b.yaml");
+    assert_eq!(b.keepalive, Some(from(Interval::Off, Origin::Host)));
+    assert_eq!(b.keepalive_max, from(1, Origin::Host));
+    assert_eq!(b.anti_idle, from(Interval::Off, Origin::Host));
+    // Inherited next to an off: the string stays set, unused.
+    assert_eq!(
+        b.anti_idle_send,
+        Some(from("\r".to_string(), folder("Far")))
+    );
+
+    let c = settings("c.yaml");
+    assert_eq!(c.keepalive, None);
+    assert_eq!(c.keepalive_max, from(2, Origin::Default));
+    assert_eq!(c.anti_idle, from(Interval::Off, Origin::Default));
+    assert_eq!(c.anti_idle_send, None);
+}
+
+#[test]
+fn the_settings_reach_the_targets_of_a_host() {
+    let (_temp, workspace) = workspace_of(&[
+        (
+            "Far/_folder.yaml",
+            "keepalive: 60\nkeepalive_max: 5\nanti_idle: 120\nanti_idle_send: \"x\"\n",
+        ),
+        ("Far/a.yaml", "address: 10.9.0.1\n"),
+        ("Far/off.yaml", "address: 10.9.0.2\nkeepalive: off\n"),
+        ("Far/quiet.yaml", "address: 10.9.0.3\nanti_idle: off\n"),
+        ("Far/t.yaml", "address: 10.9.0.4\nprotocol: telnet\n"),
+        ("plain.yaml", "address: 10.0.0.3\nanti_idle: 30\n"),
+        ("none.yaml", "address: 10.0.0.4\n"),
+    ]);
+    let ssh = |id: &str| {
+        workspace
+            .resolve_host(&HostId::new(id))
+            .unwrap()
+            .ssh_target(USERNAME.into(), PASSWORD.into())
+    };
+
+    let a = ssh("Far/a.yaml");
+    assert_eq!(a.keepalive, Keepalive::Every(Duration::from_secs(60)));
+    assert_eq!(a.keepalive_max, 5);
+    assert_eq!(
+        a.anti_idle,
+        Some(AntiIdle {
+            every: Duration::from_secs(120),
+            send: Some(b"x".to_vec())
+        })
+    );
+    assert_eq!(ssh("Far/off.yaml").keepalive, Keepalive::Off);
+    assert_eq!(ssh("Far/quiet.yaml").anti_idle, None);
+    // Without a string: nothing the device shows.
+    assert_eq!(
+        ssh("plain.yaml").anti_idle,
+        Some(AntiIdle {
+            every: Duration::from_secs(30),
+            send: None
+        })
+    );
+    let none = ssh("none.yaml");
+    assert_eq!(none.keepalive, Keepalive::PerConnectTimeout);
+    assert_eq!(none.keepalive_max, 2);
+    assert_eq!(none.anti_idle, None);
+
+    let telnet = workspace
+        .resolve_host(&HostId::new("Far/t.yaml"))
+        .unwrap()
+        .telnet_target();
+    assert_eq!(telnet.anti_idle, a.anti_idle);
+
+    // Through the profiles, which add the jump hosts, the same.
+    let store = MemoryStore::new();
+    let through = Profiles::new(&store, &workspace)
+        .prompted_target(&HostId::new("Far/a.yaml"), USERNAME.into(), PASSWORD.into())
+        .unwrap();
+    assert_eq!(through.keepalive, a.keepalive);
+    assert_eq!(through.anti_idle, a.anti_idle);
+}
+
+#[test]
+fn the_settings_are_written_to_the_file_and_cleared_again() {
+    let (temp, mut workspace) = workspace_of(&[("_folder.yaml", "description: x\n")]);
+
+    let mut settings = Settings {
+        keepalive: Some(Interval::Seconds(45)),
+        keepalive_max: Some(4),
+        anti_idle: Some(Interval::Seconds(90)),
+        anti_idle_send: Some(" ".into()),
+        ..Settings::default()
+    };
+    workspace.write_folder_settings("", &settings).unwrap();
+    assert_eq!(
+        fs::read_to_string(temp.path().join("_folder.yaml")).unwrap(),
+        "description: x\nkeepalive: 45\nkeepalive_max: 4\nanti_idle: 90\nanti_idle_send: ' '\n"
+    );
+    let reopened = Workspace::open(temp.path()).unwrap();
+    assert_eq!(reopened.folder("").unwrap().settings, {
+        let mut read = settings.clone();
+        read.anti_idle_send = Some(" ".into());
+        read
+    });
+
+    settings.keepalive = Some(Interval::Off);
+    settings.anti_idle = Some(Interval::Off);
+    workspace.write_folder_settings("", &settings).unwrap();
+    let text = fs::read_to_string(temp.path().join("_folder.yaml")).unwrap();
+    assert!(text.contains("keepalive: off\n"), "{text}");
+    assert!(text.contains("anti_idle: off\n"), "{text}");
+
+    workspace
+        .write_folder_settings("", &Settings::default())
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(temp.path().join("_folder.yaml")).unwrap(),
+        "description: x\n"
+    );
+}
+
+#[test]
+fn settings_out_of_range_are_refused_when_written_and_reported_when_read() {
+    let (_temp, workspace) = workspace_of(&[]);
+    let refused = |edit: Settings| {
+        let mut workspace = workspace.clone();
+        matches!(
+            workspace.write_folder_settings("", &edit),
+            Err(EditError::Invalid(_))
+        )
+    };
+    assert!(refused(Settings {
+        keepalive: Some(Interval::Seconds(0)),
+        ..Settings::default()
+    }));
+    assert!(refused(Settings {
+        keepalive: Some(Interval::Seconds(MAX_INTERVAL_SECONDS + 1)),
+        ..Settings::default()
+    }));
+    assert!(refused(Settings {
+        anti_idle: Some(Interval::Seconds(0)),
+        ..Settings::default()
+    }));
+    assert!(refused(Settings {
+        keepalive_max: Some(0),
+        ..Settings::default()
+    }));
+    assert!(refused(Settings {
+        keepalive_max: Some(MAX_KEEPALIVE_MAX + 1),
+        ..Settings::default()
+    }));
+    assert!(refused(Settings {
+        anti_idle_send: Some("x".repeat(MAX_ANTI_IDLE_SEND_BYTES + 1)),
+        ..Settings::default()
+    }));
+    assert!(!refused(Settings {
+        keepalive: Some(Interval::Seconds(MAX_INTERVAL_SECONDS)),
+        keepalive_max: Some(MAX_KEEPALIVE_MAX),
+        ..Settings::default()
+    }));
+
+    for text in [
+        "keepalive: 0\n",
+        "keepalive: soon\n",
+        "keepalive: -5\n",
+        "anti_idle: 100000\n",
+        "keepalive_max: 0\n",
+        "anti_idle_send: 5\n",
+    ] {
+        let (_temp, workspace) = workspace_of(&[("a.yaml", &format!("address: 10.0.0.1\n{text}"))]);
+        assert!(
+            !workspace.problems().is_empty(),
+            "{text:?} was not reported"
+        );
+    }
+}
+
+#[test]
+fn the_interval_is_a_number_or_off_over_the_ipc() {
+    let settings = Settings {
+        keepalive: Some(Interval::Off),
+        anti_idle: Some(Interval::Seconds(30)),
+        ..Settings::default()
+    };
+    let json = serde_json::to_value(&settings).unwrap();
+    assert_eq!(json["keepalive"], "off");
+    assert_eq!(json["anti_idle"], 30);
+    assert_eq!(serde_json::from_value::<Settings>(json).unwrap(), settings);
+    assert!(serde_json::from_value::<Interval>(serde_json::json!("sometimes")).is_err());
+}

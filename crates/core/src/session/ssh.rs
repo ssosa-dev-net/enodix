@@ -22,24 +22,24 @@ use russh::{
 };
 
 use super::algorithms::{self, AlgorithmKind, NegotiationFailure};
+use super::anti_idle::AntiIdleTimer;
 use super::connection::Lost;
 use super::forward;
 use super::recording::{FirstBytes, Recording};
 use super::tcp;
 use super::PASSPHRASE_ATTEMPTS;
 use super::{
-    agent, passphrase, AgentError, CloseReason, Command, ConnectStage, HostKeyAsker,
-    HostKeyDecision, HostKeyQuestion, JumpHost, KeyOwner, Link, LoginPrompt, LoginQuestion,
-    NegotiatedAlgorithms, OpenError, PassphraseAsk, Prompter, QuestionId, SessionEvent,
-    SessionState, SshAgent, SshAuth, SshTarget, TerminalSize, TerminalType,
+    agent, passphrase, AgentError, AntiIdle, CloseReason, Command, ConnectStage, HostKeyAsker,
+    HostKeyDecision, HostKeyQuestion, JumpHost, Keepalive, KeyOwner, Link, LoginPrompt,
+    LoginQuestion, NegotiatedAlgorithms, OpenError, PassphraseAsk, Prompter, QuestionId,
+    SessionEvent, SessionState, SshAgent, SshAuth, SshTarget, TerminalSize, TerminalType,
 };
 use crate::known_hosts::{HostKey, HostKeyStatus, KnownHosts, KnownHostsError};
 use zeroize::Zeroize;
 
-/// How many keepalives (one per keepalive interval, by default the connect
-/// timeout: see [`SshTarget::keepalive_interval`]) may go unanswered before
-/// the connection counts as lost.
-const KEEPALIVES_UNANSWERED: usize = 2;
+/// How many keepalives a jump host's connection lets go unanswered before
+/// it counts as lost (the target's are [`SshTarget::keepalive_max`]).
+const KEEPALIVES_UNANSWERED: u32 = super::DEFAULT_KEEPALIVE_MAX;
 
 /// The client side of the connection: checks the server's host key.
 struct Client {
@@ -533,6 +533,7 @@ pub(super) async fn run(
         Some(connection.as_ref()),
         target.terminal_type,
         target.agent_forwarding,
+        target.anti_idle.as_ref(),
     )
     .await;
     link.end_forwards().await;
@@ -660,6 +661,7 @@ pub(super) async fn run_channel(
         None,
         TerminalType::default(),
         false,
+        None,
     )
     .await
     {
@@ -706,6 +708,7 @@ async fn pump(
     connection: Option<&Handle<Client>>,
     terminal_type: TerminalType,
     forward_agent: bool,
+    anti_idle: Option<&AntiIdle>,
 ) -> Ended {
     let OpenedChannel {
         channel,
@@ -734,6 +737,8 @@ async fn pump(
     let mut opening: Option<Opening<'_>> = None;
     let mut exit_status = None;
     let flow = link.flow();
+    // Anti-idle (#111) is the session's own: a second channel has none.
+    let mut idle = connection.and(AntiIdleTimer::new(anti_idle));
     loop {
         if sending.is_none() {
             if let Some(input) = unsent.pop_front() {
@@ -767,6 +772,22 @@ async fn pump(
                 }
             }
             () = finish(&mut opening) => {}
+            () = AntiIdleTimer::tick(&mut idle) => {
+                let plan = &idle.as_ref().expect("a tick came from the timer").plan;
+                match &plan.send {
+                    // A keepalive request that asks for no answer: the
+                    // device shows nothing.
+                    None => {
+                        if let Some(connection) = connection {
+                            if connection.send_keepalive(false).await.is_err() {
+                                return Ended::There(CloseReason::ConnectionLost);
+                            }
+                        }
+                    }
+                    // Typed into the device: never into a group member.
+                    Some(bytes) => unsent.extend(link.anti_idle_input(bytes)),
+                }
+            }
             command = link.command() => match command {
                 Command::Write(input) => unsent.push_back(input),
                 Command::Resize(size) => {
@@ -1481,9 +1502,10 @@ struct Hop<'a> {
     auth: &'a SshAuth,
     legacy_crypto: bool,
     connect_timeout: Duration,
-    /// How often the open connection sends a keepalive; `None`: one per
-    /// connect timeout.
-    keepalive_interval: Option<Duration>,
+    /// How often the open connection sends a keepalive, and how many may
+    /// go unanswered.
+    keepalive: Keepalive,
+    keepalive_max: u32,
     /// For a file connection's device: what the connection is followed by.
     followed: Option<Followed>,
     /// The agent the device may use, when the session forwards one.
@@ -1526,7 +1548,8 @@ async fn connect_device(
         auth: &target.auth,
         legacy_crypto: target.legacy_crypto,
         connect_timeout: target.connect_timeout,
-        keepalive_interval: target.keepalive_interval,
+        keepalive: target.keepalive,
+        keepalive_max: target.keepalive_max.max(1),
         // Only a terminal forwards the agent: a file connection (followed)
         // refuses any agent channel its server opens.
         forward_agent: followed
@@ -1692,7 +1715,8 @@ async fn connect_jumps(
             auth: &jump.auth,
             legacy_crypto: jump.legacy_crypto,
             connect_timeout: jump.connect_timeout,
-            keepalive_interval: None,
+            keepalive: Keepalive::PerConnectTimeout,
+            keepalive_max: KEEPALIVES_UNANSWERED,
             followed: None,
             forward_agent: None,
         };
@@ -1977,9 +2001,9 @@ async fn connect_and_log_in(
         preferred,
         // A link that goes silent is lost once the device has answered no
         // keepalive for about three keepalive intervals (by default, connect
-        // timeouts).
-        keepalive_interval: Some(hop.keepalive_interval.unwrap_or(hop.connect_timeout)),
-        keepalive_max: KEEPALIVES_UNANSWERED,
+        // timeouts); none at all when the setting is off (#111).
+        keepalive_interval: hop.keepalive.interval(hop.connect_timeout),
+        keepalive_max: hop.keepalive_max as usize,
         gex: algorithms::group_exchange(hop.legacy_crypto),
         ..client::Config::default()
     });

@@ -106,6 +106,10 @@ These keys can be written in a host file or in a `_folder.yaml`, and the nearest
 | `legacy_crypto` | `true` or `false`: allow the old algorithms an old device may need (see [legacy-crypto.md](legacy-crypto.md)) | `false` |
 | `agent_forwarding` | `true` or `false`: let the device use your SSH agent (see [Agent forwarding](sessions.md#agent-forwarding)) | `false` |
 | `connect_timeout` | Seconds to wait for the device, 1 to 3600 | 15 |
+| `keepalive` | Seconds of silence from the device before an SSH session asks whether the link still answers, 1 to 86400, or `off` for none (a link that goes silent is then never noticed). Telnet checks its link by itself | one per `connect_timeout` |
+| `keepalive_max` | How many keepalives in a row may go unanswered before the session is lost, 1 to 100 | 2 |
+| `anti_idle` | Seconds between things the session sends the device, so that one that logs you out after a while without input does not: 1 to 86400, or `off`. Without `anti_idle_send` it sends nothing the device shows (an SSH request that asks for no answer, a telnet NOP) | `off` |
+| `anti_idle_send` | Text typed into the device at each `anti_idle` interval, exactly as if you typed it (`"\r"` presses Enter, so it runs whatever is on the command line: choose something harmless, such as a space). It is never sent to a session in the multi-send group. At most 256 bytes | nothing |
 | `logging` | `true` or `false`: save a text log of each session on this computer | `true` |
 | `encoding` | How the device's bytes stand for characters: `utf-8`, `iso-8859-1`, `windows-1252` or `cp437`. The terminal and the session log always show UTF-8. A paste with a character the encoding cannot hold is not sent (it would go out as `?`, the help key); the terminal says which characters | `utf-8` |
 | `auto_reconnect` | `true` or `false`: a session that drops tries again by itself, waiting longer each time (2 s up to 60 s, 8 tries); any key stops it. It never repeats a refused login or one the device hung up on, and never answers a host-key question. The count starts again once a session has stayed connected for a minute | `false` |
@@ -176,7 +180,7 @@ Keys that enodix does not know are kept as they are when the app saves a host, s
 
 ## Folders and inheritance
 
-A folder can hold a `_folder.yaml` file. It can set a `description`, `tags`, and any of the connection settings above (`platform`, `protocol`, `port`, `credential_profile`, `jump_host`, `legacy_crypto`, `agent_forwarding`, `connect_timeout`, `logging`, `auto_reconnect`, `log_timestamps`, `backup_on_login`, `backup_keep_versions`, `backup_keep_days`, `environment`, `paste_line_delay`, `terminal_type`, `backspace`, `delete_key`, `encoding`, `serial`, `web_links` and `forwards`). Everything below the folder inherits them.
+A folder can hold a `_folder.yaml` file. It can set a `description`, `tags`, and any of the connection settings above (`platform`, `protocol`, `port`, `credential_profile`, `jump_host`, `legacy_crypto`, `agent_forwarding`, `connect_timeout`, `keepalive`, `keepalive_max`, `anti_idle`, `anti_idle_send`, `logging`, `auto_reconnect`, `log_timestamps`, `backup_on_login`, `backup_keep_versions`, `backup_keep_days`, `environment`, `paste_line_delay`, `terminal_type`, `backspace`, `delete_key`, `encoding`, `serial`, `web_links` and `forwards`). Everything below the folder inherits them.
 
 ```yaml
 # Europe/_folder.yaml

@@ -16758,6 +16758,43 @@ async function editInventory({
     "the connect timeout cleared from the host's file",
     () => contents("Lab/edge-r2.yaml") === hostFile,
   );
+  // Keepalive and anti-idle (#111): rows in the same panel, written to the
+  // host's file, the anti-idle string with its warning always in view.
+  await shows("keepalive", "one per connect timeout", inEditor);
+  await shows("keepalive_max", "2 · default", inEditor);
+  await shows("anti_idle", "off · default", inEditor);
+  await editorSave("[name=setting-keepalive]", "off");
+  await editorSave("[name=setting-keepalive_max]", "4");
+  await editorSave("[name=setting-anti_idle]", "3600");
+  await editorSave("[name=setting-anti_idle_send]", "x");
+  await until("the keepalive and anti-idle settings in the host's file", () => {
+    const written = contents("Lab/edge-r2.yaml");
+    return (
+      written.includes("keepalive: off\n") &&
+      written.includes("keepalive_max: 4\n") &&
+      written.includes("anti_idle: 3600\n") &&
+      written.includes("anti_idle_send: x\n")
+    );
+  });
+  await shows("keepalive", "off · set on this host", inEditor);
+  if (
+    await evaluate(
+      `document.querySelector(${JSON.stringify(`${HOST_EDITOR} [data-setting-note="anti_idle_send"]`)})?.hidden !== false`,
+    )
+  ) {
+    fail("the anti-idle string does not warn that it is typed into the device");
+  }
+  step(
+    "the host editor sets the keepalive, how many may go unanswered and anti-idle, and warns that the string is typed into the device",
+  );
+  await editorClear("Clear Keepalive (seconds, or off)");
+  await editorClear("Clear Keepalives that may go unanswered");
+  await editorClear("Clear Anti-idle (seconds, or off)");
+  await editorClear("Clear Anti-idle string");
+  await until(
+    "the keepalive and anti-idle settings cleared from the host's file",
+    () => contents("Lab/edge-r2.yaml") === hostFile,
+  );
   await editorSave("[name=setting-legacy_crypto]", "on");
   await until(
     "the host's own setting in its file",
