@@ -467,9 +467,172 @@ pub struct PlannedHost {
     /// is not trusted yet: advice only, the run decides.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_keys: Option<HostKeyWarning>,
+    /// For a snippet or config backup job: what the host will be sent, in
+    /// the order the run sends it (privilege command, the enable secret if
+    /// the device asks, the paging command, then the lines), with the
+    /// secrets hidden (#158). Empty while variables are missing.
+    pub lines: Vec<PlannedLine>,
+    /// Whether these lines differ from those most hosts get (the first
+    /// group of equal lines, when there is a tie).
+    pub differs: bool,
     /// What the job sends and how it connects: not shown.
     #[serde(skip)]
     work: HostWork,
+}
+
+/// What a line of a host's pre-flight is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LineKind {
+    /// The platform's privilege command (enable), sent first.
+    Privilege,
+    /// The enable secret, typed only if the device asks for a password;
+    /// always shown hidden.
+    EnableSecret,
+    /// The platform's disable-paging command, sent once.
+    Paging,
+    /// A line of the snippet.
+    Line,
+    /// A config backup's show-config command.
+    Show,
+}
+
+/// One thing a host will be sent, as pre-flight shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedLine {
+    pub kind: LineKind,
+    /// The text, with secrets replaced by [`HIDDEN_SECRET`].
+    pub text: String,
+}
+
+/// One thing sent: what it is, how it is shown and what goes out.
+type Sent = (LineKind, String, String);
+
+impl PlannedHost {
+    /// What the run sends, in the order it sends it.
+    fn sent(&self, missing: bool) -> Vec<Sent> {
+        let work = &self.work;
+        let mut out: Vec<Sent> = Vec::new();
+        if missing {
+            return out;
+        }
+        if let Some(command) = &work.privilege_command {
+            out.push((LineKind::Privilege, command.clone(), command.clone()));
+            if let Some(secret) = &work.enable_secret {
+                out.push((
+                    LineKind::EnableSecret,
+                    HIDDEN_SECRET.to_string(),
+                    secret.0.clone(),
+                ));
+            }
+        }
+        if let Some(command) = &work.disable_paging {
+            out.push((LineKind::Paging, command.clone(), command.clone()));
+        }
+        for (index, line) in work.lines.iter().enumerate() {
+            let shown = work
+                .shown_lines
+                .get(index)
+                .map_or(HIDDEN_SECRET, String::as_str);
+            out.push((LineKind::Line, shown.to_string(), line.clone()));
+        }
+        if let Some(backup) = &work.backup {
+            out.push((
+                LineKind::Show,
+                backup.command.clone(),
+                backup.command.clone(),
+            ));
+        }
+        out
+    }
+}
+
+impl JobPlan {
+    /// Fills in each host's [`PlannedHost::lines`] and
+    /// [`PlannedHost::differs`] from what the run will send.
+    fn fill_lines(&mut self) {
+        if !matches!(self.step, JobStep::Snippet { .. } | JobStep::ConfigBackup) {
+            return;
+        }
+        let missing = !self.missing_variables.is_empty();
+        let sent: Vec<Vec<Sent>> = self.hosts.iter().map(|host| host.sent(missing)).collect();
+        // What is compared is what is shown: hosts that differ only in a
+        // hidden secret show the same lines and are not marked.
+        let shown: Vec<Vec<(LineKind, &str)>> = sent
+            .iter()
+            .map(|lines| {
+                lines
+                    .iter()
+                    .map(|(kind, text, _)| (*kind, text.as_str()))
+                    .collect()
+            })
+            .collect();
+        // The commonest group of equal lines; the earliest of equals.
+        let mut counts: std::collections::HashMap<&Vec<(LineKind, &str)>, usize> =
+            std::collections::HashMap::new();
+        for one in &shown {
+            *counts.entry(one).or_insert(0) += 1;
+        }
+        let mut common: Option<(&Vec<(LineKind, &str)>, usize)> = None;
+        for one in &shown {
+            let count = counts[one];
+            if common.is_none_or(|(_, best)| count > best) {
+                common = Some((one, count));
+            }
+        }
+        let differs: Vec<bool> = shown
+            .iter()
+            .map(|one| common.is_some_and(|(common, _)| one != common))
+            .collect();
+        for ((host, lines), differs) in self.hosts.iter_mut().zip(sent).zip(differs) {
+            host.lines = lines
+                .into_iter()
+                .map(|(kind, text, _)| PlannedLine { kind, text })
+                .collect();
+            host.differs = differs;
+        }
+    }
+
+    /// What identifies exactly what the job will send each host, unhidden:
+    /// every host's lines (privilege command, enable secret, paging
+    /// command, snippet lines or show command), its error patterns and its
+    /// pager pattern. Pre-flight shows it and the start passes it back
+    /// ([`JobOptions::previewed`]); a plan made again after a variable, the
+    /// snippet or a platform changed has another.
+    pub fn digest(&self) -> String {
+        use hmac::{KeyInit, Mac};
+        use sha2::Sha256;
+        // Keyed with a value made once per process and never sent, so the
+        // digest cannot be used to guess a secret it covers offline.
+        static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+        let key = KEY.get_or_init(|| {
+            let mut key = [0u8; 32];
+            getrandom::fill(&mut key).expect("the system gives random bytes");
+            key
+        });
+        let mut hash = hmac::Hmac::<Sha256>::new_from_slice(key).expect("any key length");
+        let mut field = |text: &str| {
+            hash.update(&(text.len() as u64).to_le_bytes());
+            hash.update(text.as_bytes());
+        };
+        let missing = !self.missing_variables.is_empty();
+        for host in &self.hosts {
+            field("\0host");
+            field(&host.id.to_string());
+            for (kind, _, text) in host.sent(missing) {
+                field(&format!("{kind:?}"));
+                field(&text);
+            }
+            field(host.work.error_patterns.as_deref().unwrap_or("\0none"));
+            field(host.work.pace.pager.as_deref().unwrap_or("\0none"));
+        }
+        hash.finalize()
+            .into_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
 }
 
 /// The rule a snippet job applies to a host's errors, as pre-flight shows
@@ -858,6 +1021,17 @@ pub fn plan(
     target: &JobTarget,
     step: &JobStep,
 ) -> Result<JobPlan, PlanError> {
+    let mut planned = plan_hosts(workspace, profiles, target, step)?;
+    planned.fill_lines();
+    Ok(planned)
+}
+
+fn plan_hosts(
+    workspace: &Workspace,
+    profiles: &Profiles<'_>,
+    target: &JobTarget,
+    step: &JobStep,
+) -> Result<JobPlan, PlanError> {
     if let JobStep::Snippet { name, .. } = step {
         if workspace.snippet(name).is_none() {
             return Err(PlanError::NoSuchSnippet(name.clone()));
@@ -936,6 +1110,8 @@ pub fn plan(
                     platform_warning: None,
                     destination: work.remote.clone(),
                     host_keys: None,
+                    lines: Vec::new(),
+                    differs: false,
                     on_error: match step {
                         JobStep::Snippet { carry_on: true, .. } => Some(ErrorRule::CarryOn),
                         JobStep::Snippet { .. } => Some(match &work.error_patterns {

@@ -8789,6 +8789,24 @@ async function jobs({
     })()`);
     if (json(times) !== json(["60", "1800"]))
       fail(`the time inputs show ${json(times)} as their defaults`);
+    // The row opens the exact lines the host will be sent, the variable
+    // filled in, and every host's lines copy as text (#158).
+    const linesRow = `${dialog} [data-job-lines="Jobs/jobs-r1.yaml"]`;
+    await clickOn(`${dialog} [data-job-lines-toggle="Jobs/jobs-r1.yaml"]`);
+    await until("the host's lines open", () => exists(linesRow));
+    const sent = await evaluate(
+      `[...document.querySelectorAll('${linesRow} li code')].map((c) => c.textContent)`,
+    );
+    if (!sent.includes("echo site lab-site") || !sent.includes("show hostname"))
+      fail(`pre-flight did not show the filled lines: ${json(sent)}`);
+    await clickOn(`${dialog} [data-job-copy-all] button`);
+    await until(
+      "all the lines on the clipboard",
+      () =>
+        readClipboard().includes("# jobs-r1") &&
+        readClipboard().includes("echo site lab-site"),
+    );
+    await clickOn(`${dialog} [data-job-lines-toggle="Jobs/jobs-r1.yaml"]`);
     if (json(plan.skipped) !== json(expectSkipped)) {
       fail(`the job skips ${json(plan.skipped)}`);
     }
@@ -8843,6 +8861,9 @@ async function jobs({
     );
     step(
       "pre-flight shows each host's quiet time and longest command with where they come from, and the job's own inputs refuse 0 and more than a day (#157)",
+    );
+    step(
+      "a host's row in pre-flight opens the exact lines it will be sent with the variable filled in, and Copy all as text puts every host's lines on the clipboard (#158)",
     );
 
     // Its host key was never trusted: the job refuses it.

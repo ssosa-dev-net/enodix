@@ -296,6 +296,8 @@ impl LoginBackup {
                 )),
                 destination: None,
                 host_keys: None,
+                lines: Vec::new(),
+                differs: false,
                 work,
             },
             store,

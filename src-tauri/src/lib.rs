@@ -2007,6 +2007,9 @@ impl JobPlans {
 #[serde(rename_all = "camelCase")]
 struct ShownPlan {
     id: PlanId,
+    /// What identifies exactly what the job sends; `job_start` takes it back
+    /// (#158).
+    digest: String,
     #[serde(flatten)]
     plan: JobPlan,
 }
@@ -2094,7 +2097,8 @@ fn keep_plan(
     };
     let plan = kept.plan.clone();
     let id = plans.lock().keep(kept);
-    Ok(ShownPlan { id, plan })
+    let digest = plan.digest();
+    Ok(ShownPlan { id, digest, plan })
 }
 
 /// The pre-flight list of running `step` on `target` in the open
@@ -2282,6 +2286,9 @@ async fn job_start(
     confirmed_production: Vec<HostId>,
     parallel: Option<usize>,
     label: String,
+    // The digest the pre-flight showed; the interface always sends it.
+    // Absent, the plan is not checked, as for the command-line tool.
+    previewed: Option<String>,
 ) -> Result<StartedJob, String> {
     let root = shell
         .workspace()
@@ -2321,6 +2328,9 @@ async fn job_start(
         configs: Some(configs.0.clone()),
         script,
         approvals: shell.approvals.clone(),
+        // The lines the pre-flight showed: a plan that sends others is
+        // refused (#158).
+        previewed,
         ..JobOptions::default()
     };
     // A start that would be refused keeps no run.
@@ -2329,7 +2339,11 @@ async fn job_start(
         .0
         .begin(&workspace, &planned.target, &planned.plan)
         .map_err(|error| format!("the run cannot be kept, so the job did not start: {error}"))?;
-    let started = planned.plan.clone();
+    let mut started = planned.plan.clone();
+    // The lines were shown before the start: `jobs_live` stays small.
+    for host in &mut started.hosts {
+        host.lines.clear();
+    }
     let mut job = job::start(&manager, planned.plan, options).map_err(|e| e.to_string())?;
     // Started: the plan is used up (a refused start keeps it).
     plans.forget(plan);

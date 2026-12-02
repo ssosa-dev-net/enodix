@@ -78,6 +78,28 @@ it.
 **Hosts at once** sets how many devices run in parallel: 10 to start with,
 from 1 to 50.
 
+### The lines each host will be sent
+
+For a snippet or a config backup, each host's row has **Show lines**. It
+opens the exact lines that host will be sent, in the order the job sends
+them: the platform's privilege command (`enable`), the enable secret when
+the device asks for it, the paging command (`terminal length 0`, sent once)
+and then the snippet's lines with the host's own variables filled in. This
+is how you see, before it runs on forty devices, that
+`no ip route 0.0.0.0 0.0.0.0 {{gateway}}` became the right gateway on each.
+
+Secrets are never shown: the enable secret and the answers to variables
+that look like secrets (a name with `password`, `secret`, `token` and the
+like) appear as `********`. A host whose lines are not the same as most
+hosts get is marked **Differs from the other hosts**, so one odd gateway
+among forty stands out. **Copy all as text** puts every host's lines on the
+clipboard, each under `# host name`, with the secrets hidden.
+
+The lines are tied to the start. If anything changes after you looked (a
+variable, the snippet, the platform, the credentials), Start refuses with
+"what the job sends changed since pre-flight showed it" and sends nothing:
+plan the job again and read the lines again.
+
 ### Timeouts
 
 Two times decide when a device has taken too long:
@@ -127,6 +149,8 @@ patterns match `--More--`, ` --More-- `, `-- More --`, `---(more)---`,
 `---(more 34%)---` and `<--- More --->`. A line you typed is never taken for a
 pager, and only a pager that is the whole line counts. Turning paging off with
 the platform's command is still faster; this is for devices that page anyway.
+The space that answers a pager is sent during the run, so the lines pre-flight
+shows do not include it.
 Change `pager_pattern` for a platform in `_platforms.yaml`; blank turns the
 answering off for it.
 

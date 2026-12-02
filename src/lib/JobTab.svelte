@@ -27,8 +27,12 @@
     type JobStep,
     type SaveOutcome,
     type ShownPlan,
+    allLinesText,
+    hostLinesText,
+    lineLabel,
   } from "./jobs";
   import { forgetFinished, launchJob, type LiveJob } from "./jobs.svelte";
+  import CopyButton from "./CopyButton.svelte";
   import { jobDrafts, showPlan, started } from "./jobTabs.svelte";
   import { inventory } from "./inventory.svelte";
   import PlatformReview from "./PlatformReview.svelte";
@@ -274,6 +278,9 @@
       }
     });
   }
+
+  /** The hosts whose lines are open in the pre-flight. */
+  let openLines = $state<Record<string, boolean>>({});
 
   function start() {
     return attempt(async () => {
@@ -704,6 +711,25 @@
         </div>
       </div>
     {/each}
+    {#if plan.hosts.some((host) => (host.lines ?? []).length > 0)}
+      <div class="lines-bar" data-job-lines-bar>
+        <span class="details"
+          >Open a host's lines to read exactly what it will be sent; secrets are
+          hidden.</span
+        >
+        {#if plan.hosts.some((host) => host.differs)}
+          <span class="details" data-job-differs-count
+            >{plan.hosts.filter((host) => host.differs).length} differ from the others.</span
+          >
+        {/if}
+        <span data-job-copy-all
+          ><CopyButton
+            value={allLinesText(plan)}
+            what="all lines as text"
+          /></span
+        >
+      </div>
+    {/if}
     <div class="scroll">
       <table>
         <thead>
@@ -738,6 +764,22 @@
                 ]
                   .filter(Boolean)
                   .join(" · ")}
+                {#if (host.lines ?? []).length > 0}
+                  <button
+                    type="button"
+                    class="lines-toggle"
+                    data-job-lines-toggle={host.id}
+                    aria-expanded={openLines[host.id] === true}
+                    onclick={() => (openLines[host.id] = !openLines[host.id])}
+                    >{openLines[host.id] ? "Hide" : "Show"} lines ({host.lines
+                      ?.length})</button
+                  >
+                  {#if host.differs}
+                    <span class="differs" data-job-differs={host.id}
+                      >Differs from the other hosts</span
+                    >
+                  {/if}
+                {/if}
                 {#if host.platformWarning}
                   <span class="host-key-warning" data-job-platform-warning
                     >{visible(host.platformWarning)}</span
@@ -755,6 +797,24 @@
                 {/if}
               </td>
             </tr>
+            {#if openLines[host.id] && (host.lines ?? []).length > 0}
+              <tr class="lines-row" data-job-lines={host.id}>
+                <td></td>
+                <td colspan="3">
+                  <ol class="sent-lines">
+                    {#each host.lines ?? [] as line, index (index)}
+                      <li data-job-line-kind={line.kind}>
+                        <code>{visible(line.text)}</code>
+                        {#if lineLabel(line.kind)}
+                          <span class="line-label">{lineLabel(line.kind)}</span>
+                        {/if}
+                      </li>
+                    {/each}
+                  </ol>
+                  <span hidden data-job-lines-text>{hostLinesText(host)}</span>
+                </td>
+              </tr>
+            {/if}
           {/each}
           {#each plan.skipped as host (host.id)}
             <tr
@@ -1102,6 +1162,11 @@
     padding: var(--space-3);
     background: var(--bg);
     overflow: auto;
+    /* What scrolls into view (a click, Tab) stops above the sticky
+       Back / Run row, not under it (#158). */
+    scroll-padding-bottom: calc(
+      var(--control-height) + 2 * var(--space-2) + var(--space-3)
+    );
     font-size: var(--text-sm);
   }
 
@@ -1139,7 +1204,11 @@
 
   .scroll {
     overflow: auto;
-    min-height: 0;
+    /* In a short window the tab scrolls as a whole: the list never
+       shrinks below a few rows (#158). */
+    flex: 0 0 auto;
+    min-height: 9rem;
+    max-height: 24rem;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
   }
@@ -1175,6 +1244,43 @@
 
   tr.skipped td {
     color: var(--muted);
+  }
+
+  .lines-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .lines-toggle {
+    display: block;
+    margin-top: var(--space-0-5);
+  }
+
+  .differs {
+    display: block;
+    color: var(--warning);
+  }
+
+  .sent-lines {
+    margin: 0;
+    padding: var(--space-1-5) var(--space-2) var(--space-1-5) var(--space-4);
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    background: var(--surface);
+    border-radius: var(--radius-sm);
+  }
+
+  .sent-lines code {
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+
+  .line-label {
+    margin-left: var(--space-2);
+    color: var(--muted);
+    font-family: var(--font-ui);
   }
 
   .host-key-warning {
@@ -1354,6 +1460,14 @@
     display: flex;
     justify-content: flex-end;
     gap: var(--space-2);
+  }
+
+  /* The buttons stay in reach while the tab scrolls. */
+  .actions {
+    position: sticky;
+    bottom: 0;
+    padding-block: var(--space-2);
+    background: var(--bg);
   }
 
   .error {

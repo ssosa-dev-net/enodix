@@ -91,6 +91,11 @@ pub struct JobOptions {
     /// fails without being connected to (#89). None by default, so only
     /// built-in definitions run.
     pub approvals: Approvals,
+    /// The digest ([`JobPlan::digest`]) of the plan the user was shown:
+    /// when set, [`start`] refuses a plan that sends anything else
+    /// ([`StartError::Changed`], #158). `None`: not checked (headless runs
+    /// show nothing first).
+    pub previewed: Option<String>,
 }
 
 impl Default for JobOptions {
@@ -103,6 +108,7 @@ impl Default for JobOptions {
             configs: None,
             script: None,
             approvals: Approvals::in_memory(),
+            previewed: None,
         }
     }
 }
@@ -241,6 +247,11 @@ pub enum StartError {
         .0.join(", ")
     )]
     NotApproved(Vec<String>),
+    /// What the plan sends differs from what pre-flight showed (a
+    /// variable, the snippet, a platform or the credentials changed since):
+    /// nothing was sent.
+    #[error("what the job sends changed since pre-flight showed it, so nothing was sent; look at the lines again")]
+    Changed,
 }
 
 /// A running job: its events, and a way to cancel it. Dropping it does not
@@ -283,6 +294,11 @@ impl JobCanceller {
 pub fn check(plan: &JobPlan, options: &JobOptions) -> Result<(), StartError> {
     if !plan.missing_variables.is_empty() {
         return Err(StartError::MissingVariables(plan.missing_variables.clone()));
+    }
+    if let Some(previewed) = &options.previewed {
+        if *previewed != plan.digest() {
+            return Err(StartError::Changed);
+        }
     }
     if !(1..=MAX_PARALLEL).contains(&options.parallel) {
         return Err(StartError::Parallel(options.parallel));
