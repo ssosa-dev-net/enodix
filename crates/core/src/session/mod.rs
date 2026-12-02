@@ -2355,17 +2355,18 @@ impl Link {
     fn forward_counted(&mut self, bytes: Vec<u8>) -> bool {
         // In UTF-8 for the terminal and the log; the extra bytes count as
         // read, so that acknowledging what was delivered balances.
-        let bytes = if self.encoding == Encoding::Utf8 {
-            bytes
+        let (bytes, received) = if self.encoding == Encoding::Utf8 {
+            (bytes, None)
         } else {
             let converted = self.encoding.decode(&bytes);
             self.flow.read(converted.len() - bytes.len());
-            converted
+            (converted, Some(bytes))
         };
         self.start_log();
         if let Some(logger) = &mut self.logger {
             // Queued for the log's own thread: never waits for the disk.
-            if !logger.write(&bytes) {
+            // A raw log gets the bytes as the device sent them.
+            if !logger.write(&bytes, received.as_deref()) {
                 self.logger = None;
             }
         }

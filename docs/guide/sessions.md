@@ -553,6 +553,35 @@ the disk is too slow and the end of a log is given up when the session closes,
 the footer may be missing. Turn the header and footer off for a host or a
 folder with the **Log header and footer** setting (`log_header`).
 
+A session that runs for days does not make one huge file. A log starts a new
+file at midnight (**Log: new file at midnight**, `log_rotate_daily`, on by
+default; the day is the one of the log's time zone) and when a file reaches a
+size (**Log: new file at size**, `log_max_size`, 100 MiB unless set, 0 for no
+limit), never in the middle of a line. The first file is named as the log file
+name template says; the next ones get `_part002`, `_part003` and so on before
+`.log`, so they sort in order, and the date and time in the name are those of
+the moment the new file started. Each file ends with why it ended and the
+name of the next, and each next file starts with its own header (`# Part: 2`).
+
+**Keep logs (days)** (`log_keep_days`) is off unless set. When a log starts,
+and each time it starts a new file, files in the host's log folder that were
+last written more than that many days ago are deleted. Only files the log
+naming can have produced are touched (the template's name with a part or
+number after it, or the default `YYYY-MM-DD_HH-MM-SS`, ending in `.log` or
+`.raw`); anything else in the folder, a folder, or a file somewhere else is
+left alone. Mind that a template that is only `{host}` can make any
+`something.log`.
+
+**Raw log** (`log_raw`, off unless set) also writes everything the device
+sent, byte for byte, control sequences included, to a file with the same name
+and the extension `.raw` beside the text log. For a host whose encoding is not
+UTF-8 it keeps the device's own bytes, not the text converted for the screen.
+It has no header or footer, starts a new file together with the text log and
+is deleted with it. It holds everything the device shows or echoes back, so a
+password a device echoes is in it, unmasked and unfiltered: treat it like the
+text log, with more care. If a log file cannot be
+written, the session goes on and says "Not logging", as for any log.
+
 **Log timestamps** puts the time before each line; **Log time zone**
 (`log_time_zone`) chooses how: **Local time** (as before),
 **Local time with its offset** (`+02:00`) or **UTC** (`Z`).

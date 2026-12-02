@@ -1090,6 +1090,51 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   connection logs to `to`. When the new place holds an earlier host's
   logs nothing moves and the sessions keep the old folder. Tested in
   `tests/host_moves.rs` on Windows (and the Linux checks).
+- Rotation, retention and the raw log (#152, `logging.rs`, `logging/retention.rs`,
+  `LogNameTemplate::can_have_produced` in `logging/template.rs`; tests
+  `tests/log_rotation.rs`, smoke "the host editor sets the session log's
+  rotation..."). Settings, inherited, in `HOST_KEY_ORDER`/`FOLDER_KEY_ORDER`
+  after `log_header`, the inventory export and the Settings panel:
+  `log_rotate_daily` (on), `log_max_size` (MiB, 100, 0 = never),
+  `log_keep_days` (0 = off), `log_raw` (off); `SessionLog::with_daily_rotation`,
+  `with_max_size(Option<bytes>)`, `with_keep_days`, `with_raw` (and getters).
+  The `Writer` thread decides: `rotation_due(message.at)` (the day of the
+  time the output was read, in the log's zone, later than the file's, or the
+  text file at the size with more than its header in it, or the raw file at
+  it), checked before each output message, so a file is only started when
+  there is output for it and a line is never cut (`PlainText` carries the
+  unfinished line over). `rotate` opens the next part first (`open_part`),
+  writes the old file's footer (`Reason: <why>; the log goes on in <name>`),
+  closes it, writes the new header (`# Part: n (continues <name>)`) and
+  cleans up. Part 1 is the template's name; part n is the template rendered
+  at the new file's start time plus `_partNNN` before `.log`
+  (`part_name`; a taken name still gets `_2`..). The raw file is
+  `<name>.raw` (`raw_name`), created with the text file (both or neither),
+  written with the bytes of every output message before the text, through
+  the same `with_sink`, rotated and failing ("Not logging") with it; it has
+  no header or footer. A failure to open the next part is reported like any
+  write failure. `Logger::write` now stamps every message with its read time
+  (`Message.at`, `stamped`). Clock: `SessionLog::with_clock` (file names,
+  day change, the header's times, stamps, retention's "now"); tests move it,
+  nothing sleeps. Retention (`retention::clean_up`, on the log thread at
+  start and after each rotation, so never blocking a runtime worker):
+  files directly in the log folder, regular files only (no folder, no link),
+  whose name `can_have_produced` (the template or the default template, a
+  `_partNNN` and/or `_N` after it, `.log` or `.raw`; literals of only
+  separators optional because `finish` trims them; the matcher gives up as
+  "no" after 50k steps), modified before `now - N days`, never the files
+  being written, by this log or any live one (the process-wide `LIVE`
+  registry of `Weak<Shared>` with each log's shared folder, `live_names`: a
+  second session to the same host never has its open file deleted), and the
+  age is read with `fs::metadata` at that moment. The raw file gets the
+  device's own bytes: `Logger::write(decoded, Some(received))` carries them
+  (`Message.received`, counted in the queue's limits) when the session's
+  encoding is not UTF-8. Known limits: midnight is local (or the zone of
+  `log_time_zone: utc`), an idle session starts the new file with its first
+  output after midnight, not at midnight; a template of only `{host}` makes
+  any `x.log` deletable; files named by an earlier template are only found
+  if they fit the current or the default one; size is checked per file, so
+  one file may overshoot by a message.
 - Log folder, file names and workspace folders (#151, `src/logging/`:
   `template.rs`, `root.rs`, `migrate.rs`; tests `tests/log_names.rs`,
   `tests/preferences.rs`, vitest `LogSettings.test.ts`,

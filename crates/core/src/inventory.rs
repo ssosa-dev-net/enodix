@@ -180,6 +180,14 @@ pub struct ExportedSettings {
     /// `local`, `offset` or `utc` (#150).
     pub log_time_zone: LogTimeZone,
     pub log_header: bool,
+    /// A new file at midnight (#152).
+    pub log_rotate_daily: bool,
+    /// MiB at which a new file starts; 0 never (#152).
+    pub log_max_size: u32,
+    /// Days session log files are kept; 0 keeps all (#152).
+    pub log_keep_days: u32,
+    /// Whether the bytes as received are logged beside the text (#152).
+    pub log_raw: bool,
     pub backup_on_login: bool,
     /// How many config history versions are kept; 0 keeps all.
     pub backup_keep_versions: u32,
@@ -479,6 +487,10 @@ fn exported_settings(resolved: &ResolvedHost) -> ExportedSettings {
         log_timestamps: settings.log_timestamps.value,
         log_time_zone: settings.log_time_zone.value,
         log_header: settings.log_header.value,
+        log_rotate_daily: settings.log_rotate_daily.value,
+        log_max_size: settings.log_max_size.value,
+        log_keep_days: settings.log_keep_days.value,
+        log_raw: settings.log_raw.value,
         backup_on_login: settings.backup_on_login.value,
         backup_keep_versions: settings.backup_keep_versions.value,
         backup_keep_days: settings.backup_keep_days.value,

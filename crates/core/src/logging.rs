@@ -33,6 +33,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 mod migrate;
+mod retention;
 mod root;
 mod template;
 
@@ -172,7 +173,14 @@ impl LogFolder {
                 .with_template(&self.template, &resolved.host.name)
                 .with_timestamps(resolved.settings.log_timestamps.value)
                 .with_time_zone(resolved.settings.log_time_zone.value)
-                .with_header(resolved.settings.log_header.value),
+                .with_header(resolved.settings.log_header.value)
+                .with_daily_rotation(resolved.settings.log_rotate_daily.value)
+                .with_max_size(match resolved.settings.log_max_size.value {
+                    0 => None,
+                    mib => Some(u64::from(mib) << 20),
+                })
+                .with_keep_days(Some(resolved.settings.log_keep_days.value))
+                .with_raw(resolved.settings.log_raw.value),
         )
     }
 
@@ -225,7 +233,32 @@ pub struct SessionLog {
     /// The operating system user and computer name the header gives
     /// instead of this computer's own (tests).
     machine: Option<(String, String)>,
+    /// Start a new file when the day changes (#152).
+    rotate_daily: bool,
+    /// Start a new file once this many bytes are written to one (#152).
+    max_size: Option<u64>,
+    /// Delete this log folder's files that many days after their last
+    /// write, when a log starts (#152). `None`: never.
+    keep_days: Option<u32>,
+    /// Write what the device sent, byte for byte, to a file beside the log.
+    raw: bool,
+    /// What tells the time, if not the computer's clock (tests).
+    clock: Option<Clock>,
 }
+
+/// Where a log gets the time from: a function, so a test can move it.
+#[derive(Clone)]
+struct Clock(Arc<dyn Fn() -> chrono::DateTime<chrono::Local> + Send + Sync>);
+
+impl std::fmt::Debug for Clock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Clock")
+    }
+}
+
+/// The size at which a log starts a new file when nothing sets it, in
+/// MiB.
+pub const DEFAULT_LOG_MAX_SIZE_MIB: u32 = 100;
 
 /// How a log file is written: a function from the file to what the logger
 /// writes to (see [`SessionLog::with_sink`]).
@@ -273,7 +306,86 @@ impl SessionLog {
             ticket: None,
             describe: None,
             machine: None,
+            rotate_daily: true,
+            max_size: Some(u64::from(DEFAULT_LOG_MAX_SIZE_MIB) << 20),
+            keep_days: None,
+            raw: false,
+            clock: None,
         }
+    }
+
+    /// The time now: the computer's, unless a test set the clock.
+    fn now(&self) -> chrono::DateTime<chrono::Local> {
+        self.clock
+            .as_ref()
+            .map_or_else(chrono::Local::now, |clock| (clock.0)())
+    }
+
+    /// The same log, starting a new file when the day changes (in the zone
+    /// the log writes its times in) or not. On by default (#152).
+    #[must_use]
+    pub fn with_daily_rotation(mut self, daily: bool) -> Self {
+        self.rotate_daily = daily;
+        self
+    }
+
+    /// The same log, starting a new file once `bytes` are written to one;
+    /// `None`: never by size. A file is never cut inside a line of the
+    /// text log. The default is 100 MiB (#152).
+    #[must_use]
+    pub fn with_max_size(mut self, bytes: Option<u64>) -> Self {
+        self.max_size = bytes.map(|bytes| bytes.max(1));
+        self
+    }
+
+    /// The same log, deleting the files of its folder that its names can
+    /// have produced and that were last written more than `days` days ago,
+    /// each time a log starts; `None` (the default): never (#152).
+    #[must_use]
+    pub fn with_keep_days(mut self, days: Option<u32>) -> Self {
+        self.keep_days = days.filter(|days| *days > 0);
+        self
+    }
+
+    /// The same log, also writing what the device sent, byte for byte, to
+    /// a `.raw` file with the same name (#152). Off by default.
+    #[must_use]
+    pub fn with_raw(mut self, raw: bool) -> Self {
+        self.raw = raw;
+        self
+    }
+
+    /// The same log, telling the time by `clock` instead of the
+    /// computer's: file names, the day change, the times in the log and
+    /// the age of the files to delete (for tests: nothing has to wait for
+    /// midnight).
+    #[must_use]
+    pub fn with_clock(
+        mut self,
+        clock: impl Fn() -> chrono::DateTime<chrono::Local> + Send + Sync + 'static,
+    ) -> Self {
+        self.clock = Some(Clock(Arc::new(clock)));
+        self
+    }
+
+    /// Whether a new file starts when the day changes.
+    pub fn rotates_daily(&self) -> bool {
+        self.rotate_daily
+    }
+
+    /// The size, in bytes, at which a new file starts; `None`: never.
+    pub fn max_size(&self) -> Option<u64> {
+        self.max_size
+    }
+
+    /// The days the files are kept; `None`: for ever.
+    pub fn keep_days(&self) -> Option<u32> {
+        self.keep_days
+    }
+
+    /// Whether the bytes as received are written beside the text.
+    pub fn writes_raw(&self) -> bool {
+        self.raw
     }
 
     #[must_use]
@@ -444,13 +556,55 @@ impl LogReporter {
 }
 
 /// What the logger's thread is given: output, and the time it was read
-/// (when lines are stamped).
+/// (when lines are stamped, and when a new file is due).
 struct Message {
     bytes: Vec<u8>,
-    at: Option<chrono::DateTime<chrono::Local>>,
+    /// What the device sent, when `bytes` is not it (the session's
+    /// encoding turned it into UTF-8): for the raw log. `None`: the same.
+    received: Option<Vec<u8>>,
+    at: chrono::DateTime<chrono::Local>,
+    /// Whether each line is stamped with `at`.
+    stamped: bool,
     /// Text of the log's own (the footer), written as it is after the
     /// unfinished line of output, not taken for output.
     raw: bool,
+}
+
+impl Message {
+    /// What the message holds in memory, counted against the queue limits.
+    fn cost(&self) -> usize {
+        self.bytes.len() + self.received.as_ref().map_or(0, Vec::len)
+    }
+}
+
+/// The files of every log being written, in the whole process: a log's
+/// clean-up must never delete the file another live session (to the same
+/// host, say) is writing, however old it looks. The folder is the log's
+/// own shared one, so a moved host's files are followed.
+static LIVE: Mutex<Vec<LiveLog>> = Mutex::new(Vec::new());
+
+/// A live log's folder, and its writer's state (gone with the log).
+type LiveLog = (Arc<Mutex<PathBuf>>, std::sync::Weak<Shared>);
+
+fn register(folder: &Arc<Mutex<PathBuf>>, shared: &Arc<Shared>) {
+    let mut live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
+    live.retain(|(_, shared)| shared.strong_count() > 0);
+    live.push((folder.clone(), Arc::downgrade(shared)));
+}
+
+/// The names, in `folder`, of the files live logs are writing.
+fn live_names(folder: &Path) -> Vec<String> {
+    let live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut names = Vec::new();
+    for (log_folder, shared) in live.iter() {
+        let here = *log_folder.lock().unwrap_or_else(PoisonError::into_inner) == folder;
+        if let (true, Some(shared)) = (here, shared.upgrade()) {
+            let name = shared.name();
+            names.push(raw_name(&name));
+            names.push(name);
+        }
+    }
+    names
 }
 
 /// The output waiting for the logger's thread, shared with the session.
@@ -470,11 +624,25 @@ struct Queue {
 struct Shared {
     queue: Mutex<Queue>,
     ready: Condvar,
+    /// The name of the text file being written (it changes when a new file
+    /// starts).
+    name: Mutex<String>,
 }
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn name(&self) -> String {
+        self.name
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_name(&self, name: &str) {
+        name.clone_into(&mut self.name.lock().unwrap_or_else(PoisonError::into_inner));
     }
 
     fn close(&self) {
@@ -503,8 +671,8 @@ impl Shared {
                 return None;
             }
             if let Some(message) = queue.messages.pop_front() {
-                queue.bytes -= message.bytes.len();
-                TOTAL_QUEUED.fetch_sub(message.bytes.len(), Ordering::AcqRel);
+                queue.bytes -= message.cost();
+                TOTAL_QUEUED.fetch_sub(message.cost(), Ordering::AcqRel);
                 return Some(message);
             }
             if queue.closed {
@@ -518,7 +686,7 @@ impl Shared {
     }
 }
 
-/// Writes one connection's output to its log file, on a thread of its own:
+/// Writes one connection's output to its log files, on a thread of its own:
 /// a slow disk or share never holds the reading of the device back (#155).
 /// Output waits in a queue of at most [`SessionLog::with_queue_limit`]
 /// bytes (and [`TOTAL_LIMIT`] for all logs); a queue that stays full ends
@@ -534,21 +702,154 @@ pub(crate) struct Logger {
     reporter: Arc<LogReporter>,
     /// Resolves once the thread has closed the file.
     done: Option<oneshot::Receiver<()>>,
-    /// The session's log, and the file's name in its folder.
+    /// The session's log.
     log: SessionLog,
+}
+
+/// One open file of a log, and how much was written to it.
+struct Output {
+    file: File,
+    sink: Box<dyn Write + Send>,
+    written: u64,
+}
+
+impl Output {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.sink.write_all(bytes)?;
+        self.written += bytes.len() as u64;
+        Ok(())
+    }
+
+    fn close(&mut self) -> io::Result<()> {
+        self.sink.flush().and_then(|()| self.file.sync_all())
+    }
+}
+
+/// The files of one part of a connection's log, just created.
+struct Opened {
+    text: Output,
+    raw: Option<Output>,
+    /// The text file's name; the raw file's is [`raw_name`] of it.
     name: String,
 }
 
-/// The logger's thread: owns the file and the text.
+/// The name of the raw file beside the text file `name`.
+fn raw_name(name: &str) -> String {
+    format!("{}.raw", name.strip_suffix(".log").unwrap_or(name))
+}
+
+/// The name of the `part`th file of a connection's log: the first is named
+/// as the template says, the others get `_part002`, `_part003` ... before
+/// `.log`, so the parts of a name sort in order.
+fn part_name(name: &str, part: u32) -> String {
+    if part <= 1 {
+        return name.to_owned();
+    }
+    let stem = name.strip_suffix(".log").unwrap_or(name);
+    format!("{stem}_part{part:03}.log")
+}
+
+/// The day `at` is in, in the zone the log writes its times in.
+fn day_of(at: chrono::DateTime<chrono::Local>, zone: LogTimeZone) -> chrono::NaiveDate {
+    match zone {
+        LogTimeZone::Utc => at.with_timezone(&chrono::Utc).date_naive(),
+        LogTimeZone::Local | LogTimeZone::Offset => at.date_naive(),
+    }
+}
+
+/// Creates the file (and the raw file beside it) for the `part`th part of a
+/// connection's log, in the log's folder as it is now. Never takes a file
+/// that is there already.
+fn open_part(
+    log: &SessionLog,
+    details: &LogDetails,
+    started: chrono::DateTime<chrono::Local>,
+    part: u32,
+) -> Result<Opened, LogFailure> {
+    let folder = log.folder();
+    fs::create_dir_all(&folder).map_err(|error| LogFailure::new(&folder, &error))?;
+    let wanted = log.template.render(&NameValues {
+        host: &log.label,
+        address: &details.bare_address,
+        protocol: &details.protocol,
+        user: details.username.as_deref().unwrap_or(""),
+        ticket: log.ticket.as_deref().unwrap_or(""),
+        started,
+    });
+    let wanted = part_name(&wanted, part);
+    let create = |path: &Path| OpenOptions::new().write(true).create_new(true).open(path);
+    let output = |file: File, path: &Path| -> Result<Output, LogFailure> {
+        let handle = file
+            .try_clone()
+            .map_err(|error| LogFailure::new(path, &error))?;
+        let sink: Box<dyn Write + Send> = match &log.sink {
+            None => Box::new(handle),
+            Some(Sink(wrap)) => wrap(handle),
+        };
+        Ok(Output {
+            file,
+            sink,
+            written: 0,
+        })
+    };
+    let mut attempt = 1;
+    loop {
+        let name = numbered(&wanted, attempt);
+        let path = folder.join(&name);
+        // Another connection started in the same second, or an older file.
+        let taken =
+            |error: &io::Error| error.kind() == io::ErrorKind::AlreadyExists && attempt < 1000;
+        let file = match create(&path) {
+            Ok(file) => file,
+            Err(error) if taken(&error) => {
+                attempt += 1;
+                continue;
+            }
+            Err(error) => return Err(LogFailure::new(&path, &error)),
+        };
+        let raw = if log.raw {
+            let raw_path = folder.join(raw_name(&name));
+            match create(&raw_path) {
+                Ok(file) => Some((file, raw_path)),
+                Err(error) => {
+                    // Both or neither: this name is not free.
+                    let _ = fs::remove_file(&path);
+                    if taken(&error) {
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(LogFailure::new(&raw_path, &error));
+                }
+            }
+        } else {
+            None
+        };
+        let text = output(file, &path)?;
+        let raw = match raw {
+            Some((file, raw_path)) => Some(output(file, &raw_path)?),
+            None => None,
+        };
+        return Ok(Opened { text, raw, name });
+    }
+}
+
+/// The logger's thread: owns the files and the text.
 struct Writer {
-    /// What the header says, written before anything else (`None`: no
-    /// header).
-    header: Option<(LogDetails, chrono::DateTime<chrono::Local>)>,
-    file: File,
-    sink: Box<dyn Write + Send>,
+    shared: Arc<Shared>,
+    details: LogDetails,
+    /// When the part being written started, and the day it is in.
+    started: chrono::DateTime<chrono::Local>,
+    day: chrono::NaiveDate,
+    /// Which file of the connection's log this is, from 1.
+    part: u32,
+    text: Output,
+    raw: Option<Output>,
+    /// What the text file held before the output (the header).
+    body_start: u64,
     log: SessionLog,
+    /// The text file's name.
     name: String,
-    text: PlainText,
+    plain: PlainText,
     reporter: Arc<LogReporter>,
 }
 
@@ -560,36 +861,9 @@ impl Logger {
         reporter: Arc<LogReporter>,
         details: LogDetails,
     ) -> Result<Self, LogFailure> {
-        let folder = log.folder();
-        fs::create_dir_all(&folder).map_err(|error| LogFailure::new(&folder, &error))?;
-        let started = chrono::Local::now();
-        let wanted = log.template.render(&NameValues {
-            host: &log.label,
-            address: &details.bare_address,
-            protocol: &details.protocol,
-            user: details.username.as_deref().unwrap_or(""),
-            ticket: log.ticket.as_deref().unwrap_or(""),
-            started,
-        });
-        let mut attempt = 1;
-        let (file, name) = loop {
-            let name = numbered(&wanted, attempt);
-            let path = folder.join(&name);
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => break (file, name),
-                // Another connection started in the same second.
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempt < 1000 => {
-                    attempt += 1;
-                }
-                Err(error) => return Err(LogFailure::new(&path, &error)),
-            }
-        };
-        let failure = |error: &io::Error| LogFailure::new(&folder.join(&name), error);
-        let handle = file.try_clone().map_err(|error| failure(&error))?;
-        let sink: Box<dyn Write + Send> = match &log.sink {
-            None => Box::new(handle),
-            Some(Sink(wrap)) => wrap(handle),
-        };
+        let started = log.now();
+        let Opened { text, raw, name } = open_part(log, &details, started, 1)?;
+        let path = log.folder().join(&name);
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue {
                 messages: VecDeque::new(),
@@ -598,28 +872,32 @@ impl Logger {
                 abandoned: false,
             }),
             ready: Condvar::new(),
+            name: Mutex::new(name.clone()),
         });
+        register(&log.folder, &shared);
         let (done, finished) = oneshot::channel();
         let writer = Writer {
-            header: log.header.then_some((details, started)),
-            file,
-            sink,
+            shared: shared.clone(),
+            details,
+            started,
+            day: day_of(started, log.zone),
+            part: 1,
+            text,
+            raw,
+            body_start: 0,
             log: log.clone(),
-            name: name.clone(),
-            text: PlainText::new(),
+            name,
+            plain: PlainText::new(),
             reporter: reporter.clone(),
         };
         // Detached: closing waits for it only so long (`finish`).
         thread::Builder::new()
             .name("session log".into())
-            .spawn({
-                let shared = shared.clone();
-                move || {
-                    writer.run(&shared);
-                    let _ = done.send(());
-                }
+            .spawn(move || {
+                writer.run();
+                let _ = done.send(());
             })
-            .map_err(|error| failure(&error))?;
+            .map_err(|error| LogFailure::new(&path, &error))?;
         Ok(Self {
             shared,
             stopped: false,
@@ -628,22 +906,24 @@ impl Logger {
             reporter,
             done: Some(finished),
             log: log.clone(),
-            name,
         })
     }
 
     /// Where the file is now.
     fn path(&self) -> PathBuf {
-        self.log.folder().join(&self.name)
+        self.log.folder().join(self.shared.name())
     }
 
     /// Queues output to be logged; never waits for the disk. `false`: the
     /// log has stopped (the failure was reported), so there is no point in
     /// calling again.
-    pub(crate) fn write(&mut self, bytes: &[u8]) -> bool {
+    pub(crate) fn write(&mut self, bytes: &[u8], received: Option<&[u8]>) -> bool {
         if self.stopped {
             return false;
         }
+        // Only a raw log wants them.
+        let received = received.filter(|_| self.log.raw);
+        let cost = bytes.len() + received.map_or(0, <[u8]>::len);
         let mut queue = self.shared.lock();
         if queue.abandoned {
             // The thread stopped after a write failed (it reported that).
@@ -652,18 +932,20 @@ impl Logger {
         }
         let waiting = queue.bytes;
         let full = waiting > 0
-            && (waiting + bytes.len() > self.limit
-                || TOTAL_QUEUED.load(Ordering::Acquire) + bytes.len() > TOTAL_LIMIT);
+            && (waiting + cost > self.limit
+                || TOTAL_QUEUED.load(Ordering::Acquire) + cost > TOTAL_LIMIT);
         if full {
             drop(queue);
             self.give_up("the disk or share is too slow to keep up");
             return false;
         }
-        queue.bytes += bytes.len();
-        TOTAL_QUEUED.fetch_add(bytes.len(), Ordering::AcqRel);
+        queue.bytes += cost;
+        TOTAL_QUEUED.fetch_add(cost, Ordering::AcqRel);
         queue.messages.push_back(Message {
             bytes: bytes.to_vec(),
-            at: self.timestamps.then(chrono::Local::now),
+            received: received.map(<[u8]>::to_vec),
+            at: self.log.now(),
+            stamped: self.timestamps,
             raw: false,
         });
         drop(queue);
@@ -686,7 +968,9 @@ impl Logger {
         TOTAL_QUEUED.fetch_add(text.len(), Ordering::AcqRel);
         queue.messages.push_back(Message {
             bytes: text.into_bytes(),
-            at: None,
+            received: None,
+            at: self.log.now(),
+            stamped: false,
             raw: true,
         });
         drop(queue);
@@ -712,7 +996,7 @@ impl Logger {
         if self.log.header {
             // Behind the output, on the same thread: written before the
             // file is closed, lost only with the rest if the disk hangs.
-            let footer = footer(chrono::Local::now(), self.log.zone, reason);
+            let footer = footer(self.log.now(), self.log.zone, &reason_text(reason));
             self.queue_raw(footer);
         }
         self.shared.close();
@@ -732,50 +1016,135 @@ impl Drop for Logger {
 }
 
 impl Writer {
-    fn run(mut self, shared: &Shared) {
-        if let Some((details, started)) = self.header.take() {
-            let text = header(&details, started, &self.log);
-            if let Err(failure) = self.write_text(&text, None) {
-                self.reporter.report(failure);
-                shared.abandon();
-                return;
-            }
+    fn run(mut self) {
+        let shared = self.shared.clone();
+        if let Err(failure) = self.begin() {
+            self.reporter.report(failure);
+            shared.abandon();
+            return;
         }
         while let Some(message) = shared.next() {
-            if message.raw {
-                // After the line the device left unfinished.
-                let rest = self.text.finish();
-                let at = self.log.timestamps.then(chrono::Local::now);
-                let text = String::from_utf8_lossy(&message.bytes).into_owned();
-                let result = self
-                    .write_text(&rest, at)
-                    .and_then(|()| self.write_text(&text, None));
-                if let Err(failure) = result {
-                    self.reporter.report(failure);
-                    shared.abandon();
-                    return;
-                }
-                continue;
-            }
-            let lines = self.text.push(&message.bytes);
-            if let Err(failure) = self.write_text(&lines, message.at) {
+            if let Err(failure) = self.handle(&message) {
                 // The rest is dropped; the session finds out.
                 self.reporter.report(failure);
                 shared.abandon();
                 return;
             }
         }
-        let rest = self.text.finish();
-        let at = self.log.timestamps.then(chrono::Local::now);
-        let result = self.write_text(&rest, at).and_then(|()| {
-            self.sink
-                .flush()
-                .and_then(|()| self.file.sync_all())
-                .map_err(|error| LogFailure::new(&self.path(), &error))
-        });
+        let rest = self.plain.finish();
+        let at = self.log.timestamps.then(|| self.log.now());
+        let result = self.write_text(&rest, at).and_then(|()| self.close());
         if let Err(failure) = result {
             self.reporter.report(failure);
         }
+    }
+
+    /// The header of the first file, and the old files to delete.
+    fn begin(&mut self) -> Result<(), LogFailure> {
+        if self.log.header {
+            let text = header(&self.details, self.started, &self.log, None);
+            self.write_text(&text, None)?;
+        }
+        self.body_start = self.text.written;
+        self.clean_up();
+        Ok(())
+    }
+
+    fn handle(&mut self, message: &Message) -> Result<(), LogFailure> {
+        if message.raw {
+            // After the line the device left unfinished.
+            let rest = self.plain.finish();
+            let at = self.log.timestamps.then(|| self.log.now());
+            let text = String::from_utf8_lossy(&message.bytes).into_owned();
+            return self
+                .write_text(&rest, at)
+                .and_then(|()| self.write_text(&text, None));
+        }
+        if let Some(why) = self.rotation_due(message.at) {
+            self.rotate(message.at, why)?;
+        }
+        if let Some(raw) = &mut self.raw {
+            let path = self.log.folder().join(raw_name(&self.name));
+            raw.write(message.received.as_deref().unwrap_or(&message.bytes))
+                .map_err(|error| LogFailure::new(&path, &error))?;
+        }
+        let lines = self.plain.push(&message.bytes);
+        self.write_text(&lines, message.stamped.then_some(message.at))
+    }
+
+    /// Why the next output goes into a new file, if it does: a new day has
+    /// begun, or the file reached its size (with something besides the
+    /// header in it, so that a size below the header's does not make one
+    /// file per chunk).
+    fn rotation_due(&self, at: chrono::DateTime<chrono::Local>) -> Option<&'static str> {
+        if self.log.rotate_daily && day_of(at, self.log.zone) > self.day {
+            return Some("a new day began");
+        }
+        let max = self.log.max_size?;
+        let text_full = self.text.written >= max && self.text.written > self.body_start;
+        let raw_full = self.raw.as_ref().is_some_and(|raw| raw.written >= max);
+        (text_full || raw_full).then_some("the log reached its size limit")
+    }
+
+    /// Ends the files and goes on in new ones: the old ones get a footer
+    /// that says why and where the log goes on, the new ones a header.
+    fn rotate(&mut self, at: chrono::DateTime<chrono::Local>, why: &str) -> Result<(), LogFailure> {
+        let part = self.part + 1;
+        let opened = open_part(&self.log, &self.details, at, part)?;
+        if self.log.header {
+            let text = footer(
+                at,
+                self.log.zone,
+                &format!("{why}; the log goes on in {}", one_line(&opened.name)),
+            );
+            self.write_text(&text, None)?;
+        }
+        self.close()?;
+        let previous = std::mem::replace(&mut self.name, opened.name);
+        self.text = opened.text;
+        self.raw = opened.raw;
+        self.part = part;
+        self.started = at;
+        self.day = day_of(at, self.log.zone);
+        self.shared.set_name(&self.name);
+        if self.log.header {
+            let text = header(
+                &self.details,
+                at,
+                &self.log,
+                Some((part, previous.as_str())),
+            );
+            self.write_text(&text, None)?;
+        }
+        self.body_start = self.text.written;
+        self.clean_up();
+        Ok(())
+    }
+
+    /// Deletes what the log's keep-for-days setting says to, never a file
+    /// being written. Best effort: a file that stays is not a failure.
+    fn clean_up(&self) {
+        let Some(days) = self.log.keep_days else {
+            return;
+        };
+        let folder = self.log.folder();
+        let mut open = live_names(&folder);
+        open.extend([self.name.clone(), raw_name(&self.name)]);
+        retention::clean_up(&folder, &self.log.template, days, self.log.now(), &open);
+    }
+
+    /// Flushes and closes what is open.
+    fn close(&mut self) -> Result<(), LogFailure> {
+        let path = self.path();
+        self.text
+            .close()
+            .map_err(|error| LogFailure::new(&path, &error))?;
+        if let Some(raw) = &mut self.raw {
+            let path = self.log.folder().join(raw_name(&self.name));
+            raw.close()
+                .map_err(|error| LogFailure::new(&path, &error))?;
+        }
+        Ok(())
     }
 
     fn path(&self) -> PathBuf {
@@ -801,9 +1170,10 @@ impl Writer {
         } else {
             text
         };
-        self.sink
-            .write_all(text.as_bytes())
-            .map_err(|error| LogFailure::new(&self.path(), &error))
+        let path = self.path();
+        self.text
+            .write(text.as_bytes())
+            .map_err(|error| LogFailure::new(&path, &error))
     }
 }
 
@@ -946,8 +1316,12 @@ fn header(
     details: &LogDetails,
     started: chrono::DateTime<chrono::Local>,
     log: &SessionLog,
+    continues: Option<(u32, &str)>,
 ) -> String {
     let mut lines = vec!["# Session log".to_owned()];
+    if let Some((part, previous)) = continues {
+        lines.push(format!("# Part: {part} (continues {})", one_line(previous)));
+    }
     if let Some((name, id)) = &details.host {
         lines.push(format!("# Host: {name} (id {id})"));
     }
@@ -974,11 +1348,11 @@ fn header(
 }
 
 /// The last lines of a log, after a blank one.
-fn footer(at: chrono::DateTime<chrono::Local>, zone: LogTimeZone, reason: &CloseReason) -> String {
+fn footer(at: chrono::DateTime<chrono::Local>, zone: LogTimeZone, reason: &str) -> String {
     format!(
         "\n# Ended: {}\n# Reason: {}\n",
         moment(at, zone),
-        one_line(&reason_text(reason))
+        one_line(reason)
     )
 }
 
