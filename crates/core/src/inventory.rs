@@ -315,7 +315,10 @@ fn selected(workspace: &Workspace, limit: &Limit) -> Result<Vec<HostId>, ExportE
                     name: name.clone(),
                     known: workspace.filters().iter().map(|f| f.name.clone()).collect(),
                 })?;
-            Ok(workspace.apply_filter(filter).hosts)
+            Ok(workspace
+                .apply_filter(filter)
+                .map(|view| view.hosts)
+                .unwrap_or_default())
         }
         Limit::Hosts(references) => {
             let mut ids: Vec<HostId> = Vec::new();

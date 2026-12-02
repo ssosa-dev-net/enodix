@@ -232,7 +232,7 @@ fn parse(name: &str, definition: &Value) -> Result<SavedFilter, String> {
 /// (when `list_is_any`), or a mapping with `value`, `any`, `not` and
 /// `match`.
 fn parse_condition(field: &str, value: &Value, list_is_any: bool) -> Result<Condition, String> {
-    let label = field.strip_prefix(CUSTOM_PREFIX).map_or(field, |_| field);
+    let label = field.strip_prefix(CUSTOM_PREFIX).unwrap_or(field);
     let text = |value: &Value| scalar_text(value).ok_or_else(|| format!("`{label}` must be text"));
     let texts = |value: &Value| -> Result<Vec<String>, String> {
         match value {

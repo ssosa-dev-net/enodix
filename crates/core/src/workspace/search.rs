@@ -186,7 +186,7 @@ impl Matcher {
         match self {
             Matcher::Glob(patterns) => patterns.iter().any(|pattern| glob(pattern, &field.lower)),
             Matcher::Regex(set) => set.is_match(&field.value),
-            Matcher::Net(nets) => nets.iter().any(|net| net.contains(&field.value)),
+            Matcher::Net(nets) => patterns::in_any(nets, &field.value),
             Matcher::Text(_) => false,
         }
     }
@@ -413,15 +413,15 @@ impl SearchIndex {
     }
 
     /// The hosts matching every condition of `filter`, and their folders.
-    pub(super) fn apply(&self, filter: &SavedFilter) -> FilterView {
+    pub(super) fn apply(&self, filter: &SavedFilter) -> Result<FilterView, String> {
         // A condition that does not compile (a filter built in memory and
-        // never saved) matches nothing.
-        let rules: Option<Vec<Compiled>> = filter
+        // never saved) is an error.
+        let rules: Vec<Compiled> = filter
             .conditions
             .iter()
-            .map(|condition| Compiled::of(condition).ok())
-            .collect();
-        let mut hosts: Vec<HostId> = if let Some(rules) = rules.filter(|rules| !rules.is_empty()) {
+            .map(Compiled::of)
+            .collect::<Result<_, _>>()?;
+        let mut hosts: Vec<HostId> = if !rules.is_empty() {
             self.entries
                 .iter()
                 .filter(|entry| rules.iter().all(|rule| rule.holds_for(entry)))
@@ -441,9 +441,9 @@ impl SearchIndex {
                 path = path.rsplit_once('/').map_or("", |(parent, _)| parent);
             }
         }
-        FilterView {
+        Ok(FilterView {
             hosts,
             folders: folders.into_iter().collect(),
-        }
+        })
     }
 }

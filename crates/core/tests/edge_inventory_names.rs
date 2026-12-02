@@ -292,10 +292,12 @@ fn a_name_in_its_other_form_finds_the_host() {
 
     let hits = workspace.search(&format!("sala {DECOMPOSED}"), 10);
     assert_eq!(hits.total, 1, "the search");
-    let view = workspace.apply_filter(&SavedFilter {
-        name: "Caf".into(),
-        conditions: vec![Condition::new("description", format!("sala {DECOMPOSED}"))],
-    });
+    let view = workspace
+        .apply_filter(&SavedFilter {
+            name: "Caf".into(),
+            conditions: vec![Condition::new("description", format!("sala {DECOMPOSED}"))],
+        })
+        .unwrap();
     assert_eq!(view.hosts.len(), 1, "a saved filter");
 }
 

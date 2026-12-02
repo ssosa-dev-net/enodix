@@ -59,10 +59,12 @@ fn open(root: &Path) -> Workspace {
 /// the roles shown, searches and filters over the index.
 fn fingerprint(workspace: &Workspace) -> String {
     let filter = |field: &str, value: &str| {
-        workspace.apply_filter(&SavedFilter {
-            name: "f".into(),
-            conditions: vec![Condition::new(field, value)],
-        })
+        workspace
+            .apply_filter(&SavedFilter {
+                name: "f".into(),
+                conditions: vec![Condition::new(field, value)],
+            })
+            .unwrap()
     };
     format!(
         "{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}",

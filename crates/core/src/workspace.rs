@@ -880,8 +880,9 @@ impl Workspace {
             .find(|filter| names::folded(filter.name.trim()) == name)
     }
 
-    /// The hosts `filter` matches and the folders holding them.
-    pub fn apply_filter(&self, filter: &SavedFilter) -> FilterView {
+    /// The hosts `filter` matches and the folders holding them, or why one of
+    /// its conditions is not valid (a filter made by hand, never saved).
+    pub fn apply_filter(&self, filter: &SavedFilter) -> Result<FilterView, String> {
         self.index.apply(filter)
     }
 

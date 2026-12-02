@@ -206,7 +206,7 @@ fn measure(root: &Path, hosts: usize, runs: usize, io_runs: usize) -> Times {
     }) / queries.len() as u32;
     times.filter = best(runs, || {
         let filter = workspace.filter("Arista core").unwrap().clone();
-        let shown = workspace.apply_filter(&filter);
+        let shown = workspace.apply_filter(&filter).unwrap();
         assert!(!shown.hosts.is_empty());
     });
     // A live reload after one host changed on disk.

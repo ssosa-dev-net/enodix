@@ -36,25 +36,35 @@ pub(super) struct Net {
     high: u128,
 }
 
-impl Net {
-    pub(super) fn contains(&self, address: &str) -> bool {
-        number(address).is_some_and(|(v6, n)| v6 == self.v6 && self.low <= n && n <= self.high)
-    }
+/// Whether `address` (parsed once) is in any of `nets`.
+pub(super) fn in_any(nets: &[Net], address: &str) -> bool {
+    number(address).is_some_and(|(v6, n)| {
+        nets.iter()
+            .any(|net| net.v6 == v6 && net.low <= n && n <= net.high)
+    })
 }
 
 /// An address as its family (true for IPv6) and number; hostnames and
-/// anything else are not addresses.
+/// anything else are not addresses. An IPv4-mapped IPv6 address
+/// (`::ffff:10.0.0.1`) counts as the IPv4 address.
 fn number(text: &str) -> Option<(bool, u128)> {
+    match parse(text)? {
+        IpAddr::V4(address) => Some((false, u32::from(address) as u128)),
+        IpAddr::V6(address) => Some(match address.to_ipv4_mapped() {
+            Some(v4) => (false, u32::from(v4) as u128),
+            None => (true, u128::from(address)),
+        }),
+    }
+}
+
+fn parse(text: &str) -> Option<IpAddr> {
     let text = text.trim();
     let text = text
         .strip_prefix('[')
         .and_then(|t| t.strip_suffix(']'))
         .unwrap_or(text);
     let text = text.split('%').next().unwrap_or(text);
-    match text.parse::<IpAddr>().ok()? {
-        IpAddr::V4(address) => Some((false, u32::from(address) as u128)),
-        IpAddr::V6(address) => Some((true, u128::from(address))),
-    }
+    text.parse().ok()
 }
 
 fn address(text: &str) -> Result<(bool, u128), String> {
@@ -67,9 +77,17 @@ fn prefix(text: &str) -> Result<Net, String> {
         None => (text, None),
     };
     let (v6, n) = address(base)?;
+    // A prefix written as `::ffff:a.b.c.d/n` is the IPv4 prefix `a.b.c.d/(n-96)`.
+    let mapped = parse(base).is_some_and(|ip| matches!(ip, IpAddr::V6(_))) && !v6;
     let bits: u32 = if v6 { 128 } else { 32 };
     let length = match length {
         None => bits,
+        Some(length) if mapped => length
+            .parse::<u32>()
+            .ok()
+            .filter(|length| (96..=128).contains(length))
+            .map(|length| length - 96)
+            .ok_or_else(|| format!("`{length}` is not a prefix length from 96 to 128"))?,
         Some(length) => length
             .parse::<u32>()
             .ok()

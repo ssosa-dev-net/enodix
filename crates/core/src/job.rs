@@ -1328,8 +1328,12 @@ fn target_hosts(workspace: &Workspace, target: &JobTarget) -> Result<Vec<HostId>
             let filter = workspace
                 .filter(name)
                 .ok_or_else(|| PlanError::NoSuchFilter(name.clone()))?;
-            let shown: BTreeSet<HostId> =
-                workspace.apply_filter(filter).hosts.into_iter().collect();
+            let shown: BTreeSet<HostId> = workspace
+                .apply_filter(filter)
+                .map(|view| view.hosts)
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
             let mut ids = Vec::new();
             collect_hosts(workspace.tree(), &mut ids);
             ids.retain(|id| shown.contains(id));

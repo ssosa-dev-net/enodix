@@ -49,6 +49,7 @@ fn run(workspace: &Workspace, conditions: Vec<Condition>) -> Vec<String> {
         name: "Test".into(),
         conditions,
     });
+    let view = view.unwrap();
     view.hosts
         .iter()
         .map(|id| id.as_str().trim_end_matches(".yaml").to_string())
@@ -187,6 +188,50 @@ fn an_ipv6_prefix_matches_the_addresses_in_it() {
     assert_eq!(
         run(&workspace, vec![address(MatchKind::Cidr, "::/0")]),
         ["d-v6", "e-v6"]
+    );
+}
+
+#[test]
+fn an_ipv4_mapped_address_is_the_ipv4_address() {
+    let temp = TempDir::new().unwrap();
+    fs::write(
+        temp.path().join("m.yaml"),
+        "address: \"::ffff:10.0.0.1\"
+",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("o.yaml"),
+        "address: 192.168.0.1
+",
+    )
+    .unwrap();
+    let workspace = Workspace::open(temp.path()).unwrap();
+
+    assert_eq!(
+        run(&workspace, vec![address(MatchKind::Cidr, "10.0.0.0/8")]),
+        ["m"]
+    );
+    assert_eq!(
+        run(
+            &workspace,
+            vec![address(MatchKind::Cidr, "10.0.0.0/8").negated()]
+        ),
+        ["o"]
+    );
+    assert_eq!(
+        run(
+            &workspace,
+            vec![address(MatchKind::Cidr, "::ffff:10.0.0.0/104")]
+        ),
+        ["m"]
+    );
+    assert_eq!(
+        run(
+            &workspace,
+            vec![address(MatchKind::Range, "10.0.0.0-10.0.0.9")]
+        ),
+        ["m"]
     );
 }
 
@@ -346,8 +391,8 @@ fn new_conditions_are_saved_and_read_back() {
     assert!(reopened.problems().is_empty(), "{:?}", reopened.problems());
     assert_eq!(reopened.filters()[0].conditions, conditions);
     assert_eq!(
-        reopened.apply_filter(&reopened.filters()[0]),
-        workspace.apply_filter(&workspace.filters()[0])
+        reopened.apply_filter(&reopened.filters()[0]).unwrap(),
+        workspace.apply_filter(&workspace.filters()[0]).unwrap()
     );
 }
 

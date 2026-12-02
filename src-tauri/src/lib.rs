@@ -1330,7 +1330,7 @@ fn workspace_search(
 /// The part of the tree a saved filter shows.
 #[tauri::command]
 fn filter_apply(shell: State<'_, Shell>, filter: SavedFilter) -> Result<FilterView, String> {
-    read(&shell, |workspace| workspace.apply_filter(&filter))
+    read(&shell, |workspace| workspace.apply_filter(&filter))?
 }
 
 /// Asks the open workspace something.
