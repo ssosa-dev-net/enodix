@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::{plan_group_paste, plan_paste, GroupPastePlan, PastePlan, PasteRules, PasteSafety};
-use crate::activity::{lines_digest, paste_text, ActivityLog};
+use crate::activity::{paste_text, ActivityLog};
 use crate::session::{Encoding, SessionId, SessionManager, SessionRecords};
 use crate::workspace::Workspace;
 
@@ -345,42 +345,33 @@ impl PasteGate {
                 .map(|(session, lines)| (*session, lines))
                 .collect();
             sessions.sort_by_key(|(session, _)| session.0);
-            let count = sessions
+            sessions
                 .iter()
-                .map(|(_, l)| l.lines.len())
-                .max()
-                .unwrap_or(0);
-            let digest = lines_digest(
-                sessions
-                    .iter()
-                    .flat_map(|(_, l)| l.lines.iter().map(String::as_str)),
-            );
-            (
-                sessions
-                    .iter()
-                    .map(|(session, _)| *session)
-                    .collect::<Vec<_>>(),
-                count,
-                digest,
-            )
+                .map(|(session, l)| (*session, l.lines.clone()))
+                .collect::<Vec<_>>()
         };
-        let (sessions, count, digest) = noted;
-        let what = paste_text(count);
-        for session in &sessions {
+        for (session, lines) in &noted {
+            let what = paste_text(lines.len());
             manager.log_note(*session, &format!("--- {what} confirmed ---"));
         }
         if let Some(activity) = activity {
-            let names: Vec<String> = sessions
-                .iter()
-                .map(|session| {
-                    manager.origin(*session).ok().flatten().map_or_else(
-                        || format!("session {}", session.0),
-                        |o| o.name().to_string(),
-                    )
-                })
-                .collect();
-            // Never holds up the paste: a record that cannot be kept is lost.
-            let _ = activity.paste_confirmed(count, &names, &digest);
+            // One entry per distinct text, naming the sessions that got it.
+            let mut texts: Vec<(&Vec<String>, Vec<String>)> = Vec::new();
+            for (session, lines) in &noted {
+                let name = manager.origin(*session).ok().flatten().map_or_else(
+                    || format!("session {}", session.0),
+                    |o| o.name().to_string(),
+                );
+                match texts.iter_mut().find(|(same, _)| *same == lines) {
+                    Some((_, names)) => names.push(name),
+                    None => texts.push((lines, vec![name])),
+                }
+            }
+            for (lines, names) in texts {
+                // Never holds up the paste: a record that cannot be kept is
+                // lost.
+                let _ = activity.paste_confirmed(lines, &names);
+            }
         }
         true
     }

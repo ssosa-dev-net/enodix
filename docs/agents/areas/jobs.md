@@ -1203,7 +1203,7 @@ NewLiveJob { id, workspace (root), run, label, target, plan })`,
   processes, unlike `JobPlan::digest`; `None` for scripts, files, enrich).
   All fields are `serde(default, skip_serializing_if)`: a `run.yaml` from
   before loads with `None`s.
-- `RunStore::all()` lists the runs of every workspace (the activity list's
+- `RunStore::started_on(day)` lists the runs of every workspace started that day (the activity list's
   source).
 - The day's list is `activity.rs` (see `terminal.md`, "Who ran what"): a
   run is listed from the store, never copied.

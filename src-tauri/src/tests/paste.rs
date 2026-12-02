@@ -128,21 +128,10 @@ fn a_production_hosts_paste_asks_whatever_the_window_claims_and_waits_for_the_ye
 fn the_yes_to_a_paste_is_noted_in_the_days_list_by_the_core() {
     // #153: the window only says yes; the core writes who pasted what.
     let server = block_on(TestSshServer::start());
-    let (_temp, root) = workspace(
-        &server,
-        "environment: production
-",
-    );
+    let (_temp, root) = workspace(&server, "environment: production\n");
     let app = TestApp::start();
     let session = connect(&app, &root);
-    let planned = plan(
-        &app,
-        session.id,
-        "one
-two
-",
-        Value::Null,
-    );
+    let planned = plan(&app, session.id, "one\ntwo\n", Value::Null);
     assert_eq!(planned["confirm"], true, "{planned}");
     assert_eq!(app.call("activity_day", json!({})), json!([]));
 

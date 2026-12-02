@@ -1255,10 +1255,15 @@ Core (`crates/core/src/activity.rs`, `logging.rs`, `steps.rs`,
   `<jobs folder>/.activity/YYYY-MM-DD.jsonl` (beside the runs; dot-named so
   the run store never lists it). `steps_started` and `paste_confirmed`
   append; `day("YYYY-MM-DD")` returns `ActivityEntry`s newest first: those
-  lines plus the runs of every workspace started that day (`RunStore::all`).
+  lines plus the runs of every workspace started that day (`RunStore::started_on`, which reads only run folders named for the day and skips what it cannot read).
   Entries hold the operator, what ("snippet Upgrade, steps 1 to 7", "paste
   of 12 lines to 3 sessions"), the host or session names, a digest of the
-  lines (a paste's lines; a snippet's `StepsPlan::digest`), never the text.
+  lines, never the text. Only pastes have a digest: an HMAC-SHA-256 under a
+  random per-install key in `.activity/.key` (a plain hash of a one-line
+  password could be guessed offline; the key sits beside the file, so it
+  protects a copied day file, not the whole folder). Steps keep none:
+  `StepsPlan::digest` covers typed answers, which can be secrets. A group
+  paste makes one entry per distinct text.
   A line that does not parse (a crash) is skipped. A day that is not
   `YYYY-MM-DD` is refused (it names a file).
 - Session log lines: `SessionManager::log_note(id, text)` queues a raw line

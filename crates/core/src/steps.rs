@@ -895,7 +895,7 @@ impl StepRuns {
                 |origin| origin.name().to_string(),
             );
             // Never holds up the run: a record that cannot be kept is lost.
-            let _ = activity.steps_started(&plan.name, plan.len(), &name, &plan.digest());
+            let _ = activity.steps_started(&plan.name, plan.len(), &name);
         }
 
         let manager = manager.clone();

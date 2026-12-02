@@ -255,7 +255,8 @@ pub struct SessionLog {
 /// connection ends. Shared between the session and its manager's handle.
 #[derive(Default)]
 pub(crate) struct LogNotes {
-    shared: Mutex<Option<Arc<Shared>>>,
+    /// The logger's queue, and whether the log stamps its lines.
+    shared: Mutex<Option<(Arc<Shared>, bool)>>,
 }
 
 impl std::fmt::Debug for LogNotes {
@@ -265,7 +266,7 @@ impl std::fmt::Debug for LogNotes {
 }
 
 impl LogNotes {
-    fn set(&self, shared: Option<Arc<Shared>>) {
+    fn set(&self, shared: Option<(Arc<Shared>, bool)>) {
         *self.shared.lock().unwrap_or_else(PoisonError::into_inner) = shared;
     }
 
@@ -279,14 +280,10 @@ impl LogNotes {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let Some(shared) = shared else {
+        let Some((shared, stamped)) = shared else {
             return false;
         };
-        let text = format!(
-            "{}
-",
-            one_line(text)
-        );
+        let text = format!("{}\n", one_line(text));
         let mut queue = shared.lock();
         if queue.abandoned || queue.closed {
             return false;
@@ -297,7 +294,7 @@ impl LogNotes {
             bytes: text.into_bytes(),
             received: None,
             at: chrono::Local::now(),
-            stamped: false,
+            stamped,
             raw: true,
         });
         drop(queue);
@@ -987,7 +984,11 @@ impl Logger {
     /// Whether this log takes notes of what the app did (#153), and where
     /// they go.
     pub(crate) fn offer_notes(&self, notes: &LogNotes) {
-        notes.set(self.log.actions.then(|| self.shared.clone()));
+        notes.set(
+            self.log
+                .actions
+                .then(|| (self.shared.clone(), self.log.timestamps)),
+        );
     }
 
     /// Queues output to be logged; never waits for the disk. `false`: the
@@ -1132,9 +1133,10 @@ impl Writer {
             let rest = self.plain.finish();
             let at = self.log.timestamps.then(|| self.log.now());
             let text = String::from_utf8_lossy(&message.bytes).into_owned();
+            // A note of the app's (#153) is stamped as the lines are.
             return self
                 .write_text(&rest, at)
-                .and_then(|()| self.write_text(&text, None));
+                .and_then(|()| self.write_text(&text, message.stamped.then_some(message.at)));
         }
         if let Some(why) = self.rotation_due(message.at) {
             self.rotate(message.at, why)?;

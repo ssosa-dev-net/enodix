@@ -537,23 +537,37 @@ impl RunStore {
         Ok(list)
     }
 
-    /// The runs kept for every workspace (#153), newest first; those whose
-    /// description cannot be read are left out.
-    pub fn all(&self) -> Result<Vec<StoredRun>, ResultsError> {
-        let workspaces = match fs::read_dir(&self.root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(io_error(&self.root)(error)),
+    /// The runs of every workspace that started on `day` (`YYYY-MM-DD`,
+    /// local time), newest first (#153). Only the folders whose id starts
+    /// with the day are read (a run id is its local start time); a
+    /// workspace or run that cannot be read is left out, so one damaged
+    /// folder never hides the day.
+    pub fn started_on(&self, day: &str) -> Vec<StoredRun> {
+        let Ok(workspaces) = fs::read_dir(&self.root) else {
+            return Vec::new();
         };
         let mut runs = Vec::new();
         for workspace in workspaces.flatten() {
             let id = workspace.file_name().to_string_lossy().into_owned();
-            if is_plain_name(&id) && workspace.path().is_dir() {
-                runs.extend(self.list(&id)?.runs);
+            if !is_plain_name(&id) {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(workspace.path()) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(day) && entry.path().is_dir() {
+                    if let Ok(run) = read_run(&entry.path(), &name) {
+                        if run.started.starts_with(day) {
+                            runs.push(run);
+                        }
+                    }
+                }
             }
         }
         runs.sort_by(|a, b| b.started.cmp(&a.started));
-        Ok(runs)
+        runs
     }
 
     /// The run `run` of `workspace`.

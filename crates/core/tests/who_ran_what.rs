@@ -170,7 +170,8 @@ async fn a_steps_run_is_noted_in_the_session_log_and_the_days_list() {
     let operator = entry.operator.as_ref().unwrap();
     assert_eq!(operator.app_version, "1.2.3");
     assert!(!operator.user.is_empty() && !operator.computer.is_empty());
-    assert_eq!(entry.digest.as_ref().map(String::len), Some(64));
+    // No digest: the steps' own covers the answers typed.
+    assert_eq!(entry.digest, None);
     // Never the lines themselves.
     assert!(!format!("{entry:?}").contains("echo one"));
 
@@ -256,11 +257,9 @@ async fn the_log_note_is_off_with_log_actions_off_and_the_list_still_has_it() {
 fn the_days_list_holds_runs_steps_and_pastes_newest_first_and_other_days_apart() {
     let temp = TempDir::new().unwrap();
     let activity = ActivityLog::new(RunStore::new(temp.path().join("jobs")));
+    activity.steps_started("Upgrade", 3, "r1").unwrap();
     activity
-        .steps_started("Upgrade", 3, "r1", &"a".repeat(64))
-        .unwrap();
-    activity
-        .paste_confirmed(12, &["r1".into(), "r2".into()], &"b".repeat(64))
+        .paste_confirmed(&vec![String::from("x\n"); 12], &["r1".into(), "r2".into()])
         .unwrap();
     let today = ActivityLog::today();
     let entries = activity.day(&today).unwrap();
@@ -289,4 +288,95 @@ fn the_days_list_holds_runs_steps_and_pastes_newest_first_and_other_days_apart()
     text.push_str("{\"at\": \"cut");
     fs::write(&file, text).unwrap();
     assert_eq!(activity.day(&today).unwrap().len(), 2);
+
+    // The next entry starts a line of its own, not on the cut one.
+    activity.steps_started("Next", 1, "r1").unwrap();
+    assert_eq!(activity.day(&today).unwrap().len(), 3);
+}
+
+#[test]
+fn the_activity_file_holds_nothing_a_guess_could_confirm() {
+    let temp = TempDir::new().unwrap();
+    let activity = ActivityLog::new(RunStore::new(temp.path().join("jobs")));
+    let password = "hunter2";
+    // A password pasted alone on a line, and one typed as a step's answer.
+    activity
+        .paste_confirmed(&[format!("{password}\n")], &["r1".into()])
+        .unwrap();
+    activity.steps_started("Login", 2, "r1").unwrap();
+
+    let folder = temp.path().join("jobs").join(".activity");
+    let day = fs::read_to_string(folder.join(format!("{}.jsonl", ActivityLog::today()))).unwrap();
+    assert!(!day.contains(password), "{day}");
+    // Not a plain SHA-256 of the line either: it needs the install's key.
+    let plain: String = {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        let line = format!("{password}\n");
+        hash.update((line.len() as u64).to_le_bytes());
+        hash.update(line.as_bytes());
+        hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    };
+    assert!(!day.contains(&plain), "{day}");
+    let entries = activity.day(&ActivityLog::today()).unwrap();
+    let paste = entries
+        .iter()
+        .find(|e| e.kind == ActivityKind::Paste)
+        .unwrap();
+    assert_eq!(paste.digest.as_ref().map(String::len), Some(64));
+    // Steps keep no digest at all.
+    assert!(entries
+        .iter()
+        .filter(|e| e.kind == ActivityKind::Steps)
+        .all(|e| e.digest.is_none()));
+    // The same text digests the same, so the app can tell a paste repeated.
+    activity
+        .paste_confirmed(&[format!("{password}\n")], &["r2".into()])
+        .unwrap();
+    let digests: Vec<_> = activity
+        .day(&ActivityLog::today())
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == ActivityKind::Paste)
+        .map(|e| e.digest)
+        .collect();
+    assert_eq!(digests.len(), 2);
+    assert_eq!(digests[0], digests[1]);
+}
+
+#[test]
+fn a_damaged_workspace_folder_does_not_hide_the_day() {
+    let temp = TempDir::new().unwrap();
+    let jobs = temp.path().join("jobs");
+    let today = ActivityLog::today();
+    // A run folder of today with no readable description, and a file where
+    // a workspace folder should be.
+    fs::create_dir_all(jobs.join("ws").join(format!("{today}_10-00-00"))).unwrap();
+    fs::write(jobs.join("stray"), "x").unwrap();
+    let activity = ActivityLog::new(RunStore::new(&jobs));
+    activity.steps_started("Ok", 1, "r1").unwrap();
+    assert_eq!(activity.day(&today).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_note_carries_the_time_when_the_log_does() {
+    let lab = lab("log_timestamps: true
+")
+    .await;
+    let gate = PasteGate::new();
+    let asked = gate.plan(
+        lab.session,
+        "a
+b
+",
+        now(&lab),
+        PasteRules::default(),
+    );
+    assert!(gate.approve_noted(&asked.token, &lab.manager, None));
+    let log = lab.log().await;
+    let line = log
+        .lines()
+        .find(|line| line.contains("--- paste of 2 lines confirmed ---"))
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(line.starts_with("[20"), "{line}");
 }

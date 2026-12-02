@@ -23,7 +23,7 @@
 //! ([`crate::session::SessionManager::log_note`]).
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -126,13 +126,14 @@ impl ActivityLog {
     }
 
     /// Keeps that a snippet's steps (`snippet`, `steps` of them) started on
-    /// the session named `session`; `digest` identifies them as confirmed.
+    /// the session named `session`. No digest is kept: the steps' own digest
+    /// covers the answers the user typed, which can be secrets, and a plain
+    /// hash of them could be guessed offline.
     pub fn steps_started(
         &self,
         snippet: &str,
         steps: usize,
         session: &str,
-        digest: &str,
     ) -> Result<(), ActivityError> {
         self.keep(&ActivityEntry {
             at: now(),
@@ -141,21 +142,28 @@ impl ActivityLog {
             what: steps_text(snippet, steps),
             hosts: vec![session.to_string()],
             outcome: None,
-            digest: Some(digest.to_string()),
+            digest: None,
             workspace: None,
             run: None,
         })
     }
 
-    /// Keeps that a paste of `lines` lines the user confirmed went to the
-    /// sessions named `sessions` (one, or several for a group paste);
-    /// `digest` identifies the lines.
+    /// Keeps that the paste of `lines` the user confirmed went to the
+    /// sessions named `sessions` (one, or several for a group paste of one
+    /// text). The entry holds the line count and a digest of the lines: an
+    /// HMAC-SHA-256 under a random key made once per install and kept in
+    /// the activity folder (`.key`), so that a short or guessable paste (a
+    /// password on one line) cannot be confirmed from the file by hashing
+    /// guesses. The key sits beside the file, so this keeps the day files
+    /// safe to share or back up without it, not from someone who has the
+    /// whole folder. Without a key that can be kept, no digest.
     pub fn paste_confirmed(
         &self,
-        lines: usize,
+        lines: &[String],
         sessions: &[String],
-        digest: &str,
     ) -> Result<(), ActivityError> {
+        let digest = self.keyed_digest(lines);
+        let lines = lines.len();
         self.keep(&ActivityEntry {
             at: now(),
             kind: ActivityKind::Paste,
@@ -166,7 +174,7 @@ impl ActivityLog {
             },
             hosts: sessions.to_vec(),
             outcome: None,
-            digest: Some(digest.to_string()),
+            digest,
             workspace: None,
             run: None,
         })
@@ -185,13 +193,7 @@ impl ActivityLog {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(ActivityError::Io { path: file, error }),
         };
-        entries.extend(
-            self.runs
-                .all()?
-                .iter()
-                .filter(|run| run.started.starts_with(day))
-                .map(run_entry),
-        );
+        entries.extend(self.runs.started_on(day).iter().map(run_entry));
         // RFC 3339 in one zone sorts as text; runs and entries of another
         // zone (the clock moved) fall where their text puts them.
         entries.sort_by(|a, b| b.at.cmp(&a.at));
@@ -217,11 +219,58 @@ impl ActivityLog {
         };
         fs::create_dir_all(&self.folder).map_err(io_error(&self.folder))?;
         OpenOptions::new()
+            .read(true)
             .append(true)
             .create(true)
             .open(&file)
-            .and_then(|mut open| open.write_all(line.as_bytes()))
+            .and_then(|mut open| {
+                // A last line cut short by a crash must not swallow this one.
+                if open.metadata()?.len() > 0 {
+                    open.seek(SeekFrom::End(-1))?;
+                    let mut last = [0u8];
+                    open.read_exact(&mut last)?;
+                    if last[0] != b'\n' {
+                        line.insert(0, '\n');
+                    }
+                }
+                open.write_all(line.as_bytes())
+            })
             .map_err(io_error(&file))
+    }
+
+    /// An HMAC-SHA-256 over `lines` under this install's key (see
+    /// [`Self::paste_confirmed`]); `None` when there is no key.
+    fn keyed_digest(&self, lines: &[String]) -> Option<String> {
+        use hmac::{KeyInit, Mac};
+        let key = self.key()?;
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&key).ok()?;
+        for line in lines {
+            mac.update(&(line.len() as u64).to_le_bytes());
+            mac.update(line.as_bytes());
+        }
+        Some(
+            mac.finalize()
+                .into_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        )
+    }
+
+    /// The install's random key, made on first use.
+    fn key(&self) -> Option<Vec<u8>> {
+        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let path = self.folder.join(".key");
+        if let Ok(key) = fs::read(&path) {
+            if key.len() == 32 {
+                return Some(key);
+            }
+        }
+        let mut key = vec![0u8; 32];
+        getrandom::fill(&mut key).ok()?;
+        fs::create_dir_all(&self.folder).ok()?;
+        fs::write(&path, &key).ok()?;
+        Some(key)
     }
 }
 
@@ -300,18 +349,4 @@ fn run_entry(run: &StoredRun) -> ActivityEntry {
 
 fn now() -> String {
     chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false)
-}
-
-/// A digest of lines sent: SHA-256 in hex over each line, length first.
-pub fn lines_digest<'a>(lines: impl IntoIterator<Item = &'a str>) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    for line in lines {
-        hash.update((line.len() as u64).to_le_bytes());
-        hash.update(line.as_bytes());
-    }
-    hash.finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
