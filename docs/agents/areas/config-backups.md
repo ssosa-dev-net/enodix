@@ -446,7 +446,12 @@ left: [(HostId, String)] }`, under the save lock, gives each host whose
   $9$ $y$` hash; plus `key [7] x` on a line that names tacacs, radius or
   `server-private` or that starts with `key `. Lines starting `!`/`#` and
   `description|remark|alias|banner|comment` are free text, left alone.
-  Idempotent. The regex crate has no look-around: do not add any. Leaving
+  A rule may carry a guard on the line (`only`: SNMP user lines for `priv`,
+  not SNMPv3 for `snmp-server host`, tacacs/radius lines for `key`, a bare
+  `key x` / `key 7 x` line) and a value in `NOT_A_SECRET` (`format`,
+  `encryption`, `address`, `chain`, ...) is left as it is; `VALUE` stops at
+  `{` so a Junos `password {` keeps its block. Idempotent. The regex crate
+  has no look-around: do not add any. Leaving
   paths: the git store (`set_git_masking(bool)` / `git_masking()`, shared by
   clones, ON as it starts: decided because a repository is shared and kept
   for ever and the store is new, so masking is no breaking surprise; applied in

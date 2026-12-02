@@ -184,6 +184,68 @@ fn lines_and_line_endings_are_kept() {
     assert_eq!(MASK, "<masked>");
 }
 
+#[test]
+fn review_cases_secrets_the_first_rules_missed() {
+    // NX-OS and Arista SNMPv3 keys: the privacy algorithm is optional.
+    masks(
+        "snmp-server user admin network-admin auth md5 0xAB priv 0xCD localizedkey",
+        "snmp-server user admin network-admin auth md5 <masked> priv <masked> localizedkey",
+    );
+    masks(
+        "snmp-server user ops grp v3 auth sha 0xAB priv aes-128 0xCD",
+        "snmp-server user ops grp v3 auth sha <masked> priv aes-128 <masked>",
+    );
+    masks(
+        "snmp-server user ops grp v3 auth sha 0xAB priv aes256 0xCD",
+        "snmp-server user ops grp v3 auth sha <masked> priv aes256 <masked>",
+    );
+    // A group's `priv` level is no key.
+    masks(
+        "snmp-server group g v3 priv read v1default",
+        "snmp-server group g v3 priv read v1default",
+    );
+    // Pre-shared keys by address, and the WLAN key.
+    masks(
+        "pre-shared-key address 0.0.0.0 0.0.0.0 key cisco123",
+        "pre-shared-key address 0.0.0.0 0.0.0.0 key <masked>",
+    );
+    masks(
+        "security wpa psk set-key ascii 0 s3cretpsk",
+        "security wpa psk set-key ascii 0 <masked>",
+    );
+    // A privilege level before the password.
+    masks(
+        "enable password level 15 cisco",
+        "enable password level 15 <masked>",
+    );
+}
+
+#[test]
+fn keywords_and_structure_are_not_masked() {
+    masks("            password {", "            password {");
+    masks(
+        "set system login password format sha512",
+        "set system login password format sha512",
+    );
+    masks(
+        "set system login password minimum-length 8",
+        "set system login password minimum-length 8",
+    );
+    masks("password encryption aes", "password encryption aes");
+    // Key chains keep their ids; the key-encryption key is masked.
+    masks("key chain KC", "key chain KC");
+    masks(" key 1", " key 1");
+    masks(
+        "key config-key password-encrypt s3cret",
+        "key config-key password-encrypt <masked>",
+    );
+    // The SNMPv3 user of a trap host is no community.
+    masks(
+        "snmp-server host 10.1.1.1 version 3 auth user1",
+        "snmp-server host 10.1.1.1 version 3 auth user1",
+    );
+}
+
 fn host() -> HostId {
     HostId::new("Site/r1.yaml")
 }

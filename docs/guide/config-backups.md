@@ -102,7 +102,8 @@ commit.
   repository holds exactly what the history holds, unencrypted: then keep it
   as private as the devices, out of a synced folder (OneDrive, Dropbox and
   the like) and off a shared or public remote. Commits made while masking
-  was off are not rewritten when you turn it on.
+  was off are not rewritten when you turn it on. Changing this setting makes
+  the next run commit every host once, as the files now differ.
 - A masked repository is not a way to restore a device: the secrets are not
   in it. Restore from the history, or from a copy saved with masking off.
 
