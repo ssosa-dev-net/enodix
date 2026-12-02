@@ -1028,8 +1028,9 @@ fn error_snippet(device: &Device) -> String {
     format!("lab-error-{}", device.name)
 }
 
-/// The line no device knows: its middle line.
-const WRONG_LINE: &str = "enodix-no-such-command";
+/// The line every device refuses as a command: its middle line. (A single
+/// unknown word is not it: IOS takes one for a host name to connect to.)
+const WRONG_LINE: &str = "show enodix-no-such-thing";
 
 /// The name of the snippet that shows `device`'s privilege level.
 fn privilege_snippet(device: &Device) -> String {

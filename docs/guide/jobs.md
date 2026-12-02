@@ -104,9 +104,19 @@ left, and is sent nothing more. Only what the device prints counts, never the
 echo of the line you sent. The pre-flight list says, for each host, which
 rule applies: the patterns it stops at, or that the job carries on.
 
-Tick **Carry on after errors** on the snippet step (or save the job with it) to
-send every line whatever the device answers. It is off unless you set it, and
-a saved job keeps it. A platform with no error patterns never stops a host.
+The built-in patterns match the messages that say a command was refused
+(`% Invalid input`, `% Incomplete command`, `% Ambiguous command`,
+`% Unknown command`, `syntax error`, `Error:` and the like). Some device
+messages only inform and do not stop a host: warnings, syslog lines such as
+`%LINK-3-UPDOWN`, and `%` notes such as `% Interface ... IPv4 disabled`.
+
+There are two ways out when a snippet is expected to print a matching line:
+
+- Tick **Carry on after errors** on the snippet step (or save the job with
+  it) to send every line whatever the device answers. It is off unless you
+  set it, and a saved job keeps it.
+- Change `error_patterns` for the platform in `_platforms.yaml`. A platform
+  with no error patterns never stops a host.
 
 If a secret was typed for you (such as an enable password), it is hidden in
 the output as `********`.

@@ -18,7 +18,7 @@ use enodix_core::job::{
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::SessionManager;
 use enodix_core::workspace::{HostId, Protocol, Workspace};
-use support::{TestSshServer, CODE_QUESTION, OTP_USERNAME, PASSWORD, USERNAME, WAIT};
+use support::{EchoStyle, TestSshServer, CODE_QUESTION, OTP_USERNAME, PASSWORD, USERNAME, WAIT};
 use tempfile::TempDir;
 
 /// A workspace made of `files` (relative path, text), whose
@@ -1083,6 +1083,34 @@ async fn no_more_hosts_than_the_parallel_limit_connect_at_once() {
 /// snippets' `configure` lines added.
 fn configured(server: &TestSshServer) -> String {
     server.running_config(0)
+}
+
+/// A device that does not echo prints an error line that ends with the
+/// line sent (`% Unknown command: bogus line`): that is its answer, not an
+/// echo, so the host stops at it.
+#[tokio::test]
+async fn an_error_ending_with_the_line_sent_counts_on_a_device_that_does_not_echo() {
+    let bad = TestSshServer::start_device("r1").await;
+    bad.quirks().echo(EchoStyle::Off);
+    let (_temp, workspace) = workspace(&[
+        (
+            "_folder.yaml",
+            "credential_profile: lab
+"
+            .into(),
+        ),
+        ("r1.yaml", device(&bad, "")),
+        ("_snippets.yaml", REFUSED_IN_THE_MIDDLE.into()),
+    ]);
+    let store = store(&workspace, &[profile("lab", USERNAME)]);
+    let planned = plan(&workspace, &store, &folder(""), &snippet("Push", &[]));
+    let (report, _) = run(&support::manager(), planned).await;
+
+    let reason = failure(&report, "r1.yaml");
+    assert!(reason.contains("line 2 of 4"), "{reason}");
+    assert!(reason.contains("% Unknown command: bogus line"), "{reason}");
+    let kept = configured(&bad);
+    assert!(kept.contains("first") && !kept.contains("second"), "{kept}");
 }
 
 /// A snippet whose second line the device refuses (`% Unknown command`)

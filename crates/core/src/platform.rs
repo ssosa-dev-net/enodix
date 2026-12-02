@@ -294,8 +294,13 @@ impl BuiltInPlatform {
 /// A Cisco-style privilege password question.
 const PASSWORD_PROMPT: &str = r"(?i)password:\s*$";
 
-/// IOS-style error lines: a `%` message, or a rejected command.
-const PERCENT_ERRORS: &str = r"^(% |Command rejected)";
+/// IOS-style error lines: a `%` message that says the command was refused
+/// (`% Invalid input`, `% Incomplete command`, `% Ambiguous command`,
+/// `% Unknown command or computer name`, `% Bad IP address`), or a rejected
+/// command. Other `%` lines are informational (`% Interface Gi1 IPv4
+/// disabled ...`, `% Warning: ...`, `% Generating 2048 bit RSA keys`) and
+/// do not stop a host.
+const PERCENT_ERRORS: &str = r"^(% ?(Invalid|Incomplete|Ambiguous|Unknown|Unrecognized|Unrecognised|Bad|Error)|Command rejected)";
 
 /// The definitions the app ships. Every value but NX-OS's passes the
 /// containerlab suite's platform checks (paging off, privileged mode, the
@@ -348,7 +353,9 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         ignored_lines: Some(r"^Building configuration"),
         file_folder: None,
         // vtysh: `% Unknown command: x`, `% Command incomplete`.
-        error_patterns: Some(r"^(% |Unknown command)"),
+        error_patterns: Some(
+            r"^(% ?(Unknown|Command incomplete|Incomplete|Ambiguous|Invalid|Bad|Error)|Unknown command)",
+        ),
     },
     BuiltInPlatform {
         name: "ios",
@@ -383,7 +390,9 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         ignored_lines: Some(r"^!(Command|Running configuration last done at|Time):"),
         file_folder: Some("bootflash:"),
         // `% Invalid command at '^' marker.`, `Syntax error while parsing`, `ERROR: ...`.
-        error_patterns: Some(r"^(% |Syntax error|ERROR:|Invalid command)"),
+        error_patterns: Some(
+            r"^(% ?(Invalid|Incomplete|Ambiguous|Unknown|Unrecognized|Bad|Error)|Syntax error|ERROR:|Invalid command|Unknown command)",
+        ),
     },
     BuiltInPlatform {
         name: "junos",

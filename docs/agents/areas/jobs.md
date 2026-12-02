@@ -215,8 +215,8 @@ Cancelled`. A `HostKey` question is answered `Cancel` and a login
   each line is sent `HostRunner.watch` looks at every complete line the
   device prints (`take`, before the echo rewriting): lines are trimmed and
   matched whole; the first line after the send is skipped when it is the
-  echo (it starts with the prompt the line was typed at, or ends with the
-  line), so `description syntax error` typed in does not stop a host. The
+  echo (it starts with the prompt the line was typed at, or is exactly the
+  line; blank lines and redraws before it do not use that up), so `description syntax error` typed in does not stop a host. The
   first match fails the host (`refused_line`: the line sent as shown, "line
   n of N", the printed line, how many lines were not sent) as soon as the
   prompt (or a timeout, or the session closing) ends that send, before the
@@ -243,8 +243,12 @@ Cancelled`. A `HostKey` question is answered `Cancel` and a login
   purpose, the command again; expects "line 2 of 3" and one echo of the
   command; NOT run by the implementer, the orchestrator runs it). Smoke:
   the snippet step's checkbox is off and pre-flight names frr's rule.
+  The built-in patterns match `%` lines only in their refusal forms
+  (`% Invalid|Incomplete|Ambiguous|Unknown|Bad|Error...`), so informational
+  `%` lines do not stop a host (`tests/platform_error_patterns.rs`).
   Known limits: a pattern that matches a legitimate output line (a
-  `show` printing `% ...`) stops the host: carry on; an echo wrapped over
+  `show` printing `% Invalid...`) stops the host: carry on, or change
+  `error_patterns` in `_platforms.yaml`; an echo wrapped over
   several lines is only skipped on its first line; a device that prints
   its error only after the prompt is not seen.
 - Job results (#44, `src/job/results.rs`, `src/diff.rs`). `RunStore::

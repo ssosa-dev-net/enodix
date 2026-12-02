@@ -460,30 +460,33 @@ struct ErrorWatch {
     pattern: Regex,
     /// The line sent, to tell the device's echo of it from its answer.
     sent: String,
-    /// Whether the first complete line (the echo, if the device echoes)
-    /// has gone by.
-    first_done: bool,
+    /// Whether the device's echo of the line sent has gone by.
+    echo_done: bool,
     /// The first output line the pattern matched, trimmed.
     found: Option<String>,
 }
 
 impl ErrorWatch {
-    /// Looks at the complete lines `text` of output: the first of them, if
-    /// it is the echo of the line sent (it starts with the prompt the line
-    /// was typed at, or ends with the line), is not the device's answer
-    /// and is never matched.
+    /// Looks at the complete lines `text` of output: the first line that is
+    /// the echo of the line sent (it starts with the prompt the line was
+    /// typed at, or is exactly the line) is not the device's answer and is
+    /// never matched. Blank lines and redraws before it do not use that up.
     fn lines(&mut self, text: &str, prompt: &str) {
         for line in text.lines() {
             let line = line.trim();
-            let first = !self.first_done;
-            self.first_done = true;
             if self.found.is_some() || line.is_empty() {
                 continue;
             }
-            let echo = first
-                && ((!prompt.is_empty() && line.starts_with(prompt))
-                    || (!self.sent.trim().is_empty() && line.ends_with(self.sent.trim())));
-            if !echo && self.pattern.is_match(line) {
+            if !self.echo_done {
+                let sent = self.sent.trim();
+                let echo = (!prompt.is_empty() && line.starts_with(prompt))
+                    || (!sent.is_empty() && line == sent);
+                if echo {
+                    self.echo_done = true;
+                    continue;
+                }
+            }
+            if self.pattern.is_match(line) {
                 self.found = Some(line.to_string());
             }
         }
@@ -812,7 +815,7 @@ impl HostRunner {
             self.watch = patterns.errors.clone().map(|pattern| ErrorWatch {
                 pattern,
                 sent: line.clone(),
-                first_done: false,
+                echo_done: false,
                 found: None,
             });
             let sent = self.send(id, events, line, &patterns, expect).await;
