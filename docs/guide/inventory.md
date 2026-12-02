@@ -427,6 +427,8 @@ From NetBox or Nautobot there is no window: the headless `enodix-cli netbox` com
 
 A host that already exists (same folder and name) is never overwritten unless you tick **Replace** for it. An address column is required, and the name defaults to the address when no name is mapped. Columns that look like passwords are never imported.
 
+A cell that starts with a `'` followed by `=`, `+`, `-`, `@`, a tab or a carriage return has that `'` taken off: spreadsheets and the export add it so the value is not run as a formula. So `'-5` comes in as `-5`, while `'plain` keeps its quote.
+
 #### Settings, ports, profiles and jump hosts
 
 How to connect can come from the file too. These columns are suggested from headers such as `protocol`, `port`, `jump host`, `environment`, `legacy crypto`, `terminal type`, `logging`, `serial port`, `baud rate`, `data bits`, `parity`, `stop bits`, `flow control`, `username` and `credential profile`:
@@ -537,6 +539,27 @@ KiTTY's own registry key (when it is not portable) is not read: export its `Sess
 As with the other imports, you see a preview first, and existing hosts are replaced only if you tick them.
 
 Every import finishes with a report of what was created, replaced, skipped and what failed. A host whose file was changed or removed in another program after the preview is not replaced: it is listed as failed, and your edit stays.
+
+## Exporting hosts
+
+**Export hosts…** in the **+** menu of the Hosts view saves the hosts the tree shows: everything, or what the typed words and the active saved filter leave. Name the file `.csv` or `.json` in the save dialog.
+
+- **CSV** uses the columns of the CSV import (`name`, `address`, `vendor`, `platform`, `tags`, `folder`, the settings, your custom fields…), so **Import from CSV…** with the suggested mapping brings the hosts back, folders included. A column nobody fills is left out.
+- **JSON** is what `enodix-cli inventory` prints for those hosts: the settings as they apply once inherited, the jump hosts in order, the folders and the problems of the workspace.
+
+The CSV holds what each host sets **itself**. A port, tag or environment a host takes from its folder is not written, so after an import the host still inherits it from whatever folder it lands in. The CSV cannot carry:
+
+- the settings, descriptions and tags of folders;
+- the settings the import has no column for (timeouts, keepalives, anti-idle, backups, paste pacing, encoding, keys, agent forwarding, log options, upload checks, reconnect), web links, port forwards and pinned buttons (the JSON has most of them). Each such setting a host sets itself is listed as `<host id>: <key>` (for example `Core/r1.yaml: connect_timeout`), so the notice is complete; it shows the first eight entries and counts the rest;
+- the username (a host stores only a credential profile name);
+- a custom field whose name the import would read as a built-in column, such as `role` when no host has a role, and a tag containing `,`, `;` or `|`;
+- a custom field key that differs only in case between hosts: the first spelling is the column, the others are listed;
+- a jump host that is not among the hosts exported (a filtered export, say): the host's `jump_host` cell is left empty and the host is listed, so import the jump host in the same file or set it again afterwards;
+- two hosts of one folder with the same name (ignoring case), which an import would write as one: the later one is listed, and no jump host points to either.
+
+A jump host is written as the id the import creates for it (`folder/<name>.yaml`), which differs from the host's own id when its `name:` is not its file name. A cell a spreadsheet would run as a formula (starting with `=`, `+`, `-`, `@`, a tab or a carriage return) is written with a `'` in front, and the CSV import takes that `'` off again, so a value such as `-5 degrees` comes back as it was; a custom field whose name starts that way is left out.
+
+What was left out is listed when the file is saved. **No secret is ever written**: custom fields named like a password or token are left out of both formats and listed, and credentials are not read at all.
 
 ## Limits
 

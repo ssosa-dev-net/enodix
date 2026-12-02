@@ -579,3 +579,31 @@ ws, replace)`. Resolution as Nornir: host, then its groups depth first
   `crates/cli/tests/netbox.rs`. Not verified: a real NetBox or Nautobot
   (answers made up from their documented API), a private CA file against a
   real TLS server, NetBox 3.x.
+- Export hosts (#148, `src/export.rs`). `export::shown_hosts(&ws,
+  &SavedFilter)` (no conditions = every host; else `apply_filter`),
+  `export_hosts(&ws, &[HostId], Format::Csv|Json) -> HostsExport { format,
+  text, hosts, left_out }`, `save_shown(&ws, &filter, path) ->
+  HostsSaved { hosts, left_out }` (format from the extension, `.json` any
+  case, else CSV; written with `scrollback::save_text`). The CSV is a UTF-8
+  BOM, CRLF, quoted cells, and the host's *own* values (never resolved):
+  `HostField::ALL`, `tags` (`,`), `folder` (full path from the root, so
+  import with target `""`), the `ImportSetting` columns (serial ones headed
+  `serial_port`, `baud_rate`...: `serial.baud_rate` is not a header
+  `suggest_mapping` knows), then custom fields. Columns nobody fills are
+  dropped (not `name`/`address`). A custom field is written only if
+  `suggest_mapping` on the headers so far reads its header back as that
+  custom field (else it is in `left_out` as `custom.<key>`); secret-named
+  ones (`is_secret_name`) are in `left_out` too; a tag with `,;|` is
+  `left_out` as `<id>: tag x`. JSON = `inventory::export(Limit::Hosts)` (its
+  `withheld` goes to `left_out`). Cannot carry: folder settings, settings
+  without a column, the username, extra file keys (see `docs/guide/
+  inventory.md`). Review fixes: `jump_host` is written as `import_id` (`folder/<name>.yaml`; the host's `name:` may differ from its file stem) and only when that host is among the exported ones and its import id is not shared; else the cell is empty and `left_out` says so, as it does for two hosts with one folder and name (ignoring case). Cells go through `csv::guard` (a `'` before `= + - @`, a tab or a carriage return, and before a `'` that would be read as a guard) and the import's `cell` through `csv::unguard`. Own settings with no column are `left_out` as `<id>: <key>` (`dropped_settings`; the interface shows eight and counts the rest, not per-key noise). A custom key differing only in case is `left_out`. Tests: `tests/hosts_export.rs` (round trip, own vs
+  inherited, secrets, collisions, filter, JSON). Shell: `hosts_export {
+  filter, path }` (thin, `read`). Interface: `exportHosts()` in
+  `inventory.svelte.ts` (save dialog, the active filter's conditions plus the
+  words as a `text` condition), entry `[data-add=export][data-export-hosts]`
+  last in the add menu (not in the empty state), result in
+  `[data-export-notice]` (`inventory.exportNotice`). Smoke: `exportHosts`
+  (the native save dialog cannot be driven: it checks the entry and calls
+  `hosts_export` through the page). Not verified: the save dialog by hand;
+  no vitest for `exportHosts` (the dialog is not mocked anywhere).

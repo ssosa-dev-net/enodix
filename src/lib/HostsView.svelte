@@ -34,6 +34,7 @@
     newHost,
     openBackup,
     openEnrich,
+    exportHosts,
     openCsvImport,
     openJob,
     openScript,
@@ -144,6 +145,7 @@
       "Import from PuTTY or KiTTY…",
       () => openSessionImport("putty", targetFolder()),
     ],
+    ["export", "Export hosts…", () => void exportHosts()],
   ];
 
   /** Applies the saved filter `name`, or clears it when it is applied. */
@@ -752,6 +754,19 @@
     </p>
   {/if}
 
+  {#if inventory.exportNotice}
+    <p class="notice edit-error" role="status" data-export-notice>
+      <span>{inventory.exportNotice}</span>
+      <IconButton
+        icon={X}
+        size="compact"
+        class="dismiss"
+        label="Dismiss"
+        onclick={() => (inventory.exportNotice = null)}
+      />
+    </p>
+  {/if}
+
   {#if inventory.moveReport}
     {@const report = inventory.moveReport}
     <div class="move-report" role="alert" data-move-report={report.item}>
@@ -791,7 +806,7 @@
           No hosts yet. Each host is a small file in the workspace folder: add
           one here, or import a list from a CSV file or a Nornir inventory.
         </p>
-        {#each additions.filter(([kind]) => kind !== "folder") as [kind, label, action] (kind)}
+        {#each additions.filter(([kind]) => kind !== "folder" && kind !== "export") as [kind, label, action] (kind)}
           <button data-hosts-empty-add={kind} onclick={action}>
             {#if kind === "host"}<Plus
                 size={14}
@@ -900,6 +915,7 @@
         data-open-securecrt-import={kind === "securecrt" || undefined}
         data-open-mobaxterm-import={kind === "mobaxterm" || undefined}
         data-open-putty-import={kind === "putty" || undefined}
+        data-export-hosts={kind === "export" || undefined}
         onclick={() => {
           adding = null;
           action();
@@ -1144,6 +1160,11 @@
 
   .edit-error span {
     flex: 1;
+  }
+
+  .notice {
+    color: var(--muted);
+    overflow-wrap: anywhere;
   }
 
   .unavailable {

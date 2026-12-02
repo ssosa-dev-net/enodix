@@ -710,8 +710,8 @@ credentials`, default hosts; file key `side_view`, camelCase `sideView`;
   name `[data-open-workspaces]` (opens the switcher), icon buttons search
   (`aria-label="Search hosts"`, palette), `[data-workspace-settings]`
   (selects the root folder), `[data-open-platforms]`, `[data-add-menu]`
-  → `[data-add-entries]` `[data-add=host|folder|csv|nornir]` (into
-  `targetFolder()`); the filter field `input[name=host-filter]`
+  → `[data-add-entries]` `[data-add=host|folder|csv|nornir|...|export]` (into
+  `targetFolder()`; `export` = Export hosts…, #148, see `import-export.md`); the filter field `input[name=host-filter]`
   (`inventory.query`; `trackFilterView`, now run by `App`, sends the
   active saved filter's conditions plus the words as a `text` condition
   to `filter_apply`, so the core does the matching and both combine);

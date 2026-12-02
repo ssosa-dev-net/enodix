@@ -1432,6 +1432,20 @@ export function applyFilter(filter: SavedFilter) {
   return invoke<FilterView>("filter_apply", { filter });
 }
 
+/** What "Export hosts…" saved: how many hosts, and what could not be written. */
+export interface HostsSaved {
+  hosts: number;
+  leftOut: string[];
+}
+
+/**
+ * Writes the hosts `filter` shows to `path` (JSON for a `.json` name, else
+ * CSV in the import's columns).
+ */
+export function exportHostsTo(filter: SavedFilter, path: string) {
+  return invoke<HostsSaved>("hosts_export", { filter, path });
+}
+
 /** Saves a filter, replacing the one of the same name. */
 export function saveFilter(filter: SavedFilter) {
   return invoke<Edited<null>>("filter_save", { filter });

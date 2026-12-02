@@ -4,6 +4,7 @@
 // the reloaded workspace.
 
 import { untrack } from "svelte";
+import { save } from "@tauri-apps/plugin-dialog";
 import {
   planSavedJob,
   type JobSettings,
@@ -110,6 +111,8 @@ export const inventory = $state({
    * everything.
    */
   moveReport: null as MoveReport | null,
+  /** What the last "Export hosts…" saved, until it is dismissed. */
+  exportNotice: null as string | null,
 });
 
 /** What a rename or move of `item` (its new path) could not bring along. */
@@ -356,6 +359,7 @@ export function setWorkspace(workspace: WorkspaceView | null) {
   expandedBeforeFilter = null;
   inventory.editError = null;
   inventory.moveReport = null;
+  inventory.exportNotice = null;
   inventory.activeFilter = null;
   inventory.query = "";
   inventory.filterView = null;
@@ -568,6 +572,64 @@ export function revealHost(id: string) {
   select({ kind: "host", id });
 }
 
+/** The saved filter the tree is viewed through, if it still exists. */
+function activeSavedFilter() {
+  return inventory.workspace?.filters.find(
+    (f) => f.name === inventory.activeFilter,
+  );
+}
+
+/** The conditions that make the tree show what it shows: the saved filter's,
+ * and the typed words as a `text` condition. The tree's view and the export
+ * both ask the core with these. */
+function shownConditions(
+  filter: { conditions: unknown[] } | undefined,
+  words: string,
+) {
+  return [
+    ...(filter ? $state.snapshot(filter.conditions) : []),
+    ...(words ? [{ field: "text", value: words }] : []),
+  ] as Parameters<typeof api.applyFilter>[0]["conditions"];
+}
+
+/**
+ * "Export hosts…" (#148): asks where to save, then has the core write the
+ * hosts the tree shows (all of them when nothing is typed or filtered), as
+ * CSV in the import's columns or, for a `.json` name, as the inventory.
+ */
+export async function exportHosts() {
+  inventory.exportNotice = null;
+  try {
+    const path = await save({
+      title: "Export the hosts shown as",
+      defaultPath: "hosts.csv",
+      filters: [
+        { name: "CSV", extensions: ["csv"] },
+        { name: "JSON", extensions: ["json"] },
+      ],
+    });
+    if (path === null) return;
+    const saved = await api.exportHostsTo(
+      {
+        name: "",
+        conditions: shownConditions(
+          activeSavedFilter(),
+          inventory.query.trim(),
+        ),
+      },
+      path,
+    );
+    const shown = saved.leftOut.slice(0, 8);
+    const more = saved.leftOut.length - shown.length;
+    const left = shown.length
+      ? ` Left out: ${shown.join("; ")}${more > 0 ? `; and ${more} more` : ""}.`
+      : "";
+    inventory.exportNotice = `Saved ${saved.hosts} ${saved.hosts === 1 ? "host" : "hosts"} to ${path}.${left}`;
+  } catch (error) {
+    inventory.editError = String(error);
+  }
+}
+
 /** Views the tree through the saved filter `name`, or no saved filter
  * (null: everything, or what the typed words show). */
 export function viewThrough(name: string | null) {
@@ -598,10 +660,7 @@ export function trackFilterView() {
       // Deleted or renamed outside the app.
       inventory.activeFilter = null;
     }
-    const conditions = [
-      ...(filter ? $state.snapshot(filter.conditions) : []),
-      ...(words ? [{ field: "text", value: words }] : []),
-    ];
+    const conditions = shownConditions(filter, words);
     const typed = words !== lastWords;
     lastWords = words;
     if (conditions.length === 0) {

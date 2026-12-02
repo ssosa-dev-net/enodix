@@ -12,6 +12,7 @@ pub mod credentials;
 pub mod data_folders;
 pub mod diff;
 pub mod enrich;
+pub mod export;
 pub mod files;
 pub mod highlight;
 pub mod history;
