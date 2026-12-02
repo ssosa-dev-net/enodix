@@ -113,12 +113,16 @@ impl Setup {
             .stderr(Stdio::piped())
             .spawn()
             .expect("the binary starts");
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(stdin.as_bytes())
-            .unwrap();
+        let written = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+        // A binary that refuses before it reads its input may have exited
+        // already (#271): what it did is in its output, not in this write.
+        if let Err(error) = written {
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe,
+                "writing the input: {error}"
+            );
+        }
         child.wait_with_output().unwrap()
     }
 
