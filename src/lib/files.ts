@@ -33,6 +33,9 @@ export interface Listing {
 export type BrowserEvent =
   | { kind: "hostKey"; question: HostKeyQuestion }
   | { kind: "prompt"; prompt: LoginPrompt }
+  /** Something the login tells the user that ends nothing (a key
+   * passphrase that could not be saved in the profile). */
+  | { kind: "notice"; text: string }
   | { kind: "connected"; listing: Listing; notice: string | null }
   | {
       kind: "transferOnly";

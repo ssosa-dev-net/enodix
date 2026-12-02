@@ -146,6 +146,10 @@ async fn a_host_with_a_jump_host_connects_through_it() {
     assert_eq!(
         jump.auth,
         SshAuth::PrivateKey {
+            owner: Some(Box::new(enodix_core::session::KeyOwner {
+                scope: workspace.credential_scope(),
+                profile: "bastion-key".into(),
+            })),
             key_file,
             passphrase: None
         }

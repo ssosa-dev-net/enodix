@@ -55,6 +55,10 @@ A host is skipped when:
 - it has no credential profile, or its profile is not set up on this
   computer (a job cannot ask you for a login);
 - a jump host on its way has no stored credential profile;
+- its private key is encrypted and no passphrase is stored or was given in
+  this run of the app (a job cannot ask for one: connect to the host in a
+  terminal and tick **Remember until the app closes**, or save it in the
+  profile);
 - the platform has no show-config command (for a config backup);
 - for a file, it has no destination: no folder was typed and its platform
   has no file folder (or its platform definition is refused, which the

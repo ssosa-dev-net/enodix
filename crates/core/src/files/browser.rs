@@ -65,6 +65,10 @@ pub enum BrowserEvent {
     HostKey { question: HostKeyQuestion },
     /// A login question: [`FileBrowsers::answer`] or [`FileBrowsers::cancel`].
     Prompt { prompt: LoginPrompt },
+    /// Something the login tells the user, that ends nothing: a key
+    /// passphrase that could not be saved in the profile (#121). The tab
+    /// shows it. Never a secret.
+    Notice { text: String },
     /// Logged in, SFTP started, the starting folder listed. `notice` says
     /// why it is not the folder asked for, when it is not.
     Connected {
@@ -797,6 +801,7 @@ async fn run(
             event = opening.next() => match event {
                 Some(OpeningEvent::HostKey(question)) => send(BrowserEvent::HostKey { question }),
                 Some(OpeningEvent::Prompt(prompt)) => send(BrowserEvent::Prompt { prompt }),
+                Some(OpeningEvent::Notice(text)) => send(BrowserEvent::Notice { text }),
                 Some(OpeningEvent::Opened(connection)) => break connection,
                 Some(OpeningEvent::Failed(error)) => {
                     return send(BrowserEvent::Failed { reason: error.to_string() });
@@ -976,6 +981,9 @@ impl Asking {
                     Some(OpeningEvent::Prompt(prompt)) => {
                         waiting = Some(prompt.id);
                         open.ask(BrowserEvent::Prompt { prompt });
+                    }
+                    Some(OpeningEvent::Notice(text)) => {
+                        let _ = self.events.send(BrowserEvent::Notice { text });
                     }
                     Some(OpeningEvent::Opened(connection)) => return Ok(connection),
                     Some(OpeningEvent::Failed(error)) => {

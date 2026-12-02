@@ -132,7 +132,11 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   `TransferOnly { reason, hint, folder }` (no SFTP, after `start_files`
   fell back to SCP: #106, below) or `Failed { reason }` ("the login was cancelled"
   for `cancel`); then `Lost { reason }` when `FileConnection::lost`
-  resolves. `close(id)` drops the slot at once (`close_all()` since #106 after the cancelled transfers, below) (aborting the task,
+  resolves. `Notice { text }` (#121, before the outcome, from the first
+  login or a transfer's SCP connection) is what the login told the user,
+  a key passphrase that could not be saved in the profile: the tab shows
+  it in its `data-files-notice` line (kept beside the folder notice of
+  `Connected`, cleared when a new browser opens). `close(id)` drops the slot at once (`close_all()` since #106 after the cancelled transfers, below) (aborting the task,
   closing the connection). `list(id, folder, path)` (the path box:
   absolute, `flash:`-style, or from `folder`; "" = Refresh), `rename`,
   `delete(id, folder, name, kind)` (folder: `delete_folder`, else

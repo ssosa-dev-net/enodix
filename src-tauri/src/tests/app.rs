@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use enodix_core::session::SerialPorts;
@@ -37,6 +37,12 @@ const CURSOR_REPORT: &[u8] = b"\x1b[1;1R";
 /// looks for is wrapped.
 pub const COLS: u32 = 200;
 pub const ROWS: u32 = 30;
+
+/// The process has one saver of key passphrases (#121), and each app
+/// installs its own as it starts. An app starts holding this shared; a test
+/// that drives the saver holds it alone ([`TestApp::owning_saver`]), so no
+/// app starting meanwhile takes the saver over.
+static SAVER: RwLock<()> = RwLock::new(());
 
 /// Where each channel's messages go: the channel id the "page" made, to
 /// the test reading it.
@@ -70,7 +76,19 @@ impl TestApp {
         Self::start_with(Some(ports))
     }
 
+    /// [`TestApp::start`], with the process's key-passphrase saver its own
+    /// until the guard is dropped: no other test's app takes it over.
+    pub fn owning_saver() -> (Self, RwLockWriteGuard<'static, ()>) {
+        let owned = SAVER.write().unwrap_or_else(PoisonError::into_inner);
+        (Self::build(None), owned)
+    }
+
     fn start_with(serial_ports: Option<Arc<dyn SerialPorts>>) -> Self {
+        let _starting = SAVER.read().unwrap_or_else(PoisonError::into_inner);
+        Self::build(serial_ports)
+    }
+
+    fn build(serial_ports: Option<Arc<dyn SerialPorts>>) -> Self {
         let data = TempDir::new().unwrap();
         let routes = Routes::default();
         let delivered = routes.clone();
@@ -176,6 +194,16 @@ impl TestApp {
         (json!(format!("{CHANNEL_PREFIX}{id}")), receiver)
     }
 
+    /// Where each time the app tells its windows `event` arrives.
+    pub fn hears(&self, event: &str) -> Receiver<()> {
+        use tauri::Listener;
+        let (heard, hearing) = mpsc::channel();
+        self.main.listen_any(event.to_string(), move |_| {
+            let _ = heard.send(());
+        });
+        hearing
+    }
+
     /// The app's data folder (where its credential agent listens).
     pub fn data_folder(&self) -> &Path {
         self._data.path()
@@ -226,6 +254,7 @@ impl TestApp {
             opened,
             output: channels.output,
             states: channels.states,
+            prompts: channels.prompts,
             host_keys: channels.host_keys,
             seen: Vec::new(),
             answered: 0,
@@ -248,7 +277,7 @@ impl TestApp {
     fn session_channels(&self) -> (Value, Channels) {
         let (on_output, output) = self.channel();
         let (on_state, states) = self.channel();
-        let (on_prompt, _) = self.channel();
+        let (on_prompt, prompts) = self.channel();
         let (on_host_key, host_keys) = self.channel();
         let (on_agent_forwarding, _) = self.channel();
         let (on_algorithms, _) = self.channel();
@@ -268,6 +297,7 @@ impl TestApp {
         let channels = Channels {
             output,
             states,
+            prompts,
             host_keys,
         };
         (args, channels)
@@ -278,6 +308,7 @@ impl TestApp {
 struct Channels {
     output: Receiver<InvokeResponseBody>,
     states: Receiver<InvokeResponseBody>,
+    prompts: Receiver<InvokeResponseBody>,
     host_keys: Receiver<InvokeResponseBody>,
 }
 
@@ -291,6 +322,7 @@ pub struct TestSession<'a> {
     pub opened: Value,
     output: Receiver<InvokeResponseBody>,
     states: Receiver<InvokeResponseBody>,
+    prompts: Receiver<InvokeResponseBody>,
     host_keys: Receiver<InvokeResponseBody>,
     /// Every byte of output so far.
     seen: Vec<u8>,
@@ -324,6 +356,11 @@ impl TestSession<'_> {
                 return state;
             }
         }
+    }
+
+    /// The next login question.
+    pub fn prompt(&self) -> Value {
+        json_of(next(&self.prompts, "a login question"))
     }
 
     /// The next host key question.
@@ -397,6 +434,7 @@ impl TestSession<'_> {
             .unwrap_or_else(|| panic!("no consumer key: {reconnected}"));
         self.output = channels.output;
         self.states = channels.states;
+        self.prompts = channels.prompts;
         self.host_keys = channels.host_keys;
         self.seen.clear();
         self.answered = 0;

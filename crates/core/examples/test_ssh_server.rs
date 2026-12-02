@@ -2,7 +2,7 @@
 //! tried by hand without a real device:
 //!
 //! ```text
-//! cargo run -p enodix-core --example test_ssh_server -- 2222 [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>]
+//! cargo run -p enodix-core --example test_ssh_server -- 2222 [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>] [--encrypted-key <file>]
 //! ```
 //!
 //! Port 0 (for any of them) takes a free one; the lines printed name it.
@@ -49,6 +49,8 @@
 //! its MACs, `support::algorithms::FakeDevice`) listens on the given port:
 //! it sends its key exchange offer and nothing more, so the app's failure
 //! card offers the system's ssh client, which never logs in to it either.
+//! With `--encrypted-key`, the first server's client key is written to the
+//! file, encrypted with the passphrase `key phrase` (#121).
 //! With `--small-group-device`, a server with the same logins that does
 //! only the Diffie-Hellman group exchange and sends a 1024-bit group
 //! listens on the given port: the app refuses the group even with the
@@ -71,7 +73,7 @@ const DEVICE_HOSTNAME: &str = "lab-r1";
 
 fn usage() -> ! {
     eprintln!(
-        "usage: test_ssh_server [port] [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>]"
+        "usage: test_ssh_server [port] [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>] [--encrypted-key <file>]"
     );
     std::process::exit(2);
 }
@@ -89,6 +91,7 @@ async fn main() {
     let mut banner_port = None;
     let mut unsupported_port = None;
     let mut small_group_port = None;
+    let mut encrypted_key = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--agent" {
@@ -119,6 +122,8 @@ async fn main() {
         } else if arg == "--unsupported-device" {
             let port = args.next().unwrap_or_else(|| usage());
             unsupported_port = Some(port.parse().unwrap_or_else(|_| usage()));
+        } else if arg == "--encrypted-key" {
+            encrypted_key = Some(args.next().unwrap_or_else(|| usage()));
         } else if arg == "--small-group-device" {
             let port = args.next().unwrap_or_else(|| usage());
             small_group_port = Some(port.parse().unwrap_or_else(|_| usage()));
@@ -130,6 +135,10 @@ async fn main() {
         }
     }
     let server = support::TestSshServer::start_on(port).await;
+    if let Some(file) = &encrypted_key {
+        server.write_client_key(std::path::Path::new(file), Some(KEY_PASSPHRASE));
+        println!("encrypted key: {file} (passphrase {KEY_PASSPHRASE})");
+    }
     let old_device = match old_device_port {
         Some(port) => Some(
             support::TestSshServer::start_on_with_algorithms(

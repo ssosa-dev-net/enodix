@@ -174,6 +174,54 @@ KeysRefused { tried }|KeyNotFound { key, tried }|Failed)`; `CloseReason::offers_
   again for a changed port or another host, a job on an approved host, and
   the back up on login channel asking for no agent); the inheritance test
   is in `settings.rs`.
+- Key passphrase asked for (#121, `session/passphrase.rs`, `ssh.rs`
+  `login` / `ask_passphrase`): an encrypted key file with no stored
+  passphrase (or a remembered one that no longer opens it) makes `login`
+  return `Login::Passphrase(file)` instead of the old "it is encrypted and
+  no passphrase is set" error (a stored passphrase that is wrong still
+  fails with "wrong passphrase"). `authenticate` resolves it after `none`,
+  like `Login::Ask` (so after the host key and the banner), through
+  `ask_passphrase`: a `LoginPrompt` whose `passphrase: Some(PassphraseAsk
+  { key_file, attempt, attempts, wrong })` has two questions, the hidden
+  passphrase and a `Keep: ` one the interface does not show; the answers
+  are `[passphrase, keep]` with keep `""` (once), `"session"` or
+  `"profile"`. Same question ids as every prompt (#248): the answer names
+  the prompt, a stale one is dropped. `PASSPHRASE_ATTEMPTS` (3) tries, each
+  after the first says "Wrong passphrase."; then `OpenError::PrivateKey`
+  "wrong passphrase 3 times". Closing the session is Cancel. A right
+  passphrase kept as `session`/`profile` goes in a process-wide memory
+  keyed by canonical key file (`remembered`/`remember`/`forget`; overwritten
+  with zeroize on replace; `forget_key_passphrases()` empties it; there is
+  no vault lock to clear it with, so it lives until the app closes), and
+  `profile` also calls the saver installed with
+  `on_save_key_passphrase` (the shell installs it in `setup`: locks the
+  workspace and runs `Profiles::save_key_passphrase` for the `KeyOwner`
+  the session's `SshAuth::PrivateKey` carries: that profile only, and only
+  while the owner's workspace is the open one; the saver returns
+  `Result<(), String>` and a failure is shown in the pane as a dim notice
+  line, never with the passphrase, and the login goes on; `Prompter::notice`,
+  whose `notices` channel, when set, takes the text instead: a file
+  connection passes it on as `OpeningEvent::Notice`, the Files tab as
+  `BrowserEvent::Notice`). The question is not asked when the server
+  offers no publickey method: the login goes on as a refused key's does,
+  to keyboard-interactive if offered. `SshAuth`'s equality compares the
+  `owner` too (nothing compares key logins). Shell test:
+  `src-tauri/src/tests/sessions.rs`
+  `a_key_passphrase_the_user_saves_goes_into_the_sessions_profile` (holds
+  `TestApp::owning_saver`, the saver being one per process). Jump hosts ask the
+  same way (their prompt name says which; `PassphraseAsk::profile` names the
+  profile) and jobs skip a host whose jump host's key needs one too (also
+  scripts and enrich jobs, in `tunnelled`). Passphrases are never logged: the
+  `Debug` of `SshAuth` hides them, copies are zeroized. A remembered
+  passphrase also serves jobs, file connections and backups on login.
+  `key_needing_passphrase(&SshTarget)` is what jobs check. Tests:
+  `key_passphrase.rs` (asked and hidden, wrong asks again, bounded, a
+  stale answer, once vs remembered vs stale remembered, the saver, the
+  the saved passphrase going to the session's profile only, the failed-save notice in a pane and in the Files tab, a server that takes no key going on to keyboard-interactive, a jump host's key, job and file job pre-flight and
+  the skip lifted once remembered); the example server's
+  `--encrypted-key <file>` gives the smoke test its encrypted key. Known
+  limit: the global memory is shared by every test in a binary, so tests
+  use their own key files and never call `forget_key_passphrases`.
 - Login flow (`ssh.rs` `authenticate`): `none` first to learn the
   methods; then the target's method (a key file with its certificate
   beside it, `<key file>-cert.pub` read by `certificate_beside` and kept

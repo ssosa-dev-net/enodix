@@ -28,7 +28,13 @@
   import { inventory } from "./inventory.svelte";
   import { openView } from "./views";
   import ProfileForm from "./ProfileForm.svelte";
-  import { deleteProfile, deleteSecret, profiles } from "./profiles.svelte";
+  import {
+    deleteProfile,
+    deleteSecret,
+    followProfiles,
+    profiles,
+    refreshProfiles,
+  } from "./profiles.svelte";
   import SecretForm from "./SecretForm.svelte";
 
   /** What the view shows: the lists, or a form for one profile or secret. */
@@ -60,6 +66,11 @@
   }
 
   onMount(() => {
+    // Opened, the view shows the profiles as they are now, and keeps up
+    // with changes the core makes on its own (#121: a session saving a
+    // key's passphrase in its profile).
+    if (inventory.workspace) void refreshProfiles();
+    void followProfiles();
     reloadAsked();
     const stop = onAgentRequest(reloadAsked);
     return () => void stop.then((unlisten) => unlisten());

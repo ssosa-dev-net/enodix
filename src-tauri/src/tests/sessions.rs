@@ -88,6 +88,69 @@ fn an_ssh_host_opens_asks_for_its_key_and_logs_in_with_its_profile() {
 }
 
 #[test]
+fn a_key_passphrase_the_user_saves_goes_into_the_sessions_profile() {
+    // #121: the shell's saver stores it where the profile's secrets go.
+    const PASSPHRASE: &str = "open sesame";
+    let server = block_on(TestSshServer::start());
+    let (temp, root) = workspace(&[(
+        "r1.yaml",
+        format!(
+            "address: 127.0.0.1\nport: {}\ncredential_profile: lab\n",
+            server.port()
+        ),
+    )]);
+    let key = temp.path().join("id_ed25519");
+    server.write_client_key(&key, Some(PASSPHRASE));
+    let (app, _saver) = TestApp::owning_saver();
+    open(&app, &root);
+    let has_passphrase = || {
+        let view = app.call("profiles_list", json!({}));
+        let lab = view["profiles"]
+            .as_array()
+            .and_then(|profiles| profiles.iter().find(|p| p["name"] == "lab"))
+            .cloned()
+            .unwrap_or_else(|| panic!("no lab profile: {view}"));
+        lab["auth"]["has_passphrase"].clone()
+    };
+    app.call(
+        "profile_save",
+        json!({
+            "previous": null,
+            "draft": {
+                "name": "lab",
+                "username": USERNAME,
+                "auth": { "kind": "private_key", "key_file": key, "passphrase": null },
+            },
+        }),
+    );
+    assert_eq!(has_passphrase(), json!(false));
+    let profiles_changed = app.hears("profiles-changed");
+
+    let session = app.open_session(json!({ "kind": "host", "id": host("r1.yaml") }));
+    let question = session.host_key_question();
+    app.call(
+        "session_decide_host_key",
+        json!({ "id": session.id, "question": question["id"], "decision": "trustOnce" }),
+    );
+    let prompt = session.prompt();
+    assert_eq!(prompt["passphrase"]["profile"], "lab", "{prompt}");
+    app.call(
+        "session_answer",
+        json!({ "id": session.id, "question": prompt["id"], "answers": [PASSPHRASE, "profile"] }),
+    );
+    session.connected();
+
+    assert_eq!(has_passphrase(), json!(true));
+    // The Credentials view is told, so it does not show the profile as it
+    // was before.
+    profiles_changed
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the windows were not told the profile changed");
+    app.workspace_answers();
+    session.close();
+}
+
+#[test]
 fn a_telnet_host_opens_and_the_device_asks_for_the_login() {
     let server = block_on(TestTelnetServer::start());
     let (_temp, root) = workspace(&[(

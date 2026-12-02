@@ -66,7 +66,12 @@ changed]`, buttons `[data-decision=…]`; Cancel has focus on a changed key)
   `session_decide_agent_forwarding`.
   Login questions arrive on `session_open`'s `onPrompt` channel;
   `TerminalSession` shows them over the terminal (`LoginQuestions.svelte`)
-  and sends `session_answer` with the prompt's `id`. A closed state carries
+  and sends `session_answer` with the prompt's `id`. A key passphrase
+  question (#121, `prompt.passphrase` set, `[data-passphrase-prompt]`) shows
+  one hidden field and the boxes `[data-passphrase-remember]` and
+  `[data-passphrase-save]` (save implies remember); the answers are
+  `[passphrase, "" | "session" | "profile"]` (the second core question,
+  `Keep: `, is not drawn). The Files tab uses the same component. A closed state carries
   `offersPasswordLogin`; for a profile login the terminal then offers
   "Log in with a password", which opens `CredentialsPrompt` with
   `fallback` (reason + the profile's username).

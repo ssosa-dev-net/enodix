@@ -174,6 +174,10 @@ const CONFIG_SAVED_EVENT: &str = "config-saved";
 /// Told to every window when a session's port forwards change (#21): its
 /// header marker and the list of open forwards ask again.
 const FORWARDS_CHANGED_EVENT: &str = "forwards-changed";
+/// Told to every window when the core changed a profile on its own, as a
+/// session saving a key's passphrase in it (#121): the Credentials view
+/// asks for the profiles again.
+const PROFILES_CHANGED_EVENT: &str = "profiles-changed";
 /// Told to every window as an XMODEM or YMODEM transfer on a serial
 /// session moves (#47), with the session's id and the transfer's status:
 /// the window showing the session updates its progress card.
@@ -4885,6 +4889,26 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 ),
             };
             app.manage(manager.with_agent_approvals(AgentApprovals::in_data_folder(&data_folder)));
+            // A key's passphrase the user chose to save in the profile (#121)
+            // goes where the profile's secrets go.
+            let saving = app.handle().clone();
+            enodix_core::session::on_save_key_passphrase(move |key_file, owner, passphrase| {
+                let Some(shell) = saving.try_state::<Shell>() else {
+                    return Err("the app is not ready".into());
+                };
+                {
+                    let guard = shell.workspace();
+                    let Some(workspace) = guard.as_ref() else {
+                        return Err("no workspace is open".into());
+                    };
+                    Profiles::new(&*shell.credentials, workspace)
+                        .save_key_passphrase(owner, key_file, passphrase)
+                        .map_err(|error| error.to_string())?;
+                }
+                // The Credentials view shows whether a passphrase is stored.
+                let _ = saving.emit(PROFILES_CHANGED_EVENT, ());
+                Ok(())
+            });
             // The Files tab's connections (#103) check the same keys.
             app.manage(files::FileTabs {
                 browsers: enodix_core::files::FileBrowsers::new(),

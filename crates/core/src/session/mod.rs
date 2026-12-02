@@ -19,6 +19,7 @@ mod modem;
 mod origin;
 mod output;
 mod output_watch;
+mod passphrase;
 mod record;
 mod recording;
 mod relay;
@@ -69,6 +70,9 @@ use output::Flow;
 pub use output::{OutputOptions, SessionEvents};
 use output_watch::Watchers;
 pub use output_watch::{OutputWatch, WATCH_LIMIT};
+pub use passphrase::{
+    forget_key_passphrases, key_needing_passphrase, on_save_key_passphrase, PASSPHRASE_ATTEMPTS,
+};
 pub use record::{SessionRecord, SessionRecords};
 pub use relay::{Attached, Consumer, ConsumerGone, ConsumerKey, HandoverError, Relay, Reported};
 pub use relays::SessionRelays;
@@ -249,6 +253,11 @@ pub enum SshAuth {
     PrivateKey {
         key_file: PathBuf,
         passphrase: Option<String>,
+        /// The profile the key comes from, if it does: where "save in the
+        /// profile" saves a passphrase asked for (#121). Equality compares
+        /// it too: the same key read through two profiles is two logins.
+        /// Nothing compares two key logins today (only `== Prompt`).
+        owner: Option<Box<KeyOwner>>,
     },
     /// Public-key authentication with the keys an SSH agent holds: the
     /// agent signs, and the private keys never leave it.
@@ -259,6 +268,17 @@ pub enum SshAuth {
     /// is trusted (a [`SessionEvent::Prompt`]), and for the username too if
     /// the target's is empty. Used for jump hosts without a usable profile.
     Prompt,
+}
+
+/// The credential profile a login's private key comes from (#121), and the
+/// workspace it was read in: a passphrase the user chooses to save goes into
+/// that profile and no other, and only while that workspace is the one open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyOwner {
+    /// The workspace's credential scope (`Workspace::credential_scope`).
+    pub scope: String,
+    /// The profile's name.
+    pub profile: String,
 }
 
 /// The key of an SSH agent a login names (#122): an agent may hold more keys
@@ -293,6 +313,7 @@ impl fmt::Debug for SshAuth {
             Self::PrivateKey {
                 key_file,
                 passphrase,
+                ..
             } => f
                 .debug_struct("PrivateKey")
                 .field("key_file", key_file)
@@ -494,6 +515,27 @@ pub struct LoginPrompt {
     pub instructions: String,
     /// The questions, in order; the answers go back in the same order.
     pub questions: Vec<LoginQuestion>,
+    /// Set when the question is a private key's passphrase (#121): the
+    /// answers are then the passphrase and what to do with it (`""` use it
+    /// once, `"session"` remember it until the app closes, `"profile"`
+    /// save it in the profile).
+    pub passphrase: Option<PassphraseAsk>,
+}
+
+/// The passphrase of an encrypted private key being asked for (#121).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PassphraseAsk {
+    /// The key file, as the target names it.
+    pub key_file: String,
+    /// The profile the key belongs to, if it comes from one.
+    pub profile: Option<String>,
+    /// Which try this is, from 1.
+    pub attempt: u32,
+    /// How many tries there are before the login is given up.
+    pub attempts: u32,
+    /// Whether the last passphrase given did not open the key.
+    pub wrong: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -2192,6 +2234,7 @@ impl Link {
             jump_host: None,
             user: user.clone(),
             banners: None,
+            notices: None,
             ids,
         };
         let asker = HostKeyAsker {
@@ -2363,6 +2406,7 @@ pub(crate) async fn open_jump_chain_unattended(
         jump_host: None,
         user: user.clone(),
         banners: None,
+        notices: None,
         ids,
     };
     let asker = HostKeyAsker {
@@ -2421,6 +2465,10 @@ struct Prompter {
     /// Where the login banners of the connections it logs in go: `None`
     /// drops them (jobs, file connections, tunnels).
     banners: Option<ssh::Banners>,
+    /// Where what the login tells the user goes ([`Prompter::notice`]):
+    /// `None` writes it in the pane, as session output; a file connection,
+    /// which has no pane, passes it on as an opening event.
+    notices: Option<mpsc::UnboundedSender<String>>,
     /// Gives each prompt its id; shared with the session's host-key asker.
     ids: QuestionIds,
 }
@@ -2459,6 +2507,17 @@ impl UserWait {
 }
 
 impl Prompter {
+    /// Tells the user something in the pane, in the dim style of the login
+    /// banners. Never given a secret.
+    fn notice(&self, text: &str) {
+        if let Some(notices) = &self.notices {
+            let _ = notices.send(text.to_owned());
+            return;
+        }
+        let line = format!("\x1b[2m--- {text} ---\x1b[0m\r\n");
+        let _ = self.events.send(SessionEvent::Output(line.into_bytes()));
+    }
+
     /// The answers to `prompt`, exactly one per question; `None` if nobody
     /// is listening any more.
     async fn ask(&mut self, mut prompt: LoginPrompt) -> Option<Vec<String>> {

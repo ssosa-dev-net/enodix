@@ -245,7 +245,8 @@ impl LoginBackup {
             SessionLogin::Profile => profiles
                 .profile_target(id)
                 .ok()
-                .filter(|target| target.jump_hosts.iter().all(|j| j.auth != SshAuth::Prompt)),
+                .filter(|target| target.jump_hosts.iter().all(|j| j.auth != SshAuth::Prompt))
+                .filter(|target| crate::session::key_needing_passphrase(target).is_none()),
             SessionLogin::Typed => None,
         };
         let key = LoginBackupKey {

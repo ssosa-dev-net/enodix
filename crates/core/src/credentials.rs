@@ -23,13 +23,13 @@
 use crate::names;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
 use crate::session::{
-    AgentKeyChoice, JumpHost, SerialTarget, SshAgent, SshAuth, SshTarget, SystemSshHost,
+    AgentKeyChoice, JumpHost, KeyOwner, SerialTarget, SshAgent, SshAuth, SshTarget, SystemSshHost,
     TelnetTarget, DEFAULT_SSH_PORT,
 };
 use crate::workspace::{Folder, HostId, JumpChainError, Protocol, ResolvedHost, Workspace};
@@ -96,7 +96,7 @@ pub enum ProfileAuth {
 }
 
 impl ProfileAuth {
-    fn ssh_auth(&self) -> SshAuth {
+    fn ssh_auth(&self, owner: Option<Box<KeyOwner>>) -> SshAuth {
         match self {
             Self::Password { password } => SshAuth::Password(password.clone()),
             Self::PrivateKey {
@@ -105,6 +105,7 @@ impl ProfileAuth {
             } => SshAuth::PrivateKey {
                 key_file: key_file.clone(),
                 passphrase: passphrase.clone(),
+                owner,
             },
             Self::Agent {
                 key: Some(key),
@@ -675,6 +676,56 @@ impl<'a> Profiles<'a> {
         Ok(ProfileSummary::from(&profile))
     }
 
+    /// Saves `passphrase` in the profile `owner` names, the one a login read
+    /// the key file `key_file` from (#121): the user chose "save in the
+    /// profile" when asked for it. Refused (nothing stored) if the owner is
+    /// another workspace's, the profile is gone or no longer uses that key
+    /// file. A profile with a passphrase already is left as it is.
+    pub fn save_key_passphrase(
+        &self,
+        owner: &KeyOwner,
+        key_file: &Path,
+        passphrase: &str,
+    ) -> Result<(), ProfileError> {
+        if owner.scope != self.scope {
+            return Err(ProfileError::Invalid(
+                "the workspace was changed since the login began".into(),
+            ));
+        }
+        let Some(mut profile) = self.profile(&owner.profile)? else {
+            return Err(ProfileError::NotSetUp(owner.profile.clone()));
+        };
+        let ProfileAuth::PrivateKey {
+            key_file: file,
+            passphrase: stored,
+        } = &mut profile.auth
+        else {
+            return Err(ProfileError::Invalid(format!(
+                "{} no longer logs in with a private key",
+                owner.profile
+            )));
+        };
+        let same = file.as_path() == key_file
+            || matches!(
+                (std::fs::canonicalize(&*file), std::fs::canonicalize(key_file)),
+                (Ok(a), Ok(b)) if a == b
+            );
+        if !same {
+            return Err(ProfileError::Invalid(format!(
+                "{} no longer uses that key file",
+                owner.profile
+            )));
+        }
+        if stored.as_deref().is_some_and(|stored| !stored.is_empty()) {
+            profile.wipe();
+            return Ok(());
+        }
+        *stored = Some(passphrase.to_owned());
+        let put = self.store.put(&self.scope, &profile);
+        profile.wipe();
+        Ok(put?)
+    }
+
     /// Deletes the profile called `name` (ignoring case).
     pub fn delete(&self, name: &str) -> Result<(), ProfileError> {
         if self.store.delete(&self.scope, name.trim())? {
@@ -717,7 +768,13 @@ impl<'a> Profiles<'a> {
         };
         Ok(match self.profile(&name.value)? {
             Some(profile) => HostLogin::Profile {
-                target: host.ssh_target_with(profile.username.clone(), profile.auth.ssh_auth()),
+                target: host.ssh_target_with(
+                    profile.username.clone(),
+                    profile.auth.ssh_auth(Some(Box::new(KeyOwner {
+                        scope: self.scope.clone(),
+                        profile: profile.name.clone(),
+                    }))),
+                ),
                 profile: profile.name,
             },
             None => HostLogin::NotSetUp {
@@ -833,7 +890,11 @@ impl<'a> Profiles<'a> {
                     None => None,
                 };
                 let (username, auth) = profile.map_or((String::new(), SshAuth::Prompt), |p| {
-                    (p.username, p.auth.ssh_auth())
+                    let owner = KeyOwner {
+                        scope: self.scope.clone(),
+                        profile: p.name.clone(),
+                    };
+                    (p.username, p.auth.ssh_auth(Some(Box::new(owner))))
                 });
                 let target = jump.ssh_target_with(username, auth);
                 Ok(JumpHost {

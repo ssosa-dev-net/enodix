@@ -684,6 +684,11 @@ pub enum SkipReason {
     /// typed login.
     #[error("its jump host {jump_host} has no stored credential profile, and a job cannot ask for its login")]
     JumpHostNeedsLogin { jump_host: String },
+    /// Its private key is encrypted, no passphrase is stored and none was
+    /// given in this run of the app (#121): a job cannot ask for one.
+    /// Opening the host in a terminal asks, and can remember the answer.
+    #[error("its private key {key_file} is encrypted and no passphrase is stored or given in this run of the app, and a job cannot ask for one")]
+    KeyNeedsPassphrase { key_file: String },
     /// Sending a file with no destination typed, and its platform gives
     /// no file folder.
     #[error("{}", no_destination(.platform))]
@@ -1100,6 +1105,11 @@ fn runnable(
         });
     }
     let target = profiles.profile_target(id).map_err(skip)?;
+    if let Some(key_file) = crate::session::key_needing_passphrase(&target) {
+        return Err(SkipReason::KeyNeedsPassphrase {
+            key_file: key_file.display().to_string(),
+        });
+    }
     let work = HostWork {
         keys: KeyPlace::of(&target),
         target: Some(target),
@@ -1320,6 +1330,11 @@ fn file_runnable(
             })?
     };
     let target = profiles.profile_target(id).map_err(skip)?;
+    if let Some(key_file) = crate::session::key_needing_passphrase(&target) {
+        return Err(SkipReason::KeyNeedsPassphrase {
+            key_file: key_file.display().to_string(),
+        });
+    }
     let work = HostWork {
         keys: KeyPlace::of(&target),
         target: Some(target),
@@ -1380,6 +1395,12 @@ fn tunnelled(
             // As `tunnel::plan` looks the device's key up.
             let mut target = host.ssh_target_with(String::new(), SshAuth::Prompt);
             target.jump_hosts = jump_hosts.clone();
+            // The tunnel cannot ask for a hop's key passphrase either.
+            if let Some(key_file) = crate::session::key_needing_passphrase(&target) {
+                return Err(SkipReason::KeyNeedsPassphrase {
+                    key_file: key_file.display().to_string(),
+                });
+            }
             Ok(KeyPlace::of(&target))
         }
     }

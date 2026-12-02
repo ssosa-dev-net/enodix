@@ -16,7 +16,11 @@ production, missing_variables }` (camelCase; each `PlannedHost` keeps its
   `JobStep::Snippet { name, answers }` (serde `kind`; open for more step
   kinds). Skip order: `Gone` (id no longer in the workspace), `NotSsh`, `NoPlatform { platform }` (none, or no
   usable definition), `NoProfile`, `ProfileNotSetUp`, `JumpChain`,
-  `JumpHostNeedsLogin` (a hop with `SshAuth::Prompt`), `Credentials`
+  `JumpHostNeedsLogin` (a hop with `SshAuth::Prompt`), `KeyNeedsPassphrase
+  { key_file }` (#121: the target's or a jump host's key file is encrypted,
+  no passphrase stored, none remembered this run: `key_needing_passphrase`;
+  snippet and file jobs both, and backup on login quietly has no second
+  connection), `Credentials`
   (store error). Variables: `expand_snippet_for_each` over the hosts that
   run, so a variable any of them lacks is asked once and fills only the
   gaps. `job::start(&manager, plan, JobOptions { parallel

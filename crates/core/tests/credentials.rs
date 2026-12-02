@@ -143,6 +143,10 @@ async fn a_private_key_profile_logs_in_with_the_key_and_its_passphrase() {
     assert_eq!(
         target.auth,
         SshAuth::PrivateKey {
+            owner: Some(Box::new(enodix_core::session::KeyOwner {
+                scope: workspace.credential_scope(),
+                profile: "Key-Login".into(),
+            })),
             key_file: key,
             passphrase: Some("open sesame".into())
         }
