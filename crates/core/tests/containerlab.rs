@@ -160,6 +160,16 @@ async fn lab_files() {
     lab_check(Check::Files).await;
 }
 
+/// An upload checked on the device (#166): each device's checksum command
+/// (`verify /md5` on IOS, `bash sha256sum` on EOS, `file checksum` on SR
+/// Linux and Junos) prints the checksum of the file just sent, and it is the
+/// file's. FRR has no command: not applicable.
+#[tokio::test]
+#[ignore = "containerlab suite: needs a lab (npm run test:lab, docs/dev/containerlab.md)"]
+async fn lab_upload_checksum() {
+    lab_check(Check::UploadChecksum).await;
+}
+
 /// Host enrichment: the shipped script fetches the facts of the devices
 /// NAPALM has a driver for, and applying the preview fills them in.
 #[tokio::test]

@@ -64,6 +64,15 @@ pub struct PlatformDefinition {
     /// whole seconds, 1 to [`MAX_TIMEOUT_SECONDS`]. Not set: the app's
     /// 1800.
     pub command_timeout: Option<String>,
+    /// The command that makes the device print the checksum of a file,
+    /// with `{path}` where the file's path goes (`verify /md5 {path}`):
+    /// run after an upload to check it on the device (#166). The path is
+    /// put in with the SCP path rule (`files::scp_path`), never raw.
+    pub checksum_command: Option<String>,
+    /// Which checksum that command prints: `md5` or `sha256` (`md5`
+    /// unless set). The output is read for the one run of hexadecimal
+    /// digits of that length.
+    pub checksum_algorithm: Option<String>,
     /// Where files belong on the device, as the device writes the path
     /// (`flash:`, `/mnt/flash`): where the Files tab starts, and the
     /// default path of copies to the device.
@@ -113,6 +122,8 @@ impl PlatformDefinition {
             (PAGER_PATTERN, &self.pager_pattern),
             (QUIET_TIMEOUT, &self.quiet_timeout),
             (COMMAND_TIMEOUT, &self.command_timeout),
+            (CHECKSUM_COMMAND, &self.checksum_command),
+            (CHECKSUM_ALGORITHM, &self.checksum_algorithm),
         ] {
             if let Some(value) = value {
                 field(key, value);
@@ -139,6 +150,7 @@ impl PlatformDefinition {
             (DISABLE_PAGING, &self.disable_paging),
             (PRIVILEGE_COMMAND, &self.privilege_command),
             (SHOW_CONFIG, &self.show_config),
+            (CHECKSUM_COMMAND, &self.checksum_command),
         ] {
             if command
                 .as_ref()
@@ -153,6 +165,21 @@ impl PlatformDefinition {
             {
                 errors.push(format!(
                     "`{key}`: a command cannot hold a character that shows as nothing or turns the text around"
+                ));
+            }
+        }
+        if let Some(command) = &self.checksum_command {
+            if !command.contains(crate::files::PATH_PLACEHOLDER) {
+                errors.push(format!(
+                    "`{CHECKSUM_COMMAND}`: the command must hold {} where the file's path goes",
+                    crate::files::PATH_PLACEHOLDER
+                ));
+            }
+        }
+        if let Some(algorithm) = &self.checksum_algorithm {
+            if crate::files::Algorithm::parse(algorithm).is_none() {
+                errors.push(format!(
+                    "`{CHECKSUM_ALGORITHM}`: {algorithm:?} is not md5 or sha256"
                 ));
             }
         }
@@ -220,6 +247,8 @@ pub(crate) const ERROR_PATTERNS: &str = "error_patterns";
 pub(crate) const PAGER_PATTERN: &str = "pager_pattern";
 pub(crate) const QUIET_TIMEOUT: &str = "quiet_timeout";
 pub(crate) const COMMAND_TIMEOUT: &str = "command_timeout";
+pub(crate) const CHECKSUM_COMMAND: &str = "checksum_command";
+pub(crate) const CHECKSUM_ALGORITHM: &str = "checksum_algorithm";
 
 /// The most seconds a timeout may be: a day.
 pub const MAX_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
@@ -320,6 +349,8 @@ pub struct BuiltInPlatform {
     pub pager_pattern: Option<&'static str>,
     pub quiet_timeout: Option<&'static str>,
     pub command_timeout: Option<&'static str>,
+    pub checksum_command: Option<&'static str>,
+    pub checksum_algorithm: Option<&'static str>,
 }
 
 impl BuiltInPlatform {
@@ -343,6 +374,8 @@ impl BuiltInPlatform {
             pager_pattern: text(self.pager_pattern),
             quiet_timeout: text(self.quiet_timeout),
             command_timeout: text(self.command_timeout),
+            checksum_command: text(self.checksum_command),
+            checksum_algorithm: text(self.checksum_algorithm),
         }
     }
 }
@@ -389,6 +422,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         pager_pattern: Some(PAGER),
         quiet_timeout: None,
         command_timeout: None,
+        checksum_command: Some("file checksum sha256 {path}"),
+        checksum_algorithm: Some("sha256"),
         // `Parsing error: Unknown token 'x'`, `Error: ...` (a refused path or commit).
         error_patterns: Some(r"^(Parsing error:|Error:)"),
     },
@@ -406,6 +441,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         pager_pattern: Some(PAGER),
         quiet_timeout: None,
         command_timeout: None,
+        checksum_command: Some("bash sha256sum {path}"),
+        checksum_algorithm: Some("sha256"),
         // `% Invalid input`, `% Incomplete command`, `% Ambiguous command`.
         error_patterns: Some(PERCENT_ERRORS),
     },
@@ -423,6 +460,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         pager_pattern: Some(PAGER),
         quiet_timeout: None,
         command_timeout: None,
+        checksum_command: None,
+        checksum_algorithm: None,
         // vtysh: `% Unknown command: x`, `% Command incomplete`.
         error_patterns: Some(
             r"^(% ?(Unknown|Command incomplete|Incomplete|Ambiguous|Invalid|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Unknown command)",
@@ -450,6 +489,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         pager_pattern: Some(PAGER),
         quiet_timeout: None,
         command_timeout: None,
+        checksum_command: Some("verify /md5 {path}"),
+        checksum_algorithm: Some("md5"),
         // `% Invalid input detected at '^' marker.` (the marker line above it is not matched: the `%` line is always there), `Command rejected: ...`.
         error_patterns: Some(PERCENT_ERRORS),
     },
@@ -466,6 +507,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         pager_pattern: Some(PAGER),
         quiet_timeout: None,
         command_timeout: None,
+        checksum_command: Some("show file {path} sha256sum"),
+        checksum_algorithm: Some("sha256"),
         // `% Invalid command at '^' marker.`, `Syntax error while parsing`, `ERROR: ...`.
         error_patterns: Some(
             r"^(% ?(Invalid|Incomplete|Ambiguous|Unknown|Unrecognized|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Syntax error|ERROR:|Invalid command|Unknown command)",
@@ -485,6 +528,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         pager_pattern: Some(PAGER),
         quiet_timeout: None,
         command_timeout: None,
+        checksum_command: Some("file checksum sha-256 {path}"),
+        checksum_algorithm: Some("sha256"),
         // `syntax error, expecting <command>.`, `unknown command.`, `error: ...`.
         error_patterns: Some(
             r"^(error:|syntax error|unknown command|missing argument|statement not found|invalid (command|value))",

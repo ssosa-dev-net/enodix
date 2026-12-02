@@ -346,7 +346,12 @@ The core's integration tests and their support, the interface tests, the contain
   asked for, `connections_alive()` every connection while it lasts; the
   scripted shell's `show sftp` prints how many connections serve SFTP now
   and `cut sftp` disconnects them ("going down"), for the smoke's Files
-  tab (#103); `hold sftp <offset>` / `release sftp` hold every SFTP
+  tab (#103); `serve_checksums(folder, Answer)` (`support/checksum.rs`,
+  #166) answers an exec request that is not `scp` as a device answers its
+  checksum command (IOS, coreutils, Junos or bare format; wrong, error,
+  no-checksum, two-checksum or refused answers), for the files in `folder`,
+  and the example server does so for `--sftp` (the smoke's Verified mark);
+  `hold sftp <offset>` / `release sftp` hold every SFTP
   transfer from that byte on (`sftp_quirks().hold_from`) and let them go,
   and `scp off` / `scp on` make SCP refuse as IOS before `ip scp server
   enable` (the `AdministrativelyDisabled` quirk) and serve again, for the

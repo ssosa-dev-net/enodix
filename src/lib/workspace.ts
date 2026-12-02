@@ -98,6 +98,9 @@ export interface Settings {
    * shows). Never sent in the multi-send group. */
   anti_idle_send: string | null;
   logging: boolean | null;
+  /** Whether an upload is checked on the device with its platform's
+   * checksum command (#166); on unless set. */
+  verify_uploads: boolean | null;
   /** Whether a session that drops tries again by itself. */
   auto_reconnect: boolean | null;
   /** Whether session logs write the time before each line. */
@@ -163,6 +166,8 @@ export interface EffectiveSettings {
   anti_idle: Effective<Interval>;
   anti_idle_send: Effective<string> | null;
   logging: Effective<boolean>;
+  /** On by default. */
+  verify_uploads: Effective<boolean>;
   /** Off by default. */
   auto_reconnect: Effective<boolean>;
   /** Off by default. */
@@ -407,6 +412,13 @@ export interface PlatformDefinition {
   quietTimeout: string | null;
   /** Seconds one command may take, if the job sets none (#157). */
   commandTimeout: string | null;
+  /**
+   * The command that prints a file's checksum, with `{path}` where the
+   * path goes: run on the device after an upload to check it (#166).
+   */
+  checksumCommand: string | null;
+  /** Which checksum it prints: `md5` (the default) or `sha256`. */
+  checksumAlgorithm: string | null;
   /** Where files belong on the device, as it writes the path (`flash:`). */
   fileFolder: string | null;
 }

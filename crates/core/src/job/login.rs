@@ -276,6 +276,8 @@ impl LoginBackup {
             napalm_driver: None,
             remote: None,
             definition: None,
+            upload_check: crate::files::UploadCheck::Off,
+            listed: None,
             // Asked nothing: the login has already been made.
             keys: Vec::new(),
             platform: Some(platform.clone()),
@@ -295,6 +297,7 @@ impl LoginBackup {
                     &super::JobSettings::default(),
                 )),
                 destination: None,
+                verification: None,
                 host_keys: None,
                 lines: Vec::new(),
                 differs: false,

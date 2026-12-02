@@ -16,6 +16,10 @@
 //! hashes, size checks, partial files, the stall rule) are the engine's,
 //! [`Transfers`]; the Files tab and the file job only call it.
 //!
+//! After an upload, the platform's checksum command can be run on the
+//! device and compared with the local file's hash ([`UploadCheck`],
+//! [`Verification`]).
+//!
 //! SFTP's own failures are bare (`Failure: Failure`); [`FileError`] says
 //! what happened in the app's words.
 
@@ -23,6 +27,7 @@ mod browser;
 mod scp;
 mod sftp;
 mod transfer;
+mod verify;
 
 pub use crate::session::connection::{ConnectError, FileConnection, Lost, Opening, OpeningEvent};
 pub use browser::{
@@ -40,4 +45,8 @@ pub use transfer::{
     Connect, ConnectFailure, Connecting, Direction, Done, Hashes, Link, Outcome, Partial, Placed,
     Presence, ResumeError, ResumeKind, ResumeOffer, SizeCheck, Status, Transfer, TransferError,
     TransferId, TransferWatch, Transfers, CANCEL_REMOVE_WAIT,
+};
+pub use verify::{
+    command_line, parse_checksum, Algorithm, ChecksumCommand, ChecksumMismatch, UploadCheck,
+    Verification, DEFAULT_CHECK_LIMIT, PATH_PLACEHOLDER,
 };

@@ -1,0 +1,437 @@
+//! Checking an upload on the device (#166): after the bytes are sent (and,
+//! over SFTP, the size is compared), the platform's checksum command is run
+//! on the device and what it prints is compared with the local file's hash.
+//!
+//! The command comes from the platform definition (`checksum_command`, with
+//! `{path}` where the file goes; `checksum_algorithm` says whether it
+//! prints an MD5 or a SHA-256). The path is put in with the SCP path rule
+//! ([`scp_path`]), never raw: a path the rule refuses is not checked, and
+//! the reason says so. The command runs on an exec channel, as SCP does:
+//! over an SFTP link on the connection SFTP uses, over an SCP link on a
+//! connection of its own (as each SCP transfer has).
+//!
+//! How a check ends ([`Verification`]):
+//!
+//! - verified: the device's checksum is the local file's;
+//! - not verified, with the reason: the command could not run, the device
+//!   answered with one of its error lines (the platform's `error_patterns`),
+//!   or its output holds no checksum (or more than one) to read. The
+//!   upload itself stands;
+//! - failed: the device's checksum is another
+//!   ([`TransferError::ChecksumDiffers`], both values in the words). The
+//!   file was sent whole and is left on the device.
+
+use std::borrow::Cow;
+use std::time::Duration;
+
+use regex::Regex;
+use russh::ChannelMsg;
+use serde::Serialize;
+use tokio::sync::watch;
+
+use super::scp::scp_path;
+use super::transfer::{cancelled, Done, Hashes, Link, LinkInner, Outcome, Partial, TransferError};
+use super::ConnectFailure;
+use crate::platform::PlatformDefinition;
+use crate::session::connection::FileConnection;
+
+/// Where the file's path goes in a checksum command.
+pub const PATH_PLACEHOLDER: &str = "{path}";
+
+/// How long a checksum command may take when the platform names no
+/// longest command: an image of a gigabyte takes minutes on some devices.
+pub const DEFAULT_CHECK_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+/// How much of a command's output is kept: a checksum is a line.
+const OUTPUT_LIMIT: usize = 256 * 1024;
+
+/// How long the device may take to close the channel once it has said it
+/// has nothing more to send.
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
+
+/// A checksum a command can print.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Algorithm {
+    Md5,
+    Sha256,
+}
+
+impl Algorithm {
+    /// `md5`, `sha256` or `sha-256`, ignoring case and blanks around.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "md5" => Some(Self::Md5),
+            "sha256" | "sha-256" => Some(Self::Sha256),
+            _ => None,
+        }
+    }
+
+    /// How many hexadecimal digits the checksum has.
+    pub fn digits(self) -> usize {
+        match self {
+            Self::Md5 => 32,
+            Self::Sha256 => 64,
+        }
+    }
+
+    /// The local file's checksum of this kind.
+    pub fn of(self, hashes: &Hashes) -> &str {
+        match self {
+            Self::Md5 => &hashes.md5,
+            Self::Sha256 => &hashes.sha256,
+        }
+    }
+}
+
+impl std::fmt::Display for Algorithm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Md5 => "MD5",
+            Self::Sha256 => "SHA-256",
+        })
+    }
+}
+
+impl Serialize for Algorithm {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+/// A platform's checksum command, as an upload is checked with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChecksumCommand {
+    /// The command, with [`PATH_PLACEHOLDER`] where the path goes.
+    pub template: String,
+    pub algorithm: Algorithm,
+    /// The platform's pattern of lines in which the device reports an
+    /// error.
+    pub errors: Option<String>,
+    /// How long it may take.
+    pub limit: Duration,
+}
+
+/// What is done to check an upload on the device.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UploadCheck {
+    /// Nothing: the host's `verify_uploads` is off, or the caller asked
+    /// for none.
+    #[default]
+    Off,
+    /// It cannot be checked: why.
+    Unavailable(String),
+    /// Run this command.
+    Command(ChecksumCommand),
+}
+
+impl UploadCheck {
+    /// The check for a host on `definition` (its platform's, if any):
+    /// `on` is the host's `verify_uploads` setting.
+    pub fn of(definition: Option<&PlatformDefinition>, on: bool) -> Self {
+        if !on {
+            return Self::Off;
+        }
+        let Some(definition) = definition else {
+            return Self::Unavailable(
+                "the host has no platform, so no checksum command is known for it".into(),
+            );
+        };
+        let Some(template) = definition
+            .checksum_command
+            .as_deref()
+            .filter(|command| !command.trim().is_empty())
+        else {
+            return Self::Unavailable(format!(
+                "the platform {} has no checksum command",
+                definition.name
+            ));
+        };
+        let algorithm = definition
+            .checksum_algorithm
+            .as_deref()
+            .and_then(Algorithm::parse)
+            .unwrap_or(Algorithm::Md5);
+        let limit = definition
+            .command_timeout
+            .as_deref()
+            .and_then(|text| crate::platform::parse_seconds(text).ok())
+            .map_or(DEFAULT_CHECK_LIMIT, Duration::from_secs);
+        Self::Command(ChecksumCommand {
+            template: template.to_string(),
+            algorithm,
+            errors: definition
+                .error_patterns
+                .clone()
+                .filter(|pattern| !pattern.trim().is_empty()),
+            limit,
+        })
+    }
+
+    /// The same check, unavailable for `reason` (a definition from the
+    /// workspace that is not approved): nothing already off or
+    /// unavailable changes.
+    pub fn unavailable_for(self, reason: &str) -> Self {
+        match self {
+            Self::Command(_) => Self::Unavailable(reason.to_string()),
+            other => other,
+        }
+    }
+}
+
+/// The command line that checks the file at `path`: the template with the
+/// path in place of [`PATH_PLACEHOLDER`], as [`scp_path`] writes it (bare,
+/// or in single quotes). A path the rule refuses is refused, with why.
+pub fn command_line(template: &str, path: &str) -> Result<String, String> {
+    let quoted = scp_path(path).map_err(|why| {
+        format!("the path {path:?} cannot go in a command line, so the file is not checked: {why}")
+    })?;
+    Ok(template.replace(PATH_PLACEHOLDER, &quoted))
+}
+
+/// What an upload's check said, once it went through.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Verification {
+    /// No check was asked for (a download, or `verify_uploads` off).
+    Off,
+    /// The device's checksum is the local file's.
+    Verified { algorithm: Algorithm, hash: String },
+    /// It could not be told: why. The file is on the device as it was
+    /// sent.
+    NotVerified { reason: String },
+}
+
+/// The two checksums of an upload that did not arrive as it was sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChecksumMismatch {
+    pub algorithm: Algorithm,
+    /// The local file's.
+    pub sent: String,
+    /// The device's.
+    pub device: String,
+}
+
+/// The checksum in a command's output: the one run of exactly
+/// `algorithm.digits()` hexadecimal digits that is not the path itself
+/// (a file may be named for its own hash). IOS prints `verify /md5
+/// (flash:x) = <hash>`, EOS's `sha256sum` `<hash>  <path>`, Junos
+/// `SHA256 (<path>) = <hash>`, NX-OS just the hash; all read the same way.
+/// Lower-cased. Why not, if there is none or there are two different ones.
+pub fn parse_checksum(output: &str, algorithm: Algorithm, path: &str) -> Result<String, String> {
+    let text: Cow<'_, str> = if path.is_empty() {
+        Cow::Borrowed(output)
+    } else {
+        Cow::Owned(output.replace(path, " "))
+    };
+    let mut found: Vec<String> = Vec::new();
+    for run in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if run.len() == algorithm.digits() && run.chars().all(|c| c.is_ascii_hexdigit()) {
+            let run = run.to_ascii_lowercase();
+            if !found.contains(&run) {
+                found.push(run);
+            }
+        }
+    }
+    match found.len() {
+        0 => Err(format!(
+            "the device's answer holds no {algorithm} checksum ({} hexadecimal digits) to read",
+            algorithm.digits()
+        )),
+        1 => Ok(found.remove(0)),
+        _ => Err(format!(
+            "the device's answer holds {} different runs of {} hexadecimal digits: it is not clear which is the {algorithm} checksum",
+            found.len(),
+            algorithm.digits()
+        )),
+    }
+}
+
+/// What a command printed, and how it ended.
+#[derive(Debug)]
+pub(crate) struct CommandOutput {
+    pub text: String,
+    pub exit_status: Option<u32>,
+}
+
+impl FileConnection {
+    /// Runs `command` on an exec channel and collects what it prints
+    /// (output and error output together), within `limit`. The channel is
+    /// not the connection's one-channel permit's: SFTP holds that for as
+    /// long as it lives, and the check runs beside it.
+    pub(crate) async fn run_command(
+        &self,
+        command: &str,
+        limit: Duration,
+    ) -> Result<CommandOutput, String> {
+        if !self.is_open() {
+            return Err("the connection was lost".into());
+        }
+        let channel = self.exec(command).await?;
+        let (mut read, _write) = channel.split();
+        let lost = self.ended();
+        let collecting = async {
+            let mut bytes: Vec<u8> = Vec::new();
+            let mut exit_status = None;
+            let mut eof = false;
+            loop {
+                let message = if eof {
+                    tokio::time::timeout(CLOSE_WAIT, read.wait())
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    read.wait().await
+                };
+                match message {
+                    Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                        let room = OUTPUT_LIMIT.saturating_sub(bytes.len());
+                        bytes.extend_from_slice(&data[..data.len().min(room)]);
+                    }
+                    Some(ChannelMsg::ExitStatus {
+                        exit_status: status,
+                    }) => {
+                        exit_status = Some(status);
+                    }
+                    Some(ChannelMsg::Failure) => {
+                        return Err("the device would not run the command".to_string());
+                    }
+                    Some(ChannelMsg::Eof) => eof = true,
+                    None | Some(ChannelMsg::Close) => break,
+                    Some(_) => {}
+                }
+            }
+            if bytes.is_empty() && exit_status.is_none() {
+                let gone = lost.borrow().is_some() || lost.has_changed().is_err();
+                if gone {
+                    return Err("the connection was lost".to_string());
+                }
+            }
+            Ok(CommandOutput {
+                text: String::from_utf8_lossy(&bytes).into_owned(),
+                exit_status,
+            })
+        };
+        match tokio::time::timeout(limit, collecting).await {
+            Ok(done) => done,
+            Err(_) => Err(format!(
+                "the device did not finish the command within {} s",
+                limit.as_secs()
+            )),
+        }
+    }
+}
+
+/// The connection to run the check over, and run it.
+async fn run_over(link: &Link, command: &str, limit: Duration) -> Result<CommandOutput, String> {
+    match &link.inner {
+        LinkInner::Sftp { commands, .. } => {
+            let connection = commands
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .ok_or_else(|| "there is no open connection to run the command on".to_string())?;
+            connection.run_command(command, limit).await
+        }
+        LinkInner::Scp(connect) => {
+            let connection = connect.connect().await.map_err(|failure| match failure {
+                ConnectFailure::Failed(reason) => {
+                    format!("could not connect to run the command: {reason}")
+                }
+                ConnectFailure::Declined(reason) => reason,
+            })?;
+            let run = connection.run_command(command, limit).await;
+            connection.close().await;
+            run
+        }
+    }
+}
+
+/// The first line of `text` the pattern `errors` matches, if it matches
+/// any.
+fn error_line(text: &str, errors: Option<&str>) -> Option<String> {
+    let pattern = Regex::new(errors?).ok()?;
+    text.lines()
+        .map(str::trim)
+        .find(|line| pattern.is_match(line))
+        .map(str::to_string)
+}
+
+/// What the upload's check says. `Err` is a check that failed: the
+/// device's checksum is not the file's.
+async fn check(
+    link: &Link,
+    command: &ChecksumCommand,
+    remote: &str,
+    hashes: Option<&Hashes>,
+    cancel: watch::Receiver<bool>,
+) -> Result<Verification, TransferError> {
+    let not_verified = |reason: String| Ok(Verification::NotVerified { reason });
+    let Some(hashes) = hashes else {
+        return not_verified("the local file's checksum is not known".into());
+    };
+    let line = match command_line(&command.template, remote) {
+        Ok(line) => line,
+        Err(reason) => return not_verified(reason),
+    };
+    let output = tokio::select! {
+        output = run_over(link, &line, command.limit) => output,
+        () = cancelled(cancel) => return not_verified("the transfer was cancelled while it was checked".into()),
+    };
+    let output = match output {
+        Ok(output) => output,
+        Err(reason) => return not_verified(format!("the command could not be run: {reason}")),
+    };
+    if let Some(error) = error_line(&output.text, command.errors.as_deref()) {
+        return not_verified(format!("the device answered with an error: {error}"));
+    }
+    let device = match parse_checksum(&output.text, command.algorithm, remote) {
+        Ok(device) => device,
+        Err(reason) => {
+            let status = match output.exit_status {
+                Some(status) if status != 0 => format!(" (the command ended with status {status})"),
+                _ => String::new(),
+            };
+            return not_verified(format!("{reason}{status}"));
+        }
+    };
+    let local = command.algorithm.of(hashes);
+    if device.eq_ignore_ascii_case(local) {
+        Ok(Verification::Verified {
+            algorithm: command.algorithm,
+            hash: device,
+        })
+    } else {
+        Err(TransferError::ChecksumDiffers {
+            algorithm: command.algorithm,
+            sent: local.to_string(),
+            device,
+        })
+    }
+}
+
+/// An upload that went through, checked on the device as `how` says: the
+/// outcome with what the check found. A checksum that differs fails it.
+pub(super) async fn verify_upload(
+    link: &Link,
+    how: &UploadCheck,
+    remote: &str,
+    mut done: Done,
+    cancel: watch::Receiver<bool>,
+) -> Outcome {
+    done.verification = match how {
+        UploadCheck::Off => Verification::Off,
+        UploadCheck::Unavailable(reason) => Verification::NotVerified {
+            reason: reason.clone(),
+        },
+        UploadCheck::Command(command) => {
+            match check(link, command, remote, done.hashes.as_ref(), cancel).await {
+                Ok(verification) => verification,
+                Err(error) => {
+                    return Outcome::Failed {
+                        error,
+                        partial: Partial::SentWhole,
+                    }
+                }
+            }
+        }
+    };
+    Outcome::Done(done)
+}

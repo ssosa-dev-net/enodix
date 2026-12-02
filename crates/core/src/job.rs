@@ -61,8 +61,9 @@ use serde::{Deserialize, Serialize};
 use crate::approvals::Approvals;
 use crate::configs::Retention;
 use crate::credentials::{HostLogin, ProfileError, Profiles};
+use crate::files::{Algorithm, UploadCheck};
 use crate::known_hosts::KnownHosts;
-use crate::platform::{PlatformDefinition, PlatformInUse};
+use crate::platform::{ListedPlatform, PlatformDefinition, PlatformInUse};
 use crate::session::{SshAuth, SshTarget};
 use crate::template::{Template, Variables};
 use crate::workspace::{
@@ -307,6 +308,7 @@ impl JobPlan {
         self.unapproved_platforms.clear();
         for host in &mut self.hosts {
             host.platform_warning = None;
+            host.verification = upload_verification(&host.work, Some(approvals));
             let Some(platform) = &host.work.platform else {
                 continue;
             };
@@ -455,6 +457,11 @@ pub struct PlannedHost {
     /// For sending a file: the path it gets on the host.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
+    /// For sending a file: whether the upload is checked on the device
+    /// afterwards, and with which command (#166). Set again by
+    /// [`JobPlan::check_platforms`], which knows what is approved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<UploadVerification>,
     /// For a snippet job: what happens to the host when its device prints
     /// an error (#156).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -635,6 +642,51 @@ impl JobPlan {
     }
 }
 
+/// How a file job checks an upload on a host, as pre-flight shows it
+/// (#166).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum UploadVerification {
+    /// The platform's checksum command is run on the device and its
+    /// answer compared with the file's checksum.
+    Command {
+        /// The command as it will be sent, the path in place.
+        command: String,
+        algorithm: Algorithm,
+    },
+    /// The host's `verify_uploads` is off.
+    Off,
+    /// The upload cannot be checked: why.
+    Unavailable { reason: String },
+}
+
+/// How the upload to a host is checked, for a host that is sent a file
+/// (`None` for any other job). With `approvals`, a definition from the
+/// workspace that is not approved makes it unavailable.
+fn upload_verification(
+    work: &HostWork,
+    approvals: Option<&Approvals>,
+) -> Option<UploadVerification> {
+    let remote = work.remote.as_deref()?;
+    let check = match approvals {
+        Some(approvals) => approvals.gate_check(work.upload_check.clone(), work.listed.as_ref()),
+        None => work.upload_check.clone(),
+    };
+    Some(match check {
+        UploadCheck::Off => UploadVerification::Off,
+        UploadCheck::Unavailable(reason) => UploadVerification::Unavailable { reason },
+        UploadCheck::Command(command) => {
+            match crate::files::command_line(&command.template, remote) {
+                Ok(line) => UploadVerification::Command {
+                    command: line,
+                    algorithm: command.algorithm,
+                },
+                Err(reason) => UploadVerification::Unavailable { reason },
+            }
+        }
+    })
+}
+
 /// The rule a snippet job applies to a host's errors, as pre-flight shows
 /// it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -758,6 +810,13 @@ struct HostWork {
     /// For sending a file: the host's platform definition, if one applies
     /// (for the SCP hint after a fall back).
     definition: Option<PlatformDefinition>,
+    /// For sending a file: how the upload is checked on the device (#166),
+    /// before approvals decide whether the definition's command may run
+    /// ([`Approvals::gate_check`] with `listed`).
+    upload_check: UploadCheck,
+    /// For sending a file: the host's platform as the workspace lists it,
+    /// for that approval.
+    listed: Option<ListedPlatform>,
     /// The host keys the app checks when the host runs, in order: a
     /// session's chain for a host the job connects to, a script's tunnel
     /// for a script host behind jump hosts, none for a script host the
@@ -1109,6 +1168,7 @@ fn plan_hosts(
                     platform_in_use: work.platform.clone(),
                     platform_warning: None,
                     destination: work.remote.clone(),
+                    verification: upload_verification(&work, None),
                     host_keys: None,
                     lines: Vec::new(),
                     differs: false,
@@ -1371,6 +1431,8 @@ fn runnable(
         napalm_driver: None,
         remote: None,
         definition: None,
+        upload_check: UploadCheck::Off,
+        listed: None,
         platform: Some(PlatformInUse::from(listed)),
     };
     Ok((work, definition.name.clone()))
@@ -1414,6 +1476,8 @@ fn script_runnable(
         napalm_driver: None,
         remote: None,
         definition: None,
+        upload_check: UploadCheck::Off,
+        listed: None,
         platform: None,
     };
     let platform = host
@@ -1477,6 +1541,8 @@ fn enrich_runnable(
         napalm_driver: Some(driver),
         remote: None,
         definition: None,
+        upload_check: UploadCheck::Off,
+        listed: None,
         platform: None,
     };
     Ok((work, definition.name.clone()))
@@ -1593,6 +1659,8 @@ fn file_runnable(
         backup: None,
         napalm_driver: None,
         remote: Some(crate::files::join_path(&folder, name)),
+        upload_check: UploadCheck::of(definition.as_ref(), host.settings.verify_uploads.value),
+        listed: listed.cloned(),
         definition,
         platform: from_definition,
     };

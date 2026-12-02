@@ -29,6 +29,7 @@ use super::transfer::{
     ResumeError, ResumeOffer, SizeCheck, Status, Transfer, TransferError, TransferId,
     TransferWatch, Transfers,
 };
+use super::verify::{ChecksumMismatch, UploadCheck, Verification};
 use super::{Files, Protocol, Scp};
 use crate::known_hosts::KnownHosts;
 use crate::platform::PlatformDefinition;
@@ -120,7 +121,7 @@ enum Command {
 /// A connected browser's connection and SFTP on it. SFTP goes first.
 struct Browser {
     sftp: Sftp,
-    connection: FileConnection,
+    connection: Arc<FileConnection>,
 }
 
 /// What a browser has once logged in: SFTP (listing and transfers), or
@@ -138,6 +139,8 @@ struct Slot {
     open: Arc<Mutex<Reach>>,
     /// Whether an SCP transfer's question is open over this browser.
     asking: Arc<AtomicBool>,
+    /// How the browser's uploads are checked on the device (#166).
+    check: UploadCheck,
 }
 
 impl Drop for Slot {
@@ -176,6 +179,8 @@ pub enum TransferState {
         done: u64,
         total: Option<u64>,
     },
+    /// Sent, and being checked on the device (#166).
+    Verifying,
     Done {
         bytes: u64,
         /// An upload's local file.
@@ -187,6 +192,8 @@ pub enum TransferState {
         /// saying (#168): the old file removed just before the rename, an
         /// SCP upload written in place.
         placed: Option<String>,
+        /// What the check on the device said (#166).
+        verification: Verification,
     },
     Failed {
         /// The device's words, or the app's.
@@ -202,6 +209,9 @@ pub enum TransferState {
         /// The partial file was kept: the transfer can go on from it
         /// (`resume`, after `check_resume`) (#164).
         resumable: bool,
+        /// For an upload whose checksum on the device differs: both
+        /// values (#166).
+        checksum: Option<ChecksumMismatch>,
     },
     Cancelled {
         partial: String,
@@ -219,12 +229,14 @@ impl From<&Status> for TransferState {
                 done: *done,
                 total: *total,
             },
+            Status::Verifying => Self::Verifying,
             Status::Finished(Outcome::Done(done)) => Self::Done {
                 bytes: done.bytes,
                 hashes: done.hashes.clone(),
                 size: done.size.to_string(),
                 checked: done.size == SizeCheck::Checked,
                 placed: done.placed.note(),
+                verification: done.verification.clone(),
             },
             Status::Finished(Outcome::Failed { error, partial }) => Self::Failed {
                 reason: error.to_string(),
@@ -238,6 +250,18 @@ impl From<&Status> for TransferState {
                 },
                 partial: partial.to_string(),
                 resumable: matches!(partial, Partial::Kept { .. }),
+                checksum: match error {
+                    TransferError::ChecksumDiffers {
+                        algorithm,
+                        sent,
+                        device,
+                    } => Some(ChecksumMismatch {
+                        algorithm: *algorithm,
+                        sent: sent.clone(),
+                        device: device.clone(),
+                    }),
+                    _ => None,
+                },
             },
             Status::Finished(Outcome::Cancelled { partial }) => Self::Cancelled {
                 partial: partial.to_string(),
@@ -343,6 +367,21 @@ impl FileBrowsers {
         start: Option<String>,
         platform: Option<&PlatformDefinition>,
     ) -> (BrowserId, mpsc::UnboundedReceiver<BrowserEvent>) {
+        self.open_checking(host, target, known_hosts, start, platform, UploadCheck::Off)
+    }
+
+    /// As [`Self::open`], and the browser's uploads are checked on the
+    /// device as `check` says once sent (#166; build it with
+    /// `Workspace::upload_check`).
+    pub fn open_checking(
+        &self,
+        host: &str,
+        target: SshTarget,
+        known_hosts: KnownHosts,
+        start: Option<String>,
+        platform: Option<&PlatformDefinition>,
+        check: UploadCheck,
+    ) -> (BrowserId, mpsc::UnboundedReceiver<BrowserEvent>) {
         let id = BrowserId(self.next.fetch_add(1, Ordering::Relaxed) + 1);
         let (events_tx, events) = mpsc::unbounded_channel();
         let (commands_tx, commands) = mpsc::unbounded_channel();
@@ -370,6 +409,7 @@ impl FileBrowsers {
                 task,
                 open,
                 asking,
+                check,
             },
         );
         (id, events)
@@ -502,11 +542,17 @@ impl FileBrowsers {
     /// The browser's host and its link (SFTP while connected, SCP once
     /// fallen back).
     fn link(&self, id: BrowserId) -> Result<(String, Link), BrowseError> {
+        let (host, link, _) = self.link_checking(id)?;
+        Ok((host, link))
+    }
+
+    /// [`Self::link`], and how the browser's uploads are checked.
+    fn link_checking(&self, id: BrowserId) -> Result<(String, Link, UploadCheck), BrowseError> {
         let slots = self.slots();
         let slot = slots.get(&id).ok_or(BrowseError::NotConnected)?;
         let open = slot.open.lock().unwrap_or_else(|e| e.into_inner());
         let link = open.link.clone().ok_or(BrowseError::NotConnected)?;
-        Ok((slot.host.clone(), link))
+        Ok((slot.host.clone(), link, slot.check.clone()))
     }
 
     /// Adds `transfers` (each with its file's name) to the end of the
@@ -516,7 +562,7 @@ impl FileBrowsers {
         id: BrowserId,
         transfers: Vec<(String, Transfer)>,
     ) -> Result<Vec<(Added, TransferWatch)>, BrowseError> {
-        let (host, link) = self.link(id)?;
+        let (host, link, check) = self.link_checking(id)?;
         let scp = link.protocol() == Protocol::Scp;
         // A link the engine dropped (an SCP connection that failed) is
         // given again: the browser still reaches the device that way.
@@ -529,6 +575,10 @@ impl FileBrowsers {
             .map(|(name, transfer)| {
                 // The tab keeps a partial file to go on from (#164).
                 let transfer = transfer.keep_part(true);
+                let transfer = match transfer.direction {
+                    Direction::Upload => transfer.checking(check.clone()),
+                    Direction::Download => transfer,
+                };
                 let direction = transfer.direction;
                 let remote = transfer.remote.clone();
                 let local = transfer.local.clone();
@@ -869,7 +919,8 @@ async fn run(
             })
         }
     };
-    let link = Link::sftp(sftp.clone());
+    let connection = Arc::new(connection);
+    let link = Link::sftp_on(sftp.clone(), &connection);
     let browser = Arc::new(Browser { sftp, connection });
     *open.lock().unwrap_or_else(|e| e.into_inner()) = Reach {
         browser: Some(browser.clone()),

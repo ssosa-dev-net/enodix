@@ -30,6 +30,7 @@
     allLinesText,
     hostLinesText,
     lineLabel,
+    type UploadVerification,
   } from "./jobs";
   import { forgetFinished, launchJob, type LiveJob } from "./jobs.svelte";
   import CopyButton from "./CopyButton.svelte";
@@ -338,6 +339,15 @@
     const one = (name: string, time: HostTimeouts["quiet"]) =>
       `${name} ${time.seconds} s (${from[time.source]})`;
     return `${one("Quiet time", timeouts.quiet)}, ${one("longest command", timeouts.longest)}`;
+  }
+
+  /** What pre-flight says of the check of an upload on a host (#166). */
+  function verificationText(verification: UploadVerification | undefined) {
+    if (!verification) return "";
+    if (verification.kind === "command")
+      return `Checked on the device with ${visible(verification.command)} (${verification.algorithm})`;
+    if (verification.kind === "off") return "Upload not checked (switched off)";
+    return `Upload not checked: ${visible(verification.reason)}`;
   }
 
   function sourceText(platform: PlatformInUse | undefined): string {
@@ -752,7 +762,11 @@
               >
               <td>{host.name}</td>
               <td>{host.address}</td>
-              <td class="details" data-job-destination={host.destination}>
+              <td
+                class="details"
+                data-job-destination={host.destination}
+                data-job-verification={host.verification?.kind}
+              >
                 {[
                   host.destination ? `To ${host.destination}` : "",
                   host.platform
@@ -760,6 +774,7 @@
                     : "",
                   errorRuleText(host.onError),
                   timesText(host.timeouts),
+                  verificationText(host.verification),
                   host.environment === "production" ? "production" : "",
                 ]
                   .filter(Boolean)

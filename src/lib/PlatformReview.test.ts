@@ -49,6 +49,8 @@ const EOS: PlatformDefinition = {
   pagerPattern: null,
   quietTimeout: null,
   commandTimeout: null,
+  checksumCommand: null,
+  checksumAlgorithm: null,
   fileFolder: "/mnt/flash",
 };
 
@@ -83,4 +85,29 @@ test("a changed definition says what it changes from the built-in one", () => {
   expect(field("disablePaging").querySelector("[data-platform-built-in]")).toBe(
     null,
   );
+});
+
+test("the checksum command an upload is checked with is shown for approval (#166)", () => {
+  const target = document.body.appendChild(document.createElement("div"));
+  component = mount(PlatformReview, {
+    target,
+    props: {
+      platform: {
+        definition: {
+          ...EOS,
+          checksumCommand: "bash sha256sum {path}",
+          checksumAlgorithm: "sha256",
+        },
+        source: "workspace",
+        digest: "00".repeat(32),
+      },
+    },
+  });
+  flushSync();
+  const field = (key: string) =>
+    target.querySelector<HTMLElement>(`[data-platform-field=${key}]`)!;
+  expect(field("checksumCommand").textContent).toContain(
+    "bash sha256sum {path}",
+  );
+  expect(field("checksumAlgorithm").textContent).toContain("sha256");
 });

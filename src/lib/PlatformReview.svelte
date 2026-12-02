@@ -26,6 +26,8 @@
     ["Pager", "pagerPattern"],
     ["Quiet time (s)", "quietTimeout"],
     ["Longest command (s)", "commandTimeout"],
+    ["Checksum command", "checksumCommand"],
+    ["Checksum", "checksumAlgorithm"],
     ["File folder", "fileFolder"],
   ];
 

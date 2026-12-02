@@ -1330,6 +1330,7 @@ dependencies = [
  "enodix-core",
  "futures",
  "libc",
+ "md5",
  "proc-macro2",
  "quote",
  "rand",

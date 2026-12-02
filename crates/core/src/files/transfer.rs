@@ -52,7 +52,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -62,6 +62,7 @@ use tokio::sync::watch;
 
 use super::scp::checked;
 use super::sftp::file_error;
+use super::verify::{verify_upload, Algorithm, UploadCheck, Verification};
 use super::{FileConnection, FileError, Files, Lost, NoSftp, Protocol, Scp, ScpError, Sftp};
 
 /// How much of a file is read (or written) at a time, locally.
@@ -116,6 +117,9 @@ pub struct Transfer {
     /// [`Transfers::resume`] can go on from it. Without it the partial file
     /// is removed.
     pub keep_part: bool,
+    /// How an upload is checked on the device once it is sent (#166).
+    /// Nothing by default.
+    pub check: UploadCheck,
     /// The part to go on from (set by [`Transfers::resume`]): the
     /// temporary name on the device for an upload, the local `.part` path
     /// for a download.
@@ -132,8 +136,17 @@ impl Transfer {
             in_place: false,
             write_in_place: false,
             keep_part: false,
+            check: UploadCheck::Off,
             resume: None,
         }
+    }
+
+    /// Checks the upload on the device once it is sent, as `check` says
+    /// (#166): the platform's checksum command, run and compared with the
+    /// local file's hash.
+    pub fn checking(mut self, check: UploadCheck) -> Self {
+        self.check = check;
+        self
     }
 
     /// Writes the upload over the file in place, even on a device that
@@ -168,6 +181,7 @@ impl Transfer {
             in_place: false,
             write_in_place: false,
             keep_part: false,
+            check: UploadCheck::Off,
             resume: None,
         }
     }
@@ -182,6 +196,8 @@ pub enum Status {
     Connecting,
     /// Moving bytes: `done` of `total` (`None` while the size is not known).
     Running { done: u64, total: Option<u64> },
+    /// An upload is sent and being checked on the device (#166).
+    Verifying,
     /// Ended. The last status.
     Finished(Outcome),
 }
@@ -210,6 +226,8 @@ pub struct Done {
     pub size: SizeCheck,
     /// How the file came to be at its name.
     pub placed: Placed,
+    /// What the check of the upload on the device said (#166).
+    pub verification: Verification,
 }
 
 /// How a transfer put the file at its name (#168).
@@ -300,6 +318,10 @@ pub enum Partial {
     /// device or the `.part` file beside the target, to go on from.
     #[error("the partial file was kept as {part}: the transfer can go on from it")]
     Kept { part: String },
+    /// An upload whose checksum on the device differs (#166): the whole
+    /// file is there, as it was sent.
+    #[error("the file as it was sent is on the device")]
+    SentWhole,
     #[error("the partial local file was removed")]
     RemovedLocally,
     #[error("a partial local file remains; it could not be removed ({reason})")]
@@ -326,6 +348,14 @@ pub enum TransferError {
     /// After an SFTP upload the device holds another size than was sent.
     #[error("the device holds {found} bytes of the {sent} sent")]
     SizeOnDevice { sent: u64, found: u64 },
+    /// After an upload the device's checksum is not the local file's
+    /// (#166).
+    #[error("the {algorithm} checksum on the device ({device}) is not the file's ({sent}): the file did not arrive as it was sent")]
+    ChecksumDiffers {
+        algorithm: Algorithm,
+        sent: String,
+        device: String,
+    },
     /// A download ended with another size than the device announced.
     #[error("the device announced {announced} bytes and {received} arrived")]
     SizeDiffers { announced: u64, received: u64 },
@@ -450,16 +480,19 @@ impl Connect for Scp {
 /// How the engine reaches a host's files.
 #[derive(Clone)]
 pub struct Link {
-    inner: LinkInner,
+    pub(super) inner: LinkInner,
 }
 
 #[derive(Clone)]
-enum LinkInner {
+pub(super) enum LinkInner {
     /// SFTP on an open connection, shared by the host's transfers.
     Sftp {
         sftp: Sftp,
         /// Held when the link owns it ([`Link::from`] a [`Files`]).
         _connection: Option<Arc<FileConnection>>,
+        /// The connection an upload's check runs its command over (#166):
+        /// the one SFTP is on, held by whoever opened it.
+        commands: Option<Weak<FileConnection>>,
     },
     /// SCP: a connection per transfer.
     Scp(Arc<dyn Connect>),
@@ -473,6 +506,20 @@ impl Link {
             inner: LinkInner::Sftp {
                 sftp,
                 _connection: None,
+                commands: None,
+            },
+        }
+    }
+
+    /// SFTP on `connection`, which the caller keeps open and shares: an
+    /// upload's check (#166) runs its command over it, as long as the
+    /// caller holds it.
+    pub fn sftp_on(sftp: Sftp, connection: &Arc<FileConnection>) -> Self {
+        Self {
+            inner: LinkInner::Sftp {
+                sftp,
+                _connection: None,
+                commands: Some(Arc::downgrade(connection)),
             },
         }
     }
@@ -522,12 +569,16 @@ impl From<Files> for Link {
     /// (SCP, unattended).
     fn from(files: Files) -> Self {
         match files {
-            Files::Sftp { connection, sftp } => Self {
-                inner: LinkInner::Sftp {
-                    sftp,
-                    _connection: Some(Arc::new(connection)),
-                },
-            },
+            Files::Sftp { connection, sftp } => {
+                let connection = Arc::new(connection);
+                Self {
+                    inner: LinkInner::Sftp {
+                        sftp,
+                        commands: Some(Arc::downgrade(&connection)),
+                        _connection: Some(connection),
+                    },
+                }
+            }
             Files::Scp(scp) => Self::scp(scp),
         }
     }
@@ -1071,7 +1122,7 @@ impl Transfers {
 }
 
 /// Resolves when the transfer is cancelled (never, if the engine is gone).
-async fn cancelled(mut cancel: watch::Receiver<bool>) {
+pub(super) async fn cancelled(mut cancel: watch::Receiver<bool>) {
     if cancel.wait_for(|cancelled| *cancelled).await.is_err() {
         std::future::pending::<()>().await;
     }
@@ -1092,7 +1143,8 @@ async fn run(
     };
     let local = transfer.local.as_path();
     let remote = transfer.remote.as_str();
-    match (&link.inner, transfer.direction) {
+    let checking = cancel.clone();
+    let outcome = match (&link.inner, transfer.direction) {
         (LinkInner::Sftp { sftp, .. }, Direction::Upload) => {
             sftp_upload(sftp, local, remote, transfer, &progress, cancel).await
         }
@@ -1105,6 +1157,15 @@ async fn run(
         (LinkInner::Scp(connect), Direction::Download) => {
             scp_download(connect.as_ref(), remote, local, &progress, cancel).await
         }
+    };
+    match outcome {
+        Outcome::Done(done) if transfer.direction == Direction::Upload => {
+            if matches!(transfer.check, UploadCheck::Command(_)) {
+                progress.verifying();
+            }
+            verify_upload(link, &transfer.check, remote, done, checking).await
+        }
+        outcome => outcome,
     }
 }
 
@@ -1133,6 +1194,11 @@ impl Progress<'_> {
 
     fn connecting(&self) {
         self.status.send_replace(Status::Connecting);
+    }
+
+    /// Only an upload with a check shows as being checked.
+    fn verifying(&self) {
+        self.status.send_replace(Status::Verifying);
     }
 }
 
@@ -1865,6 +1931,7 @@ async fn sftp_upload(
                         SizeCheck::NotChecked
                     },
                     placed,
+                    verification: Verification::Off,
                 }),
             }
         }
@@ -2030,6 +2097,7 @@ async fn sftp_download(
                     hashes: None,
                     size: SizeCheck::NotChecked,
                     placed: Placed::Renamed,
+                    verification: Verification::Off,
                 };
                 place_download(&part, local, done).await
             }
@@ -2123,6 +2191,7 @@ async fn checked_on_disk(local: &Path, announced: u64, received: u64) -> Outcome
         hashes: None,
         size: SizeCheck::Checked,
         placed: Placed::Renamed,
+        verification: Verification::Off,
     })
 }
 
@@ -2206,6 +2275,7 @@ async fn scp_upload(
             hashes: Some(source.hasher.finish()),
             size: SizeCheck::NotChecked,
             placed: Placed::InPlace,
+            verification: Verification::Off,
         }),
         Err(ScpError::Cancelled) => Outcome::Cancelled {
             partial: Partial::MayRemainOnDevice,

@@ -896,6 +896,28 @@ NewLiveJob { id, workspace (root), run, label, target, plan })`,
   there" still compares the planned size). Since #110 a job's hosts can
   also be a selection of several in the tree (`window.md`, "Several hosts
   selected").
+- The upload's check in a file job (#166; engine and rules in `files.md`).
+  `HostWork.upload_check` (`UploadCheck::of(definition, verify_uploads)`) and
+  `HostWork.listed` (the host's `ListedPlatform`) are set by `file_runnable`
+  for every file host, whether or not the destination came from the
+  definition; at the run `Sender::send` passes `approvals.gate_check(..)` to
+  `Transfer::checking`, so a definition from the workspace that is not
+  approved is not run for the check but the host is **not** refused when
+  its destination was typed (its `platform_in_use` stays `None`): the check
+  is `Unavailable("... not approved ...")`. The check's command runs on the
+  file connection (SFTP: `Link::sftp_on` with the `Arc<FileConnection>` in
+  `Ready`; SCP: the link's `Scp` connects again). The host's output says
+  `Verified on the device: its SHA-256 checksum <hash> is the file's.` or
+  `Not verified on the device: <reason>.` (and `Sent <path>: checking it on
+  the device.` while `Status::Verifying`); a checksum that differs fails the
+  host with both values and "the file as it was sent is on the device". The
+  report keeps this in `HostResult.output` only (no field). Pre-flight:
+  `PlannedHost.verification: Option<UploadVerification>` (`command` with the
+  command as it will be sent and the algorithm | `off` | `unavailable
+  { reason }`), set at plan from the ungated check and again by
+  `JobPlan::check_platforms(approvals)`; the Jobs tab shows it in the host's
+  details (`data-job-verification`). Tests: `tests/upload_checksum.rs`
+  (`a_file_job_checks_each_host...`), `JobTab.test.ts`.
 - A file changed during a file job (#137, `src/job/file.rs`). Every host
   gets the file pre-flight read, or fails saying it changed. `PlannedFile`
   keeps the modification time pre-flight read (private, not serialised).

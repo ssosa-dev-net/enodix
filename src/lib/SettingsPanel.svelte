@@ -348,6 +348,20 @@
         "configurations a device prints. Turn logging off for sensitive devices.",
     },
     {
+      key: "verify_uploads",
+      label: "Check uploads on the device",
+      input: { kind: "choice", options: ON_OFF },
+      own: (s) => flag(s.verify_uploads),
+      set: (s, v) => ({ ...s, verify_uploads: toFlag(v) }),
+      effective: (e) => e.verify_uploads,
+      note:
+        "After an upload (the Files tab, a file job) the app runs the platform's " +
+        "checksum command on the device and compares its answer with the file's " +
+        "checksum. The platform definition says which command; a platform with " +
+        "none is not checked. Turn it off for a device that is slow to hash large " +
+        "files or that must not be sent commands out of sight.",
+    },
+    {
       key: "encoding",
       label: "Character encoding",
       input: {

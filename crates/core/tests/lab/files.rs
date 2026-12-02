@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use enodix_core::files::{
     join_path, FileConnection, Files, Link, Outcome as Ended, Protocol, Scp, ScpError, Sftp,
-    SizeCheck, Transfer, TransferError, Transfers,
+    SizeCheck, Transfer, TransferError, Transfers, UploadCheck, Verification,
 };
 use tempfile::TempDir;
 
@@ -149,6 +149,101 @@ async fn transfer(run: &LabRun, device: &Device) -> Result<String, Stop> {
             let note = over_scp(scp, folder, fetch_folder, &round).await?;
             Ok(format!("no SFTP ({why}), fell back by itself; {note}"))
         }
+    }
+}
+
+/// The file's name on the device for the checksum check: fixed, replaced by
+/// each run (SCP cannot delete it).
+pub const CHECKSUM_NAME: &str = "enodix-lab-checksum.bin";
+
+/// An upload checked on the device (#166): the file goes to the platform's
+/// file folder (else the login's), the platform's checksum command runs
+/// on the device, and what it prints must be the file's checksum. A
+/// platform with no checksum command is NOT APPLICABLE; a device whose
+/// answer cannot be read (or whose command it will not run) FAILS, with
+/// the device's words: the command in the platform definition is then the
+/// thing to fix.
+pub async fn check_checksum(run: &LabRun, device: &Device) -> Outcome {
+    match upload_checksum(run, device).await {
+        Ok(note) => Outcome::Passed(note),
+        Err(Stop::NotChecked(why)) => Outcome::NotApplicable(why),
+        Err(Stop::Failed(why)) => Outcome::Failed(why),
+    }
+}
+
+async fn upload_checksum(run: &LabRun, device: &Device) -> Result<String, Stop> {
+    let manager = run.trusting_manager(device).await?;
+    let host = device.host_id();
+    let platform = run.workspace.host_platform(&host);
+    let check = UploadCheck::of(platform, true);
+    if let UploadCheck::Unavailable(why) = &check {
+        return Err(Stop::NotChecked(why.clone()));
+    }
+    let folder = run.workspace.host_file_folder(&host).map(str::to_owned);
+    let wait = run.timeout();
+    let connection = within(
+        wait * 2,
+        "the file connection",
+        FileConnection::open_unattended(run.ssh_target(device)?, manager.known_hosts()),
+    )
+    .await?
+    .map_err(|error| format!("the file connection did not open: {error}"))?;
+    let files = within(wait, "starting SFTP", connection.start_files(platform))
+        .await?
+        .map_err(|error| format!("files did not start: {error}"))?;
+    let how = files.protocol();
+    // The link owns an SFTP connection, which the check's command runs on.
+    let (link, folder) = match files {
+        Files::Sftp { connection, sftp } => {
+            let folder = match folder {
+                Some(folder) => folder,
+                None => within(wait, "the login folder", sftp.home())
+                    .await?
+                    .map_err(|error| format!("the login folder: {error}"))?,
+            };
+            (Link::from(Files::Sftp { connection, sftp }), folder)
+        }
+        Files::Scp(scp) => match folder {
+            Some(folder) => (Link::from(Files::Scp(scp)), folder),
+            None => {
+                return Err(Stop::NotChecked(
+                    "no SFTP and the platform has no file folder to send to".into(),
+                ))
+            }
+        },
+    };
+    let local = TempDir::new().map_err(|error| error.to_string())?;
+    let bytes = content(SIZE);
+    let source = local.path().join(CHECKSUM_NAME);
+    fs::write(&source, &bytes).map_err(|error| error.to_string())?;
+    let remote = join_path(&folder, CHECKSUM_NAME);
+
+    let transfers = Transfers::new();
+    transfers.connect(HOST, link);
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&source, &remote).checking(check));
+    // The device may take a while to hash: the check's own limit applies.
+    let ended = tokio::time::timeout(
+        wait * 4 + enodix_core::files::DEFAULT_CHECK_LIMIT,
+        watch.outcome(),
+    )
+    .await
+    .map_err(|_| format!("the upload to {remote} and its check did not end in time"))?;
+    transfers.close(HOST);
+    match ended {
+        Ended::Done(done) => match done.verification {
+            Verification::Verified { algorithm, .. } => Ok(format!(
+                "{how:?}: sent {} KiB to {remote}, and the device's {algorithm} checksum is the file's",
+                SIZE / 1024
+            )),
+            Verification::NotVerified { reason } => Err(Stop::Failed(format!(
+                "the upload to {remote} went through, and was not verified: {reason}"
+            ))),
+            Verification::Off => Err(Stop::Failed("the check was not asked for".into())),
+        },
+        other => Err(Stop::Failed(format!(
+            "the upload to {remote} ended {}",
+            ending(&other)
+        ))),
     }
 }
 

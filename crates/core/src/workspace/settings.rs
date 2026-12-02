@@ -34,6 +34,7 @@ pub(super) const KEEPALIVE_MAX: &str = "keepalive_max";
 pub(super) const ANTI_IDLE: &str = "anti_idle";
 pub(super) const ANTI_IDLE_SEND: &str = "anti_idle_send";
 pub(super) const LOGGING: &str = "logging";
+pub(super) const VERIFY_UPLOADS: &str = "verify_uploads";
 pub(super) const AUTO_RECONNECT: &str = "auto_reconnect";
 pub(super) const LOG_TIMESTAMPS: &str = "log_timestamps";
 pub(super) const BACKUP_ON_LOGIN: &str = "backup_on_login";
@@ -169,6 +170,10 @@ pub struct Settings {
     /// keepalive request that asks for no answer, a telnet NOP).
     pub anti_idle_send: Option<String>,
     pub logging: Option<bool>,
+    /// Whether an upload to the host is checked on the device with its
+    /// platform's checksum command (#166); on unless set. Written
+    /// `verify_uploads: off` or `false` to turn it off.
+    pub verify_uploads: Option<bool>,
     /// Whether a session that drops tries again by itself (see
     /// [`crate::session::CloseReason::allows_auto_reconnect`]).
     pub auto_reconnect: Option<bool>,
@@ -502,6 +507,8 @@ pub struct EffectiveSettings {
     /// `None`: nothing the device shows.
     pub anti_idle_send: Option<Effective<String>>,
     pub logging: Effective<bool>,
+    /// On by default.
+    pub verify_uploads: Effective<bool>,
     /// Off by default.
     pub auto_reconnect: Effective<bool>,
     /// Off by default.
@@ -643,6 +650,7 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         anti_idle: or_default(nearest(levels, |s| s.anti_idle), Interval::Off),
         anti_idle_send: nearest(levels, |s| s.anti_idle_send.clone()),
         logging: or_default(nearest(levels, |s| s.logging), true),
+        verify_uploads: or_default(nearest(levels, |s| s.verify_uploads), true),
         auto_reconnect: or_default(nearest(levels, |s| s.auto_reconnect), false),
         log_timestamps: or_default(nearest(levels, |s| s.log_timestamps), false),
         backup_on_login: or_default(nearest(levels, |s| s.backup_on_login), false),
@@ -698,6 +706,7 @@ pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, Str
         anti_idle: read_interval(document, ANTI_IDLE)?,
         anti_idle_send: read_anti_idle_send(document)?,
         logging: read_flag(document, LOGGING)?,
+        verify_uploads: read_on_off(document, VERIFY_UPLOADS)?,
         auto_reconnect: read_flag(document, AUTO_RECONNECT)?,
         log_timestamps: read_flag(document, LOG_TIMESTAMPS)?,
         backup_on_login: read_flag(document, BACKUP_ON_LOGIN)?,
@@ -935,6 +944,17 @@ fn read_flag(document: &Mapping, key: &str) -> Result<Option<bool>, String> {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(flag)) => Ok(Some(*flag)),
         Some(_) => Err(format!("`{key}` must be true or false")),
+    }
+}
+
+/// A flag written `true`/`false` or `on`/`off` (`verify_uploads: off`).
+fn read_on_off(document: &Mapping, key: &str) -> Result<Option<bool>, String> {
+    match document.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(flag)) => Ok(Some(*flag)),
+        Some(Value::String(text)) if text.trim().eq_ignore_ascii_case("off") => Ok(Some(false)),
+        Some(Value::String(text)) if text.trim().eq_ignore_ascii_case("on") => Ok(Some(true)),
+        Some(_) => Err(format!("`{key}` must be on or off")),
     }
 }
 
@@ -1231,6 +1251,7 @@ pub(super) fn apply_settings(
             edit.agent_forwarding,
         ),
         (LOGGING, current.logging, edit.logging),
+        (VERIFY_UPLOADS, current.verify_uploads, edit.verify_uploads),
         (AUTO_RECONNECT, current.auto_reconnect, edit.auto_reconnect),
         (LOG_TIMESTAMPS, current.log_timestamps, edit.log_timestamps),
         (

@@ -156,6 +156,13 @@ async fn main() {
     if let Some(folder) = &sftp_folder {
         std::fs::create_dir_all(folder).expect("the SFTP folder can be created");
         server.serve_sftp(folder);
+        // A checksum command (`file checksum sha256 /x`, `verify /md5 x`,
+        // `md5sum x`) is answered for the files in the folder, as a
+        // device answers it (#166).
+        server.serve_checksums(
+            folder,
+            support::checksum::Answer::Correct(support::checksum::Format::Coreutils),
+        );
         if let Some(device) = &device {
             device.serve_sftp(folder);
         }
