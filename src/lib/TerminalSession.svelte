@@ -28,6 +28,7 @@
   import { unserializedModes } from "./handover";
   import { giveKeys } from "./keys";
   import { typedLetter } from "./keyBindings";
+  import { applicationKeypadKey } from "./keypad";
   import { scrollbackText } from "./scrollbackText";
   import { saveScrollbackText } from "./scrollback";
   import { HexCapture } from "./hexdump";
@@ -1601,6 +1602,16 @@
       if (event.altKey || event.metaKey) return null;
       const ctrl = event.ctrlKey;
       const shift = event.shiftKey;
+      // The keypad while the device has turned application keypad mode on
+      // (DECKPAM, #109): xterm.js sends plain characters then, so the keys
+      // are sent here as typed input, and each session's terminal type
+      // decides in the core what reaches its device. A held key repeats. Not in
+      // a closed session, where Enter reconnects (keypad Enter is a plain CR).
+      const keypad =
+        status.state === "connected" && terminal.modes.applicationKeypadMode
+          ? applicationKeypadKey(event)
+          : null;
+      if (keypad) return () => terminal.input(keypad, true);
       // The key that prints the letter on the user's layout, as the app's
       // shortcuts match it, so a press is the app's or the terminal's.
       const letter = (name: string) => typedLetter(event, name);

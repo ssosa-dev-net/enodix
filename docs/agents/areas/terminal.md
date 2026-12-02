@@ -584,6 +584,65 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   not discarded (the watch is read in the next wait, after the next line's
   `Screen::sent`, so it counts for that wait); only the last step's output
   is never looked in, by design.
+- Keys of the announced terminal type (#109, `crates/core/src/keys.rs`;
+  user page `guide/sessions.md`, "Keys of the terminal type"). The core
+  translates, in the same place as Backspace and Delete (#100):
+  `KeyMap` gained `terminal: Option<TerminalType>` (`KeyMap::of` takes the
+  host's resolved `terminal_type`; `without_terminal()` for sessions that
+  announce none), and `SessionRecords::route_input` already looks each
+  target's `KeyMap` up, so a key typed in the multi-send group reaches each
+  member as its own type has it (targets with the same bytes are written
+  together). Why the core and not the interface: the interface knows the key
+  but not the targets' types (a group mixes them); the core knows each
+  record. The interface keeps sending xterm.js's own bytes, and
+  `Key::parse` recognises them: `ESC O P..S` and `ESC [ 1 ; m P..S`
+  (F1-F4), `ESC [ n ~` (n = 15 17 18 19 20 21 23 24 for F5-F12, 2 Insert,
+  3 Delete, 5 PgUp, 6 PgDn, each optionally `; m`), `ESC [ H`/`ESC O H`/
+  `ESC [ 1 ; m H` (Home), the same with `F` (End), unmodified arrows. Only
+  a typed lone key counts (a paste or reply is never touched; `is_key`).
+  Modifiers are dropped for the three tables (those terminals have none).
+  `xterm` and `xterm-256color` are `Sends::Same` for everything, so
+  xterm.js's behaviour is exact. Tables, from terminfo (ncurses 6.5,
+  `infocmp -x vt100|linux|ansi|xterm`, read in WSL; the entries' `kf*`,
+  `khome`, `kend`, `kich1`, `kdch1`, `knp`, `kpp`, `ka1..kc3`, `kent`):
+  vt100 F1-F4 `ESC O P Q R S`, F5-F10 `ESC O t u v l w x` (terminfo kf5-kf10;
+  the real VT100 has no such keys, terminfo maps them onto the keypad's),
+  F11 F12 Home End Insert PgUp PgDn as xterm.js sends (no capability, `Same`), Delete
+  `ESC [ 3 ~` (so `delete_key` still decides), arrows unchanged (DECCKM, as
+  xterm.js tracks it). linux: F1-F5 `ESC [ [ A..E`, F6-F10 `ESC [ 17~ 18~
+  19~ 20~ 21~`, F11 F12 `ESC [ 23~ 24~`, Home `ESC [ 1~`, End `ESC [ 4~`,
+  Insert `2~`, Delete `3~`, PgUp `5~`, PgDn `6~`, arrows unchanged. ansi
+  (terminfo has only `khome=ESC [ H`, `kich1=ESC [ L`, `kcbt`, the arrows
+  `ESC [ A..D`): F-keys End PgUp PgDn as xterm.js sends, Home `ESC [ H`, Insert
+  `ESC [ L`, Delete `ESC [ 3 ~`, arrows always `ESC [ A..D` (no DECCKM).
+  Backspace and Delete rewriting (#100) runs on the result, so
+  `delete_key` applies on every type. Applied only for SSH and telnet
+  records (`SessionRecord::for_host`; serial and local announce nothing),
+  re-read on reconnect (`reconnected` keeps a record that announces none).
+  Application keypad (DECKPAM) is the one place the interface takes part:
+  xterm.js tracks `terminal.modes.applicationKeypadMode` (`ESC =` / `ESC >`)
+  but sends the keypad's plain characters; `src/lib/keypad.ts`
+  `applicationKeypadKey` (used in `TerminalSession`'s `terminalKey`, with the
+  other keys the terminal takes) sends xterm's application sequences
+  (`ESC O p..y`, `j k l m n o X M`) as typed input while the mode is on, with
+  NumLock on (`key` is a character; the navigation keys the keypad sends
+  with it off are xterm.js's) and no Ctrl/Alt/Meta. The core maps them: vt100
+  keeps digits, Enter, `-`, `.` and `,` (terminfo `kc1 ka1 ... kent`), `+`
+  becomes `ESC O l` (its comma key), `*` `/` `=` become plain characters
+  (no such keys); every other type gets the plain character back, so the
+  keypad is unchanged for them. Known limits: the mode is the source
+  terminal's (a group member's own mode is unknown); no PF1-PF4 on
+  NumLock `/` `*` `-` (they would clash with F1-F4's bytes); no other
+  emulations (no vt220, no SCO `ansi` F-keys, no shifted F-keys of linux);
+  a key a type has no terminfo entry for sends xterm.js's own sequence
+  (review decision: it has no expectation, and PuTTY or SecureCRT in VT100
+  mode send something too); a session announcing no type (local, serial) gets
+  the keypad's plain characters back. Tests: `tests/key_map.rs`
+  (every key per type, modifiers, keypad, origins, the group routes, the
+  transports, reconnect), `keypad.test.ts`, `TerminalSession.test.ts`
+  ("the keypad in application keypad mode"). Smoke `terminalKeys` (written,
+  not run): vt100, linux and xterm hosts through the test server's `keys`
+  command (`testing.md`).
 - Input origins (#34, `src/lib/terminalInput.ts`; for multi-send, #33).
   `terminalInput(terminal, onInput)` replaces `onData`/`onBinary` in
   `TerminalSession`: each `Input { data, binary, origin }` has origin

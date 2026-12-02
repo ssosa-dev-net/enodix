@@ -1017,6 +1017,58 @@ describe("Ctrl+Shift+6 sends the Ctrl-^ byte", () => {
   });
 });
 
+// The keypad, once the device turned application keypad mode on (#109):
+// xterm.js sends plain characters, so the terminal sends xterm's keypad
+// sequences itself, as typed input; the core gives each session's
+// terminal type its own bytes.
+describe("the keypad in application keypad mode", () => {
+  const numpad5 = { key: "5", code: "Numpad5", keyCode: 101 };
+
+  test("sends the keypad's sequences, as typed, while the mode is on", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await tab.output("\x1b=");
+    tab.press(numpad5);
+    tab.press({ key: "Enter", code: "NumpadEnter", keyCode: 13 });
+    tab.press({ key: "+", code: "NumpadAdd", keyCode: 107 });
+    await settle();
+    expect(sent()).toEqual([
+      { id: ID, text: "\x1bOu", origin: "typed" },
+      { id: ID, text: "\x1bOM", origin: "typed" },
+      { id: ID, text: "\x1bOk", origin: "typed" },
+    ]);
+  });
+
+  test("a held key repeats", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await tab.output("\x1b=");
+    tab.press(numpad5);
+    tab.press({ ...numpad5, repeat: true });
+    await settle();
+    expect(sent().map((each) => each.text)).toEqual(["\x1bOu", "\x1bOu"]);
+  });
+
+  test("is xterm.js's own behaviour while the mode is off", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    tab.press(numpad5);
+    expect(sent().map((each) => each.text)).not.toContain("\x1bOu");
+    await tab.output("\x1b=");
+    await tab.output("\x1b>");
+    tab.press({ key: "Enter", code: "NumpadEnter", keyCode: 13 });
+    expect(sent().map((each) => each.text)).not.toContain("\x1bOM");
+  });
+
+  test("the navigation keys of the keypad (NumLock off) are left to xterm.js", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await tab.output("\x1b=");
+    tab.press({ key: "Home", code: "Numpad7", keyCode: 36 });
+    expect(sent().map((each) => each.text)).toEqual(["\x1b[H"]);
+  });
+});
+
 // Small faults of terminal input (#112).
 describe("terminal input faults", () => {
   const screen = (tab: Awaited<ReturnType<typeof openTab>>) => {
