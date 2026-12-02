@@ -39,7 +39,8 @@ pub(super) fn paste_wait_begin(
     Ok(true)
 }
 
-/// Waits after line `line` (from 1) of the paste on the session `id` until
+/// Waits after line `line` (from 1, sent as `text`: its echo is not taken
+/// for a prompt) of the paste on the session `id` until
 /// the device shows its prompt: at least the host's paste line delay, at
 /// most its wait for the prompt.
 #[tauri::command]
@@ -49,6 +50,7 @@ pub(super) async fn paste_wait_line(
     waits: State<'_, PasteWaits>,
     id: u64,
     line: usize,
+    text: Option<String>,
 ) -> Result<LineWait, String> {
     let safety = match read(&shell, |workspace| {
         records.paste_safety(SessionId(id), Some(workspace))
@@ -60,7 +62,15 @@ pub(super) async fn paste_wait_line(
     let timeout = Duration::from_secs(u64::from(
         safety.wait_prompt_secs.min(MAX_PASTE_WAIT_PROMPT_SECS),
     ));
-    Ok(waits.after_line(SessionId(id), line, least, timeout).await)
+    Ok(waits
+        .after_line(
+            SessionId(id),
+            line,
+            text.as_deref().unwrap_or(""),
+            least,
+            timeout,
+        )
+        .await)
 }
 
 /// The paste on the session `id` is over: its watch is dropped and a wait

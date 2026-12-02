@@ -1024,6 +1024,25 @@ impl Screen {
             .map(str::to_string);
     }
 
+    /// The line just sent (after [`Self::sent`]) was `echo`: its echo is not
+    /// looked in.
+    pub(crate) fn echoes(&mut self, echo: &str) {
+        self.echo = Some(echo.to_string()).filter(|line| !line.trim().is_empty());
+    }
+
+    /// Whether the current line is a prompt as `prompt_end` finds it: not
+    /// the echo of the line sent (set by [`Self::echoes`]), which can end in
+    /// `#`, `>` or `$` as a prompt does.
+    pub(crate) fn at_prompt(&self, prompt_end: &Regex) -> bool {
+        let line = self.text.current_line();
+        if let Some(echo) = &self.echo {
+            if line.trim_end().ends_with(echo.trim_end()) {
+                return false;
+            }
+        }
+        prompt_end.is_match(&line)
+    }
+
     pub(crate) fn current_line(&self) -> String {
         self.text.current_line()
     }

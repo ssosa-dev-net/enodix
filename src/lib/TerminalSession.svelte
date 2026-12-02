@@ -1,3 +1,18 @@
+<script module lang="ts">
+  /**
+   * The members of a group paste in this window share its stop: Stop, or a
+   * key typed in any member's terminal, stops every member's part (the
+   * group plan's token names it). A part that has not begun yet finds the
+   * token stopped and sends nothing.
+   */
+  const groupStops = new Map<string, Set<() => void>>();
+  const groupStopped = new Set<string>();
+  function stopGroupPaste(token: string) {
+    groupStopped.add(token);
+    for (const stop of [...(groupStops.get(token) ?? [])]) stop();
+  }
+</script>
+
 <script lang="ts">
   import { FitAddon } from "@xterm/addon-fit";
   import { SearchAddon, type ISearchOptions } from "@xterm/addon-search";
@@ -1433,15 +1448,25 @@
             resolve();
           };
         });
+      const stopHere = () => {
+        run.stopped = true;
+        run.wake();
+        if (watching && sessionId !== undefined)
+          void pasteWaitEnd(sessionId).catch(() => {});
+      };
       if (shows) {
         pasteEnded = null;
         pasteRun = { name, lines: lines.length, sent: 0, waiting: false };
-        stopPasteNow = () => {
-          run.stopped = true;
-          run.wake();
-          if (watching && sessionId !== undefined)
-            void pasteWaitEnd(sessionId).catch(() => {});
-        };
+        if (group) {
+          // Every member's part stops together.
+          const stops = groupStops.get(token) ?? new Set<() => void>();
+          stops.add(stopHere);
+          groupStops.set(token, stops);
+          if (groupStopped.has(token)) run.stopped = true;
+          stopPasteNow = () => stopGroupPaste(token);
+        } else {
+          stopPasteNow = stopHere;
+        }
       }
       /** Says a paste ended early, on the bar and the terminal. */
       const stoppedAt = (kind: string, message: string) => {
@@ -1455,12 +1480,22 @@
           if (index > 0 && !run.stopped) {
             if (watching && sessionId !== undefined) {
               if (pasteRun) pasteRun = { ...pasteRun, waiting: true };
-              const waited = await pasteWaitLine(sessionId, index).catch(
-                () => ({ kind: "ready" }) as const,
-              );
+              const waited = await pasteWaitLine(
+                sessionId,
+                index,
+                lines[index - 1],
+              ).catch(() => ({ kind: "failed" }) as const);
               if (pasteRun) pasteRun = { ...pasteRun, waiting: false };
               if (waited.kind === "timedOut")
                 return stoppedAt("timedOut", waited.message);
+              // A wait that did not run (cancelled without Stop, or it
+              // failed) still keeps the line delay.
+              if (
+                (waited.kind === "cancelled" || waited.kind === "failed") &&
+                !run.stopped &&
+                lineDelayMs > 0
+              )
+                await nap(lineDelayMs);
             } else if (lineDelayMs > 0) {
               await nap(lineDelayMs);
             }
@@ -1494,6 +1529,11 @@
         if (shows) {
           pasteRun = null;
           stopPasteNow = () => {};
+          if (group) {
+            const stops = groupStops.get(token);
+            stops?.delete(stopHere);
+            if (stops?.size === 0) groupStops.delete(token);
+          }
         }
         if (watching && sessionId !== undefined)
           void pasteWaitEnd(sessionId).catch(() => {});

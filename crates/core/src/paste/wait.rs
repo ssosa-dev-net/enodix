@@ -98,13 +98,14 @@ impl PasteWaits {
         Ok(())
     }
 
-    /// Waits after line `line` (counted from 1) went out until the device
+    /// Waits after line `line` (counted from 1, its text `text`) went out until the device
     /// shows its prompt, at least `least` after this call and at most
     /// `timeout` (never less than `least`).
     pub async fn after_line(
         &self,
         session: SessionId,
         line: usize,
+        text: &str,
         least: Duration,
         timeout: Duration,
     ) -> LineWait {
@@ -114,6 +115,8 @@ impl PasteWaits {
         let mut ended = entry.ended.subscribe();
         let mut waiter = entry.waiter.lock().await;
         let waiter = &mut *waiter;
+        // The line's own echo can end like a prompt: it is not one.
+        waiter.screen.echoes(text.trim_end_matches(['\r', '\n']));
         let started = Instant::now();
         let earliest = started + least;
         let deadline = started + timeout.max(least);
@@ -123,8 +126,7 @@ impl PasteWaits {
             waiter.screen.push(&pending);
         }
         loop {
-            let at_prompt =
-                waiter.screen.fresh && waiter.prompt_end.is_match(&waiter.screen.current_line());
+            let at_prompt = waiter.screen.fresh && waiter.screen.at_prompt(&waiter.prompt_end);
             let until = if at_prompt {
                 (Instant::now() + PROMPT_SETTLE).max(earliest).min(deadline)
             } else {

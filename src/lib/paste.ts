@@ -131,10 +131,15 @@ export function pasteWaitBegin(id: number): Promise<boolean> {
   return invoke<boolean>("paste_wait_begin", { id });
 }
 
-/** Waits after line `line` (from 1) until the device shows its prompt, at
+/** Waits after line `line` (from 1, sent as `text`: its echo is not
+ * taken for a prompt) until the device shows its prompt, at
  * least the host's line delay, at most its wait for the prompt. */
-export function pasteWaitLine(id: number, line: number): Promise<LineWait> {
-  return invoke<LineWait>("paste_wait_line", { id, line });
+export function pasteWaitLine(
+  id: number,
+  line: number,
+  text: string,
+): Promise<LineWait> {
+  return invoke<LineWait>("paste_wait_line", { id, line, text });
 }
 
 /** The paste on the session `id` is over: ends a wait in progress. */

@@ -454,7 +454,11 @@ fn a_paste_waits_for_the_prompt_as_the_hosts_setting_says() {
         true
     );
     session.send_with(b"one\r", "pasted", planned["token"].clone());
-    let waiting = app.invoke_later("paste_wait_line", json!({ "id": session.id, "line": 1 }));
+    let waiting = app.invoke_later(
+        "paste_wait_line",
+        json!({ "id": session.id, "line": 1, "text": "one
+" }),
+    );
     // The shell's output is taken here, as the window does.
     session.output_showing("one");
     session.output_showing(&String::from_utf8_lossy(PROMPT));

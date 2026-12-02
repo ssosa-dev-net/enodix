@@ -65,14 +65,20 @@ async fn the_next_line_waits_for_the_device_to_be_back_at_its_prompt() {
     // `drip` shows three lines 150 ms apart, then the prompt.
     send(&manager, id, "drip 3 150");
     let waited = waits
-        .after_line(id, 1, Duration::ZERO, Duration::from_secs(10))
+        .after_line(id, 1, "drip 3 150", Duration::ZERO, Duration::from_secs(10))
         .await;
     assert_eq!(waited, LineWait::Ready);
     assert!(started.elapsed() >= Duration::from_millis(450));
     send(&manager, id, "echo second");
     assert_eq!(
         waits
-            .after_line(id, 2, Duration::ZERO, Duration::from_secs(10))
+            .after_line(
+                id,
+                2,
+                "echo second",
+                Duration::ZERO,
+                Duration::from_secs(10)
+            )
             .await,
         LineWait::Ready
     );
@@ -91,7 +97,13 @@ async fn the_delay_is_the_least_wait_even_when_the_prompt_is_back() {
     let started = Instant::now();
     send(&manager, id, "echo quick");
     let waited = waits
-        .after_line(id, 1, Duration::from_millis(1500), Duration::from_secs(10))
+        .after_line(
+            id,
+            1,
+            "echo quick",
+            Duration::from_millis(1500),
+            Duration::from_secs(10),
+        )
         .await;
     assert_eq!(waited, LineWait::Ready);
     assert!(started.elapsed() >= Duration::from_millis(1500));
@@ -105,7 +117,7 @@ async fn a_device_that_never_shows_its_prompt_stops_the_paste_at_that_line() {
     send(&manager, id, "echo fine");
     assert_eq!(
         waits
-            .after_line(id, 1, Duration::ZERO, Duration::from_secs(5))
+            .after_line(id, 1, "echo fine", Duration::ZERO, Duration::from_secs(5))
             .await,
         LineWait::Ready
     );
@@ -113,7 +125,7 @@ async fn a_device_that_never_shows_its_prompt_stops_the_paste_at_that_line() {
     // `hang` never gives the prompt back.
     send(&manager, id, "hang");
     let waited = waits
-        .after_line(id, 2, Duration::ZERO, Duration::from_secs(1))
+        .after_line(id, 2, "hang", Duration::ZERO, Duration::from_secs(1))
         .await;
     let LineWait::TimedOut {
         line,
@@ -139,7 +151,7 @@ async fn the_platform_prompt_is_the_one_waited_for() {
     send(&manager, id, "echo hello");
     assert!(matches!(
         waits
-            .after_line(id, 1, Duration::ZERO, Duration::from_secs(1))
+            .after_line(id, 1, "echo hello", Duration::ZERO, Duration::from_secs(1))
             .await,
         LineWait::TimedOut { line: 1, .. }
     ));
@@ -148,7 +160,7 @@ async fn the_platform_prompt_is_the_one_waited_for() {
     send(&manager, id, "echo again");
     assert_eq!(
         waits
-            .after_line(id, 1, Duration::ZERO, Duration::from_secs(10))
+            .after_line(id, 1, "echo again", Duration::ZERO, Duration::from_secs(10))
             .await,
         LineWait::Ready
     );
@@ -166,7 +178,7 @@ async fn ending_the_paste_ends_a_wait_in_progress() {
         let waits = waits.clone();
         tokio::spawn(async move {
             waits
-                .after_line(id, 1, Duration::ZERO, Duration::from_secs(60))
+                .after_line(id, 1, "hang", Duration::ZERO, Duration::from_secs(60))
                 .await
         })
     };
@@ -179,7 +191,7 @@ async fn ending_the_paste_ends_a_wait_in_progress() {
     // With no paste in flight, a wait has nothing to wait for.
     assert_eq!(
         waits
-            .after_line(id, 2, Duration::ZERO, Duration::from_secs(1))
+            .after_line(id, 2, "hang", Duration::ZERO, Duration::from_secs(1))
             .await,
         LineWait::Cancelled
     );
@@ -195,7 +207,7 @@ async fn the_session_closing_ends_the_wait() {
         let waits = waits.clone();
         tokio::spawn(async move {
             waits
-                .after_line(id, 1, Duration::ZERO, Duration::from_secs(60))
+                .after_line(id, 1, "hang", Duration::ZERO, Duration::from_secs(60))
                 .await
         })
     };
@@ -211,4 +223,27 @@ async fn a_session_that_is_not_open_cannot_be_waited_on() {
     assert!(PasteWaits::new()
         .begin(&manager, SessionId(999), None)
         .is_err());
+}
+
+#[tokio::test]
+async fn a_line_whose_echo_ends_like_a_prompt_is_not_the_prompt() {
+    let (_server, manager, id, _shown) = device().await;
+    let waits = PasteWaits::new();
+    waits.begin(&manager, id, None).unwrap();
+    // `hang` never gives the prompt back; its echo `r1# hang #` ends in `#`.
+    send(&manager, id, "hang #");
+    let waited = waits
+        .after_line(
+            id,
+            1,
+            "hang #
+",
+            Duration::ZERO,
+            Duration::from_secs(1),
+        )
+        .await;
+    assert!(
+        matches!(waited, LineWait::TimedOut { line: 1, .. }),
+        "the echo was taken for the prompt: {waited:?}"
+    );
 }

@@ -2256,6 +2256,7 @@ describe("a paste in flight", () => {
     expect(shell.called("paste_wait_line")[0].args).toEqual({
       id: ID,
       line: 1,
+      text: "conf t\n",
     });
     expect(bar()!.dataset.pasteSent).toBe("1");
     expect(bar()!.dataset.pasteTotal).toBe("3");
@@ -2347,6 +2348,27 @@ describe("a paste in flight", () => {
     ended()!.querySelector<HTMLButtonElement>("[data-paste-dismiss]")!.click();
     await settle();
     expect(ended()).toBeNull();
+  });
+
+  const members_sent = () =>
+    sent().filter((each) => each.origin === "group-paste");
+
+  test("Stop in a group paste stops every member's part, also one not begun", async () => {
+    const tab = await openTab({ groupSize: 2 });
+    await tab.connect();
+    const members = tab.terminal as unknown as {
+      pasteLines(l: string[], d: number, t: string): Promise<void>;
+    };
+    // Two parts of one group paste (the second waits behind the first).
+    const first = members.pasteLines(THREE, 5000, "group-1");
+    const second = members.pasteLines(THREE, 5000, "group-1");
+    await settle();
+    expect(members_sent()).toHaveLength(1);
+    bar()!.querySelector<HTMLButtonElement>("[data-paste-stop]")!.click();
+    await Promise.all([first, second]);
+    await settle();
+    expect(members_sent()).toHaveLength(1);
+    expect(bar()).toBeNull();
   });
 
   test("a host that does not wait for the prompt sends the lines at once", async () => {

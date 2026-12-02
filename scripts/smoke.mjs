@@ -13490,8 +13490,8 @@ async function pasteSafety({
       })()`),
     );
     if (
-      progress.total !== "5" ||
-      !/of 5 lines sent/.test(progress.text) ||
+      progress.total !== "10" ||
+      !/of 10 lines sent/.test(progress.text) ||
       !progress.text.includes("later 0 stop-1") ||
       !progress.text.includes("Typing stops it")
     ) {
@@ -13504,7 +13504,7 @@ async function pasteSafety({
       async () => !(await exists(`${SHOWN_SESSION} [data-paste-run]`)),
     );
     await sleep(1500);
-    if (await ran("stop-5")) fail("a stopped paste went on to its last line");
+    if (await ran("stop-10")) fail("a stopped paste went on to its last line");
     step("a paste in flight showed its bar with the lines sent; Stop ended it");
 
     // A multi-line snippet into production goes through the same question.

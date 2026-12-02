@@ -405,8 +405,12 @@ prompt again (the platform's prompt, else a word ending in `>`, `#`, `$` or
 `%`, quiet for a moment), and the bar says "waiting for the prompt". The
 line delay is the least wait. If the prompt does not come within the number
 of seconds, the paste stops and the bar says after which line. 0 (the
-default) does not wait for the prompt. A paste to the
-[multi-send](multi-send.md) group keeps only the line delay.
+default) does not wait for the prompt. A line that leaves the device
+without a prompt (banner `motd` text, a `[confirm]` or `[yes/no]` question,
+`load merge terminal`, a heredoc) times out and stops the paste: a known
+limit, so leave the setting at 0 for such text. A paste to the
+[multi-send](multi-send.md) group keeps only the line delay; its Stop, or a
+key typed in a member's terminal, stops every member's paste.
 
 Text of more than one line that the system enters for you (an input method,
 dictation, clipboard history, a tool that types) is a paste too, with the

@@ -464,7 +464,8 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   never past `timeout` (at least `least`); `end(session)` drops the watch and
   ends a wait (`Cancelled`). `OutputWatch::take_now` drains what is already
   there. Shell: `paste_wait_begin {id}` (false when the host's setting is 0;
-  prompt from `host_platform(..).prompt`), `paste_wait_line {id, line}`
+  prompt from `host_platform(..).prompt`), `paste_wait_line {id, line, text}` (`text`: the line sent, whose echo is not
+  taken for the prompt: `Screen::echoes`/`at_prompt`)
   (least and timeout from the session's own record, not the window),
   `paste_wait_end {id}`; `PasteWaits` is managed. Interface: a paste of
   more than one line sets `pasteRun` and shows the bar
@@ -477,8 +478,13 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   `[data-paste-ended=timedOut]` with the core's message and
   `[data-paste-dismiss]`. Still every paste through `pasteText` with the
   token and gates; the wait only paces `pasteEach`. A single line shows no
-  bar. Known limits: a group paste (`pasteLines`) keeps only the delay (each
-  member's prompt is its own); lines already sent to the core when Stop is
+  bar. A group paste (`pasteLines`) keeps only the delay (each member's
+  prompt is its own) and its members share one stop per plan token in this
+  window (`groupStops` in `TerminalSession`'s module script): Stop or a typed
+  key stops every member's part, also one queued and not begun. Known limits:
+  members in another window are not stopped (separate JS contexts); a line
+  that leaves no prompt (motd banner, `[confirm]`, `load merge terminal`,
+  heredoc) times out and stops a prompt-waiting paste; lines already sent to the core when Stop is
   pressed are not recalled; `mouse` input does not stop a paste. Tests:
   `tests/paste_wait.rs` (waits for the prompt against the device-mode SSH
   server, least wait, timeout naming the line, platform prompt, end and
