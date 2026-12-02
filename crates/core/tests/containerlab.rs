@@ -21,6 +21,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use enodix_core::credentials::ProfileAuth;
+use lab::logins::LoginKind;
 use lab::Platform;
 use lab::{Check, Lab, LabRun, Outcome, ALL_CHECKS};
 use support::scp::ScpQuirk;
@@ -230,6 +231,51 @@ async fn lab_tunnel_ports() {
     }
 }
 
+/// The logins that ask a question (#85, `lab/logins/`): a terminal login
+/// shows each question, a wrong code fails once without a second attempt,
+/// a job names the question, an expired password is shown and not answered.
+/// Skips cleanly when the lab file lists no `login_nodes`.
+#[tokio::test]
+#[ignore = "containerlab suite: needs a lab (npm run test:lab, docs/dev/containerlab.md)"]
+async fn lab_login_questions() {
+    let Some(run) = configured_lab() else {
+        return;
+    };
+    let failures = check_login_nodes(&run).await;
+    assert!(
+        failures.is_empty(),
+        "login questions failed:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// Checks every login node of the lab, printing each result; the failures.
+async fn check_login_nodes(run: &LabRun) -> Vec<String> {
+    if run.lab.logins.is_empty() {
+        eprintln!(
+            "[lab] login questions: NOT CHECKED: the lab file lists no `login_nodes` \
+             (lab/lab.example.yaml, docs/dev/containerlab.md)"
+        );
+        return Vec::new();
+    }
+    let mut failures = Vec::new();
+    for node in &run.lab.logins {
+        match lab::logins::check(run, node).await {
+            Outcome::Passed(note) => {
+                eprintln!("[lab] {} / login questions: ok ({note})", node.name)
+            }
+            Outcome::NotApplicable(why) => {
+                eprintln!("[lab] {} / login questions: not checked ({why})", node.name)
+            }
+            Outcome::Failed(why) => {
+                eprintln!("[lab] {} / login questions: FAILED: {why}", node.name);
+                failures.push(format!("{}: {why}", node.name));
+            }
+        }
+    }
+    failures
+}
+
 // The suite's own tests (no lab needed).
 
 fn env_with(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
@@ -278,6 +324,28 @@ fn the_example_lab_file_parses_with_the_passwords_in_the_environment() {
         ]),
     )
     .unwrap();
+    // The login nodes of lab/enodix-test.clab.yml (#85): their addresses,
+    // one of each kind, the lab's own password.
+    let topology = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lab/enodix-test.clab.yml"),
+    )
+    .unwrap();
+    let kinds: Vec<_> = lab.logins.iter().map(|node| node.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            LoginKind::PamOtp,
+            LoginKind::PamExpired,
+            LoginKind::TacacsOtp,
+            LoginKind::JumpOtp
+        ]
+    );
+    for node in &lab.logins {
+        if node.kind != LoginKind::JumpOtp {
+            assert!(topology.contains(&node.address), "{node:?}");
+        }
+        assert_eq!(node.password, "frr secret");
+    }
     let devices: Vec<(&str, Option<&str>)> = lab
         .devices
         .iter()
@@ -1050,4 +1118,254 @@ async fn the_config_backup_check_passes_with_a_login_banner_and_keeps_none() {
     let run = LabRun::new(lab).unwrap();
     let outcome = Check::ConfigBackup.run(&run, &run.lab.devices[0]).await;
     assert!(matches!(outcome, Outcome::Passed(_)), "{outcome:?}");
+}
+
+// The check of logins that ask a question (#85) against in-process servers
+// that ask the same, so its logic is tested without a lab. The core's own
+// behaviour (two questions, an expired password, a jump host that asks, a
+// job naming the question) is in `ssh_login.rs`, `jump_hosts.rs` and
+// `jobs.rs`; these test the lab check's own logic.
+
+const FIXED_CODE: &str = support::ONE_TIME_CODE;
+
+fn login_lab(nodes: &str) -> Lab {
+    let text = format!("timeout: 10\nlogin_nodes:\n{nodes}");
+    Lab::parse(&text, &env_with(&[("LAB_DEVICE", support::PASSWORD)])).unwrap()
+}
+
+fn login_node(name: &str, kind: &str, port: u16, user: &str, extra: &str) -> String {
+    format!(
+        "  - name: {name}
+    kind: {kind}
+    address: 127.0.0.1
+    port: {port}
+    username: {user}
+    password_env: LAB_DEVICE
+{extra}"
+    )
+}
+
+fn fixed_code() -> String {
+    format!("    code: \"{FIXED_CODE}\"\n")
+}
+
+async fn login_outcomes(nodes: &str) -> Vec<Outcome> {
+    let run = LabRun::new(login_lab(nodes)).unwrap();
+    let mut outcomes = Vec::new();
+    for node in &run.lab.logins {
+        outcomes.push(lab::logins::check(&run, node).await);
+    }
+    outcomes
+}
+
+fn passed_note(outcome: &Outcome) -> &str {
+    match outcome {
+        Outcome::Passed(note) => note,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_login_check_passes_a_node_asking_a_code_and_makes_one_attempt_per_login() {
+    let server = TestSshServer::start().await;
+    let nodes = login_node(
+        "otp",
+        "pam-otp",
+        server.port(),
+        support::OTP_USERNAME,
+        &fixed_code(),
+    );
+
+    let outcomes = login_outcomes(&nodes).await;
+
+    let note = passed_note(&outcomes[0]);
+    assert!(note.contains("Verification code"), "{note}");
+    assert!(note.contains("never answers"), "{note}");
+    // The right code, the wrong one, the right one again, the job: one
+    // question each, and no retry after the wrong code.
+    assert_eq!(server.quirks().interactive_attempts(), 4, "{note}");
+}
+
+#[tokio::test]
+async fn the_login_check_fails_a_node_that_asks_no_code() {
+    let server = TestSshServer::start().await;
+    let nodes = login_node(
+        "plain",
+        "pam-otp",
+        server.port(),
+        support::USERNAME,
+        &fixed_code(),
+    );
+
+    let outcomes = login_outcomes(&nodes).await;
+
+    let Outcome::Failed(why) = &outcomes[0] else {
+        panic!("{:?}", outcomes[0]);
+    };
+    assert!(why.contains("without showing"), "{why}");
+}
+
+#[tokio::test]
+async fn the_login_check_fails_when_the_code_is_wrong() {
+    let server = TestSshServer::start().await;
+    let nodes = login_node(
+        "otp",
+        "pam-otp",
+        server.port(),
+        support::OTP_USERNAME,
+        "    code: \"111111\"\n",
+    );
+
+    let outcomes = login_outcomes(&nodes).await;
+
+    let Outcome::Failed(why) = &outcomes[0] else {
+        panic!("{:?}", outcomes[0]);
+    };
+    assert!(why.contains("did not log in"), "{why}");
+}
+
+#[tokio::test]
+async fn the_login_check_shows_an_expired_password_and_answers_nothing() {
+    let server = TestSshServer::start().await;
+    let nodes = login_node(
+        "old",
+        "pam-expired",
+        server.port(),
+        support::EXPIRED_USERNAME,
+        "",
+    );
+
+    let outcomes = login_outcomes(&nodes).await;
+
+    let note = passed_note(&outcomes[0]);
+    assert!(note.contains("New password"), "{note}");
+    assert!(note.contains("never answers"), "{note}");
+    // The request for a new password was left to the user: the check
+    // answered nothing, so the server never saw a new password.
+    assert!(server.quirks().interactive_attempts() >= 1);
+}
+
+#[tokio::test]
+async fn the_login_check_fails_an_account_whose_password_has_not_expired() {
+    let server = TestSshServer::start().await;
+    let nodes = login_node("fine", "pam-expired", server.port(), support::USERNAME, "");
+
+    let outcomes = login_outcomes(&nodes).await;
+
+    assert!(matches!(&outcomes[0], Outcome::Failed(why) if why.contains("no word")));
+}
+
+#[tokio::test]
+async fn the_login_check_passes_a_device_behind_a_jump_host_that_asks_a_code() {
+    let gate = TestSshServer::start().await;
+    let router = TestSshServer::start_device("edge1").await;
+    let nodes = format!(
+        "{}{}",
+        login_node(
+            "gate",
+            "pam-otp",
+            gate.port(),
+            support::OTP_USERNAME,
+            &fixed_code(),
+        ),
+        login_node(
+            "inner",
+            "jump-otp",
+            router.port(),
+            support::USERNAME,
+            "    via: gate\n",
+        )
+    );
+
+    let outcomes = login_outcomes(&nodes).await;
+
+    passed_note(&outcomes[0]);
+    let note = passed_note(&outcomes[1]);
+    assert!(note.contains("Jump host gate.yaml"), "{note}");
+    assert!(note.contains("never answers"), "{note}");
+    assert!(gate.forwarded() >= 1, "{note}");
+}
+
+#[test]
+fn the_login_nodes_of_the_lab_file_are_read_and_checked_for_mistakes() {
+    let env = env_with(&[("ENODIX_LAB_PASSWORD", "pw")]);
+    let text = "login_nodes:
+  - name: a
+    kind: pam-otp
+    address: 172.20.30.31
+  - name: b
+    kind: tacacs-otp
+    address: 172.20.30.41
+    otp_secret: JBSWY3DPEHPK3PXP
+  - name: c
+    kind: jump-otp
+    address: 172.20.30.13
+    via: a
+";
+    let lab = Lab::parse(text, &env).unwrap();
+    assert!(lab.devices.is_empty());
+    assert_eq!(lab.logins.len(), 3);
+    assert_eq!(lab.logins[0].username, "otp");
+    assert_eq!(lab.logins[0].password, "pw");
+    assert_eq!(lab.logins[0].port, 22);
+    assert_eq!(lab.logins[1].username, "enodixtac");
+    assert_eq!(lab.logins[1].platform, "eos");
+    assert_eq!(
+        lab.logins[0].code,
+        lab::logins::Code::Totp(lab::logins::LAB_SECRET.into())
+    );
+    assert_eq!(
+        lab.logins[1].code,
+        lab::logins::Code::Totp("JBSWY3DPEHPK3PXP".into())
+    );
+    // Behind a login node, the same code, asked of the jump host.
+    assert_eq!(lab.logins[2].code, lab.logins[0].code);
+    assert_eq!(lab.logins[2].via.as_deref(), Some("a"));
+
+    let node = |kind: &str, extra: &str| {
+        format!("login_nodes:\n  - name: a\n    kind: {kind}\n    address: x\n{extra}")
+    };
+    for (text, said) in [
+        (node("nope", ""), "nope"),
+        (node("pam-otp", "    colour: red\n"), "colour"),
+        (
+            node(
+                "pam-otp",
+                "    code: \"1\"\n    otp_secret: AAAAAAAAAAAAAAAA\n",
+            ),
+            "`code` or `otp_secret`",
+        ),
+        (node("pam-otp", "    otp_secret: not-base32!\n"), "base32"),
+        (node("pam-otp", "    via: b\n"), "only jump-otp"),
+        (node("jump-otp", ""), "needs `via`"),
+        (node("jump-otp", "    via: zz\n"), "no login node"),
+        (
+            format!(
+                "{}{}",
+                node("pam-otp", ""),
+                "  - name: A\n    kind: pam-expired\n    address: y\n"
+            ),
+            "twice",
+        ),
+        (
+            "login_nodes:\n  - name: _a\n    kind: pam-otp\n    address: x\n".into(),
+            "reserved",
+        ),
+    ] {
+        let error = Lab::parse(&text, &env).unwrap_err();
+        assert!(error.contains(said), "{said}: {error}");
+    }
+    let error = Lab::parse(&node("pam-otp", ""), &env_with(&[])).unwrap_err();
+    assert!(error.contains("ENODIX_LAB_PASSWORD"), "{error}");
+}
+
+#[test]
+fn a_lab_file_with_login_nodes_only_is_accepted() {
+    let lab = Lab::parse(
+        "login_nodes:\n  - name: a\n    kind: pam-expired\n    address: x\n    password: pw\n",
+        &env_with(&[]),
+    )
+    .unwrap();
+    assert!(lab.devices.is_empty());
+    assert_eq!(lab.logins[0].username, "expired");
 }

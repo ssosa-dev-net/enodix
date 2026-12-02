@@ -2,6 +2,8 @@
 # Deploy it on the containerlab server yourself:
 #
 #   docker build -t enodix-frr:latest lab/frr
+#   docker build -t enodix-pam:latest lab/logins/pam
+#   docker build -t enodix-tacacs:latest lab/logins/tacacs
 #   ENODIX_LAB_PASSWORD=... sudo -E containerlab deploy -t lab/enodix-test.clab.yml
 #
 # Deployed and passing with these images (docs/dev/containerlab.md).
@@ -63,6 +65,32 @@ topology:
       mgmt-ipv4: 172.20.30.15
       env:
         CPTX_COSIM: "BX"
+
+    # Logins that ask a question (#85, lab/logins/, docs/dev/containerlab.md).
+    # pam1: SSH where PAM asks a password and then a one-time code (account
+    # otp), and an account whose password has expired (account expired).
+    pam1:
+      kind: linux
+      image: enodix-pam:latest
+      mgmt-ipv4: 172.20.30.31
+      env:
+        ENODIX_LAB_PASSWORD: ${ENODIX_LAB_PASSWORD}
+
+    # tacacs1: tac_plus-ng deciding the logins of ceos-tacacs, with a
+    # one-time code behind the password (account enodixtac).
+    tacacs1:
+      kind: linux
+      image: enodix-tacacs:latest
+      mgmt-ipv4: 172.20.30.40
+      env:
+        ENODIX_LAB_PASSWORD: ${ENODIX_LAB_PASSWORD}
+
+    # A second cEOS (the same image as ceos1) logging in against tacacs1.
+    ceos-tacacs:
+      kind: arista_ceos
+      image: ceos:4.36.0.1F
+      mgmt-ipv4: 172.20.30.41
+      startup-config: configs/ceos-tacacs.cfg
 
   links:
     - endpoints: ["srl1:e1-1", "ceos1:eth1"]

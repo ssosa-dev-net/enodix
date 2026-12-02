@@ -1,0 +1,14 @@
+# Only keyboard-interactive, handed to PAM (lab/logins/pam/pam-sshd), so
+# every question is PAM's: the password, the one-time code, and an expired
+# password's change request.
+UsePAM yes
+KbdInteractiveAuthentication yes
+PasswordAuthentication no
+PubkeyAuthentication no
+AuthenticationMethods keyboard-interactive
+PermitRootLogin no
+# The jump-otp check reaches another lab node through this one.
+AllowTcpForwarding yes
+# More tries than the lockout (deny=2 in pam-sshd), so the account's lock,
+# not sshd's own limit, is what a second attempt would hit.
+MaxAuthTries 6

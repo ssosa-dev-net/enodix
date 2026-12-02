@@ -402,6 +402,10 @@ async fn a_wrong_answer_fails_authentication() {
         next_state(&mut events).await,
         SessionState::Closed(CloseReason::Failed(OpenError::AuthenticationFailed))
     );
+    // One wrong code is one failed login: the app asked nothing more and
+    // tried nothing again, which a lockout policy counts (#85).
+    assert_eq!(server.quirks().password_attempts(), 1);
+    assert_eq!(server.quirks().interactive_attempts(), 1);
 }
 
 #[tokio::test]

@@ -1260,3 +1260,32 @@ isolate` taken out, the run fails on the host-key question's Trust once
   `TELNET_PORT`, a `Lab/quick-bastion.yaml` it writes and removes). It was
   written but not run when the ticket landed; the first run may need the
   selectors adjusted.
+
+- Lab: logins that ask a question (#85, draft, owner verifies; not built,
+  not deployed, not run). `login_nodes:` in the lab file (`Lab.logins`,
+  `tests/lab/logins.rs`: `LoginKind` pam-otp | pam-expired | tacacs-otp |
+  jump-otp, `Code` fixed or TOTP, `totp` checked against the RFC 6238
+  vectors); test `lab_login_questions` (ignored, skips cleanly without
+  `login_nodes`). It opens sessions itself (`manager.open_with`) and
+  answers questions as a user would, so the core's rule (the stored
+  password answers a question for the login's own password only) is the
+  thing under test. The lockout check relies on `pam_faillock deny=2` on
+  the nodes: one wrong code, then a right login that works only after
+  exactly one attempt. Hosts get a `platform` (jobs plan with one) and a
+  `lab-login-probe` snippet that is never reached. Nodes and images in
+  `lab/logins/` (`pam/`: Debian packages; `tacacs/`: tac_plus-ng at a
+  pinned commit, its archive SHA-256 checked) and
+  `lab/configs/ceos-tacacs.cfg`. TACACS+ asks one question
+  (`Password+OTP: `): tac_plus-ng cannot ask a second. In-process tests
+  (`tests/containerlab.rs`, `the_login_check_*`) run the check against the
+  test server's OTP, expired and jump-host users; `ssh_login.rs`
+  `a_wrong_answer_fails_authentication` also asserts one attempt. Covered
+  before #85: two prompts (`every_round_of_keyboard_interactive_...`,
+  `a_one_time_code_asked_...`), an expired password
+  (`an_expired_password_is_shown_...`), a jump host asking a code
+  (`jump_hosts.rs`), a job naming the question (`jobs.rs`
+  `a_login_question_fails_only_its_host`). Doubtful until run on the lab:
+  the `pam_faillock` jump arithmetic, whether cEOS relays TACACS+'s
+  `Password+OTP: ` as a keyboard-interactive question, tac_plus-ng's build
+  flags (`./configure --with-pam tac_plus-ng`), and where sshd shows an
+  expired password's change request.
