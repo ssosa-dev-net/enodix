@@ -627,3 +627,34 @@ pty` could not be opened; `tests/serial_pty.rs`, Unix: bytes both ways,
   environment reviewer, the `v*` tag ruleset) is process and settings, in
   `docs/dev/releasing.md`. Not verified: the gate job on a real runner (it
   was run locally against the repository's history).
+
+- Update path check (#88, `scripts/update-path-build.mjs`,
+  `update-path-server.mjs`, `update-path-drive.mjs`, section 3 of
+  `scripts/sandbox-installer.ps1`). `npm run test:update:build` makes a
+  THROWAWAY test key pair (in the temp folder, deleted after the build; the
+  real key's variables are replaced for the build, never read) and builds,
+  with `release.mjs`, an old installer (version 0.0.1, by rewriting the
+  version in `Cargo.toml` and `package.json` and putting them back with
+  `git checkout`) and a new one (the current version) into
+  `target/update-path/`, both with the test public key
+  (`ENODIX_UPDATER_PUBKEY`) and `https://localhost:8443/latest.json`
+  (`ENODIX_UPDATE_ENDPOINT`) built in: the build-time settings a real
+  release uses; the test needs no run-time setting, and the one that exists
+  (`ENODIX_UPDATE_ENDPOINT`) moves only the manifest, never the key.
+  `ENODIX_RELEASE_OUT` (build time, release script only) keeps the output out
+  of `target/dist`. It also writes `latest-good.json` and `latest-forged.json`
+  (the old installer and its genuine signature under 99.0.0). Passing
+  `--update target/update-path` to `test:installer:sandbox` runs, after the
+  rest of the check: a self-signed certificate for localhost made and trusted
+  in the sandbox's machine store (the updater trusts the Windows store), the
+  mapped Node serving the files over https, the old copy installed, (a) the
+  forged manifest offered: the notice shows 99.0.0, Install and restart
+  fails (signature names 0.0.1, `requireSignedVersion`) and the installed
+  version stays; (b) the good manifest offered: the click installs the new
+  version passively and it starts again (checked by the uninstall entry's
+  DisplayVersion and the exe's version). The window is driven over
+  WebView2's DevTools port opened by the machine policy, as the smoke test
+  does. Not verified: the sandbox run itself had not been run when the
+  ticket landed (the owner runs it). Not covered: the real release key; its
+  steps are the owner's, "Checking the real key and server" in
+  `docs/dev/releasing.md`.

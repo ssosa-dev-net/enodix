@@ -26,6 +26,7 @@
     "test:linux-fedora": "node scripts/linux-fedora-check.mjs",
     "test:installer": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-installer.ps1",
     "test:installer:sandbox": "node scripts/sandbox.mjs installer",
+    "test:update:build": "node scripts/update-path-build.mjs",
     "release": "node scripts/release.mjs",
     "release:linux": "node scripts/release-linux.mjs",
     "typecheck": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
