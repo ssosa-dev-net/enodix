@@ -255,6 +255,59 @@ test("pre-flight shows each host's times and where they come from, and sets the 
   expect(start().disabled).toBe(true);
 });
 
+test("hosts at once set on a new job survive a replan and are saved (#157)", async () => {
+  // The core reports a job's own hosts at once as the plan's default.
+  shell.answer("job_plan", (args) => {
+    const plan = planned(2, SNIPPET, true);
+    const own = (args as { settings?: { parallel?: number } }).settings
+      ?.parallel;
+    return own === undefined ? plan : { ...plan, defaultParallel: own };
+  });
+  shell.answer("saved_job_secret_answers", () => []);
+  shell.answer("saved_job_save", () => ({ value: null, workspace: null }));
+  const subject = addDraft({
+    kind: "snippet",
+    target: { kind: "folder", path: "" },
+    label: "lab",
+    planned: planned(1, SNIPPET, true),
+  });
+  component = mount(JobTab, {
+    target: document.body.appendChild(document.createElement("div")),
+    props: { subject, onclose: () => {} },
+  });
+  await settle();
+
+  const parallel = document.querySelector<HTMLInputElement>(
+    '[name="job-parallel"]',
+  )!;
+  parallel.value = "5";
+  parallel.dispatchEvent(new Event("input", { bubbles: true }));
+  parallel.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  const quiet = document.querySelector<HTMLInputElement>(
+    '[name="job-quiet-timeout"]',
+  )!;
+  quiet.value = "300";
+  quiet.dispatchEvent(new Event("input", { bubbles: true }));
+  quiet.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  expect(parallel.value).toBe("5");
+
+  document.querySelector<HTMLButtonElement>('[data-save-job="open"]')!.click();
+  await settle();
+  const name = document.querySelector<HTMLInputElement>(
+    '[name="save-job-name"]',
+  )!;
+  name.value = "Five";
+  name.dispatchEvent(new Event("input", { bubbles: true }));
+  document.querySelector<HTMLButtonElement>('[data-save-job="save"]')!.click();
+  await settle();
+  const saved = shell.called("saved_job_save");
+  expect(saved[saved.length - 1].args).toMatchObject({
+    job: { settings: { parallel: 5, quietTimeout: 300 } },
+  });
+});
+
 test("a saved job whose hosts at once equal the default keeps them when saved again (#157)", async () => {
   const plan = planned(1, SNIPPET, true);
   plan.settings = { parallel: 10 };

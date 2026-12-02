@@ -176,10 +176,10 @@
     ...(timed && quiet !== null ? { quietTimeout: quiet } : {}),
     ...(timed && longest !== null ? { commandTimeout: longest } : {}),
     ...(parallel !== null &&
+    // Against the app's own default, not the plan's: a replan with this
+    // job's settings reports its own hosts at once as the default.
     (parallel === savedParallel ||
-      parallel !==
-        (plan?.defaultParallel ??
-          (sending ? DEFAULT_FILE_PARALLEL : DEFAULT_PARALLEL)))
+      parallel !== (sending ? DEFAULT_FILE_PARALLEL : DEFAULT_PARALLEL))
       ? { parallel }
       : {}),
   });
