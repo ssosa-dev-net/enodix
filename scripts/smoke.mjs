@@ -17853,6 +17853,19 @@ async function tabsAndPanes({
   await until("the flood's end on tab A's screen", async () =>
     (await screenOfTab(a)).includes(`line ${FLOOD_LINES}`),
   );
+  // A hidden terminal parses its output too, so the end above can be there
+  // before tab A is shown: wait until it is shown and its terminal holds
+  // the keys, or the next keys reach tab B (still focused) or nothing.
+  await until(
+    "tab A shown after the flood",
+    async () => (await activeTab()) === a,
+  );
+  const terminalOfA = JSON.stringify(`${slot(a)} .terminal textarea`);
+  await until("tab A's terminal holding the keys", () =>
+    evaluate(
+      `document.activeElement === document.querySelector(${terminalOfA})`,
+    ),
+  );
   step(
     "over 3 MiB sent to a hidden tab was read and logged while it stayed hidden",
   );

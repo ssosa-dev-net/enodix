@@ -362,6 +362,53 @@ async fn a_session_whose_output_is_only_parked_is_read_and_logged_to_the_end() {
     assert!(kept.ends_with(&end));
 }
 
+/// Waits until a log file in `folder` holds `wanted`; returns its text.
+async fn logged_containing(folder: &Path, wanted: &str, what: &str) -> String {
+    tokio::time::timeout(4 * WAIT, async {
+        loop {
+            if let Some(file) = logs_in(folder).first() {
+                let text = fs::read_to_string(file).unwrap();
+                if text.contains(wanted) {
+                    return text;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what} never reached the log"))
+}
+
+#[tokio::test]
+async fn a_session_takes_input_after_a_flood_it_only_parked() {
+    let server = TestSshServer::start().await;
+    let (_temp, workspace) = workspace(&[("r1.yaml", host(&server, ""))]);
+    let log_root = TempDir::new().unwrap();
+    let logs = LogFolder::new(log_root.path());
+    let manager = support::manager();
+    let (id, mut events) = open(&manager, &logs, &workspace, "r1.yaml");
+    connected(&mut events).await;
+    let parked = park(events);
+    let folder = log_root.path().join("workspaces").join("lab").join("r1");
+
+    // The smoke test's flood into a tab not shown: the shell prompts at
+    // once and sends the lines a second later.
+    const COUNT: u32 = 280_000;
+    for key in format!("later-lines 1 {COUNT}\r").bytes() {
+        manager.write(id, vec![key]).unwrap();
+    }
+    logged_containing(&folder, &format!("\nline {COUNT}\n"), "the flood").await;
+
+    // Typed one key at a time, as in the terminal: echoed, then run.
+    for key in "bell 0\r".bytes() {
+        manager.write(id, vec![key]).unwrap();
+    }
+    logged_containing(&folder, "ding", "the command typed after the flood").await;
+
+    manager.close(id).unwrap();
+    parked.await.unwrap();
+}
+
 #[tokio::test]
 async fn a_log_that_cannot_be_written_is_reported_and_the_session_goes_on() {
     let server = TestSshServer::start().await;
