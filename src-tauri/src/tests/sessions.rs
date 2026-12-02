@@ -124,6 +124,7 @@ fn a_key_passphrase_the_user_saves_goes_into_the_sessions_profile() {
         }),
     );
     assert_eq!(has_passphrase(), json!(false));
+    let profiles_changed = app.hears("profiles-changed");
 
     let session = app.open_session(json!({ "kind": "host", "id": host("r1.yaml") }));
     let question = session.host_key_question();
@@ -140,6 +141,11 @@ fn a_key_passphrase_the_user_saves_goes_into_the_sessions_profile() {
     session.connected();
 
     assert_eq!(has_passphrase(), json!(true));
+    // The Credentials view is told, so it does not show the profile as it
+    // was before.
+    profiles_changed
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the windows were not told the profile changed");
     app.workspace_answers();
     session.close();
 }

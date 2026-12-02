@@ -194,6 +194,16 @@ impl TestApp {
         (json!(format!("{CHANNEL_PREFIX}{id}")), receiver)
     }
 
+    /// Where each time the app tells its windows `event` arrives.
+    pub fn hears(&self, event: &str) -> Receiver<()> {
+        use tauri::Listener;
+        let (heard, hearing) = mpsc::channel();
+        self.main.listen_any(event.to_string(), move |_| {
+            let _ = heard.send(());
+        });
+        hearing
+    }
+
     /// The app's data folder (where its credential agent listens).
     pub fn data_folder(&self) -> &Path {
         self._data.path()

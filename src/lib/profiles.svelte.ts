@@ -3,6 +3,7 @@
 // side view. Fetched again whenever the workspace changes, since the
 // profiles it names may change with it, and after every vault change.
 
+import { listen } from "@tauri-apps/api/event";
 import * as api from "./credentials";
 import type { ProfileDraft, ProfilesView } from "./credentials";
 import { vaultStatus, type VaultStatus } from "./vault";
@@ -44,6 +45,15 @@ export async function refreshProfiles() {
     refreshVault(),
   ]);
   profiles.error = error;
+}
+
+let following: Promise<unknown> | null = null;
+
+/** Asks for the profiles again whenever the core changed one on its own,
+ * as a session saving a key's passphrase in it (#121); once per window. */
+export function followProfiles(): Promise<unknown> {
+  following ??= listen("profiles-changed", () => void refreshProfiles());
+  return following;
 }
 
 /** Asks the core whether the vault is off, locked or unlocked. */

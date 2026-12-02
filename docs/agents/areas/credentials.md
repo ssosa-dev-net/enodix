@@ -12,8 +12,12 @@ Credential profiles, named secrets, the vault, the credential agent and the Cred
   longer uses that key file; a profile with a passphrase is left as it is.
   Remembered-until-close passphrases live in memory in
   `session/passphrase.rs`, not in the store; the vault has no re-lock, so
-  nothing clears them but closing the app. The Credentials view is not
-  refreshed by a save made from a terminal until it is reopened.
+  nothing clears them but closing the app. After a save the shell's saver
+  emits `profiles-changed` to every window; `followProfiles()`
+  (`profiles.svelte.ts`) refetches on it, and the Credentials view also
+  refetches each time it opens (it used to show the list fetched when
+  the workspace opened: the smoke step that checks the "Unchanged"
+  placeholder failed on it). `CredentialsView.test.ts` covers both.
 - `src/credentials.rs` — credential profiles (`CredentialProfile`:
   username, `ProfileAuth::Password | PrivateKey { key_file, passphrase }`,
   optional `enable_secret`, which jobs (#43) and enrichment (#55) send). Stored in a

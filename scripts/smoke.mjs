@@ -15022,6 +15022,12 @@ async function agentAndKeyboardInteractive({
   );
   await fillForm({ "answer-0": KEY_PASSPHRASE }, passphraseCard);
   await connected();
+  // A save that failed is told in the terminal: say why, not only that
+  // the profile lacks it.
+  const afterSave = await screen();
+  if (afterSave.includes("could not be saved in the profile")) {
+    fail(`the passphrase could not be saved in the profile: ${afterSave}`);
+  }
   step(
     "an encrypted key with no stored passphrase asked for it, twice, and logged in",
   );
@@ -15048,7 +15054,9 @@ async function agentAndKeyboardInteractive({
       `document.querySelector(${JSON.stringify(storedPassphrase)}).placeholder`,
     )) !== "Unchanged"
   ) {
-    fail("the passphrase was not saved in the key-asks profile");
+    fail(
+      "the passphrase was not saved in the key-asks profile, or the Credentials view did not show it",
+    );
   }
   await evaluate(`[...document.querySelectorAll("${profilesDialog} form.profile button")]
     .find((button) => button.textContent.trim() === "Cancel").click()`);
