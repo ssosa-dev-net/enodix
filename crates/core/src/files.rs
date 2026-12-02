@@ -32,13 +32,13 @@ mod verify;
 pub use crate::session::connection::{ConnectError, FileConnection, Lost, Opening, OpeningEvent};
 pub use browser::{
     existing_locally, follow, join_path, parent_folder, resolve_path, Added, BrowseError,
-    BrowserEvent, BrowserId, FileBrowsers, Listing, TransferState,
+    BrowserEvent, BrowserId, FileBrowsers, Listing, NotEnoughSpace, TransferState,
 };
 pub use scp::{
     scp_path, Files, Protocol, RefusedPath, Scp, ScpError, UnsafePath, SCP_PATH_MAX, SCP_QUOTED,
 };
 pub use sftp::{
-    EntryKind, FileError, NoSftp, RemoteEntry, RemoteReader, RemoteWriter, Sftp, StartError,
+    EntryKind, FileError, NoSftp, RemoteEntry, RemoteReader, RemoteWriter, Sftp, Space, StartError,
 };
 pub(crate) use transfer::hash_file;
 pub use transfer::{

@@ -75,6 +75,10 @@ pub struct SftpQuirks {
     /// Each read and write takes as long as its bytes need at this many
     /// bytes a second: a slow link that keeps answering.
     throttle: Mutex<Option<u64>>,
+    /// The free and total bytes the server reports through the
+    /// `statvfs@openssh.com` extension. `None` (the default) offers no
+    /// extension, as a server that has none.
+    space: Mutex<Option<(u64, u64)>>,
 }
 
 impl Default for SftpQuirks {
@@ -89,6 +93,7 @@ impl Default for SftpQuirks {
             rename_replaces: AtomicBool::new(false),
             full_after: Mutex::new(None),
             throttle: Mutex::new(None),
+            space: Mutex::new(None),
         }
     }
 }
@@ -140,6 +145,12 @@ impl SftpQuirks {
     /// device's disk is full.
     pub fn full_after(&self, bytes: u64) {
         *self.full_after.lock().unwrap() = Some(bytes);
+    }
+
+    /// The server offers `statvfs@openssh.com` and reports this much free
+    /// and in all, whatever the folder (read when a session starts).
+    pub fn report_space(&self, free: u64, total: u64) {
+        *self.space.lock().unwrap() = Some((free, total));
     }
 
     /// From now on, each read and write is answered after `len / rate`
@@ -298,7 +309,34 @@ impl russh_sftp::server::Handler for FolderServer {
         _version: u32,
         _extensions: HashMap<String, String>,
     ) -> Result<Version, Self::Error> {
-        Ok(Version::new())
+        let mut version = Version::new();
+        if self.quirks.space.lock().unwrap().is_some() {
+            version
+                .extensions
+                .insert("statvfs@openssh.com".into(), "2".into());
+        }
+        Ok(version)
+    }
+
+    async fn extended(
+        &mut self,
+        id: u32,
+        request: String,
+        _data: Vec<u8>,
+    ) -> Result<russh_sftp::protocol::Packet, Self::Error> {
+        let space = *self.quirks.space.lock().unwrap();
+        match (request.as_str(), space) {
+            ("statvfs@openssh.com", Some((free, total))) => {
+                // block size, fragment size (1: exact bytes), blocks, free,
+                // available, inodes, free, available, fs id, flags, name max.
+                let fields = [1, 1, total, free, free, 0, 0, 0, 0, 0, 255u64];
+                let data = fields.iter().flat_map(|n| n.to_be_bytes()).collect();
+                Ok(russh_sftp::protocol::Packet::ExtendedReply(
+                    russh_sftp::protocol::ExtendedReply { id, data },
+                ))
+            }
+            _ => Err(StatusCode::OpUnsupported.into()),
+        }
     }
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {

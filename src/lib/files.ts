@@ -22,6 +22,19 @@ export interface RemoteEntry {
   permissions: string | null;
 }
 
+/** The free and total space of the file system holding a folder, as the
+ * device says it (#167). Null is unknown, never a guess. */
+export interface Space {
+  free: number;
+  total: number;
+}
+
+/** The numbers of an upload the device has no room for (#167). */
+export interface NotEnoughSpace {
+  free: number;
+  needed: number;
+}
+
 /** One folder: folders first, then files, each by name. */
 export interface Listing {
   folder: string;
@@ -84,6 +97,10 @@ export const closeFiles = (id: number) => invoke<void>("files_close", { id });
 /** `path` as typed while `folder` was shown ("" = `folder` again). */
 export const listFiles = (id: number, folder: string, path: string) =>
   invoke<Listing>("files_list", { id, folder, path });
+
+/** The free and total space of `folder`, where the device says (#167). */
+export const folderSpace = (id: number, folder: string) =>
+  invoke<Space | null>("files_space", { id, folder });
 
 export const renameFile = (
   id: number,
@@ -179,6 +196,9 @@ export type TransferState =
       /** The device cannot rename, so the file could only be overwritten
        * in place, which was not allowed: `sendFileInPlace` allows it (#168). */
       inPlaceOnly: boolean;
+      /** An upload the device said it has no room for, before a byte was
+       * sent: `sendFileAnyway` sends it (#167). */
+      notEnoughSpace: NotEnoughSpace | null;
       /** The partial file was kept: `resumeTransfer` goes on from it
        * (#164). */
       resumable: boolean;
@@ -249,6 +269,21 @@ export const sendFileInPlace = (
   onupdate: (update: TransferUpdate) => void,
 ) =>
   invoke<Added>("files_send_in_place", {
+    id,
+    local,
+    remote,
+    onUpdate: updates(onupdate),
+  });
+
+/** As `sendFile`, whatever the device says about its free space (the
+ * answer to an upload that does not fit, #167). */
+export const sendFileAnyway = (
+  id: number,
+  local: string,
+  remote: string,
+  onupdate: (update: TransferUpdate) => void,
+) =>
+  invoke<Added>("files_send_anyway", {
     id,
     local,
     remote,

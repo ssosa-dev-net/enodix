@@ -2,7 +2,7 @@
 //! tried by hand without a real device:
 //!
 //! ```text
-//! cargo run -p enodix-core --example test_ssh_server -- 2222 [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>] [--encrypted-key <file>]
+//! cargo run -p enodix-core --example test_ssh_server -- 2222 [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--sftp-space <free> <total>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>] [--encrypted-key <file>]
 //! ```
 //!
 //! Port 0 (for any of them) takes a free one; the lines printed name it.
@@ -73,7 +73,7 @@ const DEVICE_HOSTNAME: &str = "lab-r1";
 
 fn usage() -> ! {
     eprintln!(
-        "usage: test_ssh_server [port] [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>] [--encrypted-key <file>]"
+        "usage: test_ssh_server [port] [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--sftp-space <free> <total>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>] [--encrypted-key <file>]"
     );
     std::process::exit(2);
 }
@@ -87,6 +87,7 @@ async fn main() {
     let mut device_port = None;
     let mut credential_agent = None;
     let mut sftp_folder = None;
+    let mut sftp_space = None;
     let mut scp_only = None;
     let mut banner_port = None;
     let mut unsupported_port = None;
@@ -109,6 +110,13 @@ async fn main() {
         } else if arg == "--sftp" {
             let folder = args.next().unwrap_or_else(|| usage());
             sftp_folder = Some(std::path::PathBuf::from(folder));
+        } else if arg == "--sftp-space" {
+            let mut bytes = || -> u64 {
+                args.next()
+                    .and_then(|bytes| bytes.parse().ok())
+                    .unwrap_or_else(|| usage())
+            };
+            sftp_space = Some((bytes(), bytes()));
         } else if arg == "--scp-only" {
             let port: u16 = args
                 .next()
@@ -165,6 +173,13 @@ async fn main() {
         );
         if let Some(device) = &device {
             device.serve_sftp(folder);
+        }
+        // The free and total bytes the SFTP side reports (statvfs, #167).
+        if let Some((free, total)) = sftp_space {
+            server.sftp_quirks().report_space(free, total);
+            if let Some(device) = &device {
+                device.sftp_quirks().report_space(free, total);
+            }
         }
         println!("sftp folder: {}", folder.display());
     }

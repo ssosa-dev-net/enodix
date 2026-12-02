@@ -120,6 +120,16 @@ pub enum EntryKind {
     Other,
 }
 
+/// The free and total space of a file system on the device, as the device
+/// says it (#167).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct Space {
+    /// Bytes free to this login.
+    pub free: u64,
+    /// Bytes in all.
+    pub total: u64,
+}
+
 /// A file or folder on the device, as a listing or [`Sftp::stat`] gives
 /// it. A device may leave any of the details out.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -497,6 +507,13 @@ impl Sftp {
     /// The bytes free to this login in the file system of `path`, where the
     /// device says (the OpenSSH statvfs extension).
     pub(crate) async fn free_bytes(&self, path: &str) -> Result<Option<u64>, FileError> {
+        Ok(self.space(path).await?.map(|space| space.free))
+    }
+
+    /// The free and total space of the file system holding the folder
+    /// `path`, where the device says: `Ok(None)` when it does not offer
+    /// the OpenSSH `statvfs@openssh.com` extension (#167). Never a guess.
+    pub async fn space(&self, path: &str) -> Result<Option<Space>, FileError> {
         let shared = &self.shared;
         let info = shared
             .guard(shared.session.fs_info(path))
@@ -504,7 +521,10 @@ impl Sftp {
             .map_err(|error| {
                 shared.failed(error, path, || format!("ask the free space of {path}"))
             })?;
-        Ok(info.map(|info| info.blocks_avail.saturating_mul(info.fragment_size)))
+        Ok(info.map(|info| Space {
+            free: info.blocks_avail.saturating_mul(info.fragment_size),
+            total: info.blocks.saturating_mul(info.fragment_size),
+        }))
     }
 
     /// Sets the permission bits of `path`.

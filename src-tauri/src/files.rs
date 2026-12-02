@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use enodix_core::files::{
     existing_locally, follow, Added, BrowserEvent, BrowserId, EntryKind, FileBrowsers, Listing,
-    ResumeOffer, TransferId, TransferState, TransferWatch,
+    ResumeOffer, Space, TransferId, TransferState, TransferWatch,
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::{HostKeyDecision, QuestionId};
@@ -228,6 +228,38 @@ pub(super) async fn files_send_in_place(
         .send_in_place(id, local, &remote)
         .map_err(|error| error.to_string())?;
     Ok(forward(vec![added], on_update).remove(0))
+}
+
+/// Sends the local file `local` to the device path `remote` whatever the
+/// device says about its free space (#167).
+#[tauri::command]
+pub(super) async fn files_send_anyway(
+    files: State<'_, FileTabs>,
+    id: BrowserId,
+    local: PathBuf,
+    remote: String,
+    on_update: Channel<TransferUpdate>,
+) -> Result<Added, String> {
+    let added = files
+        .browsers
+        .send_anyway(id, local, &remote)
+        .map_err(|error| error.to_string())?;
+    Ok(forward(vec![added], on_update).remove(0))
+}
+
+/// The free and total space of the folder, where the device says; `None`
+/// is unknown (#167).
+#[tauri::command]
+pub(super) async fn files_space(
+    files: State<'_, FileTabs>,
+    id: BrowserId,
+    folder: String,
+) -> Result<Option<Space>, String> {
+    files
+        .browsers
+        .space(id, &folder)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// Fetches the device path `remote` into the local folder `into`.
