@@ -17806,9 +17806,11 @@ async function tabsAndPanes({
   step("a tab not shown was marked for its new output until it was shown");
 
   // A session in a tab not shown keeps being read, and logged, for as long
-  // as it runs (#102): over 5 MiB sent to tab A while tab B is shown is in
-  // A's log while A is still hidden, and its end is on A's screen once shown.
-  const FLOOD_LINES = 450000;
+  // as it runs (#102): over 3 MiB sent to tab A while tab B is shown (the
+  // old limit stopped the device after about 1.25 MiB) is in A's log while
+  // A is still hidden, and its end is on A's screen once shown.
+  const FLOOD_LINES = 280000;
+  const FLOOD_BYTES = 3 << 20;
   await type(`later-lines 5 ${FLOOD_LINES}\r`);
   await until("the flood command echoed", async () =>
     (await screenOfTab(a)).includes(`later-lines 5 ${FLOOD_LINES}`),
@@ -17822,17 +17824,22 @@ async function tabsAndPanes({
   const floodLog = await until(
     "the whole flood in tab A's log while it is hidden",
     () => {
+      // The command is on a line of its own, without a prompt: `later`
+      // above printed its text after the prompt, and the shell prompts
+      // only after a command.
+      const seen = [];
       for (const name of readdirSync(quickLogs)) {
         const file = join(quickLogs, name);
-        if (statSync(file).size < 5 << 20) continue;
+        const size = statSync(file).size;
+        seen.push(`${name} ${size} bytes`);
+        if (size < FLOOD_BYTES) continue;
         const text = readFileSync(file, "utf8");
-        if (
-          text.includes(`test-ssh$ later-lines 5 ${FLOOD_LINES}\n`) &&
-          text.includes(`\nline ${FLOOD_LINES}\n`)
-        )
-          return { file, size: text.length };
+        const command = text.includes(`\nlater-lines 5 ${FLOOD_LINES}\n`);
+        const end = text.includes(`\nline ${FLOOD_LINES}\n`);
+        if (command && end) return { file, size };
+        seen[seen.length - 1] += ` (command ${command}, last line ${end})`;
       }
-      return null;
+      throw new Error(`no log of ${FLOOD_BYTES} bytes yet: ${seen.join("; ")}`);
     },
     90000,
   );
@@ -17847,7 +17854,7 @@ async function tabsAndPanes({
     (await screenOfTab(a)).includes(`line ${FLOOD_LINES}`),
   );
   step(
-    "over 5 MiB sent to a hidden tab was read and logged while it stayed hidden",
+    "over 3 MiB sent to a hidden tab was read and logged while it stayed hidden",
   );
 
   // A bell marks a tab that is not shown, more than output does (#106).

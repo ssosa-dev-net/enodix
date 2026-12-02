@@ -77,7 +77,7 @@ What happens inside a terminal: preferences, rendering, highlighting, snippets, 
   `a tab that is not shown` in `TerminalSession.test.ts`; core
   `session_logging.rs`
   `a_session_whose_output_is_only_parked_is_read_and_logged_to_the_end`;
-  smoke `tabsAndPanes` (5 MiB, `later-lines` in the scripted shell).
+  smoke `tabsAndPanes` (over 3 MiB, `later-lines` in the scripted shell; the command is logged without a prompt, as `later` before it leaves none).
   `webglRenderer(terminal)`: WebGL addon only while shown, at most 8 at
   once (others DOM renderer, queued for a freed context); a hidden
   terminal's context is released with `WEBGL_lose_context` (the addon's
@@ -96,7 +96,7 @@ canvas:not(.xterm-link-layer)` (the link layer is a 2D canvas). Smoke
   `elementFromPoint` at a control's centre is something else (also the
   login question and the negotiation failure card). The scripted shell has
   `later <s> <text>` (output after a delay) for the hidden-tab check,
-  and `later-lines <s> <n>` (`lines <n>` after a delay) for the 5 MiB one.
+  and `later-lines <s> <n>` (`lines <n>` after a delay) for the 3 MiB one.
 - Key bindings (#24). Core: `Preferences.shortcuts` (action id → chord,
   only moved ones; ids and defaults in `SHORTCUT_ACTIONS`, in priority
   order) and `snippet_keys` (chord → snippet name); `normalize_chord` is the
