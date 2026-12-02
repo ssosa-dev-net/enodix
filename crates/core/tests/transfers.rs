@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use enodix_core::files::{
-    Done, FileConnection, Files, Hashes, Link, Lost, Outcome, Partial, Placed, Presence, SizeCheck,
-    Status, Transfer, TransferError, TransferWatch, Transfers,
+    Done, FileConnection, Files, Hashes, Link, Lost, Outcome, Partial, Placed, Presence,
+    ResumeError, ResumeKind, SizeCheck, Status, Transfer, TransferError, TransferWatch, Transfers,
 };
 use enodix_core::session::SshTarget;
 use sha2::Digest;
@@ -64,6 +64,10 @@ async fn engine(server: &TestSshServer) -> Transfers {
 fn impatient(server: &TestSshServer) -> SshTarget {
     let mut target = server.target();
     target.connect_timeout = Duration::from_secs(1);
+    // The test server stops answering keepalives with everything else when
+    // it holds a request: with the default (one a second) the connection
+    // would be found lost just before the stall rule fires.
+    target.keepalive_interval = Some(Duration::from_secs(30));
     target
 }
 
@@ -1369,4 +1373,519 @@ async fn an_scp_upload_cannot_rename_and_says_it_was_written_in_place() {
     assert_eq!(fs::read(remote.path().join("image.bin")).unwrap(), new);
     // No temporary name was made on a device that cannot rename.
     assert_eq!(leftovers(&remote), 0);
+}
+
+// ---- #164: the stall rule counts bytes, and a transfer goes on from its part
+
+/// The kept part's name out of an outcome's `Partial`.
+fn kept(partial: &Partial) -> String {
+    match partial {
+        Partial::Kept { part } => part.clone(),
+        other => panic!("not kept: {other:?}"),
+    }
+}
+
+/// The only temporary upload file in the served folder.
+fn remote_part(folder: &TempDir) -> PathBuf {
+    let parts: Vec<PathBuf> = fs::read_dir(folder.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".image.bin.part-")
+        })
+        .collect();
+    assert_eq!(parts.len(), 1, "{parts:?}");
+    parts.into_iter().next().unwrap()
+}
+
+#[tokio::test]
+async fn a_slow_link_that_keeps_answering_does_not_stall_an_upload() {
+    let (server, remote) = sftp_server().await;
+    let local = TempDir::new().unwrap();
+    let bytes = content(MIB);
+    let path = local_file(&local, "image.bin", &bytes);
+    let transfers = engine_at(impatient(&server)).await;
+    // 160 KiB a second: the file takes over six seconds, twice the stall
+    // limit, and each request waits behind many others, but an answer
+    // arrives every fifth of a second.
+    server.sftp_quirks().throttle(160 * 1024);
+
+    let started = Instant::now();
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/image.bin"));
+    let finished = done(outcome(watch).await);
+    assert!(
+        started.elapsed() > Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(finished.size, SizeCheck::Checked);
+    assert_eq!(fs::read(remote.path().join("image.bin")).unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn a_slow_link_that_keeps_answering_does_not_stall_a_download() {
+    let (server, remote) = sftp_server().await;
+    let bytes = content(MIB);
+    fs::write(remote.path().join("image.bin"), &bytes).unwrap();
+    let local = TempDir::new().unwrap();
+    let target = local.path().join("image.bin");
+    let transfers = engine_at(impatient(&server)).await;
+    server.sftp_quirks().throttle(160 * 1024);
+
+    let started = Instant::now();
+    let (_, watch) = transfers.add(HOST, Transfer::download("/image.bin", &target));
+    done(outcome(watch).await);
+    assert!(
+        started.elapsed() > Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(fs::read(&target).unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn the_stall_clock_starts_at_the_last_byte_the_device_sent() {
+    let (server, _remote) = sftp_server().await;
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "image.bin", &content(2 * MIB));
+    let transfers = engine_at(impatient(&server)).await;
+    // 512 KiB go through in about three seconds, then the device goes
+    // quiet: the transfer fails three seconds after that, not three
+    // seconds after it started.
+    server.sftp_quirks().throttle(160 * 1024);
+    server.sftp_quirks().hold_from(512 * 1024);
+
+    let started = Instant::now();
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/image.bin"));
+    let Outcome::Failed { error, .. } = outcome(watch).await else {
+        panic!("not failed")
+    };
+    assert_eq!(
+        error,
+        TransferError::Stalled {
+            after: Duration::from_secs(3)
+        }
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(5800),
+        "failed after {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn an_upload_cut_by_the_link_goes_on_from_the_part_the_device_holds() {
+    let (server, remote) = sftp_server().await;
+    let local = TempDir::new().unwrap();
+    let bytes = content(8 * MIB);
+    let path = local_file(&local, "image.bin", &bytes);
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+
+    let (id, mut watch) =
+        transfers.add(HOST, Transfer::upload(&path, "/image.bin").keep_part(true));
+    moving(&mut watch).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    server.sever_connections();
+    let Outcome::Failed { error, partial } = outcome(watch).await else {
+        panic!("not failed")
+    };
+    assert!(matches!(error, TransferError::Lost(_)), "{error:?}");
+    let part = kept(&partial);
+    assert!(part.starts_with("/.image.bin.part-"), "{part}");
+    assert!(partial.to_string().contains("can go on from it"));
+    assert_eq!(transfers.resume_kind(id), ResumeKind::Available);
+    assert!(!exists(&remote, "image.bin"));
+
+    // Nothing to check against until the host has a link again.
+    assert_eq!(
+        transfers.check_resume(id).await,
+        Err(ResumeError::NotConnected)
+    );
+    server.sftp_quirks().release();
+    // The severed session's requests that were waiting go through.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let held = fs::metadata(remote_part(&remote)).unwrap().len();
+    assert!(held > 0 && held < bytes.len() as u64, "{held}");
+    transfers.connect(HOST, Link::from(files_at(server.target()).await));
+    let offer = transfers.check_resume(id).await.unwrap();
+    assert_eq!(offer.bytes, held);
+    assert_eq!(offer.total, bytes.len() as u64);
+    assert!(offer.compared > 0);
+
+    let (again, watch) = transfers.resume(id).unwrap();
+    assert_ne!(again, id);
+    let finished = done(outcome(watch).await);
+    assert_eq!(finished.bytes, bytes.len() as u64);
+    assert_eq!(finished.size, SizeCheck::Checked);
+    assert_eq!(finished.hashes, Some(hashes_of(&bytes)));
+    assert_eq!(fs::read(remote.path().join("image.bin")).unwrap(), bytes);
+    assert_eq!(leftovers(&remote), 0, "the part became the file");
+    // The offer is spent.
+    assert_eq!(transfers.resume(id).err(), Some(ResumeError::Nothing));
+}
+
+#[tokio::test]
+async fn a_cancelled_upload_goes_on_over_a_file_it_was_to_replace() {
+    let (server, remote) = sftp_server().await;
+    fs::write(remote.path().join("image.bin"), b"the old image").unwrap();
+    let local = TempDir::new().unwrap();
+    let bytes = content(8 * MIB);
+    let path = local_file(&local, "image.bin", &bytes);
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+
+    let (id, mut watch) =
+        transfers.add(HOST, Transfer::upload(&path, "/image.bin").keep_part(true));
+    moving(&mut watch).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    transfers.cancel(id);
+    server.sftp_quirks().release();
+    let Outcome::Cancelled { partial } = outcome(watch).await else {
+        panic!("not cancelled")
+    };
+    kept(&partial);
+    // The old file stays whole until the new one is.
+    assert_eq!(
+        fs::read(remote.path().join("image.bin")).unwrap(),
+        b"the old image"
+    );
+
+    let (_, watch) = transfers.resume(id).unwrap();
+    done(outcome(watch).await);
+    assert_eq!(fs::read(remote.path().join("image.bin")).unwrap(), bytes);
+    assert_eq!(leftovers(&remote), 0);
+}
+
+#[tokio::test]
+async fn a_cancelled_download_goes_on_from_its_part_file() {
+    let (server, remote) = sftp_server().await;
+    let bytes = content(8 * MIB);
+    fs::write(remote.path().join("image.bin"), &bytes).unwrap();
+    let local = TempDir::new().unwrap();
+    let target = local.path().join("image.bin");
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+
+    let (id, mut watch) = transfers.add(
+        HOST,
+        Transfer::download("/image.bin", &target).keep_part(true),
+    );
+    moving(&mut watch).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    transfers.cancel(id);
+    let Outcome::Cancelled { partial } = outcome(watch).await else {
+        panic!("not cancelled")
+    };
+    let part = PathBuf::from(kept(&partial));
+    assert_eq!(part, local.path().join(".image.bin.part"));
+    let held = fs::metadata(&part).unwrap().len();
+    assert!(held > 0 && held < bytes.len() as u64, "{held}");
+    assert!(!target.exists());
+    server.sftp_quirks().release();
+
+    let offer = transfers.check_resume(id).await.unwrap();
+    assert_eq!(offer.bytes, held);
+    let (_, watch) = transfers.resume(id).unwrap();
+    let finished = done(outcome(watch).await);
+    assert_eq!(finished.size, SizeCheck::Checked);
+    assert_eq!(fs::read(&target).unwrap(), bytes);
+    assert!(!part.exists());
+}
+
+#[tokio::test]
+async fn a_download_cut_by_the_link_goes_on_after_the_host_is_linked_again() {
+    let (server, remote) = sftp_server().await;
+    let bytes = content(8 * MIB);
+    fs::write(remote.path().join("image.bin"), &bytes).unwrap();
+    let local = TempDir::new().unwrap();
+    let target = local.path().join("image.bin");
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+
+    let (id, mut watch) = transfers.add(
+        HOST,
+        Transfer::download("/image.bin", &target).keep_part(true),
+    );
+    moving(&mut watch).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    server.sever_connections();
+    let Outcome::Failed { error, partial } = outcome(watch).await else {
+        panic!("not failed")
+    };
+    assert!(matches!(error, TransferError::Lost(_)), "{error:?}");
+    kept(&partial);
+    server.sftp_quirks().release();
+
+    // Resumed before the link is back: it waits for it.
+    let (_, watch) = transfers.resume(id).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(watch.status(), Status::Waiting);
+    transfers.connect(HOST, Link::from(files_at(server.target()).await));
+    done(outcome(watch).await);
+    assert_eq!(fs::read(&target).unwrap(), bytes);
+    assert!(!local.path().join(".image.bin.part").exists());
+}
+
+#[tokio::test]
+async fn a_part_that_is_not_the_file_is_refused_and_removed() {
+    let (server, remote) = sftp_server().await;
+    let local = TempDir::new().unwrap();
+    let bytes = content(8 * MIB);
+    let path = local_file(&local, "image.bin", &bytes);
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+
+    let (id, mut watch) =
+        transfers.add(HOST, Transfer::upload(&path, "/image.bin").keep_part(true));
+    moving(&mut watch).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    transfers.cancel(id);
+    server.sftp_quirks().release();
+    outcome(watch).await;
+
+    // Someone changed the file on the device: its last byte differs.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let part = remote_part(&remote);
+    let mut held = fs::read(&part).unwrap();
+    let last = held.len() - 1;
+    held[last] ^= 0xff;
+    fs::write(&part, &held).unwrap();
+
+    let Err(ResumeError::Check(TransferError::ResumeRefused(why))) =
+        transfers.check_resume(id).await
+    else {
+        panic!("the check should refuse")
+    };
+    assert!(why.contains("are not the local file"), "{why}");
+    let (_, watch) = transfers.resume(id).unwrap();
+    let Outcome::Failed { error, partial } = outcome(watch).await else {
+        panic!("not failed")
+    };
+    assert!(
+        matches!(error, TransferError::ResumeRefused(_)),
+        "{error:?}"
+    );
+    assert!(error
+        .to_string()
+        .starts_with("the partial file cannot be continued: "));
+    assert_eq!(partial, Partial::RemovedFromDevice);
+    assert_eq!(leftovers(&remote), 0);
+    assert!(!exists(&remote, "image.bin"));
+}
+
+#[tokio::test]
+async fn a_part_longer_than_the_local_file_is_refused() {
+    let (server, _remote) = sftp_server().await;
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "image.bin", &content(8 * MIB));
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+
+    let (id, mut watch) =
+        transfers.add(HOST, Transfer::upload(&path, "/image.bin").keep_part(true));
+    moving(&mut watch).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    transfers.cancel(id);
+    server.sftp_quirks().release();
+    outcome(watch).await;
+
+    // The local file was replaced by a shorter one.
+    fs::write(&path, content(100)).unwrap();
+    let Err(ResumeError::Check(TransferError::ResumeRefused(why))) =
+        transfers.check_resume(id).await
+    else {
+        panic!("the check should refuse")
+    };
+    assert!(why.contains("the local file changed"), "{why}");
+}
+
+#[tokio::test]
+async fn without_keep_part_a_cancelled_transfer_leaves_nothing_to_go_on_from() {
+    let (server, remote) = sftp_server().await;
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "image.bin", &content(8 * MIB));
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+
+    let (id, mut watch) = transfers.add(HOST, Transfer::upload(&path, "/image.bin"));
+    moving(&mut watch).await;
+    transfers.cancel(id);
+    server.sftp_quirks().release();
+    assert_eq!(
+        outcome(watch).await,
+        Outcome::Cancelled {
+            partial: Partial::RemovedFromDevice
+        }
+    );
+    assert_eq!(transfers.resume_kind(id), ResumeKind::Nothing);
+    assert_eq!(transfers.resume(id).err(), Some(ResumeError::Nothing));
+    assert_eq!(leftovers(&remote), 0);
+}
+
+#[tokio::test]
+async fn closing_the_host_removes_a_part_that_would_have_been_kept() {
+    let (server, remote) = sftp_server().await;
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "image.bin", &content(8 * MIB));
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+
+    let (_, mut watch) = transfers.add(HOST, Transfer::upload(&path, "/image.bin").keep_part(true));
+    moving(&mut watch).await;
+    transfers.close(HOST);
+    server.sftp_quirks().release();
+    assert_eq!(
+        outcome(watch).await,
+        Outcome::Cancelled {
+            partial: Partial::RemovedFromDevice
+        }
+    );
+    assert_eq!(leftovers(&remote), 0);
+}
+
+#[tokio::test]
+async fn scp_cannot_resume_and_the_transfer_says_so() {
+    let (server, _remote) = scp_server().await;
+    server.scp_quirk(ScpQuirk::StallMidway);
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "image.bin", &content(4 * MIB));
+    let transfers = engine(&server).await;
+
+    let (id, mut watch) = transfers.add(
+        HOST,
+        Transfer::upload(&path, "flash:image.bin").keep_part(true),
+    );
+    moving(&mut watch).await;
+    transfers.cancel(id);
+    let Outcome::Cancelled { partial } = outcome(watch).await else {
+        panic!("not cancelled")
+    };
+    assert_eq!(partial, Partial::MayRemainOnDevice);
+    assert_eq!(transfers.resume_kind(id), ResumeKind::Scp);
+    assert_eq!(transfers.check_resume(id).await, Err(ResumeError::Scp));
+    assert_eq!(transfers.resume(id).err(), Some(ResumeError::Scp));
+    assert_eq!(
+        ResumeError::Scp.to_string(),
+        "SCP cannot resume a transfer: it starts again from the beginning"
+    );
+}
+
+// ---- #164: closing the host, eviction and a new try remove the kept parts
+
+#[tokio::test]
+async fn cancelling_then_closing_the_host_leaves_no_upload_part_on_the_device() {
+    let (server, remote) = sftp_server().await;
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "image.bin", &content(8 * MIB));
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+
+    let (id, mut watch) =
+        transfers.add(HOST, Transfer::upload(&path, "/image.bin").keep_part(true));
+    moving(&mut watch).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    transfers.cancel(id);
+    let Outcome::Cancelled { partial } = outcome(watch).await else {
+        panic!("not cancelled")
+    };
+    kept(&partial);
+    server.sftp_quirks().release();
+    assert_eq!(leftovers(&remote), 1);
+
+    transfers.close(HOST);
+    let started = Instant::now();
+    while transfers.busy(HOST) || leftovers(&remote) > 0 {
+        assert!(started.elapsed() < WAIT, "the part is still on the device");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(transfers.resume_kind(id), ResumeKind::Nothing);
+}
+
+#[tokio::test]
+async fn cancelling_then_closing_the_host_removes_the_local_part_of_a_download() {
+    let (server, remote) = sftp_server().await;
+    fs::write(remote.path().join("image.bin"), content(8 * MIB)).unwrap();
+    let local = TempDir::new().unwrap();
+    let target = local.path().join("image.bin");
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+
+    let (id, mut watch) = transfers.add(
+        HOST,
+        Transfer::download("/image.bin", &target).keep_part(true),
+    );
+    moving(&mut watch).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    transfers.cancel(id);
+    let Outcome::Cancelled { partial } = outcome(watch).await else {
+        panic!("not cancelled")
+    };
+    let part = PathBuf::from(kept(&partial));
+    server.sftp_quirks().release();
+    assert!(part.exists());
+
+    transfers.close(HOST);
+    assert!(!part.exists());
+    assert_eq!(transfers.resume_kind(id), ResumeKind::Nothing);
+}
+
+#[tokio::test]
+async fn a_new_transfer_to_the_same_target_removes_the_part_kept_before() {
+    let (server, remote) = sftp_server().await;
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "image.bin", &content(8 * MIB));
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+
+    let (id, mut watch) =
+        transfers.add(HOST, Transfer::upload(&path, "/image.bin").keep_part(true));
+    moving(&mut watch).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    transfers.cancel(id);
+    kept(&match outcome(watch).await {
+        Outcome::Cancelled { partial } => partial,
+        other => panic!("{other:?}"),
+    });
+    server.sftp_quirks().release();
+    assert_eq!(leftovers(&remote), 1);
+
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/image.bin"));
+    done(outcome(watch).await);
+    let started = Instant::now();
+    while leftovers(&remote) > 0 {
+        assert!(started.elapsed() < WAIT, "the older part is still there");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(transfers.resume_kind(id), ResumeKind::Nothing);
+}
+
+#[tokio::test]
+async fn an_ended_transfer_pushed_out_of_those_remembered_loses_its_part() {
+    let (server, remote) = sftp_server().await;
+    fs::write(remote.path().join("image.bin"), content(16 * MIB)).unwrap();
+    let local = TempDir::new().unwrap();
+    let transfers = engine(&server).await;
+    let mut parts = Vec::new();
+    for n in 0..66 {
+        let target = local.path().join(format!("copy{n}.bin"));
+        let (id, mut watch) = transfers.add(
+            HOST,
+            Transfer::download("/image.bin", &target).keep_part(true),
+        );
+        moving(&mut watch).await;
+        transfers.cancel(id);
+        let Outcome::Cancelled { partial } = outcome(watch).await else {
+            panic!("not cancelled")
+        };
+        parts.push((id, PathBuf::from(kept(&partial))));
+    }
+    assert!(!parts[0].1.exists(), "the oldest part is still there");
+    assert_eq!(transfers.resume_kind(parts[0].0), ResumeKind::Nothing);
+    let (id, part) = parts.last().unwrap();
+    assert!(part.exists());
+    assert_eq!(transfers.resume_kind(*id), ResumeKind::Available);
 }

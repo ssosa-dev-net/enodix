@@ -82,9 +82,19 @@ File connections (a login with no terminal) and SFTP on them: what the Files tab
   Settings (private constants in `sftp.rs`, the values #96 measured and
   #105 kept): `REQUESTS_IN_FLIGHT` 64 reads and writes, `WRITE_SIZE`
   32 KiB (about 2 MiB in flight reaches the line; russh-sftp's 16 halves
-  uploads), request timeout three connect timeouts (the spec's stall
-  rule; russh-sftp's default is 10 s). `Sftp` is `Clone` (one session,
-  shared by the browser and the engine).
+  uploads), the stall rule: three connect timeouts with **no byte from the
+  device** (#164; see the engine below). russh-sftp's own request timeout
+  is a 24 h backstop (`REQUEST_BACKSTOP_SECS`): its per-request timer
+  failed a request queued behind 2 MiB of others on a slow link while
+  bytes still arrived. Every `Sftp` call goes through `Shared::guard`
+  (`unless_stalled`) instead, which fails as `SftpError::Timeout` (so
+  `FileError::TimedOut { after }` as before) when the `received` counter
+  has not moved for the limit; `Answered` (the channel's stream) adds every
+  byte read from the device to that counter. Streams (`RemoteReader`,
+  `RemoteWriter`) are not guarded by themselves: the engine wraps them with
+  `Sftp::watching`. `Sftp` is `Clone` (one session, shared by the browser
+  and the engine). Also `open_read_at(path, offset)` and `open_write_at(path,
+  offset)` (open without truncating, seek) for resume.
 - `Sftp` operations, paths as the device's strings: `home()` (realpath of
   `.`), `list(folder)` → `Vec<RemoteEntry { name, kind: EntryKind::File |
 Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
@@ -160,8 +170,13 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   upload removes its partial file. `TransferState` is a `Status` as the
   tab shows it (camelCase `kind`: `waiting`, `connecting`, `running {
   done, total }`, `done { bytes, hashes, size, checked }`, `failed {
-  reason, hint, partial }` (the hint is `ScpError::hint`), `cancelled {
-  partial }`; the partial and size texts are the core's `Display`s).
+  reason, hint, partial, resumable }` (the hint is `ScpError::hint`),
+  `cancelled { partial, resumable }` (`resumable`: the partial is a
+  `Partial::Kept`, #164); the partial and size texts are the core's
+  `Display`s). `Added.resume_note` is `Some("SCP cannot resume a transfer:
+  it starts again from the beginning")` over an SCP link, else `None`.
+  `FileBrowsers::check_resume(transfer)` and `resume(transfer)` wrap the
+  engine's (below); every transfer the browser adds is `keep_part(true)`.
   `follow(watch, every, send)` sends the state now, then at most one
   change per `every`, always the last. `TransferId` deserialises.
 - Shell (`src-tauri/src/files.rs`, managed `FileTabs { browsers,
@@ -178,7 +193,8 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   onUpdate }`, `files_fetch { id, remote, into, onUpdate }` (each returns
   the `Added` and sends `{ id, state }` on its `Channel` through `follow`,
   every 200 ms at most), `files_present`, `files_existing_locally`,
-  `files_cancel_transfer { transfer }`, `files_close_host { host }`
+  `files_check_resume { transfer }` (the `ResumeOffer`), `files_resume {
+  transfer, onUpdate }` (the new `Added`), `files_cancel_transfer { transfer }`, `files_close_host { host }`
   (async: the core waits on the runtime; `layout_reset` enters the
   runtime for `close_all`).
   `layout_reset` (the main page loaded afresh) and the main window's
@@ -364,6 +380,53 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
     `NotChecked` for an SCP upload ("the size the device wrote could not
     be checked") and a device that gives no size. A download's check is
     of the local file on disk (its metadata) against the announced size.
+  - Resume (#164). `Transfer::keep_part(true)` makes a failed or cancelled
+    SFTP transfer keep what it was writing instead of removing it:
+    `Partial::Kept { part }` (the remote temporary name of an upload, the
+    local `.part` path of a download), only when bytes were written (or it
+    went on from a part) and never for a write in place (that is the
+    target) nor for `NoRoomForCopy`. The engine remembers the last 64
+    failed or cancelled transfers (`State.ended`: the host, the `Transfer`,
+    the kept part, the protocol), cleared per host by `close(host)`;
+    `Transfers::resume_kind(id)` (`ResumeKind::Available` / `Scp` /
+    `Nothing`), `check_resume(id) -> ResumeOffer { bytes, total, compared }`
+    (async; needs the host's SFTP link, else `ResumeError::NotConnected`; it
+    moves no byte) and `resume(id) -> (TransferId, TransferWatch)` (the
+    transfer added again with the part, after the host's others; the old id
+    is spent: `ResumeError::Nothing`). SCP: `ResumeError::Scp` ("SCP cannot
+    resume a transfer: it starts again from the beginning"). The check
+    (`check_upload_part` / `check_download_part`) is the part's size (not
+    over the file's size) and the last `TAIL_COMPARED` (256 KiB) bytes read
+    back from the device and compared with the local file at the same
+    place; a mismatch is `TransferError::ResumeRefused`, the part is removed
+    and the outcome says so. **No hash**: russh-sftp 3.0.1 hides the raw
+    session, so `check-file` (a device hash) cannot be asked. The tail is
+    narrower than the write window, so an upload resumed starts at
+    `have - WRITE_WINDOW` (`sftp::WRITE_WINDOW`, 2 MiB: the requests in
+    flight are sent again; `ResumeOffer.bytes` still says `have`, and
+    `worth_keeping` uses `had`) and a hole from out-of-order writes cannot
+    pass. (No test: the test server writes in order.) An upload resumed
+    goes on with `open_write_at` at that offset into the same temporary
+    name (the rename probe is skipped: the device renamed when it made the
+    part) and hashes the local file from the start (the first bytes are only
+    hashed), so `Done.hashes` covers the whole file; a download appends to
+    the same `.part` after `open_read_at`. Progress starts at the offset.
+    `close(host)` clears the running transfer's keep flag (`Running.keep`,
+    read through `Progress::keeping` when it stops, cleared in the same
+    lock that takes the ended entries), and `Transfers::discard` removes the
+    parts of the host's ended entries (remote ones over the link `close`
+    held, on the runtime; local ones with `remove_file`; a failure is
+    ignored). The same happens to an entry evicted past `ENDED_KEPT`, to a
+    transfer that ends after its host was closed (`Host.closes` differs) and
+    to an older kept part when a new, non-resume transfer to the same
+    target is added. `Transfers::busy(host)` (running or discarding) is what
+    `drop_after_cancelled` waits for before dropping the connection. At
+    quit the removal over the link is best effort (the runtime may stop
+    first). File jobs never set `keep_part`. The Files tab:
+    **Resume** (`[data-transfer-action=resume]`) on a failed or cancelled
+    row asks `files_check_resume`, then the transfer question (with
+    `[data-files-transfer-detail]`: what was checked) and, on **Resume**,
+    `files_resume`; an SCP row shows `[data-transfer-resume-note]`.
   - `Partial`: `Nothing`, `RemovedFromDevice` (a failed or cancelled SFTP
     upload is removed with `delete_file`), `RemainsOnDevice { reason }`
     (the remove failed: Junos read-only, a lost connection),
@@ -459,12 +522,18 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
     cancel future; a fetch is dropped on cancel (`scp_fetch_announcing`
     reports the header's size first, for the progress total); its
     connection is closed after each transfer.
-  - Known limit of the stall rule: the engine's own timer bounds each
-    256 KiB step, which is close to "no byte moved"; but russh-sftp's
-    per-request timeout is also the stall limit (#96 chose it), and a
-    request queued behind 2 MiB in flight can wait longer than that on a
-    very slow link (about 64 KB/s with a 10 s connect timeout) while bytes
-    still move. Not seen on the lab (srl1 at 0.3 MB/s waits about 7 s).
+  - The stall rule counts bytes (#164). Before, each 256 KiB write, each
+    read and the finish were timed with `tokio::time::timeout`, and
+    russh-sftp timed each request, so a slow link could fail a transfer that
+    was moving. Now `within` is `Sftp::watching`: the step fails as
+    `Stalled { after }` only when the device sent no byte on the SFTP
+    channel for the limit (checked every `limit / 50`, 5 to 100 ms), so the
+    stall comes `limit` after the last byte, not after the step began.
+    SCP's own waits are unchanged (each message or write that takes window,
+    bounded by the stall limit). The test server stops answering
+    keepalives while it holds a request, so the connection can be found
+    lost (`Lost(NotAnswering)`) just before the stall fires; the tests use
+    `impatient` with a long keepalive interval to test the rule itself.
 - The file job (#107) sends one file to many hosts through the engine:
   each host gets its own unattended `FileConnection` (`start_files`,
   `Link::sftp` with the job closing the connection after the transfer, or
@@ -535,7 +604,15 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   hints and no others; a header naming the file without its folder; a
   missing file; a short fetch; a cancelled send; transfer-only refusals;
   plain text refusing SCP after a fall back, as cEOS at privilege 1).
-  `tests/transfers.rs` (#105: 6 MiB up and down byte for byte over SFTP
+  `tests/transfers.rs` (#164: a 1 MiB upload and download over a link
+  throttled to 160 KiB/s (twice the 3 s stall limit, every request queued)
+  go through; the stall comes 3 s after the last byte, not after the start;
+  an upload and a download cut by the link, or cancelled, go on from the
+  part after `check_resume`, byte for byte with the hashes; a cancelled
+  upload over an old file keeps it whole until the resumed one is placed;
+  a part with a changed last byte or longer than the local file is refused
+  and removed; no `keep_part` and `close(host)` still remove the part; SCP
+  says it cannot resume. #105: 6 MiB up and down byte for byte over SFTP
   and SCP with the size checks and hashes against `md5`/`sha2` in the
   test; MD5 and SHA-256 of `abc` against known values; three transfers in
   order with a waiting one removed; two hosts at once; progress while

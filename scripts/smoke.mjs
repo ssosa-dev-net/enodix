@@ -41,6 +41,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
@@ -10799,7 +10800,8 @@ async function fileTransfers({
       "a running transfer shows progress and speed, the next waits in order and Remove takes it off the list; it goes on to the end while another tab is shown",
     );
 
-    // Cancel a running upload: its partial file is removed.
+    // Cancel a running upload: its partial file is kept, and Resume goes on
+    // from it after the question (#164).
     rmSync(remote("xfer/big.bin"));
     await terminal("hold sftp 1048576", "sftp held from 1048576");
     await showTab(r1Tab);
@@ -10818,13 +10820,57 @@ async function fileTransfers({
     await showTab(r1Tab);
     const cancelled = await ended(r1, count, "cancelled");
     if (
-      !cancelled.text.includes("The partial file was removed from the device")
+      !/The partial file was kept as \/xfer\/\.big\.bin\.part-[0-9a-f]+: the transfer can go on from it/.test(
+        cancelled.text,
+      )
     )
       fail(`the cancelled upload says ${cancelled.text}`);
     if (existsSync(remote("xfer/big.bin")))
-      fail("the cancelled upload's partial file remains");
+      fail("the cancelled upload is at its name before it is whole");
+    const parts = readdirSync(remote("xfer")).filter((name) =>
+      name.startsWith(".big.bin.part-"),
+    );
+    if (parts.length !== 1)
+      fail(`the cancelled upload left ${json(parts)}, not one part`);
     step(
-      "a cancelled upload says its partial file was removed, and it is gone",
+      "a cancelled upload says its partial file was kept and can be gone on from",
+    );
+    // The released device finishes the writes that were waiting: the part
+    // is left alone once its size stops growing.
+    const partOf = () => {
+      const [name] = readdirSync(remote("xfer")).filter((name) =>
+        name.startsWith(".big.bin.part-"),
+      );
+      return name ? statSync(remote(`xfer/${name}`)).size : -1;
+    };
+    // Settled: the part exists and three reads 200 ms apart agree.
+    const sizes = [];
+    await until("the part's size settled", async () => {
+      sizes.push(partOf());
+      await sleep(200);
+      const [a, b, c] = sizes.slice(-3);
+      return sizes.length >= 3 && a > 0 && a === b && b === c;
+    });
+    await clickOn(
+      await transferSelector(r1, count, "[data-transfer-action=resume]"),
+    );
+    await until("the resume question", () => exists(question(r1)));
+    const resumeText = await evaluate(
+      `document.querySelector(${json(`${question(r1)} [data-files-transfer-detail]`)})?.textContent ?? ""`,
+    );
+    if (!/already there were checked/.test(resumeText))
+      fail(`the resume question says ${resumeText}`);
+    await clickOn(`${question(r1)} [data-files-transfer-action=confirm]`);
+    await ended(r1, count + 1, "done");
+    if (readFileSync(remote("xfer/big.bin")).compare(big) !== 0)
+      fail("the resumed upload is not the file");
+    if (readdirSync(remote("xfer")).some((name) => name.startsWith(".big.bin")))
+      fail("the resumed upload left its part behind");
+    if (await exists(`${tabOf(r1)} [data-transfer-action=resume]`))
+      fail("the resumed row still offers Resume");
+    rmSync(remote("xfer/big.bin"));
+    step(
+      "Resume asks after comparing the part, goes on from it and ends with the whole file in place",
     );
 
     // Closing the tab and the main window while a transfer runs asks
@@ -10881,6 +10927,43 @@ async function fileTransfers({
     await terminal("show sftp", "sftp connections: 0");
     step(
       "closing a Files tab or the main window while a transfer runs asks first (the app's question names it); Cancel keeps it running, Close tab cancels it",
+    );
+
+    // A cancelled upload's kept part goes with the tab: closing the tab
+    // removes it from the device.
+    await openFiles(r1);
+    await listed(r1, "/xfer");
+    await terminal("hold sftp 1048576", "sftp held from 1048576");
+    await showTab(await tabIdOf(tabOf(r1)));
+    count = (await transfers(r1)).length;
+    await answerDialogs([[localFile("big.bin")]]);
+    await clickOn(`${tabOf(r1)} [data-files-action=upload]`);
+    await until(
+      "big.bin running",
+      async () => (await transferAt(r1, count)())?.state === "running",
+    );
+    await clickOn(
+      await transferSelector(r1, count, "[data-transfer-action=cancel]"),
+    );
+    await terminal("release sftp", "sftp released");
+    await showTab(await tabIdOf(tabOf(r1)));
+    await ended(r1, count, "cancelled");
+    const keptParts = () =>
+      readdirSync(remote("xfer")).filter((name) =>
+        name.startsWith(".big.bin.part-"),
+      );
+    if (keptParts().length !== 1)
+      fail(`the cancelled upload left ${json(keptParts())}, not one part`);
+    await clickOn(
+      `[data-tab-bar] [data-tab="${await tabIdOf(tabOf(r1))}"] [data-tab-close]`,
+    );
+    await until("the Files tab closed", async () => !(await exists(tabOf(r1))));
+    await until(
+      "the kept part removed from the device",
+      async () => keptParts().length === 0,
+    );
+    step(
+      "closing the Files tab removes the part a cancelled upload kept (no .big.bin.part-* is left on the device)",
     );
 
     // SCP only: the form in place of the listing.
@@ -10975,11 +11058,20 @@ async function fileTransfers({
       fail(`the refusal says ${reasonText}`);
     if (!hintText.includes("ip scp server enable"))
       fail(`the refusal's hint says ${hintText}`);
+    const resumeNote = await evaluate(
+      `document.querySelector(${json(await transferSelector(scp, 2, "[data-transfer-resume-note]"))})?.textContent ?? ""`,
+    );
+    if (!resumeNote.includes("SCP cannot resume"))
+      fail(`the failed SCP send's resume note says ${resumeNote}`);
+    if (await exists(`${tabOf(scp)} [data-transfer-action=resume]`))
+      fail("an SCP transfer offers Resume");
     await screenshot("files-scp-refused");
     await showTab(scpTerminal);
     await type("scp on\r");
     await until("scp on", async () => (await screen()).includes("scp on"));
-    step("a device's refusal shows in its own words with the hint under it");
+    step(
+      "a device's refusal shows in its own words with the hint under it, and a failed SCP send says SCP cannot resume",
+    );
 
     // SCP only, with a login that asks a one-time code each time (#109):
     // each transfer's own login asks it over the SCP form; the password

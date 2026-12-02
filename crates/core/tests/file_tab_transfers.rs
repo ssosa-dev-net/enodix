@@ -224,21 +224,44 @@ async fn a_running_upload_and_a_waiting_one_can_be_cancelled_and_say_what_was_le
 
     assert!(browsers.cancel_transfer(small.id));
     match last(small_watch).await {
-        TransferState::Cancelled { partial } => {
+        TransferState::Cancelled { partial, .. } => {
             assert_eq!(partial, "no partial file was left")
         }
         other => panic!("expected cancelled, got {other:?}"),
     }
     assert!(browsers.cancel_transfer(big.id));
     server.sftp_quirks().release();
+    // The tab keeps the partial file to go on from (#164).
     match last(big_watch).await {
-        TransferState::Cancelled { partial } => {
-            assert_eq!(partial, "the partial file was removed from the device")
+        TransferState::Cancelled { partial, resumable } => {
+            assert!(
+                partial.starts_with("the partial file was kept as /.big.bin.part-"),
+                "{partial}"
+            );
+            assert!(resumable);
         }
         other => panic!("expected cancelled, got {other:?}"),
     }
+    assert_eq!(big.resume_note, None);
     assert!(!remote.path().join("big.bin").exists());
     assert!(!browsers.cancel_transfer(big.id), "it has ended");
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let offer = browsers.check_resume(big.id).await.unwrap();
+    assert!(offer.bytes > 0 && offer.bytes < offer.total, "{offer:?}");
+    let (again, watch) = browsers.resume(big.id).unwrap();
+    assert_eq!(again.name, "big.bin");
+    assert_eq!(again.remote, "/big.bin");
+    assert_ne!(again.id, big.id);
+    assert!(matches!(last(watch).await, TransferState::Done { .. }));
+    assert_eq!(
+        fs::read(remote.path().join("big.bin")).unwrap(),
+        fs::read(local.path().join("big.bin")).unwrap()
+    );
+    assert!(matches!(
+        browsers.check_resume(big.id).await,
+        Err(BrowseError::Resume(_))
+    ));
 }
 
 #[tokio::test]
@@ -311,7 +334,7 @@ async fn closing_a_host_cancels_its_transfers_removes_the_partial_file_and_close
     server.sftp_quirks().release();
     // The connection stays until the cancelled upload removed its file.
     match last(watch).await {
-        TransferState::Cancelled { partial } => {
+        TransferState::Cancelled { partial, .. } => {
             assert_eq!(partial, "the partial file was removed from the device")
         }
         other => panic!("expected cancelled, got {other:?}"),
@@ -441,6 +464,11 @@ async fn without_sftp_the_browser_sends_and_fetches_by_path_holding_no_connectio
         .send(id, local.path().join("new.cfg"), "/new.cfg")
         .unwrap();
     assert_eq!(added.name, "new.cfg");
+    // The transfer says SCP cannot resume (#164).
+    assert_eq!(
+        added.resume_note.as_deref(),
+        Some("SCP cannot resume a transfer: it starts again from the beginning")
+    );
     match last(watch).await {
         TransferState::Done { checked, size, .. } => {
             assert!(!checked);

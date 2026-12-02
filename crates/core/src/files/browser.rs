@@ -25,10 +25,11 @@ use tokio::sync::mpsc;
 
 use super::sftp::{EntryKind, FileError, RemoteEntry, Sftp, StartError};
 use super::transfer::{
-    Connect, ConnectFailure, Connecting, Direction, Hashes, Link, Outcome, Presence, SizeCheck,
-    Status, Transfer, TransferError, TransferId, TransferWatch, Transfers,
+    Connect, ConnectFailure, Connecting, Direction, Hashes, Link, Outcome, Partial, Presence,
+    ResumeError, ResumeOffer, SizeCheck, Status, Transfer, TransferError, TransferId,
+    TransferWatch, Transfers,
 };
-use super::{Files, Scp};
+use super::{Files, Protocol, Scp};
 use crate::known_hosts::KnownHosts;
 use crate::platform::PlatformDefinition;
 use crate::session::connection::{ConnectError, FileConnection, OpeningEvent};
@@ -101,6 +102,9 @@ pub enum BrowseError {
     BadName { reason: String },
     #[error("{0}")]
     File(#[from] FileError),
+    /// A transfer cannot go on from where it stopped.
+    #[error("{0}")]
+    Resume(#[from] ResumeError),
 }
 
 enum Command {
@@ -150,6 +154,10 @@ pub struct Added {
     pub remote: String,
     /// The local file.
     pub local: PathBuf,
+    /// What to tell the user when the transfer fails or is cancelled and
+    /// cannot go on from where it stopped: over SCP, that it starts again
+    /// (#164). `None` over SFTP.
+    pub resume_note: Option<String>,
 }
 
 /// A transfer's [`Status`] as the Files tab shows it: the outcome's parts
@@ -187,9 +195,14 @@ pub enum TransferState {
         hint: Option<String>,
         /// What was left behind.
         partial: String,
+        /// The partial file was kept: the transfer can go on from it
+        /// (`resume`, after `check_resume`) (#164).
+        resumable: bool,
     },
     Cancelled {
         partial: String,
+        /// As for `Failed`.
+        resumable: bool,
     },
 }
 
@@ -220,9 +233,11 @@ impl From<&Status> for TransferState {
                     _ => None,
                 },
                 partial: partial.to_string(),
+                resumable: matches!(partial, Partial::Kept { .. }),
             },
             Status::Finished(Outcome::Cancelled { partial }) => Self::Cancelled {
                 partial: partial.to_string(),
+                resumable: matches!(partial, Partial::Kept { .. }),
             },
         }
     }
@@ -460,7 +475,7 @@ impl FileBrowsers {
         let transfers = self.transfers.clone();
         runtime.spawn(async move {
             let _ = tokio::time::timeout(CLOSE_WAIT, async {
-                while hosts.iter().any(|host| transfers.running(host).is_some()) {
+                while hosts.iter().any(|host| transfers.busy(host)) {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             })
@@ -498,6 +513,7 @@ impl FileBrowsers {
         transfers: Vec<(String, Transfer)>,
     ) -> Result<Vec<(Added, TransferWatch)>, BrowseError> {
         let (host, link) = self.link(id)?;
+        let scp = link.protocol() == Protocol::Scp;
         // A link the engine dropped (an SCP connection that failed) is
         // given again: the browser still reaches the device that way.
         if !self.transfers.is_connected(&host) {
@@ -507,6 +523,8 @@ impl FileBrowsers {
         Ok(transfers
             .into_iter()
             .map(|(name, transfer)| {
+                // The tab keeps a partial file to go on from (#164).
+                let transfer = transfer.keep_part(true);
                 let direction = transfer.direction;
                 let remote = transfer.remote.clone();
                 let local = transfer.local.clone();
@@ -517,6 +535,7 @@ impl FileBrowsers {
                     name,
                     remote,
                     local,
+                    resume_note: scp.then(|| ResumeError::Scp.to_string()),
                 };
                 (added, watch)
             })
@@ -640,6 +659,36 @@ impl FileBrowsers {
             }
         }
         Ok(present)
+    }
+
+    /// Compares the partial file a failed or cancelled transfer kept with
+    /// the device's side, moving no byte: what the user is asked before
+    /// `resume` (#164). Over SCP it says SCP cannot resume.
+    pub async fn check_resume(&self, transfer: TransferId) -> Result<ResumeOffer, BrowseError> {
+        Ok(self.transfers.check_resume(transfer).await?)
+    }
+
+    /// Goes on with a failed or cancelled transfer from its kept partial
+    /// file, as a new transfer after the host's others (#164).
+    pub fn resume(&self, transfer: TransferId) -> Result<(Added, TransferWatch), BrowseError> {
+        let old = self
+            .transfers
+            .ended_transfer(transfer)
+            .ok_or(ResumeError::Nothing)?;
+        let (id, watch) = self.transfers.resume(transfer)?;
+        let name = match old.direction {
+            Direction::Upload => remote_name(&old.remote).to_owned(),
+            Direction::Download => local_name(&old.local)?,
+        };
+        let added = Added {
+            id,
+            direction: old.direction,
+            name,
+            remote: old.remote,
+            local: old.local,
+            resume_note: None,
+        };
+        Ok((added, watch))
     }
 
     /// Cancels a waiting or running transfer; `false` once it has ended.
