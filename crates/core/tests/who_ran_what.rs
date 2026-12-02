@@ -380,3 +380,35 @@ b
         .unwrap_or_else(|| panic!("{log}"));
     assert!(line.starts_with("[20"), "{line}");
 }
+
+#[test]
+fn a_key_of_the_wrong_length_is_left_alone_and_no_digest_is_written() {
+    let temp = TempDir::new().unwrap();
+    let folder = temp.path().join("jobs").join(".activity");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join(".key"), b"short").unwrap();
+    let activity = ActivityLog::new(RunStore::new(temp.path().join("jobs")));
+    activity
+        .paste_confirmed(&["a".to_string()], &["r1".into()])
+        .unwrap();
+    assert_eq!(fs::read(folder.join(".key")).unwrap(), b"short");
+    let entries = activity.day(&ActivityLog::today()).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].digest, None);
+
+    // A good key made once is kept, whoever asks next.
+    let other = TempDir::new().unwrap();
+    let activity = ActivityLog::new(RunStore::new(other.path().join("jobs")));
+    activity
+        .paste_confirmed(&["a".to_string()], &["r1".into()])
+        .unwrap();
+    let key = fs::read(other.path().join("jobs/.activity/.key")).unwrap();
+    assert_eq!(key.len(), 32);
+    activity
+        .paste_confirmed(&["b".to_string()], &["r1".into()])
+        .unwrap();
+    assert_eq!(
+        fs::read(other.path().join("jobs/.activity/.key")).unwrap(),
+        key
+    );
+}

@@ -217,7 +217,7 @@ impl ActivityLog {
             let path = path.to_path_buf();
             move |error| ActivityError::Io { path, error }
         };
-        fs::create_dir_all(&self.folder).map_err(io_error(&self.folder))?;
+        self.make_folder().map_err(io_error(&self.folder))?;
         OpenOptions::new()
             .read(true)
             .append(true)
@@ -257,20 +257,50 @@ impl ActivityLog {
         )
     }
 
-    /// The install's random key, made on first use.
+    /// The install's random key, made on first use. A key that exists is
+    /// never replaced: the new one is written beside it and linked into
+    /// place, which fails if the key appeared meanwhile; one that reads
+    /// back with the wrong length gives no key (and no digest) and is left
+    /// as it is.
     fn key(&self) -> Option<Vec<u8>> {
         let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         let path = self.folder.join(".key");
-        if let Ok(key) = fs::read(&path) {
-            if key.len() == 32 {
-                return Some(key);
-            }
+        let existing = |path: &Path| fs::read(path).ok().filter(|key| key.len() == 32);
+        match fs::read(&path) {
+            Ok(key) => return Some(key).filter(|key| key.len() == 32),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return None,
         }
         let mut key = vec![0u8; 32];
         getrandom::fill(&mut key).ok()?;
-        fs::create_dir_all(&self.folder).ok()?;
-        fs::write(&path, &key).ok()?;
-        Some(key)
+        self.make_folder().ok()?;
+        let temporary = self.folder.join(".key.new");
+        let _ = fs::remove_file(&temporary);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options
+            .open(&temporary)
+            .and_then(|mut open| open.write_all(&key))
+            .ok()?;
+        let linked = fs::hard_link(&temporary, &path);
+        let _ = fs::remove_file(&temporary);
+        match linked {
+            Ok(()) => Some(key),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => existing(&path),
+            Err(_) => None,
+        }
+    }
+
+    /// The folder of the day files; for the user alone on unix (on Windows
+    /// the data folder's own permissions apply).
+    fn make_folder(&self) -> io::Result<()> {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&self.folder)
     }
 }
 
