@@ -19479,7 +19479,11 @@ async function multiSend({
   if (await ran(a, "cmdwin1")) fail("this session's line reached another tab");
   await show(b);
   // The group: both members get it, asked once if the preferences say so.
+  // The group ended above: this builds its own, each tab joined from its
+  // own header (a hidden tab's header cannot be clicked).
+  await show(a);
   await sessionAction(evaluate, "multi-send", slot(a));
+  await show(b);
   await sessionAction(evaluate, "multi-send", slot(b));
   await until(
     "a and b in the group",
@@ -19515,6 +19519,7 @@ async function multiSend({
   await press("ArrowUp", "ArrowUp", 38, 0);
   if ((await field()) !== "cmdwin2") fail(`Up recalled ${await field()}`);
   // The sessions shown: the visible terminals, group or not.
+  await show(b);
   await sessionAction(evaluate, "end-group", slot(b));
   await until(
     "the group ended again",
