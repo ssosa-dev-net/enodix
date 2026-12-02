@@ -17,6 +17,9 @@ export type StepsPreview =
       environment: Environment | null;
       /** What identifies the steps shown: given back to run them. */
       digest: string;
+      /** The characters of its lines the session's encoding cannot hold,
+       * by code; empty when none (the core refuses to run them). */
+      unencodableShown: string;
     }
   | { kind: "missing"; names: string[] };
 

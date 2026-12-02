@@ -125,6 +125,10 @@ the session, not only its first line, and the bar says so. What you type
 next, and the next paste, go through as usual. When it ends, the bar says
 how: done, or where and why it stopped. Nothing is ever retried.
 
+If a line or answer of the steps holds a character the host's `encoding`
+cannot hold (it would be sent as `?`, the help key), the steps do not run
+and nothing is sent; the window names the characters by their Unicode code.
+
 Steps run on one session at a time. They are not sent to a
 [multi-send](multi-send.md) group (take the tab out of the group to run
 them), and not run in a job.

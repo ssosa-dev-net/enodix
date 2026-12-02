@@ -223,7 +223,7 @@ fn without_paste_end(text: &str) -> (String, bool) {
 /// `characters` named for a message: each as `c (U+XXXX)` when it is a
 /// letter, a digit or a currency sign, else as `U+XXXX` alone, separated by
 /// spaces.
-fn shown_characters(characters: &str) -> String {
+pub(crate) fn shown_characters(characters: &str) -> String {
     characters
         .chars()
         .map(|c| {

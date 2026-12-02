@@ -386,6 +386,9 @@
     }
     if (preview.kind === "missing")
       return `it has no value for ${preview.names.join(", ")}`;
+    // Each would go out as `?`, the help key; the core refuses them too.
+    if (preview.unencodableShown !== "")
+      return `the host's encoding cannot hold ${preview.unencodableShown}; each would be sent as ? (the help key).`;
     const { count, environment } = preview;
     if (preview.confirm) {
       const lines = preview.preview;

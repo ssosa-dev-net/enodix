@@ -40,9 +40,10 @@ use tokio::time::Instant;
 
 use crate::layout::InputOrigin;
 use crate::logging::PlainText;
-use crate::paste::{confirms_steps, PasteSafety};
+use crate::paste::{confirms_steps, shown_characters, PasteSafety};
 use crate::session::{OutputWatch, SessionId, SessionManager};
 use crate::template::{MissingVariables, Template, Variables};
+use crate::workspace::Encoding;
 
 /// How long a wait goes on, when neither the step nor the snippet says.
 pub const DEFAULT_WAIT_TIMEOUT_SECS: u32 = 30;
@@ -491,6 +492,30 @@ impl StepsPlan {
             .collect()
     }
 
+    /// The characters of the lines sent and the answers given that
+    /// `encoding` cannot hold, each once, in order (what the session would
+    /// send as `?`, the help key). Patterns are never sent, so they do not
+    /// count. A paste is refused for these too (#112); steps never go
+    /// through the paste plan, so they are checked here (#224).
+    pub fn unencodable(&self, encoding: Encoding) -> String {
+        let mut text = String::new();
+        for line in self.lines() {
+            text.push_str(line);
+            text.push('\n');
+        }
+        for answer in &self.answers {
+            text.push_str(&answer.send);
+            text.push('\n');
+        }
+        encoding.unencodable(&text)
+    }
+
+    /// [`Self::unencodable`] as the user can read it: by code, as a paste
+    /// plan's `unencodable_shown` (never drawn or written to a terminal).
+    pub fn unencodable_shown(&self, encoding: Encoding) -> String {
+        shown_characters(&self.unencodable(encoding))
+    }
+
     /// The lines sent by the steps, in order (answers aside).
     pub fn lines(&self) -> Vec<&str> {
         self.steps
@@ -711,6 +736,13 @@ pub enum StartError {
         "steps run on one session at a time: take the tab out of the multi-send group to run them"
     )]
     InGroup,
+    /// A line or answer holds characters the session's encoding cannot
+    /// hold: each would go out as `?` (the help key). Nothing was sent. The
+    /// text names them by code.
+    #[error(
+        "the host's encoding cannot hold {0}; each would be sent as ? (the help key), so nothing was sent"
+    )]
+    Unencodable(String),
     #[error("steps are already running on this session; stop them first")]
     AlreadyRunning,
     #[error("the session is not connected")]
@@ -767,6 +799,15 @@ impl StepRuns {
     ) -> Result<(), StartError> {
         if permission.in_group {
             return Err(StartError::InGroup);
+        }
+        // The encoding the open session writes in, not the host's in the
+        // workspace (as the paste gate does).
+        let encoding = manager
+            .encoding(session)
+            .unwrap_or(permission.safety.encoding);
+        let unencodable = plan.unencodable_shown(encoding);
+        if !unencodable.is_empty() {
+            return Err(StartError::Unencodable(unencodable));
         }
         if permission.previewed != plan.digest() {
             return Err(StartError::Changed);
