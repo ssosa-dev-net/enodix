@@ -676,3 +676,32 @@ folder (where it stays), reason }], sessions (whose records changed) }`
   changed built-ins included. Tests in `platforms.rs`. Snippet values
   holding line breaks still give lines of their own (by design: the
   snippet comes from the same workspace).
+
+- Several hosts at once (#147, `src/workspace/bulk.rs`, `tests/bulk_hosts.rs`).
+  `HostSelection` (`Hosts { ids }` / `Folder { path }`, the folder's hosts
+  and below), `connect_plan` -> `ConnectPlan { hosts (tree order, once),
+  missing, production (the subset in `production_hosts()`, jump hosts
+  counted), ask_above (`CONNECT_ASK_ABOVE` = 5), asks_for_count }`: it only
+  counts; opening is the interface's, through its usual connect path.
+  `SettingEdit { setting: ImportSetting, value }` reuses the CSV import's
+  14 settings and `settings_from_text` (a value is read as a host file
+  would be; jump host resolved by `find_host_id` to an id, credential
+  profile by `check_profile_name`; blank value removes the key).
+  `plan_setting` -> `SettingPlan { will_change, unchanged }` (no write);
+  `write_setting` -> `SettingWritten { written, unchanged, failed }`
+  through `apply_settings` (same key order as a host save, comments not
+  kept) and one reload. `move_hosts` (`Moved<Vec<HostFailure>>`: `to` holds
+  the hosts that failed, so the shell's `relocate` carries logs, history
+  and session records as for one host) and `delete_hosts` ->
+  `HostsDeleted`. All-or-nothing before writing: unknown host or folder,
+  invalid value, `ChangedOutside`, a taken name in the target (also two
+  moved hosts of one file name); after that a refused file operation
+  fails that host only and is named. A host already in the folder is
+  skipped by the move. Shell: `hosts_connect_plan`, `hosts_setting_plan`,
+  `hosts_setting_write`, `hosts_move`, `hosts_delete` (through `read`,
+  `edit` and `relocate`: the workspace is locked once each). Known limits:
+  a move reloads once per host (large selections are slow); only the 14
+  import settings can be edited in bulk (not tags, platform or the other
+  host fields); no undo for delete; `delete_hosts` rewrites no jump host
+  references, as `delete_host`. Not verified: a write the file system
+  refuses (no test makes one fail).

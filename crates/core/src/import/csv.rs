@@ -442,7 +442,7 @@ impl ImportSetting {
         }
     }
 
-    fn kind(self) -> TextKind {
+    pub(crate) fn kind(self) -> TextKind {
         match self {
             Self::Protocol
             | Self::Environment
@@ -770,7 +770,7 @@ impl CsvImport {
 }
 
 /// The file keys of a setting as the path into a host file.
-fn path_of(setting: ImportSetting) -> Vec<&'static str> {
+pub(crate) fn path_of(setting: ImportSetting) -> Vec<&'static str> {
     setting.key().split('.').collect()
 }
 

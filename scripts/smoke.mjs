@@ -12129,17 +12129,101 @@ async function hostSelection({
     const offered = await entries();
     if (
       json(offered) !==
-      json(["run-snippet", "run-script", "send-file", "back-up", "enrich"])
+      json([
+        "connect-all",
+        "run-snippet",
+        "run-script",
+        "send-file",
+        "back-up",
+        "enrich",
+        "edit-setting",
+        "move",
+        "delete",
+      ])
     )
       fail(`the menu on two hosts offers ${json(offered)}`);
     if (json(await chosen()) !== json([odd, r1]))
       fail("the right-click changed the selection");
     await screenshot("host-selection-menu");
     step(
-      "the context menu on a selected row offered only Run snippet, Run script, Send file, Back up configs and Fill in from devices",
+      "the context menu on a selected row offered Connect, the five jobs, Edit setting, Move to and Delete",
+    );
+
+    // Edit setting, Move to and Delete on the selection (#147): each asks
+    // first, naming what it will touch, and Cancel writes nothing.
+    const asking = "[role=dialog][aria-modal=true]";
+    const cancelDialog = () =>
+      evaluate(
+        `document.querySelector(${json(`${asking} .actions button[type=button]`)}).click()`,
+      );
+    const beforeAsking = Object.fromEntries(
+      [odd, r1].map((id) => [id, readFileSync(fileOf(id), "utf8")]),
+    );
+    await clickOn(`${menu} [data-menu=edit-setting]`);
+    await until("the edit-setting dialog", () =>
+      exists(`${asking} [name=setting]`),
+    );
+    await evaluate(`(() => {
+      const form = document.querySelector(${json(`${asking} form`)});
+      const select = form.querySelector("[name=setting]");
+      select.value = "port";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      const input = form.querySelector("[name=value]");
+      input.value = "2299";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      form.requestSubmit();
+    })()`);
+    await until("the list of files the setting would change", () =>
+      exists(`${asking} [data-dialog-list]`),
+    );
+    const files = await evaluate(
+      `[...document.querySelectorAll(${json(`${asking} [data-dialog-list] li`)})].map((li) => li.textContent)`,
+    );
+    if (json(files) !== json([odd, r1]))
+      fail(`the setting would change ${json(files)}`);
+    await cancelDialog();
+    await until("the dialog closed", async () => !(await exists(asking)));
+    for (const id of [odd, r1])
+      if (readFileSync(fileOf(id), "utf8") !== beforeAsking[id])
+        fail(`Cancel left ${id} written`);
+
+    await clickOn(row(r1), { button: "right" });
+    await until("the selection's menu again", () =>
+      exists(`${menu}[data-menu-hosts="2"]`),
+    );
+    await clickOn(`${menu} [data-menu=delete]`);
+    await until("the delete dialog", () =>
+      exists(`${asking} [data-dialog-list]`),
+    );
+    const deleting = await evaluate(
+      `document.querySelector(${json(`${asking} h2`)}).textContent`,
+    );
+    if (deleting !== "Delete 2 hosts")
+      fail(`the delete dialog says ${deleting}`);
+    await cancelDialog();
+    await until("the dialog closed", async () => !(await exists(asking)));
+    for (const id of [odd, r1])
+      if (!existsSync(fileOf(id))) fail(`Cancel deleted ${id}`);
+
+    await clickOn(row(r1), { button: "right" });
+    await until("the selection's menu once more", () =>
+      exists(`${menu}[data-menu-hosts="2"]`),
+    );
+    await clickOn(`${menu} [data-menu=move]`);
+    await until("the move dialog", () => exists(`${asking} [name=folder]`));
+    await cancelDialog();
+    await until("the dialog closed", async () => !(await exists(asking)));
+    if (json(await chosen()) !== json([odd, r1]))
+      fail("the dialogs changed the selection");
+    step(
+      "Edit setting listed the two files it would change, Delete named the count of 2 hosts and Move to opened; Cancel left every file and the selection as they were",
     );
 
     // Run snippet… on exactly those two: one runs, the other is skipped.
+    await clickOn(row(r1), { button: "right" });
+    await until("the selection's menu for the job", () =>
+      exists(`${menu}[data-menu-hosts="2"]`),
+    );
     await clickOn(`${menu} [data-menu=run-snippet]`);
     await until("the run-snippet tab", () => atStep("snippet"));
     const title = await evaluate(

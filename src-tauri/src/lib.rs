@@ -68,9 +68,10 @@ use enodix_core::steps::StepRuns;
 use enodix_core::template::Variables;
 use enodix_core::update::{InstallKind, UpdateChecker, UpdateSource, UpdateStatus};
 use enodix_core::workspace::{
-    folder_kind, EditError, EffectiveSettings, ExpandError, FilterView, Folder, FolderDeletion,
-    FolderKind, Host, HostButton, HostId, HostMove, HostWebLink, Moved, Problem, Protocol,
-    ResolvedHost, Role, SavedFilter, SavedJob, SearchResults, Settings, Snippet, Unavailable,
+    folder_kind, ConnectPlan, EditError, EffectiveSettings, ExpandError, FilterView, Folder,
+    FolderDeletion, FolderKind, Host, HostButton, HostFailure, HostId, HostMove, HostSelection,
+    HostWebLink, HostsDeleted, Moved, Problem, Protocol, ResolvedHost, Role, SavedFilter, SavedJob,
+    SearchResults, SettingEdit, SettingPlan, SettingWritten, Settings, Snippet, Unavailable,
     WatchOptions, Workspace, WorkspaceWatcher, WORKSPACE_FILE,
 };
 use serde::{Deserialize, Serialize};
@@ -1591,6 +1592,54 @@ fn host_move(app: AppHandle, id: HostId, folder: String) -> Result<Relocated<Hos
 #[tauri::command]
 fn host_delete(shell: State<'_, Shell>, id: HostId) -> Result<Edited<()>, String> {
     edit(&shell, |workspace| workspace.delete_host(&id))
+}
+
+/// What connecting to each host of a selection or a folder comes to: the
+/// hosts, the production ones, whether the count asks (#147). Opens nothing.
+#[tauri::command]
+fn hosts_connect_plan(
+    shell: State<'_, Shell>,
+    selection: HostSelection,
+) -> Result<ConnectPlan, String> {
+    read(&shell, |workspace| workspace.connect_plan(&selection))?.map_err(|error| error.to_string())
+}
+
+/// The files that writing `edit` to the hosts `ids` would change (#147).
+#[tauri::command]
+fn hosts_setting_plan(
+    shell: State<'_, Shell>,
+    ids: Vec<HostId>,
+    edit: SettingEdit,
+) -> Result<SettingPlan, String> {
+    read(&shell, |workspace| workspace.plan_setting(&ids, &edit))?
+        .map_err(|error| error.to_string())
+}
+
+/// Writes one setting to each of the hosts `ids` (#147).
+#[tauri::command]
+fn hosts_setting_write(
+    shell: State<'_, Shell>,
+    ids: Vec<HostId>,
+    setting: SettingEdit,
+) -> Result<Edited<SettingWritten>, String> {
+    edit(&shell, |workspace| workspace.write_setting(&ids, &setting))
+}
+
+/// Moves the hosts `ids` into a folder; the answer's result lists the hosts
+/// that could not be moved (#147).
+#[tauri::command]
+fn hosts_move(
+    app: AppHandle,
+    ids: Vec<HostId>,
+    folder: String,
+) -> Result<Relocated<Vec<HostFailure>>, String> {
+    relocate(&app, |workspace| workspace.move_hosts(&ids, &folder))
+}
+
+/// Deletes the files of the hosts `ids` (#147).
+#[tauri::command]
+fn hosts_delete(shell: State<'_, Shell>, ids: Vec<HostId>) -> Result<Edited<HostsDeleted>, String> {
+    edit(&shell, |workspace| workspace.delete_hosts(&ids))
 }
 
 /// Saves a host's fields, as edited in the side panel.
@@ -5315,6 +5364,11 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             host_rename,
             host_move,
             host_delete,
+            hosts_connect_plan,
+            hosts_setting_plan,
+            hosts_setting_write,
+            hosts_move,
+            hosts_delete,
             host_save,
             csv_import_read,
             csv_import_preview,
