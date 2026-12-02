@@ -1,0 +1,28 @@
+# PAM for sshd on the login node (#85). Password (pam_unix), then the
+# one-time code (pam_google_authenticator, "Verification code: "; `nullok`
+# lets an account with no secret file, `expired`, through that step).
+#
+# pam_faillock locks an account at two failed logins for 120 s. The suite
+# makes one wrong-code login and then a right one: the right one works only
+# if the app made exactly one attempt. A failure of either step jumps to
+# the `authfail` line; a success resets the count (`authsucc`).
+#
+# Unlock by hand: docker exec <node> faillock --user otp --reset
+auth    required                 pam_faillock.so preauth deny=2 unlock_time=120
+auth    [success=ok default=3]   pam_unix.so
+auth    [success=ok default=2]   pam_google_authenticator.so nullok
+auth    sufficient               pam_faillock.so authsucc
+auth    [default=die]            pam_deny.so
+auth    [default=die]            pam_faillock.so authfail deny=2 unlock_time=120
+
+account required                 pam_faillock.so
+account required                 pam_unix.so
+
+# An expired password (`chage -d 0`) makes pam_unix answer "new
+# authentication token required"; sshd then runs this on the session's
+# terminal, which is where the app's terminal shows "You are required to
+# change your password immediately".
+password required                pam_unix.so obscure yescrypt
+
+session required                 pam_limits.so
+session required                 pam_unix.so

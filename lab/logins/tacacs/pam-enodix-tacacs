@@ -1,0 +1,17 @@
+# PAM for tac_plus-ng's pammavis (#85). One answer comes from the user, the
+# password with the one-time code behind it: pam_google_authenticator takes
+# the code off the end (`forward_pass`) and hands the password on to
+# pam_unix (`use_first_pass`). Locks the account at two failed logins for
+# 120 s, as lab/logins/pam/pam-sshd does, so one wrong code is survivable and
+# two are not.
+#
+# Unlock by hand: docker exec <node> faillock --user enodixtac --reset
+auth    required                 pam_faillock.so preauth deny=2 unlock_time=120
+auth    [success=ok default=3]   pam_google_authenticator.so forward_pass
+auth    [success=ok default=2]   pam_unix.so use_first_pass
+auth    sufficient               pam_faillock.so authsucc
+auth    [default=die]            pam_deny.so
+auth    [default=die]            pam_faillock.so authfail deny=2 unlock_time=120
+
+account required                 pam_faillock.so
+account required                 pam_unix.so

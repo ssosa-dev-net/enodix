@@ -130,3 +130,33 @@ devices:
   #   platform: nxos
   #   address: 172.20.30.16
   #   password_env: ENODIX_LAB_NXOS_PASSWORD
+
+# Logins that ask a question (#85, lab/logins/, docs/dev/containerlab.md):
+# not devices, so no platform checks run on them; `lab_login_questions`
+# checks each. Kinds: pam-otp (PAM asks the password, then a one-time
+# code), pam-expired (the password has expired), tacacs-otp (a cEOS whose
+# logins a TACACS+ server decides; it asks one question, "Password+OTP: ",
+# for the password with the code behind it) and jump-otp (a device behind
+# the pam-otp node `via`, which asks its code as a jump host). The code is
+# the TOTP of the lab's fixed secret (the same as in
+# lab/logins/pam/start.sh); `otp_secret` or a fixed `code` change it. The
+# clocks of this computer and the nodes must agree to about 30 s. Every
+# login uses ENODIX_LAB_PASSWORD, the lab's own.
+login_nodes:
+  - name: pam1
+    kind: pam-otp
+    address: 172.20.30.31
+
+  - name: pam1-expired
+    kind: pam-expired
+    address: 172.20.30.31
+
+  - name: ceos-tacacs
+    kind: tacacs-otp
+    address: 172.20.30.41
+
+  # FRR's root login, reached through pam1: the jump host asks for the code.
+  - name: frr1-behind-pam1
+    kind: jump-otp
+    address: 172.20.30.13
+    via: pam1
