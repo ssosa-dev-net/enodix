@@ -4,6 +4,7 @@
 import { mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import ActivityDay from "./ActivityDay.svelte";
+import { liveJobs } from "./jobs.svelte";
 import type { ActivityEntry } from "./activity";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
 
@@ -69,8 +70,11 @@ test("the day's entries are listed as the core gives them, with who did them", a
     "steps",
     "run",
   ]);
-  expect(rows()[0].textContent).toContain(
-    "Paste: paste of 12 lines to 2 sessions",
+  expect(rows()[0].querySelector(".title")?.textContent).toBe(
+    "paste of 12 lines to 2 sessions",
+  );
+  expect(rows()[0].querySelector("[data-activity-who]")?.textContent).toContain(
+    "Paste",
   );
   expect(rows()[0].querySelector("[data-activity-who]")?.textContent).toContain(
     "ana@NOC-7",
@@ -118,4 +122,25 @@ test("a refusal is shown", async () => {
   expect(target.querySelector("[data-activity-error]")?.textContent).toContain(
     "cannot be read",
   );
+});
+
+test("it asks again when a job starts or ends", async () => {
+  shell.answer("activity_day", () => []);
+  await open();
+  expect(shell.called("activity_day")).toHaveLength(1);
+  // What the jobs store does when a job starts, and again when it ends.
+  liveJobs.revision += 1;
+  await settle();
+  expect(shell.called("activity_day")).toHaveLength(2);
+  liveJobs.revision += 1;
+  await settle();
+  expect(shell.called("activity_day")).toHaveLength(3);
+});
+
+test("it asks again when the window is focused again", async () => {
+  shell.answer("activity_day", () => []);
+  await open();
+  window.dispatchEvent(new Event("focus"));
+  await settle();
+  expect(shell.called("activity_day")).toHaveLength(2);
 });

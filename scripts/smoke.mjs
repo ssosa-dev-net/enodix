@@ -9455,11 +9455,12 @@ async function jobs({
       fail(`the runs listed: ${json(runs)}`);
     }
     // Today's activity (#153) lists the same runs, each with its operator.
+    // (It lists every workspace's runs: match ours by id.)
     await until("today's activity lists the three runs", async () => {
-      const kinds = await evaluate(
-        `[...document.querySelectorAll("${JOBS_SIDE} [data-activity-entry][data-activity-kind=run]")].map((e) => e.querySelector("[data-activity-who]").textContent)`,
+      const who = await evaluate(
+        `${json(runs.map((r) => r.id))}.map((id) => document.querySelector('${JOBS_SIDE} [data-activity-run="' + id + '"] [data-activity-who]')?.textContent ?? "")`,
       );
-      return kinds.length === 3 && kinds.every((who) => who.includes("@"));
+      return who.every((text) => text.includes("@"));
     });
     await clickOn(`${JOBS_SIDE} [data-activity-refresh]`);
     await until("today's activity after Refresh", () =>

@@ -31,6 +31,31 @@
     void refresh();
   });
 
+  // The list is of today: it is fetched again when the window comes back
+  // into view or focus, and when the date rolls over while it stays open
+  // (checked every minute).
+  const dayOf = () => new Date().toDateString();
+  let loadedOn = dayOf();
+  $effect(() => {
+    const again = () => {
+      loadedOn = dayOf();
+      void refresh();
+    };
+    const visible = () => {
+      if (document.visibilityState === "visible") again();
+    };
+    const tick = setInterval(() => {
+      if (dayOf() !== loadedOn) again();
+    }, 60_000);
+    window.addEventListener("focus", again);
+    document.addEventListener("visibilitychange", visible);
+    return () => {
+      clearInterval(tick);
+      window.removeEventListener("focus", again);
+      document.removeEventListener("visibilitychange", visible);
+    };
+  });
+
   function time(stamp: string) {
     const date = new Date(stamp);
     return Number.isNaN(date.getTime()) ? stamp : date.toLocaleTimeString();
@@ -59,10 +84,16 @@
   {:else}
     <ul aria-label="Today's activity, newest first">
       {#each entries as entry, index (index)}
-        <li data-activity-entry data-activity-kind={entry.kind}>
-          <span class="title">{KIND_NAMES[entry.kind]}: {entry.what}</span>
+        <li
+          data-activity-entry
+          data-activity-kind={entry.kind}
+          data-activity-run={entry.run}
+        >
+          <span class="title">{entry.what}</span>
           <span class="meta" data-activity-who
-            >{time(entry.at)} · {operatorLabel(entry.operator)}</span
+            >{KIND_NAMES[entry.kind]} · {time(entry.at)} · {operatorLabel(
+              entry.operator,
+            )}</span
           >
           {#if entry.hosts.length > 0}
             <span class="meta" data-activity-hosts
