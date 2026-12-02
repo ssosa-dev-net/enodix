@@ -11067,6 +11067,15 @@ async function fileTransfers({
       "An upload on a platform with a checksum command is checked on the device afterwards: the row says Verified with the checksum the device printed, which is the file's",
     );
     rmSync(remote("up3.cfg"), { force: true });
+    // The verify host's tab is done with: closed, so later counts of
+    // connections hold; the steps below are on r1's Files tab.
+    const verifyTab = await tabIdOf(tabOf(verifyHost));
+    await clickOn(`[data-tab-bar] [data-tab="${verifyTab}"] [data-tab-close]`);
+    await until(
+      "the verify host's Files tab closed",
+      async () => !(await exists(tabOf(verifyHost))),
+    );
+    await showTab(await tabIdOf(tabOf(r1)));
 
     // Drops: elsewhere does nothing; on the tab over an existing name asks
     // once for several, Cancel keeps the device's files, Replace sends.
