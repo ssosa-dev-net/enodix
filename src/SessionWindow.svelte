@@ -1194,8 +1194,8 @@
     onsend={async (name) => {
       if (activeTab !== null) await sendSnippet(activeTab, name);
     }}
-    onkeys={() => {
-      if (!asking) requestKeys();
+    onkeys={(mark) => {
+      if (!asking) requestKeys(mark);
     }}
   />
   <StatusLine

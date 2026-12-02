@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import ButtonBar from "./ButtonBar.svelte";
 import type { HostButton } from "./workspace";
 import { fakeShell, type FakeShell } from "../test/shell";
+import { askForKeys } from "./keys";
 
 let component: ReturnType<typeof mount> | null = null;
 let shell: FakeShell;
@@ -47,6 +48,8 @@ afterEach(() => {
 });
 
 let keysGiven = 0;
+/** The mark the bar handed back with the keys, last time. */
+let keysMark: number | null = null;
 let folded: boolean[] = [];
 
 async function show(
@@ -63,7 +66,10 @@ async function show(
     props: {
       source,
       onsend,
-      onkeys: () => (keysGiven += 1),
+      onkeys: (mark: number) => {
+        keysGiven += 1;
+        keysMark = mark;
+      },
       hidden,
       onhidden: (value: boolean) => folded.push(value),
     },
@@ -182,6 +188,26 @@ describe("keys", () => {
     button("show version")!.click();
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(keysGiven).toBe(1);
+  });
+
+  test("a user who moves the keys while a send waits keeps them (#141)", async () => {
+    let finish: () => void = () => {};
+    await show(
+      { host: "Europe/r1.yaml" },
+      [],
+      false,
+      () => new Promise<void>((resolve) => (finish = resolve)),
+    );
+    button("show version")!.click();
+    // The user clicks into another field while the send waits.
+    const field = document.body.appendChild(document.createElement("input"));
+    field.focus();
+    finish();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(keysGiven).toBe(1);
+    // The mark predates the move, so asking with it takes nothing.
+    expect(askForKeys(keysMark!)).toBe(false);
+    field.remove();
   });
 
   test("a pin naming no snippet gives no keys and sends nothing", async () => {

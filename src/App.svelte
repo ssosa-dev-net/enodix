@@ -2773,9 +2773,9 @@
     onsend={async (name) => {
       await sendSnippet(name);
     }}
-    onkeys={() => {
+    onkeys={(mark) => {
       // A question about variables is the window's now.
-      if (!asking) requestKeys();
+      if (!asking) requestKeys(mark);
     }}
   />
   <StatusLine

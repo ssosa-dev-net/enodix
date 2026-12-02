@@ -13,6 +13,7 @@
     type HostButton,
   } from "./workspace";
   import { inventory } from "./inventory.svelte";
+  import { keyMark } from "./keys";
 
   interface Props {
     /** Whose pins: a host of the open workspace, or a session of a session
@@ -22,7 +23,7 @@
      * the send is over (or refused, or waits for the user's answer). */
     onsend: (name: string) => void | Promise<void>;
     /** After a send, on every path: hand the keys back to the terminal. */
-    onkeys: () => void;
+    onkeys: (mark: number) => void;
     /** The bar is folded to a strip. */
     hidden: boolean;
     /** The user folds or unfolds the bar. */
@@ -52,12 +53,15 @@
 
   async function click(button: HostButton) {
     if (!button.snippet) return;
+    // The keys go back only if the user has not moved them while the send
+    // waited (#141: work that waits asks with a mark taken first).
+    const mark = keyMark();
     try {
       await onsend(button.snippet.name);
     } catch {
       // The window reports its own failures; the keys go back all the same.
     }
-    onkeys();
+    onkeys(mark);
   }
 
   /** The mouse leaves the keys where they were (the terminal), as the
@@ -117,7 +121,7 @@
         onmousedown={keepKeys}
         onclick={() => {
           onhidden(false);
-          onkeys();
+          onkeys(keyMark());
         }}
       >
         <ChevronUp size={12} aria-hidden="true" />
@@ -158,7 +162,7 @@
         onmousedown={keepKeys}
         onclick={() => {
           onhidden(true);
-          onkeys();
+          onkeys(keyMark());
         }}
       >
         <ChevronDown size={12} aria-hidden="true" />
