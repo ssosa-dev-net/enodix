@@ -352,8 +352,9 @@ const PASSWORD_PROMPT: &str = r"(?i)password:\s*$";
 
 /// The line of a pager waiting for a key, as the platforms' devices show it
 /// (`--More--`, ` --More-- `, `-- More --`, `---(more)---`, `---(more 34%)---`,
-/// `<--- More --->`), matched whole.
-const PAGER: &str = r"(?i)(--+\s*more\s*--+|--+\s*\(more(\s+\d+%)?\)\s*--+|<-+\s*more\s*-+>)";
+/// `<--- More --->`, util-linux `--More--(34%)`), matched whole.
+const PAGER: &str =
+    r"(?i)(--+\s*more\s*--+(\(\d+%\))?|--+\s*\(more(\s+\d+%)?\)\s*--+|<-+\s*more\s*-+>)";
 
 /// IOS-style error lines: a `%` message that says the command was refused
 /// (`% Invalid input`, `% Incomplete command`, `% Ambiguous command`,

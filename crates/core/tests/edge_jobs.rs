@@ -1441,6 +1441,8 @@ fn the_built_in_pager_pattern_matches_pager_lines_only() {
             " --More-- ",
             "---(more)---",
             "---(more 34%)---",
+            "--More--(34%)",
+            " --More--(5%) ",
             "-- More --",
             "<--- More --->",
         ] {
@@ -1452,6 +1454,7 @@ fn the_built_in_pager_pattern_matches_pager_lines_only() {
             "more",
             "-- Moreover --",
             "1 --More-- 2",
+            "--More--(x%)",
         ] {
             assert!(!pattern.is_match(line), "{}: {line:?}", platform.name);
         }
@@ -1513,4 +1516,77 @@ async fn a_pager_is_answered_and_taken_out_of_the_output() {
     assert!(ran
         .failure("quiet.yaml")
         .contains("the device showed nothing more for 1 s"));
+}
+
+/// Runs the snippet `name` on `r1.yaml` of `lab` with paging on, approving
+/// what the plan needs.
+async fn run_paged(lab: &Lab, name: &str) -> support::jobs::Ran {
+    let plan = lab.plan(&one("r1.yaml"), &snippet(name));
+    let options = JobOptions {
+        approvals: approving(&plan),
+        ..quick()
+    };
+    run(&support::manager(), plan, options, WAIT * 3).await
+}
+
+/// The platforms file of the tests below: paging stays on.
+const PAGING_ON: &str = "frr:\n  disable_paging: ''\n";
+
+/// An unfinished line that is the text just sent (a device that redraws
+/// the line and stays quiet) is never taken for a pager, even when the
+/// pattern matches the whole line, prompt and text.
+#[tokio::test]
+async fn a_pager_pattern_is_not_answered_in_the_echo_of_the_line_sent() {
+    let device = TestSshServer::start_device("r1").await;
+    let lab = Lab::new(&[
+        (
+            "_platforms.yaml",
+            "frr:\n  disable_paging: ''\n  pager_pattern: '.*--More--'\n".into(),
+        ),
+        // Quiet for longer than the settle time after the redraw.
+        ("_snippets.yaml", "Echo: \"retype 700 --More--\"\n".into()),
+        ("r1.yaml", host(&device, "frr", "")),
+    ]);
+    let ran = run_paged(&lab, "Echo").await;
+    let host = ran.result("r1.yaml");
+    assert_eq!(host.state, HostState::Done, "{}", host.output);
+    // Nothing was answered or cleared: the redrawn line is kept.
+    assert_eq!(
+        host.output,
+        "r1# retype 700 --More--\nr1# retype 700 --More--\nr1#\n"
+    );
+}
+
+/// IOS wipes its `--More--` with backspaces, blanks and backspaces: the
+/// pager is answered and nothing of it is kept.
+#[tokio::test]
+async fn a_pager_wiped_as_ios_does_is_answered_and_not_kept() {
+    let device = TestSshServer::start_device("r1").await;
+    device.quirks().erase_like_ios();
+    let lab = Lab::new(&[
+        ("_platforms.yaml", PAGING_ON.into()),
+        ("_snippets.yaml", "Long: lines 60\n".into()),
+        ("r1.yaml", host(&device, "frr", "")),
+    ]);
+    let ran = run_paged(&lab, "Long").await;
+    let host = ran.result("r1.yaml");
+    assert_eq!(host.state, HostState::Done, "{}", host.output);
+    let all: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+    assert_eq!(host.output, format!("r1# lines 60\n{all}r1#\n"));
+}
+
+/// A pager line that arrives in two reads is answered once it is whole.
+#[tokio::test]
+async fn a_pager_split_across_two_reads_is_answered() {
+    let device = TestSshServer::start_device("r1").await;
+    let lab = Lab::new(&[
+        ("_platforms.yaml", PAGING_ON.into()),
+        ("_snippets.yaml", "Split: splitmore 60 100\n".into()),
+        ("r1.yaml", host(&device, "frr", "")),
+    ]);
+    let ran = run_paged(&lab, "Split").await;
+    let host = ran.result("r1.yaml");
+    assert_eq!(host.state, HostState::Done, "{}", host.output);
+    let all: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+    assert_eq!(host.output, format!("r1# splitmore 60 100\n{all}r1#\n"));
 }

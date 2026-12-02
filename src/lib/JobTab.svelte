@@ -10,6 +10,7 @@
     cancelJob,
     DEFAULT_COMMAND_SECONDS,
     DEFAULT_PARALLEL,
+    DEFAULT_FILE_PARALLEL,
     DEFAULT_QUIET_SECONDS,
     listScripts,
     MAX_PARALLEL,
@@ -143,8 +144,10 @@
   let refused = $state(false);
   /** How many hosts run at once. */
   let parallel = $state<number | null>(
-    initial?.defaultParallel ?? DEFAULT_PARALLEL,
+    initial?.settings?.parallel ?? initial?.defaultParallel ?? DEFAULT_PARALLEL,
   );
+  /** What a saved job set for itself: kept even when it equals the default. */
+  const savedParallel = initial?.settings?.parallel ?? null;
   const parallelValid = $derived(
     parallel !== null &&
       Number.isInteger(parallel) &&
@@ -172,7 +175,11 @@
   const settings = $derived<JobSettings>({
     ...(timed && quiet !== null ? { quietTimeout: quiet } : {}),
     ...(timed && longest !== null ? { commandTimeout: longest } : {}),
-    ...(parallel !== null && parallel !== (sending ? 3 : DEFAULT_PARALLEL)
+    ...(parallel !== null &&
+    (parallel === savedParallel ||
+      parallel !==
+        (plan?.defaultParallel ??
+          (sending ? DEFAULT_FILE_PARALLEL : DEFAULT_PARALLEL)))
       ? { parallel }
       : {}),
   });

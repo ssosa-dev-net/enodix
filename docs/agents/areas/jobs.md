@@ -280,7 +280,7 @@ Cancelled`. A `HostKey` question is answered `Cancel` and a login
   the rename keeps them too. A pager: `HostWork.pace.pager` (the definition's
   `pager_pattern`, built in `PAGER` for all six) is compiled whole-line into
   `Patterns.pager`; `wait_for` treats the line being shown matching it, and
-  not ending with the line just sent (`last_sent`), as a pager once nothing
+  not ending with the line just sent (`last_sent`, set by `HostRunner::send`; prompt and typed text, or the typed text alone, is never a pager), as a pager once nothing
   arrives for `PAGER_SETTLE` (200 ms): it writes a space to the session
   (`HostRunner.session`), calls `PlainText::clear_line` (so the pager text is
   never kept, whatever erase sequence the device sends after it) and counts
@@ -289,8 +289,10 @@ Cancelled`. A `HostKey` question is answered `Cancel` and a login
   `pager_pattern` is never answered (the host fails as before after the quiet
   time). Tests (`edge_jobs.rs`): quiet time and precedence, longest command,
   hosts at once, settings checks and old saved jobs, built-in pager forms,
-  pager answered (output exactly the numbered lines) and not answered inside
-  echoed input or with the pattern cleared; `saved_jobs.rs` round trip;
+  pager answered (output exactly the numbered lines), the IOS backspace erase
+  form, a pager line split across two reads (`splitmore`), `--More--(34%)`,
+  and not answered in a redrawn line that is the text sent (`retype`, which
+  fails without `last_sent`) or with the pattern cleared; `saved_jobs.rs` round trip;
   `JobTab.test.ts`; the lab: `lab_pager` (`Check::Pager`: `paging_on` then
   `paging_command`; passes against the device-mode server in
   `containerlab.rs`, NOT run on the lab). Smoke: the two inputs and the

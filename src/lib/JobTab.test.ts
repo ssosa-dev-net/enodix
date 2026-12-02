@@ -254,3 +254,39 @@ test("pre-flight shows each host's times and where they come from, and sets the 
   expect(quiet.getAttribute("aria-invalid")).toBe("true");
   expect(start().disabled).toBe(true);
 });
+
+test("a saved job whose hosts at once equal the default keeps them when saved again (#157)", async () => {
+  const plan = planned(1, SNIPPET, true);
+  plan.settings = { parallel: 10 };
+  shell.answer("saved_job_secret_answers", () => []);
+  shell.answer("saved_job_save", () => ({ value: null, workspace: null }));
+  const subject = addDraft({
+    kind: "snippet",
+    target: { kind: "folder", path: "" },
+    label: "lab",
+    planned: plan,
+  });
+  component = mount(JobTab, {
+    target: document.body.appendChild(document.createElement("div")),
+    props: { subject, onclose: () => {} },
+  });
+  await settle();
+
+  const parallel = document.querySelector<HTMLInputElement>(
+    '[name="job-parallel"]',
+  )!;
+  expect(parallel.value).toBe("10");
+  document.querySelector<HTMLButtonElement>('[data-save-job="open"]')!.click();
+  await settle();
+  const name = document.querySelector<HTMLInputElement>(
+    '[name="save-job-name"]',
+  )!;
+  name.value = "Again";
+  name.dispatchEvent(new Event("input", { bubbles: true }));
+  document.querySelector<HTMLButtonElement>('[data-save-job="save"]')!.click();
+  await settle();
+  const saved = shell.called("saved_job_save");
+  expect(saved[saved.length - 1].args).toMatchObject({
+    job: { settings: { parallel: 10 } },
+  });
+});

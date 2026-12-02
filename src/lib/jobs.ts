@@ -288,6 +288,8 @@ export function forgetPlan(plan: number) {
 /** How many hosts a job runs at once unless the user says otherwise (a
  * file job: its plan's `defaultParallel`, 3). */
 export const DEFAULT_PARALLEL = 10;
+/** The same for a file job. */
+export const DEFAULT_FILE_PARALLEL = 3;
 /** The most hosts a job may run at once. */
 export const MAX_PARALLEL = 50;
 

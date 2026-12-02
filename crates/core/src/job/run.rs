@@ -972,7 +972,7 @@ impl HostRunner {
                 None => None,
             },
             pager: match &host.work.pace.pager {
-                Some(pattern) => Some(compile(format!(r"\A[ 	]*(?:{pattern})[ 	]*\z"), "pager")?),
+                Some(pattern) => Some(compile(format!(r"\A[ \t]*(?:{pattern})[ \t]*\z"), "pager")?),
                 None => None,
             },
         })
@@ -1071,6 +1071,7 @@ impl HostRunner {
         patterns: &Patterns,
         expect: Expect,
     ) -> Result<Shown, NoPrompt> {
+        self.last_sent = line.trim().to_string();
         if self
             .manager
             .write(id, format!("{line}\r").into_bytes())
