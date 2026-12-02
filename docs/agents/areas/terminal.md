@@ -1295,8 +1295,22 @@ Core (`crates/core/src/activity.rs`, `logging.rs`, `steps.rs`,
 - Tests: `tests/who_ran_what.rs` (log lines before the first line and after
   the end, off by setting, confirmed vs cancelled vs unasked pastes, list
   order, bad day, torn line), `tests/job_results.rs`.
-- Known limits / left for part 2 of #153: the small view in the app that
-  shows the day's list (and its vitest and smoke steps); 
-  A session opened by hand (no workspace host) is named
+- Known limits: a session opened by hand (no workspace host) is named
   "session N" in the list. Steps record only their start (their end is in
   the session log).
+
+- Interface (#153 part 2): `src/lib/activity.ts` (wrapper over `activity_day`,
+  types, `operatorLabel`) and `ActivityDay.svelte`, the "Today" section at the
+  bottom of the Jobs side view (`JobsSideView.svelte`; shown without a
+  workspace too, the list being per user). Markers: `data-activity`,
+  `data-activity-entry` + `data-activity-kind`, `-who`, `-hosts`, `-outcome`,
+  `-empty`, `-error`, `data-activity-refresh`, and `data-activity-answers` on the section (how many answers were shown: the smoke test's proof that Refresh asked, since Tauri's `invoke` is read-only and cannot be wrapped). Fetched on mount, on
+  `liveJobs.revision`, by Refresh, when the window gets focus, when it
+  becomes visible and when the date changes while open (checked every
+  minute); no event announces steps or pastes. Answers are numbered and
+  an older one landing late is dropped; the loading line shows only while
+  there is no error.
+  Tests: `ActivityDay.test.ts`; smoke: the Jobs side view step lists the
+  three runs with `user@computer` and proves Refresh asks again through `data-activity-answers`. Known limit: today
+  only; no day picker, runs do not open from the list (the Past runs list
+  does that).

@@ -1596,3 +1596,5 @@ run).
   the focus rule count as an open question). `FolderApprovalNotice.svelte`
   sits in the bottom notices after `AgentRequestNotice`. The host-key card
   has `[data-host-key-moved]`.
+
+- Jobs side view: ends with the Today section (`ActivityDay.svelte`, #153; see `terminal.md`, "Who ran what").

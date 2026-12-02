@@ -5,6 +5,7 @@
   // first. A run opens in a tab (its job's own tab if that is still open);
   // a running one can be cancelled from here.
   import Square from "@lucide/svelte/icons/square";
+  import ActivityDay from "./ActivityDay.svelte";
   import SavedJobsPanel from "./SavedJobsPanel.svelte";
   import {
     cancelJob,
@@ -179,6 +180,8 @@
       {/if}
     </section>
   {/if}
+
+  <ActivityDay />
 </div>
 
 <style>
