@@ -139,7 +139,7 @@
     display: flex;
     flex-direction: column;
     height: 14rem;
-    max-height: 50vh;
+    max-height: 50%;
     min-height: 0;
     background: var(--dialog);
     border-top: 1px solid var(--border-strong);
