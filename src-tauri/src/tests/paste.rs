@@ -125,6 +125,45 @@ fn a_production_hosts_paste_asks_whatever_the_window_claims_and_waits_for_the_ye
 }
 
 #[test]
+fn the_yes_to_a_paste_is_noted_in_the_days_list_by_the_core() {
+    // #153: the window only says yes; the core writes who pasted what.
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(
+        &server,
+        "environment: production
+",
+    );
+    let app = TestApp::start();
+    let session = connect(&app, &root);
+    let planned = plan(
+        &app,
+        session.id,
+        "one
+two
+",
+        Value::Null,
+    );
+    assert_eq!(planned["confirm"], true, "{planned}");
+    assert_eq!(app.call("activity_day", json!({})), json!([]));
+
+    assert_eq!(
+        app.call("paste_approve", json!({ "token": planned["token"] })),
+        json!(true)
+    );
+    let day = app.call("activity_day", json!({}));
+    let entries = day.as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{day}");
+    assert_eq!(entries[0]["kind"], "paste");
+    assert_eq!(entries[0]["what"], "paste of 2 lines");
+    assert_eq!(entries[0]["hosts"], json!(["r1"]));
+    assert!(entries[0]["operator"]["user"]
+        .as_str()
+        .is_some_and(|u| !u.is_empty()));
+    assert!(!day.to_string().contains("one"), "{day}");
+    session.close();
+}
+
+#[test]
 fn a_paste_planned_for_the_sessions_shown_is_asked_on_production_and_sent_as_planned() {
     // The command window's third target (#119): several sessions that are
     // not the multi-send group, one plan, one token.

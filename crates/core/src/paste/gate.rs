@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::{plan_group_paste, plan_paste, GroupPastePlan, PastePlan, PasteRules, PasteSafety};
+use crate::activity::{lines_digest, paste_text, ActivityLog};
 use crate::session::{Encoding, SessionId, SessionManager, SessionRecords};
 use crate::workspace::Workspace;
 
@@ -308,6 +309,80 @@ impl PasteGate {
             grant.approved = !grant.refused;
             !grant.refused
         })
+    }
+
+    /// [`Self::approve`], and says so (#153): a line "--- paste of 12 lines
+    /// confirmed ---" in the log of each session the plan is for (when its
+    /// host's `log_actions` setting is on, see
+    /// [`SessionManager::log_note`]), and an entry in `activity`, the day's
+    /// list of what was done (the paste's line count, the sessions' names
+    /// and a digest of the lines, never the text). This is the entry point
+    /// for the user's yes. Nothing is written when the plan is not approved
+    /// (an unknown token, or text the device cannot hold), or when it was
+    /// approved already.
+    pub fn approve_noted(
+        &self,
+        token: &PasteToken,
+        manager: &SessionManager,
+        activity: Option<&ActivityLog>,
+    ) -> bool {
+        let noted = {
+            let mut grants = self.lock();
+            let Some(grant) = grants.get_mut(token) else {
+                return false;
+            };
+            let was = grant.approved;
+            grant.approved = !grant.refused;
+            if grant.refused {
+                return false;
+            }
+            if was {
+                return true;
+            }
+            let mut sessions: Vec<(SessionId, &Lines)> = grant
+                .sessions
+                .iter()
+                .map(|(session, lines)| (*session, lines))
+                .collect();
+            sessions.sort_by_key(|(session, _)| session.0);
+            let count = sessions
+                .iter()
+                .map(|(_, l)| l.lines.len())
+                .max()
+                .unwrap_or(0);
+            let digest = lines_digest(
+                sessions
+                    .iter()
+                    .flat_map(|(_, l)| l.lines.iter().map(String::as_str)),
+            );
+            (
+                sessions
+                    .iter()
+                    .map(|(session, _)| *session)
+                    .collect::<Vec<_>>(),
+                count,
+                digest,
+            )
+        };
+        let (sessions, count, digest) = noted;
+        let what = paste_text(count);
+        for session in &sessions {
+            manager.log_note(*session, &format!("--- {what} confirmed ---"));
+        }
+        if let Some(activity) = activity {
+            let names: Vec<String> = sessions
+                .iter()
+                .map(|session| {
+                    manager.origin(*session).ok().flatten().map_or_else(
+                        || format!("session {}", session.0),
+                        |o| o.name().to_string(),
+                    )
+                })
+                .collect();
+            // Never holds up the paste: a record that cannot be kept is lost.
+            let _ = activity.paste_confirmed(count, &names, &digest);
+        }
+        true
     }
 
     /// The plan of `token` is not sent (the user cancelled): forgotten.

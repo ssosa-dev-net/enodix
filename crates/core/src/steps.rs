@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::activity::ActivityLog;
 use crate::layout::InputOrigin;
 use crate::logging::PlainText;
 use crate::paste::{confirms_steps, shown_characters, PasteSafety};
@@ -329,6 +330,7 @@ impl Steps {
             stops,
             prompt,
             prompt_end,
+            name: String::new(),
         })
     }
 }
@@ -424,6 +426,9 @@ pub struct StepsPlan {
     prompt: String,
     /// The prompt at the end of the line being shown.
     prompt_end: Regex,
+    /// The snippet they come from, for the record of who ran what (#153);
+    /// not part of the digest. Empty when not known.
+    name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -447,6 +452,14 @@ struct PlannedAnswer {
 }
 
 impl StepsPlan {
+    /// The same plan, said to come from the snippet `name` (what the
+    /// session log and the activity list call it, #153).
+    #[must_use]
+    pub fn named(mut self, name: &str) -> Self {
+        self.name = name.to_string();
+        self
+    }
+
     /// How many steps there are.
     pub fn len(&self) -> usize {
         self.steps.len()
@@ -653,6 +666,26 @@ pub enum RunEnd {
 }
 
 impl RunEnd {
+    /// How it ended in a few words, no line of it quoted (for the session
+    /// log, #153).
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Finished => "every step ran".into(),
+            Self::Stopped { step, .. } => format!("stopped by the device at step {}", step + 1),
+            Self::TimedOut { step, .. } => format!("timed out at step {}", step + 1),
+            Self::CalledOff { step, by, .. } => format!(
+                "called off at step {} ({})",
+                step + 1,
+                match by {
+                    CalledOff::User => "by the user",
+                    CalledOff::Input => "by typed input",
+                    CalledOff::Paste => "by a paste",
+                }
+            ),
+            Self::SessionEnded { step, .. } => format!("the session ended at step {}", step + 1),
+        }
+    }
+
     /// What the user is told.
     pub fn message(&self) -> String {
         let at = |step: usize, line: &Option<String>| match line {
@@ -759,6 +792,8 @@ pub enum StartError {
 #[derive(Clone, Default)]
 pub struct StepRuns {
     inner: Arc<Mutex<Runs>>,
+    /// Where each run is noted for the day's list, if kept (#153).
+    activity: Option<ActivityLog>,
 }
 
 #[derive(Default)]
@@ -778,6 +813,13 @@ struct Running {
 impl StepRuns {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The same runs, each noted in `activity` when it starts (#153).
+    #[must_use]
+    pub fn with_activity(mut self, activity: ActivityLog) -> Self {
+        self.activity = Some(activity);
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, Runs> {
@@ -843,6 +885,18 @@ impl StepRuns {
         drop(runs);
         // No anti-idle string is typed between the lines of the run.
         manager.step_run_sessions().insert(session);
+        // Who ran what (#153): in the day's list and in the session's log,
+        // before the first line goes out.
+        let what = crate::activity::steps_text(&plan.name, plan.len());
+        manager.log_note(session, &format!("--- {what}, started ---"));
+        if let Some(activity) = &self.activity {
+            let name = manager.origin(session).ok().flatten().map_or_else(
+                || format!("session {}", session.0),
+                |origin| origin.name().to_string(),
+            );
+            // Never holds up the run: a record that cannot be kept is lost.
+            let _ = activity.steps_started(&plan.name, plan.len(), &name, &plan.digest());
+        }
 
         let manager = manager.clone();
         let runs = self.clone();
@@ -870,6 +924,10 @@ impl StepRuns {
                 all.running.remove(&session);
             }
             drop(all);
+            runner.manager.log_note(
+                session,
+                &format!("--- {what}, ended: {} ---", end.summary()),
+            );
             let message = end.message();
             report(RunEvent::Ended { end, message });
         });

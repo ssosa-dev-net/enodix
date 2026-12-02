@@ -517,6 +517,31 @@ pub struct PlannedLine {
 type Sent = (LineKind, String, String);
 
 impl PlannedHost {
+    /// A digest of what the host is sent as pre-flight shows it, secrets
+    /// hidden, for the record of a run (#153): SHA-256 in hex over each
+    /// line's kind and shown text. `None` for a job that sends no lines (a
+    /// script, a file) or while variables are missing.
+    fn sent_digest(&self, missing: bool) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let sent = self.sent(missing);
+        if sent.is_empty() {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        for (kind, shown, _) in &sent {
+            for text in [format!("{kind:?}"), shown.clone()] {
+                hash.update((text.len() as u64).to_le_bytes());
+                hash.update(text.as_bytes());
+            }
+        }
+        Some(
+            hash.finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        )
+    }
+
     /// What the run sends, in the order it sends it.
     fn sent(&self, missing: bool) -> Vec<Sent> {
         let work = &self.work;

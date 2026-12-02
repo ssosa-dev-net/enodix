@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use enodix_core::activity::{ActivityEntry, ActivityLog};
 use enodix_core::app_state::{resolved_path, same_folder, AppState, KnownWorkspace};
 use enodix_core::approvals::Approvals;
 use enodix_core::configs::{
@@ -2702,6 +2703,18 @@ fn job_runs(shell: State<'_, Shell>, runs: State<'_, Runs>) -> Result<RunsView, 
     })
 }
 
+/// What was done on `day` (`YYYY-MM-DD`; none: today) from this computer,
+/// newest first: job runs, snippet steps and confirmed pastes (#153).
+#[tauri::command]
+fn activity_day(
+    activity: State<'_, ActivityLog>,
+    day: Option<String>,
+) -> Result<Vec<ActivityEntry>, String> {
+    activity
+        .day(&day.unwrap_or_else(ActivityLog::today))
+        .map_err(|error| error.to_string())
+}
+
 /// The preview last made of a "Fill in from devices" run: applying it
 /// writes what it showed (compared again with the hosts as they are then).
 struct EnrichPreviews(Mutex<Option<KeptPreview>>);
@@ -4991,8 +5004,15 @@ fn paste_plan_sessions(
 
 /// The user said yes to the paste of `token` (#116): its lines may go out.
 #[tauri::command]
-fn paste_approve(gate: State<'_, PasteGate>, token: PasteToken) -> bool {
-    gate.approve(&token)
+fn paste_approve(
+    gate: State<'_, PasteGate>,
+    manager: State<'_, SessionManager>,
+    activity: State<'_, ActivityLog>,
+    token: PasteToken,
+) -> bool {
+    // The core notes the paste in the sessions' logs and the day's list
+    // (#153).
+    gate.approve_noted(&token, &manager, Some(&activity))
 }
 
 /// The paste of `token` is not sent (cancelled): forgotten.
@@ -5584,7 +5604,6 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(SessionRelays::new());
             app.manage(SessionRecords::new());
             app.manage(AutoReconnects::new());
-            app.manage(StepRuns::new());
             app.manage(enodix_core::paste::PasteWaits::new());
             app.manage(CsvFile(Mutex::new(None)));
             app.manage(NornirFiles(Mutex::new(None)));
@@ -5594,7 +5613,12 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(EnrichPreviews(Mutex::new(None)));
             // Job runs are per user, in the local data folder, keyed by
             // workspace id.
-            let runs = RunStore::new(folders.jobs.clone());
+            let version = app.package_info().version.to_string();
+            let runs = RunStore::new(folders.jobs.clone()).with_app_version(&version);
+            // What was done from this computer, for the day's list (#153).
+            let activity = ActivityLog::new(runs.clone()).with_app_version(&version);
+            app.manage(StepRuns::new().with_activity(activity.clone()));
+            app.manage(activity);
             // Runs kept before secret answers were left out are cleaned
             // of them, once (#94).
             app.manage(RunsCleaned(Mutex::new(runs.clean_secret_answers_once())));
@@ -5826,6 +5850,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             saved_job_secret_answers,
             saved_job_plan,
             job_runs,
+            activity_day,
             job_run,
             job_run_output,
             job_run_search,

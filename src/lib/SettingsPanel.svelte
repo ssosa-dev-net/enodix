@@ -494,6 +494,16 @@
         "included, to a .raw file beside the text log. It rotates and is deleted " +
         "with it, and holds anything the device shows, passwords included if it " +
         "echoes them. Off by default.",
+      key: "log_actions",
+      label: "Log what the app did",
+      input: { kind: "choice", options: ON_OFF },
+      own: (s) => flag(s.log_actions),
+      set: (s, v) => ({ ...s, log_actions: toFlag(v) }),
+      effective: (e) => e.log_actions,
+      note:
+        "Writes a line into the session log when snippet steps run in the session " +
+        "and when a paste you confirmed goes out, for example " +
+        "'--- paste of 12 lines confirmed ---'. Has no effect while logging is off.",
     },
     {
       key: "backup_on_login",

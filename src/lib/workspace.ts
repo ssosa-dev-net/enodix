@@ -129,6 +129,7 @@ export interface Settings {
   log_keep_days: number | null;
   /** Whether the bytes as received are also logged, to a raw file. */
   log_raw: boolean | null;
+  log_actions: boolean | null;
   /** Whether SSH sessions save the configuration once connected. */
   backup_on_login: boolean | null;
   /** Versions the config history keeps (0 or null: all). */
@@ -211,6 +212,7 @@ export interface EffectiveSettings {
   log_keep_days: Effective<number>;
   /** Off by default. */
   log_raw: Effective<boolean>;
+  log_actions: Effective<boolean>;
   /** Off by default. */
   backup_on_login: Effective<boolean>;
   /** 0 (keep all) by default. */

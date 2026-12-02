@@ -42,7 +42,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 use crate::known_hosts::{HostKey, KnownHosts};
-use crate::logging::{LogDetails, LogFailure, LogReporter, Logger, SessionLog};
+use crate::logging::{LogDetails, LogFailure, LogNotes, LogReporter, Logger, SessionLog};
 pub use crate::workspace::{Encoding, TerminalType};
 pub use agent::{list_agent_keys, AgentKey};
 pub use agent_approval::{
@@ -1140,6 +1140,8 @@ struct SessionHandle {
     forwards: Arc<forward::Forwards>,
     /// Who watches its output beside its consumer (#23).
     watchers: Arc<Watchers>,
+    /// Where notes for its log go (#153).
+    log_notes: Arc<LogNotes>,
 }
 
 /// What [`SessionManager::write_to_each`] did, per session, in the order
@@ -1570,6 +1572,7 @@ impl SessionManager {
         let connected = Arc::new(AtomicBool::new(false));
         let forwards = Arc::new(forward::Forwards::default());
         let watchers = Arc::new(Watchers::new());
+        let log_notes = Arc::new(LogNotes::default());
         entry.open = Some(SessionHandle {
             commands: command_tx,
             input: Arc::new(InputQueue::default()),
@@ -1577,6 +1580,7 @@ impl SessionManager {
             connected: connected.clone(),
             forwards: forwards.clone(),
             watchers: watchers.clone(),
+            log_notes: log_notes.clone(),
         });
 
         // The task holds the manager weakly so that dropping the last manager
@@ -1660,6 +1664,7 @@ impl SessionManager {
                 log,
                 log_details,
                 logger: None,
+                log_notes,
                 connected,
                 watchers,
                 when_connected,
@@ -1942,6 +1947,23 @@ impl SessionManager {
         Ok(session.watchers.watch())
     }
 
+    /// Writes `text` as a line of its own into the log of the session
+    /// `id`, after what the device had shown (#153): "--- paste of 12 lines
+    /// confirmed ---". `false` when it is not written: no such session, it
+    /// is not logged, its `log_actions` setting is off, or the log is not
+    /// started or gave up. Never part of the output the terminal or the
+    /// watchers get.
+    pub fn log_note(&self, id: SessionId, text: &str) -> bool {
+        let notes = {
+            let sessions = self.inner.sessions();
+            match open_session(&sessions, id) {
+                Ok(session) => session.log_notes.clone(),
+                Err(_) => return false,
+            }
+        };
+        notes.note(text)
+    }
+
     /// The number of the session `id`'s latest connection: another after
     /// each reconnect, never one an earlier connection had. `None`: no such
     /// session.
@@ -2212,6 +2234,8 @@ struct Link {
     /// What the log's header says about the connection.
     log_details: LogDetails,
     logger: Option<Logger>,
+    /// Shared with the manager's handle: where notes for the log go.
+    log_notes: Arc<LogNotes>,
     /// Shared with the manager's handle: set once connected.
     connected: Arc<AtomicBool>,
     /// Shared with the manager's handle: given a copy of the output.
@@ -2383,7 +2407,10 @@ impl Link {
                 let _ = events.send(SessionEvent::LogFailed(failure));
             });
             match Logger::start(&log, reporter, self.log_details.clone()) {
-                Ok(logger) => self.logger = Some(logger),
+                Ok(logger) => {
+                    logger.offer_notes(&self.log_notes);
+                    self.logger = Some(logger);
+                }
                 Err(failure) => self.log_failed(failure),
             }
         }

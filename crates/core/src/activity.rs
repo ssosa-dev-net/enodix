@@ -1,0 +1,317 @@
+//! Who ran what (#153): the record of what was sent to devices from this
+//! computer, as one list for a day.
+//!
+//! Three kinds of thing are in it:
+//!
+//! - a **job run**, which the run store keeps already ([`StoredRun`]: its
+//!   operator, step, target and each host's times and outcome); the list
+//!   reads it from there, so a run is never kept twice;
+//! - a **snippet's steps** run on one session ([`crate::steps::StepRuns`]);
+//! - a **paste the user confirmed** into one session or several, the
+//!   multi-send group's included ([`crate::paste::PasteGate::approve_noted`]).
+//!
+//! The last two are appended here, one JSON line each, to a file per local
+//! day under the jobs folder (`.activity/YYYY-MM-DD.jsonl`, beside the
+//! runs, so it moves with them and a user deletes the lot together). Only
+//! what the app did is written, never the text sent: a snippet's name and
+//! how many steps, a paste's line count and a digest of its lines. A line
+//! that cannot be read is skipped, so a record cut short by a crash never
+//! hides the rest.
+//!
+//! The same facts also go, when the host's `log_actions` setting is on,
+//! into each session's log as a line of its own
+//! ([`crate::session::SessionManager::log_note`]).
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use serde::{Deserialize, Serialize};
+
+use crate::job::results::{Operator, RunStore, StoredRun};
+use crate::job::{HostState, JobStep, JobTarget};
+
+/// The folder below the jobs folder that holds the day files.
+pub const ACTIVITY_FOLDER: &str = ".activity";
+
+/// What kind of thing was done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ActivityKind {
+    /// A job run on several hosts.
+    Run,
+    /// A snippet's steps on one session.
+    Steps,
+    /// A paste the user confirmed, into one session or several.
+    Paste,
+}
+
+/// One thing that was done, as the day's list shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityEntry {
+    /// When it started, RFC 3339 in local time.
+    pub at: String,
+    pub kind: ActivityKind,
+    /// Who did it; `None` for a run kept before operators were recorded.
+    #[serde(default)]
+    pub operator: Option<Operator>,
+    /// What it was, in a sentence: "snippet Upgrade, steps 1 to 7", "paste
+    /// of 12 lines to 3 sessions", "Config backup of folder Site".
+    pub what: String,
+    /// The names of the hosts (or sessions) it went to.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// How a run came out, so far: "3 done, 1 failed". Not kept for steps
+    /// and pastes (their end is in the session logs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    /// A digest of the lines sent (SHA-256 in hex): of a paste's lines, of
+    /// a snippet's steps as the user confirmed them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    /// For a run: the id of its workspace and of the run itself, to open it
+    /// by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+}
+
+/// Why the activity cannot be read or kept.
+#[derive(Debug, thiserror::Error)]
+pub enum ActivityError {
+    /// A day that is not `YYYY-MM-DD`.
+    #[error("{0:?} is not a day (write it as YYYY-MM-DD)")]
+    BadDay(String),
+    #[error("{}: {error}", .path.display())]
+    Io { path: PathBuf, error: io::Error },
+    #[error(transparent)]
+    Runs(#[from] crate::job::results::ResultsError),
+}
+
+/// Where the activity is kept. Clones share the file they append to.
+#[derive(Debug, Clone)]
+pub struct ActivityLog {
+    folder: PathBuf,
+    runs: RunStore,
+    app_version: String,
+    /// One writer at a time, so that two lines never mix.
+    writing: Arc<Mutex<()>>,
+}
+
+impl ActivityLog {
+    /// The activity beside `runs`, whose runs it lists.
+    pub fn new(runs: RunStore) -> Self {
+        Self {
+            folder: runs.root().join(ACTIVITY_FOLDER),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            runs,
+            writing: Arc::default(),
+        }
+    }
+
+    /// The same, recording the app version `version` with what it keeps
+    /// (the core's own by default).
+    #[must_use]
+    pub fn with_app_version(mut self, version: &str) -> Self {
+        self.app_version = version.to_string();
+        self
+    }
+
+    /// The local day today, `YYYY-MM-DD`.
+    pub fn today() -> String {
+        chrono::Local::now().format("%Y-%m-%d").to_string()
+    }
+
+    /// Keeps that a snippet's steps (`snippet`, `steps` of them) started on
+    /// the session named `session`; `digest` identifies them as confirmed.
+    pub fn steps_started(
+        &self,
+        snippet: &str,
+        steps: usize,
+        session: &str,
+        digest: &str,
+    ) -> Result<(), ActivityError> {
+        self.keep(&ActivityEntry {
+            at: now(),
+            kind: ActivityKind::Steps,
+            operator: Some(Operator::here(&self.app_version)),
+            what: steps_text(snippet, steps),
+            hosts: vec![session.to_string()],
+            outcome: None,
+            digest: Some(digest.to_string()),
+            workspace: None,
+            run: None,
+        })
+    }
+
+    /// Keeps that a paste of `lines` lines the user confirmed went to the
+    /// sessions named `sessions` (one, or several for a group paste);
+    /// `digest` identifies the lines.
+    pub fn paste_confirmed(
+        &self,
+        lines: usize,
+        sessions: &[String],
+        digest: &str,
+    ) -> Result<(), ActivityError> {
+        self.keep(&ActivityEntry {
+            at: now(),
+            kind: ActivityKind::Paste,
+            operator: Some(Operator::here(&self.app_version)),
+            what: match sessions.len() {
+                0 | 1 => paste_text(lines),
+                n => format!("{} to {n} sessions", paste_text(lines)),
+            },
+            hosts: sessions.to_vec(),
+            outcome: None,
+            digest: Some(digest.to_string()),
+            workspace: None,
+            run: None,
+        })
+    }
+
+    /// Everything done on `day` (`YYYY-MM-DD`, local time), newest first:
+    /// the job runs of every workspace that started that day, and the
+    /// steps and pastes kept for it.
+    pub fn day(&self, day: &str) -> Result<Vec<ActivityEntry>, ActivityError> {
+        let file = self.day_file(day)?;
+        let mut entries: Vec<ActivityEntry> = match fs::read_to_string(&file) {
+            Ok(text) => text
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(ActivityError::Io { path: file, error }),
+        };
+        entries.extend(
+            self.runs
+                .all()?
+                .iter()
+                .filter(|run| run.started.starts_with(day))
+                .map(run_entry),
+        );
+        // RFC 3339 in one zone sorts as text; runs and entries of another
+        // zone (the clock moved) fall where their text puts them.
+        entries.sort_by(|a, b| b.at.cmp(&a.at));
+        Ok(entries)
+    }
+
+    fn day_file(&self, day: &str) -> Result<PathBuf, ActivityError> {
+        if chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").is_err() || day.len() != 10 {
+            return Err(ActivityError::BadDay(day.to_string()));
+        }
+        Ok(self.folder.join(format!("{day}.jsonl")))
+    }
+
+    fn keep(&self, entry: &ActivityEntry) -> Result<(), ActivityError> {
+        let day = entry.at.get(..10).unwrap_or_default();
+        let file = self.day_file(day)?;
+        let mut line = serde_json::to_string(entry).expect("an entry is plain data");
+        line.push('\n');
+        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let io_error = |path: &Path| {
+            let path = path.to_path_buf();
+            move |error| ActivityError::Io { path, error }
+        };
+        fs::create_dir_all(&self.folder).map_err(io_error(&self.folder))?;
+        OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&file)
+            .and_then(|mut open| open.write_all(line.as_bytes()))
+            .map_err(io_error(&file))
+    }
+}
+
+/// "snippet Upgrade, steps 1 to 7": what a snippet's steps run says of
+/// itself, in the session log and the list.
+pub fn steps_text(snippet: &str, steps: usize) -> String {
+    let name = if snippet.is_empty() {
+        "steps".to_string()
+    } else {
+        format!("snippet {snippet}")
+    };
+    match steps {
+        0 | 1 => format!("{name}, step 1"),
+        n => format!("{name}, steps 1 to {n}"),
+    }
+}
+
+/// "paste of 12 lines".
+pub fn paste_text(lines: usize) -> String {
+    match lines {
+        1 => "paste of 1 line".to_string(),
+        n => format!("paste of {n} lines"),
+    }
+}
+
+fn run_entry(run: &StoredRun) -> ActivityEntry {
+    let what = match &run.step {
+        JobStep::Snippet { name, .. } => format!("snippet {name}"),
+        JobStep::ConfigBackup => "config backup".to_string(),
+        JobStep::Script { path } => format!("script {path}"),
+        JobStep::Enrich => "fill in from devices".to_string(),
+        JobStep::SendFile { file, .. } => format!("send file {file}"),
+    };
+    let target = match &run.target {
+        JobTarget::Folder { path } if path.is_empty() => "all hosts".to_string(),
+        JobTarget::Folder { path } => format!("folder {path}"),
+        JobTarget::Filter { name } => format!("filter {name}"),
+        JobTarget::Hosts { ids } => match ids.as_slice() {
+            [one] => one.to_string(),
+            many => format!("{} hosts", many.len()),
+        },
+    };
+    let count =
+        |wanted: fn(&HostState) -> bool| run.hosts.iter().filter(|h| wanted(&h.state)).count();
+    let mut outcome = Vec::new();
+    for (n, word) in [
+        (
+            count(|s| matches!(s, HostState::Done | HostState::AlreadyThere)),
+            "done",
+        ),
+        (count(|s| matches!(s, HostState::Failed { .. })), "failed"),
+        (count(|s| matches!(s, HostState::Cancelled)), "cancelled"),
+    ] {
+        if n > 0 {
+            outcome.push(format!("{n} {word}"));
+        }
+    }
+    ActivityEntry {
+        at: run.started.clone(),
+        kind: ActivityKind::Run,
+        operator: run.operator.clone(),
+        what: format!("{what} on {target}"),
+        hosts: run.hosts.iter().map(|host| host.name.clone()).collect(),
+        outcome: Some(if !run.ended() {
+            "not finished".to_string()
+        } else if outcome.is_empty() {
+            "no host ran".to_string()
+        } else {
+            outcome.join(", ")
+        }),
+        digest: None,
+        workspace: Some(run.workspace.clone()),
+        run: Some(run.id.clone()),
+    }
+}
+
+fn now() -> String {
+    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false)
+}
+
+/// A digest of lines sent: SHA-256 in hex over each line, length first.
+pub fn lines_digest<'a>(lines: impl IntoIterator<Item = &'a str>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for line in lines {
+        hash.update((line.len() as u64).to_le_bytes());
+        hash.update(line.as_bytes());
+    }
+    hash.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
