@@ -26,6 +26,13 @@ const CASES: &[(&str, Option<Environment>, Encoding)] = &[
     ),
     ("show version\nshow clock\n", None, Encoding::Utf8),
     ("conf t\nend\n", None, Encoding::Utf8),
+    // A keymap text with two lines (#101).
+    ("conf t\nreload\n", None, Encoding::Utf8),
+    (
+        "conf t\nreload\n",
+        Some(Environment::Production),
+        Encoding::Utf8,
+    ),
     ("show run\n", None, Encoding::Utf8),
     ("reload\n", None, Encoding::Utf8),
     ("reload\n", Some(Environment::Production), Encoding::Utf8),

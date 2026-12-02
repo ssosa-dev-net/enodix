@@ -110,6 +110,7 @@ interface Terminal {
     run(): void;
   }[];
   typeKeys(chunks: string[]): boolean;
+  pasteKeys(text: string): boolean;
   sendBreakKey(): boolean;
   moveRefusal(): string | null;
   handOver(): Promise<{ id: number; snapshot: string } | null>;
@@ -130,6 +131,7 @@ async function openTab(
     onbell?: () => void;
     onactivity?: () => void;
     nextKeyArmed?: boolean;
+    transport?: string;
   } = {},
 ) {
   const open = pending<unknown>();
@@ -184,7 +186,7 @@ async function openTab(
     terminal: component as unknown as Terminal,
     textarea,
     async answerOpen() {
-      open.resolve(opened(ID));
+      open.resolve({ ...opened(ID), transport: props.transport ?? "ssh" });
       await settle();
     },
     async refuseOpen(reason: string) {
@@ -193,7 +195,7 @@ async function openTab(
     },
     /** The session opened and logged in. */
     async connect() {
-      open.resolve(opened(ID));
+      open.resolve({ ...opened(ID), transport: props.transport ?? "ssh" });
       await settle();
       events.connected();
       await settle();
@@ -2632,12 +2634,118 @@ describe("keymap strings and the next key as it is (#101)", () => {
     await openTab();
     expect(document.querySelector("[data-next-key-hint]")).toBeNull();
   });
+});
 
-  test("a mapped Break on a session with no break sends none", async () => {
+describe("a mapped text with more than one line is pasted (#101)", () => {
+  const TWO = "conf t\nreload\n";
+
+  test("it goes through the paste path and is asked first", async () => {
     const tab = await openTab();
     await tab.connect();
+
+    expect(tab.terminal.pasteKeys(TWO)).toBe(true);
+    await settle();
+
+    expect(shell.called("paste_plan").map((call) => call.args)).toEqual([
+      { id: ID, text: TWO, safety: SAFE },
+    ]);
+    expect(question()).not.toBeNull();
+    expect(sent()).toEqual([]);
+    await answerQuestion("send");
+    expect(pasted().map((each) => each.text)).toEqual(["conf t\r", "reload\r"]);
+    // Pasted, not typed: nothing of it went out as typed input.
+    expect(sent().some((each) => each.origin === "typed")).toBe(false);
+  });
+
+  test("on a production host it asks", async () => {
+    const tab = await openTab({ safety: PRODUCTION });
+    await tab.connect();
+
+    tab.terminal.pasteKeys(TWO);
+    await settle();
+
+    expect(shell.called("paste_plan").map((call) => call.args)).toEqual([
+      { id: ID, text: TWO, safety: PRODUCTION },
+    ]);
+    expect(question()).not.toBeNull();
+    expect(pasted()).toEqual([]);
+    await answerQuestion("cancel");
+    expect(pasted()).toEqual([]);
+  });
+
+  test("in the multi-send group it is the group's paste", async () => {
+    const grouped: string[] = [];
+    const tab = await openTab({
+      groupSize: 2,
+      ongrouppaste: (text) => grouped.push(text),
+    });
+    await tab.connect();
+
+    expect(tab.terminal.pasteKeys(TWO)).toBe(true);
+
+    expect(grouped).toEqual([TWO]);
+    expect(shell.called("paste_plan")).toEqual([]);
+  });
+
+  test("nothing is pasted into a session that is not connected", async () => {
+    const tab = await openTab();
+    expect(tab.terminal.pasteKeys(TWO)).toBe(false);
+    await tab.connect();
+    expect(shell.called("paste_plan")).toEqual([]);
+  });
+});
+
+describe("a mapped Break (#101)", () => {
+  /** What the terminal shows now, line by line. */
+  const lines = () => {
+    const xterm = (
+      document.querySelector(".terminal") as unknown as {
+        xterm: {
+          buffer: {
+            active: {
+              length: number;
+              getLine(i: number): { translateToString(t: boolean): string };
+            };
+          };
+        };
+      }
+    ).xterm;
+    const out: string[] = [];
+    for (let i = 0; i < xterm.buffer.active.length; i++)
+      out.push(xterm.buffer.active.getLine(i)!.translateToString(true));
+    return out.join("\n");
+  };
+
+  for (const transport of ["telnet", "serial"]) {
+    test(`on a ${transport} session sends Break`, async () => {
+      const tab = await openTab({ transport });
+      await tab.connect();
+
+      expect(tab.terminal.sendBreakKey()).toBe(true);
+      await settle();
+
+      expect(shell.called("session_break").map((call) => call.args.id)).toEqual(
+        [ID],
+      );
+      expect(lines()).not.toContain("no break");
+    });
+  }
+
+  test("on an ssh session says there is none and sends nothing", async () => {
+    const tab = await openTab();
+    await tab.connect();
+
     expect(tab.terminal.sendBreakKey()).toBe(true);
     await settle();
+
+    expect(shell.called("session_break")).toEqual([]);
+    expect(lines()).toContain("--- no break on this kind of session ---");
+  });
+
+  test("with no connected session the key is not taken", async () => {
+    const tab = await openTab();
+    expect(tab.terminal.sendBreakKey()).toBe(false);
+    await tab.connect();
     expect(shell.called("session_break")).toEqual([]);
   });
 });

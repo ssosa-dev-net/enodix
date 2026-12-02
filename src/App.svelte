@@ -213,11 +213,16 @@
   import {
     activeKeys,
     bindingOf,
-    isModifierKey,
     mappedKey,
     markRawKey,
     typedLetter,
   } from "./lib/keyBindings";
+  import {
+    armedStep,
+    dispatchMapped,
+    stillArmed,
+    typingElsewhere,
+  } from "./lib/keymapDispatch";
   import {
     allHosts,
     expandSnippet,
@@ -2424,32 +2429,40 @@
       const reserved = reservedKeys.list.map((each) => each.chord);
       const inForce = activeKeys(keymap, keymapResolved);
       // The user's own mapping wins over the app's default keys (#101).
-      const mapped = mappedKey(event, keymap, keymapResolved, reserved);
       const connected =
         tab !== null && !!sessions[tab] && states[tab] === "connected";
-      if (mapped && mapped.action.kind !== "action") {
-        // A key typed in a text field outside the terminal (the command
-        // bar, a dialog's field) is that field's, never a mapping's. A key
-        // with no session to send to is the terminal's own.
-        if (!connected || typingElsewhere(event)) return null;
-        // One press, one send: a held key sends nothing more (and does not
-        // reach the device either).
-        if (event.repeat) return () => {};
-        const { action, chunks } = mapped;
-        if (action.kind === "send")
-          return () => void terminals[tab!]?.typeKeys(chunks);
-        if (action.kind === "snippet") {
-          const name = action.name;
-          return () => void sendSnippet(name, {}, tab!);
-        }
-        return () => void terminals[tab!]?.sendBreakKey();
+      const mapped = dispatchMapped(
+        event,
+        keymap,
+        keymapResolved,
+        reserved,
+        connected,
+      );
+      // A key typed in a text field outside the terminal, or with no
+      // session to send to, is not the mapping's.
+      if (mapped.kind === "pass") return null;
+      // One press, one send: a held key sends nothing more (and does not
+      // reach the device either).
+      if (mapped.kind === "swallow") return () => {};
+      if (mapped.kind === "type") {
+        const chunks = mapped.chunks;
+        return () => void terminals[tab!]?.typeKeys(chunks);
       }
-      const bound = mapped
-        ? {
-            action: mapped.action.kind === "action" ? mapped.action.id : null,
-            snippet: null,
-          }
-        : bindingOf(event, shortcuts, snippetKeys, reserved, inForce);
+      // More than one line is a paste: the paste path and its gates.
+      if (mapped.kind === "paste") {
+        const text = mapped.text;
+        return () => void terminals[tab!]?.pasteKeys(text);
+      }
+      if (mapped.kind === "snippet") {
+        const name = mapped.name;
+        return () => void sendSnippet(name, {}, tab!);
+      }
+      if (mapped.kind === "break")
+        return () => void terminals[tab!]?.sendBreakKey();
+      const bound =
+        mapped.kind === "action"
+          ? { action: mapped.id, snippet: null }
+          : bindingOf(event, shortcuts, snippetKeys, reserved, inForce);
       switch (bound.action) {
         case "quick-open":
           return inventory.workspace ? () => (inventory.palette = true) : null;
@@ -2567,18 +2580,6 @@
     );
   }
 
-  /** A key pressed in a text field that is not a terminal's: the field's
-   * own, so no mapped key (and no "send the next key") takes it. */
-  function typingElsewhere(event: KeyboardEvent): boolean {
-    const target = event.target;
-    if (!(target instanceof HTMLElement)) return false;
-    if (target.closest(".xterm")) return false;
-    return (
-      target.isContentEditable ||
-      ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)
-    );
-  }
-
   // "Send the next key as it is" ends when the window loses its focus or a
   // click moves the focus: Escape cannot cancel it, as Escape may be the
   // key to send.
@@ -2589,8 +2590,7 @@
   $effect(() => {
     if (nextKey === null) return;
     const tab = nextKey;
-    if (activePane?.active !== tab || states[tab] !== "connected")
-      nextKey = null;
+    if (!stillArmed(tab, activePane?.active, states[tab])) nextKey = null;
   });
 
   // Shortcuts work from anywhere, the terminal included, so they are caught
@@ -2612,30 +2612,30 @@
       closingFiles !== null ||
       joining ||
       closing !== null;
-    if (nextKey !== null && !isModifierKey(event)) {
-      const armed = nextKey;
+    if (nextKey !== null) {
       // The press that comes after "send the next key as it is" goes to the
       // terminal marked raw, unless it is the key that arms it (a second
       // press cancels), the focus is not in that terminal, or something is
       // asking a question.
-      const again = !busy && shortcutIsNextKey(event);
-      if (
-        !again &&
-        !busy &&
-        armed === activePane?.active &&
-        (event.target as HTMLElement | null)?.closest?.(".xterm")
-      ) {
+      const step = armedStep(
+        event,
+        nextKey,
+        activePane?.active ?? null,
+        !!busy,
+        shortcutIsNextKey(event),
+      );
+      if (step === "raw") {
         nextKey = null;
         markRawKey(event);
         return;
       }
-      if (again && event.repeat) {
+      if (step === "swallow") {
         // A held arming key neither cancels nor arms twice.
         event.preventDefault();
         event.stopPropagation();
         return;
       }
-      if (!again) nextKey = null;
+      if (step === "cancel") nextKey = null;
     }
     const action = zoomShortcut(event) ?? (busy ? null : shortcut(event));
     if (!action) return;

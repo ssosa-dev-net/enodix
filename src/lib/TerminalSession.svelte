@@ -1022,6 +1022,19 @@
   }
 
   /**
+   * Pastes `text` for a mapped key (#101) whose text has more than one line:
+   * the way a snippet's text goes, through `pasteText` and so the paste
+   * gates (the plan, the group's plan when the tab is a member, the question
+   * on a production host or a multi-line paste). Only while connected;
+   * returns whether it was taken.
+   */
+  export function pasteKeys(text: string): boolean {
+    if (!session || status.state !== "connected") return false;
+    pasteText(text);
+    return true;
+  }
+
+  /**
    * Sends Break for a mapped key (#101), by the same command as the menu's
    * Send break. A session that has no break (SSH, a local shell) says so on
    * the terminal. Returns whether the key was taken (connected).

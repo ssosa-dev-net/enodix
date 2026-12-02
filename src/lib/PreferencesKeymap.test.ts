@@ -118,7 +118,7 @@ describe("the keymap editor", () => {
   test("an entry the core does not put in force shows why, and stays", () => {
     preferences.current.keymap = { F5: { kind: "send", text: "x\\q" } };
     preferences.current.keymapResolved = {
-      F5: { chunks: [], problem: "\\q is not an escape" },
+      F5: { chunks: [], paste: null, problem: "\\q is not an escape" },
     };
     flushSync();
 
@@ -132,7 +132,7 @@ describe("the keymap editor", () => {
   test("Remove takes the entry out", async () => {
     preferences.current.keymap = { F5: { kind: "send", text: "x" } };
     preferences.current.keymapResolved = {
-      F5: { chunks: ["x"], problem: null },
+      F5: { chunks: ["x"], paste: null, problem: null },
     };
     flushSync();
 

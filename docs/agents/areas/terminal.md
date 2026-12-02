@@ -1200,7 +1200,18 @@ plan asks), environment (strictest: production > staging > lab) }`;
   purpose beyond what typing gets: `keys.rs::route_input` rewrites input that
   is exactly one special key's sequence for the host's terminal type (#109),
   so a mapping `\e[15~` behaves as F5 on a vt100 host; longer text is sent as
-  it is. `snippet` goes to `sendSnippet` (the snippet path: `sendText` /
+  it is. A text with a line break followed by more text (`needs_paste` in
+  core: a single trailing CR, LF or CRLF is still one command) is not typed:
+  `ResolvedKey.paste` holds it, `chunks` is empty, and the window calls
+  `TerminalSession.pasteKeys(text)` = `pasteText(text)` (so the plan, the
+  group's plan through `ongrouppaste`, the question on production; fixtures
+  `conf t\nreload\n` in `paste_plan_fixtures.rs`). The decisions of the
+  window are in `src/lib/keymapDispatch.ts` (`dispatchMapped`, `armedStep`,
+  `stillArmed`, `typingElsewhere`), which `App.svelte` carries out and
+  `keymapDispatch.test.ts` tries with real key events (the click and window
+  blur cancels are two one-line handlers in `App.svelte`, covered by the
+  smoke test only). Ctrl+Shift+6 is deliberately not in `RESERVED_KEYS`: its
+  guide text says a binding of the user's on it wins. `snippet` goes to `sendSnippet` (the snippet path: `sendText` /
   `runSteps` through the core's gates); `break` is `sendBreakKey()` (the
   menu's `session.sendBreak()`; says "no break on this kind of session" on
   others); `action` runs the shortcut action. Only while the tab is

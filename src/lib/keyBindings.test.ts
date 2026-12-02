@@ -228,10 +228,14 @@ describe("the keymap", () => {
     "Ctrl+K": { kind: "send", text: "^K" },
   };
   const resolved: Record<string, ResolvedKey> = {
-    F5: { chunks: ["show version", "\r"], problem: null },
-    "Ctrl+Alt+B": { chunks: [], problem: null },
-    "Ctrl+V": { chunks: [], problem: "Ctrl+V is kept by the app: it pastes" },
-    "Ctrl+K": { chunks: ["\x0b"], problem: null },
+    F5: { chunks: ["show version", "\r"], paste: null, problem: null },
+    "Ctrl+Alt+B": { chunks: [], paste: null, problem: null },
+    "Ctrl+V": {
+      chunks: [],
+      paste: null,
+      problem: "Ctrl+V is kept by the app: it pastes",
+    },
+    "Ctrl+K": { chunks: ["\x0b"], paste: null, problem: null },
   };
 
   test("a function key stands alone", () => {

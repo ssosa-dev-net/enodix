@@ -67,6 +67,8 @@ export type KeyAction =
  * is not in force (`problem`). */
 export interface ResolvedKey {
   chunks: string[];
+  /** A text with more than one line: sent as a paste, never typed. */
+  paste: string | null;
   problem: string | null;
 }
 

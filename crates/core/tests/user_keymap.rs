@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 
-use enodix_core::keymap::{decode_escapes, typed_chunks, KeyAction, MAX_SEND_BYTES};
+use enodix_core::keymap::{decode_escapes, needs_paste, typed_chunks, KeyAction, MAX_SEND_BYTES};
 use enodix_core::paste::is_typing;
 use enodix_core::preferences::Preferences;
 use tempfile::TempDir;
@@ -277,4 +277,51 @@ fn what_the_interface_sends_back_is_read_without_its_copy_of_the_derived_part() 
     let back = back.normalized();
 
     assert_eq!(back.keymap_resolved["F5"].chunks, ["a", "\r"]);
+}
+
+// One command and its Enter is typing; more than one line is a paste, which
+// goes through the paste gates (CLAUDE.md: every snippet with text).
+#[test]
+fn one_command_and_its_enter_is_typing_and_more_lines_are_a_paste() {
+    for typing in [
+        "show version",
+        "show version\r",
+        "show version\n",
+        "\r",
+        "x\r\n",
+        "\x1b\r",
+    ] {
+        assert!(!needs_paste(typing), "{typing:?}");
+    }
+    for paste in [
+        "conf t\rreload\r",
+        "a\nb",
+        "a\r\nb\r\n",
+        "\r\r",
+        "a\x1bOMb",
+        "a\rb",
+    ] {
+        assert!(needs_paste(paste), "{paste:?}");
+    }
+}
+
+#[test]
+fn a_mapping_with_two_lines_resolves_to_a_paste_and_one_command_to_typing() {
+    let preferences = with_keymap(&[
+        ("F5", send("conf t\\rreload\\r")),
+        ("F6", send("show version\\r")),
+        ("F7", send("^C")),
+    ]);
+
+    let two = &preferences.keymap_resolved["F5"];
+    assert_eq!(two.problem, None);
+    assert_eq!(two.paste.as_deref(), Some("conf t\rreload\r"));
+    assert!(two.chunks.is_empty(), "never typed");
+
+    let one = &preferences.keymap_resolved["F6"];
+    assert_eq!(one.paste, None);
+    assert_eq!(one.chunks, ["show version", "\r"]);
+
+    assert_eq!(preferences.keymap_resolved["F7"].paste, None);
+    assert_eq!(preferences.keymap_resolved["F7"].chunks, ["\x03"]);
 }
