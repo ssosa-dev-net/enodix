@@ -63,7 +63,7 @@ use tokio::sync::watch;
 use super::scp::checked;
 use super::sftp::file_error;
 use super::verify::{verify_upload, Algorithm, UploadCheck, Verification};
-use super::{FileConnection, FileError, Files, Lost, NoSftp, Protocol, Scp, ScpError, Sftp};
+use super::{FileConnection, FileError, Files, Lost, NoSftp, Protocol, Scp, ScpError, Sftp, Space};
 
 /// How much of a file is read (or written) at a time, locally.
 const BUFFER_SIZE: usize = 256 * 1024;
@@ -111,6 +111,10 @@ pub struct Transfer {
     /// The user chose to write over the file in place, whatever the device
     /// can do (the answer to a device with no room for a second copy).
     pub write_in_place: bool,
+    /// Send even when the device says it has less room than the file needs
+    /// (#167): the answer to [`TransferError::NotEnoughSpace`]. The device's
+    /// number can be wrong (a quota, a compressing file system).
+    pub ignore_space: bool,
     /// A failed or cancelled SFTP transfer keeps the partial file it was
     /// writing (the temporary name on the device, the `.part` file beside
     /// the target) and says so ([`Partial::Kept`]), so that
@@ -135,6 +139,7 @@ impl Transfer {
             remote: remote.into(),
             in_place: false,
             write_in_place: false,
+            ignore_space: false,
             keep_part: false,
             check: UploadCheck::Off,
             resume: None,
@@ -154,6 +159,13 @@ impl Transfer {
     /// place.
     pub fn write_in_place(mut self, chosen: bool) -> Self {
         self.write_in_place = chosen;
+        self
+    }
+
+    /// Sends an upload whatever the device says about its free space
+    /// ([`Transfer::ignore_space`]).
+    pub fn ignore_space(mut self, chosen: bool) -> Self {
+        self.ignore_space = chosen;
         self
     }
 
@@ -180,6 +192,7 @@ impl Transfer {
             remote: remote.into(),
             in_place: false,
             write_in_place: false,
+            ignore_space: false,
             keep_part: false,
             check: UploadCheck::Off,
             resume: None,
@@ -369,6 +382,15 @@ pub enum TransferError {
     /// file is untouched.
     #[error("{reason}. The old file {path} is untouched. If the device has no room for a second copy, delete the old file first, or overwrite it in place")]
     NoRoomForCopy { path: String, reason: String },
+    /// Before an SFTP upload sends a byte, the device said it has less free
+    /// room in the folder than the file needs (#167). Nothing was written;
+    /// [`Transfer::ignore_space`] sends it anyway.
+    #[error("the device has {free} bytes free in {folder} and the file is {needed} bytes: it may not fit. Nothing was sent")]
+    NotEnoughSpace {
+        folder: String,
+        free: u64,
+        needed: u64,
+    },
     /// The part to go on from is not what the other side holds (#164): the
     /// transfer did not start; the part was removed.
     #[error("the partial file cannot be continued: {0}")]
@@ -544,6 +566,16 @@ impl Link {
         match &self.inner {
             LinkInner::Sftp { sftp, .. } => sftp.presence(path).await,
             LinkInner::Scp(_) => Ok(Presence::CannotTell),
+        }
+    }
+
+    /// The free and total space of the file system holding `folder`
+    /// ([`Sftp::space`]); over SCP, and where the device does not say,
+    /// `None`: unknown, never a guess (#167).
+    pub async fn space(&self, folder: &str) -> Result<Option<Space>, FileError> {
+        match &self.inner {
+            LinkInner::Sftp { sftp, .. } => sftp.space(folder).await,
+            LinkInner::Scp(_) => Ok(None),
         }
     }
 
@@ -1014,6 +1046,17 @@ impl Transfers {
     /// match fails the transfer with [`TransferError::ResumeRefused`] and
     /// is removed.
     pub fn resume(&self, id: TransferId) -> Result<(TransferId, TransferWatch), ResumeError> {
+        self.resume_with(id, false)
+    }
+
+    /// As [`Transfers::resume`], with the free-space check off when
+    /// `ignore_space`: the answer to a resumed upload that failed with
+    /// [`TransferError::NotEnoughSpace`] (#167).
+    pub fn resume_with(
+        &self,
+        id: TransferId,
+        ignore_space: bool,
+    ) -> Result<(TransferId, TransferWatch), ResumeError> {
         let (host, transfer) = {
             let mut state = self.state.lock().unwrap();
             let Some(at) = state.ended.iter().position(|(ended, _)| *ended == id) else {
@@ -1030,6 +1073,7 @@ impl Transfers {
             let mut transfer = ended.transfer.clone();
             transfer.resume = Some(part);
             transfer.keep_part = true;
+            transfer.ignore_space = transfer.ignore_space || ignore_space;
             let (_, ended) = state.ended.remove(at).expect("just found");
             (ended.host, transfer)
         };
@@ -1647,6 +1691,15 @@ async fn leave_upload(sftp: &Sftp, keep: bool, temp: &str, worth_keeping: bool) 
     }
 }
 
+/// The folder part of a path on the device.
+fn remote_folder(remote: &str) -> &str {
+    match remote.rfind('/') {
+        Some(0) => "/",
+        Some(at) => &remote[..at],
+        None => ".",
+    }
+}
+
 async fn sftp_upload(
     sftp: &Sftp,
     local: &Path,
@@ -1724,6 +1777,32 @@ async fn sftp_upload(
             return Outcome::Failed { error, partial };
         }
     };
+    // Free room, asked where the device can tell (#167): before anything is
+    // written, so the user can cancel or send anyway. A device that does
+    // not say is never blocked. A file that is there has its own check
+    // below, for the second copy.
+    // A part gone on from needs only the rest.
+    if old_mode.is_none() && !options.ignore_space {
+        if let Some(needed) = total.map(|total| total.saturating_sub(had)) {
+            let folder = remote_folder(remote);
+            if let Ok(Some(free)) = device_step(sftp, sftp.free_bytes(folder)).await {
+                if free < needed {
+                    // A part that was kept stays, to go on from.
+                    return Outcome::Failed {
+                        error: TransferError::NotEnoughSpace {
+                            folder: folder.to_owned(),
+                            free,
+                            needed,
+                        },
+                        partial: match &resumed {
+                            Some(part) => Partial::Kept { part: part.clone() },
+                            None => Partial::Nothing,
+                        },
+                    };
+                }
+            }
+        }
+    }
     let mut in_place = false;
     let mut probe_left: Option<String> = None;
     if resumed.is_some() {
@@ -1735,11 +1814,7 @@ async fn sftp_upload(
         // The copy needs room beside the old file: asked where the device
         // can tell.
         if let (Some(_), Some(size)) = (&old_mode, total) {
-            let folder = match remote.rfind('/') {
-                Some(0) => "/",
-                Some(at) => &remote[..at],
-                None => ".",
-            };
+            let folder = remote_folder(remote);
             if let Ok(Some(free)) = device_step(sftp, sftp.free_bytes(folder)).await {
                 if free < size {
                     return failed(TransferError::NoRoomForCopy {

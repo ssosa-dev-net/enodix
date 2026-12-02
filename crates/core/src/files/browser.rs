@@ -23,7 +23,7 @@ use std::time::Duration;
 use serde::Serialize;
 use tokio::sync::mpsc;
 
-use super::sftp::{EntryKind, FileError, RemoteEntry, Sftp, StartError};
+use super::sftp::{EntryKind, FileError, RemoteEntry, Sftp, Space, StartError};
 use super::transfer::{
     Connect, ConnectFailure, Connecting, Direction, Hashes, Link, Outcome, Partial, Presence,
     ResumeError, ResumeOffer, SizeCheck, Status, Transfer, TransferError, TransferId,
@@ -150,6 +150,15 @@ impl Drop for Slot {
     }
 }
 
+/// The numbers of an upload that does not fit (#167).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct NotEnoughSpace {
+    /// Bytes the device says are free in the folder.
+    pub free: u64,
+    /// Bytes the file needs.
+    pub needed: u64,
+}
+
 /// A transfer a browser added, as the Files tab lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -171,7 +180,11 @@ pub struct Added {
 /// A transfer's [`Status`] as the Files tab shows it: the outcome's parts
 /// in the app's words.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum TransferState {
     Waiting,
     /// Connecting for the transfer (SCP).
@@ -203,6 +216,9 @@ pub enum TransferState {
         /// place, which it was not allowed to (#168): sent again with
         /// `send_in_place`, it goes.
         in_place_only: bool,
+        /// An upload the device said it has no room for, before a byte was
+        /// sent (#167): the numbers for the question; `send_anyway` sends it.
+        not_enough_space: Option<NotEnoughSpace>,
         /// The app's hint for that refusal, apart from it.
         hint: Option<String>,
         /// What was left behind.
@@ -245,6 +261,13 @@ impl From<&Status> for TransferState {
                     error,
                     TransferError::OnlyInPlace { .. } | TransferError::NoRoomForCopy { .. }
                 ),
+                not_enough_space: match error {
+                    TransferError::NotEnoughSpace { free, needed, .. } => Some(NotEnoughSpace {
+                        free: *free,
+                        needed: *needed,
+                    }),
+                    _ => None,
+                },
                 hint: match error {
                     TransferError::Scp(error) => error.hint().map(str::to_owned),
                     _ => None,
@@ -674,12 +697,35 @@ impl FileBrowsers {
         self.send_allowing(id, local, remote, true)
     }
 
+    /// As [`Self::send`], whatever the device says about its free space
+    /// (the answer to a transfer that failed with
+    /// `TransferError::NotEnoughSpace`, #167).
+    pub fn send_anyway(
+        &self,
+        id: BrowserId,
+        local: PathBuf,
+        remote: &str,
+    ) -> Result<(Added, TransferWatch), BrowseError> {
+        self.send_with(id, local, remote, false, true)
+    }
+
     fn send_allowing(
         &self,
         id: BrowserId,
         local: PathBuf,
         remote: &str,
         in_place: bool,
+    ) -> Result<(Added, TransferWatch), BrowseError> {
+        self.send_with(id, local, remote, in_place, false)
+    }
+
+    fn send_with(
+        &self,
+        id: BrowserId,
+        local: PathBuf,
+        remote: &str,
+        in_place: bool,
+        ignore_space: bool,
     ) -> Result<(Added, TransferWatch), BrowseError> {
         let remote = remote.trim();
         let name = checked_name(remote_name(remote))
@@ -688,7 +734,8 @@ impl FileBrowsers {
         local_name(&local)?;
         let upload = Transfer::upload(local, remote)
             .in_place(in_place)
-            .write_in_place(in_place);
+            .write_in_place(in_place)
+            .ignore_space(ignore_space);
         let mut added = self.add(id, vec![(name, upload)])?;
         Ok(added.pop().expect("one added"))
     }
@@ -708,6 +755,14 @@ impl FileBrowsers {
         let local = local_path(into, &name)?;
         let mut added = self.add(id, vec![(name, Transfer::download(remote, local))])?;
         Ok(added.pop().expect("one added"))
+    }
+
+    /// The free and total space of the file system holding `folder`, where
+    /// the device says (#167). `None` is unknown: over SCP, or a device
+    /// without the statvfs extension. Never a guess.
+    pub async fn space(&self, id: BrowserId, folder: &str) -> Result<Option<Space>, BrowseError> {
+        let (_, link) = self.link(id)?;
+        Ok(link.space(folder).await?)
     }
 
     /// Which of `names` are already in `folder` on the device. Over SCP
@@ -739,11 +794,29 @@ impl FileBrowsers {
     /// Goes on with a failed or cancelled transfer from its kept partial
     /// file, as a new transfer after the host's others (#164).
     pub fn resume(&self, transfer: TransferId) -> Result<(Added, TransferWatch), BrowseError> {
+        self.resume_with(transfer, false)
+    }
+
+    /// As [`Self::resume`], whatever the device says about its free space
+    /// (the answer to a resumed upload that failed with
+    /// `TransferError::NotEnoughSpace`, #167).
+    pub fn resume_anyway(
+        &self,
+        transfer: TransferId,
+    ) -> Result<(Added, TransferWatch), BrowseError> {
+        self.resume_with(transfer, true)
+    }
+
+    fn resume_with(
+        &self,
+        transfer: TransferId,
+        ignore_space: bool,
+    ) -> Result<(Added, TransferWatch), BrowseError> {
         let old = self
             .transfers
             .ended_transfer(transfer)
             .ok_or(ResumeError::Nothing)?;
-        let (id, watch) = self.transfers.resume(transfer)?;
+        let (id, watch) = self.transfers.resume_with(transfer, ignore_space)?;
         let name = match old.direction {
             Direction::Upload => remote_name(&old.remote).to_owned(),
             Direction::Download => local_name(&old.local)?,

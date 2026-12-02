@@ -1825,6 +1825,10 @@ function startServer() {
       String(DEVICE_PORT),
       "--sftp",
       sftpFolder,
+      // Reports 16 MiB free of 64 MiB over SFTP (statvfs, #167).
+      "--sftp-space",
+      String(16 * 1024 * 1024),
+      String(64 * 1024 * 1024),
       "--scp-only",
       String(SCP_PORT),
       scpFolder,
@@ -11584,6 +11588,43 @@ async function fileTransfers({
       "An upload on a platform with a checksum command is checked on the device afterwards: the row says Verified with the checksum the device printed, which is the file's",
     );
     rmSync(remote("up3.cfg"), { force: true });
+
+    // Free space (#167): the tab shows what the device says for the folder
+    // shown; a file that is larger asks before anything is written, with
+    // both numbers, and Try anyway sends it.
+    const spaceMark = `${tabOf(verifyHost)} [data-files-space=known]`;
+    await until("the free space shown", () => exists(spaceMark));
+    const spaceText = await evaluate(
+      `document.querySelector(${json(`${tabOf(verifyHost)} [data-files-space]`)}).textContent.replace(/\s+/g, " ").trim()`,
+    );
+    if (spaceText !== "16 MiB free of 64 MiB")
+      fail(`the free space read "${spaceText}"`);
+    writeFileSync(localFile("large.bin"), Buffer.alloc(20 * 1024 * 1024, 1));
+    if (!(await answerDialogs([[localFile("large.bin")]])))
+      fail("the file dialog could not be answered");
+    await clickOn(`${tabOf(verifyHost)} [data-files-action=upload]`);
+    await ended(verifyHost, 1, "failed");
+    const questionMark = `${await transferSelector(verifyHost, 1)} [data-transfer-space-question]`;
+    if (!(await exists(questionMark)))
+      fail("an upload larger than the free space did not ask");
+    const questionText = await evaluate(
+      `document.querySelector(${json(questionMark)}).textContent.replace(/\s+/g, " ")`,
+    );
+    if (!questionText.includes("16 MiB") || !questionText.includes("20 MiB"))
+      fail(`the question lacked the numbers: ${questionText}`);
+    if (existsSync(remote("large.bin")))
+      fail("the file was written before the question was answered");
+    await screenshot("files-no-room");
+    await clickOn(
+      `${await transferSelector(verifyHost, 1)} [data-transfer-action=send-anyway]`,
+    );
+    await ended(verifyHost, 2, "done");
+    if (statSync(remote("large.bin")).size !== 20 * 1024 * 1024)
+      fail("Try anyway did not send the whole file");
+    rmSync(remote("large.bin"), { force: true });
+    step(
+      "The Files tab shows the free space of the folder shown; an upload larger than it asks first with both numbers, writes nothing, and Try anyway sends it",
+    );
     // The verify host's tab is done with: closed, so later counts of
     // connections hold; the steps below are on r1's Files tab.
     const verifyTab = await tabIdOf(tabOf(verifyHost));

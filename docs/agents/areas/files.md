@@ -254,6 +254,49 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   would show Not verified; the SFTP check shares the connection with SFTP,
   untried on devices that allow one channel; no hash is read through SFTP
   (russh-sftp has no `check-file`).
+- Free space on the device (#167, part 1 of the issue; its other six items
+  are separate). `Sftp::space(folder) -> Result<Option<Space { free, total }>,
+  FileError>` (public as `files::Space`, serialises) asks the OpenSSH
+  `statvfs@openssh.com` extension through `fs_info`: `free` is
+  `blocks_avail * fragment_size` (what this login may use), `total` is
+  `blocks * fragment_size`; `None` when the server does not offer the
+  extension (v2). `Link::space` is the same, and `None` over SCP;
+  `FileBrowsers::space(id, folder)` gives it for a browser. Nothing runs a
+  platform command for it: none is defined anywhere safe, so SCP and
+  devices without the extension are "unknown" and are never blocked. The
+  engine's check is in `sftp_upload`, once `old_mode` says the target is
+  new (an existing target has the `NoRoomForCopy` check): free below what is
+  left to send (the file's size, or for a resume the size minus the part
+  there) fails the transfer before any byte or temporary file with
+  `TransferError::NotEnoughSpace { folder, free, needed }`, `Partial::Nothing`
+  (a resumed one keeps its part: `Partial::Kept`, so Resume still shows).
+  `Transfer::ignore_space(true)` skips it; `Transfers::resume_with(id,
+  true)` / `FileBrowsers::resume_anyway` (shell `files_resume_anyway`) go on
+  from the kept part with it off, which the tab's Try anyway does on a
+  resumable row (not a new upload beside the old part). `space_of` reads the
+  statvfs answer: fragment size, else block size when it is 0, else unknown
+  (unit tests in `sftp.rs`). `TransferState::Failed.not_enough_space` carries `{ free, needed }`
+  (`NotEnoughSpace`, public); `FileBrowsers::send_anyway(id, local, remote)`
+  sends again with `ignore_space`. Shell: `files_space { id, folder }` and
+  `files_send_anyway`. Interface: `FreeSpace.svelte` (`data-files-space` =
+  `known` | `unknown`, `data-files-space-free` / `-total`), read by
+  `FilesTab` after every listing (`show`, so after each transfer's
+  refresh too); `NotEnoughSpace.svelte` (`data-transfer-space-question`,
+  `data-space-free` / `-needed`) with the tab's **Try anyway** button
+  (`data-transfer-action=send-anyway`, once per row like Overwrite in
+  place). Tests: `tests/files_free_space.rs` (reports free and total,
+  without the extension unknown and an upload goes, the question with the
+  numbers and nothing written, send anyway, a fit, SCP unknown, resume
+  checked for the rest only, resume anyway, `NoRoomForCopy` kept), with the
+  test server's `sftp_quirks().report_space(free, total)` (offers and
+  answers `statvfs`; off by default) and the example server's `--sftp-space
+  <free> <total>`; `FreeSpace.test.ts`; the smoke's `fileTransfers` step
+  (the verify host's tab: "16 MiB free of 64 MiB", a 20 MiB file asks, Try
+  anyway sends it). `TransferState` has `rename_all_fields = "camelCase"` (the multi-word
+  fields `notEnoughSpace` and `inPlaceOnly` were snake_case over IPC until
+  the smoke caught it; a test reads the JSON keys). Known limits: not tried on a lab device (OpenSSH
+  servers answer; IOS-XE, cEOS, SR Linux and Junos untested); the figure
+  is per file system of the folder shown; the file job does not check.
 - Shell (`src-tauri/src/files.rs`, managed `FileTabs { browsers,
   known_hosts }`, the same `KnownHosts` as the `SessionManager`):
   `files_open { host, credentials?, folder?, onEvent }` (main window only;
@@ -545,7 +588,7 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
     `overwrite` box). The target's permissions are read first and set on the
     temporary file (`Sftp::mode` / `set_mode`); downloads copy the old
     file's mode on Unix. The copy's room is checked with `Sftp::free_bytes` (statvfs, where
-    offered; not covered by a test: the test server has no statvfs) and a
+    offered; the test server answers statvfs since #167) and a
     refused write beside an existing file becomes
     `TransferError::NoRoomForCopy` (browser `in_place_only` true: the
     button then sends with `Transfer::write_in_place`, which skips the

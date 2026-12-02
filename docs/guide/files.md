@@ -41,6 +41,18 @@ hidden files included, each with its size, time and permissions.
   Explorer on the tab. They go into the folder shown.
 - Tick files and **Download** puts them in a folder you pick; the next
   download starts there.
+- Above the listing the tab shows the **free space** of the folder shown
+  ("16 MiB free of 64 MiB"), read again after each listing and each transfer.
+  Only a device that offers OpenSSH's `statvfs` extension can say it; any
+  other (a switch with SFTP that has no such extension) shows "Free space:
+  the device does not say". The app runs no command on a device to find
+  out, and never guesses.
+- An upload of a new file larger than the free space shown is not started:
+  the row says how much is free and how large the file is, that nothing was
+  written, and offers **Try anyway**. Leave the row as it is to cancel. A
+  device that does not say how much is free is never blocked. Free space
+  is the device's own figure for your login, which a quota or a file
+  system that compresses can make wrong, hence Try anyway.
 - The tab stays connected while it is open. A lost connection is said with
   its reason and a Reconnect button; transfers that were waiting run once
   it is back.
@@ -389,6 +401,16 @@ Which device platforms and versions this was tried on is in the
   says which of them a device answers over an exec channel, and a device
   that does not run its command shows Not verified with the device's words.
   NX-OS's was never tried on a device.
+- **Free space is shown only where SFTP's `statvfs` extension answers.**
+  Over SCP, on a device whose SFTP server lacks the extension (IOS-XE and
+  Junos were not tried; an SCP-only device cannot be asked at all) the tab
+  says the device does not say, and nothing checks an upload against it.
+  It is the figure for the folder shown, not the whole device: flash and
+  bootflash are separate file systems. The check before an upload is only
+  for a new file; a file that replaces another has its own check for the
+  second copy (see above). Several files are checked one by one as each
+  starts, not together: two files that each fit but not both fail the
+  second when its turn comes. A file job does not check free space yet.
 - No whole folders, no editing in place, no change of
-  permissions, no free-space display, no fetching a file from many hosts.
+  permissions, no fetching a file from many hosts.
   A Files tab lives in the main window only.

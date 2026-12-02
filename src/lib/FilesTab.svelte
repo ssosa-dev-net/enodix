@@ -36,6 +36,8 @@
   import LoginQuestions from "./LoginQuestions.svelte";
   import { addressChangeText, hostLogin } from "./credentials";
   import { setActiveTransfers } from "./fileTransfers.svelte";
+  import FreeSpace from "./FreeSpace.svelte";
+  import NotEnoughSpace from "./NotEnoughSpace.svelte";
   import TransferVerification from "./TransferVerification.svelte";
   import {
     answerFiles,
@@ -59,6 +61,9 @@
     resumeTransfer,
     sendFile,
     sendFileInPlace,
+    sendFileAnyway,
+    resumeTransferAnyway,
+    folderSpace,
     sizeText,
     timeText,
     uploadFiles,
@@ -66,6 +71,7 @@
     type BrowserEvent,
     type Listing,
     type RemoteEntry,
+    type Space,
     type TransferState,
     type TransferUpdate,
   } from "./files";
@@ -124,6 +130,9 @@
   let questions = 0;
 
   let listing = $state<Listing | null>(null);
+  /** The free space of the folder shown (#167); null is unknown, undefined
+   * is not asked yet (a new folder, or the connection is lost). */
+  let space = $state<Space | null | undefined>(undefined);
   let path = $state("");
   let notice = $state<string | null>(null);
   let error = $state<string | null>(null);
@@ -354,6 +363,7 @@
         naming = null;
         confirming = null;
         transferQuestion = null;
+        space = undefined;
         phase = { kind: "lost", reason: event.reason };
         break;
       case "questionClosed":
@@ -369,8 +379,24 @@
       selected = selected.filter((name) =>
         next.entries.some((entry) => entry.name === name),
       );
+    if (next.folder !== listing?.folder) space = undefined;
     listing = next;
     path = next.folder;
+    void refreshSpace(next.folder);
+  }
+
+  /** Asks the free space of `folder`, after each listing (so after every
+   * transfer too): what the device says, else unknown (#167). */
+  async function refreshSpace(folder: string) {
+    const id = browser;
+    if (id === null) return;
+    let answer: Space | null = null;
+    try {
+      answer = await folderSpace(id, folder);
+    } catch {
+      // Unknown: the listing already says what is wrong.
+    }
+    if (browser === id && listing?.folder === folder) space = answer;
   }
 
   function reconnect() {
@@ -679,6 +705,24 @@
     const { local, remote } = row.added;
     void startTransfers(async () => [
       await sendFileInPlace(id, local, remote, track),
+    ]);
+  }
+
+  /** Sends again an upload the device said it has no room for, which the
+   * user now wants tried anyway (#167). */
+  function sendAnyway(row: Row) {
+    const id = browser;
+    if (id === null || row.state.kind !== "failed") return;
+    row.retried = true;
+    if (row.state.resumable) {
+      // The kept part already takes room: go on from it, not from scratch.
+      const was = row.added.id;
+      void startTransfers(async () => [await resumeTransferAnyway(was, track)]);
+      return;
+    }
+    const { local, remote } = row.added;
+    void startTransfers(async () => [
+      await sendFileAnyway(id, local, remote, track),
     ]);
   }
 
@@ -1105,6 +1149,7 @@
   {/if}
 
   {#if listing && (phase.kind === "connected" || phase.kind === "lost")}
+    <FreeSpace {space} />
     <div class="table" data-files-folder={listing.folder}>
       <table>
         <thead>
@@ -1322,16 +1367,20 @@
                 </dl>
               {/if}
             {:else if state.kind === "failed"}
-              <p class="outcome error" data-transfer-outcome>
-                <span data-transfer-reason>{state.reason}</span>
-              </p>
+              {#if !state.notEnoughSpace}
+                <p class="outcome error" data-transfer-outcome>
+                  <span data-transfer-reason>{state.reason}</span>
+                </p>
+              {/if}
               <TransferVerification mismatch={state.checksum} />
               {#if state.hint}
                 <p class="outcome note" data-transfer-hint>{state.hint}</p>
               {/if}
-              <p class="outcome note" data-transfer-partial>
-                {sentence(state.partial)}
-              </p>
+              {#if !state.notEnoughSpace || state.resumable}
+                <p class="outcome note" data-transfer-partial>
+                  {sentence(state.partial)}
+                </p>
+              {/if}
               {#if state.resumable && !row.retried}
                 <button
                   type="button"
@@ -1344,6 +1393,22 @@
                 <p class="outcome note" data-transfer-resume-note>
                   {row.added.resumeNote}
                 </p>
+              {/if}
+              {#if state.notEnoughSpace}
+                <NotEnoughSpace
+                  space={state.notEnoughSpace}
+                  kept={state.resumable}
+                >
+                  {#if !row.retried}
+                    <button
+                      type="button"
+                      class="small"
+                      data-transfer-action="send-anyway"
+                      title="Send it even though the device says there is no room"
+                      onclick={() => sendAnyway(row)}>Try anyway</button
+                    >
+                  {/if}
+                </NotEnoughSpace>
               {/if}
               {#if state.inPlaceOnly && !row.retried}
                 <button
