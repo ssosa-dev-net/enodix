@@ -12,14 +12,38 @@ import type {
   PasteSafety,
   PlatformInUse,
   Role,
+  TerminalType,
 } from "./workspace";
 
-export interface QuickConnectTarget {
-  host: string;
-  port: number;
-  username: string;
-  password: string;
-}
+/** How a quick SSH connection logs in (#132): the password typed, a private
+ * key file (its passphrase is asked for while connecting), or the keys the
+ * system's SSH agent holds. */
+export type QuickLogin =
+  | { kind: "password"; password: string }
+  | { kind: "key"; keyFile: string }
+  | { kind: "agent" };
+
+/** What the quick-connect form gives: a device that is not in the
+ * inventory, by SSH or telnet. `jumpHost` is the id of a host of the open
+ * workspace. */
+export type QuickConnectTarget =
+  | {
+      protocol: "ssh";
+      host: string;
+      port: number;
+      username: string;
+      login: QuickLogin;
+      jumpHost: string | null;
+      legacyCrypto: boolean;
+      terminalType: TerminalType;
+    }
+  | {
+      protocol: "telnet";
+      host: string;
+      port: number;
+      jumpHost: string | null;
+      terminalType: TerminalType;
+    };
 
 /** Serial line parameters; the default is 9600 8N1, no flow control. */
 export interface SerialParameters {
@@ -70,7 +94,10 @@ export function localShells(): Promise<LocalShell[]> {
 
 /** What a session connects to. */
 export type ConnectTarget =
-  | ({ kind: "quick" } & QuickConnectTarget)
+  | (Extract<QuickConnectTarget, { protocol: "ssh" }> & { kind: "quick" })
+  | (Extract<QuickConnectTarget, { protocol: "telnet" }> & {
+      kind: "quickTelnet";
+    })
   | {
       kind: "host";
       /** The host's id in the open workspace. */

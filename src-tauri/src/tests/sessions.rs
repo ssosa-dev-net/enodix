@@ -174,6 +174,99 @@ fn a_telnet_host_opens_and_the_device_asks_for_the_login() {
 }
 
 #[test]
+fn quick_connect_by_telnet_and_by_key_through_a_jump_host_of_the_workspace() {
+    // The quick target is built from the workspace under one lock, with the
+    // form's field names as the interface sends them (#132).
+    let device = block_on(TestTelnetServer::start());
+    let bastion = block_on(TestSshServer::start());
+    let target = block_on(TestSshServer::start());
+    let (temp, root) = workspace(&[(
+        "bastion.yaml",
+        format!(
+            "address: 127.0.0.1\nport: {}\ncredential_profile: lab\n",
+            bastion.port()
+        ),
+    )]);
+    let app = TestApp::start();
+    open(&app, &root);
+    app.call(
+        "profile_save",
+        json!({
+            "previous": null,
+            "draft": {
+                "name": "lab",
+                "username": USERNAME,
+                "auth": { "kind": "password", "password": PASSWORD },
+            },
+        }),
+    );
+
+    let mut session = app.open_session(json!({
+        "kind": "quickTelnet",
+        "host": "127.0.0.1",
+        "port": device.port(),
+        "jumpHost": null,
+        "terminalType": "vt100",
+    }));
+    assert_eq!(session.opened["transport"], "telnet");
+    session.connected();
+    session.output_showing(&String::from_utf8_lossy(USERNAME_PROMPT));
+    app.workspace_answers();
+    session.close();
+
+    let key = temp.path().join("id_ed25519");
+    target.write_client_key(&key, None);
+    let mut session = app.open_session(json!({
+        "kind": "quick",
+        "host": "127.0.0.1",
+        "port": target.port(),
+        "username": USERNAME,
+        "login": { "kind": "key", "keyFile": key },
+        "jumpHost": "bastion.yaml",
+        "legacyCrypto": false,
+        "terminalType": "xterm-256color",
+    }));
+    assert_eq!(session.opened["transport"], "ssh");
+    for _ in 0..2 {
+        let question = session.host_key_question();
+        app.call(
+            "session_decide_host_key",
+            json!({ "id": session.id, "question": question["id"], "decision": "trustOnce" }),
+        );
+    }
+    session.connected();
+    session.output_showing(&String::from_utf8_lossy(PROMPT));
+    assert_eq!(bastion.forwarded(), 1);
+    app.workspace_answers();
+    session.close();
+}
+
+#[test]
+fn a_host_saved_from_a_quick_connection_is_in_the_workspace() {
+    let (_temp, root) = workspace(&[("bastion.yaml", "address: 10.0.0.1\n".into())]);
+    let app = TestApp::start();
+    open(&app, &root);
+    let saved = app.call(
+        "host_save_quick",
+        json!({
+            "folder": "",
+            "name": "old-switch",
+            "address": "10.0.0.9",
+            "protocol": "ssh",
+            "port": 2222,
+            "jumpHost": "bastion.yaml",
+            "legacyCrypto": true,
+            "terminalType": "vt100",
+        }),
+    );
+    assert_eq!(saved["result"], "old-switch.yaml");
+    let text = fs::read_to_string(root.join("old-switch.yaml")).unwrap();
+    assert!(text.contains("legacy_crypto: true"), "{text}");
+    assert!(!text.contains("password"), "{text}");
+    app.workspace_answers();
+}
+
+#[test]
 fn a_serial_host_opens_its_port_with_its_settings() {
     let ports = VirtualSerialPorts::new();
     let device = ports.add("COM7", "USB Serial Port");

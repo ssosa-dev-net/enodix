@@ -983,6 +983,37 @@ export function newHost(folder: string) {
   };
 }
 
+/** "Save as host…" on a quick connection (#132): a host in `folder` with
+ * what the session used. No username, password or key goes into it: the
+ * host logs in through a credential profile, chosen as for any host. */
+export function saveQuickHost(
+  folder: string,
+  suggested: string,
+  quick: Parameters<typeof api.saveQuickHost>[2],
+) {
+  inventory.dialog = {
+    title: "Save as host",
+    message:
+      (folder ? `In ${folder}. ` : "At the top of the workspace. ") +
+      "The host keeps the address, port, jump host, legacy crypto and " +
+      "terminal type; no password is stored. Pick a credential profile for " +
+      "it afterwards.",
+    fields: [
+      { name: "name", label: "Name", value: suggested },
+      { name: "address", label: "Management address", value: quick.address },
+    ],
+    confirm: "Save",
+    onconfirm: ({ name, address }) =>
+      inDialog(async () => {
+        const id = apply(
+          await api.saveQuickHost(folder, name, { ...quick, address }),
+        );
+        reveal(id);
+        select({ kind: "host", id });
+      }),
+  };
+}
+
 /** Takes in a rename or move: the workspace, what follows the hosts that
  * moved, and the report of what did not. */
 function relocated(from: string, relocation: api.Relocated<string>) {

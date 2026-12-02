@@ -22,9 +22,22 @@ protocol** setting: SSH, telnet or serial) and opens in a new tab.
   address and press Enter.
 - **Quick connect.** An empty pane, and the first window when no workspace is
   open, show a **Quick connect** form for a device that is not in your
-  inventory. Choose **SSH** (host, port, username, password) or **Serial**
-  (pick the port from the list and set speed, data bits, parity, stop bits and
-  flow control).
+  inventory. Choose **SSH**, **Telnet**, **Serial** or **Local shell**.
+  **SSH** takes a host, port and username, and how to log in: **Password**,
+  **Key file** (type the path or **Browse...**; an encrypted key asks for its
+  passphrase while connecting) or **SSH agent** (the keys your agent holds).
+  With a workspace open it also offers a **Jump host**, any host of the
+  workspace that speaks SSH (its own jump hosts and its credential profile
+  apply, and it asks for a login if it has none). **Legacy crypto** offers the
+  old algorithms old equipment needs, and **Terminal type** sets the
+  `TERM` the session announces. **Telnet** takes a host and a port (23), the
+  same jump host and the terminal type. **Serial**: pick the port from the
+  list and set speed, data bits, parity, stop bits and flow control. To keep a
+  quick connection, choose **Save as host...** in the session's menu (header
+  or tab): it adds a host to the workspace, in the selected folder, with the
+  address, port, protocol, jump host, legacy crypto and terminal type it used.
+  No username or password is stored; choose a credential profile for the new
+  host as for any host.
 
 - **A local shell.** For a ping, `git` on the workspace folder or a Python
   script run by hand, open a shell on your own computer in a tab, a split
@@ -642,8 +655,10 @@ the app shows when negotiation fails.
 
 ## Limits
 
-- Quick connect does SSH, serial and a local shell only, with no jump host,
-  no legacy crypto and none of a host's settings.
+- Quick connect has no keepalive, anti-idle, encoding or port-forward
+  settings: they come from a host, so use **Save as host...** and edit it.
+  A duplicate of a quick session cannot be saved as a host, nor can one
+  while no workspace is open.
 - Telnet sends everything, passwords included, in the clear. Behind a jump
   host it goes through the jump host's SSH connection, so only the leg from
   the jump host to the device is in the clear; the **Unencrypted** marker

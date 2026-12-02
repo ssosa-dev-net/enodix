@@ -178,6 +178,9 @@
      * connect, or a host no longer in the open workspace) there is none.
      */
     ondetails?: () => void;
+    /** Opens "Save as host" for a quick session (#132); without it the
+     * action is not offered. */
+    onsaveashost?: () => void;
     /**
      * Opens the host's Files tab (#103), in the main window; offered for
      * SSH sessions only. Without it (quick connect, a host not in the open
@@ -224,6 +227,7 @@
     onpasswordlogin,
     onsystemssh,
     ondetails,
+    onsaveashost,
     onfiles,
     moves = [],
     windowQuestion = null,
@@ -956,6 +960,17 @@
         title: "Show this host's details over the Hosts view",
         attributes: { "data-session-details": "" },
         run: details,
+      });
+    }
+    if (onsaveashost) {
+      const save = onsaveashost;
+      list.push({
+        id: "save-as-host",
+        label: "Save as host…",
+        title:
+          "Add this device to the workspace as a host, with its address, port, jump host, legacy crypto and terminal type (no password)",
+        attributes: { "data-save-as-host": "" },
+        run: save,
       });
     }
     if (onfiles && session?.transport === "ssh") {

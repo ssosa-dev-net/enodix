@@ -1559,3 +1559,17 @@ split-right|split-down|close-pane` (new tab and multi-send only where
   is up, at 600, 1000 and 1400 px: no two notices overlap, every button
   reachable). Not verified: the job bars together with the others on
   screen (the smoke has no job running at that point).
+
+## Quick connect form and Save as host (#132)
+
+The form (`QuickConnect.svelte`) has four modes, SSH, Telnet, Serial and
+Local shell (`[data-quick-mode]`), and takes a `jumpHosts` prop from
+`App.quickJumpHosts` (the open workspace's hosts, none in the Welcome view,
+which hides the choice). Its styles use tokens only (`--space-*`, `--muted`,
+`--border`). "Save as host..." is in a quick session's header menu and tab
+menu (`TerminalSession.actions()`), through the `Dialog` in front of the
+window. Details in `sessions.md` (the same ticket). `docs/guide/
+interface.md` says the empty pane offers SSH (password, key, agent), Telnet,
+serial and a local shell. Not verified: the look of the form at narrow
+widths (the layout is the old grid; no screenshot taken, the smoke was not
+run).

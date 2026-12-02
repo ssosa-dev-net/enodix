@@ -834,6 +834,27 @@ export function resolveSettings(
 }
 
 /** Returns the new host's id. */
+/** Saves a host from a quick connection (#132): what it used, never a
+ * secret. */
+export function saveQuickHost(
+  folder: string,
+  name: string,
+  quick: {
+    address: string;
+    protocol: "ssh" | "telnet";
+    port: number;
+    jumpHost: string | null;
+    legacyCrypto: boolean;
+    terminalType: TerminalType;
+  },
+) {
+  return invoke<Edited<string>>("host_save_quick", {
+    folder,
+    name,
+    ...quick,
+  });
+}
+
 export function createHost(folder: string, name: string, address: string) {
   return invoke<Edited<string>>("host_create", { folder, name, address });
 }
