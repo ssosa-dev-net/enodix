@@ -564,7 +564,7 @@ reconnect|new-connection|multi-send|end-group|send-break]`, Escape/outside click
   `sidePanels` (widens the window to 1400 px).
 - Button bar (#107): `ButtonBar.svelte` in a row between the panes and
   `StatusLine` in both windows (grid rows `1fr auto auto`); details in
-  `terminal.md`. Hidden per window (`barHidden.svelte.ts`); `interface.md`
+  `terminal.md`. Hidden per window (main: `button_bar_hidden` preference; session windows: in memory); `interface.md`
   lists it.
 - Details sheet (#64). No right column: `DetailsSheet.svelte`
   (`section.side[data-details-sheet=host|folder]`, so smoke selectors

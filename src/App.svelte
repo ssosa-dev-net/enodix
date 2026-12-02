@@ -590,6 +590,17 @@
       : null;
   }
 
+  /** Whose pins the button bar lists: the active pane's session's host (the
+   * bar spans the window, above the status line, and follows the active
+   * pane). Derived in two steps so that only a change of host, not of
+   * `sessions`, makes the bar ask the core again. */
+  const buttonHost = $derived(
+    snippetTab === null ? undefined : liveHost(sessions[snippetTab]),
+  );
+  const buttonSource = $derived(
+    buttonHost === undefined ? null : { host: buttonHost },
+  );
+
   /** What applies to the session's pastes and colours: its host's, as the
    * workspace now sets them (live), else as they were when it opened. */
   function safetyOf(session: OpenSession): PasteSafety {
@@ -2756,10 +2767,16 @@
     {/if}
   </div>
   <ButtonBar
-    source={snippetTab === null
-      ? null
-      : { host: liveHost(sessions[snippetTab]) }}
-    onsend={(name) => void sendSnippet(name)}
+    source={buttonSource}
+    hidden={preferences.current.buttonBarHidden}
+    onhidden={(buttonBarHidden) => void changePreferences({ buttonBarHidden })}
+    onsend={async (name) => {
+      await sendSnippet(name);
+    }}
+    onkeys={() => {
+      // A question about variables is the window's now.
+      if (!asking) requestKeys();
+    }}
   />
   <StatusLine
     vault={profiles.vault}

@@ -6,26 +6,71 @@
   // gates, and the production question) and adds no way to send of its own.
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import ChevronUp from "@lucide/svelte/icons/chevron-up";
-  import { sessionButtons, snippetButtons, type HostButton } from "./workspace";
-  import { buttonBar } from "./barHidden.svelte";
+  import {
+    onWorkspaceChanged,
+    sessionButtons,
+    snippetButtons,
+    type HostButton,
+  } from "./workspace";
   import { inventory } from "./inventory.svelte";
 
   interface Props {
     /** Whose pins: a host of the open workspace, or a session of a session
      * window; null: no bar (nothing connected, or not an inventory host). */
     source: { host: string | null } | { session: number } | null;
-    /** A button was clicked: send the snippet of this name. */
-    onsend: (name: string) => void;
+    /** A button was clicked: send the snippet of this name. Settles when
+     * the send is over (or refused, or waits for the user's answer). */
+    onsend: (name: string) => void | Promise<void>;
+    /** After a send, on every path: hand the keys back to the terminal. */
+    onkeys: () => void;
+    /** The bar is folded to a strip. */
+    hidden: boolean;
+    /** The user folds or unfolds the bar. */
+    onhidden: (hidden: boolean) => void;
   }
 
-  let { source, onsend }: Props = $props();
+  let { source, onsend, onkeys, hidden, onhidden }: Props = $props();
 
   let buttons = $state<HostButton[]>([]);
+  /** Raised when the pins or snippets may have changed behind this window's
+   * back: a window that never opened the workspace (a session window) is
+   * not told by `inventory`. */
+  let reload = $state(0);
+
+  $effect(() => {
+    const bump = () => (reload += 1);
+    // Files changed on disk and the core reloaded the workspace; a window
+    // that comes back to the front also asks again, for an edit made in
+    // another window (that one sends no event).
+    const listening = onWorkspaceChanged(bump);
+    window.addEventListener("focus", bump);
+    return () => {
+      window.removeEventListener("focus", bump);
+      void listening.then((unlisten) => unlisten());
+    };
+  });
+
+  async function click(button: HostButton) {
+    if (!button.snippet) return;
+    try {
+      await onsend(button.snippet.name);
+    } catch {
+      // The window reports its own failures; the keys go back all the same.
+    }
+    onkeys();
+  }
+
+  /** The mouse leaves the keys where they were (the terminal), as the
+   * pane's tools do (#94): a keyboard user can still Tab here. */
+  function keepKeys(event: MouseEvent) {
+    event.preventDefault();
+  }
 
   $effect(() => {
     const wanted = source;
     // Any edit of the workspace can change the pins or the snippets.
     void inventory.workspace?.revision;
+    void reload;
     if (wanted === null) {
       buttons = [];
       return;
@@ -61,7 +106,7 @@
 </script>
 
 {#if buttons.length > 0}
-  {#if buttonBar.hidden}
+  {#if hidden}
     <div class="bar folded" data-button-bar-folded>
       <button
         type="button"
@@ -69,7 +114,11 @@
         data-button-bar-show
         title="Show the button bar"
         aria-label="Show the button bar"
-        onclick={() => buttonBar.set(false)}
+        onmousedown={keepKeys}
+        onclick={() => {
+          onhidden(false);
+          onkeys();
+        }}
       >
         <ChevronUp size={12} aria-hidden="true" />
         Buttons
@@ -93,9 +142,8 @@
             data-button-source={button.source.kind}
             aria-disabled={missing || undefined}
             title={tip(button)}
-            onclick={() => {
-              if (button.snippet) onsend(button.snippet.name);
-            }}
+            onmousedown={keepKeys}
+            onclick={() => void click(button)}
           >
             {button.snippet?.name ?? button.pin}
           </button>
@@ -107,7 +155,11 @@
         data-button-bar-hide
         title="Hide the button bar in this window"
         aria-label="Hide the button bar"
-        onclick={() => buttonBar.set(true)}
+        onmousedown={keepKeys}
+        onclick={() => {
+          onhidden(true);
+          onkeys();
+        }}
       >
         <ChevronDown size={12} aria-hidden="true" />
       </button>

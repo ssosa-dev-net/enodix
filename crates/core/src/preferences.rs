@@ -287,6 +287,8 @@ pub struct Preferences {
     pub left_panel_width: u16,
     /// The side view is folded away, for a wider terminal.
     pub left_panel_hidden: bool,
+    /// The button bar (#107) of the main window is folded to a strip.
+    pub button_bar_hidden: bool,
     /// The local shell a new local session opens (#22): the id of one of
     /// [`crate::session::local_shells`]. Empty: the first one (on Windows
     /// PowerShell, elsewhere the login shell).
@@ -323,6 +325,7 @@ impl Default for Preferences {
             side_view: SideView::Hosts,
             left_panel_width: DEFAULT_LEFT_PANEL_WIDTH,
             left_panel_hidden: false,
+            button_bar_hidden: false,
             local_shell: String::new(),
             color_scheme: ColorScheme::Default,
             bell: Bell::default(),
@@ -373,6 +376,8 @@ impl Preferences {
                 .unwrap_or(defaults.left_panel_width),
             left_panel_hidden: read(&mapping, "left_panel_hidden")
                 .unwrap_or(defaults.left_panel_hidden),
+            button_bar_hidden: read(&mapping, "button_bar_hidden")
+                .unwrap_or(defaults.button_bar_hidden),
             local_shell: read(&mapping, "local_shell").unwrap_or(defaults.local_shell),
             color_scheme: read(&mapping, "color_scheme").unwrap_or(defaults.color_scheme),
             bell: read(&mapping, "bell").unwrap_or(defaults.bell),
@@ -427,6 +432,7 @@ impl Preferences {
         );
         put("left_panel_width", preferences.left_panel_width.into());
         put("left_panel_hidden", preferences.left_panel_hidden.into());
+        put("button_bar_hidden", preferences.button_bar_hidden.into());
         put("local_shell", Value::String(preferences.local_shell));
         put(
             "bell",

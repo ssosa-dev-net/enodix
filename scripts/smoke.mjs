@@ -6270,6 +6270,18 @@ async function snippets({
   await sleep(1500);
   if ((await barSends()) !== 1)
     fail("the button sent its snippet more than once");
+  // The click left the keys in the terminal: an Enter now goes to the
+  // device, not to the button, which would send the snippet again.
+  if (
+    !(await evaluate(
+      `document.activeElement?.closest("${SHOWN_SESSION} .xterm") !== null`,
+    ))
+  )
+    fail("a click on a button took the keys off the terminal");
+  await pressKey(evaluate, "Enter");
+  await sleep(1500);
+  if ((await barSends()) !== 1)
+    fail("an Enter after the click sent the snippet a second time");
   await screenshot("button-bar");
   step("a snippet pinned on a host showed as a button, and a click sent it");
 
@@ -6284,9 +6296,6 @@ async function snippets({
   writeFileSync(hostFile, hostText);
   rmSync(file);
   await until("the bar gone with the pins", async () => !(await exists(bar)));
-  await evaluate(
-    `document.querySelector("${SHOWN_SESSION} .xterm textarea")?.focus()`,
-  );
   // Steps, on the session the parts above left open (its host file is
   // still there, and the test server's shell).
   await snippetSteps({ evaluate, text, screen, type, screenshot, step });

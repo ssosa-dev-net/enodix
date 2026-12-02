@@ -284,8 +284,14 @@ cancel]`; hiding or closing its tab drops it, and shortcuts stay on
   (`aria-disabled` when no snippet; title = problem, first line or "N
   steps"; `data-button-steps`, `data-button-source`), `[data-button-bar-hide]`,
   folded `[data-button-bar-folded] [data-button-bar-show]`. Hidden is per
-  window: `barHidden.svelte.ts`, `localStorage` under the window's label
-  (try/catch; kept for the run only when unavailable). The bar sits over the
+  window: the main window's is the preference `button_bar_hidden`; a
+  session window keeps it in memory (its label is numbered per run). The
+  bar takes `hidden`/`onhidden`/`onkeys` props. Buttons `preventDefault`
+  on mousedown (keys stay in the terminal, as `keepKeys` in PaneView) and
+  after every send (any path) `onkeys` gives the keys back unless a
+  variables dialog is open. The bar reloads on `workspace-changed`, on
+  window focus (an in-app edit from another window sends no event) and on
+  `inventory.workspace.revision`. The bar sits over the
   status line across the whole window (not inside the panes, whose rects
   `PaneRects` measures). Limits: pins are edited in the files (the Settings
   panel lists them read-only, as forwards); a platform's list is not in the

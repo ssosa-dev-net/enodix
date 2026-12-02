@@ -219,6 +219,20 @@ fn the_side_view_starts_at_its_default_width_and_shown() {
 }
 
 #[test]
+fn the_button_bar_starts_shown_and_its_folding_is_remembered() {
+    let data = TempDir::new().unwrap();
+    assert!(!Preferences::default().button_bar_hidden);
+    let chosen = Preferences {
+        button_bar_hidden: true,
+        ..Preferences::default()
+    };
+
+    chosen.save(data.path()).unwrap();
+
+    assert!(Preferences::load(data.path()).button_bar_hidden);
+}
+
+#[test]
 fn the_side_view_width_and_folding_are_remembered_across_restarts() {
     let data = TempDir::new().unwrap();
     let chosen = Preferences {
@@ -395,6 +409,7 @@ check_for_updates: false
 left_panel_width: 512
 right_panel_width: 300
 left_panel_hidden: true
+button_bar_hidden: true
 right_panel_hidden: true
 ",
     )
@@ -419,6 +434,7 @@ right_panel_hidden: true
             bell: Bell::Mark,
             left_panel_width: 512,
             left_panel_hidden: true,
+            button_bar_hidden: true,
             side_view: SideView::Hosts,
             local_shell: String::new(),
             color_scheme: ColorScheme::Default,

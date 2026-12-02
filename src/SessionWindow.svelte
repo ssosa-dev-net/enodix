@@ -771,6 +771,10 @@
       : null,
   );
 
+  /** The button bar is folded (#107). Kept for this run only: the labels of
+   * session windows are numbered per run, so no preference can name one. */
+  let barHidden = $state(false);
+
   /** The palette's snippets go to the active terminal, while connected. */
   const snippetTarget = $derived(
     activeTab !== null && states[activeTab] === "connected"
@@ -1185,8 +1189,13 @@
   </div>
   <ButtonBar
     source={buttonSession === null ? null : { session: buttonSession }}
-    onsend={(name) => {
-      if (activeTab !== null) void sendSnippet(activeTab, name);
+    hidden={barHidden}
+    onhidden={(hidden) => (barHidden = hidden)}
+    onsend={async (name) => {
+      if (activeTab !== null) await sendSnippet(activeTab, name);
+    }}
+    onkeys={() => {
+      if (!asking) requestKeys();
     }}
   />
   <StatusLine

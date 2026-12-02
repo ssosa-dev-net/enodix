@@ -160,11 +160,14 @@ steps. A click sends the snippet exactly as a key bound to it does: text goes
 through the paste path (with its confirmations and line delay), a snippet
 with steps asks to run them and a production host asks first, and in the
 multi-send group it goes to every member. A pin naming no snippet stays on
-the bar, dimmed, and says so when you hover it. The Tab key reaches the
-buttons.
+the bar, dimmed, and says so when you hover it. A mouse click leaves the keyboard in the
+terminal, and after a click (or a key press on a focused button) the
+terminal has the keys back. The bar spans the window, above the status line,
+and follows the active pane. The Tab key reaches the buttons.
 
 **Hide** (the arrow at the bar's right end) folds the bar away in that window
-only; a **Buttons** strip brings it back. With no pins there is no bar.
+only (the main window remembers it across restarts; a session window, for as
+long as it is open); a **Buttons** strip brings it back. With no pins there is no bar.
 
 ## Run a snippet as a job
 

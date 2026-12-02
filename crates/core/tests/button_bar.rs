@@ -171,3 +171,47 @@ fn pins_are_edited_with_the_settings_and_a_bad_value_is_a_problem() {
         .iter()
         .any(|p| p.file == BUTTONS_FILE && p.message.contains("`eos`")));
 }
+
+#[test]
+fn a_change_of_the_buttons_file_on_disk_is_picked_up_by_a_reload() {
+    // `r2` runs `eos`; `Extra` is pinned by no folder.
+    let snippets = format!(
+        "{SNIPPETS}Extra: show clock
+Other: show ntp
+"
+    );
+    let (temp, mut workspace) = workspace(&[
+        ("_snippets.yaml", &snippets),
+        (
+            "Europe/Madrid/r2.yaml",
+            "address: 10.0.0.2
+platform: eos
+",
+        ),
+        (
+            BUTTONS_FILE,
+            "eos: [Extra]
+",
+        ),
+    ]);
+    assert_eq!(
+        pins(&workspace, "Europe/Madrid/r2.yaml"),
+        ["save", "Interface errors", "Show version", "Extra"]
+    );
+
+    // A pull changes only the buttons file.
+    fs::write(
+        temp.path().join(BUTTONS_FILE),
+        "eos: [Other]
+",
+    )
+    .unwrap();
+    assert!(workspace.refresh().unwrap());
+    assert_eq!(
+        pins(&workspace, "Europe/Madrid/r2.yaml"),
+        ["save", "Interface errors", "Show version", "Other"]
+    );
+
+    // Nothing changed since: no reload.
+    assert!(!workspace.refresh().unwrap());
+}
