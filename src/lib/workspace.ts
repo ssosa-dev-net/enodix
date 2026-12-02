@@ -20,6 +20,8 @@ export type Environment = "production" | "staging" | "lab";
 export type BackspaceKey = "delete" | "control-h";
 /** What the Delete key sends (#100). */
 export type DeleteKey = "vt220" | "delete" | "control-h";
+/** The zone of the times in a session log's lines (#150). */
+export type LogTimeZone = "local" | "offset" | "utc";
 /** How a device's bytes stand for characters. */
 export type Encoding = "utf-8" | "iso-8859-1" | "windows-1252" | "cp437";
 
@@ -110,6 +112,10 @@ export interface Settings {
   auto_reconnect: boolean | null;
   /** Whether session logs write the time before each line. */
   log_timestamps: boolean | null;
+  /** The zone of those times; local when null. */
+  log_time_zone: LogTimeZone | null;
+  /** Whether a session log starts with who, where and when and ends with when and why. */
+  log_header: boolean | null;
   /** Whether SSH sessions save the configuration once connected. */
   backup_on_login: boolean | null;
   /** Versions the config history keeps (0 or null: all). */
@@ -180,6 +186,10 @@ export interface EffectiveSettings {
   auto_reconnect: Effective<boolean>;
   /** Off by default. */
   log_timestamps: Effective<boolean>;
+  /** Local time by default. */
+  log_time_zone: Effective<LogTimeZone>;
+  /** On by default. */
+  log_header: Effective<boolean>;
   /** Off by default. */
   backup_on_login: Effective<boolean>;
   /** 0 (keep all) by default. */

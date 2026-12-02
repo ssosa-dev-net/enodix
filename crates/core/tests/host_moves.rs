@@ -402,7 +402,7 @@ impl Kept {
         let mut texts: Vec<String> = entries
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.is_file())
-            .map(|path| fs::read_to_string(path).unwrap())
+            .map(|path| support::log_body(&fs::read_to_string(path).unwrap()))
             .collect();
         texts.sort();
         texts

@@ -8,6 +8,11 @@
 //! `YYYY-MM-DD_HH-MM-SS.log`. Whether a host is logged follows its resolved
 //! `logging` setting (on by default).
 //!
+//! A log begins with a header (who was at this computer, as which user on
+//! which device, through which jump hosts, with which version of the app,
+//! and when) and ends with a footer (when, and why the connection ended),
+//! unless the host's `log_header` setting is off; see [`SessionLog::with_header`].
+//!
 //! The text is what the terminal shows, line by line: terminal control
 //! sequences are dropped, and backspaces, carriage returns and erasing
 //! within a line are applied ([`PlainText`]). Logs can hold secrets the
@@ -24,7 +29,8 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 
-use crate::workspace::{forbidden_in_file_names, is_device_name, HostId, Workspace};
+use crate::session::{CloseReason, JumpHost, SessionTarget};
+use crate::workspace::{forbidden_in_file_names, is_device_name, HostId, LogTimeZone, Workspace};
 
 /// The folder below the log folder for workspace hosts' logs.
 pub(crate) const WORKSPACES: &str = "workspaces";
@@ -44,11 +50,25 @@ const MAX_PARAMETERS: usize = 256;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogFolder {
     root: PathBuf,
+    app: Option<String>,
 }
 
 impl LogFolder {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            app: None,
+        }
+    }
+
+    /// The same folder, its logs saying in their header that they were
+    /// written by `name` at `version`. The core does not know the app's
+    /// name (the shell has it once, as `productName`), so the shell passes
+    /// it in; without it the header gives the core's own version.
+    #[must_use]
+    pub fn with_app(mut self, name: &str, version: &str) -> Self {
+        self.app = Some(format!("{} {}", one_line(name), one_line(version)));
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -99,8 +119,11 @@ impl LogFolder {
             return None;
         }
         Some(
-            SessionLog::new(self.host_folder(workspace, id)?)
-                .with_timestamps(resolved.settings.log_timestamps.value),
+            self.log(self.host_folder(workspace, id)?)
+                .with_host(&resolved.host.name, id.as_str())
+                .with_timestamps(resolved.settings.log_timestamps.value)
+                .with_time_zone(resolved.settings.log_time_zone.value)
+                .with_header(resolved.settings.log_header.value),
         )
     }
 
@@ -108,7 +131,13 @@ impl LogFolder {
     /// connection) is logged: `quick connect/<name>`, `name` being the
     /// address or serial port, made a portable folder name.
     pub fn quick_log(&self, name: &str) -> SessionLog {
-        SessionLog::new(self.root.join(QUICK_CONNECT).join(portable(name)))
+        self.log(self.root.join(QUICK_CONNECT).join(portable(name)))
+    }
+
+    fn log(&self, folder: PathBuf) -> SessionLog {
+        let mut log = SessionLog::new(folder);
+        log.app.clone_from(&self.app);
+        log
     }
 }
 
@@ -127,6 +156,17 @@ pub struct SessionLog {
     sink: Option<Sink>,
     /// The most output waiting to be written, in bytes.
     queue_limit: usize,
+    /// The zone of the time before each line.
+    zone: LogTimeZone,
+    /// Whether the file starts with a header and ends with a footer.
+    header: bool,
+    /// The workspace host's name and id, for the header.
+    host: Option<(String, String)>,
+    /// What the header says wrote the log, if the app named itself.
+    app: Option<String>,
+    /// The operating system user and computer name the header gives
+    /// instead of this computer's own (tests).
+    machine: Option<(String, String)>,
 }
 
 /// How a log file is written: a function from the file to what the logger
@@ -166,7 +206,44 @@ impl SessionLog {
             timestamps: false,
             sink: None,
             queue_limit: QUEUE_LIMIT,
+            zone: LogTimeZone::default(),
+            header: true,
+            host: None,
+            app: None,
+            machine: None,
         }
+    }
+
+    #[must_use]
+    fn with_host(mut self, name: &str, id: &str) -> Self {
+        self.host = Some((one_line(name), one_line(id)));
+        self
+    }
+
+    /// The same log, with or without its header and footer (#150). On by
+    /// default.
+    #[must_use]
+    pub fn with_header(mut self, header: bool) -> Self {
+        self.header = header;
+        self
+    }
+
+    /// The same log, writing the time before each line (see
+    /// [`SessionLog::with_timestamps`]) in `zone`. Local time as it always
+    /// was by default.
+    #[must_use]
+    pub fn with_time_zone(mut self, zone: LogTimeZone) -> Self {
+        self.zone = zone;
+        self
+    }
+
+    /// The same log, its header naming `user` and `computer` as the
+    /// operating system user and the computer, for tests: otherwise they
+    /// are looked up.
+    #[must_use]
+    pub fn with_machine(mut self, user: &str, computer: &str) -> Self {
+        self.machine = Some((one_line(user), one_line(computer)));
+        self
     }
 
     /// The same log, writing through `sink` instead of straight to each
@@ -271,6 +348,9 @@ impl LogReporter {
 struct Message {
     bytes: Vec<u8>,
     at: Option<chrono::DateTime<chrono::Local>>,
+    /// Text of the log's own (the footer), written as it is after the
+    /// unfinished line of output, not taken for output.
+    raw: bool,
 }
 
 /// The output waiting for the logger's thread, shared with the session.
@@ -361,6 +441,9 @@ pub(crate) struct Logger {
 
 /// The logger's thread: owns the file and the text.
 struct Writer {
+    /// What the header says, written before anything else (`None`: no
+    /// header).
+    header: Option<(LogDetails, chrono::DateTime<chrono::Local>)>,
     file: File,
     sink: Box<dyn Write + Send>,
     log: SessionLog,
@@ -372,10 +455,15 @@ struct Writer {
 impl Logger {
     /// Creates the log file for a connection starting now, and the thread
     /// that writes it. Failures after this are given to `reporter`.
-    pub(crate) fn start(log: &SessionLog, reporter: Arc<LogReporter>) -> Result<Self, LogFailure> {
+    pub(crate) fn start(
+        log: &SessionLog,
+        reporter: Arc<LogReporter>,
+        details: LogDetails,
+    ) -> Result<Self, LogFailure> {
         let folder = log.folder();
         fs::create_dir_all(&folder).map_err(|error| LogFailure::new(&folder, &error))?;
-        let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+        let started = chrono::Local::now();
+        let stamp = started.format("%Y-%m-%d_%H-%M-%S").to_string();
         let mut attempt = 1;
         let (file, name) = loop {
             let name = match attempt {
@@ -409,6 +497,7 @@ impl Logger {
         });
         let (done, finished) = oneshot::channel();
         let writer = Writer {
+            header: log.header.then_some((details, started)),
             file,
             sink,
             log: log.clone(),
@@ -471,10 +560,33 @@ impl Logger {
         queue.messages.push_back(Message {
             bytes: bytes.to_vec(),
             at: self.timestamps.then(chrono::Local::now),
+            raw: false,
         });
         drop(queue);
         self.shared.ready.notify_one();
         true
+    }
+
+    /// Queues text of the log's own. It is not counted against the limits
+    /// (a few lines), but is not queued after the log gave up.
+    fn queue_raw(&mut self, text: String) {
+        if self.stopped {
+            return;
+        }
+        let mut queue = self.shared.lock();
+        if queue.abandoned {
+            self.stopped = true;
+            return;
+        }
+        queue.bytes += text.len();
+        TOTAL_QUEUED.fetch_add(text.len(), Ordering::AcqRel);
+        queue.messages.push_back(Message {
+            bytes: text.into_bytes(),
+            at: None,
+            raw: true,
+        });
+        drop(queue);
+        self.shared.ready.notify_one();
     }
 
     /// Stops logging: reports why, and drops what is queued.
@@ -492,7 +604,13 @@ impl Logger {
     /// [`FINISH_LIMIT`], without holding up the runtime: a disk or share
     /// that takes longer is given up (reported, the rest dropped) and its
     /// thread left to end when its write returns.
-    pub(crate) async fn finish(mut self) {
+    pub(crate) async fn finish(mut self, reason: &CloseReason) {
+        if self.log.header {
+            // Behind the output, on the same thread: written before the
+            // file is closed, lost only with the rest if the disk hangs.
+            let footer = footer(chrono::Local::now(), self.log.zone, reason);
+            self.queue_raw(footer);
+        }
         self.shared.close();
         if let Some(done) = self.done.take() {
             if tokio::time::timeout(FINISH_LIMIT, done).await.is_err() {
@@ -511,7 +629,30 @@ impl Drop for Logger {
 
 impl Writer {
     fn run(mut self, shared: &Shared) {
+        if let Some((details, started)) = self.header.take() {
+            let text = header(&details, started, &self.log);
+            if let Err(failure) = self.write_text(&text, None) {
+                self.reporter.report(failure);
+                shared.abandon();
+                return;
+            }
+        }
         while let Some(message) = shared.next() {
+            if message.raw {
+                // After the line the device left unfinished.
+                let rest = self.text.finish();
+                let at = self.log.timestamps.then(chrono::Local::now);
+                let text = String::from_utf8_lossy(&message.bytes).into_owned();
+                let result = self
+                    .write_text(&rest, at)
+                    .and_then(|()| self.write_text(&text, None));
+                if let Err(failure) = result {
+                    self.reporter.report(failure);
+                    shared.abandon();
+                    return;
+                }
+                continue;
+            }
             let lines = self.text.push(&message.bytes);
             if let Err(failure) = self.write_text(&lines, message.at) {
                 // The rest is dropped; the session finds out.
@@ -547,7 +688,7 @@ impl Writer {
         }
         let stamped;
         let text = if let Some(at) = at {
-            let stamp = at.format("[%Y-%m-%d %H:%M:%S] ");
+            let stamp = stamp(at, self.log.zone);
             stamped = text
                 .split_inclusive('\n')
                 .map(|line| format!("{stamp}{line}"))
@@ -559,6 +700,193 @@ impl Writer {
         self.sink
             .write_all(text.as_bytes())
             .map_err(|error| LogFailure::new(&self.path(), &error))
+    }
+}
+
+/// The time written before a line, in brackets, in `zone`.
+fn stamp(at: chrono::DateTime<chrono::Local>, zone: LogTimeZone) -> String {
+    match zone {
+        LogTimeZone::Local => at.format("[%Y-%m-%d %H:%M:%S] ").to_string(),
+        LogTimeZone::Offset => at.format("[%Y-%m-%d %H:%M:%S %:z] ").to_string(),
+        LogTimeZone::Utc => at
+            .with_timezone(&chrono::Utc)
+            .format("[%Y-%m-%d %H:%M:%SZ] ")
+            .to_string(),
+    }
+}
+
+/// A moment as the header and footer give it: always with its zone, the
+/// offset from UTC (`+02:00`) or `Z` for UTC.
+fn moment(at: chrono::DateTime<chrono::Local>, zone: LogTimeZone) -> String {
+    match zone {
+        LogTimeZone::Local | LogTimeZone::Offset => at.format("%Y-%m-%d %H:%M:%S %:z").to_string(),
+        LogTimeZone::Utc => at
+            .with_timezone(&chrono::Utc)
+            .format("%Y-%m-%d %H:%M:%SZ")
+            .to_string(),
+    }
+}
+
+/// Text on one line: line breaks and other control characters (a host
+/// name can hold them) become spaces, so a name cannot start a line that
+/// looks like device output.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// What a log's header says about the connection it records. Never a
+/// secret: the device user name is there, its password or key is not.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LogDetails {
+    /// The workspace host's name and id; none for a quick connection.
+    host: Option<(String, String)>,
+    protocol: &'static str,
+    /// `address:port`, a serial port, or the shell's program.
+    address: String,
+    /// Each jump host as `name (user@address:port)`, in connect order.
+    jump_hosts: Vec<String>,
+    /// The user name the device login uses (SSH); telnet and serial log in
+    /// in the terminal, so there is none.
+    username: Option<String>,
+}
+
+impl LogDetails {
+    pub(crate) fn of(target: &SessionTarget, log: &SessionLog) -> Self {
+        let jumps = |hosts: &[JumpHost]| {
+            hosts
+                .iter()
+                .map(|jump| {
+                    one_line(&format!(
+                        "{} ({}@{}:{})",
+                        jump.name, jump.username, jump.host, jump.port
+                    ))
+                })
+                .collect()
+        };
+        let (protocol, address, jump_hosts, username) = match target {
+            SessionTarget::Ssh(ssh) => (
+                "SSH",
+                format!("{}:{}", ssh.host, ssh.port),
+                jumps(&ssh.jump_hosts),
+                Some(ssh.username.clone()),
+            ),
+            SessionTarget::Telnet(telnet) => (
+                "telnet",
+                format!("{}:{}", telnet.host, telnet.port),
+                jumps(&telnet.jump_hosts),
+                None,
+            ),
+            SessionTarget::Serial(serial) => (
+                "serial",
+                format!("{} ({} baud)", serial.port, serial.parameters.baud_rate),
+                Vec::new(),
+                None,
+            ),
+            SessionTarget::Local(local) => ("local shell", local.program.clone(), Vec::new(), None),
+        };
+        Self {
+            host: log.host.clone(),
+            protocol,
+            address: one_line(&address),
+            jump_hosts,
+            username: username.map(|name| one_line(&name)),
+        }
+    }
+}
+
+/// The operating system user and the computer's name, from what every
+/// system sets (the environment, then the files that hold the
+/// name), looked up once.
+fn this_machine() -> &'static (String, String) {
+    static MACHINE: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    MACHINE.get_or_init(|| {
+        let var = |names: &[&str]| {
+            names
+                .iter()
+                .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
+        };
+        let user = var(&["USERNAME", "USER", "LOGNAME"]).unwrap_or_else(|| "unknown".into());
+        let computer = var(&["COMPUTERNAME", "HOSTNAME"])
+            .or_else(|| {
+                ["/proc/sys/kernel/hostname", "/etc/hostname"]
+                    .iter()
+                    .find_map(|file| fs::read_to_string(file).ok())
+                    .map(|name| name.trim().to_owned())
+                    .filter(|name| !name.is_empty())
+            })
+            .unwrap_or_else(|| "unknown".into());
+        (one_line(&user), one_line(&computer))
+    })
+}
+
+/// The first lines of a log: `#` lines, then a blank one.
+fn header(
+    details: &LogDetails,
+    started: chrono::DateTime<chrono::Local>,
+    log: &SessionLog,
+) -> String {
+    let mut lines = vec!["# Session log".to_owned()];
+    if let Some((name, id)) = &details.host {
+        lines.push(format!("# Host: {name} (id {id})"));
+    }
+    lines.push(format!("# Address: {}", details.address));
+    lines.push(format!("# Protocol: {}", details.protocol));
+    if !details.jump_hosts.is_empty() {
+        lines.push(format!("# Jump hosts: {}", details.jump_hosts.join(" > ")));
+    }
+    if let Some(username) = &details.username {
+        lines.push(format!("# Device user: {username}"));
+    }
+    let (user, computer) = log.machine.as_ref().unwrap_or_else(|| this_machine());
+    lines.push(format!("# Operating system user: {user}"));
+    lines.push(format!("# Computer: {computer}"));
+    let app = log
+        .app
+        .clone()
+        .unwrap_or_else(|| format!("core {}", env!("CARGO_PKG_VERSION")));
+    lines.push(format!("# App: {app}"));
+    lines.push(format!("# Started: {}", moment(started, log.zone)));
+    let mut text = lines.join("\n");
+    text.push_str("\n\n");
+    text
+}
+
+/// The last lines of a log, after a blank one.
+fn footer(at: chrono::DateTime<chrono::Local>, zone: LogTimeZone, reason: &CloseReason) -> String {
+    format!(
+        "\n# Ended: {}\n# Reason: {}\n",
+        moment(at, zone),
+        one_line(&reason_text(reason))
+    )
+}
+
+/// Why a session ended, in the words of a log's footer.
+fn reason_text(reason: &CloseReason) -> String {
+    let status = |status: &Option<u32>| match status {
+        Some(status) => format!(" (exit status {status})"),
+        None => String::new(),
+    };
+    match reason {
+        // Also what the manager being dropped (the app quitting) comes to.
+        CloseReason::ClosedLocally => "closed by the user (or when the app quit)".into(),
+        CloseReason::RemoteExited { exit_status } => {
+            format!("closed by the device{}", status(exit_status))
+        }
+        CloseReason::LocalExited { exit_status } => {
+            format!("the shell ended{}", status(exit_status))
+        }
+        CloseReason::ConnectionLost => "lost (connection lost)".into(),
+        CloseReason::PortLost { port, reason } => {
+            format!("lost (the serial port {port} stopped working: {reason})")
+        }
+        // The kind only: the message can hold a key file path.
+        CloseReason::Failed(error) => {
+            let debug = format!("{error:?}");
+            let kind: String = debug.chars().take_while(|c| c.is_alphanumeric()).collect();
+            format!("failed ({kind})")
+        }
     }
 }
 

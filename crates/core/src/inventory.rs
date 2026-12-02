@@ -23,8 +23,8 @@ use crate::import::is_secret_name;
 use crate::names;
 use crate::session::{DEFAULT_SSH_PORT, DEFAULT_TELNET_PORT};
 use crate::workspace::{
-    CustomField, Encoding, Environment, FlowControl, Folder, HostId, Interval, Parity, Problem,
-    Protocol, ResolvedHost, TerminalType, Workspace,
+    CustomField, Encoding, Environment, FlowControl, Folder, HostId, Interval, LogTimeZone, Parity,
+    Problem, Protocol, ResolvedHost, TerminalType, Workspace,
 };
 
 /// The version of the export's format. It goes up when a field changes
@@ -177,6 +177,9 @@ pub struct ExportedSettings {
     pub verify_uploads: bool,
     pub auto_reconnect: bool,
     pub log_timestamps: bool,
+    /// `local`, `offset` or `utc` (#150).
+    pub log_time_zone: LogTimeZone,
+    pub log_header: bool,
     pub backup_on_login: bool,
     /// How many config history versions are kept; 0 keeps all.
     pub backup_keep_versions: u32,
@@ -474,6 +477,8 @@ fn exported_settings(resolved: &ResolvedHost) -> ExportedSettings {
         verify_uploads: settings.verify_uploads.value,
         auto_reconnect: settings.auto_reconnect.value,
         log_timestamps: settings.log_timestamps.value,
+        log_time_zone: settings.log_time_zone.value,
+        log_header: settings.log_header.value,
         backup_on_login: settings.backup_on_login.value,
         backup_keep_versions: settings.backup_keep_versions.value,
         backup_keep_days: settings.backup_keep_days.value,

@@ -5335,7 +5335,10 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 layouts: LayoutStore::new(data_folder.clone()),
                 data_folder,
                 app_state: Mutex::new(()),
-                logs: LogFolder::new(log_folder),
+                logs: LogFolder::new(log_folder).with_app(
+                    &product_name(app.handle()),
+                    &app.package_info().version.to_string(),
+                ),
                 credentials,
                 workspace: Mutex::new(None),
                 watcher: Mutex::new(None),

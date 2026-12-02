@@ -738,7 +738,7 @@ fn log_text(logs: &LogFolder, name: &str) -> String {
         .map(|entry| entry.unwrap().path())
         .collect();
     assert_eq!(files.len(), 1, "{files:?}");
-    std::fs::read_to_string(&files[0]).unwrap()
+    support::log_body(&std::fs::read_to_string(&files[0]).unwrap())
 }
 
 /// Characters split across reads, wide and combining ones, and bytes that

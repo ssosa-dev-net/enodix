@@ -92,15 +92,15 @@ use settings::{
     apply_settings, settings_from_document, Level, AGENT_FORWARDING, ANTI_IDLE, ANTI_IDLE_SEND,
     AUTO_RECONNECT, BACKSPACE, BACKUP_ON_LOGIN, BUTTONS, CONNECT_TIMEOUT, CREDENTIAL_PROFILE,
     DELETE_KEY, ENCODING, ENVIRONMENT, FORWARDS, JUMP_HOST, KEEPALIVE, KEEPALIVE_MAX,
-    LEGACY_CRYPTO, LOGGING, LOG_TIMESTAMPS, PASTE_LINE_DELAY, PASTE_WAIT_PROMPT, PLATFORM, PORT,
-    PROTOCOL, SERIAL, TERMINAL_TYPE, VERIFY_UPLOADS, WEB_LINKS,
+    LEGACY_CRYPTO, LOGGING, LOG_HEADER, LOG_TIMESTAMPS, LOG_TIME_ZONE, PASTE_LINE_DELAY,
+    PASTE_WAIT_PROMPT, PLATFORM, PORT, PROTOCOL, SERIAL, TERMINAL_TYPE, VERIFY_UPLOADS, WEB_LINKS,
 };
 pub use settings::{
     BackspaceKey, DeleteKey, Effective, EffectiveSerial, EffectiveSettings, Encoding, Environment,
-    FlowControl, ForwardSetting, Interval, Origin, Parity, Protocol, SerialSettings, Settings,
-    TerminalType, WebLink, DEFAULT_BAUD_RATE, DEFAULT_CONNECT_TIMEOUT_SECONDS, DEFAULT_DATA_BITS,
-    DEFAULT_STOP_BITS, FORWARD_OFF, MAX_ANTI_IDLE_SEND_BYTES, MAX_CONNECT_TIMEOUT_SECONDS,
-    MAX_INTERVAL_SECONDS, MAX_KEEPALIVE_MAX,
+    FlowControl, ForwardSetting, Interval, LogTimeZone, Origin, Parity, Protocol, SerialSettings,
+    Settings, TerminalType, WebLink, DEFAULT_BAUD_RATE, DEFAULT_CONNECT_TIMEOUT_SECONDS,
+    DEFAULT_DATA_BITS, DEFAULT_STOP_BITS, FORWARD_OFF, MAX_ANTI_IDLE_SEND_BYTES,
+    MAX_CONNECT_TIMEOUT_SECONDS, MAX_INTERVAL_SECONDS, MAX_KEEPALIVE_MAX,
 };
 pub use snippets::{ExpandError, Snippet, SNIPPETS_FILE};
 pub use watch::{Changes, WatchError, WatchOptions, WorkspaceWatcher};
@@ -129,7 +129,7 @@ const CUSTOM: &str = "custom";
 /// Where the app puts a built-in key that a host file does not have yet:
 /// right after the nearest key before it in this list that the file has.
 /// Keys the app does not know stay where they are.
-pub const HOST_KEY_ORDER: [&str; 42] = [
+pub const HOST_KEY_ORDER: [&str; 44] = [
     NAME,
     ADDRESS,
     PROTOCOL,
@@ -147,6 +147,8 @@ pub const HOST_KEY_ORDER: [&str; 42] = [
     VERIFY_UPLOADS,
     AUTO_RECONNECT,
     LOG_TIMESTAMPS,
+    LOG_TIME_ZONE,
+    LOG_HEADER,
     BACKUP_ON_LOGIN,
     ENVIRONMENT,
     PASTE_LINE_DELAY,
@@ -175,7 +177,7 @@ pub const HOST_KEY_ORDER: [&str; 42] = [
 ];
 
 /// The same for a folder's settings file.
-pub const FOLDER_KEY_ORDER: [&str; 30] = [
+pub const FOLDER_KEY_ORDER: [&str; 32] = [
     DESCRIPTION,
     TAGS,
     PLATFORM,
@@ -194,6 +196,8 @@ pub const FOLDER_KEY_ORDER: [&str; 30] = [
     VERIFY_UPLOADS,
     AUTO_RECONNECT,
     LOG_TIMESTAMPS,
+    LOG_TIME_ZONE,
+    LOG_HEADER,
     BACKUP_ON_LOGIN,
     ENVIRONMENT,
     PASTE_LINE_DELAY,

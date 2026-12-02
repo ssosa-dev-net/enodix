@@ -451,6 +451,20 @@ sequences. A password you type is not echoed by the device, so it is not in
 the log; anything a device does print is, including configurations with
 secrets. [Trust](../trust.md) lists where every file is kept.
 
+Each log starts with a few `#` lines that say what it is: the host's name and
+id, its address and port, the protocol, the jump hosts, the user name on the
+device, your operating system user and the computer's name, the app and its
+version, and the start time with its zone. It ends with the end time and why
+the session ended: closed by you (or when the app quit), closed by the device, or lost. Never a
+password or a key. A reconnection starts a new file with its own header. If
+the disk is too slow and the end of a log is given up when the session closes,
+the footer may be missing. Turn the header and footer off for a host or a
+folder with the **Log header and footer** setting (`log_header`).
+
+**Log timestamps** puts the time before each line; **Log time zone**
+(`log_time_zone`) chooses how: **Local time** (as before),
+**Local time with its offset** (`+02:00`) or **UTC** (`Z`).
+
 A session in a tab you are not looking at goes on as if it were shown: its
 output is read and logged as it arrives, for as long as it runs, so a long
 `show tech`, a debug or `terminal monitor` left in another tab is all in the

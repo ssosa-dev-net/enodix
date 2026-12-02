@@ -182,7 +182,7 @@ async fn an_ssh_session_is_logged_by_workspace_tree_path_host_and_start_time() {
     // Plain text: the colour sequences are gone, line ends are `\n`, and the
     // unfinished prompt line is written when the session closes.
     assert_eq!(
-        fs::read_to_string(&files[0]).unwrap(),
+        support::log_body(&fs::read_to_string(&files[0]).unwrap()),
         "test-ssh$ colors\ndown up\ntest-ssh$ lines 2\nline 1\nline 2\ntest-ssh$\n"
     );
     // Nothing else was written anywhere under the log folder.
@@ -240,7 +240,7 @@ async fn hosts_beneath_a_folder_with_logging_off_are_not_logged() {
         "{files:?}"
     );
     assert_eq!(
-        fs::read_to_string(log_root.path().join(&files[0])).unwrap(),
+        support::log_body(&fs::read_to_string(log_root.path().join(&files[0])).unwrap()),
         "test-ssh$ exit\n"
     );
 }
@@ -279,7 +279,7 @@ async fn each_connection_of_a_session_gets_its_own_log() {
         .map(|file| {
             let name = file.file_name().unwrap().to_string_lossy().into_owned();
             assert!(is_start_time_name(&name), "{name}");
-            fs::read_to_string(file).unwrap()
+            support::log_body(&fs::read_to_string(file).unwrap())
         })
         .collect();
     contents.sort();
@@ -343,7 +343,7 @@ async fn a_session_whose_output_is_only_parked_is_read_and_logged_to_the_end() {
     let logged = tokio::time::timeout(4 * WAIT, async {
         loop {
             if let Some(file) = logs_in(&folder).first() {
-                let text = fs::read_to_string(file).unwrap();
+                let text = support::log_body(&fs::read_to_string(file).unwrap());
                 if text.len() >= expected.len() {
                     return text;
                 }
@@ -679,7 +679,15 @@ async fn a_disk_that_keeps_up_gets_every_byte_in_order_and_is_complete_at_close(
 
     // Complete the moment the session reports closed.
     let folder = log_root.path().join("workspaces").join("lab").join("r1");
-    let text = fs::read_to_string(&logs_in(&folder)[0]).unwrap();
+    let raw = fs::read_to_string(&logs_in(&folder)[0]).unwrap();
+    // The footer is behind all the output, on the same thread, and in the
+    // file by the time the session reports closed.
+    assert!(
+        raw.ends_with("# Reason: closed by the device (exit status 0)\n"),
+        "{}",
+        &raw[raw.len().saturating_sub(200)..]
+    );
+    let text = support::log_body(&raw);
     let expected: String = std::iter::once(format!("test-ssh$ lines {COUNT}\n"))
         .chain((1..=COUNT).map(|n| format!("line {n}\n")))
         .collect();
@@ -708,7 +716,10 @@ async fn quick_connections_are_logged_by_their_address() {
     closed(&mut events).await;
     let files = logs_in(&log.folder());
     assert_eq!(files.len(), 1, "{files:?}");
-    assert_eq!(fs::read_to_string(&files[0]).unwrap(), "test-ssh$ exit\n");
+    assert_eq!(
+        support::log_body(&fs::read_to_string(&files[0]).unwrap()),
+        "test-ssh$ exit\n"
+    );
 }
 
 #[test]
@@ -841,4 +852,335 @@ fn plain_text_gives_complete_lines_and_the_rest_at_the_end() {
     assert_eq!(text.finish(), "");
     // Blank lines are kept.
     assert_eq!(plain(&[b"a\r\n\r\nb\r\n"]), "a\n\nb\n");
+}
+
+// A header and a footer (#150): who was at this computer, where the
+// session went and when and why it ended, so a log taken out of its folder
+// still says what it is.
+
+/// The `# ` lines a log starts with, without the mark.
+fn header_of(log: &str) -> Vec<String> {
+    log.lines()
+        .take_while(|line| !line.is_empty())
+        .map(|line| line.trim_start_matches("# ").to_owned())
+        .collect()
+}
+
+/// The `# ` lines a log ends with, without the mark.
+fn footer_of(log: &str) -> Vec<String> {
+    let mut lines: Vec<String> = log
+        .lines()
+        .rev()
+        .take_while(|line| !line.is_empty())
+        .map(|line| line.trim_start_matches("# ").to_owned())
+        .collect();
+    lines.reverse();
+    lines
+}
+
+/// The moment a header or footer line gives (`Started: ` and so on),
+/// which must carry its zone.
+fn moment_of(line: &str, label: &str) -> chrono::DateTime<chrono::FixedOffset> {
+    let text = line
+        .strip_prefix(label)
+        .unwrap_or_else(|| panic!("{line} should start with {label}"));
+    if let Some(utc) = text.strip_suffix('Z') {
+        return chrono::NaiveDateTime::parse_from_str(utc, "%Y-%m-%d %H:%M:%S")
+            .unwrap()
+            .and_utc()
+            .fixed_offset();
+    }
+    chrono::DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S %:z")
+        .unwrap_or_else(|error| panic!("{text} has no zone: {error}"))
+}
+
+/// The only log in `folder`.
+fn the_log_in(folder: &Path) -> String {
+    let files = logs_in(folder);
+    assert_eq!(files.len(), 1, "{files:?}");
+    fs::read_to_string(&files[0]).unwrap()
+}
+
+/// Opens the host, types `exit`, and returns the log it wrote.
+async fn logged_exit(logs: &LogFolder, workspace: &Workspace, id: &str) -> String {
+    let manager = support::manager();
+    let (session, mut events) = open(&manager, logs, workspace, id);
+    connected(&mut events).await;
+    manager.write(session, b"exit\r".to_vec()).unwrap();
+    closed(&mut events).await;
+    the_log_in(&logs.host_folder(workspace, &HostId::new(id)).unwrap())
+}
+
+#[tokio::test]
+async fn a_log_starts_with_who_where_and_when_and_ends_with_when_and_why() {
+    let server = TestSshServer::start().await;
+    let (_temp, workspace) = workspace(&[("Core/r1.yaml", host(&server, "name: Core router\n"))]);
+    let log_root = TempDir::new().unwrap();
+    let logs = LogFolder::new(log_root.path()).with_app("Test app", "9.8.7");
+    let manager = support::manager();
+    let id = HostId::new("Core/r1.yaml");
+    let target = workspace
+        .resolve_host(&id)
+        .unwrap()
+        .ssh_target(USERNAME.into(), PASSWORD.into());
+    let log = logs
+        .host_log(&workspace, &id)
+        .unwrap()
+        .with_machine("alice", "WORKSTATION-7");
+
+    let before = chrono::Local::now() - chrono::Duration::seconds(1);
+    let (session, mut events) = manager.open_logged(SessionTarget::Ssh(target), SIZE, Some(log));
+    connected(&mut events).await;
+    run(&manager, session, &mut events, "lines 1").await;
+    manager.close(session).unwrap();
+    assert_eq!(closed(&mut events).await, CloseReason::ClosedLocally);
+    let after = chrono::Local::now() + chrono::Duration::seconds(1);
+
+    let text = the_log_in(&logs.host_folder(&workspace, &id).unwrap());
+    let header = header_of(&text);
+    assert_eq!(
+        header[..8],
+        [
+            "Session log".to_owned(),
+            "Host: Core router (id Core/r1.yaml)".to_owned(),
+            format!("Address: 127.0.0.1:{}", server.port()),
+            "Protocol: SSH".to_owned(),
+            format!("Device user: {USERNAME}"),
+            "Operating system user: alice".to_owned(),
+            "Computer: WORKSTATION-7".to_owned(),
+            "App: Test app 9.8.7".to_owned(),
+        ]
+    );
+    assert_eq!(header.len(), 9, "{header:?}");
+    let started = moment_of(&header[8], "Started: ");
+    assert!(
+        (before..=after).contains(&started.with_timezone(&chrono::Local)),
+        "{started} should be between {before} and {after}"
+    );
+
+    // The device's text follows, then the end and why.
+    assert_eq!(
+        support::log_body(&text),
+        "test-ssh$ lines 1\nline 1\ntest-ssh$\n",
+        "{text}"
+    );
+    let footer = footer_of(&text);
+    assert_eq!(footer.len(), 2, "{footer:?}");
+    let ended = moment_of(&footer[0], "Ended: ");
+    assert!(started <= ended && ended.with_timezone(&chrono::Local) <= after);
+    assert_eq!(
+        footer[1],
+        "Reason: closed by the user (or when the app quit)"
+    );
+    assert!(text.ends_with("Reason: closed by the user (or when the app quit)\n"));
+
+    // Never the secret: the device user is named, the password is not.
+    assert!(!text.contains(PASSWORD), "{text}");
+}
+
+#[tokio::test]
+async fn the_footer_says_whether_the_device_closed_the_session_or_it_was_lost() {
+    let server = TestSshServer::start().await;
+    let log_root = TempDir::new().unwrap();
+    let logs = LogFolder::new(log_root.path());
+    let manager = support::manager();
+
+    // The device closes it: a quick connection, which has no host id.
+    let log = logs.quick_log("device");
+    let (id, mut events) =
+        manager.open_logged(SessionTarget::Ssh(server.target()), SIZE, Some(log.clone()));
+    connected(&mut events).await;
+    manager.write(id, b"exit\r".to_vec()).unwrap();
+    closed(&mut events).await;
+    let text = the_log_in(&log.folder());
+    let header = header_of(&text);
+    assert!(
+        header.iter().all(|line| !line.starts_with("Host: ")),
+        "{header:?}"
+    );
+    assert!(
+        header.contains(&format!("Address: 127.0.0.1:{}", server.port())),
+        "{header:?}"
+    );
+    assert_eq!(
+        footer_of(&text)[1],
+        "Reason: closed by the device (exit status 0)"
+    );
+
+    // The connection goes away under it.
+    let log = logs.quick_log("lost");
+    let (_id, mut events) =
+        manager.open_logged(SessionTarget::Ssh(server.target()), SIZE, Some(log.clone()));
+    connected(&mut events).await;
+    server.sever_connections();
+    assert_eq!(closed(&mut events).await, CloseReason::ConnectionLost);
+    let text = the_log_in(&log.folder());
+    assert_eq!(footer_of(&text)[1], "Reason: lost (connection lost)");
+}
+
+#[tokio::test]
+async fn each_connection_has_its_own_header_and_footer_and_the_header_names_the_jump_hosts() {
+    let server = TestSshServer::start().await;
+    let jump = TestSshServer::start().await;
+    let log_root = TempDir::new().unwrap();
+    let logs = LogFolder::new(log_root.path());
+    let manager = support::manager();
+    let target = enodix_core::session::SshTarget {
+        jump_hosts: vec![enodix_core::session::JumpHost {
+            name: "edge".into(),
+            host: "127.0.0.1".into(),
+            port: jump.port(),
+            username: USERNAME.into(),
+            auth: enodix_core::session::SshAuth::Password(PASSWORD.into()),
+            legacy_crypto: false,
+            connect_timeout: std::time::Duration::from_secs(15),
+        }],
+        ..server.target()
+    };
+
+    let log = logs.quick_log("behind-edge");
+    let (id, mut events) = manager.open_logged(SessionTarget::Ssh(target), SIZE, Some(log.clone()));
+    connected(&mut events).await;
+    manager.close(id).unwrap();
+    closed(&mut events).await;
+    // A reconnection is another file, as before.
+    let mut events = manager.reconnect(id, SIZE).unwrap();
+    connected(&mut events).await;
+    manager.write(id, b"exit\r".to_vec()).unwrap();
+    closed(&mut events).await;
+
+    let files = logs_in(&log.folder());
+    assert_eq!(files.len(), 2, "{files:?}");
+    let reasons: Vec<String> = files
+        .iter()
+        .map(|file| {
+            let text = fs::read_to_string(file).unwrap();
+            assert!(text.starts_with("# Session log\n"), "{text}");
+            assert!(
+                header_of(&text).contains(&format!(
+                    "Jump hosts: edge ({USERNAME}@127.0.0.1:{})",
+                    jump.port()
+                )),
+                "{text}"
+            );
+            assert!(!text.contains(PASSWORD), "{text}");
+            footer_of(&text).pop().unwrap()
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            "Reason: closed by the user (or when the app quit)",
+            "Reason: closed by the device (exit status 0)"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_host_setting_turns_the_header_and_footer_off() {
+    let server = TestSshServer::start().await;
+    let (_temp, workspace) = workspace(&[
+        ("Quiet/_folder.yaml", "log_header: false\n".into()),
+        ("Quiet/a.yaml", host(&server, "")),
+        ("Quiet/b.yaml", host(&server, "log_header: true\n")),
+        ("c.yaml", host(&server, "")),
+    ]);
+    let log_root = TempDir::new().unwrap();
+    let logs = LogFolder::new(log_root.path());
+
+    // Inherited from the folder: the text and nothing else.
+    assert_eq!(
+        logged_exit(&logs, &workspace, "Quiet/a.yaml").await,
+        "test-ssh$ exit\n"
+    );
+    // A host can turn it back on; and it is on unless set.
+    for id in ["Quiet/b.yaml", "c.yaml"] {
+        let text = logged_exit(&logs, &workspace, id).await;
+        assert!(text.starts_with("# Session log\n"), "{id}: {text}");
+        assert!(text.ends_with("(exit status 0)\n"), "{id}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn line_timestamps_can_carry_the_zone_or_be_in_utc() {
+    let server = TestSshServer::start().await;
+    let (_temp, workspace) = workspace(&[
+        (
+            "offset.yaml",
+            host(&server, "log_timestamps: true\nlog_time_zone: offset\n"),
+        ),
+        (
+            "utc.yaml",
+            host(&server, "log_timestamps: true\nlog_time_zone: utc\n"),
+        ),
+        ("local.yaml", host(&server, "log_timestamps: true\n")),
+    ]);
+    let log_root = TempDir::new().unwrap();
+    let logs = LogFolder::new(log_root.path());
+    let stamp_of = |text: &str| {
+        let first = support::log_body(text).lines().next().unwrap().to_owned();
+        let end = first.find("] ").unwrap();
+        first[1..end].to_owned()
+    };
+
+    // Today's output, unchanged, unless asked for: no zone.
+    let text = logged_exit(&logs, &workspace, "local.yaml").await;
+    let stamp = stamp_of(&text);
+    assert!(
+        chrono::NaiveDateTime::parse_from_str(&stamp, "%Y-%m-%d %H:%M:%S").is_ok(),
+        "{stamp}"
+    );
+    assert!(!text.starts_with('['), "the header is not stamped");
+
+    let text = logged_exit(&logs, &workspace, "offset.yaml").await;
+    let stamp = stamp_of(&text);
+    let stamped = chrono::DateTime::parse_from_str(&stamp, "%Y-%m-%d %H:%M:%S %:z").unwrap();
+    assert_eq!(
+        stamped.offset().local_minus_utc(),
+        chrono::Local::now().offset().local_minus_utc()
+    );
+
+    let text = logged_exit(&logs, &workspace, "utc.yaml").await;
+    let stamp = stamp_of(&text);
+    let utc = chrono::NaiveDateTime::parse_from_str(
+        stamp.strip_suffix('Z').unwrap(),
+        "%Y-%m-%d %H:%M:%S",
+    )
+    .unwrap()
+    .and_utc();
+    assert!(
+        (chrono::Utc::now() - utc).num_seconds().abs() < 60,
+        "{stamp}"
+    );
+    // The header and footer say UTC too, with their zone.
+    let started = moment_of(&header_of(&text).pop().unwrap(), "Started: ");
+    assert_eq!(started.offset().local_minus_utc(), 0);
+    assert!(footer_of(&text)[0].ends_with('Z'), "{text}");
+}
+
+#[test]
+fn the_header_and_zone_settings_default_to_on_and_local_and_reject_other_zones() {
+    let (_temp, workspace) = workspace(&[("a.yaml", "address: 10.0.0.1\n".into())]);
+    let settings = workspace
+        .resolve_host(&HostId::new("a.yaml"))
+        .unwrap()
+        .settings;
+    assert!(settings.log_header.value);
+    assert_eq!(
+        settings.log_time_zone.value,
+        enodix_core::workspace::LogTimeZone::Local
+    );
+
+    let temp = TempDir::new().unwrap();
+    fs::write(
+        temp.path().join("b.yaml"),
+        "address: 10.0.0.2\nlog_time_zone: mars\n",
+    )
+    .unwrap();
+    let problems = Workspace::open(temp.path()).unwrap().problems().to_vec();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].to_string().contains("log_time_zone"),
+        "{problems:?}"
+    );
 }

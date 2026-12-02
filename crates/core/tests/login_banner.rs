@@ -304,7 +304,7 @@ async fn the_banner_is_in_the_session_log() {
         .collect();
     assert_eq!(files.len(), 1, "{files:?}");
     assert_eq!(
-        fs::read_to_string(&files[0]).unwrap(),
+        support::log_body(&fs::read_to_string(&files[0]).unwrap()),
         "AUTHORIZED ACCESS ONLY\n\nDisconnect now if you are not\nauthorized.\n\
          All access is logged.\ntest-ssh$ exit\n"
     );

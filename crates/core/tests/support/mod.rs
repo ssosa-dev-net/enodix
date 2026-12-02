@@ -3059,3 +3059,17 @@ pub async fn unacknowledged_output(events: &mut SessionEvents, quiet: Duration) 
         }
     }
 }
+
+/// What the device showed, in a session log: without the header and the
+/// footer the logger writes (#150). A text without them is returned as it
+/// is.
+pub fn log_body(log: &str) -> String {
+    let Some(rest) = log.strip_prefix("# Session log\n") else {
+        return log.to_owned();
+    };
+    let text = rest.split_once("\n\n").map_or("", |(_, body)| body);
+    match text.rfind("\n# Ended: ") {
+        Some(at) => text[..at].to_owned(),
+        None => text.to_owned(),
+    }
+}
