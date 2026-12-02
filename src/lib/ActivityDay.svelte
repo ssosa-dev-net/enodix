@@ -1,0 +1,148 @@
+<script lang="ts">
+  // Today in the Jobs side view (#153): what was sent to devices from this
+  // computer today, newest first: job runs, snippet steps and confirmed
+  // pastes, each with who did it. The core keeps and orders the list; this
+  // only shows it. It is fetched when the view opens, when a job starts or
+  // finishes, and by Refresh (steps and pastes announce nothing).
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import IconButton from "./IconButton.svelte";
+  import {
+    activityDay,
+    KIND_NAMES,
+    operatorLabel,
+    type ActivityEntry,
+  } from "./activity";
+  import { liveJobs } from "./jobs.svelte";
+
+  let entries = $state<ActivityEntry[] | null>(null);
+  let error = $state<string | null>(null);
+
+  async function refresh() {
+    try {
+      entries = await activityDay();
+      error = null;
+    } catch (reason) {
+      error = String(reason);
+    }
+  }
+
+  $effect(() => {
+    void liveJobs.revision;
+    void refresh();
+  });
+
+  function time(stamp: string) {
+    const date = new Date(stamp);
+    return Number.isNaN(date.getTime()) ? stamp : date.toLocaleTimeString();
+  }
+</script>
+
+<section class="group" data-activity>
+  <h3>
+    Today
+    <IconButton
+      icon={RefreshCw}
+      size="compact"
+      data-activity-refresh
+      title="Look again: steps and pastes are not announced"
+      label="Refresh today's activity"
+      onclick={() => void refresh()}
+    />
+  </h3>
+  {#if entries === null}
+    <p class="hint">Loading…</p>
+  {:else if entries.length === 0}
+    <p class="hint" data-activity-empty>
+      Nothing was sent to a device from this computer today. Job runs, snippet
+      steps and confirmed pastes are listed here with who did them.
+    </p>
+  {:else}
+    <ul aria-label="Today's activity, newest first">
+      {#each entries as entry, index (index)}
+        <li data-activity-entry data-activity-kind={entry.kind}>
+          <span class="title">{KIND_NAMES[entry.kind]}: {entry.what}</span>
+          <span class="meta" data-activity-who
+            >{time(entry.at)} · {operatorLabel(entry.operator)}</span
+          >
+          {#if entry.hosts.length > 0}
+            <span class="meta" data-activity-hosts
+              >{entry.hosts.join(", ")}</span
+            >
+          {/if}
+          {#if entry.outcome}
+            <span class="meta" data-activity-outcome>{entry.outcome}</span>
+          {/if}
+        </li>
+      {/each}
+    </ul>
+  {/if}
+  {#if error}
+    <p class="error" role="alert" data-activity-error>{error}</p>
+  {/if}
+</section>
+
+<style>
+  .group {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    border-top: 1px solid var(--border);
+    font-size: var(--text-sm);
+  }
+
+  h3 {
+    margin: 0;
+    padding: var(--space-1-5) var(--space-3) var(--space-0-5);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    color: var(--text);
+    font-size: var(--text-sm);
+    font-weight: var(--weight-semibold);
+  }
+
+  ul {
+    list-style: none;
+    margin: 0;
+    padding: 0 0 var(--space-1-5);
+    max-height: 14rem;
+    overflow: auto;
+  }
+
+  li {
+    display: flex;
+    flex-direction: column;
+    padding: var(--space-0-5) var(--space-3);
+  }
+
+  li span {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .title {
+    font-weight: var(--weight-semibold);
+  }
+
+  .meta {
+    color: var(--muted);
+    font-size: var(--text-2xs);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .hint {
+    margin: var(--space-1-5) var(--space-3);
+    color: var(--muted);
+    font-size: var(--text-xs);
+    line-height: 1.5;
+  }
+
+  .error {
+    margin: var(--space-1-5) var(--space-3);
+    color: var(--danger);
+    font-size: var(--text-xs);
+    overflow-wrap: anywhere;
+  }
+</style>

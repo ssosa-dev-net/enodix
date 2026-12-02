@@ -1300,3 +1300,15 @@ Core (`crates/core/src/activity.rs`, `logging.rs`, `steps.rs`,
   A session opened by hand (no workspace host) is named
   "session N" in the list. Steps record only their start (their end is in
   the session log).
+
+- Interface (#153 part 2): `src/lib/activity.ts` (wrapper over `activity_day`,
+  types, `operatorLabel`) and `ActivityDay.svelte`, the "Today" section at the
+  bottom of the Jobs side view (`JobsSideView.svelte`; shown without a
+  workspace too, the list being per user). Markers: `data-activity`,
+  `data-activity-entry` + `data-activity-kind`, `-who`, `-hosts`, `-outcome`,
+  `-empty`, `-error`, `data-activity-refresh`. Fetched on mount, on
+  `liveJobs.revision` and by Refresh (no event announces steps or pastes).
+  Tests: `ActivityDay.test.ts`; smoke: the Jobs side view step lists the
+  three runs with `user@computer` (written, not run). Known limit: today
+  only; no day picker, runs do not open from the list (the Past runs list
+  does that).

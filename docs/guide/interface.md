@@ -143,6 +143,15 @@ it, and the terminals in tabs and split panes.
   answer is no longer used and should be removed from the file, and that
   the app cannot remove it from the git history; the app never uses or
   shows it and leaves the file as it is.
+- **Today** (the bottom of the Jobs view) lists what was sent to devices
+  from this computer today, newest first: job runs, snippet steps and the
+  pastes you confirmed (to one session or to several), each with the time,
+  the operating system user and computer that did it, and the hosts or
+  sessions it went to. Runs also show how they came out. It lists only
+  what the app did, never the text sent: a paste shows its line count. The
+  refresh button looks again (steps and pastes are not announced). The
+  same facts go into each session's log (see Session logs in
+  [Sessions](sessions.md)).
 - **Send a file to many hosts**: **Send file…** sits beside Run snippet
   and Run script (a folder's or host's details sheet, the tree's context
   menu, a saved filter's actions) and opens a job tab with a pre-flight

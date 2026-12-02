@@ -9454,6 +9454,18 @@ async function jobs({
     ) {
       fail(`the runs listed: ${json(runs)}`);
     }
+    // Today's activity (#153) lists the same runs, each with its operator.
+    await until("today's activity lists the three runs", async () => {
+      const kinds = await evaluate(
+        `[...document.querySelectorAll("${JOBS_SIDE} [data-activity-entry][data-activity-kind=run]")].map((e) => e.querySelector("[data-activity-who]").textContent)`,
+      );
+      return kinds.length === 3 && kinds.every((who) => who.includes("@"));
+    });
+    await clickOn(`${JOBS_SIDE} [data-activity-refresh]`);
+    await until("today's activity after Refresh", () =>
+      exists(`${JOBS_SIDE} [data-activity-entry]`),
+    );
+    step("the Jobs view's Today lists the runs with who ran them");
     const [hangRun, doneRun, refusedRun] = runs.map((r) => r.id);
     const view = RUN_TAB;
     const runRow = (id) => `${JOBS_SIDE} [data-run="${id}"]`;
