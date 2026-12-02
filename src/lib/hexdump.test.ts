@@ -79,14 +79,12 @@ describe("HexCapture", () => {
     expect(capture.firstOffset).toBe(all.length - 5);
   });
 
-  it("stops keeping while paused and goes on after", () => {
-    const capture = new HexCapture(16);
-    capture.push(text("one"));
-    capture.capturing = false;
-    capture.push(text("two"));
-    capture.capturing = true;
-    capture.push(text("three"));
-    expect(new TextDecoder().decode(capture.bytes())).toBe("onethree");
+  it("tail gives the last lines with the offsets of the whole dump", () => {
+    const capture = new HexCapture(1024);
+    capture.push(text("a".repeat(40)));
+    expect(capture.tail(1)).toBe(capture.dump().split("\n").slice(-1)[0]);
+    expect(capture.tail(10)).toBe(capture.dump());
+    expect(capture.tail(1).startsWith("00000020  ")).toBe(true);
   });
 
   it("clears and starts its offsets again", () => {

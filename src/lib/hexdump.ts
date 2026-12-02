@@ -13,10 +13,8 @@ export class HexCapture {
   private readonly ring: Uint8Array;
   private start = 0;
   private size = 0;
-  /** Bytes seen while capturing, including those the ring has dropped. */
+  /** Bytes seen, including those the ring has dropped. */
   private seen = 0;
-  /** Whether new bytes are kept (the view's pause stops it). */
-  capturing = true;
 
   constructor(readonly limit: number = HEX_CAPTURE_BYTES) {
     this.ring = new Uint8Array(limit);
@@ -24,7 +22,7 @@ export class HexCapture {
 
   /** Keeps `bytes` (the last `limit` of them if there are more). */
   push(bytes: Uint8Array): void {
-    if (!this.capturing || bytes.length === 0) return;
+    if (bytes.length === 0) return;
     this.seen += bytes.length;
     const kept =
       bytes.length > this.limit
@@ -55,7 +53,7 @@ export class HexCapture {
     return this.size;
   }
 
-  /** The offset (in bytes received while capturing) of the first kept byte. */
+  /** The offset (in bytes received since the capture began) of the first kept byte. */
   get firstOffset(): number {
     return this.seen - this.size;
   }
@@ -67,6 +65,17 @@ export class HexCapture {
     out.set(this.ring.subarray(this.start, this.start + first), 0);
     out.set(this.ring.subarray(0, this.size - first), first);
     return out;
+  }
+
+  /**
+   * The last `maxLines` lines of the dump, with the offsets the whole dump
+   * would give them.
+   */
+  tail(maxLines: number): string {
+    const all = this.bytes();
+    const skip = Math.max(0, Math.ceil(all.length / HEX_LINE_BYTES) - maxLines);
+    const from = skip * HEX_LINE_BYTES;
+    return formatHexDump(all.subarray(from), this.firstOffset + from);
   }
 
   /** The kept bytes as a hex dump. */

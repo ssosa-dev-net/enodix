@@ -13997,6 +13997,8 @@ async function terminalComforts({
     await until("the hex view", () =>
       evaluate(`!!document.querySelector("[data-hex-view] [data-hex-dump]")`),
     );
+    // Only what arrives after it opened is captured.
+    await type("lines 5\r");
     await until("received bytes in the hex view", async () => {
       const dump = await evaluate(
         `document.querySelector("[data-hex-dump]").textContent`,

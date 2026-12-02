@@ -719,12 +719,14 @@
   }
 
   /**
-   * The last bytes the session sent, for the hex view (#108). Kept from the
-   * start, so opening the view shows what came before; a copy only: it never
-   * holds an acknowledgement back.
+   * The last bytes the session sent, for the hex view (#108). It exists only
+   * while the view is open, so a session nobody looks at keeps no copy of
+   * what it shows; a copy only: it never holds an acknowledgement back.
    */
-  const hexCapture = new HexCapture();
+  let hexCapture = $state<HexCapture | null>(null);
   let hexOpen = $state(false);
+  /** Whether the open view has stopped capturing (its Pause). */
+  let hexPaused = $state(false);
   /** Bumped (at most every 200 ms) while the hex view is open. */
   let hexRevision = $state(0);
   let hexTimer: ReturnType<typeof setTimeout> | undefined;
@@ -739,8 +741,16 @@
 
   function toggleHex() {
     hexOpen = !hexOpen;
-    if (hexOpen) hexRevision++;
-    else xterm?.focus();
+    hexPaused = false;
+    clearTimeout(hexTimer);
+    hexTimer = undefined;
+    if (hexOpen) {
+      hexCapture = new HexCapture();
+      hexRevision++;
+    } else {
+      hexCapture = null;
+      xterm?.focus();
+    }
   }
 
   /** Whether the scrollback search bar is open. */
@@ -972,7 +982,8 @@
       },
       {
         id: "hex-view",
-        label: hexOpen ? "Hide the hex view" : "Hex view",
+        label: "Hex view",
+        checked: hexOpen,
         title:
           "Show the raw bytes this session received (offset, hex, ASCII); display only",
         attributes: { "data-hex-toggle": "" },
@@ -1694,8 +1705,10 @@
           if (preferences.current.bell !== "off" && bells.feed(bytes))
             onbell?.();
           if (status.state === "connecting") bannerShown = true;
-          hexCapture.push(bytes);
-          hexChanged();
+          if (hexCapture && !hexPaused) {
+            hexCapture.push(bytes);
+            hexChanged();
+          }
           deliver(bytes, consumed);
         },
         onState: (state) => {
@@ -2004,6 +2017,16 @@
   {/if}
   <div class="body" data-group-frame={groupSize !== null ? "" : undefined}>
     <div class="terminal" bind:this={container}></div>
+    {#if hexOpen && hexCapture}
+      <!-- Below the terminal, which shrinks and refits: both stay visible. -->
+      <HexView
+        capture={hexCapture}
+        revision={hexRevision}
+        paused={hexPaused}
+        ontogglepause={() => (hexPaused = !hexPaused)}
+        onclose={toggleHex}
+      />
+    {/if}
     {#if groupSize !== null}
       <!-- A dashed frame in the multi-send colour, inside the environment's
            border: the terminal of a member cannot pass for any other, and a
@@ -2016,13 +2039,6 @@
           reaches {groupProduction === 1 ? "it" : "them"}
         </div>
       {/if}
-    {/if}
-    {#if hexOpen}
-      <HexView
-        capture={hexCapture}
-        revision={hexRevision}
-        onclose={toggleHex}
-      />
     {/if}
     {#if searching}
       <!-- Escape from any of its controls (the bar's own key, not a widget's). -->

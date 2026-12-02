@@ -526,23 +526,27 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   session sent, fed by `TerminalSession`'s `onOutput` before `deliver` (a
   copy only: the acknowledgement is not touched, so it cannot stall reading,
   and the terminal, the bell scan and the core's log are unchanged). It runs
-  from the start of the session, so the view shows what came before it was
-  opened; offsets count the bytes captured, the first kept one included.
+  while the view is open only: `TerminalSession` creates it when the switch
+  turns on (no copy of a session's output is kept for nobody), drops it on
+  close, and pushes only while not paused (`hexPaused`, the terminal's; the
+  view gets `paused` and `ontogglepause`). Offsets count the bytes captured,
+  the first kept one included; `tail(n)` draws the newest `n` lines (512).
   `formatHexDump(bytes, offset)`: 8 hex digits, 16 bytes a line with a gap
   after the eighth, `|ascii|` (0x20..0x7E, else a dot), a partial last line
   padded. The session menu's `[data-session-action=hex-view]`
-  (`[data-hex-toggle]`; no key, so `RESERVED_KEYS` is unchanged) toggles the
-  pane-scoped panel `[data-hex-view]` over the bottom 45% of the terminal
-  body: `[data-hex-dump]` (a `pre`), `[data-hex-note]`,
+  (`[data-hex-toggle]`, `checked` so `menuitemcheckbox`; no key, so
+  `RESERVED_KEYS` is unchanged) toggles the pane-scoped panel
+  `[data-hex-view]`, a row of the body grid below the terminal (which
+  refits through its ResizeObserver): `[data-hex-dump]` (a `pre`), `[data-hex-note]`,
   `[data-hex-pause]` (capture off, `[data-hex-paused]` shown), `-copy` (the
   dump as text to the clipboard), `-clear`, `-close`; Escape closes. It
   redraws at most every 200 ms while open, and follows the newest bytes
   unless scrolled up. Nothing is sent to the device. Tests: `hexdump.test.ts`
   and the "hex view" block of `TerminalSession.test.ts`; the smoke test opens
-  it on a connected session, finds the bytes of "line " in the hex column,
-  clears and closes. Limits: bytes only from the session's start in this
-  window (a session moved to another window starts a new capture); no search
-  in the dump.
+  it on a connected session, runs `lines 5` and finds the bytes of "line " in
+  the hex column,
+  clears and closes. Limits: bytes only from when the view was opened (moving the session
+  to another window closes it); no search in the dump.
 - Multi-send (#35, `layout/windows.rs`, `SessionManager::write_to_each`).
   One group for the app (#83), in `Windows`, whatever window each member
   is in: `group()` (`Member { window, tab }`, join order),

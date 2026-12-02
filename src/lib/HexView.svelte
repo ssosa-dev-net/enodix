@@ -2,17 +2,22 @@
   import { tick } from "svelte";
   import { HEX_CAPTURE_BYTES, type HexCapture } from "./hexdump";
 
+  /** The panel draws this many of the newest lines; Copy takes all. */
+  const SHOWN_LINES = 512;
+
   interface Props {
     /** What the session sent, kept by its terminal (never by this view). */
     capture: HexCapture;
     /** Changes whenever the capture does: the view redraws on it. */
     revision: number;
+    /** Whether capturing is stopped; the terminal owns it. */
+    paused: boolean;
+    ontogglepause: () => void;
     onclose: () => void;
   }
 
-  let { capture, revision, onclose }: Props = $props();
+  let { capture, revision, paused, ontogglepause, onclose }: Props = $props();
 
-  let paused = $state(false);
   /** Bumped by the view's own changes (Clear). */
   let own = $state(0);
   let copied = $state(false);
@@ -23,7 +28,7 @@
   const dump = $derived.by(() => {
     void revision;
     void own;
-    return capture.dump();
+    return capture.tail(SHOWN_LINES);
   });
   const kept = $derived.by(() => {
     void revision;
@@ -44,11 +49,6 @@
     if (!dumpBox) return;
     stuck =
       dumpBox.scrollHeight - dumpBox.scrollTop - dumpBox.clientHeight < 24;
-  }
-
-  function togglePause() {
-    paused = !paused;
-    capture.capturing = !paused;
   }
 
   async function copy() {
@@ -83,11 +83,13 @@
 >
   <header>
     <strong>Hex view</strong>
-    <span class="note" data-hex-note
-      >The last {HEX_CAPTURE_BYTES / 1024} KiB received, {kept} kept. Display only:
-      nothing is sent.</span
+    <span class="note" data-hex-note aria-live="polite"
+      >Received since opened, the last {HEX_CAPTURE_BYTES / 1024} KiB kept, {kept}
+      kept; the newest {SHOWN_LINES} lines are shown, Copy takes all. Display only:
+      nothing is sent. Escape closes.</span
     >
-    {#if paused}<span class="paused" data-hex-paused>Paused</span>{/if}
+    {#if paused}<span class="paused" data-hex-paused role="status">Paused</span
+      >{/if}
     <span class="tools">
       <button
         type="button"
@@ -95,15 +97,15 @@
         data-hex-pause
         aria-pressed={paused}
         title={paused ? "Capture received bytes again" : "Stop capturing"}
-        onclick={togglePause}>{paused ? "Resume" : "Pause"}</button
+        onclick={ontogglepause}>{paused ? "Resume" : "Pause"}</button
       >
       <button
         type="button"
         class="compact"
         data-hex-copy
-        title="Copy the dump as text"
+        title="Copy the whole kept dump as text"
         onclick={copy}>{copied ? "Copied" : "Copy"}</button
-      >
+      ><span class="sr-only" aria-live="polite">{copied ? "Copied" : ""}</span>
       <button
         type="button"
         class="compact"
@@ -134,13 +136,11 @@
 
 <style>
   .hex {
-    position: absolute;
-    inset: auto 0 0 0;
-    z-index: 2;
     display: flex;
     flex-direction: column;
-    height: 45%;
-    min-height: 8rem;
+    height: 14rem;
+    max-height: 50vh;
+    min-height: 0;
     background: var(--dialog);
     border-top: 1px solid var(--border-strong);
     box-shadow: var(--shadow-small);
@@ -154,6 +154,15 @@
     gap: var(--space-2);
     padding: var(--space-1) var(--space-2);
     border-bottom: 1px solid var(--border);
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 
   .note {
