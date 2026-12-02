@@ -2337,7 +2337,11 @@ async fn job_start(
         .0
         .begin(&workspace, &planned.target, &planned.plan)
         .map_err(|error| format!("the run cannot be kept, so the job did not start: {error}"))?;
-    let started = planned.plan.clone();
+    let mut started = planned.plan.clone();
+    // The lines were shown before the start: `jobs_live` stays small.
+    for host in &mut started.hosts {
+        host.lines.clear();
+    }
     let mut job = job::start(&manager, planned.plan, options).map_err(|e| e.to_string())?;
     // Started: the plan is used up (a refused start keeps it).
     plans.forget(plan);

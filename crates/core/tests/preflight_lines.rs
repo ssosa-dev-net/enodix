@@ -230,3 +230,22 @@ async fn a_start_with_the_digest_shown_runs() {
     let ran = run(&support::manager(), plan, options, Duration::from_secs(30)).await;
     assert_eq!(*ran.state("r1.yaml"), HostState::Done);
 }
+
+#[test]
+fn hosts_that_differ_only_in_a_hidden_secret_are_not_marked() {
+    let lab = Lab::new(&[
+        ("a.yaml", host_at(22, "eos", "credential_profile: one\n")),
+        ("b.yaml", host_at(22, "eos", "credential_profile: two\n")),
+        ("_snippets.yaml", "Show: show version\n".into()),
+    ]);
+    lab.put(enable_profile("one", "first secret"));
+    lab.put(enable_profile("two", "second secret"));
+    let plan = lab.plan(&folder(""), &with_answers("Show", &[]));
+    assert_eq!(texts(&plan, "a.yaml"), texts(&plan, "b.yaml"));
+    assert!(plan.hosts.iter().all(|host| !host.differs));
+    // What is sent still differs, and the digest follows it without
+    // being a hash anyone can check a guessed secret against.
+    let digest = plan.digest();
+    assert_eq!(digest.len(), 64);
+    assert!(!digest.contains("secret"));
+}

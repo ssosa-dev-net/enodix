@@ -481,7 +481,7 @@ pub struct PlannedHost {
 }
 
 /// What a line of a host's pre-flight is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LineKind {
     /// The platform's privilege command (enable), sent first.
@@ -557,19 +557,31 @@ impl JobPlan {
         }
         let missing = !self.missing_variables.is_empty();
         let sent: Vec<Vec<Sent>> = self.hosts.iter().map(|host| host.sent(missing)).collect();
-        let sendings: Vec<Vec<&str>> = sent
+        // What is compared is what is shown: hosts that differ only in a
+        // hidden secret show the same lines and are not marked.
+        let shown: Vec<Vec<(LineKind, &str)>> = sent
             .iter()
-            .map(|lines| lines.iter().map(|(_, _, text)| text.as_str()).collect())
+            .map(|lines| {
+                lines
+                    .iter()
+                    .map(|(kind, text, _)| (*kind, text.as_str()))
+                    .collect()
+            })
             .collect();
-        // The commonest sending; the earliest of equals.
-        let mut common: Option<(&Vec<&str>, usize)> = None;
-        for one in &sendings {
-            let count = sendings.iter().filter(|other| *other == one).count();
+        // The commonest group of equal lines; the earliest of equals.
+        let mut counts: std::collections::HashMap<&Vec<(LineKind, &str)>, usize> =
+            std::collections::HashMap::new();
+        for one in &shown {
+            *counts.entry(one).or_insert(0) += 1;
+        }
+        let mut common: Option<(&Vec<(LineKind, &str)>, usize)> = None;
+        for one in &shown {
+            let count = counts[one];
             if common.is_none_or(|(_, best)| count > best) {
                 common = Some((one, count));
             }
         }
-        let differs: Vec<bool> = sendings
+        let differs: Vec<bool> = shown
             .iter()
             .map(|one| common.is_some_and(|(common, _)| one != common))
             .collect();
@@ -589,10 +601,19 @@ impl JobPlan {
     /// ([`JobOptions::previewed`]); a plan made again after a variable, the
     /// snippet or a platform changed has another.
     pub fn digest(&self) -> String {
-        use sha2::{Digest, Sha256};
-        let mut hash = Sha256::new();
+        use hmac::{KeyInit, Mac};
+        use sha2::Sha256;
+        // Keyed with a value made once per process and never sent, so the
+        // digest cannot be used to guess a secret it covers offline.
+        static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+        let key = KEY.get_or_init(|| {
+            let mut key = [0u8; 32];
+            getrandom::fill(&mut key).expect("the system gives random bytes");
+            key
+        });
+        let mut hash = hmac::Hmac::<Sha256>::new_from_slice(key).expect("any key length");
         let mut field = |text: &str| {
-            hash.update((text.len() as u64).to_le_bytes());
+            hash.update(&(text.len() as u64).to_le_bytes());
             hash.update(text.as_bytes());
         };
         let missing = !self.missing_variables.is_empty();
@@ -607,6 +628,7 @@ impl JobPlan {
             field(host.work.pace.pager.as_deref().unwrap_or("\0none"));
         }
         hash.finalize()
+            .into_bytes()
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect()

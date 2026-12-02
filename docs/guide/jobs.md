@@ -149,6 +149,8 @@ patterns match `--More--`, ` --More-- `, `-- More --`, `---(more)---`,
 `---(more 34%)---` and `<--- More --->`. A line you typed is never taken for a
 pager, and only a pager that is the whole line counts. Turning paging off with
 the platform's command is still faster; this is for devices that page anyway.
+The space that answers a pager is sent during the run, so the lines pre-flight
+shows do not include it.
 Change `pager_pattern` for a platform in `_platforms.yaml`; blank turns the
 answering off for it.
 
