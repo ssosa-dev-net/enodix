@@ -559,12 +559,52 @@ impl LogReporter {
 /// (when lines are stamped, and when a new file is due).
 struct Message {
     bytes: Vec<u8>,
+    /// What the device sent, when `bytes` is not it (the session's
+    /// encoding turned it into UTF-8): for the raw log. `None`: the same.
+    received: Option<Vec<u8>>,
     at: chrono::DateTime<chrono::Local>,
     /// Whether each line is stamped with `at`.
     stamped: bool,
     /// Text of the log's own (the footer), written as it is after the
     /// unfinished line of output, not taken for output.
     raw: bool,
+}
+
+impl Message {
+    /// What the message holds in memory, counted against the queue limits.
+    fn cost(&self) -> usize {
+        self.bytes.len() + self.received.as_ref().map_or(0, Vec::len)
+    }
+}
+
+/// The files of every log being written, in the whole process: a log's
+/// clean-up must never delete the file another live session (to the same
+/// host, say) is writing, however old it looks. The folder is the log's
+/// own shared one, so a moved host's files are followed.
+static LIVE: Mutex<Vec<LiveLog>> = Mutex::new(Vec::new());
+
+/// A live log's folder, and its writer's state (gone with the log).
+type LiveLog = (Arc<Mutex<PathBuf>>, std::sync::Weak<Shared>);
+
+fn register(folder: &Arc<Mutex<PathBuf>>, shared: &Arc<Shared>) {
+    let mut live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
+    live.retain(|(_, shared)| shared.strong_count() > 0);
+    live.push((folder.clone(), Arc::downgrade(shared)));
+}
+
+/// The names, in `folder`, of the files live logs are writing.
+fn live_names(folder: &Path) -> Vec<String> {
+    let live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut names = Vec::new();
+    for (log_folder, shared) in live.iter() {
+        let here = *log_folder.lock().unwrap_or_else(PoisonError::into_inner) == folder;
+        if let (true, Some(shared)) = (here, shared.upgrade()) {
+            let name = shared.name();
+            names.push(raw_name(&name));
+            names.push(name);
+        }
+    }
+    names
 }
 
 /// The output waiting for the logger's thread, shared with the session.
@@ -631,8 +671,8 @@ impl Shared {
                 return None;
             }
             if let Some(message) = queue.messages.pop_front() {
-                queue.bytes -= message.bytes.len();
-                TOTAL_QUEUED.fetch_sub(message.bytes.len(), Ordering::AcqRel);
+                queue.bytes -= message.cost();
+                TOTAL_QUEUED.fetch_sub(message.cost(), Ordering::AcqRel);
                 return Some(message);
             }
             if queue.closed {
@@ -834,6 +874,7 @@ impl Logger {
             ready: Condvar::new(),
             name: Mutex::new(name.clone()),
         });
+        register(&log.folder, &shared);
         let (done, finished) = oneshot::channel();
         let writer = Writer {
             shared: shared.clone(),
@@ -876,10 +917,13 @@ impl Logger {
     /// Queues output to be logged; never waits for the disk. `false`: the
     /// log has stopped (the failure was reported), so there is no point in
     /// calling again.
-    pub(crate) fn write(&mut self, bytes: &[u8]) -> bool {
+    pub(crate) fn write(&mut self, bytes: &[u8], received: Option<&[u8]>) -> bool {
         if self.stopped {
             return false;
         }
+        // Only a raw log wants them.
+        let received = received.filter(|_| self.log.raw);
+        let cost = bytes.len() + received.map_or(0, <[u8]>::len);
         let mut queue = self.shared.lock();
         if queue.abandoned {
             // The thread stopped after a write failed (it reported that).
@@ -888,17 +932,18 @@ impl Logger {
         }
         let waiting = queue.bytes;
         let full = waiting > 0
-            && (waiting + bytes.len() > self.limit
-                || TOTAL_QUEUED.load(Ordering::Acquire) + bytes.len() > TOTAL_LIMIT);
+            && (waiting + cost > self.limit
+                || TOTAL_QUEUED.load(Ordering::Acquire) + cost > TOTAL_LIMIT);
         if full {
             drop(queue);
             self.give_up("the disk or share is too slow to keep up");
             return false;
         }
-        queue.bytes += bytes.len();
-        TOTAL_QUEUED.fetch_add(bytes.len(), Ordering::AcqRel);
+        queue.bytes += cost;
+        TOTAL_QUEUED.fetch_add(cost, Ordering::AcqRel);
         queue.messages.push_back(Message {
             bytes: bytes.to_vec(),
+            received: received.map(<[u8]>::to_vec),
             at: self.log.now(),
             stamped: self.timestamps,
             raw: false,
@@ -923,6 +968,7 @@ impl Logger {
         TOTAL_QUEUED.fetch_add(text.len(), Ordering::AcqRel);
         queue.messages.push_back(Message {
             bytes: text.into_bytes(),
+            received: None,
             at: self.log.now(),
             stamped: false,
             raw: true,
@@ -1019,7 +1065,7 @@ impl Writer {
         }
         if let Some(raw) = &mut self.raw {
             let path = self.log.folder().join(raw_name(&self.name));
-            raw.write(&message.bytes)
+            raw.write(message.received.as_deref().unwrap_or(&message.bytes))
                 .map_err(|error| LogFailure::new(&path, &error))?;
         }
         let lines = self.plain.push(&message.bytes);
@@ -1081,14 +1127,10 @@ impl Writer {
         let Some(days) = self.log.keep_days else {
             return;
         };
-        let open = [self.name.clone(), raw_name(&self.name)];
-        retention::clean_up(
-            &self.log.folder(),
-            &self.log.template,
-            days,
-            self.log.now(),
-            &open,
-        );
+        let folder = self.log.folder();
+        let mut open = live_names(&folder);
+        open.extend([self.name.clone(), raw_name(&self.name)]);
+        retention::clean_up(&folder, &self.log.template, days, self.log.now(), &open);
     }
 
     /// Flushes and closes what is open.
@@ -1308,10 +1350,7 @@ fn header(
 /// The last lines of a log, after a blank one.
 fn footer(at: chrono::DateTime<chrono::Local>, zone: LogTimeZone, reason: &str) -> String {
     format!(
-        "
-# Ended: {}
-# Reason: {}
-",
+        "\n# Ended: {}\n# Reason: {}\n",
         moment(at, zone),
         one_line(reason)
     )

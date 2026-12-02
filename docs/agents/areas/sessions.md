@@ -1123,7 +1123,13 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   `_partNNN` and/or `_N` after it, `.log` or `.raw`; literals of only
   separators optional because `finish` trims them; the matcher gives up as
   "no" after 50k steps), modified before `now - N days`, never the files
-  being written. Known limits: midnight is local (or the zone of
+  being written, by this log or any live one (the process-wide `LIVE`
+  registry of `Weak<Shared>` with each log's shared folder, `live_names`: a
+  second session to the same host never has its open file deleted), and the
+  age is read with `fs::metadata` at that moment. The raw file gets the
+  device's own bytes: `Logger::write(decoded, Some(received))` carries them
+  (`Message.received`, counted in the queue's limits) when the session's
+  encoding is not UTF-8. Known limits: midnight is local (or the zone of
   `log_time_zone: utc`), an idle session starts the new file with its first
   output after midnight, not at midnight; a template of only `{host}` makes
   any `x.log` deletable; files named by an earlier template are only found

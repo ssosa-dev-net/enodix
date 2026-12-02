@@ -13,7 +13,8 @@ use super::LogNameTemplate;
 
 /// Deletes the files in `folder` (not below it) that `template` can have
 /// named, text logs and raw logs alike, whose last write is more than
-/// `days` days before `now`. `open` are the names being written. A file
+/// `days` days before `now`. `open` are the names being written, by this
+/// log and every other live one in the folder. A file
 /// that cannot be deleted stays.
 pub(super) fn clean_up(
     folder: &Path,
@@ -43,7 +44,9 @@ pub(super) fn clean_up(
         if !kind.is_file() {
             continue;
         }
-        let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) else {
+        // Looked at now, not as the directory listing cached it.
+        let Ok(modified) = fs::metadata(entry.path()).and_then(|metadata| metadata.modified())
+        else {
             continue;
         };
         if chrono::DateTime::<chrono::Local>::from(modified) < cutoff {

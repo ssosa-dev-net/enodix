@@ -577,25 +577,139 @@ async fn retention_runs_again_when_a_new_file_starts() {
 async fn the_file_being_written_is_never_deleted() {
     let server = TestSshServer::start().await;
     let logs = TempDir::new().unwrap();
-    // A clock far ahead of the files' dates, and a keep of one day: a file
-    // this session starts is written now, but the clock says otherwise
-    // when it is looked at.
+    // A keep of one day, and a clock that jumps 30 days: the files the
+    // rotation starts are written now, so by the clock they are a month old
+    // when the clean-up after it looks, and only the skip saves them.
     let clock = Clock::new(at(1, 12, 0));
     let log = clock
         .tell(LogFolder::new(logs.path()).quick_log("r1"))
         .with_keep_days(Some(1))
-        .with_daily_rotation(false)
         .with_raw(true);
     let folder = log.folder();
     let mut session = open(&server, log).await;
+    output_ending_with(&mut session.events, PROMPT).await;
     clock.advance(chrono::Duration::days(30));
     session.run("lines 1").await;
+    // Still written to after the clean-up.
+    session.run("lines 2").await;
     session.close().await;
 
     let names = names(&folder);
-    assert_eq!(names.len(), 2, "{names:?}");
-    assert!(names.iter().any(|name| name == "2026-12-01_12-00-00.log"));
-    assert!(names.iter().any(|name| name == "2026-12-01_12-00-00.raw"));
+    assert_eq!(
+        names,
+        [
+            "2026-12-31_12-00-00_part002.log",
+            "2026-12-31_12-00-00_part002.raw"
+        ],
+        "the old part goes, the open ones stay"
+    );
+    assert!(read(&folder, &names[0]).contains("line 2"));
+}
+
+#[tokio::test]
+async fn a_clean_up_never_deletes_the_file_another_session_to_the_same_host_is_writing() {
+    let server = TestSshServer::start().await;
+    let logs = TempDir::new().unwrap();
+    let folder = LogFolder::new(logs.path()).quick_log("r1").folder();
+    // The first session is idle: its file is old by the clock of the second.
+    let first_clock = Clock::new(at(1, 12, 0));
+    let first = first_clock.tell(LogFolder::new(logs.path()).quick_log("r1").with_raw(true));
+    let mut first = open(&server, first).await;
+    output_ending_with(&mut first.events, PROMPT).await;
+
+    let second_clock = Clock::new(at(1, 12, 0));
+    second_clock.advance(chrono::Duration::days(30));
+    let second = second_clock.tell(
+        LogFolder::new(logs.path())
+            .quick_log("r1")
+            .with_keep_days(Some(1)),
+    );
+    start_and_close(&server, second).await;
+
+    let names = names(&folder);
+    assert!(
+        names.contains(&"2026-12-01_12-00-00.log".to_owned())
+            && names.contains(&"2026-12-01_12-00-00.raw".to_owned()),
+        "{names:?}"
+    );
+    // It is still the file the first session writes to.
+    first.run("lines 1").await;
+    first.close().await;
+    assert!(read(&folder, "2026-12-01_12-00-00.log").contains("line 1"));
+}
+
+#[tokio::test]
+async fn retention_never_follows_or_deletes_a_link() {
+    let server = TestSshServer::start().await;
+    let logs = TempDir::new().unwrap();
+    let clock = Clock::new(at(1, 12, 0));
+    let log = clock
+        .tell(LogFolder::new(logs.path()).quick_log("r1"))
+        .with_keep_days(Some(1));
+    let folder = log.folder();
+    let now = clock.now();
+    let target = file_from(logs.path(), "somewhere-else.txt", now, 400);
+    fs::create_dir_all(&folder).unwrap();
+    let link = folder.join("2026-10-01_10-00-00.log");
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(&target, &link);
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&target, &link);
+    if made.is_err() {
+        // No right to make links here (Windows without developer mode).
+        eprintln!("skipped: cannot create a symbolic link");
+        return;
+    }
+    start_and_close(&server, log).await;
+
+    assert!(fs::symlink_metadata(&link).is_ok(), "the link was deleted");
+    assert!(target.exists());
+}
+
+#[tokio::test]
+async fn the_raw_log_keeps_the_bytes_of_a_device_that_is_not_utf_8() {
+    let server = TestSshServer::start().await;
+    let (_temp, workspace) = workspace(&[(
+        "r1.yaml",
+        "address: 127.0.0.1\nencoding: windows-1252\nlog_raw: true\nlog_header: false\n".into(),
+    )]);
+    let logs = TempDir::new().unwrap();
+    let id = HostId::new("r1.yaml");
+    let clock = Clock::new(at(1, 12, 0));
+    let log = clock.tell(
+        LogFolder::new(logs.path())
+            .host_log(&workspace, &id)
+            .unwrap(),
+    );
+    let folder = log.folder();
+    let manager = support::manager();
+    let (session, mut events) = manager.open_with(
+        SessionTarget::Ssh(server.target()),
+        SIZE,
+        enodix_core::session::OpenOptions {
+            log: Some(log),
+            encoding: enodix_core::workspace::Encoding::Windows1252,
+            ..Default::default()
+        },
+    );
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    let mut session = Open {
+        manager,
+        id: session,
+        events,
+    };
+    output_ending_with(&mut session.events, PROMPT).await;
+    // "caf", 0xE9 (e acute in windows-1252), "!".
+    let shown = session.run("raw 636166e921").await;
+    session.close().await;
+
+    // The terminal gets UTF-8, the text log too; the raw log the byte.
+    assert!(String::from_utf8_lossy(&shown).contains("caf\u{e9}!"));
+    let raw = fs::read(folder.join("2026-12-01_12-00-00.raw")).unwrap();
+    assert!(raw.windows(5).any(|w| w == [0x63, 0x61, 0x66, 0xe9, 0x21]));
+    assert!(!raw.windows(2).any(|w| w == [0xc3, 0xa9]), "decoded");
+    assert!(read(&folder, "2026-12-01_12-00-00.log").contains("caf\u{e9}!"));
 }
 
 // The settings.

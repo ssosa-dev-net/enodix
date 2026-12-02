@@ -527,9 +527,12 @@ left alone. Mind that a template that is only `{host}` can make any
 
 **Raw log** (`log_raw`, off unless set) also writes everything the device
 sent, byte for byte, control sequences included, to a file with the same name
-and the extension `.raw` beside the text log. It has no header or footer,
-starts a new file together with the text log and is deleted with it. It holds
-what the device shows, so treat it like the text log. If a log file cannot be
+and the extension `.raw` beside the text log. For a host whose encoding is not
+UTF-8 it keeps the device's own bytes, not the text converted for the screen.
+It has no header or footer, starts a new file together with the text log and
+is deleted with it. It holds everything the device shows or echoes back, so a
+password a device echoes is in it, unmasked and unfiltered: treat it like the
+text log, with more care. If a log file cannot be
 written, the session goes on and says "Not logging", as for any log.
 
 **Log timestamps** puts the time before each line; **Log time zone**
