@@ -1162,6 +1162,11 @@
     padding: var(--space-3);
     background: var(--bg);
     overflow: auto;
+    /* What scrolls into view (a click, Tab) stops above the sticky
+       Back / Run row, not under it (#158). */
+    scroll-padding-bottom: calc(
+      var(--control-height) + 2 * var(--space-2) + var(--space-3)
+    );
     font-size: var(--text-sm);
   }
 
