@@ -46,6 +46,8 @@
     type PaneHandlers,
     type TabInfo,
   } from "./lib/PaneView.svelte";
+  import Lazy from "./lib/Lazy.svelte";
+  import * as views from "./lib/viewLoaders";
   import PanelResizer from "./lib/PanelResizer.svelte";
   import { PaneRects, sessionWindowSize } from "./lib/paneRects.svelte";
   import {
@@ -54,7 +56,6 @@
     windowMoves,
   } from "./lib/sessionWindows.svelte";
   import BackupsView from "./lib/BackupsView.svelte";
-  import PreferencesView from "./lib/PreferencesView.svelte";
   import {
     EDIT_HOST_SHORTCUT,
     openRunTab,
@@ -82,9 +83,7 @@
     type NotAnswering,
     type SnippetTarget,
   } from "./lib/windows";
-  import PythonSetup from "./lib/PythonSetup.svelte";
   import { refreshPython } from "./lib/python.svelte";
-  import Platforms from "./lib/Platforms.svelte";
   import QuickConnect from "./lib/QuickConnect.svelte";
   import SnippetsView from "./lib/SnippetsView.svelte";
   import SnippetVariables from "./lib/SnippetVariables.svelte";
@@ -110,16 +109,7 @@
   import { vaultStatus } from "./lib/vault";
   import WorkspacesDialog from "./lib/WorkspacesDialog.svelte";
   import Welcome from "./lib/Welcome.svelte";
-  import CsvImport from "./lib/CsvImport.svelte";
-  import NornirImport from "./lib/NornirImport.svelte";
-  import SessionImport from "./lib/SessionImport.svelte";
-  import SshConfigImport from "./lib/SshConfigImport.svelte";
-  import JobTab from "./lib/JobTab.svelte";
   import JobsSideView from "./lib/JobsSideView.svelte";
-  import RunView from "./lib/RunView.svelte";
-  import EnrichReview from "./lib/EnrichReview.svelte";
-  import ConfigHistory from "./lib/ConfigHistory.svelte";
-  import FilesTab from "./lib/FilesTab.svelte";
   import { stepTitle } from "./lib/jobs";
   import {
     liveJob,
@@ -2709,65 +2699,81 @@
             }}
           >
             {#if item.view === "preferences"}
-              <PreferencesView />
+              <Lazy load={views.loadPreferences} />
             {:else if item.view === "job" && item.subject && jobDrafts[item.subject] && inventory.workspace}
-              <JobTab
-                subject={item.subject}
-                onclose={(quiet) => closeViewTab(item.tab, quiet)}
+              <Lazy
+                load={views.loadJobTab}
+                props={{
+                  subject: item.subject,
+                  onclose: (quiet?: boolean) => closeViewTab(item.tab, quiet),
+                }}
               />
             {:else if item.view === "run" && item.subject && inventory.workspace}
-              <RunView
-                run={item.subject}
-                onclose={() => closeViewTab(item.tab, true)}
+              <Lazy
+                load={views.loadRunView}
+                props={{
+                  run: item.subject,
+                  onclose: () => closeViewTab(item.tab, true),
+                }}
               />
             {:else if item.view === "configs" && item.subject && inventory.workspace}
-              <ConfigHistory
-                host={item.subject}
-                onclose={() => closeViewTab(item.tab, true)}
+              <Lazy
+                load={views.loadConfigHistory}
+                props={{
+                  host: item.subject,
+                  onclose: () => closeViewTab(item.tab, true),
+                }}
               />
             {:else if item.view === "files" && item.subject && inventory.workspace}
-              <FilesTab host={item.subject} />
+              <Lazy load={views.loadFilesTab} props={{ host: item.subject }} />
             {:else if item.view === "csv-import" && inventory.workspace}
-              <CsvImport
-                folder={inventory.csvImport ?? ""}
-                onclose={() => closeViewTab(item.tab, true)}
+              <Lazy
+                load={views.loadCsvImport}
+                props={{
+                  folder: inventory.csvImport ?? "",
+                  onclose: () => closeViewTab(item.tab, true),
+                }}
               />
             {:else if item.view === "nornir-import" && inventory.workspace}
-              <NornirImport
-                folder={inventory.nornirImport ?? ""}
-                onclose={() => closeViewTab(item.tab, true)}
+              <Lazy
+                load={views.loadNornirImport}
+                props={{
+                  folder: inventory.nornirImport ?? "",
+                  onclose: () => closeViewTab(item.tab, true),
+                }}
               />
             {:else if item.view === "ssh-config-import" && inventory.workspace}
-              <SshConfigImport
-                folder={inventory.sshConfigImport ?? ""}
-                onclose={() => closeViewTab(item.tab, true)}
+              <Lazy
+                load={views.loadSshConfigImport}
+                props={{
+                  folder: inventory.sshConfigImport ?? "",
+                  onclose: () => closeViewTab(item.tab, true),
+                }}
               />
-            {:else if item.view === "securecrt-import" && inventory.workspace}
-              <SessionImport
-                tool="securecrt"
-                folder={inventory.sessionImport ?? ""}
-                onclose={() => closeViewTab(item.tab, true)}
-              />
-            {:else if item.view === "mobaxterm-import" && inventory.workspace}
-              <SessionImport
-                tool="mobaxterm"
-                folder={inventory.sessionImport ?? ""}
-                onclose={() => closeViewTab(item.tab, true)}
-              />
-            {:else if item.view === "putty-import" && inventory.workspace}
-              <SessionImport
-                tool="putty"
-                folder={inventory.sessionImport ?? ""}
-                onclose={() => closeViewTab(item.tab, true)}
+            {:else if (item.view === "securecrt-import" || item.view === "mobaxterm-import" || item.view === "putty-import") && inventory.workspace}
+              <Lazy
+                load={views.loadSessionImport}
+                props={{
+                  tool: item.view.slice(0, -"-import".length) as
+                    "securecrt" | "mobaxterm" | "putty",
+                  folder: inventory.sessionImport ?? "",
+                  onclose: () => closeViewTab(item.tab, true),
+                }}
               />
             {:else if item.view === "platforms" && inventory.workspace}
-              <Platforms onclose={() => closeViewTab(item.tab, true)} />
+              <Lazy
+                load={views.loadPlatforms}
+                props={{ onclose: () => closeViewTab(item.tab, true) }}
+              />
             {:else if item.view === "highlights"}
               <HighlightRules onclose={() => closeViewTab(item.tab, true)} />
             {:else if item.view === "enrich" && item.subject && inventory.workspace}
-              <EnrichReview
-                run={item.subject}
-                onclose={() => closeViewTab(item.tab, true)}
+              <Lazy
+                load={views.loadEnrichReview}
+                props={{
+                  run: item.subject,
+                  onclose: () => closeViewTab(item.tab, true),
+                }}
               />
             {:else if item.view === "host" && inventory.workspace}
               <HostEditor
@@ -2782,7 +2788,10 @@
                 onclose={() => closeViewTab(item.tab, true)}
               />
             {:else if item.view === "python-setup"}
-              <PythonSetup onclose={() => closeViewTab(item.tab, true)} />
+              <Lazy
+                load={views.loadPythonSetup}
+                props={{ onclose: () => closeViewTab(item.tab, true) }}
+              />
             {/if}
           </div>
         {/each}
