@@ -4,6 +4,7 @@
 #   docker build -t enodix-frr:latest lab/frr
 #   ENODIX_LAB_PASSWORD=... sudo -E containerlab deploy -t lab/enodix-test.clab.yml
 #
+# The legacy SSH nodes need their images built first (lab/legacy/).
 # Deployed and passing with these images (docs/dev/containerlab.md).
 # cEOS must be imported into Docker first (Arista's download needs an account).
 name: enodix-test
@@ -63,6 +64,86 @@ topology:
       mgmt-ipv4: 172.20.30.15
       env:
         CPTX_COSIM: "BX"
+
+    # The legacy SSH nodes (#82, docs/dev/containerlab.md): an old OpenSSH and
+    # Dropbear, each limited to one legacy set. Build their images first:
+    #
+    #   docker build -t enodix-legacy-openssh:7.5p1 lab/legacy/openssh
+    #   docker build -t enodix-legacy-dropbear:2022.83 lab/legacy/dropbear
+    #
+    # Each logs in as `enodix` with the password of ENODIX_LAB_PASSWORD.
+    # Not yet deployed or run.
+    ossh-group1:
+      kind: linux
+      image: enodix-legacy-openssh:7.5p1
+      mgmt-ipv4: 172.20.30.21
+      env:
+        ENODIX_LEGACY_SET: group1
+        ENODIX_LAB_PASSWORD: ${ENODIX_LAB_PASSWORD}
+
+    ossh-gex1024:
+      kind: linux
+      image: enodix-legacy-openssh:7.5p1
+      mgmt-ipv4: 172.20.30.22
+      env:
+        ENODIX_LEGACY_SET: gex1024
+        ENODIX_LAB_PASSWORD: ${ENODIX_LAB_PASSWORD}
+
+    ossh-gex2048:
+      kind: linux
+      image: enodix-legacy-openssh:7.5p1
+      mgmt-ipv4: 172.20.30.23
+      env:
+        ENODIX_LEGACY_SET: gex2048
+        ENODIX_LAB_PASSWORD: ${ENODIX_LAB_PASSWORD}
+
+    ossh-dss:
+      kind: linux
+      image: enodix-legacy-openssh:7.5p1
+      mgmt-ipv4: 172.20.30.24
+      env:
+        ENODIX_LEGACY_SET: dss
+        ENODIX_LAB_PASSWORD: ${ENODIX_LAB_PASSWORD}
+
+    ossh-aes128cbc:
+      kind: linux
+      image: enodix-legacy-openssh:7.5p1
+      mgmt-ipv4: 172.20.30.25
+      env:
+        ENODIX_LEGACY_SET: aes128-cbc
+        ENODIX_LAB_PASSWORD: ${ENODIX_LAB_PASSWORD}
+
+    ossh-md5:
+      kind: linux
+      image: enodix-legacy-openssh:7.5p1
+      mgmt-ipv4: 172.20.30.26
+      env:
+        ENODIX_LEGACY_SET: md5
+        ENODIX_LAB_PASSWORD: ${ENODIX_LAB_PASSWORD}
+
+    dbear-group1:
+      kind: linux
+      image: enodix-legacy-dropbear:2022.83
+      mgmt-ipv4: 172.20.30.27
+      env:
+        ENODIX_LEGACY_SET: group1
+        ENODIX_LAB_PASSWORD: ${ENODIX_LAB_PASSWORD}
+
+    dbear-dss:
+      kind: linux
+      image: enodix-legacy-dropbear:2022.83
+      mgmt-ipv4: 172.20.30.28
+      env:
+        ENODIX_LEGACY_SET: dss
+        ENODIX_LAB_PASSWORD: ${ENODIX_LAB_PASSWORD}
+
+    dbear-aes128cbc:
+      kind: linux
+      image: enodix-legacy-dropbear:2022.83
+      mgmt-ipv4: 172.20.30.29
+      env:
+        ENODIX_LEGACY_SET: aes128-cbc
+        ENODIX_LAB_PASSWORD: ${ENODIX_LAB_PASSWORD}
 
   links:
     - endpoints: ["srl1:e1-1", "ceos1:eth1"]

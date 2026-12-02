@@ -479,6 +479,32 @@ The core's integration tests and their support, the interface tests, the contain
   `aaa authorization exec default local` for privilege 15. The lab file's
   `jump_host` can use `key_file` when no agent runs. The SR Linux large
   output trickles, so it rarely fills the flow-control window; FRR's does.
+- Legacy SSH nodes (#82): `lab/legacy/openssh/` (OpenSSH 7.5p1 on OpenSSL
+  1.0.2u, both built in the image, `start.sh` writes the `sshd_config` of
+  the node's `ENODIX_LEGACY_SET`; moduli of 1024 and 2048 bits generated at
+  build) and `lab/legacy/dropbear/` (Dropbear 2022.83, one build per set from
+  `localoptions.h-*`); tarballs are checked against their SHA-256. Nine nodes
+  at 172.20.30.21-29 in `lab/enodix-test.clab.yml`, login `enodix` with
+  `ENODIX_LAB_PASSWORD`. The lab file's optional `legacy_nodes` (not
+  `devices`: no platform, no prompt) become `Lab::legacy`
+  (`tests/lab/legacy.rs`: `LegacySet`, `LegacyNode`, `check`); `LabRun` writes
+  two host files per node (`<name>` and `<name>-legacy-on` with
+  `legacy_crypto: true`) and the check opens both through
+  `Profiles::profile_target`. Test `lab_legacy_ssh` (ignored; skips when no
+  `legacy_nodes`): switch off, a `NegotiationFailure` of the set's kind that
+  lists the node's algorithm and has `legacy_crypto_would_help()` (md5: it
+  does not, `unsupported_even_with_legacy_crypto()` is the MAC); switch on,
+  `NegotiatedAlgorithms.legacy` names the set (gex1024: the node checks the sshd's fallback to a built-in group, as OpenSSH 7.x never sends a
+  group under 2048 bits; the 1024-bit refusal (`refused_group_size`) is accepted if it happens but
+  covered only in-process, `tests/group_exchange.rs`; md5: refused again and `system_ssh_target` built for
+  the node, because `Profiles::system_ssh_host` refuses a host behind the jump
+  host). The check's logic runs on every `cargo test` against in-process
+  servers (`the_legacy_check_*` in `containerlab.rs`: group1, dss, aes128-cbc,
+  md5 through `FakeDevice`; no gex node: the test server cannot send a chosen
+  group size). NOT VERIFIED: the images were never built (no Docker where
+  this was written), the sshd and Dropbear options and the 1024-bit
+  behaviour are untried, and the system ssh tab login is a checklist item
+  (`docs/dev/containerlab.md`). No old IOS node (no image).
 - Containerlab platform checks (#47). The topology adds `csr1` (IOS-XE
   CSR 1000v, vrnetlab image, 172.20.30.14) and `cjunos1` (cJunos Evolved,
   172.20.30.15); the FRR image has a `vtysh` user whose login shell is

@@ -6,7 +6,10 @@ API, the same way the app does (a workspace host, a credential profile,
 `Profiles::profile_target`, host-key checks, session logs, jobs and config
 backups with the built-in platform definitions). The topology has Nokia SR
 Linux, Arista cEOS, FRR, Cisco IOS-XE (CSR 1000v) and Juniper cJunos
-Evolved; any other device can be added to the lab file.
+Evolved; any other device can be added to the lab file. Nine more nodes,
+old OpenSSH and Dropbear servers each limited to one outdated SSH set, are
+for the legacy crypto switch ([Legacy SSH nodes](#legacy-ssh-nodes), not yet
+run).
 
 Every check passes against the topology's Nokia SR Linux 24.10.1, Arista
 cEOS 4.36.0.1F, FRR 10.2.1, Cisco CSR 1000v (IOS-XE 17.03.08) and Juniper
@@ -182,6 +185,84 @@ tests (they are `#[ignore]`d); they do run the suite's own tests, which
 check the lab file parsing and run every check against the in-process
 servers.
 
+## Legacy SSH nodes
+
+Nine container nodes for the [legacy crypto](../guide/legacy-crypto.md)
+switch (#82), in the topology next to the devices: an old OpenSSH and
+Dropbear, each limited to exactly one legacy set, so that a refusal is about
+that set and nothing else (what the set does not name stays modern). They
+are built from source tarballs checked against their published SHA-256
+(`lab/legacy/`), log in as `enodix` with the password of
+`ENODIX_LAB_PASSWORD` (what the topology gives each container, as it does
+for `frr1`), and have no platform: the device checks do not run on them.
+
+**Not yet deployed or run.** Written without Docker at hand: the images have
+not been built, the options below are untried, and nothing in this section
+or in the README's table is a result. Fix what the first build and run
+show, and record the dates here.
+
+| Node             | Software          | Limited to                                                                              | Address       |
+| ---------------- | ----------------- | --------------------------------------------------------------------------------------- | ------------- |
+| ossh-group1      | OpenSSH 7.5p1     | `diffie-hellman-group1-sha1`, `3des-cbc`, `hmac-sha1`, an `ssh-rsa` host key            | 172.20.30.21  |
+| ossh-gex1024     | OpenSSH 7.5p1     | `diffie-hellman-group-exchange-sha1`, a moduli file of 1024-bit primes only             | 172.20.30.22  |
+| ossh-gex2048     | OpenSSH 7.5p1     | `diffie-hellman-group-exchange-sha1`, a moduli file of 2048-bit primes only             | 172.20.30.23  |
+| ossh-dss         | OpenSSH 7.5p1     | an `ssh-dss` host key                                                                   | 172.20.30.24  |
+| ossh-aes128cbc   | OpenSSH 7.5p1     | `aes128-cbc`                                                                            | 172.20.30.25  |
+| ossh-md5         | OpenSSH 7.5p1     | `hmac-md5` (the session has no MD5 MAC)                                                 | 172.20.30.26  |
+| dbear-group1     | Dropbear 2022.83  | the same as ossh-group1                                                                 | 172.20.30.27  |
+| dbear-dss        | Dropbear 2022.83  | the same as ossh-dss                                                                    | 172.20.30.28  |
+| dbear-aes128cbc  | Dropbear 2022.83  | the same as ossh-aes128cbc                                                              | 172.20.30.29  |
+
+Both images take the set from `ENODIX_LEGACY_SET` (`group1`, `gex1024`,
+`gex2048`, `dss`, `aes128-cbc`, `md5`). OpenSSH 7.5p1 is linked against
+OpenSSL 1.0.2u (both built in the image) and its `sshd_config` is written at
+start by `lab/legacy/openssh/start.sh` (`KexAlgorithms`, `HostKeyAlgorithms`,
+`Ciphers`, `MACs`, one host key); the moduli are generated while the image is
+built (safe primes from `openssl dhparam`, so the 2048-bit build takes a few
+minutes). Dropbear chooses its algorithms when it is built, so its image holds
+one build per set, each with its own `localoptions.h-*`, and the start script
+runs the one for the node's set. Dropbear has no group exchange and no MD5
+MAC; there is no old IOS node, as no such image is available.
+
+Build the images and deploy (on the containerlab server; the suite never
+does this):
+
+```sh
+docker build -t enodix-legacy-openssh:7.5p1 lab/legacy/openssh
+docker build -t enodix-legacy-dropbear:2022.83 lab/legacy/dropbear
+ENODIX_LAB_PASSWORD=<password> sudo -E containerlab deploy -t lab/enodix-test.clab.yml
+```
+
+To deploy only these nodes, a copy of the topology with the other nodes
+removed does it; nodes you do not deploy are removed from the lab file too.
+The lab file lists them under `legacy_nodes` (`lab/lab.example.yaml`); a lab
+file without that list skips the check cleanly.
+
+`npm run test:lab` (or `cargo test -p enodix-core --test containerlab
+lab_legacy_ssh -- --ignored --nocapture`) runs the check, `lab_legacy_ssh`,
+per node, through the jump host with the core's public API:
+
+| Node's set                      | Legacy crypto off                                                                                                                  | Legacy crypto on                                                                                                                                                       |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| group1, gex2048, dss, aes128-cbc | Refused with a negotiation failure for the set's kind (key exchange, host key or cipher) that lists what the node offered and says "turning on legacy crypto for this host would help" (`legacy_crypto_would_help`) | Connects; the session's negotiated algorithms (the header's "Legacy crypto" mark) list the set's algorithms in `legacy`                                              |
+| gex1024 | The same (key exchange) | Expected to connect: OpenSSH 7.0 and later never sends a group under 2048 bits (and the session asks for 2048 at least), so with only 1024-bit moduli the sshd falls back to a built-in group. The lab node checks that fallback. The session's refusal of a 1024-bit group ("even with legacy crypto on", `refused_group_size` 1024) is accepted if it happens, but no lab node is expected to produce it: it is covered only in-process (`tests/group_exchange.rs`) |
+| md5                             | Refused for the MAC; the failure says "legacy crypto would not help" (`unsupported_even_with_legacy_crypto` is the MAC)            | Refused again, "even with legacy crypto on"; the core's system ssh target (`system_ssh_target`, program `ssh`, `-p`, `-l`, `--`, the address) is what the app offers instead |
+
+Logging in to the MD5-only node with the system ssh tab is the interface's
+(the core refuses a host behind a jump host for the system client, so the
+suite builds the command for the node's address) and stays a checklist item
+for whoever deploys the nodes:
+
+1. In the app, add `ossh-md5` (172.20.30.26, user `enodix`) as a host that is
+   reached directly (from a machine that routes to the lab network), and open
+   it: the failure card says the device offers only `hmac-md5` and legacy
+   crypto would not help, and offers the system ssh client.
+2. Open it in a system ssh tab: the client logs in (it asks for the password
+   itself), as long as the machine's `ssh` still knows `hmac-md5`.
+3. For every other node: the card of the refusal offers to turn on legacy
+   crypto; after turning it on the session opens and the header shows the
+   "Legacy crypto" mark.
+
 ## The lab file
 
 ```yaml
@@ -199,6 +280,10 @@ devices:
     port: 22
     password_env: ENODIX_LAB_SRL_PASSWORD # or agent: true
 ```
+
+`legacy_nodes` (optional) lists the [legacy SSH nodes](#legacy-ssh-nodes):
+each has a `name`, a `set`, an `address` and optionally `port`, `username`
+(default `enodix`) and `password_env` (default `ENODIX_LAB_PASSWORD`).
 
 Passwords can also be written as `password:`, but keep them in environment
 variables. Every check setting can be overridden per device: `username`,

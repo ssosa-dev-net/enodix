@@ -23,6 +23,9 @@ use std::time::Duration;
 use enodix_core::credentials::ProfileAuth;
 use lab::Platform;
 use lab::{Check, Lab, LabRun, Outcome, ALL_CHECKS};
+use russh::keys::Algorithm;
+use russh::{cipher, kex, mac, Preferred};
+use support::algorithms::{FakeDevice, Offer};
 use support::scp::ScpQuirk;
 use support::telnet::TestTelnetServer;
 use support::TestSshServer;
@@ -230,6 +233,50 @@ async fn lab_tunnel_ports() {
     }
 }
 
+/// The legacy SSH nodes (#82, `lab/legacy/`): each refused with legacy
+/// crypto off (the failure says the switch would help) and connected with
+/// it on, the MD5-only node refused either way with the system ssh client
+/// offered. Skips cleanly when the lab file lists no `legacy_nodes`.
+#[tokio::test]
+#[ignore = "containerlab suite: needs a lab (npm run test:lab, docs/dev/containerlab.md)"]
+async fn lab_legacy_ssh() {
+    let Some(run) = configured_lab() else {
+        return;
+    };
+    let failures = check_legacy_nodes(&run).await;
+    assert!(
+        failures.is_empty(),
+        "legacy ssh failed:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// Checks every legacy node of the lab, printing each result; the
+/// failures.
+async fn check_legacy_nodes(run: &LabRun) -> Vec<String> {
+    if run.lab.legacy.is_empty() {
+        eprintln!(
+            "[lab] legacy ssh: NOT CHECKED: the lab file lists no `legacy_nodes` \
+             (lab/lab.example.yaml, docs/dev/containerlab.md)"
+        );
+        return Vec::new();
+    }
+    let mut failures = Vec::new();
+    for node in &run.lab.legacy {
+        match lab::legacy::check(run, node).await {
+            Outcome::Passed(note) => eprintln!("[lab] {} / legacy ssh: ok ({note})", node.name),
+            Outcome::NotApplicable(why) => {
+                eprintln!("[lab] {} / legacy ssh: not checked ({why})", node.name)
+            }
+            Outcome::Failed(why) => {
+                eprintln!("[lab] {} / legacy ssh: FAILED: {why}", node.name);
+                failures.push(format!("{}: {why}", node.name));
+            }
+        }
+    }
+    failures
+}
+
 // The suite's own tests (no lab needed).
 
 fn env_with(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
@@ -278,6 +325,26 @@ fn the_example_lab_file_parses_with_the_passwords_in_the_environment() {
         ]),
     )
     .unwrap();
+    // The legacy nodes of lab/enodix-test.clab.yml: the topology's names
+    // and addresses, every set at least once, the lab's own login.
+    let topology = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lab/enodix-test.clab.yml"),
+    )
+    .unwrap();
+    assert_eq!(lab.legacy.len(), 9);
+    for node in &lab.legacy {
+        assert!(
+            topology.contains(&format!("    {}:\n", node.name)),
+            "{node:?}"
+        );
+        assert!(topology.contains(&node.address), "{node:?}");
+        assert_eq!(node.username, "enodix");
+        assert_eq!(node.password, "frr secret");
+    }
+    for set in ["group1", "gex1024", "gex2048", "dss", "aes128-cbc", "md5"] {
+        let set: lab::legacy::LegacySet = serde_norway::from_str(set).unwrap();
+        assert!(lab.legacy.iter().any(|node| node.set == set), "{set:?}");
+    }
     let devices: Vec<(&str, Option<&str>)> = lab
         .devices
         .iter()
@@ -1050,4 +1117,199 @@ async fn the_config_backup_check_passes_with_a_login_banner_and_keeps_none() {
     let run = LabRun::new(lab).unwrap();
     let outcome = Check::ConfigBackup.run(&run, &run.lab.devices[0]).await;
     assert!(matches!(outcome, Outcome::Passed(_)), "{outcome:?}");
+}
+
+// The legacy SSH nodes' check (#82) against in-process servers limited to
+// the same sets, so its logic is tested without a lab.
+
+fn legacy_lab(port: u16, set: &str) -> Lab {
+    let text = format!(
+        "timeout: 10
+legacy_nodes:
+  - name: old-node
+    set: {set}
+    address: 127.0.0.1
+    port: {port}
+    username: {user}
+    password_env: LAB_DEVICE
+",
+        user = support::USERNAME
+    );
+    Lab::parse(&text, &env_with(&[("LAB_DEVICE", support::PASSWORD)])).unwrap()
+}
+
+async fn legacy_outcome(port: u16, set: &str) -> Outcome {
+    let run = LabRun::new(legacy_lab(port, set)).unwrap();
+    lab::legacy::check(&run, &run.lab.legacy[0]).await
+}
+
+fn passed(outcome: Outcome) -> String {
+    match outcome {
+        Outcome::Passed(note) => note,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_legacy_check_passes_a_node_limited_to_group1_and_its_set() {
+    let server = TestSshServer::start_with_algorithms(Preferred {
+        kex: vec![kex::DH_G1_SHA1].into(),
+        key: vec![Algorithm::Rsa { hash: None }].into(),
+        cipher: vec![cipher::TRIPLE_DES_CBC].into(),
+        mac: vec![mac::HMAC_SHA1].into(),
+        ..Preferred::default()
+    })
+    .await;
+
+    let note = passed(legacy_outcome(server.port(), "group1").await);
+
+    for said in [
+        "diffie-hellman-group1-sha1",
+        "ssh-rsa",
+        "3des-cbc",
+        "hmac-sha1",
+    ] {
+        assert!(note.contains(said), "{note}");
+    }
+}
+
+#[tokio::test]
+async fn the_legacy_check_passes_a_node_with_only_a_dss_host_key() {
+    let server = TestSshServer::start_with_algorithms(Preferred {
+        key: vec![Algorithm::Dsa].into(),
+        ..Preferred::default()
+    })
+    .await;
+
+    let note = passed(legacy_outcome(server.port(), "dss").await);
+
+    assert!(note.contains("legacy: ssh-dss"), "{note}");
+}
+
+#[tokio::test]
+async fn the_legacy_check_passes_a_node_with_only_aes128_cbc() {
+    let server = TestSshServer::start_with_algorithms(Preferred {
+        cipher: vec![cipher::AES_128_CBC].into(),
+        ..Preferred::default()
+    })
+    .await;
+
+    let note = passed(legacy_outcome(server.port(), "aes128-cbc").await);
+
+    assert!(note.contains("legacy: aes128-cbc"), "{note}");
+}
+
+#[tokio::test]
+async fn the_legacy_check_fails_a_node_that_is_not_limited_to_its_set() {
+    // A modern server is no `dss` node: it connects with the switch off.
+    let server = TestSshServer::start().await;
+
+    let Outcome::Failed(why) = legacy_outcome(server.port(), "dss").await else {
+        panic!("a modern server passed as a dss node");
+    };
+
+    assert!(why.contains("connected with legacy crypto off"), "{why}");
+}
+
+#[tokio::test]
+async fn the_legacy_check_fails_a_node_of_another_set() {
+    // Only aes128-cbc, checked as a `dss` node: the failure is about the
+    // cipher.
+    let server = TestSshServer::start_with_algorithms(Preferred {
+        cipher: vec![cipher::AES_128_CBC].into(),
+        ..Preferred::default()
+    })
+    .await;
+
+    let Outcome::Failed(why) = legacy_outcome(server.port(), "dss").await else {
+        panic!("an aes128-cbc server passed as a dss node");
+    };
+
+    assert!(why.contains("is about cipher, expected host-key"), "{why}");
+}
+
+#[tokio::test]
+async fn the_legacy_check_expects_the_md5_node_to_fail_either_way_and_offers_the_system_client() {
+    let device = FakeDevice::start(Offer {
+        kex: vec![
+            "curve25519-sha256@libssh.org".into(),
+            "ecdh-sha2-nistp256".into(),
+        ],
+        host_key: vec!["ssh-ed25519".into()],
+        cipher: vec!["aes256-ctr".into()],
+        mac: vec!["hmac-md5".into()],
+    })
+    .await;
+
+    let note = passed(legacy_outcome(device.port(), "md5").await);
+
+    assert!(note.contains("system ssh client"), "{note}");
+}
+
+#[tokio::test]
+async fn the_legacy_check_fails_a_node_the_switch_would_help_as_md5() {
+    // A SHA-1 MAC: the switch helps, so it is no md5 node.
+    let server = TestSshServer::start_with_algorithms(Preferred {
+        mac: vec![mac::HMAC_SHA1].into(),
+        cipher: vec![cipher::AES_128_CTR].into(),
+        ..Preferred::default()
+    })
+    .await;
+
+    let Outcome::Failed(why) = legacy_outcome(server.port(), "md5").await else {
+        panic!("a SHA-1 MAC server passed as an md5 node");
+    };
+
+    assert!(why.contains("hmac-md5"), "{why}");
+}
+
+#[test]
+fn the_legacy_nodes_of_the_lab_file_are_read_and_checked_for_mistakes() {
+    let env = env_with(&[("ENODIX_LAB_PASSWORD", "pw")]);
+    let text = "legacy_nodes:
+  - name: a
+    set: gex2048
+    address: 172.20.30.23
+  - name: b
+    set: aes128-cbc
+    address: 172.20.30.25
+    port: 2222
+    username: someone
+";
+    let lab = Lab::parse(text, &env).unwrap();
+    assert!(lab.devices.is_empty());
+    assert_eq!(lab.legacy.len(), 2);
+    assert_eq!(lab.legacy[0].username, "enodix");
+    assert_eq!(lab.legacy[0].password, "pw");
+    assert_eq!(lab.legacy[0].port, 22);
+    assert_eq!(lab.legacy[1].port, 2222);
+    assert_eq!(lab.legacy[1].username, "someone");
+
+    let node = |name: &str, set: &str, extra: &str| {
+        format!("legacy_nodes:\n  - name: {name}\n    set: {set}\n    address: x\n{extra}")
+    };
+    for (text, said) in [
+        (node("a", "nope", ""), "nope"),
+        (node("_a", "dss", ""), "reserved"),
+        (
+            format!(
+                "{}{}",
+                node("a", "dss", ""),
+                "  - name: A\n    set: dss\n    address: y\n"
+            ),
+            "twice",
+        ),
+        (node("a", "dss", "    colour: red\n"), "colour"),
+    ] {
+        let error = Lab::parse(&text, &env).unwrap_err();
+        assert!(error.contains(said), "{error}");
+    }
+    let error = Lab::parse(&node("a", "dss", ""), &env_with(&[])).unwrap_err();
+    assert!(error.contains("ENODIX_LAB_PASSWORD"), "{error}");
+}
+
+#[test]
+fn a_lab_file_with_nothing_to_check_is_refused() {
+    let error = Lab::parse("timeout: 5\n", &env_with(&[])).unwrap_err();
+    assert!(error.contains("no devices"), "{error}");
 }
