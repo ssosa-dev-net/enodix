@@ -103,7 +103,7 @@ pub const COLOR_NAMES: [&str; 20] = [
 /// The window's shortcuts that can be changed (#24): the action's id and its
 /// default key. Order matters: when two actions end up on one key, the
 /// first listed keeps it.
-pub const SHORTCUT_ACTIONS: [(&str, &str); 9] = [
+pub const SHORTCUT_ACTIONS: [(&str, &str); 10] = [
     ("quick-open", "Ctrl+K"),
     ("switch-tab", "Ctrl+Shift+O"),
     ("close-tab", "Ctrl+Shift+W"),
@@ -113,6 +113,7 @@ pub const SHORTCUT_ACTIONS: [(&str, &str); 9] = [
     ("preferences", "Ctrl+,"),
     ("edit-host", "Ctrl+Shift+E"),
     ("details", "Ctrl+Shift+D"),
+    ("command-window", "Ctrl+Shift+Y"),
 ];
 
 /// Keys the app keeps for itself, with what each does: copy and paste, the

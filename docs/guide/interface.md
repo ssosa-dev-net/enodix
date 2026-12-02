@@ -45,6 +45,13 @@ it, and the terminals in tabs and split panes.
   notice, the vault card and the restore bar's card are laid out in one
   column, one above the other, so none covers another at any window width.
   The column scrolls when they outgrow the window.
+- **Command window** (under the terminals, over the button bar; Ctrl+Shift+Y
+  or "Command window" in the palette): a field for a line, or several, written
+  and corrected before it is sent, and where it goes: **This session**, the
+  **Multi-send group** or **Shown here** (the sessions this window shows, one
+  per pane). Enter sends, Shift+Enter writes a new line, Up and Down walk what
+  was sent, Escape closes it and gives the keys back to the terminal. It is in
+  the main window; a session window has none. See multi-send.md.
 - **Button bar** (under the terminals, over the status line): the snippets the
   active session's host, folder or platform pins (see snippets.md), one click
   each. The arrow at its right folds it away in this window, in session
@@ -349,6 +356,7 @@ it, and the terminals in tabs and split panes.
 | Ctrl+Shift+PageUp / PageDown          | Move the tab                        |
 | Ctrl+Shift+W                          | Close the tab                       |
 | Ctrl+Shift+M                          | Join or leave multi-send            |
+| Ctrl+Shift+Y                          | Open or close the command window    |
 | Ctrl+Shift+N                          | Open the session in a window / Dock back |
 | Ctrl+= / Ctrl+- / Ctrl+0, Ctrl+scroll | Terminal font size                  |
 | Ctrl+Shift+F                          | Search the terminal's scrollback    |

@@ -555,6 +555,8 @@ fn moved_shortcuts_and_snippet_keys_are_remembered() {
     let now = loaded.effective_shortcuts();
     assert_eq!(now["quick-open"], "Ctrl+P");
     assert_eq!(now["close-tab"], "Ctrl+Shift+W");
+    // The command window (#119) has a key of its own, and can be moved.
+    assert_eq!(now["command-window"], "Ctrl+Shift+Y");
 }
 
 #[test]
@@ -620,12 +622,12 @@ fn a_binding_on_the_scrollback_keys_is_dropped_on_read() {
     fs::write(
         data.path().join("preferences.yaml"),
         "shortcuts:\n  details: ctrl+shift+k\n  edit-host: Ctrl+Shift+Q\n\
-         snippet_keys:\n  ctrl+shift+a: all\n  Ctrl+Shift+X: cut\n  Ctrl+Shift+Y: kept\n",
+         snippet_keys:\n  ctrl+shift+a: all\n  Ctrl+Shift+X: cut\n  Ctrl+Shift+U: kept\n",
     )
     .unwrap();
     let loaded = Preferences::load(data.path());
     assert_eq!(loaded.shortcuts, map(&[("edit-host", "Ctrl+Shift+Q")]));
-    assert_eq!(loaded.snippet_keys, map(&[("Ctrl+Shift+Y", "kept")]));
+    assert_eq!(loaded.snippet_keys, map(&[("Ctrl+Shift+U", "kept")]));
     assert_eq!(loaded.effective_shortcuts()["details"], "Ctrl+Shift+D");
 }
 

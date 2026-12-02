@@ -71,6 +71,17 @@ export function planGroupPaste(
   return invoke<GroupPastePlan>("paste_plan_group", { tab, members });
 }
 
+/** How one text goes out to several sessions that are not the multi-send
+ * group (#119, the sessions a window shows): asked once for all, one token
+ * for every session's lines, each session's lines going out as a paste of
+ * that session alone. The core takes each session's safety from its own
+ * record. */
+export function planSessionsPaste(
+  members: { session: number; text: string }[],
+): Promise<GroupPastePlan> {
+  return invoke<GroupPastePlan>("paste_plan_sessions", { members });
+}
+
 /** Input the core did not send to a session (#116), and why. */
 export interface InputRefused {
   id: number;

@@ -304,6 +304,82 @@ fn a_group_member_the_window_leaves_out_still_counts_for_the_question() {
 }
 
 #[test]
+fn a_paste_to_several_sessions_asks_once_and_goes_to_each_alone() {
+    // The sessions a window shows (#119): not the group, so no revision.
+    let gate = PasteGate::new();
+    let planned = gate.plan_sessions(
+        &[
+            (R1, "show clock\n", lab()),
+            (R2, "show clock\n", production()),
+        ],
+        PasteRules::OFF,
+    );
+    // One production session among them: asked once for all.
+    assert!(planned.plan.confirm);
+    assert_eq!(planned.plan.members.len(), 2);
+    assert_eq!(planned.plan.environment, Some(Environment::Production));
+    let token = Some(&planned.token);
+    assert_eq!(
+        gate.pasted(token, R1, b"show clock\r", None, lab()),
+        Err(PasteRefused::NotApproved)
+    );
+    assert!(gate.approve(&planned.token));
+    // As a paste of each session alone, never as a group paste.
+    assert_eq!(
+        gate.pasted(token, R1, b"show clock\r", Some(1), lab()),
+        Err(PasteRefused::WrongKind)
+    );
+    // A session that was not planned.
+    assert_eq!(
+        gate.pasted(token, R3, b"show clock\r", None, lab()),
+        Err(PasteRefused::NotForSession)
+    );
+    gate.pasted(token, R1, b"show clock\r", None, lab())
+        .unwrap();
+    gate.pasted(token, R2, b"show clock\r", None, production())
+        .unwrap();
+    // Everything sent: the token is spent.
+    assert_eq!(
+        gate.pasted(token, R2, b"show clock\r", None, production()),
+        Err(PasteRefused::Unknown)
+    );
+}
+
+#[test]
+fn a_paste_to_several_lab_sessions_goes_at_once_unless_the_preference_asks() {
+    let gate = PasteGate::new();
+    let members = [(R1, "a\nb\n", lab()), (R2, "a\nb\n", lab())];
+    let planned = gate.plan_sessions(&members, PasteRules::OFF);
+    assert!(!planned.plan.confirm);
+    gate.pasted(Some(&planned.token), R1, b"a\r", None, lab())
+        .unwrap();
+    // The line-break question applies to several sessions at once.
+    let asking = gate.plan_sessions(&members, PasteRules::default());
+    assert!(asking.plan.confirm);
+    assert_eq!(
+        gate.pasted(Some(&asking.token), R1, b"a\r", None, lab()),
+        Err(PasteRefused::NotApproved)
+    );
+}
+
+#[test]
+fn a_paste_to_several_sessions_stops_for_one_that_reconnected() {
+    let gate = PasteGate::new();
+    let planned = gate.plan_sessions(
+        &[(R1, "x\ny\n", lab()), (R2, "x\ny\n", lab())],
+        PasteRules::OFF,
+    );
+    let reconnected = SessionNow {
+        safety: LAB,
+        connection: Some(2),
+    };
+    assert_eq!(
+        gate.pasted(Some(&planned.token), R2, b"x\r", None, reconnected),
+        Err(PasteRefused::SessionChanged)
+    );
+}
+
+#[test]
 fn a_single_paste_token_is_no_group_paste_token() {
     let gate = PasteGate::new();
     let planned = gate.plan(R1, "show clock\n", lab(), PasteRules::OFF);

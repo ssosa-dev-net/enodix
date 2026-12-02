@@ -4530,6 +4530,33 @@ fn paste_plan_group(
     Ok(gate.plan_group(&planned, rules, group.revision))
 }
 
+/// How one text is pasted into several sessions that are not the
+/// multi-send group (#119: the sessions a window shows, for its command
+/// window): asked once for all, one token for every session's lines, each
+/// session's lines going out as a paste of that session alone. Each
+/// session's safety is the core's record of it, as for a single paste.
+#[tauri::command]
+fn paste_plan_sessions(
+    shell: State<'_, Shell>,
+    preferred: State<'_, UserPreferences>,
+    records: State<'_, SessionRecords>,
+    manager: State<'_, SessionManager>,
+    gate: State<'_, PasteGate>,
+    members: Vec<GroupPasteMember>,
+) -> GatedGroupPastePlan {
+    let rules = preferred.lock().paste_rules();
+    let workspace = shell.workspace();
+    let planned: Vec<(SessionId, &str, SessionNow)> = members
+        .iter()
+        .map(|member| {
+            let session = SessionId(member.session);
+            let now = SessionNow::of(&manager, &records, session, workspace.as_ref());
+            (session, member.text.as_str(), now)
+        })
+        .collect();
+    gate.plan_sessions(&planned, rules)
+}
+
 /// The user said yes to the paste of `token` (#116): its lines may go out.
 #[tauri::command]
 fn paste_approve(gate: State<'_, PasteGate>, token: PasteToken) -> bool {
@@ -5444,6 +5471,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             preferences_zoom,
             paste_plan,
             paste_plan_group,
+            paste_plan_sessions,
             paste_approve,
             paste_forget,
             group_join_check,

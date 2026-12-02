@@ -38,6 +38,11 @@ export const SHORTCUT_ACTIONS: ShortcutAction[] = [
   { id: "preferences", name: "Preferences", chord: "Ctrl+," },
   { id: "edit-host", name: "Edit the selected host", chord: "Ctrl+Shift+E" },
   { id: "details", name: "Details of the selection", chord: "Ctrl+Shift+D" },
+  {
+    id: "command-window",
+    name: "Open or close the command window",
+    chord: "Ctrl+Shift+Y",
+  },
 ];
 
 const CODE_KEYS: Record<string, string> = {

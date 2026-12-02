@@ -1047,3 +1047,52 @@ plan asks), environment (strictest: production > staging > lab) }`;
   so in its note ("N pasted lines were not sent: the connection they were
   for ended"). Tests: `a pasted line queued behind typed input keeps its
   token and its place` and the reconnect one above.
+
+- Command window (#119, `src/lib/CommandBar.svelte`, `commandWindow.svelte.ts`,
+  `[data-command-window]`). A bar under the terminals of the main window
+  (not session windows: known limit) that holds a text field (several
+  lines), its history and a target (`[data-command-target-option=session|
+  group|shown]`, each with `data-command-target-count`; one that reaches
+  nothing is dashed, says why in `[data-command-why]` and cannot be sent
+  to). Opened by the moveable shortcut `command-window` (default
+  Ctrl+Shift+Y; core `SHORTCUT_ACTIONS`, `keyBindings.ts`; free of the
+  reserved keys, and not Ctrl+Shift+I/U/R, which webviews and GTK use) or
+  the palette's "Command window"; the key again, with the keys inside it,
+  closes it. Keys in the field: Enter sends, Shift+Enter a new line, Up on
+  the first line and Down on the last walk the history (a recalled text is
+  sent only by Enter), Escape closes and `requestKeys()` gives the keys
+  back. `CommandWindow` (one per JS context, so per window; in memory, the
+  last `HISTORY_LIMIT` = 100 texts, same text twice in a row once; the draft and
+  history survive closing the bar) is state only. `commandText` ends the
+  text in one `\n` (an empty field sends a bare Enter, not remembered).
+  Sending is `App.sendCommand(text, target)`: `session` is
+  `TerminalSession.sendText` (alone, group member or not); `group` is
+  `GroupPaste.paste(tab, text)` (the active tab must be a member); `shown`
+  is `GroupPaste.pasteShown(from, shown, text)` over the active tab of each
+  pane that is connected with a terminal. Nothing fans out in the UI. The
+  plan for sessions that are not the group is the core's:
+  `PasteGate::plan_sessions(&[(SessionId, &str, SessionNow)], rules)` (one
+  question for all as `plan_group` asks, production, a line break under the
+  multi-line preference, controls, encodings; one token; no group revision;
+  each session's lines are `pasted` input to that session alone, so
+  `WrongKind` refuses them as group lines); shell `paste_plan_sessions
+  { members: [{session, text}] }` takes each session's safety from
+  `SessionNow::of`. `pasteShown` then asks once (`PasteConfirm` with
+  `scope="shown"`, `[data-paste-scope=shown]`, "into n sessions shown in
+  this window", over the active tab's slot), `paste_approve`, and hands
+  each terminal its lines through `pasteLines(lines, delay, token, false)`
+  (`group` false: `pasted` origin, no membership check, stops shared per
+  token like a group's so Stop and a typed key stop every part). Its
+  failures go to the `failedShown` hook ("Cannot paste to the sessions
+  shown: ..."). Because the text always ends with a line break, a send to
+  two or more sessions asks under the default multi-line preference, and to
+  one session never (except production). Known limits: no bar in session
+  windows; "shown" is the panes' active tabs of this window only; a session
+  that ends or reconnects during a paste is refused by the core for its
+  remaining lines (`SessionChanged`) and the others go on. Tests: core
+  `paste_gate.rs` (`a_paste_to_several_*`), shell `paste.rs`
+  (`a_paste_planned_for_the_sessions_shown_*`), `CommandBar.test.ts`,
+  `groupPaste.test.ts` ("a paste to the sessions shown"),
+  `TerminalSession.test.ts` ("a part of a paste to the sessions shown").
+  Smoke: the end of `multiSend` (shortcut, written-not-sent, this session,
+  group, Up recall, shown, Escape); written, not run (the orchestrator runs it).
