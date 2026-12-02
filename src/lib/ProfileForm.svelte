@@ -1,7 +1,9 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import {
+    listAgentKeys,
     pickKeyFile,
+    type AgentKey,
     type ProfileDraft,
     type ProfileSummary,
   } from "./credentials";
@@ -33,6 +35,17 @@
     initial?.auth.kind === "private_key" ? initial.auth.key_file : "",
   );
   let passphrase = $state("");
+  /** The agent's key this profile names (a fingerprint, or what was stored:
+   * a comment), "" for any; and whether it is the only one tried (#122). */
+  let agentKey = $state(
+    initial?.auth.kind === "agent" ? (initial.auth.key ?? "") : "",
+  );
+  let onlyThisKey = $state(
+    initial?.auth.kind === "agent" ? initial.auth.only_this_key : false,
+  );
+  /** The agent's keys once listed; why they could not be, if so. */
+  let agentKeys = $state<AgentKey[] | null>(null);
+  let agentKeysError = $state<string | null>(null);
   let removePassphrase = $state(false);
   let enableSecret = $state("");
   let removeEnableSecret = $state(false);
@@ -65,10 +78,85 @@
               ? null
               : passphrase,
         };
-      case "agent":
-        return { kind };
+      case "agent": {
+        const key = agentKey.trim();
+        return {
+          kind,
+          key: key === "" ? null : key,
+          only_this_key: key !== "" && onlyThisKey,
+        };
+      }
     }
   }
+
+  async function loadAgentKeys() {
+    agentKeys = null;
+    agentKeysError = null;
+    try {
+      const keys = await listAgentKeys();
+      // A key stored by its comment is shown as the entry that has it.
+      const stored = agentKey.trim();
+      const entry = keys.find(
+        (key) =>
+          key.fingerprint === stored ||
+          key.fingerprint === `SHA256:${stored}` ||
+          (stored !== "" && key.comment === stored),
+      );
+      if (entry) agentKey = entry.fingerprint;
+      agentKeys = keys;
+    } catch (reason) {
+      agentKeysError = String(reason);
+      agentKeys = [];
+    }
+  }
+
+  // The keys are asked of the agent when the form first shows the agent.
+  let asked = false;
+  $effect(() => {
+    if (kind === "agent" && !asked) {
+      asked = true;
+      void loadAgentKeys();
+    }
+  });
+
+  /** Each key once: a certificate shares its key's fingerprint, so it is
+   * not an option of its own, only a note on its key's. */
+  const options = $derived.by(() => {
+    const byFingerprint = new Map<
+      string,
+      { key: AgentKey; certificate: boolean }
+    >();
+    for (const key of agentKeys ?? []) {
+      const known = byFingerprint.get(key.fingerprint);
+      if (!known) {
+        byFingerprint.set(key.fingerprint, {
+          key,
+          certificate: key.certificate,
+        });
+      } else if (key.certificate) {
+        known.certificate = true;
+      } else if (known.key.certificate) {
+        byFingerprint.set(key.fingerprint, { key, certificate: true });
+      }
+    }
+    return [...byFingerprint.values()];
+  });
+
+  const keyLabel = ({
+    key,
+    certificate,
+  }: {
+    key: AgentKey;
+    certificate: boolean;
+  }) =>
+    `${key.comment || "(no comment)"} · ${key.algorithm}${certificate ? " (used with its certificate)" : ""} · ${key.fingerprint}`;
+
+  /** What was stored but the agent does not list. */
+  const unlisted = $derived(
+    agentKeys !== null &&
+      agentKey !== "" &&
+      !agentKeys.some((key) => key.fingerprint === agentKey),
+  );
 
   function draft(): ProfileDraft {
     return {
@@ -204,7 +292,48 @@
       <p class="note" data-agent-note>
         Uses the keys of the SSH agent running on this computer: the one
         SSH_AUTH_SOCK names, else on Windows the OpenSSH agent or Pageant. The
-        private keys never leave it.
+        private keys never leave it. Without a key picked, each is tried in the
+        agent's order.
+      </p>
+      <label>
+        Key
+        <select
+          name="profile-agent-key"
+          data-agent-key
+          bind:value={agentKey}
+          disabled={agentKeys === null}
+        >
+          <option value="">Any key the agent holds</option>
+          {#if unlisted}
+            <option value={agentKey}>{agentKey} (not in the agent now)</option>
+          {/if}
+          {#each options as option (option.key.fingerprint)}
+            <option value={option.key.fingerprint}>{keyLabel(option)}</option>
+          {/each}
+        </select>
+      </label>
+      {#if agentKeysError}
+        <p class="note" data-agent-keys-error>
+          The agent's keys could not be listed: {agentKeysError}
+        </p>
+      {:else if agentKeys !== null && agentKeys.length === 0}
+        <p class="note" data-agent-keys-empty>
+          The agent holds no keys (add one with ssh-add).
+        </p>
+      {/if}
+      <label class="check">
+        <input
+          type="checkbox"
+          name="profile-agent-only"
+          bind:checked={onlyThisKey}
+          disabled={agentKey === ""}
+        />
+        Only this key: try no other, so a device that allows few tries is never used
+        up
+      </label>
+      <p class="note">
+        The key is tried first (its certificates, if the agent holds any, before
+        it). A failed login says how many keys were tried.
       </p>
     {:else}
       <label>

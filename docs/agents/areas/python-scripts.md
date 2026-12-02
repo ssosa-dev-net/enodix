@@ -250,7 +250,7 @@ failed: [ReportedHost { id, name, fields, kept, reason }], reloadError }`
   address/port/connect_timeout → `driver_arguments` (port always, Junos
   too: NETCONF on the SSH port works where 830 is closed; eos `transport:
 ssh`; key → `use_keys, key_file, passphrase`; agent → `use_keys,
-allow_agent`; enable secret → `secret`), 10 threads, prints one line per
+allow_agent` (known limit, #122: the key an agent profile names and "only this key" are not passed on, every agent key is tried); enable secret → `secret`), 10 threads, prints one line per
   host (no secrets), exit 0 whatever the hosts did; without NAPALM every
   host fails "NAPALM is not installed in this Python ..."; run by hand
   (no variables) exit 2. Shell: `job_start` gives script options to any

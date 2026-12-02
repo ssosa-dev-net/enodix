@@ -450,6 +450,9 @@ pub struct ServerQuirks {
     /// logins started, over all connections.
     password_attempts: AtomicUsize,
     interactive_attempts: AtomicUsize,
+    /// The fingerprint of every public key a client tried to log in with,
+    /// in order (a certificate's: the key it certifies).
+    keys_tried: Mutex<Vec<String>>,
     /// [`ASKED_USERNAME`]'s question, and every answer given to it.
     first_question: Mutex<Option<(String, bool)>>,
     interactive_answers: Mutex<Vec<String>>,
@@ -472,6 +475,11 @@ impl ServerQuirks {
     /// How many times a client tried the password method.
     pub fn password_attempts(&self) -> usize {
         self.password_attempts.load(Ordering::SeqCst)
+    }
+
+    /// The fingerprints of the keys clients tried to log in with, in order.
+    pub fn keys_tried(&self) -> Vec<String> {
+        self.keys_tried.lock().unwrap().clone()
     }
 
     /// How many keyboard-interactive logins clients started.
@@ -2367,6 +2375,11 @@ impl Handler for ScriptedShell {
         key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
         self.quirks.at(Stage::Login).await?;
+        self.quirks
+            .keys_tried
+            .lock()
+            .unwrap()
+            .push(key.public_key.fingerprint(Default::default()).to_string());
         let known = self
             .authorized_keys
             .iter()
@@ -2398,6 +2411,12 @@ impl Handler for ScriptedShell {
     ) -> Result<Auth, Self::Error> {
         self.quirks.at(Stage::Login).await?;
         // russh has checked the signatures; trust is the server's to judge.
+        self.quirks.keys_tried.lock().unwrap().push(
+            certificate
+                .public_key()
+                .fingerprint(Default::default())
+                .to_string(),
+        );
         let ca = user_ca().public_key().fingerprint(Default::default());
         let trusted = certificate.validate([&ca]).is_ok()
             && certificate.valid_principals().iter().any(|p| p == user);

@@ -125,6 +125,7 @@ const FAILURE: u8 = 5;
 #[derive(Clone)]
 struct Identity {
     blob: Vec<u8>,
+    comment: String,
     sign: Sign,
 }
 
@@ -142,11 +143,79 @@ impl TestAgent {
     pub async fn start_with_certificate(key: PrivateKey, certificate: Certificate) -> Self {
         use russh::keys::signature::Signer;
         use russh::keys::ssh_encoding::Encode;
-        Self::start_with_identity(Identity {
+        Self::start_with_identities(vec![Identity {
             blob: certificate.encode_vec().unwrap(),
+            comment: "test identity".into(),
             sign: std::sync::Arc::new(move |data| key.try_sign(data).unwrap()),
-        })
+        }])
         .await
+    }
+
+    /// Starts an agent holding, in this order, `before` (plain keys,
+    /// commented `before-0`, `before-1`, ...), then the plain key `key`
+    /// (comment `plain`), then its certificate (comment `certificate`), then
+    /// `after` (`after-0`, ...). Ed25519 keys only; like the certificate
+    /// agent, it answers list and sign itself. The order is what a login
+    /// that names a key reorders.
+    pub async fn start_with_key_and_certificate(
+        before: &[PrivateKey],
+        key: PrivateKey,
+        certificate: Certificate,
+        after: &[PrivateKey],
+    ) -> Self {
+        use russh::keys::signature::Signer;
+        use russh::keys::ssh_encoding::Encode;
+        let plain = |label: String, key: &PrivateKey| {
+            let key = key.clone();
+            Identity {
+                blob: key.public_key().key_data().encode_vec().unwrap(),
+                comment: label,
+                sign: std::sync::Arc::new(move |data| key.try_sign(data).unwrap()),
+            }
+        };
+        let mut identities = Vec::new();
+        for (index, other) in before.iter().enumerate() {
+            identities.push(plain(format!("before-{index}"), other));
+        }
+        identities.push(plain("plain".into(), &key));
+        let signer = key.clone();
+        identities.push(Identity {
+            blob: certificate.encode_vec().unwrap(),
+            comment: "certificate".into(),
+            sign: std::sync::Arc::new(move |data| signer.try_sign(data).unwrap()),
+        });
+        for (index, other) in after.iter().enumerate() {
+            identities.push(plain(format!("after-{index}"), other));
+        }
+        Self::start_with_identities(identities).await
+    }
+
+    /// Starts an agent holding the plain keys `keys` with the comments
+    /// given (which may repeat), in this order, then the certificate of
+    /// `signer` (comment `certificate`). Ed25519 keys only.
+    pub async fn start_with_commented_keys(
+        keys: &[(&str, &PrivateKey)],
+        signer: &PrivateKey,
+        certificate: Certificate,
+    ) -> Self {
+        use russh::keys::signature::Signer;
+        use russh::keys::ssh_encoding::Encode;
+        let mut identities = Vec::new();
+        for (comment, key) in keys {
+            let key = (*key).clone();
+            identities.push(Identity {
+                blob: key.public_key().key_data().encode_vec().unwrap(),
+                comment: (*comment).into(),
+                sign: std::sync::Arc::new(move |data| key.try_sign(data).unwrap()),
+            });
+        }
+        let signer = signer.clone();
+        identities.push(Identity {
+            blob: certificate.encode_vec().unwrap(),
+            comment: "certificate".into(),
+            sign: std::sync::Arc::new(move |data| signer.try_sign(data).unwrap()),
+        });
+        Self::start_with_identities(identities).await
     }
 
     /// Starts an agent holding a FIDO security key (`sk-ssh-ed25519@openssh.com`)
@@ -159,8 +228,9 @@ impl TestAgent {
         use russh::keys::ssh_encoding::Encode;
         use sha2::{Digest, Sha256};
         let blob = security_key(&key).key_data().encode_vec().unwrap();
-        Self::start_with_identity(Identity {
+        Self::start_with_identities(vec![Identity {
             blob,
+            comment: "test identity".into(),
             sign: std::sync::Arc::new(move |data| {
                 // PROTOCOL.u2f: the device signs sha256(application) ||
                 // flags || counter || sha256(data); the signature is
@@ -175,18 +245,18 @@ impl TestAgent {
                 russh::keys::ssh_key::Signature::new(russh::keys::Algorithm::SkEd25519, bytes)
                     .unwrap()
             }),
-        })
+        }])
         .await
     }
 
     #[cfg(unix)]
-    async fn start_with_identity(identity: Identity) -> Self {
+    async fn start_with_identities(identities: Vec<Identity>) -> Self {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("agent.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(serve_identity(stream, identity.clone()));
+                tokio::spawn(serve_identity(stream, identities.clone()));
             }
         });
         Self {
@@ -197,7 +267,7 @@ impl TestAgent {
     }
 
     #[cfg(windows)]
-    async fn start_with_identity(identity: Identity) -> Self {
+    async fn start_with_identities(identities: Vec<Identity>) -> Self {
         use tokio::net::windows::named_pipe::ServerOptions;
 
         let name = format!(r"\\.\pipe\enodix-test-agent-{:016x}", rand::random::<u64>());
@@ -216,7 +286,7 @@ impl TestAgent {
                     return;
                 };
                 let connected = std::mem::replace(&mut server, next);
-                tokio::spawn(serve_identity(connected, identity.clone()));
+                tokio::spawn(serve_identity(connected, identities.clone()));
             }
         });
         Self { path, task }
@@ -235,7 +305,7 @@ pub fn security_key(key: &PrivateKey) -> russh::keys::PublicKey {
 }
 
 /// Answers one client of the one-identity agent until it hangs up.
-async fn serve_identity<S>(mut stream: S, identity: Identity)
+async fn serve_identity<S>(mut stream: S, identities: Vec<Identity>)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -254,9 +324,11 @@ where
         match message.first() {
             Some(&REQUEST_IDENTITIES) => {
                 reply.push(IDENTITIES_ANSWER);
-                1u32.encode(&mut reply).unwrap();
-                identity.blob.as_slice().encode(&mut reply).unwrap();
-                "test identity".encode(&mut reply).unwrap();
+                (identities.len() as u32).encode(&mut reply).unwrap();
+                for identity in &identities {
+                    identity.blob.as_slice().encode(&mut reply).unwrap();
+                    identity.comment.as_str().encode(&mut reply).unwrap();
+                }
             }
             Some(&SIGN_REQUEST) => {
                 // string key blob, string data, uint32 flags.
@@ -268,8 +340,13 @@ where
                     *rest = tail;
                     Some(value.to_vec())
                 };
-                match (read(&mut rest), read(&mut rest)) {
-                    (Some(asked), Some(data)) if asked == identity.blob => {
+                let asked = read(&mut rest);
+                let data = read(&mut rest);
+                let identity = asked
+                    .as_ref()
+                    .and_then(|asked| identities.iter().find(|i| &i.blob == asked));
+                match (identity, data) {
+                    (Some(identity), Some(data)) => {
                         let signature = (identity.sign)(&data);
                         reply.push(SIGN_RESPONSE);
                         signature

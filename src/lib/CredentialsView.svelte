@@ -79,7 +79,9 @@
       profile.auth.kind === "password"
         ? "password"
         : profile.auth.kind === "agent"
-          ? "SSH agent"
+          ? profile.auth.key
+            ? `SSH agent, ${profile.auth.only_this_key ? "only " : ""}key ${profile.auth.key}`
+            : "SSH agent"
           : `key ${profile.auth.key_file}`;
     const enable = profile.has_enable_secret ? ", enable secret" : "";
     return `${profile.username}, ${login}${enable}`;

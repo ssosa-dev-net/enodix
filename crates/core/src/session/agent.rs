@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use russh::keys::agent::client::{AgentClient, AgentStream};
 use russh::keys::agent::AgentIdentity;
-use russh::keys::{Algorithm, Certificate, PublicKey};
+use russh::keys::{Algorithm, Certificate, HashAlg, PublicKey};
 
-use super::{AgentError, SshAgent};
+use super::{AgentError, AgentKeyChoice, SshAgent};
 
 /// The Windows OpenSSH agent's named pipe.
 const OPENSSH_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
@@ -37,16 +37,127 @@ impl Identity {
     }
 }
 
+/// A key an agent holds, as it is listed (#122): what a profile picks its
+/// key from.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AgentKey {
+    /// `SHA256:...`; a certificate's is its key's.
+    pub fingerprint: String,
+    /// The algorithm of the key (`ssh-ed25519`, `ssh-rsa`, ...).
+    pub algorithm: String,
+    /// The comment the agent keeps with the key (often a file name or an
+    /// e-mail address); may be empty.
+    pub comment: String,
+    /// Whether this is an OpenSSH certificate of the key.
+    pub certificate: bool,
+}
+
+/// A key the agent holds, with its comment.
+pub(super) struct Held {
+    pub identity: Identity,
+    pub comment: String,
+}
+
+impl Held {
+    fn fingerprint(&self) -> String {
+        match &self.identity {
+            Identity::Key(key) => key.fingerprint(HashAlg::Sha256).to_string(),
+            Identity::Certificate(certificate) => PublicKey::from(certificate.public_key().clone())
+                .fingerprint(HashAlg::Sha256)
+                .to_string(),
+        }
+    }
+
+    /// Whether `wanted` is this key's fingerprint, with or without
+    /// `SHA256:`.
+    fn has_fingerprint(&self, wanted: &str) -> bool {
+        let fingerprint = self.fingerprint();
+        wanted == fingerprint || fingerprint.strip_prefix("SHA256:") == Some(wanted)
+    }
+
+    fn listed(&self) -> AgentKey {
+        AgentKey {
+            fingerprint: self.fingerprint(),
+            algorithm: self.identity.algorithm().to_string(),
+            comment: self.comment.clone(),
+            certificate: matches!(self.identity, Identity::Certificate(_)),
+        }
+    }
+}
+
 /// A running agent and the keys it holds.
 pub(super) struct Agent {
     pub client: Client,
     /// In the agent's order, certificates among them.
-    pub keys: Vec<Identity>,
+    pub keys: Vec<Held>,
 }
 
-/// Reaches every agent `which` names that runs, with their keys. Fails if
-/// none runs, or if none holds a key.
-pub(super) async fn open(which: &SshAgent) -> Result<Vec<Agent>, AgentError> {
+/// The keys of the agents `which` names, for the Credentials view to pick
+/// from. An agent holding no key lists none.
+pub async fn list_agent_keys(which: &SshAgent) -> Result<Vec<AgentKey>, AgentError> {
+    match open(which, None).await {
+        Ok((agents, _)) => Ok(agents
+            .iter()
+            .flat_map(|agent| agent.keys.iter().map(Held::listed))
+            .collect()),
+        Err(AgentError::NoKeys) => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Puts the keys in the order to try them (#122): the named key's
+/// certificates, then the key itself, then (unless `only`) the others in
+/// the agent's order; an agent holding the named key goes first. Gives the
+/// name back if no agent holds such a key.
+fn choose(agents: &mut Vec<Agent>, choice: &AgentKeyChoice) -> Option<String> {
+    let wanted = choice.key.trim();
+    // The name is resolved once to one key: the first held entry with that
+    // fingerprint, else the first with that comment (several keys may share
+    // a comment). A certificate answers to its key's fingerprint.
+    let held = || agents.iter().flat_map(|agent| agent.keys.iter());
+    let resolved = if wanted.is_empty() {
+        None
+    } else {
+        held()
+            .find(|held| held.has_fingerprint(wanted))
+            .or_else(|| held().find(|held| !held.comment.is_empty() && held.comment == wanted))
+            .map(Held::fingerprint)
+    };
+    let Some(resolved) = resolved else {
+        return Some(choice.key.clone());
+    };
+    for agent in agents.iter_mut() {
+        let (mut named, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut agent.keys)
+            .into_iter()
+            .partition(|held| held.fingerprint() == resolved);
+        // Certificates first (the sort is stable).
+        named.sort_by_key(|held| matches!(held.identity, Identity::Key(_)));
+        agent.keys = named;
+        if !choice.only {
+            agent.keys.extend(rest);
+        }
+    }
+    // Agents holding the named key before those that do not; a stable sort
+    // keeps the others in order. Those left with no key are dropped.
+    let named_in = |agent: &Agent| {
+        agent
+            .keys
+            .first()
+            .is_some_and(|held| held.fingerprint() == resolved)
+    };
+    agents.sort_by_key(|agent| !named_in(agent));
+    agents.retain(|agent| !agent.keys.is_empty());
+    None
+}
+
+/// Reaches every agent `which` names that runs, with their keys, in the
+/// order to try them. Fails if none runs, or if none holds a key, or if
+/// `choice` says "only this key" and none holds it. Also gives the name of a
+/// chosen key no agent holds (when it is not "only": the others are tried).
+pub(super) async fn open(
+    which: &SshAgent,
+    choice: Option<&AgentKeyChoice>,
+) -> Result<(Vec<Agent>, Option<String>), AgentError> {
     let endpoints = endpoints(which);
     if endpoints.is_empty() {
         return Err(AgentError::NotRunning(format!(
@@ -68,7 +179,11 @@ pub(super) async fn open(which: &SshAgent) -> Result<Vec<Agent>, AgentError> {
     if agents.iter().all(|agent| agent.keys.is_empty()) {
         return Err(AgentError::NoKeys);
     }
-    Ok(agents)
+    let missing = choice.and_then(|choice| choose(&mut agents, choice));
+    match (choice, missing) {
+        (Some(choice), Some(key)) if choice.only => Err(AgentError::KeyNotFound { key, tried: 0 }),
+        (_, missing) => Ok((agents, missing)),
+    }
 }
 
 /// Where an agent listens.
@@ -138,10 +253,17 @@ impl Endpoint {
         let keys = identities
             .into_iter()
             .map(|identity| match identity {
-                AgentIdentity::PublicKey { key, .. } => Identity::Key(key),
-                AgentIdentity::Certificate { certificate, .. } => {
-                    Identity::Certificate(Box::new(certificate))
-                }
+                AgentIdentity::PublicKey { key, comment } => Held {
+                    identity: Identity::Key(key),
+                    comment,
+                },
+                AgentIdentity::Certificate {
+                    certificate,
+                    comment,
+                } => Held {
+                    identity: Identity::Certificate(Box::new(certificate)),
+                    comment,
+                },
             })
             .collect();
         Ok(Agent { client, keys })

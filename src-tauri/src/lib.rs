@@ -52,15 +52,15 @@ use enodix_core::paste::{
 use enodix_core::platform::{ListedPlatform, PlatformDefinition, PlatformName};
 use enodix_core::preferences::{FontZoom, Preferences, Theme};
 use enodix_core::session::{
-    ask_client_algorithms, local_environment, local_shell_for, local_shells, local_start_folder,
-    system_ssh_target, AgentApprovals, AgentForwardingDecision, AgentForwardingQuestion,
-    AlgorithmKind, AlgorithmLists, AutoReconnects, Consumer, ConsumerGone, ConsumerKey,
-    ForwardStatus, HostKeyDecision, HostKeyQuestion, HostSession, HostWay, LoginPrompt,
-    NegotiatedAlgorithms, OpenOptions, OutputOptions, QuestionId, Reconnection, SerialParameters,
-    SerialPortInfo, SerialPorts, SerialTarget, SessionEvent, SessionId, SessionManager,
-    SessionRecord, SessionRecords, SessionRelays, SessionState, SessionTarget, SshAuth, SshTarget,
-    TerminalSize, TerminalType, TransferRequest, TransferStatus, Transport, TypedLogin,
-    WhenConnected, DEFAULT_CONNECT_TIMEOUT, SYSTEM_SSH_WARNING,
+    ask_client_algorithms, list_agent_keys, local_environment, local_shell_for, local_shells,
+    local_start_folder, system_ssh_target, AgentApprovals, AgentForwardingDecision,
+    AgentForwardingQuestion, AlgorithmKind, AlgorithmLists, AutoReconnects, Consumer, ConsumerGone,
+    ConsumerKey, ForwardStatus, HostKeyDecision, HostKeyQuestion, HostSession, HostWay,
+    LoginPrompt, NegotiatedAlgorithms, OpenOptions, OutputOptions, QuestionId, Reconnection,
+    SerialParameters, SerialPortInfo, SerialPorts, SerialTarget, SessionEvent, SessionId,
+    SessionManager, SessionRecord, SessionRecords, SessionRelays, SessionState, SessionTarget,
+    SshAuth, SshTarget, TerminalSize, TerminalType, TransferRequest, TransferStatus, Transport,
+    TypedLogin, WhenConnected, DEFAULT_CONNECT_TIMEOUT, SYSTEM_SSH_WARNING,
 };
 use enodix_core::steps::StepRuns;
 use enodix_core::template::Variables;
@@ -1215,6 +1215,15 @@ fn profile_save(
     with_profiles(&shell, |profiles, _| {
         profiles.save(previous.as_deref(), &draft).map(drop)
     })
+}
+
+/// The keys of the SSH agent this computer runs, for a profile to pick its
+/// key from (#122); the error says why no agent could be reached.
+#[tauri::command]
+async fn agent_keys() -> Result<Vec<enodix_core::session::AgentKey>, String> {
+    list_agent_keys(&enodix_core::session::SshAgent::System)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -5133,6 +5142,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             profiles_list,
             profile_save,
             profile_delete,
+            agent_keys,
             secret_save,
             secret_delete,
             host_login,

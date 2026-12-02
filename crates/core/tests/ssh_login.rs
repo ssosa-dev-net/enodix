@@ -165,14 +165,14 @@ async fn an_agent_whose_keys_the_server_refuses_is_reported() {
 
     let state = state_after_connecting(&server, USERNAME, agent_at(&agent)).await;
 
-    assert_eq!(state, agent_failure(AgentError::KeysRefused));
+    assert_eq!(state, agent_failure(AgentError::KeysRefused { tried: 1 }));
     let SessionState::Closed(reason) = state else {
         unreachable!()
     };
     assert!(reason.offers_password_login());
     assert_eq!(
         reason.to_string(),
-        "the server accepted none of the SSH agent's keys"
+        "the server accepted none of the SSH agent's keys (1 key tried)"
     );
 }
 
@@ -185,7 +185,7 @@ async fn a_refused_agent_is_reported_even_where_the_server_could_ask_questions()
 
     let state = state_after_connecting(&server, OTP_USERNAME, agent_at(&agent)).await;
 
-    assert_eq!(state, agent_failure(AgentError::KeysRefused));
+    assert_eq!(state, agent_failure(AgentError::KeysRefused { tried: 1 }));
 }
 
 #[tokio::test]
@@ -691,7 +691,7 @@ async fn a_security_key_is_not_taken_for_the_plain_key() {
     let state =
         state_after_connecting(&server, support::SECURITY_KEY_USERNAME, agent_at(&agent)).await;
 
-    assert_eq!(state, agent_failure(AgentError::KeysRefused));
+    assert_eq!(state, agent_failure(AgentError::KeysRefused { tried: 1 }));
 }
 
 /// Whether the stored password answered `question` on its own (the login

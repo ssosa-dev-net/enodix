@@ -52,6 +52,8 @@ export interface FakeShell {
  */
 const DEFAULTS: Record<string, Answer> = {
   forwards_list: () => [],
+  // An agent holding no keys (#122); a test gives its keys with `answer`.
+  agent_keys: () => [],
   highlight_lines: (args) => (args.lines as string[]).map(() => []),
 };
 

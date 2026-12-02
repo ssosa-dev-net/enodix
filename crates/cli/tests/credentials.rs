@@ -177,7 +177,10 @@ fn profiles() -> Vec<CredentialProfile> {
         CredentialProfile {
             name: "agent".into(),
             username: "auto".into(),
-            auth: ProfileAuth::Agent,
+            auth: ProfileAuth::Agent {
+                key: None,
+                only_this_key: false,
+            },
             enable_secret: None,
         },
     ]

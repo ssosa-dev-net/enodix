@@ -521,7 +521,8 @@ reconnect|new-connection|multi-send|end-group|send-break]`, Escape/outside click
   report's next step, none when nothing was created; a missing file; a
   file without column names), `credentialProfiles` (`[data-profiles-use]`,
   the setting's note), `agentAndKeyboardInteractive` (the agent card's
-  advice), `legacyCrypto` (the typed login's hint).
+  advice; the profile form's `[data-agent-key]` list, a key picked with
+  "Only this key" and a login with it, #122), `legacyCrypto` (the typed login's hint).
 - Redesign closed (#79, spec #61). `docs/interface.md` is the user's map
   of the window (rail, side views, details sheet, view tabs, real
   windows, which questions are pane-scoped and which window-modal),
