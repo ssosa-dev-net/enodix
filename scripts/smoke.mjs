@@ -18013,11 +18013,18 @@ async function telnet({
   );
   await mouseClick(evaluate, hostRow);
   await showDetails(evaluate);
-  await until("the answer_login setting in the host's details", () =>
+  // The file was read again: its profile is in the sheet. The settings
+  // themselves are in the host editor.
+  await until("the host's profile in its details", async () =>
+    (await text(".side")).includes("lab-login"),
+  );
+  await openHostEditor(evaluate);
+  await until("the answer_login setting in the host editor", () =>
     evaluate(
-      `document.querySelector("[name=setting-answer_login]")?.value === "on"`,
+      `document.querySelector(${JSON.stringify(`${HOST_EDITOR} [name=setting-answer_login]`)})?.value === "on"`,
     ),
   );
+  await closeHostEditor(evaluate);
   await doubleClick(hostRow);
   const answered = `${SHOWN_SESSION} [data-login-answered=password]`;
   await until("the Login answered marker", () => exists(answered));
