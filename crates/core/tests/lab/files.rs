@@ -235,6 +235,17 @@ async fn upload_checksum(run: &LabRun, device: &Device) -> Result<String, Stop> 
                 "{how:?}: sent {} KiB to {remote}, and the device's {algorithm} checksum is the file's",
                 SIZE / 1024
             )),
+            // A vtysh login has no shell for frr's `sha256sum`: the
+            // device refuses it, and Not verified is the right answer.
+            Verification::NotVerified { reason }
+                if matches!(device.platform, Platform::Vtysh)
+                    && reason.contains("answered with an error") =>
+            {
+                Ok(format!(
+                    "{how:?}: sent {} KiB to {remote}; not verified, as a vtysh login must be: {reason}",
+                    SIZE / 1024
+                ))
+            }
             Verification::NotVerified { reason } => Err(Stop::Failed(format!(
                 "the upload to {remote} went through, and was not verified: {reason}"
             ))),

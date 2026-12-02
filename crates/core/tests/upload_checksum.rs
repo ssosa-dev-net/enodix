@@ -145,7 +145,7 @@ async fn each_built_in_platform_runs_its_own_command_and_reads_its_own_answer() 
         (
             "srlinux",
             Format::Coreutils,
-            "file checksum sha256 /a.bin",
+            "bash sha256sum /a.bin",
             Algorithm::Sha256,
         ),
     ];
@@ -565,11 +565,7 @@ fn the_platforms_file_sets_and_clears_the_checksum_command_and_it_is_part_of_the
             Some("file checksum sha-256 {path}"),
             Some("sha256"),
         ),
-        (
-            "srlinux",
-            Some("file checksum sha256 {path}"),
-            Some("sha256"),
-        ),
+        ("srlinux", Some("bash sha256sum {path}"), Some("sha256")),
         ("frr", Some("sha256sum {path}"), Some("sha256")),
     ] {
         let definition = built_in(name);

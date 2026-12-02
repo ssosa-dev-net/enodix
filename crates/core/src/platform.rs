@@ -422,7 +422,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         pager_pattern: Some(PAGER),
         quiet_timeout: None,
         command_timeout: None,
-        checksum_command: Some("file checksum sha256 {path}"),
+        checksum_command: Some("bash sha256sum {path}"),
         checksum_algorithm: Some("sha256"),
         // `Parsing error: Unknown token 'x'`, `Error: ...` (a refused path or commit).
         error_patterns: Some(r"^(Parsing error:|Error:)"),

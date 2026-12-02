@@ -45,7 +45,7 @@ pub const DEFAULT_CHECK_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 /// How long the device may stay silent (before its first byte, and between
 /// two bursts of output) when the platform names no quiet time.
-pub const DEFAULT_QUIET: Duration = Duration::from_secs(60);
+pub const DEFAULT_QUIET: Duration = Duration::from_secs(300);
 
 /// How much of a command's output is kept: a checksum is a line.
 const OUTPUT_LIMIT: usize = 256 * 1024;

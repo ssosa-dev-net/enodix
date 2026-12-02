@@ -270,7 +270,7 @@ The built-in platforms:
 | Arista EOS | `bash sha256sum {path}` | SHA-256 |
 | Cisco NX-OS | `show file {path} sha256sum` | SHA-256 |
 | Juniper Junos | `file checksum sha-256 {path}` | SHA-256 |
-| Nokia SR Linux | `file checksum sha256 {path}` | SHA-256 |
+| Nokia SR Linux | `bash sha256sum {path}` | SHA-256 |
 | FRR (a shell login) | `sha256sum {path}` | SHA-256 |
 
 Change them, or give your own platform one, in `_platforms.yaml`:
@@ -292,7 +292,7 @@ file named for its own hash is not mistaken for it.
   nothing but the upload is sent. Over SFTP such a path uploads fine; only
   its check is skipped.
 - A device that prints nothing for the platform's quiet time
-  (`quiet_timeout`, 60 seconds unless set) is Not verified, "the device did
+  (`quiet_timeout`, 5 minutes unless set, since some devices print nothing until the hash is done) is Not verified, "the device did
   not answer the check". An FRR login into `vtysh` answers `% Unknown
   command`, which is Not verified too.
 - A Files tab reads the setting when it opens: after changing

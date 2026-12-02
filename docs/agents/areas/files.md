@@ -206,7 +206,7 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   letters, digits and `/ . _ - : + @ ~ ,` (the device's CLI reads the line
   before any shell, so quoting is not trusted); any other path is
   `NotVerified("... cannot be trusted ...")` and nothing is sent. No
-  output for the platform's quiet time (`quiet_timeout`, 60 s unless set),
+  output for the platform's quiet time (`quiet_timeout`, 300 s unless set),
   before the first byte or between bursts, is `NotVerified("the device did
   not answer the check")`; a non-zero exit status is `NotVerified` before
   any comparison. The check of a Files tab is fixed when the tab opens
