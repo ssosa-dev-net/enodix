@@ -117,6 +117,10 @@ These keys can be written in a host file or in a `_folder.yaml`, and the nearest
 | `log_timestamps` | `true` or `false`: write the local time before each line of the session log | `false` |
 | `log_time_zone` | The zone of those times: `local` (as is), `offset` (local time with its offset from UTC, `+02:00`) or `utc` (`Z`). The start and end times of the log's header and footer always carry their zone | `local` |
 | `log_header` | `true` or `false`: start each session log with who, where and when, and end it with when and why (see Session logs in [Sessions](sessions.md)) | `true` |
+| `log_rotate_daily` | `true` or `false`: a session that runs past midnight (in the zone of `log_time_zone`) goes on in a new log file | `true` |
+| `log_max_size` | The size in MiB at which a log file is followed by a new one, never cut inside a line, 0 to 10240; 0 never starts one for its size | `100` |
+| `log_keep_days` | When a session log starts, files in the host's log folder last written more than this many days ago are deleted, but only files the log file name can have produced (text and raw logs), 0 to 36500; 0 keeps all | `0` |
+| `log_raw` | `true` or `false`: also write what the device sent, byte for byte, to a `.raw` file beside the text log | `false` |
 | `backup_on_login` | `true` or `false`: save the configuration to the config history when an SSH session connects | `false` |
 | `environment` | `production`, `staging` or `lab` | none |
 | `backup_keep_versions` | How many versions of the configuration the config history keeps, 0 to 100000; 0 keeps all | `0` |
@@ -184,7 +188,7 @@ Keys that enodix does not know are kept as they are when the app saves a host, s
 
 ## Folders and inheritance
 
-A folder can hold a `_folder.yaml` file. It can set a `description`, `tags`, and any of the connection settings above (`platform`, `protocol`, `port`, `credential_profile`, `jump_host`, `legacy_crypto`, `agent_forwarding`, `connect_timeout`, `keepalive`, `keepalive_max`, `anti_idle`, `anti_idle_send`, `logging`, `verify_uploads`, `auto_reconnect`, `log_timestamps`, `log_time_zone`, `log_header`, `backup_on_login`, `backup_keep_versions`, `backup_keep_days`, `environment`, `paste_line_delay`, `paste_wait_prompt`, `terminal_type`, `backspace`, `delete_key`, `encoding`, `serial`, `web_links` and `forwards`). Everything below the folder inherits them.
+A folder can hold a `_folder.yaml` file. It can set a `description`, `tags`, and any of the connection settings above (`platform`, `protocol`, `port`, `credential_profile`, `jump_host`, `legacy_crypto`, `agent_forwarding`, `connect_timeout`, `keepalive`, `keepalive_max`, `anti_idle`, `anti_idle_send`, `logging`, `verify_uploads`, `auto_reconnect`, `log_timestamps`, `log_time_zone`, `log_header`, `log_rotate_daily`, `log_max_size`, `log_keep_days`, `log_raw`, `backup_on_login`, `backup_keep_versions`, `backup_keep_days`, `environment`, `paste_line_delay`, `paste_wait_prompt`, `terminal_type`, `backspace`, `delete_key`, `encoding`, `serial`, `web_links` and `forwards`). Everything below the folder inherits them.
 
 ```yaml
 # Europe/_folder.yaml

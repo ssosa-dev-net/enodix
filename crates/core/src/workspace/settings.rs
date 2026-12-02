@@ -39,6 +39,10 @@ pub(super) const AUTO_RECONNECT: &str = "auto_reconnect";
 pub(super) const LOG_TIMESTAMPS: &str = "log_timestamps";
 pub(super) const LOG_TIME_ZONE: &str = "log_time_zone";
 pub(super) const LOG_HEADER: &str = "log_header";
+pub(super) const LOG_ROTATE_DAILY: &str = "log_rotate_daily";
+pub(super) const LOG_MAX_SIZE: &str = "log_max_size";
+pub(super) const LOG_KEEP_DAYS: &str = "log_keep_days";
+pub(super) const LOG_RAW: &str = "log_raw";
 pub(super) const BACKUP_ON_LOGIN: &str = "backup_on_login";
 pub(super) const BACKUP_KEEP_VERSIONS: &str = "backup_keep_versions";
 pub(super) const BACKUP_KEEP_DAYS: &str = "backup_keep_days";
@@ -139,6 +143,11 @@ impl<'de> Deserialize<'de> for Interval {
 pub const MAX_BACKUP_KEEP_VERSIONS: u32 = 100_000;
 pub const MAX_BACKUP_KEEP_DAYS: u32 = 36_500;
 
+/// The most days session logs can be kept, and the largest size, in MiB,
+/// a session log file can be given before a new one starts (#152).
+pub const MAX_LOG_KEEP_DAYS: u32 = 36_500;
+pub const MAX_LOG_MAX_SIZE_MIB: u32 = 10_240;
+
 /// The settings one host file or folder settings file sets itself. `None`
 /// (or an empty list) means it does not set it, so it inherits.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +196,18 @@ pub struct Settings {
     /// Whether a session log starts with who, where and when, and ends
     /// with when and why (#150); on unless set.
     pub log_header: Option<bool>,
+    /// Whether a session log starts a new file at midnight (#152); on
+    /// unless set.
+    pub log_rotate_daily: Option<bool>,
+    /// The size, in MiB, at which a session log starts a new file (#152);
+    /// 0 never does; 100 unless set.
+    pub log_max_size: Option<u32>,
+    /// How many days a session log's files are kept (#152); 0, or nothing,
+    /// keeps them all.
+    pub log_keep_days: Option<u32>,
+    /// Whether a session also writes what the device sent, byte for byte,
+    /// to a raw log beside the text log (#152); off unless set.
+    pub log_raw: Option<bool>,
     /// Whether every SSH session to the host saves its configuration in
     /// the config history once connected (see [`crate::job::LoginBackup`]).
     pub backup_on_login: Option<bool>,
@@ -548,6 +569,14 @@ pub struct EffectiveSettings {
     pub log_time_zone: Effective<LogTimeZone>,
     /// On by default.
     pub log_header: Effective<bool>,
+    /// On by default.
+    pub log_rotate_daily: Effective<bool>,
+    /// In MiB; 100 by default, 0 for no limit.
+    pub log_max_size: Effective<u32>,
+    /// 0 (keep every file) by default.
+    pub log_keep_days: Effective<u32>,
+    /// Off by default.
+    pub log_raw: Effective<bool>,
     /// Off by default.
     pub backup_on_login: Effective<bool>,
     /// 0 (keep every version) by default.
@@ -692,6 +721,13 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         log_timestamps: or_default(nearest(levels, |s| s.log_timestamps), false),
         log_time_zone: or_default(nearest(levels, |s| s.log_time_zone), LogTimeZone::default()),
         log_header: or_default(nearest(levels, |s| s.log_header), true),
+        log_rotate_daily: or_default(nearest(levels, |s| s.log_rotate_daily), true),
+        log_max_size: or_default(
+            nearest(levels, |s| s.log_max_size),
+            crate::logging::DEFAULT_LOG_MAX_SIZE_MIB,
+        ),
+        log_keep_days: or_default(nearest(levels, |s| s.log_keep_days), 0),
+        log_raw: or_default(nearest(levels, |s| s.log_raw), false),
         backup_on_login: or_default(nearest(levels, |s| s.backup_on_login), false),
         backup_keep_versions: or_default(nearest(levels, |s| s.backup_keep_versions), 0),
         backup_keep_days: or_default(nearest(levels, |s| s.backup_keep_days), 0),
@@ -756,6 +792,10 @@ pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, Str
             LogTimeZone::expected,
         )?,
         log_header: read_flag(document, LOG_HEADER)?,
+        log_rotate_daily: read_flag(document, LOG_ROTATE_DAILY)?,
+        log_max_size: read_log_max_size(document)?,
+        log_keep_days: read_keep(document, LOG_KEEP_DAYS, MAX_LOG_KEEP_DAYS, "days")?,
+        log_raw: read_flag(document, LOG_RAW)?,
         backup_on_login: read_flag(document, BACKUP_ON_LOGIN)?,
         backup_keep_versions: read_keep(
             document,
@@ -891,6 +931,23 @@ fn read_keep(document: &Mapping, key: &str, max: u32, unit: &str) -> Result<Opti
             .as_u64()
             .filter(|count| *count <= u64::from(max))
             .map(|count| Some(count as u32))
+            .ok_or_else(error),
+        Some(_) => Err(error()),
+    }
+}
+
+fn log_max_size_error(what: &str) -> String {
+    format!("{what} must be a number of MiB from 0 (no limit) to {MAX_LOG_MAX_SIZE_MIB}")
+}
+
+fn read_log_max_size(document: &Mapping) -> Result<Option<u32>, String> {
+    let error = || log_max_size_error(&format!("`{LOG_MAX_SIZE}`"));
+    match document.get(LOG_MAX_SIZE) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .filter(|mib| *mib <= u64::from(MAX_LOG_MAX_SIZE_MIB))
+            .map(|mib| Some(mib as u32))
             .ok_or_else(error),
         Some(_) => Err(error()),
     }
@@ -1154,10 +1211,24 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
             "days",
             "the number of days to keep backup versions",
         ),
+        (
+            edit.log_keep_days,
+            MAX_LOG_KEEP_DAYS,
+            "days",
+            "the number of days to keep session logs",
+        ),
     ] {
         if value.is_some_and(|count| count > max) {
             return Err(EditError::Invalid(keep_error(what, max, unit)));
         }
+    }
+    if edit
+        .log_max_size
+        .is_some_and(|mib| mib > MAX_LOG_MAX_SIZE_MIB)
+    {
+        return Err(EditError::Invalid(log_max_size_error(
+            "the size at which a session log starts a new file",
+        )));
     }
     let serial = &edit.serial;
     if serial.baud_rate == Some(0) {
@@ -1331,6 +1402,12 @@ pub(super) fn apply_settings(
         (LOG_TIMESTAMPS, current.log_timestamps, edit.log_timestamps),
         (LOG_HEADER, current.log_header, edit.log_header),
         (
+            LOG_ROTATE_DAILY,
+            current.log_rotate_daily,
+            edit.log_rotate_daily,
+        ),
+        (LOG_RAW, current.log_raw, edit.log_raw),
+        (
             BACKUP_ON_LOGIN,
             current.backup_on_login,
             edit.backup_on_login,
@@ -1347,6 +1424,16 @@ pub(super) fn apply_settings(
         BACKUP_KEEP_DAYS,
         current.backup_keep_days.map(Value::from),
         edit.backup_keep_days.map(Value::from),
+    );
+    update(
+        LOG_MAX_SIZE,
+        current.log_max_size.map(Value::from),
+        edit.log_max_size.map(Value::from),
+    );
+    update(
+        LOG_KEEP_DAYS,
+        current.log_keep_days.map(Value::from),
+        edit.log_keep_days.map(Value::from),
     );
     update(
         ENVIRONMENT,

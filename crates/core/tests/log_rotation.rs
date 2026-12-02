@@ -1,0 +1,698 @@
+//! Session logs that rotate, are cleaned up and can be raw (#152): a new file
+//! at midnight and at a size, "keep logs for N days", and the bytes as
+//! received beside the text. Nothing waits for midnight: the log's clock is
+//! moved by the test.
+
+mod support;
+
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use chrono::{DateTime, Local, TimeZone};
+use enodix_core::logging::{LogFolder, LogNameTemplate, SessionLog};
+use enodix_core::session::{
+    CloseReason, SessionEvent, SessionEvents, SessionId, SessionManager, SessionState,
+    SessionTarget, TerminalSize,
+};
+use enodix_core::workspace::{Effective, HostId, Origin, Workspace};
+use support::{next_state, output_ending_with, TestSshServer, COLOR_OUTPUT, PROMPT};
+use tempfile::TempDir;
+
+const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
+
+fn at(day: u32, hour: u32, minute: u32) -> DateTime<Local> {
+    Local
+        .with_ymd_and_hms(2026, 12, day, hour, minute, 0)
+        .unwrap()
+}
+
+/// A clock a test moves.
+#[derive(Clone)]
+struct Clock {
+    base: DateTime<Local>,
+    seconds: Arc<AtomicI64>,
+}
+
+impl Clock {
+    fn new(base: DateTime<Local>) -> Self {
+        Self {
+            base,
+            seconds: Arc::new(AtomicI64::new(0)),
+        }
+    }
+
+    fn advance(&self, by: chrono::Duration) {
+        self.seconds.fetch_add(by.num_seconds(), Ordering::SeqCst);
+    }
+
+    fn now(&self) -> DateTime<Local> {
+        self.base + chrono::Duration::seconds(self.seconds.load(Ordering::SeqCst))
+    }
+
+    fn tell(&self, log: SessionLog) -> SessionLog {
+        let clock = self.clone();
+        log.with_clock(move || clock.now())
+    }
+}
+
+/// The file names in `folder`, in the order a file manager sorts them.
+fn names(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn read(folder: &Path, name: &str) -> String {
+    fs::read_to_string(folder.join(name)).unwrap()
+}
+
+struct Open {
+    manager: SessionManager,
+    id: SessionId,
+    events: SessionEvents,
+}
+
+async fn open(server: &TestSshServer, log: SessionLog) -> Open {
+    let manager = support::manager();
+    let (id, mut events) =
+        manager.open_logged(SessionTarget::Ssh(server.target()), SIZE, Some(log));
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    Open {
+        manager,
+        id,
+        events,
+    }
+}
+
+impl Open {
+    /// Types `command` and waits for the prompt; what came back.
+    async fn run(&mut self, command: &str) -> Vec<u8> {
+        self.manager
+            .write(self.id, format!("{command}\r").into_bytes())
+            .unwrap();
+        output_ending_with(&mut self.events, PROMPT).await
+    }
+
+    async fn close(mut self) {
+        self.manager.close(self.id).unwrap();
+        match next_state(&mut self.events).await {
+            SessionState::Closed(reason) => assert_eq!(reason, CloseReason::ClosedLocally),
+            other => panic!("expected the session to close, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_new_file_starts_when_the_day_changes() {
+    let server = TestSshServer::start().await;
+    let logs = TempDir::new().unwrap();
+    let clock = Clock::new(at(1, 23, 59));
+    let log = clock.tell(
+        LogFolder::new(logs.path())
+            .quick_log("r1")
+            .with_machine("tester", "lab-pc"),
+    );
+    let folder = log.folder();
+    let mut session = open(&server, log).await;
+    output_ending_with(&mut session.events, PROMPT).await;
+    session.run("lines 2").await;
+
+    clock.advance(chrono::Duration::minutes(2));
+    session.run("lines 1").await;
+    session.close().await;
+
+    assert_eq!(
+        names(&folder),
+        ["2026-12-01_23-59-00.log", "2026-12-02_00-01-00_part002.log"]
+    );
+    let first = read(&folder, "2026-12-01_23-59-00.log");
+    let second = read(&folder, "2026-12-02_00-01-00_part002.log");
+    // The first file ends with why, and where the log goes on.
+    assert!(first.contains("line 2\n"), "{first}");
+    assert!(!first.contains("line 1\ntest-ssh$ lines 1"), "{first}");
+    assert!(
+        first.ends_with(
+            "# Reason: a new day began; the log goes on in 2026-12-02_00-01-00_part002.log\n"
+        ),
+        "{first}"
+    );
+    assert!(second.starts_with("# Session log\n# Part: 2 (continues 2026-12-01_23-59-00.log)\n"));
+    assert!(
+        second.contains("# Started: 2026-12-02 00:01:00"),
+        "{second}"
+    );
+    // Every line is in exactly one file, in order.
+    let text = format!(
+        "{}{}",
+        support::log_body(&first.replace("# Part", "#")),
+        support::log_body(&second)
+    );
+    assert!(text.contains("test-ssh$ lines 1\nline 1\n"), "{text}");
+}
+
+#[tokio::test]
+async fn the_day_may_be_left_alone() {
+    let server = TestSshServer::start().await;
+    let logs = TempDir::new().unwrap();
+    let clock = Clock::new(at(1, 23, 59));
+    let log = clock.tell(
+        LogFolder::new(logs.path())
+            .quick_log("r1")
+            .with_daily_rotation(false),
+    );
+    let folder = log.folder();
+    let mut session = open(&server, log).await;
+    session.run("lines 1").await;
+    clock.advance(chrono::Duration::days(3));
+    session.run("lines 1").await;
+    session.close().await;
+
+    assert_eq!(names(&folder), ["2026-12-01_23-59-00.log"]);
+}
+
+#[tokio::test]
+async fn a_file_that_reaches_its_size_is_followed_by_one_that_sorts_after_it() {
+    let server = TestSshServer::start().await;
+    let logs = TempDir::new().unwrap();
+    let clock = Clock::new(at(1, 10, 0));
+    let log = clock.tell(LogFolder::new(logs.path()).quick_log("r1"));
+    let folder = log.folder();
+    let log = log
+        .with_header(false)
+        .with_daily_rotation(false)
+        .with_max_size(Some(100));
+    let mut session = open(&server, log).await;
+    const ROUNDS: usize = 12;
+    for _ in 0..ROUNDS {
+        session.run("lines 3").await;
+        clock.advance(chrono::Duration::seconds(1));
+    }
+    session.close().await;
+
+    let names = names(&folder);
+    assert!(names.len() >= 3, "{names:?}");
+    assert_eq!(names[0], "2026-12-01_10-00-00.log");
+    assert!(
+        names[1].ends_with("_part002.log") && names[2].ends_with("_part003.log"),
+        "{names:?}"
+    );
+    // No line was cut, and nothing is missing or repeated.
+    let all: String = names.iter().map(|name| read(&folder, name)).collect();
+    let mut expected = String::new();
+    for _ in 0..ROUNDS {
+        expected.push_str("test-ssh$ lines 3\nline 1\nline 2\nline 3\n");
+    }
+    expected.push_str("test-ssh$\n");
+    assert_eq!(all, expected);
+    // Each file but the last has what the size asks for, and not much more.
+    for name in &names[..names.len() - 1] {
+        let size = fs::metadata(folder.join(name)).unwrap().len();
+        assert!((100..100 + 80).contains(&size), "{name} is {size} bytes");
+    }
+}
+
+#[tokio::test]
+async fn parts_past_the_ninth_still_sort_in_order() {
+    let server = TestSshServer::start().await;
+    let logs = TempDir::new().unwrap();
+    let clock = Clock::new(at(1, 10, 0));
+    let log = clock
+        .tell(LogFolder::new(logs.path()).quick_log("r1"))
+        .with_header(false)
+        .with_daily_rotation(false)
+        .with_max_size(Some(1));
+    let folder = log.folder();
+    let mut session = open(&server, log).await;
+    for n in 1..=12 {
+        session.run(&format!("lines {n}")).await;
+    }
+    session.close().await;
+
+    let names = names(&folder);
+    assert!(names.len() >= 11, "{names:?}");
+    assert!(names[10].ends_with("_part011.log"), "{names:?}");
+    // Read in name order, the text is as the session showed it.
+    let all: String = names.iter().map(|name| read(&folder, name)).collect();
+    assert!(all.starts_with("test-ssh$ lines 1\nline 1\ntest-ssh$ lines 2\n"));
+    assert!(all.contains("test-ssh$ lines 12\nline 1\n"));
+}
+
+#[tokio::test]
+async fn parts_are_named_by_the_template() {
+    let server = TestSshServer::start().await;
+    let logs = TempDir::new().unwrap();
+    let clock = Clock::new(at(1, 23, 59));
+    let template = LogNameTemplate::parse("{host}_{date}").unwrap();
+    let log = clock.tell(
+        LogFolder::new(logs.path())
+            .with_name_template(template)
+            .quick_log("r1"),
+    );
+    let folder = log.folder();
+    let mut session = open(&server, log).await;
+    session.run("lines 1").await;
+    clock.advance(chrono::Duration::minutes(5));
+    session.run("lines 1").await;
+    session.close().await;
+
+    assert_eq!(
+        names(&folder),
+        ["r1_2026-12-01.log", "r1_2026-12-02_part002.log"]
+    );
+}
+
+#[tokio::test]
+async fn the_raw_log_is_what_the_device_sent_beside_the_text() {
+    let server = TestSshServer::start().await;
+    let logs = TempDir::new().unwrap();
+    let clock = Clock::new(at(1, 10, 0));
+    let log = clock
+        .tell(LogFolder::new(logs.path()).quick_log("r1"))
+        .with_header(false)
+        .with_raw(true);
+    let folder = log.folder();
+    let mut session = open(&server, log).await;
+    let mut received = output_ending_with(&mut session.events, PROMPT).await;
+    received.extend(session.run("colors").await);
+    session.close().await;
+
+    assert_eq!(
+        names(&folder),
+        ["2026-12-01_10-00-00.log", "2026-12-01_10-00-00.raw"]
+    );
+    let raw = fs::read(folder.join("2026-12-01_10-00-00.raw")).unwrap();
+    assert_eq!(raw, received);
+    assert!(raw
+        .windows(COLOR_OUTPUT.len() - 2)
+        .any(|w| w == &COLOR_OUTPUT[..COLOR_OUTPUT.len() - 2]));
+    let text = read(&folder, "2026-12-01_10-00-00.log");
+    assert!(text.contains("down up\n"), "{text}");
+    assert!(!text.contains('\u{1b}'));
+}
+
+#[tokio::test]
+async fn there_is_no_raw_log_unless_asked_for() {
+    let server = TestSshServer::start().await;
+    let logs = TempDir::new().unwrap();
+    let clock = Clock::new(at(1, 10, 0));
+    let log = clock.tell(LogFolder::new(logs.path()).quick_log("r1"));
+    let folder = log.folder();
+    let mut session = open(&server, log).await;
+    session.run("lines 1").await;
+    session.close().await;
+
+    assert_eq!(names(&folder), ["2026-12-01_10-00-00.log"]);
+}
+
+#[tokio::test]
+async fn the_raw_log_rotates_with_the_text_log() {
+    let server = TestSshServer::start().await;
+    let logs = TempDir::new().unwrap();
+    let clock = Clock::new(at(1, 23, 59));
+    let log = clock.tell(LogFolder::new(logs.path()).quick_log("r1").with_raw(true));
+    let folder = log.folder();
+    let mut session = open(&server, log).await;
+    output_ending_with(&mut session.events, PROMPT).await;
+    session.run("lines 1").await;
+    clock.advance(chrono::Duration::minutes(2));
+    session.run("lines 1").await;
+    session.close().await;
+
+    assert_eq!(
+        names(&folder),
+        [
+            "2026-12-01_23-59-00.log",
+            "2026-12-01_23-59-00.raw",
+            "2026-12-02_00-01-00_part002.log",
+            "2026-12-02_00-01-00_part002.raw",
+        ]
+    );
+    let first = fs::read(folder.join("2026-12-01_23-59-00.raw")).unwrap();
+    let second = fs::read(folder.join("2026-12-02_00-01-00_part002.raw")).unwrap();
+    assert!(String::from_utf8_lossy(&first).contains("lines 1"));
+    assert!(String::from_utf8_lossy(&second).contains("test-ssh$"));
+    assert!(!String::from_utf8_lossy(&second).contains("# Session log"));
+}
+
+#[tokio::test]
+async fn a_raw_log_that_cannot_be_written_stops_the_logging_and_not_the_session() {
+    let server = TestSshServer::start().await;
+    let logs = TempDir::new().unwrap();
+    let files = Arc::new(AtomicUsize::new(0));
+    let log = LogFolder::new(logs.path())
+        .quick_log("r1")
+        .with_raw(true)
+        .with_sink({
+            let files = files.clone();
+            move |file| -> Box<dyn Write + Send> {
+                // The text file first, then the raw one.
+                if files.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Box::new(file)
+                } else {
+                    Box::new(Broken)
+                }
+            }
+        });
+    let mut session = open(&server, log).await;
+    let failure = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match session.events.next().await {
+                Some(SessionEvent::LogFailed(failure)) => return failure,
+                Some(SessionEvent::Output(bytes)) => session.events.acknowledge(bytes.len()),
+                other => panic!("expected the log failure, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for the log failure");
+    assert!(
+        failure.path.to_string_lossy().ends_with(".raw"),
+        "{failure:?}"
+    );
+    // The session goes on.
+    let echoed = session.run("lines 1").await;
+    assert!(String::from_utf8_lossy(&echoed).contains("line 1"));
+    session.close().await;
+}
+
+struct Broken;
+
+impl Write for Broken {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::Error::other("the disk is full"))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+// Retention.
+
+/// A file in `folder` last written `days` days before `now`.
+fn file_from(folder: &Path, name: &str, now: DateTime<Local>, days: i64) -> PathBuf {
+    fs::create_dir_all(folder).unwrap();
+    let path = folder.join(name);
+    fs::write(&path, "old\n").unwrap();
+    set_age(&path, now, days);
+    path
+}
+
+fn set_age(path: &Path, now: DateTime<Local>, days: i64) {
+    let written = SystemTime::from(now - chrono::Duration::days(days));
+    File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(written)
+        .unwrap();
+}
+
+async fn start_and_close(server: &TestSshServer, log: SessionLog) {
+    let session = open(server, log).await;
+    session.close().await;
+}
+
+#[tokio::test]
+async fn logs_are_kept_for_ever_unless_a_number_of_days_is_set() {
+    let server = TestSshServer::start().await;
+    let logs = TempDir::new().unwrap();
+    let clock = Clock::new(at(1, 12, 0));
+    let log = clock.tell(LogFolder::new(logs.path()).quick_log("r1"));
+    assert_eq!(log.keep_days(), None);
+    let old = file_from(&log.folder(), "2020-01-01_10-00-00.log", clock.now(), 2000);
+    start_and_close(&server, log).await;
+
+    assert!(old.exists());
+}
+
+#[tokio::test]
+async fn old_logs_are_deleted_when_a_log_starts_and_recent_ones_stay() {
+    let server = TestSshServer::start().await;
+    let logs = TempDir::new().unwrap();
+    let clock = Clock::new(at(1, 12, 0));
+    let log = clock
+        .tell(LogFolder::new(logs.path()).quick_log("r1"))
+        .with_keep_days(Some(7));
+    let folder = log.folder();
+    let now = clock.now();
+    let gone = [
+        file_from(&folder, "2026-10-01_10-00-00.log", now, 40),
+        // Its raw log, and later parts, go with it; also with a number.
+        file_from(&folder, "2026-10-01_10-00-00.raw", now, 40),
+        file_from(&folder, "2026-10-01_10-00-00_part002.log", now, 40),
+        file_from(&folder, "2026-10-01_10-00-00_part002.raw", now, 40),
+        file_from(&folder, "2026-10-01_10-00-00_2.log", now, 40),
+        file_from(&folder, "2026-10-01_10-00-00_part010_3.raw", now, 40),
+    ];
+    let stay = [
+        file_from(&folder, "2026-11-28_10-00-00.log", now, 3),
+        file_from(&folder, "2026-11-30_10-00-00.raw", now, 1),
+    ];
+    start_and_close(&server, log).await;
+
+    for path in &gone {
+        assert!(!path.exists(), "{} should be deleted", path.display());
+    }
+    for path in &stay {
+        assert!(path.exists(), "{} should stay", path.display());
+    }
+    // The log of this session is there.
+    assert!(folder.join("2026-12-01_12-00-00.log").exists());
+}
+
+#[tokio::test]
+async fn retention_never_deletes_a_file_the_log_naming_did_not_make() {
+    let server = TestSshServer::start().await;
+    let logs = TempDir::new().unwrap();
+    let clock = Clock::new(at(1, 12, 0));
+    let log = clock
+        .tell(LogFolder::new(logs.path()).quick_log("r1"))
+        .with_keep_days(Some(1));
+    let folder = log.folder();
+    let now = clock.now();
+    let strangers = [
+        "notes.txt",
+        "README.md",
+        "important.log",
+        "router-config.cfg",
+        "2026-10-01_10-00-00.log.bak",
+        "2026-10-01_10-00-00.txt",
+        "2026-10-01.log",
+        "x2026-10-01_10-00-00.log",
+        "2026-10-01_10-00-00_part2.log",
+        "2026-10-01_10-00-00.rawx",
+        ".2026-10-01_10-00-00.log",
+        "2026-10-01_10-00-00",
+    ];
+    for name in strangers {
+        file_from(&folder, name, now, 400);
+    }
+    // A folder with a log's name, and what is in it, stays.
+    let directory = folder.join("2026-09-01_10-00-00.log");
+    fs::create_dir_all(&directory).unwrap();
+    let inside = file_from(&directory, "2026-09-01_10-00-00.log", now, 400);
+    // A file outside the log folder stays, even named like a log.
+    let outside = file_from(logs.path(), "2026-10-01_10-00-00.log", now, 400);
+    let sibling = file_from(
+        &folder.parent().unwrap().join("other"),
+        "2026-10-01_10-00-00.log",
+        now,
+        400,
+    );
+    start_and_close(&server, log).await;
+
+    for name in strangers {
+        assert!(folder.join(name).exists(), "{name} was deleted");
+    }
+    assert!(directory.is_dir());
+    assert!(inside.exists());
+    assert!(outside.exists());
+    assert!(sibling.exists());
+}
+
+#[tokio::test]
+async fn retention_follows_the_name_template() {
+    let server = TestSshServer::start().await;
+    let logs = TempDir::new().unwrap();
+    let clock = Clock::new(at(1, 12, 0));
+    let template = LogNameTemplate::parse("{ticket}_{host}_{date}").unwrap();
+    let log = clock
+        .tell(
+            LogFolder::new(logs.path())
+                .with_name_template(template)
+                .quick_log("r1"),
+        )
+        .with_ticket(Some("CHG1"))
+        .with_keep_days(Some(7));
+    let folder = log.folder();
+    let now = clock.now();
+    let made = file_from(&folder, "CHG0_r1_2026-10-01.log", now, 40);
+    let made_without_ticket = file_from(&folder, "r1_2026-10-01.log", now, 40);
+    // What the default naming made before the template was changed.
+    let made_before = file_from(&folder, "2026-10-01_10-00-00.log", now, 40);
+    let other = file_from(&folder, "notes_2026-10-01.txt", now, 40);
+    let unlike = file_from(&folder, "CHG0_r1_.log", now, 40);
+    start_and_close(&server, log).await;
+
+    assert!(!made.exists());
+    assert!(!made_without_ticket.exists());
+    assert!(!made_before.exists());
+    assert!(other.exists());
+    assert!(unlike.exists());
+}
+
+#[tokio::test]
+async fn retention_runs_again_when_a_new_file_starts() {
+    let server = TestSshServer::start().await;
+    let logs = TempDir::new().unwrap();
+    let clock = Clock::new(at(1, 23, 59));
+    let log = clock
+        .tell(LogFolder::new(logs.path()).quick_log("r1"))
+        .with_keep_days(Some(3));
+    let folder = log.folder();
+    // Recent now, past three days a few days into the session.
+    let aging = file_from(&folder, "2026-11-29_10-00-00.log", clock.now(), 2);
+    let mut session = open(&server, log).await;
+    output_ending_with(&mut session.events, PROMPT).await;
+    session.run("lines 1").await;
+    assert!(aging.exists());
+    clock.advance(chrono::Duration::days(5));
+    session.run("lines 1").await;
+    session.close().await;
+
+    assert!(!aging.exists());
+    assert!(folder.join("2026-12-06_23-59-00_part002.log").exists());
+}
+
+#[tokio::test]
+async fn the_file_being_written_is_never_deleted() {
+    let server = TestSshServer::start().await;
+    let logs = TempDir::new().unwrap();
+    // A clock far ahead of the files' dates, and a keep of one day: a file
+    // this session starts is written now, but the clock says otherwise
+    // when it is looked at.
+    let clock = Clock::new(at(1, 12, 0));
+    let log = clock
+        .tell(LogFolder::new(logs.path()).quick_log("r1"))
+        .with_keep_days(Some(1))
+        .with_daily_rotation(false)
+        .with_raw(true);
+    let folder = log.folder();
+    let mut session = open(&server, log).await;
+    clock.advance(chrono::Duration::days(30));
+    session.run("lines 1").await;
+    session.close().await;
+
+    let names = names(&folder);
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(names.iter().any(|name| name == "2026-12-01_12-00-00.log"));
+    assert!(names.iter().any(|name| name == "2026-12-01_12-00-00.raw"));
+}
+
+// The settings.
+
+fn workspace(files: &[(&str, String)]) -> (TempDir, Workspace) {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("lab");
+    fs::create_dir_all(&root).unwrap();
+    for (path, text) in files {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+    let workspace = Workspace::open(&root).unwrap();
+    assert!(
+        workspace.problems().is_empty(),
+        "{:?}",
+        workspace.problems()
+    );
+    (temp, workspace)
+}
+
+#[test]
+fn the_defaults_start_a_new_file_at_midnight_and_at_100_mib_and_keep_everything() {
+    let (_temp, workspace) = workspace(&[("r1.yaml", "address: 10.0.0.1\n".into())]);
+    let logs = LogFolder::new("unused");
+    let log = logs.host_log(&workspace, &HostId::new("r1.yaml")).unwrap();
+
+    assert!(log.rotates_daily());
+    assert_eq!(log.max_size(), Some(100 << 20));
+    assert_eq!(log.keep_days(), None);
+    assert!(!log.writes_raw());
+}
+
+#[test]
+fn the_log_settings_are_inherited_like_the_other_log_settings() {
+    let (_temp, workspace) = workspace(&[
+        (
+            "Audit/_folder.yaml",
+            "log_rotate_daily: false\nlog_max_size: 5\nlog_keep_days: 30\nlog_raw: true\n".into(),
+        ),
+        ("Audit/a.yaml", "address: 10.0.0.1\n".into()),
+        (
+            "Audit/b.yaml",
+            "address: 10.0.0.2\nlog_max_size: 0\nlog_keep_days: 0\nlog_raw: false\nlog_rotate_daily: true\n"
+                .into(),
+        ),
+    ]);
+    let logs = LogFolder::new("unused");
+    let a = logs
+        .host_log(&workspace, &HostId::new("Audit/a.yaml"))
+        .unwrap();
+    let b = logs
+        .host_log(&workspace, &HostId::new("Audit/b.yaml"))
+        .unwrap();
+
+    assert!(!a.rotates_daily());
+    assert_eq!(a.max_size(), Some(5 << 20));
+    assert_eq!(a.keep_days(), Some(30));
+    assert!(a.writes_raw());
+    assert!(b.rotates_daily());
+    assert_eq!(b.max_size(), None);
+    assert_eq!(b.keep_days(), None);
+    assert!(!b.writes_raw());
+
+    let settings = workspace
+        .resolve_host(&HostId::new("Audit/a.yaml"))
+        .unwrap()
+        .settings;
+    assert_eq!(
+        settings.log_keep_days,
+        Effective {
+            value: 30,
+            origin: Origin::Folder {
+                path: "Audit".into()
+            }
+        }
+    );
+}
+
+#[test]
+fn a_size_or_a_number_of_days_out_of_range_is_a_problem() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("lab");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("a.yaml"), "address: 10.0.0.1\nlog_max_size: -1\n").unwrap();
+    fs::write(
+        root.join("b.yaml"),
+        "address: 10.0.0.2\nlog_keep_days: 99999\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("c.yaml"),
+        "address: 10.0.0.3\nlog_raw: yes please\n",
+    )
+    .unwrap();
+    let workspace = Workspace::open(&root).unwrap();
+
+    assert_eq!(workspace.problems().len(), 3, "{:?}", workspace.problems());
+}

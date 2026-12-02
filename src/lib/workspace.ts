@@ -50,6 +50,11 @@ export interface PasteSafety {
 export const MAX_BACKUP_KEEP_VERSIONS = 100_000;
 export const MAX_BACKUP_KEEP_DAYS = 36_500;
 
+/** The core's limits on the session log's retention (days) and the size
+ * (MiB) at which it starts a new file (#152). */
+export const MAX_LOG_KEEP_DAYS = 36_500;
+export const MAX_LOG_MAX_SIZE_MIB = 10_240;
+
 /** The core's limits on `keepalive` and `anti_idle` (seconds), on
  * `keepalive_max`, and on the anti-idle string (bytes). */
 export const MAX_INTERVAL_SECONDS = 86_400;
@@ -116,6 +121,14 @@ export interface Settings {
   log_time_zone: LogTimeZone | null;
   /** Whether a session log starts with who, where and when and ends with when and why. */
   log_header: boolean | null;
+  /** Whether a session log starts a new file at midnight; on when null. */
+  log_rotate_daily: boolean | null;
+  /** MiB at which a session log starts a new file (0: never; null: 100). */
+  log_max_size: number | null;
+  /** Days session logs are kept (0 or null: all). */
+  log_keep_days: number | null;
+  /** Whether the bytes as received are also logged, to a raw file. */
+  log_raw: boolean | null;
   /** Whether SSH sessions save the configuration once connected. */
   backup_on_login: boolean | null;
   /** Versions the config history keeps (0 or null: all). */
@@ -190,6 +203,14 @@ export interface EffectiveSettings {
   log_time_zone: Effective<LogTimeZone>;
   /** On by default. */
   log_header: Effective<boolean>;
+  /** On by default. */
+  log_rotate_daily: Effective<boolean>;
+  /** In MiB; 100 by default, 0 for no limit. */
+  log_max_size: Effective<number>;
+  /** 0 (keep all) by default. */
+  log_keep_days: Effective<number>;
+  /** Off by default. */
+  log_raw: Effective<boolean>;
   /** Off by default. */
   backup_on_login: Effective<boolean>;
   /** 0 (keep all) by default. */

@@ -10157,6 +10157,11 @@ async function jobs({
     // The config history's retention (#163): rows in the same panel.
     await editHostField(evaluate, "[name=setting-backup_keep_versions]", "5");
     await editHostField(evaluate, "[name=setting-backup_keep_days]", "30");
+    // The session log's rotation, retention and raw log (#152).
+    await editHostField(evaluate, "[name=setting-log_rotate_daily]", "off");
+    await editHostField(evaluate, "[name=setting-log_max_size]", "5");
+    await editHostField(evaluate, "[name=setting-log_keep_days]", "14");
+    await editHostField(evaluate, "[name=setting-log_raw]", "on");
     await saveHostEdits(evaluate);
     await until("backup on login set on the host", () =>
       readFileSync(backupHostFile, "utf8").includes("backup_on_login: true"),
@@ -10171,6 +10176,19 @@ async function jobs({
       }
       step(
         "the host editor sets how many versions and days the config history keeps",
+      );
+      for (const line of [
+        "log_rotate_daily: false",
+        "log_max_size: 5",
+        "log_keep_days: 14",
+        "log_raw: true",
+      ]) {
+        if (!written.includes(line)) {
+          fail(`the log settings were not written (${line}): ${json(written)}`);
+        }
+      }
+      step(
+        "the host editor sets the session log's rotation at midnight and at a size, how many days it is kept and the raw log",
       );
     }
     if (

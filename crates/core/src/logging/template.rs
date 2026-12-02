@@ -226,6 +226,72 @@ impl LogNameTemplate {
         format!("{stem}.log")
     }
 
+    /// Whether `name` is a file name this template (or the default one,
+    /// which logs were always named by) can have given a log or its raw
+    /// log (#152): the template's text and fields in their places, a
+    /// number or `_part002` after them, then `.log` or `.raw`. Used to
+    /// delete old logs, so when in doubt the answer is no.
+    pub fn can_have_produced(&self, name: &str) -> bool {
+        let Some(stem) = name
+            .strip_suffix(".log")
+            .or_else(|| name.strip_suffix(".raw"))
+        else {
+            return false;
+        };
+        let without_number = strip_number(stem, '_');
+        let candidates = [
+            stem,
+            without_number,
+            strip_number(without_number, 'p'),
+            strip_part(stem),
+            strip_part(without_number),
+        ];
+        [self, &Self::default()].iter().any(|template| {
+            let tokens = template.tokens();
+            candidates
+                .iter()
+                .any(|candidate| matches_tokens(&tokens, candidate))
+        })
+    }
+
+    /// The pieces of a name the template can make, to compare names with.
+    fn tokens(&self) -> Vec<Token> {
+        let digits = |count| Token::Digits(count);
+        let dash = || Token::Literal("-".into());
+        let mut tokens = Vec::new();
+        for piece in &self.pieces {
+            match piece {
+                Piece::Text(text) => tokens.push(Token::Literal(text.clone())),
+                Piece::Field(field) => match field {
+                    Field::Host
+                    | Field::Address
+                    | Field::Protocol
+                    | Field::User
+                    | Field::Ticket => {
+                        if tokens.last() != Some(&Token::Any) {
+                            tokens.push(Token::Any);
+                        }
+                    }
+                    Field::Date => tokens.extend([digits(4), dash(), digits(2), dash(), digits(2)]),
+                    Field::Time => tokens.extend([digits(2), dash(), digits(2), dash(), digits(2)]),
+                    Field::Year => tokens.push(digits(4)),
+                    Field::Month | Field::Day | Field::Hour | Field::Minute | Field::Second => {
+                        tokens.push(digits(2))
+                    }
+                },
+            }
+        }
+        // The name was trimmed at both ends (see `finish`).
+        if let Some(Token::Literal(text)) = tokens.first_mut() {
+            *text = text.trim_start_matches(SEPARATORS).to_owned();
+        }
+        if let Some(Token::Literal(text)) = tokens.last_mut() {
+            *text = text.trim_end_matches(SEPARATORS).to_owned();
+        }
+        tokens.retain(|token| !matches!(token, Token::Literal(text) if text.is_empty()));
+        tokens
+    }
+
     fn stem(&self, values: &NameValues<'_>) -> String {
         let started = values.started;
         let mut stem = String::new();
@@ -329,5 +395,72 @@ pub(crate) fn numbered(name: &str, attempt: u32) -> String {
             let stem = name.strip_suffix(".log").unwrap_or(name);
             format!("{stem}_{n}.log")
         }
+    }
+}
+
+/// What `finish` trims from the ends of a name, and so what a name can do
+/// without when a field is empty.
+const SEPARATORS: [char; 4] = ['.', ' ', '_', '-'];
+
+/// One piece of what a template can make.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Token {
+    Literal(String),
+    /// This many digits.
+    Digits(usize),
+    /// Anything: a host's name, an address, a ticket.
+    Any,
+}
+
+/// `stem` without a trailing `_` (or `p`, the `_part` before) and its
+/// digits, if it has them.
+fn strip_number(stem: &str, mark: char) -> &str {
+    let digits = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+    if digits.len() == stem.len() {
+        return stem;
+    }
+    match mark {
+        '_' => digits.strip_suffix('_').unwrap_or(stem),
+        // `_part` and at least three digits, as `part_name` writes them.
+        _ if stem.len() - digits.len() < 3 => stem,
+        _ => digits.strip_suffix("_part").unwrap_or(stem),
+    }
+}
+
+/// `stem` without a `_part` and its digits at the end, if it has them.
+fn strip_part(stem: &str) -> &str {
+    strip_number(stem, 'p')
+}
+
+/// Whether `name` is made of `tokens`. A literal of only separators may be
+/// missing (a name loses them when a field next to it is empty). Gives up,
+/// saying no, on a pattern that takes too many tries.
+fn matches_tokens(tokens: &[Token], name: &str) -> bool {
+    let mut budget = 50_000_u32;
+    matches_from(tokens, name, &mut budget)
+}
+
+fn matches_from(tokens: &[Token], name: &str, budget: &mut u32) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    let Some((token, rest)) = tokens.split_first() else {
+        return name.is_empty();
+    };
+    match token {
+        Token::Literal(text) => {
+            let optional = text.chars().all(|c| SEPARATORS.contains(&c));
+            name.strip_prefix(text.as_str())
+                .is_some_and(|after| matches_from(rest, after, budget))
+                || (optional && matches_from(rest, name, budget))
+        }
+        Token::Digits(count) => {
+            let digits = name.bytes().take_while(u8::is_ascii_digit).count();
+            digits >= *count && matches_from(rest, &name[*count..], budget)
+        }
+        Token::Any => (0..=name.len())
+            .filter(|at| name.is_char_boundary(*at))
+            .any(|at| matches_from(rest, &name[at..], budget)),
     }
 }

@@ -18,6 +18,8 @@
   import { serialPorts, type SerialPortInfo } from "./session";
   import {
     MAX_BACKUP_KEEP_DAYS,
+    MAX_LOG_KEEP_DAYS,
+    MAX_LOG_MAX_SIZE_MIB,
     MAX_ANTI_IDLE_SEND_BYTES,
     MAX_BACKUP_KEEP_VERSIONS,
     MAX_INTERVAL_SECONDS,
@@ -443,6 +445,55 @@
         "device user, your operating system user and computer, the app version and " +
         "the start time, and ends it with the end time and why the session ended. " +
         "Never a password or key. Has no effect while logging is off.",
+    },
+    {
+      key: "log_rotate_daily",
+      label: "Log: new file at midnight",
+      input: { kind: "choice", options: ON_OFF },
+      own: (s) => flag(s.log_rotate_daily),
+      set: (s, v) => ({ ...s, log_rotate_daily: toFlag(v) }),
+      effective: (e) => e.log_rotate_daily,
+      note:
+        "A session that runs past midnight goes on in a new log file, named by the " +
+        "log file name template with _part002 after it (on by default). The day is " +
+        "the one of the Log time zone. Has no effect while logging is off.",
+    },
+    {
+      key: "log_max_size",
+      label: "Log: new file at size (MiB)",
+      input: { kind: "number", min: 0, max: MAX_LOG_MAX_SIZE_MIB },
+      own: (s) => s.log_max_size?.toString() ?? "",
+      set: (s, v) => ({ ...s, log_max_size: toNumber(v) }),
+      effective: (e) => e.log_max_size,
+      note:
+        "A log file that reaches this size goes on in a new one, never cut inside a " +
+        "line. 100 unless set; 0 never starts one for its size.",
+    },
+    {
+      key: "log_keep_days",
+      label: "Keep logs (days)",
+      input: { kind: "number", min: 0, max: MAX_LOG_KEEP_DAYS },
+      own: (s) => s.log_keep_days?.toString() ?? "",
+      set: (s, v) => ({ ...s, log_keep_days: toNumber(v) }),
+      effective: (e) => e.log_keep_days,
+      note:
+        "When a session log starts, files in the host's log folder last written " +
+        "longer ago than this are deleted, but only files the log file name " +
+        "template (or the default name) can have made, text and raw logs alike. " +
+        "0 keeps all (the default).",
+    },
+    {
+      key: "log_raw",
+      label: "Raw log",
+      input: { kind: "choice", options: ON_OFF },
+      own: (s) => flag(s.log_raw),
+      set: (s, v) => ({ ...s, log_raw: toFlag(v) }),
+      effective: (e) => e.log_raw,
+      note:
+        "Also writes everything the device sent, byte for byte, control sequences " +
+        "included, to a .raw file beside the text log. It rotates and is deleted " +
+        "with it, and holds anything the device shows, passwords included if it " +
+        "echoes them. Off by default.",
     },
     {
       key: "backup_on_login",
