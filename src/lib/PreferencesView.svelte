@@ -101,7 +101,7 @@
 
   /** What a chord is bound to now, for a warning on a clash. */
   function boundTo(chord: string, except: string): string | null {
-    const action = actionFor(chord, current.shortcuts);
+    const action = actionFor(chord, current.shortcuts, current.snippetKeys);
     if (action !== null && action !== except) {
       return SHORTCUT_ACTIONS.find((each) => each.id === action)!.name;
     }
@@ -250,7 +250,11 @@
         {/if}
         <div class="bindings">
           {#each SHORTCUT_ACTIONS as action (action.id)}
-            {@const chord = chordFor(action.id, current.shortcuts)}
+            {@const chord = chordFor(
+              action.id,
+              current.shortcuts,
+              current.snippetKeys,
+            )}
             <label for="preference-key-{action.id}">{action.name}</label>
             <span class="binding">
               <input
@@ -259,6 +263,7 @@
                 data-chord-capture
                 readonly
                 value={chord}
+                placeholder="none: the key is used by something else"
                 onkeydown={(event) => {
                   const next = allowed(captureChord(event));
                   if (next !== null) moveShortcut(action.id, next);

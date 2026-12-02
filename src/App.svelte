@@ -808,7 +808,7 @@
    * (`sendText`), the group a group paste from it, the sessions shown one
    * plan for all of them (`GroupPaste.pasteShown`, planned by the core).
    */
-  function sendCommand(text: string, target: CommandTarget) {
+  function sendCommand(text: string, target: CommandTarget): boolean {
     const tab = activePane?.active ?? null;
     if (target === "shown") {
       const shown: ShownSession[] = [];
@@ -825,17 +825,20 @@
           safety: safetyOf(session),
         });
       }
-      if (shown.length === 0 || tab === null) return;
+      if (shown.length === 0 || tab === null) return false;
       // The question is shown over the active session, or the first.
       const over = shown.some((each) => each.tab === tab) ? tab : shown[0].tab;
       groupPaste.pasteShown(over, shown, text);
     } else if (tab === null) {
-      return;
+      return false;
     } else if (target === "group") {
-      if (inGroup(tab)) groupPaste.paste(tab, text);
+      if (!inGroup(tab)) return false;
+      groupPaste.paste(tab, text);
     } else if (!terminals[tab]?.sendText(text)) {
       inventory.editError = "Cannot send: the session is no longer connected.";
+      return false;
     }
+    return true;
   }
 
   // The group changed in another window: its markers and size here too.

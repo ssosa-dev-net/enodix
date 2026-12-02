@@ -1062,7 +1062,10 @@ plan asks), environment (strictest: production > staging > lab) }`;
   the first line and Down on the last walk the history (a recalled text is
   sent only by Enter), Escape closes and `requestKeys()` gives the keys
   back. `CommandWindow` (one per JS context, so per window; in memory, the
-  last `HISTORY_LIMIT` = 100 texts, same text twice in a row once; the draft and
+  last `HISTORY_LIMIT` = 100 texts, everything sent, passwords typed at a
+  prompt included (the core cannot tell a session is at a password prompt
+  in the middle of a session; the guide says so; in memory only, gone with
+  the window), same text twice in a row once; the draft and
   history survive closing the bar) is state only. `commandText` ends the
   text in one `\n` (an empty field sends a bare Enter, not remembered).
   Sending is `App.sendCommand(text, target)`: `session` is
@@ -1083,13 +1086,21 @@ plan asks), environment (strictest: production > staging > lab) }`;
   each terminal its lines through `pasteLines(lines, delay, token, false)`
   (`group` false: `pasted` origin, no membership check, stops shared per
   token like a group's so Stop and a typed key stop every part). Its
-  failures go to the `failedShown` hook ("Cannot paste to the sessions
-  shown: ..."). Because the text always ends with a line break, a send to
+  failures go to the `failedShown` hook; the shown target ignores a host's
+  wait for the prompt (only the line delay is kept, as for a group paste);
+  a failed `sendCommand` (returns false) keeps the text in the field; the
+  shell dedupes a session named twice; the `command-window` action
+  `yields` (`YIELDING_ACTIONS` in core, `yields` in `keyBindings.ts`): a
+  user's snippet key or another moved action on Ctrl+Shift+Y wins at load
+  and in `actionFor`/`chordFor`, and the command window is then keyless
+  (palette only), never dropping a user's key. Failures say "Cannot paste to the sessions
+  shown: ...". Because the text always ends with a line break, a send to
   two or more sessions asks under the default multi-line preference, and to
   one session never (except production). Known limits: no bar in session
   windows; "shown" is the panes' active tabs of this window only; a session
-  that ends or reconnects during a paste is refused by the core for its
-  remaining lines (`SessionChanged`) and the others go on. Tests: core
+  that ends or reconnects during a paste makes the core drop the plan
+  (`SessionChanged`): the remaining lines of every session are refused,
+  said in each terminal. Tests: core
   `paste_gate.rs` (`a_paste_to_several_*`), shell `paste.rs`
   (`a_paste_planned_for_the_sessions_shown_*`), `CommandBar.test.ts`,
   `groupPaste.test.ts` ("a paste to the sessions shown"),

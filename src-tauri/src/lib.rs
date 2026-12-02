@@ -4546,8 +4546,11 @@ fn paste_plan_sessions(
 ) -> GatedGroupPastePlan {
     let rules = preferred.lock().paste_rules();
     let workspace = shell.workspace();
+    // A session named twice would be planned twice, and get its lines twice.
+    let mut seen = BTreeSet::new();
     let planned: Vec<(SessionId, &str, SessionNow)> = members
         .iter()
+        .filter(|member| seen.insert(member.session))
         .map(|member| {
             let session = SessionId(member.session);
             let now = SessionNow::of(&manager, &records, session, workspace.as_ref());

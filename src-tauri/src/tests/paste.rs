@@ -140,6 +140,15 @@ fn a_paste_planned_for_the_sessions_shown_is_asked_on_production_and_sent_as_pla
     // The core knows the host is production, whatever the window says.
     assert_eq!(planned["confirm"], true, "{planned}");
     assert_eq!(planned["members"][0]["lines"], json!(["shown-line\n"]));
+    // A session named twice is planned once.
+    let twice = app.call(
+        "paste_plan_sessions",
+        json!({ "members": [
+            { "session": session.id, "text": "shown-line\n" },
+            { "session": session.id, "text": "shown-line\n" },
+        ] }),
+    );
+    assert_eq!(twice["members"].as_array().unwrap().len(), 1, "{twice}");
     let token = planned["token"].clone();
     session.send_with(b"shown-line\r", "pasted", token.clone());
     let shown = after_marker(&mut session, "marker-one");

@@ -4,7 +4,13 @@
 // where the key sits, named as on a US QWERTY keyboard (`code`).
 
 import { describe, expect, test } from "vitest";
-import { bindingOf, chordOf, chordsOf, typedLetter } from "./keyBindings";
+import {
+  bindingOf,
+  chordFor,
+  chordOf,
+  chordsOf,
+  typedLetter,
+} from "./keyBindings";
 
 /** A press of the key at `code` printing `key`, with modifiers. */
 function press(
@@ -154,6 +160,33 @@ describe("bindingOf", () => {
     ).toEqual({ action: "quick-open", snippet: null });
     expect(
       bindingOf(press("k", "KeyK", { ctrl: true }), moved, {}, reserved),
+    ).toEqual({ action: null, snippet: null });
+  });
+});
+
+describe("the command window's key (#119)", () => {
+  const reserved: string[] = [];
+  const Y = () => press("Y", "KeyY", { ctrl: true, shift: true });
+
+  test("is Ctrl+Shift+Y until the user binds that key to something else", () => {
+    expect(bindingOf(Y(), {}, {}, reserved)).toEqual({
+      action: "command-window",
+      snippet: null,
+    });
+    // A snippet key of the user's wins, and the action has no key.
+    expect(bindingOf(Y(), {}, { "Ctrl+Shift+Y": "all" }, reserved)).toEqual({
+      action: null,
+      snippet: "all",
+    });
+    // So does another action moved there.
+    expect(bindingOf(Y(), { details: "Ctrl+Shift+Y" }, {}, reserved)).toEqual({
+      action: "details",
+      snippet: null,
+    });
+    expect(chordFor("command-window", { details: "Ctrl+Shift+Y" })).toBe("");
+    // The user's own move of it is kept.
+    expect(
+      bindingOf(Y(), { "command-window": "Ctrl+Shift+U" }, {}, reserved),
     ).toEqual({ action: null, snippet: null });
   });
 });

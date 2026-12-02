@@ -116,6 +116,12 @@ pub const SHORTCUT_ACTIONS: [(&str, &str); 10] = [
     ("command-window", "Ctrl+Shift+Y"),
 ];
 
+/// Actions whose default key gives way to the user's own bindings (#119): a
+/// snippet key or another action the user put on that chord wins, and the
+/// action is left without a key. A default added after users made their
+/// bindings must never take a key from what they set.
+pub const YIELDING_ACTIONS: [&str; 1] = ["command-window"];
+
 /// Keys the app keeps for itself, with what each does: copy and paste, the
 /// terminal search, the tab keys, the font size and the side views. No
 /// shortcut or snippet can be bound to one (they would never fire, or would
@@ -533,29 +539,42 @@ impl Preferences {
             }
         }
         self.shortcuts = shortcuts;
-        let in_use = self.effective_shortcuts();
+        // A yielding action's own default is no reason to drop a snippet key.
+        let in_use: Vec<String> = SHORTCUT_ACTIONS
+            .iter()
+            .filter_map(|(id, default)| match self.shortcuts.get(*id) {
+                Some(chord) => Some(chord.clone()),
+                None => (!YIELDING_ACTIONS.contains(id)).then(|| default.to_string()),
+            })
+            .collect();
         self.snippet_keys = self
             .snippet_keys
             .into_iter()
             .filter_map(|(chord, snippet)| {
                 let chord = normalize_chord(&chord)?;
                 let snippet = snippet.trim().to_string();
-                (!snippet.is_empty()
-                    && reserved_key(&chord).is_none()
-                    && !in_use.values().any(|used| *used == chord))
-                .then_some((chord, snippet))
+                (!snippet.is_empty() && reserved_key(&chord).is_none() && !in_use.contains(&chord))
+                    .then_some((chord, snippet))
             })
             .collect();
         self
     }
 
-    /// Every action's key now: its own if the user moved it, else its default.
+    /// Every action's key now: its own if the user moved it, else its
+    /// default. A yielding action ([`YIELDING_ACTIONS`]) whose default the
+    /// user's snippet key or another moved action holds has no key, and is
+    /// left out.
     pub fn effective_shortcuts(&self) -> BTreeMap<String, String> {
         SHORTCUT_ACTIONS
             .iter()
-            .map(|(id, default)| {
-                let chord = self.shortcuts.get(*id).map_or(*default, String::as_str);
-                (id.to_string(), chord.to_string())
+            .filter_map(|(id, default)| {
+                if let Some(chord) = self.shortcuts.get(*id) {
+                    return Some((id.to_string(), chord.clone()));
+                }
+                let held = YIELDING_ACTIONS.contains(id)
+                    && (self.snippet_keys.contains_key(*default)
+                        || self.shortcuts.values().any(|chord| chord == default));
+                (!held).then(|| (id.to_string(), default.to_string()))
             })
             .collect()
     }

@@ -24,8 +24,9 @@
   interface Props {
     cmd: CommandWindow;
     reach: Record<CommandTarget, Reach>;
-    /** Enter: send `text` (its line breaks and a last one) to `target`. */
-    onsend: (text: string, target: CommandTarget) => void;
+    /** Enter: send `text` (its line breaks and a last one) to `target`.
+     * False: it could not be sent (the field keeps the text). */
+    onsend: (text: string, target: CommandTarget) => boolean | void;
     /** Escape or the close button: hand the keys back to the terminal. */
     onclose: () => void;
   }
@@ -46,7 +47,7 @@
 
   function send() {
     if (refused !== null) return;
-    onsend(commandText(cmd.text), cmd.target);
+    if (onsend(commandText(cmd.text), cmd.target) === false) return;
     cmd.sent(cmd.text);
     void tick().then(() => field?.focus());
   }

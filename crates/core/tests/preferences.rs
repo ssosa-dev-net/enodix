@@ -622,13 +622,63 @@ fn a_binding_on_the_scrollback_keys_is_dropped_on_read() {
     fs::write(
         data.path().join("preferences.yaml"),
         "shortcuts:\n  details: ctrl+shift+k\n  edit-host: Ctrl+Shift+Q\n\
-         snippet_keys:\n  ctrl+shift+a: all\n  Ctrl+Shift+X: cut\n  Ctrl+Shift+U: kept\n",
+         snippet_keys:\n  ctrl+shift+a: all\n  Ctrl+Shift+X: cut\n  Ctrl+Shift+Y: kept\n",
     )
     .unwrap();
     let loaded = Preferences::load(data.path());
     assert_eq!(loaded.shortcuts, map(&[("edit-host", "Ctrl+Shift+Q")]));
-    assert_eq!(loaded.snippet_keys, map(&[("Ctrl+Shift+U", "kept")]));
+    assert_eq!(loaded.snippet_keys, map(&[("Ctrl+Shift+Y", "kept")]));
     assert_eq!(loaded.effective_shortcuts()["details"], "Ctrl+Shift+D");
+}
+
+#[test]
+fn a_users_own_binding_on_the_command_windows_key_wins_and_is_never_dropped() {
+    // Ctrl+Shift+Y became the command window's default (#119). A snippet
+    // key on it, or an action moved onto it, was made first: it stays
+    // through a load and a save, and the command window has no key (it is
+    // still in the palette).
+    let data = TempDir::new().unwrap();
+    fs::write(
+        data.path().join("preferences.yaml"),
+        "snippet_keys:
+  ctrl+shift+y: kept
+",
+    )
+    .unwrap();
+    let loaded = Preferences::load(data.path());
+    assert_eq!(loaded.snippet_keys, map(&[("Ctrl+Shift+Y", "kept")]));
+    assert!(!loaded.effective_shortcuts().contains_key("command-window"));
+    loaded.save(data.path()).unwrap();
+    let again = Preferences::load(data.path());
+    assert_eq!(again.snippet_keys, map(&[("Ctrl+Shift+Y", "kept")]));
+
+    let other = TempDir::new().unwrap();
+    fs::write(
+        other.path().join("preferences.yaml"),
+        "shortcuts:
+  details: ctrl+shift+y
+",
+    )
+    .unwrap();
+    let loaded = Preferences::load(other.path());
+    let now = loaded.effective_shortcuts();
+    assert_eq!(now["details"], "Ctrl+Shift+Y");
+    assert!(!now.contains_key("command-window"));
+
+    // The user moving the command window itself is kept, wherever.
+    let moved = TempDir::new().unwrap();
+    fs::write(
+        moved.path().join("preferences.yaml"),
+        "shortcuts:
+  command-window: ctrl+shift+u
+",
+    )
+    .unwrap();
+    let loaded = Preferences::load(moved.path());
+    assert_eq!(
+        loaded.effective_shortcuts()["command-window"],
+        "Ctrl+Shift+U"
+    );
 }
 
 #[test]

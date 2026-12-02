@@ -171,6 +171,23 @@ describe("sending", () => {
     );
   });
 
+  test("a send that could not be made keeps the text in the field", () => {
+    component = mount(CommandBar, {
+      target: document.body,
+      props: {
+        cmd,
+        reach: READY,
+        onsend: () => false,
+        onclose: () => {},
+      },
+    });
+    flushSync();
+    write("show version");
+    press("Enter");
+    expect(field().value).toBe("show version");
+    expect(cmd.history).toEqual([]);
+  });
+
   test("Escape closes the bar and keeps what was written", () => {
     show();
     write("half a line");

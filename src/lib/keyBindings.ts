@@ -8,6 +8,10 @@ export interface ShortcutAction {
   name: string;
   /** The key it has unless the user moved it. */
   chord: string;
+  /** A user's own binding on its default key (a snippet's or another
+   * action's) wins, and the action is then left without a key: a default
+   * added later never takes a key from what the user already set. */
+  yields?: true;
 }
 
 /** In the core's order (`SHORTCUT_ACTIONS`): on a clash the first keeps
@@ -42,6 +46,7 @@ export const SHORTCUT_ACTIONS: ShortcutAction[] = [
     id: "command-window",
     name: "Open or close the command window",
     chord: "Ctrl+Shift+Y",
+    yields: true,
   },
 ];
 
@@ -147,7 +152,7 @@ export function bindingOf(
   reserved: string[],
 ): { action: string | null; snippet: string | null } {
   for (const chord of chordsOf(event)) {
-    const action = actionFor(chord, moved);
+    const action = actionFor(chord, moved, snippetKeys);
     const snippet = snippetKeys[chord] ?? null;
     if (action !== null || snippet !== null) return { action, snippet };
     if (reserved.includes(chord)) break;
@@ -160,18 +165,32 @@ export function bindingOf(
 export function actionFor(
   chord: string,
   moved: Record<string, string>,
+  snippetKeys: Record<string, string> = {},
 ): string | null {
   for (const action of SHORTCUT_ACTIONS) {
-    if ((moved[action.id] ?? action.chord) === chord) return action.id;
+    if (chordFor(action.id, moved, snippetKeys) === chord) return action.id;
   }
   return null;
 }
 
-/** The key an action has now. */
-export function chordFor(id: string, moved: Record<string, string>): string {
-  return (
-    moved[id] ??
-    SHORTCUT_ACTIONS.find((action) => action.id === id)?.chord ??
-    ""
-  );
+/** The key an action has now: its own if the user moved it, else its
+ * default, which an action that yields gives up (empty) when the user's
+ * snippet key or another moved action has it. */
+export function chordFor(
+  id: string,
+  moved: Record<string, string>,
+  snippetKeys: Record<string, string> = {},
+): string {
+  if (moved[id] !== undefined) return moved[id];
+  const action = SHORTCUT_ACTIONS.find((each) => each.id === id);
+  if (!action) return "";
+  if (
+    action.yields &&
+    (snippetKeys[action.chord] !== undefined ||
+      Object.entries(moved).some(
+        ([other, chord]) => other !== id && chord === action.chord,
+      ))
+  )
+    return "";
+  return action.chord;
 }

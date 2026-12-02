@@ -246,8 +246,11 @@ export class GroupPaste {
    * question and the line-break question apply as to a group paste, asked
    * once over `from`. Then each session gets its lines through its own
    * terminal as a paste of its own, `Stop` stopping them all. These
-   * sessions are not the group: no revision is checked, and a session that
-   * ends or reconnects meanwhile is refused by the core, the rest go on.
+   * sessions are not the group: no revision is checked. A session that
+   * ends or reconnects meanwhile makes the core refuse the plan's remaining
+   * lines for every session (the plan is dropped), said in each terminal.
+   * The shown target ignores a host's wait for the prompt, as a group paste
+   * does: only the line delay is kept.
    */
   pasteShown(from: TabId, shown: ShownSession[], text: string) {
     this.#queue(
@@ -269,8 +272,10 @@ export class GroupPaste {
       sessions.map((each) => ({ session: each.session, text })),
     );
     for (const [index, each] of sessions.entries()) {
-      if (plan.members[index].unencodable !== "")
+      if (plan.members[index].unencodable !== "") {
+        void forgetPaste(plan.token);
         throw `${each.name}'s encoding cannot hold ${plan.members[index].unencodableShown}, so nothing was pasted`;
+      }
     }
     if (plan.confirm) {
       const send = await this.hooks.ask(from, {
