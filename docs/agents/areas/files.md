@@ -247,7 +247,7 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   as a POSIX shell does; the example server answers it for `--sftp`'s
   folder); `TransferVerification.test.ts`; the smoke's `fileTransfers` step
   (a host on built-in `srlinux`, Verified with the file's SHA-256). Lab:
-  `lab_upload_checksum` (`Check::UploadChecksum`, `lab/files.rs`), NOT RUN.
+  `lab_upload_checksum` (`Check::UploadChecksum`, `lab/files.rs`), run on 2026-12-02: verified on srl1, ceos1, csr1 (SCP) and cjunos1; frr1-vtysh not verified as designed; NX-OS untried.
   Known limits: the built-in commands are not checked on a device (the
   lab check is what finds out which a device answers over an exec channel;
   NX-OS has no lab device); a device that refuses an exec channel beside SFTP
