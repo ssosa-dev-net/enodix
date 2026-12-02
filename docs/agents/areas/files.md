@@ -292,7 +292,9 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   answers `statvfs`; off by default) and the example server's `--sftp-space
   <free> <total>`; `FreeSpace.test.ts`; the smoke's `fileTransfers` step
   (the verify host's tab: "16 MiB free of 64 MiB", a 20 MiB file asks, Try
-  anyway sends it). Known limits: not tried on a lab device (OpenSSH
+  anyway sends it). `TransferState` has `rename_all_fields = "camelCase"` (the multi-word
+  fields `notEnoughSpace` and `inPlaceOnly` were snake_case over IPC until
+  the smoke caught it; a test reads the JSON keys). Known limits: not tried on a lab device (OpenSSH
   servers answer; IOS-XE, cEOS, SR Linux and Junos untested); the figure
   is per file system of the folder shown; the file job does not check.
 - Shell (`src-tauri/src/files.rs`, managed `FileTabs { browsers,

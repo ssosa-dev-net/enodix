@@ -325,3 +325,17 @@ async fn a_file_that_is_there_gets_the_second_copy_question_not_this_one() {
     }
     assert_eq!(fs::read(remote.path().join("old.bin")).unwrap(), b"old");
 }
+
+#[tokio::test]
+async fn the_state_reaches_the_interface_with_camel_case_fields() {
+    let remote = TempDir::new().unwrap();
+    let (_server, browsers, id, _events) = connected(remote.path(), Some((1_000, 4_000))).await;
+    let local = TempDir::new().unwrap();
+    let file = local_file(&local, "big.bin", 5_000);
+    let (_, watch) = browsers.upload(id, "/", vec![file]).unwrap().remove(0);
+    let json = serde_json::to_value(last(watch).await).unwrap();
+    assert_eq!(json["kind"], "failed");
+    assert_eq!(json["notEnoughSpace"]["free"], 1_000);
+    assert_eq!(json["notEnoughSpace"]["needed"], 5_000);
+    assert_eq!(json["inPlaceOnly"], false);
+}

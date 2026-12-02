@@ -180,7 +180,11 @@ pub struct Added {
 /// A transfer's [`Status`] as the Files tab shows it: the outcome's parts
 /// in the app's words.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum TransferState {
     Waiting,
     /// Connecting for the transfer (SCP).
