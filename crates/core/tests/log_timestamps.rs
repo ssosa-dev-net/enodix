@@ -134,7 +134,7 @@ async fn logged_text(extra: &str) -> String {
 
 #[tokio::test]
 async fn a_log_with_timestamps_has_the_time_before_each_line() {
-    let text = logged_text("log_timestamps: true\n").await;
+    let text = logged_text("log_timestamps: true\nlog_header: false\n").await;
 
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 4, "{text}");
@@ -146,7 +146,7 @@ async fn a_log_with_timestamps_has_the_time_before_each_line() {
 #[tokio::test]
 async fn a_log_without_timestamps_is_the_text_only() {
     assert_eq!(
-        logged_text("").await,
+        logged_text("log_header: false\n").await,
         "test-ssh$ lines 2\nline 1\nline 2\ntest-ssh$\n"
     );
 }

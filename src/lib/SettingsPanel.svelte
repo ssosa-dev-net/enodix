@@ -410,6 +410,40 @@
         "records and incident timelines. Has no effect while logging is off.",
     },
     {
+      key: "log_time_zone",
+      label: "Log time zone",
+      input: {
+        kind: "choice",
+        options: [
+          ["local", "Local time"],
+          ["offset", "Local time with its offset (+02:00)"],
+          ["utc", "UTC (Z)"],
+        ],
+      },
+      own: (s) => s.log_time_zone ?? "",
+      set: (s, v) => ({
+        ...s,
+        log_time_zone: (v || null) as Settings["log_time_zone"],
+      }),
+      effective: (e) => e.log_time_zone,
+      note:
+        "The zone of the time written before each line when Log timestamps is on. " +
+        "The start and end times in the log's header and footer always carry their zone.",
+    },
+    {
+      key: "log_header",
+      label: "Log header and footer",
+      input: { kind: "choice", options: ON_OFF },
+      own: (s) => flag(s.log_header),
+      set: (s, v) => ({ ...s, log_header: toFlag(v) }),
+      effective: (e) => e.log_header,
+      note:
+        "Starts each session log with the host, address, protocol, jump hosts, " +
+        "device user, your operating system user and computer, the app version and " +
+        "the start time, and ends it with the end time and why the session ended. " +
+        "Never a password or key. Has no effect while logging is off.",
+    },
+    {
       key: "backup_on_login",
       label: "Back up on login",
       input: { kind: "choice", options: ON_OFF },

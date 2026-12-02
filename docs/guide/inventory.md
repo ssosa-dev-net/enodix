@@ -115,6 +115,8 @@ These keys can be written in a host file or in a `_folder.yaml`, and the nearest
 | `encoding` | How the device's bytes stand for characters: `utf-8`, `iso-8859-1`, `windows-1252` or `cp437`. The terminal and the session log always show UTF-8. A paste with a character the encoding cannot hold is not sent (it would go out as `?`, the help key); the terminal says which characters | `utf-8` |
 | `auto_reconnect` | `true` or `false`: a session that drops tries again by itself, waiting longer each time (2 s up to 60 s, 8 tries); any key stops it. It never repeats a refused login or one the device hung up on, and never answers a host-key question. The count starts again once a session has stayed connected for a minute | `false` |
 | `log_timestamps` | `true` or `false`: write the local time before each line of the session log | `false` |
+| `log_time_zone` | The zone of those times: `local` (as is), `offset` (local time with its offset from UTC, `+02:00`) or `utc` (`Z`). The start and end times of the log's header and footer always carry their zone | `local` |
+| `log_header` | `true` or `false`: start each session log with who, where and when, and end it with when and why (see Session logs in [Sessions](sessions.md)) | `true` |
 | `backup_on_login` | `true` or `false`: save the configuration to the config history when an SSH session connects | `false` |
 | `environment` | `production`, `staging` or `lab` | none |
 | `backup_keep_versions` | How many versions of the configuration the config history keeps, 0 to 100000; 0 keeps all | `0` |
@@ -182,7 +184,7 @@ Keys that enodix does not know are kept as they are when the app saves a host, s
 
 ## Folders and inheritance
 
-A folder can hold a `_folder.yaml` file. It can set a `description`, `tags`, and any of the connection settings above (`platform`, `protocol`, `port`, `credential_profile`, `jump_host`, `legacy_crypto`, `agent_forwarding`, `connect_timeout`, `keepalive`, `keepalive_max`, `anti_idle`, `anti_idle_send`, `logging`, `verify_uploads`, `auto_reconnect`, `log_timestamps`, `backup_on_login`, `backup_keep_versions`, `backup_keep_days`, `environment`, `paste_line_delay`, `paste_wait_prompt`, `terminal_type`, `backspace`, `delete_key`, `encoding`, `serial`, `web_links` and `forwards`). Everything below the folder inherits them.
+A folder can hold a `_folder.yaml` file. It can set a `description`, `tags`, and any of the connection settings above (`platform`, `protocol`, `port`, `credential_profile`, `jump_host`, `legacy_crypto`, `agent_forwarding`, `connect_timeout`, `keepalive`, `keepalive_max`, `anti_idle`, `anti_idle_send`, `logging`, `verify_uploads`, `auto_reconnect`, `log_timestamps`, `log_time_zone`, `log_header`, `backup_on_login`, `backup_keep_versions`, `backup_keep_days`, `environment`, `paste_line_delay`, `paste_wait_prompt`, `terminal_type`, `backspace`, `delete_key`, `encoding`, `serial`, `web_links` and `forwards`). Everything below the folder inherits them.
 
 ```yaml
 # Europe/_folder.yaml

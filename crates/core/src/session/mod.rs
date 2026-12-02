@@ -42,7 +42,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 use crate::known_hosts::{HostKey, KnownHosts};
-use crate::logging::{LogFailure, LogReporter, Logger, SessionLog};
+use crate::logging::{LogDetails, LogFailure, LogReporter, Logger, SessionLog};
 pub use crate::workspace::{Encoding, TerminalType};
 pub use agent::{list_agent_keys, AgentKey};
 pub use agent_approval::{
@@ -1570,6 +1570,10 @@ impl SessionManager {
         let serial_ports = self.inner.serial_ports.clone();
         let target = entry.target.clone();
         let log = entry.options.log.clone();
+        let log_details = log
+            .as_ref()
+            .map(|log| LogDetails::of(&entry.target, log))
+            .unwrap_or_default();
         let channel = entry.channel_of.is_some();
         let login_banner = entry.options.login_banner && !channel;
         let encoding = if channel || entry.target.transport() == Transport::Local {
@@ -1632,6 +1636,7 @@ impl SessionManager {
                 flow: link_flow,
                 size,
                 log,
+                log_details,
                 logger: None,
                 connected,
                 watchers,
@@ -2181,6 +2186,8 @@ struct Link {
     /// Where to log the connection, until its log file is created (on
     /// connecting, or the first output).
     log: Option<SessionLog>,
+    /// What the log's header says about the connection.
+    log_details: LogDetails,
     logger: Option<Logger>,
     /// Shared with the manager's handle: set once connected.
     connected: Arc<AtomicBool>,
@@ -2347,7 +2354,7 @@ impl Link {
             let reporter = LogReporter::new(move |failure| {
                 let _ = events.send(SessionEvent::LogFailed(failure));
             });
-            match Logger::start(&log, reporter) {
+            match Logger::start(&log, reporter, self.log_details.clone()) {
                 Ok(logger) => self.logger = Some(logger),
                 Err(failure) => self.log_failed(failure),
             }
@@ -2431,7 +2438,7 @@ impl Link {
         // Watchers end now, not after the log's wait.
         self.watchers.close();
         if let Some(logger) = self.logger.take() {
-            logger.finish().await;
+            logger.finish(&reason).await;
         }
         self.state(SessionState::Closed(reason));
     }

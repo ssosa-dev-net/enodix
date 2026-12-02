@@ -37,6 +37,8 @@ pub(super) const LOGGING: &str = "logging";
 pub(super) const VERIFY_UPLOADS: &str = "verify_uploads";
 pub(super) const AUTO_RECONNECT: &str = "auto_reconnect";
 pub(super) const LOG_TIMESTAMPS: &str = "log_timestamps";
+pub(super) const LOG_TIME_ZONE: &str = "log_time_zone";
+pub(super) const LOG_HEADER: &str = "log_header";
 pub(super) const BACKUP_ON_LOGIN: &str = "backup_on_login";
 pub(super) const BACKUP_KEEP_VERSIONS: &str = "backup_keep_versions";
 pub(super) const BACKUP_KEEP_DAYS: &str = "backup_keep_days";
@@ -180,6 +182,11 @@ pub struct Settings {
     pub auto_reconnect: Option<bool>,
     /// Whether session logs write the time before each line.
     pub log_timestamps: Option<bool>,
+    /// The zone of the times a session log writes before each line (#150).
+    pub log_time_zone: Option<LogTimeZone>,
+    /// Whether a session log starts with who, where and when, and ends
+    /// with when and why (#150); on unless set.
+    pub log_header: Option<bool>,
     /// Whether every SSH session to the host saves its configuration in
     /// the config history once connected (see [`crate::job::LoginBackup`]).
     pub backup_on_login: Option<bool>,
@@ -423,6 +430,25 @@ impl Default for TerminalType {
 }
 
 choice!(
+    /// The zone of the times in a session log's lines (#150): the local
+    /// time as it always was, the local time with its offset from UTC
+    /// (`+02:00`), or UTC (`Z`).
+    LogTimeZone {
+        Local = "local",
+        Offset = "offset",
+        Utc = "utc",
+    }
+);
+
+// The `choice!` macro defines the enum, so the default is written out.
+#[allow(clippy::derivable_impls)]
+impl Default for LogTimeZone {
+    fn default() -> Self {
+        Self::Local
+    }
+}
+
+choice!(
     /// What the Backspace key sends (#100). Some devices, boot loaders and
     /// terminal servers want `^H`.
     BackspaceKey {
@@ -518,6 +544,10 @@ pub struct EffectiveSettings {
     pub auto_reconnect: Effective<bool>,
     /// Off by default.
     pub log_timestamps: Effective<bool>,
+    /// Local time without a zone by default.
+    pub log_time_zone: Effective<LogTimeZone>,
+    /// On by default.
+    pub log_header: Effective<bool>,
     /// Off by default.
     pub backup_on_login: Effective<bool>,
     /// 0 (keep every version) by default.
@@ -660,6 +690,8 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         verify_uploads: or_default(nearest(levels, |s| s.verify_uploads), true),
         auto_reconnect: or_default(nearest(levels, |s| s.auto_reconnect), false),
         log_timestamps: or_default(nearest(levels, |s| s.log_timestamps), false),
+        log_time_zone: or_default(nearest(levels, |s| s.log_time_zone), LogTimeZone::default()),
+        log_header: or_default(nearest(levels, |s| s.log_header), true),
         backup_on_login: or_default(nearest(levels, |s| s.backup_on_login), false),
         backup_keep_versions: or_default(nearest(levels, |s| s.backup_keep_versions), 0),
         backup_keep_days: or_default(nearest(levels, |s| s.backup_keep_days), 0),
@@ -717,6 +749,13 @@ pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, Str
         verify_uploads: read_on_off(document, VERIFY_UPLOADS)?,
         auto_reconnect: read_flag(document, AUTO_RECONNECT)?,
         log_timestamps: read_flag(document, LOG_TIMESTAMPS)?,
+        log_time_zone: read_choice(
+            document,
+            LOG_TIME_ZONE,
+            LogTimeZone::parse,
+            LogTimeZone::expected,
+        )?,
+        log_header: read_flag(document, LOG_HEADER)?,
         backup_on_login: read_flag(document, BACKUP_ON_LOGIN)?,
         backup_keep_versions: read_keep(
             document,
@@ -1290,6 +1329,7 @@ pub(super) fn apply_settings(
         (VERIFY_UPLOADS, current.verify_uploads, edit.verify_uploads),
         (AUTO_RECONNECT, current.auto_reconnect, edit.auto_reconnect),
         (LOG_TIMESTAMPS, current.log_timestamps, edit.log_timestamps),
+        (LOG_HEADER, current.log_header, edit.log_header),
         (
             BACKUP_ON_LOGIN,
             current.backup_on_login,
@@ -1317,6 +1357,11 @@ pub(super) fn apply_settings(
         ENCODING,
         text(current.encoding.map(Encoding::as_str)),
         text(edit.encoding.map(Encoding::as_str)),
+    );
+    update(
+        LOG_TIME_ZONE,
+        text(current.log_time_zone.map(LogTimeZone::as_str)),
+        text(edit.log_time_zone.map(LogTimeZone::as_str)),
     );
     update(
         BACKSPACE,

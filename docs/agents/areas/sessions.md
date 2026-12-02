@@ -1023,7 +1023,50 @@ path>/<host file stem>`, `host_log(&ws, id)` → `Option<SessionLog>`
   `log_timestamps` (#24, inherited, off): `SessionLog::with_timestamps`
   makes the `Logger` write `[YYYY-MM-DD HH:MM:SS] ` (local time of the write)
   before every line; the file name is unchanged. Tests:
-  `tests/log_timestamps.rs`.
+  `tests/log_timestamps.rs` (they set `log_header: false`).
+  Header and footer (#150): each file starts with `#` lines, then a blank
+  one: `Session log`, `Host: <name> (id <id>)` (workspace hosts only:
+  `SessionLog` carries name and id from `host_log`; quick connections have
+  none), `Address` (`host:port`, a serial port with its baud rate, a local
+  shell's program), `Protocol`, `Jump hosts` (`name (user@host:port)`
+  joined with ` > `, if any), `Device user` (SSH only: telnet and serial
+  log in in the terminal), `Operating system user`, `Computer`, `App` and
+  `Started` (local time with its offset, or UTC with `Z`). Never a
+  secret: `LogDetails::of` reads the target's names, addresses and user
+  names, never `SshAuth`. Names are put on one line (`one_line`) so a
+  host name cannot fake device output. It ends with a blank line, `Ended`
+  and `Reason` (`reason_text`: `closed by the user`, `closed by the
+  device (exit status n)`, `lost (...)` for `ConnectionLost` and
+  `PortLost`, `failed (...)`). A reconnect or duplicate is a new file, so
+  has its own. Both come through the queue and thread of the output: the
+  header is the first thing `Writer::run` writes (looked up there, so the
+  machine lookup never blocks a runtime worker); the footer is queued by
+  `Logger::finish(reason)` as a `raw` `Message` behind the output (the
+  thread writes the unfinished last line first, then it), outside the
+  byte limits, and so is in the file before the oneshot that ends the
+  bounded 3 s wait. Known limit: if that wait times out (a hung disk)
+  or the log already gave up (queue full, write error) there is no
+  footer, as the end of the output is lost then too. Settings, inherited:
+  `log_header` (on unless set; turns off header and footer together) and
+  `log_time_zone` (`LogTimeZone`: `local`, `offset`, `utc`; used with
+  `log_timestamps`: `local` is today's `[YYYY-MM-DD HH:MM:SS] `, so
+  default output is unchanged; `offset` adds ` +02:00`, `utc` is
+  `...SSZ`; the header and footer always carry their zone, in `utc` as
+  UTC). Both are in `HOST_KEY_ORDER`/`FOLDER_KEY_ORDER` after
+  `log_timestamps`, the inventory export and the Settings panel. The
+  operating system user and computer name are from portable code
+  (`this_machine`, once: `USERNAME`/`USER`/`LOGNAME`, then
+  `COMPUTERNAME`/`HOSTNAME`, `/proc/sys/kernel/hostname`,
+  `/etc/hostname`, the `hostname` command, else `unknown`);
+  `SessionLog::with_machine` fixes them in tests. The core does not know
+  the app's name (`productName` is the shell's): the shell passes name and
+  version with `LogFolder::with_app` (from `product_name` and
+  `package_info().version`); without it the header says `core
+  <enodix-core crate version>`. Tests in `tests/session_logging.rs`
+  (header, footer reasons, jump hosts and reconnect, the setting and its
+  inheritance, zones, defaults); other tests read a log through `support::log_body` (header and footer off) or set `log_header: false`. A host renamed while a session is open keeps the id it started with in that file's header. Not tested: the header of a serial
+  session (no port) and of a local shell (not logged). The Settings panel
+  rows are not in the smoke test.
   Interface: `[data-open-logs]` in HostDetails, `[data-setting-note=
 logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   TerminalSession. Known limits: two workspaces with the same folder
