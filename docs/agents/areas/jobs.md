@@ -1141,7 +1141,7 @@ NewLiveJob { id, workspace (root), run, label, target, plan })`,
   lines and kinds (the enable secret included, as hash input), its error
   patterns and its pager pattern. Not serialised by the core; the shell's
   `ShownPlan` adds `digest`, the interface keeps it (`ShownPlan.digest`)
-  and `job_start` takes it back as `previewed`, which becomes
+  and `job_start` takes it back as `previewed` (optional; the interface always sends it, and without it the plan is not checked, as for the CLI), which becomes
   `JobOptions::previewed` (`Option<String>`; `None` = not checked, as for
   the CLI). `job::check` returns `StartError::Changed` when it differs,
   before anything is recorded or started. Note the shell keeps the plan

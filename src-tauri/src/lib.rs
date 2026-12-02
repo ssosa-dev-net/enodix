@@ -2286,7 +2286,9 @@ async fn job_start(
     confirmed_production: Vec<HostId>,
     parallel: Option<usize>,
     label: String,
-    previewed: String,
+    // The digest the pre-flight showed; the interface always sends it.
+    // Absent, the plan is not checked, as for the command-line tool.
+    previewed: Option<String>,
 ) -> Result<StartedJob, String> {
     let root = shell
         .workspace()
@@ -2328,7 +2330,7 @@ async fn job_start(
         approvals: shell.approvals.clone(),
         // The lines the pre-flight showed: a plan that sends others is
         // refused (#158).
-        previewed: Some(previewed),
+        previewed,
         ..JobOptions::default()
     };
     // A start that would be refused keeps no run.
