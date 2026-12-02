@@ -13479,7 +13479,9 @@ async function pasteSafety({
 
     // A paste in flight shows a bar that names it and counts the lines
     // sent, and Stop ends it: the lines after it are never sent (#115).
-    writeClipboard([1, 2, 3, 4, 5].map((n) => `later 0 stop-${n}\n`).join(""));
+    writeClipboard(
+      Array.from({ length: 10 }, (_, i) => `later 0 stop-${i + 1}\n`).join(""),
+    );
     await pasteKeys();
     await until("the production paste confirmation", confirmation);
     await clickOn(`${SHOWN_SESSION} [data-paste=send]`);
