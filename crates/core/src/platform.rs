@@ -50,6 +50,20 @@ pub struct PlatformDefinition {
     /// the job carries on after errors (#156). Matched against each line
     /// the device prints, never the echo of the line sent.
     pub error_patterns: Option<String>,
+    /// A pattern matching the whole last line of a pager waiting for a key
+    /// (`--More--`, `---(more 34%)---`, `<--- More --->`): a job answers it
+    /// with a space and keeps nothing of it (#157). Cleared (blank), the
+    /// platform's pagers are not answered.
+    pub pager_pattern: Option<String>,
+    /// How many seconds a job's host may stay quiet, without showing its
+    /// prompt, before it fails, unless the job sets its own (#157): whole
+    /// seconds, 1 to [`MAX_TIMEOUT_SECONDS`]. Not set: the app's 60.
+    pub quiet_timeout: Option<String>,
+    /// How many seconds one command may go on showing output without
+    /// getting back to the prompt, unless the job sets its own (#157):
+    /// whole seconds, 1 to [`MAX_TIMEOUT_SECONDS`]. Not set: the app's
+    /// 1800.
+    pub command_timeout: Option<String>,
     /// Where files belong on the device, as the device writes the path
     /// (`flash:`, `/mnt/flash`): where the Files tab starts, and the
     /// default path of copies to the device.
@@ -96,6 +110,9 @@ impl PlatformDefinition {
             (IGNORED_LINES, &self.ignored_lines),
             (FILE_FOLDER, &self.file_folder),
             (ERROR_PATTERNS, &self.error_patterns),
+            (PAGER_PATTERN, &self.pager_pattern),
+            (QUIET_TIMEOUT, &self.quiet_timeout),
+            (COMMAND_TIMEOUT, &self.command_timeout),
         ] {
             if let Some(value) = value {
                 field(key, value);
@@ -164,9 +181,20 @@ impl PlatformDefinition {
             (PRIVILEGE_PROMPT, &self.privilege_prompt),
             (IGNORED_LINES, &self.ignored_lines),
             (ERROR_PATTERNS, &self.error_patterns),
+            (PAGER_PATTERN, &self.pager_pattern),
         ] {
             if let Some(pattern) = pattern {
                 if let Err(error) = check_pattern(pattern) {
+                    errors.push(format!("`{key}`: {error}"));
+                }
+            }
+        }
+        for (key, seconds) in [
+            (QUIET_TIMEOUT, &self.quiet_timeout),
+            (COMMAND_TIMEOUT, &self.command_timeout),
+        ] {
+            if let Some(seconds) = seconds {
+                if let Err(error) = parse_seconds(seconds) {
                     errors.push(format!("`{key}`: {error}"));
                 }
             }
@@ -189,6 +217,28 @@ pub(crate) const SHOW_CONFIG: &str = "show_config";
 pub(crate) const IGNORED_LINES: &str = "ignored_lines";
 pub(crate) const FILE_FOLDER: &str = "file_folder";
 pub(crate) const ERROR_PATTERNS: &str = "error_patterns";
+pub(crate) const PAGER_PATTERN: &str = "pager_pattern";
+pub(crate) const QUIET_TIMEOUT: &str = "quiet_timeout";
+pub(crate) const COMMAND_TIMEOUT: &str = "command_timeout";
+
+/// The most seconds a timeout may be: a day.
+pub const MAX_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
+
+/// A timeout written as whole seconds, 1 to [`MAX_TIMEOUT_SECONDS`]; why
+/// not, if it is not.
+pub fn parse_seconds(text: &str) -> Result<u64, String> {
+    let seconds: u64 = text
+        .trim()
+        .parse()
+        .map_err(|_| format!("{text:?} is not a whole number of seconds"))?;
+    if (1..=MAX_TIMEOUT_SECONDS).contains(&seconds) {
+        Ok(seconds)
+    } else {
+        Err(format!(
+            "{seconds} seconds is out of range: 1 to {MAX_TIMEOUT_SECONDS}"
+        ))
+    }
+}
 
 /// Where a definition of a workspace comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -267,6 +317,9 @@ pub struct BuiltInPlatform {
     pub ignored_lines: Option<&'static str>,
     pub file_folder: Option<&'static str>,
     pub error_patterns: Option<&'static str>,
+    pub pager_pattern: Option<&'static str>,
+    pub quiet_timeout: Option<&'static str>,
+    pub command_timeout: Option<&'static str>,
 }
 
 impl BuiltInPlatform {
@@ -287,12 +340,20 @@ impl BuiltInPlatform {
             ignored_lines: text(self.ignored_lines),
             file_folder: text(self.file_folder),
             error_patterns: text(self.error_patterns),
+            pager_pattern: text(self.pager_pattern),
+            quiet_timeout: text(self.quiet_timeout),
+            command_timeout: text(self.command_timeout),
         }
     }
 }
 
 /// A Cisco-style privilege password question.
 const PASSWORD_PROMPT: &str = r"(?i)password:\s*$";
+
+/// The line of a pager waiting for a key, as the platforms' devices show it
+/// (`--More--`, ` --More-- `, `-- More --`, `---(more)---`, `---(more 34%)---`,
+/// `<--- More --->`), matched whole.
+const PAGER: &str = r"(?i)(--+\s*more\s*--+|--+\s*\(more(\s+\d+%)?\)\s*--+|<-+\s*more\s*-+>)";
 
 /// IOS-style error lines: a `%` message that says the command was refused
 /// (`% Invalid input`, `% Incomplete command`, `% Ambiguous command`,
@@ -324,6 +385,9 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         show_config: Some("info flat"),
         ignored_lines: Some(r"^--\{.*\}--"),
         file_folder: None,
+        pager_pattern: Some(PAGER),
+        quiet_timeout: None,
+        command_timeout: None,
         // `Parsing error: Unknown token 'x'`, `Error: ...` (a refused path or commit).
         error_patterns: Some(r"^(Parsing error:|Error:)"),
     },
@@ -338,6 +402,9 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         show_config: Some("show running-config"),
         ignored_lines: Some(r"^! (Command|Time|device):"),
         file_folder: Some("/mnt/flash"),
+        pager_pattern: Some(PAGER),
+        quiet_timeout: None,
+        command_timeout: None,
         // `% Invalid input`, `% Incomplete command`, `% Ambiguous command`.
         error_patterns: Some(PERCENT_ERRORS),
     },
@@ -352,6 +419,9 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         show_config: Some("show running-config"),
         ignored_lines: Some(r"^Building configuration"),
         file_folder: None,
+        pager_pattern: Some(PAGER),
+        quiet_timeout: None,
+        command_timeout: None,
         // vtysh: `% Unknown command: x`, `% Command incomplete`.
         error_patterns: Some(
             r"^(% ?(Unknown|Command incomplete|Incomplete|Ambiguous|Invalid|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Unknown command)",
@@ -376,6 +446,9 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
             r"^(Building configuration|Current configuration :|! Last configuration change|! NVRAM config last updated|ntp clock-period)",
         ),
         file_folder: Some("flash:"),
+        pager_pattern: Some(PAGER),
+        quiet_timeout: None,
+        command_timeout: None,
         // `% Invalid input detected at '^' marker.` (the marker line above it is not matched: the `%` line is always there), `Command rejected: ...`.
         error_patterns: Some(PERCENT_ERRORS),
     },
@@ -389,6 +462,9 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         show_config: Some("show running-config"),
         ignored_lines: Some(r"^!(Command|Running configuration last done at|Time):"),
         file_folder: Some("bootflash:"),
+        pager_pattern: Some(PAGER),
+        quiet_timeout: None,
+        command_timeout: None,
         // `% Invalid command at '^' marker.`, `Syntax error while parsing`, `ERROR: ...`.
         error_patterns: Some(
             r"^(% ?(Invalid|Incomplete|Ambiguous|Unknown|Unrecognized|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Syntax error|ERROR:|Invalid command|Unknown command)",
@@ -405,6 +481,9 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         show_config: Some("show configuration | display set"),
         ignored_lines: Some(r"^(## Last commit:|\{master)"),
         file_folder: Some("/var/tmp"),
+        pager_pattern: Some(PAGER),
+        quiet_timeout: None,
+        command_timeout: None,
         // `syntax error, expecting <command>.`, `unknown command.`, `error: ...`.
         error_patterns: Some(
             r"^(error:|syntax error|unknown command|missing argument|statement not found|invalid (command|value))",

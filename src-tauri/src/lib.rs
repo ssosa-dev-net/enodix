@@ -35,9 +35,9 @@ use enodix_core::import::ssh_config::{SshConfig, SshConfigImport, SshConfigPrevi
 use enodix_core::import::ImportReport;
 use enodix_core::job::results::{OutputRef, RunList, RunStore, SearchHit, StoredRun};
 use enodix_core::job::{
-    self, JobEvent, JobOptions, JobPlan, JobStep, JobTarget, KeptPlan, KeptPlans, LiveJob,
-    LiveJobs, LoginBackup, LoginBackupDecision, LoginBackupGate, LoginBackupOutcome, NewLiveJob,
-    PlanId, RunningJobs,
+    self, JobEvent, JobOptions, JobPlan, JobSettings, JobStep, JobTarget, KeptPlan, KeptPlans,
+    LiveJob, LiveJobs, LoginBackup, LoginBackupDecision, LoginBackupGate, LoginBackupOutcome,
+    NewLiveJob, PlanId, RunningJobs,
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::layout::{
@@ -2060,6 +2060,7 @@ fn job_plan(
     manager: State<'_, SessionManager>,
     target: JobTarget,
     step: JobStep,
+    settings: Option<JobSettings>,
 ) -> Result<ShownPlan, String> {
     keep_plan(
         &shell,
@@ -2067,7 +2068,9 @@ fn job_plan(
         &manager,
         target.clone(),
         |workspace, profiles| {
-            job::plan(workspace, profiles, &target, &step).map_err(|error| error.to_string())
+            job::plan(workspace, profiles, &target, &step)
+                .and_then(|plan| plan.with_settings(&settings.unwrap_or_default()))
+                .map_err(|error| error.to_string())
         },
     )
 }

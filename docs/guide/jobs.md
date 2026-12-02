@@ -78,6 +78,25 @@ it.
 **Hosts at once** sets how many devices run in parallel: 10 to start with,
 from 1 to 50.
 
+### Timeouts
+
+Two times decide when a device has taken too long:
+
+- **Quiet time**: how long a device may show nothing at all, without its
+  prompt, after a line is sent (or after the login). 60 seconds unless set;
+  a command that keeps printing is waited for.
+- **Longest command**: how long one command may go on, quiet or not, without
+  getting back to the prompt. 30 minutes unless set. It ends output that
+  never stops.
+
+Both are in seconds, from 1 to 86400 (a day), and appear in the pre-flight
+step of a snippet job. Leave one empty to use the platform's, or the app's
+if the platform sets none. A job's own setting wins over its platform's,
+which wins over the app's, and each host's line in the pre-flight list says
+which applies ("Quiet time 120 s (its platform's)"). Hosts at once, the quiet
+time and the longest command are saved with the job (see
+[Saved jobs](#saved-jobs)).
+
 ## Nothing is asked mid-run
 
 A job never stops to ask you anything. A host whose key is not trusted, or
@@ -97,6 +116,19 @@ On each device a job:
    [Platform definitions](#platform-definitions));
 3. turns paging off, if the platform needs it;
 4. sends the snippet one line at a time, waiting for the prompt after each.
+
+### Pagers
+
+A device that still pages (`--More--` waiting for a key) is answered: when
+the last line shown matches the platform's **Pager** pattern and the device
+stays quiet for a moment, the job sends a space, and nothing of the pager
+line (or what the device sends to erase it) is kept in the output. The built-in
+patterns match `--More--`, ` --More-- `, `-- More --`, `---(more)---`,
+`---(more 34%)---` and `<--- More --->`. A line you typed is never taken for a
+pager, and only a pager that is the whole line counts. Turning paging off with
+the platform's command is still faster; this is for devices that page anyway.
+Change `pager_pattern` for a platform in `_platforms.yaml`; blank turns the
+answering off for it.
 
 ### Stopping at the first error
 
@@ -191,6 +223,9 @@ Core interfaces:
   answers:                  # optional: values for variables no host fills
     interface: Ethernet1
   carry_on: true            # optional: carry on after errors (off if missing)
+  quiet_timeout: 120        # optional: seconds quiet before a host fails
+  command_timeout: 3600     # optional: seconds one command may take
+  parallel: 5               # optional: hosts at once
   filter: Core              # the hosts of a saved filter, by name
 Check one router:
   script: scripts/check.py  # a Python script, relative to the workspace root

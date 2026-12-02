@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::time::Instant;
 
 use super::script::{self, ScriptOptions};
-use super::{file, BackupWork, EnableSecret, JobPlan, JobStep, PlannedHost};
+use super::{file, BackupWork, EnableSecret, JobPlan, JobStep, PlannedHost, TimeoutSource};
 use crate::approvals::Approvals;
 use crate::configs::{ConfigStore, SaveOutcome};
 use crate::enrich::CollectedFacts;
@@ -453,7 +453,15 @@ struct HostRunner {
     /// While a snippet line is being sent, the watch for the device's
     /// error lines in what it answers (#156).
     watch: Option<ErrorWatch>,
+    /// The session the host's lines go to, for answering a pager (#157).
+    session: Option<SessionId>,
+    /// The line last sent, trimmed: a pager line is never the echo of it.
+    last_sent: String,
 }
+
+/// How long a pager line must stay the last thing shown before it is
+/// answered, so that a line merely passing through it is not.
+pub const PAGER_SETTLE: Duration = Duration::from_millis(200);
 
 /// The watch for error lines in the output after one snippet line.
 struct ErrorWatch {
@@ -528,6 +536,8 @@ struct Patterns {
     privilege_prompt: Option<Regex>,
     /// The platform's error lines, for a snippet that stops at them.
     errors: Option<Regex>,
+    /// The platform's pager line, as the whole line being shown (#157).
+    pager: Option<Regex>,
 }
 
 /// What came back after something was sent.
@@ -644,6 +654,8 @@ impl HostRunner {
             at: None,
             whole_lines: false,
             watch: None,
+            session: None,
+            last_sent: String::new(),
         }
     }
 
@@ -734,6 +746,16 @@ impl HostRunner {
     /// line; the host's final state.
     async fn drive(&mut self, host: &PlannedHost, session: &mut Opened, open: Open) -> HostState {
         let work = &host.work;
+        // The job's quiet time and longest command, or the platform's;
+        // else the options', which are the app's (#157).
+        if let Some(timeouts) = &host.timeouts {
+            if timeouts.quiet.source != TimeoutSource::Default {
+                self.options.command_timeout = Duration::from_secs(timeouts.quiet.seconds);
+            }
+            if timeouts.longest.source != TimeoutSource::Default {
+                self.options.command_limit = Duration::from_secs(timeouts.longest.seconds);
+            }
+        }
         let patterns = match self.patterns(host) {
             Ok(patterns) => patterns,
             Err(reason) => return failed(reason),
@@ -746,6 +768,7 @@ impl HostRunner {
             unreachable!("opened")
         };
         let id = *id;
+        self.session = Some(id);
         self.state(HostState::Running);
 
         match self.wait_for(events, &patterns, false, Expect::First).await {
@@ -946,6 +969,10 @@ impl HostRunner {
             },
             errors: match &host.work.error_patterns {
                 Some(pattern) => Some(compile(pattern.clone(), "error")?),
+                None => None,
+            },
+            pager: match &host.work.pace.pager {
+                Some(pattern) => Some(compile(format!(r"\A[ 	]*(?:{pattern})[ 	]*\z"), "pager")?),
                 None => None,
             },
         })
@@ -1206,11 +1233,25 @@ impl HostRunner {
             } else {
                 None
             };
+            let pager = answered && shown.is_none() && self.pager_shown(patterns);
             let until = match shown {
                 Some((_, settle)) => (Instant::now() + settle).min(deadline),
+                None if pager => (Instant::now() + PAGER_SETTLE).min(deadline),
                 None => deadline,
             };
             match tokio::time::timeout_at(until, events.next()).await {
+                // A pager waiting for a key: answered with a space, and
+                // nothing of it is kept (#157).
+                Err(_) if pager => {
+                    if self
+                        .session
+                        .is_none_or(|id| self.manager.write(id, b" ".to_vec()).is_err())
+                    {
+                        return Err(NoPrompt::NotSent);
+                    }
+                    self.text.clear_line();
+                    quiet_until = Instant::now() + self.options.command_timeout;
+                }
                 // Quiet at the prompt (even if only just in time).
                 Err(_) => {
                     let Some((shown, _)) = shown else {
@@ -1241,6 +1282,16 @@ impl HostRunner {
                 Ok(None) => return Err(NoPrompt::Closed(CloseReason::ClosedLocally)),
             }
         }
+    }
+
+    /// Whether the line being shown is a pager waiting for a key (#157),
+    /// and not the device's echo of the line just sent.
+    fn pager_shown(&self, patterns: &Patterns) -> bool {
+        let line = self.text.current_line();
+        patterns.pager.as_ref().is_some_and(|pager| {
+            pager.is_match(&line)
+                && (self.last_sent.is_empty() || !line.trim().ends_with(&self.last_sent))
+        })
     }
 
     /// What `line`, the line being shown, is (the prompt, or the privilege

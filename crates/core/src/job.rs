@@ -51,6 +51,7 @@ pub mod results;
 mod run;
 mod running;
 pub mod script;
+mod settings;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -85,6 +86,7 @@ pub use run::{
 pub(crate) use run::{host_key_refused, login_question_refused};
 pub use running::{FollowedRun, RunningJobs, APP_CLOSED, APP_CLOSE_WAIT};
 pub use script::{ScriptOptions, ScriptTargets, SCRIPT_OUTPUT};
+pub use settings::{HostTimeouts, JobSettings, Timeout, TimeoutSource};
 
 /// Which hosts a job runs on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +193,8 @@ pub struct JobPlan {
     /// [`DEFAULT_PARALLEL`], or [`DEFAULT_FILE_PARALLEL`] for sending a
     /// file.
     pub default_parallel: usize,
+    /// What the job sets for itself ([`JobPlan::with_settings`], #157).
+    pub settings: JobSettings,
 }
 
 /// The local file a file job sends, as planned.
@@ -239,6 +243,28 @@ enum ScriptRun {
 }
 
 impl JobPlan {
+    /// The plan with the job's own settings (#157): each host of a snippet
+    /// or backup job gets the job's quiet time and longest command where
+    /// the job sets them, else its platform definition's, else the app's
+    /// (see [`HostTimeouts`]), and the default of hosts at once is the
+    /// job's if set. Replaces settings given before; refused if one is out
+    /// of range.
+    pub fn with_settings(mut self, settings: &JobSettings) -> Result<Self, PlanError> {
+        settings.check().map_err(PlanError::Settings)?;
+        self.default_parallel = settings.parallel.unwrap_or(if self.file.is_some() {
+            DEFAULT_FILE_PARALLEL
+        } else {
+            DEFAULT_PARALLEL
+        });
+        for host in &mut self.hosts {
+            if host.timeouts.is_some() {
+                host.timeouts = Some(HostTimeouts::resolve(&host.work.pace, settings));
+            }
+        }
+        self.settings = settings.clone();
+        Ok(self)
+    }
+
     /// Whether [`start`] can run it: something runs and no variable is
     /// missing.
     pub fn ready(&self) -> bool {
@@ -433,6 +459,10 @@ pub struct PlannedHost {
     /// an error (#156).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub on_error: Option<ErrorRule>,
+    /// For a snippet or config backup job: the two times the host runs
+    /// with and where each comes from (#157).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeouts: Option<HostTimeouts>,
     /// Set by [`JobPlan::check_host_keys`] when a host key the run checks
     /// is not trusted yet: advice only, the run decides.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -554,6 +584,8 @@ struct HostWork {
     /// the platform's error lines (#156). `None`: nothing stops the host
     /// (carry on, or the platform has none).
     error_patterns: Option<String>,
+    /// What the platform definition says of pagers and timeouts (#157).
+    pace: Pace,
     /// For a config backup: what fetches the configuration.
     backup: Option<BackupWork>,
     /// For filling in from devices: the NAPALM driver.
@@ -573,6 +605,31 @@ struct HostWork {
     /// run sends them: a job runs the host only if it is built in or
     /// approved ([`Approvals::trusts`]).
     platform: Option<PlatformInUse>,
+}
+
+/// The definition's pager pattern and timeouts, as a host's run uses them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Pace {
+    /// The pattern of a pager's line, to answer with a space.
+    pager: Option<String>,
+    /// The definition's quiet time in seconds.
+    quiet: Option<u64>,
+    /// The definition's longest command in seconds.
+    longest: Option<u64>,
+}
+
+impl Pace {
+    fn of(definition: &PlatformDefinition) -> Self {
+        let seconds = |text: &Option<String>| {
+            text.as_deref()
+                .and_then(|text| crate::platform::parse_seconds(text).ok())
+        };
+        Self {
+            pager: given(&definition.pager_pattern),
+            quiet: seconds(&definition.quiet_timeout),
+            longest: seconds(&definition.command_timeout),
+        }
+    }
 }
 
 /// Why a host driven by `platform` is not run as approvals are now:
@@ -776,6 +833,9 @@ pub enum PlanError {
     /// Sending a file that cannot be read here.
     #[error("the file {path} cannot be sent: {reason}")]
     LocalFile { path: String, reason: String },
+    /// A job setting out of range (#157).
+    #[error("{0}")]
+    Settings(String),
 }
 
 /// Works out the pre-flight list of running `step` on `target`, connecting
@@ -839,6 +899,7 @@ pub fn plan(
         },
         file,
         unapproved_platforms: Vec::new(),
+        settings: JobSettings::default(),
     };
     for id in target_hosts(workspace, target)? {
         let Some(host) = workspace.resolve_host(&id) else {
@@ -885,6 +946,8 @@ pub fn plan(
                         }),
                         _ => None,
                     },
+                    timeouts: matches!(step, JobStep::Snippet { .. } | JobStep::ConfigBackup)
+                        .then(|| HostTimeouts::resolve(&work.pace, &JobSettings::default())),
                     work,
                 });
             }
@@ -1010,7 +1073,7 @@ pub fn plan_saved(
     if let Some(problem) = saved_job_problem(workspace, job) {
         return Err(problem);
     }
-    let plan = plan(workspace, profiles, &job.target, &job.step)?;
+    let plan = plan(workspace, profiles, &job.target, &job.step)?.with_settings(&job.settings)?;
     Ok((job.target.clone(), plan))
 }
 
@@ -1127,6 +1190,7 @@ fn runnable(
             } => given(&definition.error_patterns),
             _ => None,
         },
+        pace: Pace::of(definition),
         backup,
         napalm_driver: None,
         remote: None,
@@ -1169,6 +1233,7 @@ fn script_runnable(
         lines: Vec::new(),
         shown_lines: Vec::new(),
         error_patterns: None,
+        pace: Pace::default(),
         backup: None,
         napalm_driver: None,
         remote: None,
@@ -1231,6 +1296,7 @@ fn enrich_runnable(
         lines: Vec::new(),
         shown_lines: Vec::new(),
         error_patterns: None,
+        pace: Pace::default(),
         backup: None,
         napalm_driver: Some(driver),
         remote: None,
@@ -1347,6 +1413,7 @@ fn file_runnable(
         lines: Vec::new(),
         shown_lines: Vec::new(),
         error_patterns: None,
+        pace: Pace::default(),
         backup: None,
         napalm_driver: None,
         remote: Some(crate::files::join_path(&folder, name)),

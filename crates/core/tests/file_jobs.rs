@@ -1004,6 +1004,7 @@ async fn the_kept_run_holds_the_file_its_hashes_and_each_host_and_cannot_be_save
             step,
             target: folder("Site"),
             ignored_answers: Vec::new(),
+            settings: Default::default(),
         },
     );
     let message = refused.unwrap_err().to_string();

@@ -23,6 +23,9 @@
     ["Prompt", "prompt"],
     ["Ignored lines", "ignoredLines"],
     ["Error patterns", "errorPatterns"],
+    ["Pager", "pagerPattern"],
+    ["Quiet time (s)", "quietTimeout"],
+    ["Longest command (s)", "commandTimeout"],
     ["File folder", "fileFolder"],
   ];
 

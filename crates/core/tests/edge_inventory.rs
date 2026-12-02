@@ -222,6 +222,9 @@ fn edit(workspace: &mut Workspace, kind: &Kind) -> Option<Result<(), EditError>>
                 ignored_lines: None,
                 file_folder: None,
                 error_patterns: None,
+                pager_pattern: None,
+                quiet_timeout: None,
+                command_timeout: None,
             },
         ),
         "_filters.yaml" => workspace.save_filter(&SavedFilter {
@@ -241,6 +244,7 @@ fn edit(workspace: &mut Workspace, kind: &Kind) -> Option<Result<(), EditError>>
                     path: String::new(),
                 },
                 ignored_answers: Vec::new(),
+                settings: Default::default(),
             },
         ),
         "_snippets.yaml" => workspace.save_snippet(

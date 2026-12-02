@@ -765,6 +765,7 @@ fn filling_in_cannot_be_saved_as_a_job() {
             step: JobStep::Enrich,
             target: site(),
             ignored_answers: Vec::new(),
+            settings: Default::default(),
         },
     );
     assert!(matches!(refused, Err(EditError::Invalid(_))), "{refused:?}");

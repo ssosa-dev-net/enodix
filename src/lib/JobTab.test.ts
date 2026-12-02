@@ -22,6 +22,9 @@ const MINE: PlatformInUse = {
     showConfig: null,
     ignoredLines: null,
     errorPatterns: null,
+    pagerPattern: null,
+    quietTimeout: null,
+    commandTimeout: null,
     fileFolder: "/stage",
   },
   source: "workspace",
@@ -65,6 +68,7 @@ function planned(id: number, step: JobStep, approved: boolean): ShownPlan {
     missingVariables: [],
     file: step.kind === "sendFile" ? { name: "image.bin", size: 5 } : undefined,
     defaultParallel: step.kind === "sendFile" ? 3 : 10,
+    settings: {},
     unapprovedPlatforms: approved ? [] : [MINE],
   } as ShownPlan;
 }
@@ -201,4 +205,52 @@ test("pre-flight says which error rule applies to each snippet host (#156)", asy
   );
   expect(text("r2.yaml")).toContain("Carries on after errors");
   expect(text("r3.yaml")).toContain("No error patterns");
+});
+
+test("pre-flight shows each host's times and where they come from, and sets the job's own (#157)", async () => {
+  const plan = planned(1, SNIPPET, true);
+  plan.hosts = [
+    {
+      ...plan.hosts[0],
+      timeouts: {
+        quiet: { seconds: 120, source: "platform" },
+        longest: { seconds: 1800, source: "default" },
+      },
+    },
+  ];
+  shell.answer("job_plan", () => planned(2, SNIPPET, true));
+  const subject = addDraft({
+    kind: "snippet",
+    target: { kind: "folder", path: "" },
+    label: "lab",
+    planned: plan,
+  });
+  component = mount(JobTab, {
+    target: document.body.appendChild(document.createElement("div")),
+    props: { subject, onclose: () => {} },
+  });
+  await settle();
+
+  const row = document.querySelector('[data-job-host="r1.yaml"]');
+  expect(row?.textContent).toContain("Quiet time 120 s (its platform's)");
+  expect(row?.textContent).toContain("longest command 1800 s (the default)");
+
+  const quiet = document.querySelector<HTMLInputElement>(
+    '[name="job-quiet-timeout"]',
+  )!;
+  expect(quiet.placeholder).toBe("60");
+  quiet.value = "300";
+  quiet.dispatchEvent(new Event("input", { bubbles: true }));
+  quiet.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  const calls = shell.called("job_plan");
+  expect(calls[calls.length - 1].args).toMatchObject({
+    settings: { quietTimeout: 300 },
+  });
+
+  quiet.value = "0";
+  quiet.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
+  expect(quiet.getAttribute("aria-invalid")).toBe("true");
+  expect(start().disabled).toBe(true);
 });

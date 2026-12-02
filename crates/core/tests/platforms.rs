@@ -32,6 +32,9 @@ fn definition(name: &str, prompt: &str) -> PlatformDefinition {
         ignored_lines: None,
         file_folder: None,
         error_patterns: None,
+        pager_pattern: None,
+        quiet_timeout: None,
+        command_timeout: None,
     }
 }
 

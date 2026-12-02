@@ -421,7 +421,7 @@ platform: Option<Effective<String>>` (`None` when nothing sets it).
 - Platform definitions (#41, `src/platform.rs`, `src/workspace/platforms.rs`).
   `PlatformDefinition { name, other_names, prompt, disable_paging,
 privilege_command, privilege_prompt, show_config, ignored_lines,
-file_folder, error_patterns }`
+file_folder, error_patterns, pager_pattern, quiet_timeout, command_timeout }`
   (camelCase over IPC; patterns = `prompt`, `privilege_prompt`,
   `ignored_lines`, `error_patterns` (#156), `regex` syntax; `check()` names
   each bad one). `error_patterns` is one regex matched per output line of
@@ -433,7 +433,13 @@ file_folder, error_patterns }`
   editor. The built-in values of a built-in definition the workspace
   changes are not in the digest of one it does not change, but a changed
   definition now carries them, so approvals of changed built-ins given
-  before #156 ask once more. Only checked against IOS-style output on
+  before #156 ask once more. `pager_pattern` (a regex, matched against the
+  whole last line of a pager, #157; built in `PAGER` for all six),
+  `quiet_timeout` and `command_timeout` (whole seconds as text, 1 to 86400,
+  `platform::parse_seconds`; a job's own setting wins, see `jobs.md`) are
+  optional keys of `_platforms.yaml` too, in the digest and in
+  `PlatformReview` and the Platforms editor; approvals of changed built-ins
+  given before #157 ask once more. Only checked against IOS-style output on
   the in-process test server and, via `lab_error_stop`, on the lab
   (not run by the implementer).
   `check()` since #89 also refuses `platform::invisible` characters
