@@ -32,6 +32,7 @@
   } from "./lib/SessionMenu.svelte";
   import SnippetVariables from "./lib/SnippetVariables.svelte";
   import StatusLine from "./lib/StatusLine.svelte";
+  import ButtonBar from "./lib/ButtonBar.svelte";
   import TerminalSession from "./lib/TerminalSession.svelte";
   import {
     editLayout,
@@ -762,6 +763,14 @@
     void closeSessionWindow().catch((reason) => (error = String(reason)));
   }
 
+  /** The active terminal's session, while connected: whose pins the button
+   * bar shows (#107). */
+  const buttonSession = $derived(
+    activeTab !== null && states[activeTab] === "connected"
+      ? (terminals[activeTab]?.sessionId() ?? null)
+      : null,
+  );
+
   /** The palette's snippets go to the active terminal, while connected. */
   const snippetTarget = $derived(
     activeTab !== null && states[activeTab] === "connected"
@@ -1174,6 +1183,12 @@
       <p class="note" role="alert" data-session-window-error>{error}</p>
     {/if}
   </div>
+  <ButtonBar
+    source={buttonSession === null ? null : { session: buttonSession }}
+    onsend={(name) => {
+      if (activeTab !== null) void sendSnippet(activeTab, name);
+    }}
+  />
   <StatusLine
     vault={null}
     session={statusSession}
@@ -1229,7 +1244,7 @@
     position: fixed;
     inset: 0;
     display: grid;
-    grid-template-rows: minmax(0, 1fr) auto;
+    grid-template-rows: minmax(0, 1fr) auto auto;
     background: var(--bg);
   }
 

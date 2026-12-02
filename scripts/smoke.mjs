@@ -6244,6 +6244,49 @@ async function snippets({
     async () => !(await exists("[data-snippet]")),
   );
   step("a snippet written on disk showed in the panel");
+
+  // The button bar (#107): a snippet the host pins (by a name in another
+  // case) is a button under the terminal; a click sends it as a key does,
+  // and the bar can be hidden and brought back.
+  const hostText = readFileSync(hostFile, "utf8");
+  writeFileSync(file, "Bar check: later 0 bar-click-ok\n");
+  writeFileSync(hostFile, `${hostText}buttons: [bar check, No such snippet]\n`);
+  const bar = "[data-button-bar]";
+  await until("the button bar", () =>
+    exists(`${bar} [data-button="bar check"]`),
+  );
+  if (
+    !(await exists(
+      `${bar} [data-button="No such snippet"][aria-disabled=true]`,
+    ))
+  )
+    fail("a pin naming no snippet is not shown disabled");
+  const barSends = async () => {
+    const shown = await screen();
+    return [...shown.matchAll(/(?<!later 0 )bar-click-ok/g)].length;
+  };
+  await clickOn(`${bar} [data-button="bar check"]`);
+  await until("the button's output", async () => (await barSends()) >= 1);
+  await sleep(1500);
+  if ((await barSends()) !== 1)
+    fail("the button sent its snippet more than once");
+  await screenshot("button-bar");
+  step("a snippet pinned on a host showed as a button, and a click sent it");
+
+  await clickOn("[data-button-bar-hide]");
+  await until("the bar hidden", async () => !(await exists(bar)));
+  if (!(await exists("[data-button-bar-folded] [data-button-bar-show]")))
+    fail("a hidden bar has no way back");
+  await clickOn("[data-button-bar-show]");
+  await until("the bar shown again", () => exists(bar));
+  step("the button bar was hidden and shown again");
+
+  writeFileSync(hostFile, hostText);
+  rmSync(file);
+  await until("the bar gone with the pins", async () => !(await exists(bar)));
+  await evaluate(
+    `document.querySelector("${SHOWN_SESSION} .xterm textarea")?.focus()`,
+  );
   // Steps, on the session the parts above left open (its host file is
   // still there, and the test server's shell).
   await snippetSteps({ evaluate, text, screen, type, screenshot, step });

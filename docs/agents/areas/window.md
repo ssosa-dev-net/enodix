@@ -562,6 +562,10 @@ reconnect|new-connection|multi-send|end-group|send-break]`, Escape/outside click
   changes in `pending` and reapplies them over every answer from the
   core, so an older answer cannot undo a newer change. Smoke:
   `sidePanels` (widens the window to 1400 px).
+- Button bar (#107): `ButtonBar.svelte` in a row between the panes and
+  `StatusLine` in both windows (grid rows `1fr auto auto`); details in
+  `terminal.md`. Hidden per window (`barHidden.svelte.ts`); `interface.md`
+  lists it.
 - Details sheet (#64). No right column: `DetailsSheet.svelte`
   (`section.side[data-details-sheet=host|folder]`, so smoke selectors
   `.side …` still reach the details) lies over the lower part of the

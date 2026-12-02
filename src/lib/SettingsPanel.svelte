@@ -1081,6 +1081,23 @@
       </p>
     </section>
   {/if}
+
+  {#if (effective?.buttons ?? []).length > 0}
+    <section aria-label="Buttons" data-buttons-setting>
+      <h4>Buttons</h4>
+      {#each effective?.buttons ?? [] as pin (pin.value)}
+        <div class="link" data-button-pin={pin.value}>
+          <span class="name">{pin.value}</span>
+          <span class="origin">{describeOrigin(pin.origin, item)}</span>
+        </div>
+      {/each}
+      <p class="note">
+        Snippets on the button bar under the terminal; set in the workspace
+        files under <code>buttons</code>, and for a platform in
+        <code>_buttons.yaml</code>.
+      </p>
+    </section>
+  {/if}
 {/if}
 
 <style>

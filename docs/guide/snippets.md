@@ -133,6 +133,39 @@ Steps run on one session at a time. They are not sent to a
 [multi-send](multi-send.md) group (take the tab out of the group to run
 them), and not run in a job.
 
+## Pin snippets to a button bar
+
+The few commands you use all day can sit in a row of buttons under the
+terminals. A host, a folder or a platform **pins** snippets by name, and the
+bar shows the pins of the session you are in:
+
+```yaml
+# a host file, or a folder's _folder.yaml
+buttons: [Show version, Interface errors]
+```
+
+```yaml
+# _buttons.yaml at the workspace root: pins for a platform
+eos: [Show version, Interface errors]
+ios: Show version
+```
+
+Pins live in the workspace, so a team shares them. The bar lists the host's
+own pins first, then those of its folder and the folders above, then its
+platform's; a name already listed is not listed twice. The platform is
+matched by its name, ignoring case.
+
+A button shows the snippet's name; hover for its first line, or the number of
+steps. A click sends the snippet exactly as a key bound to it does: text goes
+through the paste path (with its confirmations and line delay), a snippet
+with steps asks to run them and a production host asks first, and in the
+multi-send group it goes to every member. A pin naming no snippet stays on
+the bar, dimmed, and says so when you hover it. The Tab key reaches the
+buttons.
+
+**Hide** (the arrow at the bar's right end) folds the bar away in that window
+only; a **Buttons** strip brings it back. With no pins there is no bar.
+
 ## Run a snippet as a job
 
 Sending to a terminal is interactive: you see the output, and a prompt can

@@ -430,6 +430,9 @@ platform: Option<Effective<String>>` (`None` when nothing sets it).
   `eos`, `Europe/Madrid/core-r1` its own `srlinux`), `search.rs`,
   `filters.rs`, `snippets.rs`. Smoke: `editInventory` sets/clears it on
   a host and sets it on a folder. Resolving it to a definition: #41.
+- Button pins (#107): the `buttons` setting (list of snippet names; merged
+  nearest level first, deduped ignoring case, `EffectiveSettings.buttons`)
+  and the root file `_buttons.yaml` for platforms; see `terminal.md`.
 - Platform definitions (#41, `src/platform.rs`, `src/workspace/platforms.rs`).
   `PlatformDefinition { name, other_names, prompt, disable_paging,
 privilege_command, privilege_prompt, show_config, ignored_lines,

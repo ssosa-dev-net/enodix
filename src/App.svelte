@@ -91,6 +91,7 @@
   import TerminalSession from "./lib/TerminalSession.svelte";
   import SessionMenu, { type SessionAction } from "./lib/SessionMenu.svelte";
   import StatusLine from "./lib/StatusLine.svelte";
+  import ButtonBar from "./lib/ButtonBar.svelte";
   import { jumpHostOf } from "./lib/ways";
   import UnlockVault from "./lib/UnlockVault.svelte";
   import UpdateNotice from "./lib/UpdateNotice.svelte";
@@ -2754,6 +2755,12 @@
       </div>
     {/if}
   </div>
+  <ButtonBar
+    source={snippetTab === null
+      ? null
+      : { host: liveHost(sessions[snippetTab]) }}
+    onsend={(name) => void sendSnippet(name)}
+  />
   <StatusLine
     vault={profiles.vault}
     session={statusSession}
@@ -2970,7 +2977,7 @@
   .window {
     height: 100%;
     display: grid;
-    grid-template-rows: minmax(0, 1fr) auto;
+    grid-template-rows: minmax(0, 1fr) auto auto;
   }
 
   .layout {

@@ -45,6 +45,10 @@ it, and the terminals in tabs and split panes.
   notice, the vault card and the restore bar's card are laid out in one
   column, one above the other, so none covers another at any window width.
   The column scrolls when they outgrow the window.
+- **Button bar** (under the terminals, over the status line): the snippets the
+  active session's host, folder or platform pins (see snippets.md), one click
+  each. The arrow at its right folds it away in this window, in session
+  windows too; a **Buttons** strip brings it back. No pins, no bar.
 - **Side view**: what the rail selected, resizable by its edge
   (double-click resets it). The side view, its width and whether it is
   folded are remembered.

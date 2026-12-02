@@ -264,6 +264,33 @@ cancel]`; hiding or closing its tab drops it, and shortcuts stay on
   pasted text, so the shell inserts rather than runs it (as for any
   paste). Svelte gotcha: a `{@const}` destructured from state re-derives,
   so read it before clearing that state in a handler.
+- Button bar (#107, `workspace/buttons.rs`, `ButtonBar.svelte`). Pins are
+  snippet names, never text: `Settings.buttons` (key `buttons`, one name or
+  a list; host files and `_folder.yaml`, inherited) and `_buttons.yaml`
+  (platform name -> names; `BUTTONS_FILE`, a root file, in `kind.rs`
+  `ROOT_FILES`, compared in `refresh`). `Workspace::host_buttons(id)` ->
+  `[HostButton { pin, source: host|folder{path}|platform{name}, snippet:
+  Option<ButtonSnippet { name, first_line, steps }>, problem }]`: host, then
+  folders nearest first (`EffectiveSettings.buttons`), then the platform
+  (list key equal ignoring case, or a name or other name of the same
+  definition), each name once ignoring case; a pin naming no snippet stays
+  with `problem` set. Shell: `snippet_buttons {host}`, `session_buttons {id}`
+  (as `session_snippet_expand`). Interface: **no send path of its own**: a
+  click calls the window's `sendSnippet(name)` that a key-bound snippet
+  calls (`App.svelte`: active connected tab; `SessionWindow.svelte`: its
+  active tab), so text goes through `pasteText`, steps through `runSteps`
+  and its gates, the group through `pasteEach`, production asks as for a key.
+  Markers: `[data-button-bar=<n>]` (role toolbar), `[data-button=<pin>]`
+  (`aria-disabled` when no snippet; title = problem, first line or "N
+  steps"; `data-button-steps`, `data-button-source`), `[data-button-bar-hide]`,
+  folded `[data-button-bar-folded] [data-button-bar-show]`. Hidden is per
+  window: `barHidden.svelte.ts`, `localStorage` under the window's label
+  (try/catch; kept for the run only when unavailable). The bar sits over the
+  status line across the whole window (not inside the panes, whose rects
+  `PaneRects` measures). Limits: pins are edited in the files (the Settings
+  panel lists them read-only, as forwards); a platform's list is not in the
+  platform definition, so it is not part of its digest. Tests:
+  `tests/button_bar.rs`, `ButtonBar.test.ts`. Smoke: in `snippets`.
 - Environment marking and paste safety (#23, `src/paste.rs`).
   `PasteSafety { environment, line_delay_ms }` (camelCase over IPC;
   `Default` = quick connect) = `ResolvedHost::paste_safety()`;
