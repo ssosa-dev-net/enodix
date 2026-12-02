@@ -4,7 +4,7 @@
 // job and a file job into the definition's file folder.
 
 import { mount, unmount } from "svelte";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import JobTab from "./JobTab.svelte";
 import { addDraft, type JobKind } from "./jobTabs.svelte";
 import type { JobStep, ShownPlan } from "./jobs";
@@ -48,6 +48,7 @@ const SEND: JobStep = {
 function planned(id: number, step: JobStep, approved: boolean): ShownPlan {
   return {
     id,
+    digest: "",
     step,
     hosts: [
       {
@@ -341,5 +342,117 @@ test("a saved job whose hosts at once equal the default keeps them when saved ag
   const saved = shell.called("saved_job_save");
   expect(saved[saved.length - 1].args).toMatchObject({
     job: { settings: { parallel: 10 } },
+  });
+});
+
+/** A plan of two snippet hosts whose lines are filled per host (#158). */
+function withLines(): ShownPlan {
+  const plan = planned(1, SNIPPET, true);
+  plan.digest = "digest-1";
+  const line = (kind: string, text: string) => ({ kind, text }) as never;
+  plan.hosts = [
+    {
+      ...plan.hosts[0],
+      lines: [
+        line("privilege", "enable"),
+        line("enableSecret", "(hidden)"),
+        line("paging", "terminal length 0"),
+        line("line", "no ip route 0.0.0.0 0.0.0.0 192.0.2.254"),
+      ],
+    },
+    {
+      ...plan.hosts[0],
+      id: "r2.yaml",
+      name: "r2",
+      differs: true,
+      lines: [line("line", "no ip route 0.0.0.0 0.0.0.0 192.0.2.99")],
+    },
+  ];
+  return plan;
+}
+
+function mountPlan(plan: ShownPlan) {
+  const subject = addDraft({
+    kind: "snippet",
+    target: { kind: "folder", path: "" },
+    label: "lab",
+    planned: plan,
+  });
+  component = mount(JobTab, {
+    target: document.body.appendChild(document.createElement("div")),
+    props: { subject, onclose: () => {} },
+  });
+}
+
+test("a host's row opens the exact lines it will be sent and marks the host that differs (#158)", async () => {
+  mountPlan(withLines());
+  await settle();
+
+  expect(document.querySelector("[data-job-lines='r1.yaml']")).toBe(null);
+  expect(document.querySelector("[data-job-differs='r1.yaml']")).toBe(null);
+  expect(document.querySelector("[data-job-differs='r2.yaml']")).not.toBe(null);
+
+  document
+    .querySelector<HTMLButtonElement>("[data-job-lines-toggle='r1.yaml']")!
+    .click();
+  await settle();
+  const open = document.querySelector("[data-job-lines='r1.yaml']")!;
+  expect(
+    [...open.querySelectorAll("li code")].map((code) => code.textContent),
+  ).toEqual([
+    "enable",
+    "(hidden)",
+    "terminal length 0",
+    "no ip route 0.0.0.0 0.0.0.0 192.0.2.254",
+  ]);
+  expect(
+    [...open.querySelectorAll("li")].map((li) => li.dataset.jobLineKind),
+  ).toEqual(["privilege", "enableSecret", "paging", "line"]);
+
+  document
+    .querySelector<HTMLButtonElement>("[data-job-lines-toggle='r1.yaml']")!
+    .click();
+  await settle();
+  expect(document.querySelector("[data-job-lines='r1.yaml']")).toBe(null);
+});
+
+test("Copy all as text copies every host's lines, secrets hidden (#158)", async () => {
+  const write = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    value: { writeText: write },
+    configurable: true,
+  });
+  mountPlan(withLines());
+  await settle();
+
+  document
+    .querySelector<HTMLButtonElement>("[data-job-copy-all] button")!
+    .click();
+  await settle();
+  expect(write).toHaveBeenCalledWith(
+    [
+      "# r1",
+      "enable",
+      "(hidden)",
+      "terminal length 0",
+      "no ip route 0.0.0.0 0.0.0.0 192.0.2.254",
+      "",
+      "# r2",
+      "no ip route 0.0.0.0 0.0.0.0 192.0.2.99",
+    ].join("\n"),
+  );
+});
+
+test("Start passes back the digest the pre-flight showed (#158)", async () => {
+  shell.answer("jobs_live", () => []);
+  shell.answer("job_start", () => ({ id: 1, run: "run-1" }));
+  mountPlan(withLines());
+  await settle();
+
+  start().click();
+  await settle();
+  expect(shell.called("job_start")[0]?.args).toMatchObject({
+    plan: 1,
+    previewed: "digest-1",
   });
 });

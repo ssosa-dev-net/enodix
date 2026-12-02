@@ -2007,6 +2007,9 @@ impl JobPlans {
 #[serde(rename_all = "camelCase")]
 struct ShownPlan {
     id: PlanId,
+    /// What identifies exactly what the job sends; `job_start` takes it back
+    /// (#158).
+    digest: String,
     #[serde(flatten)]
     plan: JobPlan,
 }
@@ -2094,7 +2097,8 @@ fn keep_plan(
     };
     let plan = kept.plan.clone();
     let id = plans.lock().keep(kept);
-    Ok(ShownPlan { id, plan })
+    let digest = plan.digest();
+    Ok(ShownPlan { id, digest, plan })
 }
 
 /// The pre-flight list of running `step` on `target` in the open
@@ -2282,6 +2286,7 @@ async fn job_start(
     confirmed_production: Vec<HostId>,
     parallel: Option<usize>,
     label: String,
+    previewed: String,
 ) -> Result<StartedJob, String> {
     let root = shell
         .workspace()
@@ -2321,6 +2326,9 @@ async fn job_start(
         configs: Some(configs.0.clone()),
         script,
         approvals: shell.approvals.clone(),
+        // The lines the pre-flight showed: a plan that sends others is
+        // refused (#158).
+        previewed: Some(previewed),
         ..JobOptions::default()
     };
     // A start that would be refused keeps no run.

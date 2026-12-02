@@ -1120,3 +1120,38 @@ NewLiveJob { id, workspace (root), run, label, target, plan })`,
   size and modification time is not seen until the app restarts; the
   interface still receives every run whole over IPC each time it lists
   (not measured).
+
+## Pre-flight lines and the plan digest (#158)
+
+- `PlannedHost::lines` (`Vec<PlannedLine { kind: LineKind, text }>`) and
+  `PlannedHost::differs` are set by `JobPlan::fill_lines` at the end of
+  `job::plan` (so `plan_again` and `plan_saved` get them), for snippet and
+  config backup jobs only; empty while `missing_variables` is not. The
+  order is what `run.rs` `drive` sends: privilege command, then the enable
+  secret (`LineKind::EnableSecret`, only when the profile has one and the
+  platform has a privilege command; the run types it only if the device
+  asks), the paging command once, the snippet's lines (`shown_lines`, the
+  secret-looking answers hidden), or the backup's show command (`Show`).
+  Both come from `PlannedHost::sent`, which also gives the unhidden text.
+- `differs`: a host's unhidden sending differs from the commonest one
+  (earliest group on a tie). Compared unhidden, shown as a bool only.
+- `JobPlan::digest()`: SHA-256 over each host's id, its unhidden sent
+  lines and kinds (the enable secret included, as hash input), its error
+  patterns and its pager pattern. Not serialised by the core; the shell's
+  `ShownPlan` adds `digest`, the interface keeps it (`ShownPlan.digest`)
+  and `job_start` takes it back as `previewed`, which becomes
+  `JobOptions::previewed` (`Option<String>`; `None` = not checked, as for
+  the CLI). `job::check` returns `StartError::Changed` when it differs,
+  before anything is recorded or started. Note the shell keeps the plan
+  under its id and never changes it, so in the app this guards the
+  hand-off (a wrong plan, an interface bug); the check is the core's so a
+  caller that plans again cannot start it unshown.
+- Interface: `JobTab.svelte` per-host `data-job-lines-toggle`, the opened
+  row `data-job-lines` (`li[data-job-line-kind] code`), `data-job-differs`,
+  `data-job-copy-all` (a `CopyButton` of `allLinesText`, in `jobs.ts`).
+- Known limit: `JobPlan`'s serialised `step.answers` still holds the
+  answers the user typed (as before this ticket); only the lines hide them.
+- Tests: `tests/preflight_lines.rs`; `JobTab.test.ts`; smoke steps in the
+  job pre-flight section (open lines, filled variable, copy all). Not
+  verified: the smoke test (not run in this lane).
+

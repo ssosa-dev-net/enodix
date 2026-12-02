@@ -144,6 +144,56 @@ export interface PlannedHost {
    * will refuse it unless the key is trusted first. Advice; the run decides.
    */
   hostKeys?: HostKeyWarning;
+  /**
+   * For a snippet or config backup job: what the host will be sent, in
+   * order, with the secrets hidden (#158). Empty while variables are missing.
+   */
+  lines?: PlannedLine[];
+  /** Whether those lines differ from what most hosts get. */
+  differs?: boolean;
+}
+
+/** What a line of a host's pre-flight is for. */
+export type LineKind =
+  "privilege" | "enableSecret" | "paging" | "line" | "show";
+
+/** One thing a host will be sent, as pre-flight shows it. */
+export interface PlannedLine {
+  kind: LineKind;
+  /** The text, with secrets replaced by the hidden mark. */
+  text: string;
+}
+
+/** What a line is for, in words (a snippet's own lines have none). */
+export function lineLabel(kind: LineKind): string {
+  switch (kind) {
+    case "privilege":
+      return "enable";
+    case "enableSecret":
+      return "enable secret, if asked";
+    case "paging":
+      return "paging";
+    case "show":
+      return "show config";
+    default:
+      return "";
+  }
+}
+
+/** One host's lines as text, one per line (secrets hidden). */
+export function hostLinesText(host: PlannedHost): string {
+  return (host.lines ?? []).map((line) => line.text).join("\n");
+}
+
+/**
+ * Every host's lines as text for "Copy all as text": each host under its
+ * name, a blank line between hosts (secrets hidden).
+ */
+export function allLinesText(plan: JobPlan): string {
+  return plan.hosts
+    .filter((host) => (host.lines ?? []).length > 0)
+    .map((host) => `# ${host.name}\n${hostLinesText(host)}`)
+    .join("\n\n");
 }
 
 /** The rule a snippet job applies to a host's errors (#156). */
@@ -268,6 +318,11 @@ export type JobEvent =
  */
 export interface ShownPlan extends JobPlan {
   id: number;
+  /**
+   * What identifies exactly what the job will send; Start passes it back
+   * and the core refuses a plan that sends anything else (#158).
+   */
+  digest: string;
 }
 
 /** Works out the pre-flight list (connects to nothing). */
@@ -312,9 +367,11 @@ export function startJob(
   confirmedProduction: string[],
   parallel: number,
   label: string,
+  previewed: string,
 ) {
   return invoke<StartedJob>("job_start", {
     plan,
+    previewed,
     confirmedProduction,
     parallel,
     label,

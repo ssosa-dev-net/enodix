@@ -193,7 +193,13 @@ export async function launchJob(
   parallel: number,
 ): Promise<LiveJob> {
   void startLiveJobs();
-  const begun = await startJob(plan.id, confirmedProduction, parallel, label);
+  const begun = await startJob(
+    plan.id,
+    confirmedProduction,
+    parallel,
+    label,
+    plan.digest,
+  );
   // Its announcement can come after the answer.
   let job = liveJobs.jobs.find((entry) => entry.id === begun.id);
   if (!job) {
