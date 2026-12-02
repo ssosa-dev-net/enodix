@@ -152,6 +152,8 @@ host's profile last logged in at:
   where the host was when it asks about the new address's key.
 - **The automatic reconnect** stops when the address changed while it
   waited, and says why; press Enter to connect, and be asked as above.
+- **A password you typed** for a session is asked about the same way when
+  you reconnect by hand after the host's address changed.
 - **A job** skips such a host, with the reason: connect to it once from the
   Hosts view to confirm the address.
 
@@ -165,7 +167,8 @@ copy of the folder, or another workspace that writes the same id, would
 reach them. The first folder an id is opened from may use its profiles;
 the same id opened from another folder shows a card at the bottom of the
 window: **Use them here** lets that folder use them from now on, **Not
-now** leaves its hosts asking for the login as if no profile were set up.
+now** leaves its hosts asking for the login as if no profile were set up,
+and its named secrets cannot be read or changed from there.
 To make a copy a workspace of its own instead, delete its
 `_workspace.yaml`.
 

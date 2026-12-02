@@ -14,10 +14,10 @@ use enodix_core::configs::{
     BackedUpHost, ConfigSearch, ConfigSearchResults, ConfigStore, ConfigVersion, HostComparison,
 };
 use enodix_core::credentials::{
-    prepare_workspace, vault_file, vault_record_file, ActiveStore, AddressChanges, AgentAccess,
-    AgentDecision, AgentEndpoint, AgentQuestion, AgentRequest, AgentServer, FolderAccess,
-    HostLogin, KeychainStore, LoginPlaces, MemoryStore, OlderVaultFile, ProfileDraft, ProfileError,
-    ProfileSummary, Profiles, Secrets, VaultError, VaultStatus,
+    prepare_workspace, vault_file, vault_record_file, ActiveStore, AddressChange, AddressChanges,
+    AgentAccess, AgentDecision, AgentEndpoint, AgentQuestion, AgentRequest, AgentServer,
+    FolderAccess, HostLogin, KeychainStore, LoginPlaces, MemoryStore, OlderVaultFile, ProfileDraft,
+    ProfileError, ProfileSummary, Profiles, Secrets, VaultError, VaultStatus,
 };
 use enodix_core::data_folders;
 use enodix_core::diff::DiffLine;
@@ -1199,7 +1199,8 @@ fn with_profiles<E: std::fmt::Display>(
     let guard = shell.workspace();
     let workspace = guard.as_ref().ok_or("no workspace is open")?;
     let profiles = shell.profiles(workspace);
-    let secrets = Secrets::new(&*shell.credentials, workspace);
+    let secrets =
+        Secrets::new(&*shell.credentials, workspace).with_places(&shell.places, workspace);
     action(&profiles, &secrets).map_err(|error| error.to_string())?;
     let text = |error: ProfileError| error.to_string();
     Ok(ProfilesView {
@@ -1448,11 +1449,16 @@ fn host_login(
     })
 }
 
-/// The user confirmed the new address of the open workspace's host `id`
-/// (and of its jump hosts): their stored logins go there from now on (#93).
+/// The user confirmed `changes`, the new addresses they were shown of the
+/// open workspace's host `id` and its jump hosts: their stored logins go
+/// there from now on (#93). Refused if the workspace moved one since.
 #[tauri::command]
-fn login_address_accept(shell: State<'_, Shell>, id: HostId) -> Result<(), String> {
-    with_open_profiles(&shell, |profiles| profiles.accept_address(&id))
+fn login_address_accept(
+    shell: State<'_, Shell>,
+    id: HostId,
+    changes: Vec<AddressChange>,
+) -> Result<(), String> {
+    with_open_profiles(&shell, |profiles| profiles.accept_address(&id, &changes))
 }
 
 /// Whether the open workspace's folder may use the credential profiles
@@ -3657,7 +3663,8 @@ struct ReconnectFailure {
     reason: String,
     advice: Option<String>,
     /// A stored password would go to a new address (#93): the interface
-    /// asks, and `login_address_accept` with its host before reconnecting.
+    /// asks, and `login_address_accept` with its host before reconnecting
+    /// with these changes as `confirmed`.
     confirm: Option<AddressChanges>,
 }
 
@@ -3700,6 +3707,7 @@ async fn session_reconnect(
     on_log_failure: Channel<String>,
     on_backup: Channel<LoginBackupOutcome>,
     automatic: Option<bool>,
+    confirmed: Option<Vec<AddressChange>>,
 ) -> Result<Reconnected, ReconnectFailure> {
     let window = calling_window(&window)?;
     let session = SessionId(id);
@@ -3714,7 +3722,12 @@ async fn session_reconnect(
             let worked_out = if automatic.unwrap_or(false) {
                 Reconnection::work_out_automatically(&origin, open.as_ref())
             } else {
-                Reconnection::work_out(&origin, open.as_ref())
+                // The address changes the user just said yes to.
+                Reconnection::work_out_confirmed(
+                    &origin,
+                    open.as_ref(),
+                    confirmed.as_deref().unwrap_or_default(),
+                )
             };
             match worked_out {
                 Err(refused) => {

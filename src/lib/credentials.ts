@@ -111,10 +111,14 @@ export function addressChangeText(change: AddressChange): string {
   return `${kind}${change.name} was ${place(change.was)} and is now ${place(change.now)}`;
 }
 
-/** The user confirmed the new address of the open workspace's host `id`
- * and its jump hosts: their stored logins go there from now on (#93). */
-export function acceptLoginAddress(id: string) {
-  return invoke<void>("login_address_accept", { id });
+/** The user confirmed the new addresses they were shown, of the open
+ * workspace's host `asked.host` and its jump hosts: their stored logins go
+ * there from now on (#93). Refused if the workspace moved one since. */
+export function acceptLoginAddress(asked: AddressChanges) {
+  return invoke<void>("login_address_accept", {
+    id: asked.host,
+    changes: asked.changes,
+  });
 }
 
 /** Whether the open workspace's folder may use the credential profiles

@@ -59,8 +59,9 @@ the workspace, or another workspace that writes the same id, would reach
 the same profiles. The first folder an id is opened from on this computer
 may use its profiles; the same id opened from another folder shows a card
 asking whether it may, and until you say yes its hosts ask for the login as
-if no profile were stored (the profiles are neither used nor changed from
-there, and the credential agent answers nothing for it). Likewise a
+if no profile were stored (the profiles and named secrets are neither
+used nor changed from there, and the credential agent answers nothing for
+it). If that file cannot be read, no folder counts as approved. Likewise a
 host's address is written in its file, so the app keeps, per workspace
 and host, the address and port its profile last logged in at: a stored
 password (or the enable secret a job types) is not sent to another address
@@ -829,7 +830,10 @@ check imports nothing before it has taken that folder off Python's path.
   address's key is not trusted yet). A host that is new to this computer,
   or whose stored profile it uses for the first time, has nothing to
   compare with: its first login is kept without a word. A typed password
-  goes where you typed it. `enodix-cli` hands a script no password whose
+  goes where you typed it; reconnecting by hand later with the same typed
+  password asks first when the address changed. Confirming keeps only the
+  address you were shown: if the workspace changes again before you
+  click, nothing is kept. `enodix-cli` hands a script no password whose
   host moved, and its tunnels refuse such a jump host. A workspace that
   writes the id of another workspace you use reaches that workspace's
   profiles only once you approve its folder (see "Where logins are kept").

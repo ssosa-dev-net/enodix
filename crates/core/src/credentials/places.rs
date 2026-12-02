@@ -19,8 +19,8 @@
 //! Both are kept in [`FILE_NAME`] in the per-user application data folder,
 //! beside the known hosts and the approvals, never in a workspace. The file
 //! is read on every check, so another window's answer counts at once. A
-//! file that cannot be read counts as holding nothing and is never
-//! overwritten.
+//! file that cannot be read is never overwritten; it approves no folder
+//! (every workspace with an identifier asks) and holds no address.
 
 use std::fmt;
 use std::fs;
@@ -64,7 +64,7 @@ impl LoginPlace {
 /// A host whose address (or port) differs from the one its credential
 /// profile was last used with on this computer. Its text is what the user
 /// reads: "r1 was 10.0.0.1 and is now 203.0.113.9".
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddressChange {
     /// The host's id and name.
@@ -222,9 +222,17 @@ impl LoginPlaces {
     }
 
     fn kept(&self) -> Kept {
+        self.kept_or_error().unwrap_or_default()
+    }
+
+    /// What is kept; an error when the file exists but cannot be read.
+    fn kept_or_error(&self) -> io::Result<Kept> {
         match &*self.lock() {
-            Store::Memory(kept) => kept.clone(),
-            Store::File(file) => read(file).unwrap_or_default(),
+            Store::Memory(kept) => Ok(kept.clone()),
+            Store::File(file) => match read(file) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Kept::default()),
+                read => read,
+            },
         }
     }
 
@@ -285,8 +293,15 @@ impl LoginPlaces {
             return FolderAccess::Approved;
         };
         let here = resolved_path(workspace.root());
-        let approved: Vec<PathBuf> = self
-            .kept()
+        let Ok(kept) = self.kept_or_error() else {
+            // A file that cannot be read approves nothing: ask (and the
+            // yes cannot be kept until the file is mended or removed).
+            return FolderAccess::Unapproved {
+                id: id.to_owned(),
+                approved: Vec::new(),
+            };
+        };
+        let approved: Vec<PathBuf> = kept
             .folders
             .into_iter()
             .filter(|kept| kept.workspace == id)

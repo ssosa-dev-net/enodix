@@ -39,7 +39,11 @@
   import HostKeyCheck from "./HostKeyCheck.svelte";
   import LogTicketQuestion from "./LogTicketQuestion.svelte";
   import AddressCheck from "./AddressCheck.svelte";
-  import { acceptLoginAddress, type AddressChanges } from "./credentials";
+  import {
+    acceptLoginAddress,
+    type AddressChange,
+    type AddressChanges,
+  } from "./credentials";
   import LoginQuestions from "./LoginQuestions.svelte";
   import RoleIcon from "./RoleIcon.svelte";
   import SessionMenu, {
@@ -750,7 +754,7 @@
    * with the host's settings and profile as they are now (#130).
    * `automatic`: the automatic reconnect (#24), refused when the host's
    * address changed while it waited (#93). */
-  function reconnect(automatic = false) {
+  function reconnect(automatic = false, confirmed: AddressChange[] = []) {
     if (!session || status.state !== "closed") return;
     const reconnecting = session;
     status = { state: "connecting" };
@@ -767,7 +771,7 @@
     backupNotKept = null;
     markReconnect();
     const requested = currentSize();
-    reconnecting.reconnect(requested, automatic).then(
+    reconnecting.reconnect(requested, automatic, confirmed).then(
       (note) => {
         if (note) noteReconnect(note);
         // The terminal may have changed size while the shell was
@@ -790,6 +794,26 @@
           advice,
         };
         addressQuestion = confirm;
+      },
+    );
+  }
+
+  /** The user said yes to the address changes `asked` (#93): kept, then
+   * a reconnect that names them. */
+  function confirmAddress(asked: AddressChanges) {
+    void acceptLoginAddress(asked).then(
+      () => {
+        addressQuestion = null;
+        reconnect(false, asked.changes);
+      },
+      (error) => {
+        addressQuestion = null;
+        status = {
+          state: "closed",
+          reason: `The new address could not be kept: ${error}`,
+          offersPasswordLogin: false,
+          negotiation: null,
+        };
       },
     );
   }
@@ -2599,22 +2623,7 @@
       {@const asked = addressQuestion}
       <AddressCheck
         changes={asked.changes}
-        ongo={() =>
-          void acceptLoginAddress(asked.host).then(
-            () => {
-              addressQuestion = null;
-              reconnect();
-            },
-            (error) => {
-              addressQuestion = null;
-              status = {
-                state: "closed",
-                reason: `The new address could not be kept: ${error}`,
-                offersPasswordLogin: false,
-                negotiation: null,
-              };
-            },
-          )}
+        ongo={() => confirmAddress(asked)}
         onstop={() => {
           addressQuestion = null;
           xterm?.focus();

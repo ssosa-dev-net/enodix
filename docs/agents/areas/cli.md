@@ -174,5 +174,7 @@ secret <ws> <name>` prints `NamedSecret`, both pretty JSON, exit 1 with
 - Where a login goes (#93): `credentials <ws> <host>` and `tunnel` build
   their `Profiles` with `LoginPlaces::in_data_folder(data_folder())`, so a
   password whose host (or jump host) moved since it last logged in on this
-  computer is refused with the change, and an unapproved folder's id gets
-  no profile (`credentials.md`).
+  computer is refused with the change (the first one hands out keeps the
+  place), and an unapproved folder's id gets no profile; `credentials
+  secret` and `netbox` read named secrets through `Secrets::with_places`,
+  refused at an unapproved folder (`credentials.md`).

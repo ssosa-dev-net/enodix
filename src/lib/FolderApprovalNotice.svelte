@@ -62,16 +62,25 @@
 {#if asked}
   <aside class="notice" aria-live="polite" data-folder-approval>
     <p class="title">Use the stored credential profiles in this folder?</p>
-    <p class="detail">
-      This workspace declares the identifier
-      <code>{visible(asked.id)}</code>, whose credential profiles on this
-      computer were approved for
-      <span data-folder-approval-folders
-        >{asked.approved.map((folder) => visible(folder)).join(", ")}</span
-      >. It may be a copy of that workspace, or another one using its identifier
-      to reach its stored passwords. Until you say yes, its hosts ask for the
-      login as if no profile were stored.
-    </p>
+    {#if asked.approved.length === 0}
+      <p class="detail" data-folder-approval-unreadable>
+        The file that keeps which folders may use the credential profiles of
+        <code>{visible(asked.id)}</code> (login-places.json in the app's data folder)
+        cannot be read, so no folder is taken as approved. Until it is mended or removed,
+        this workspace's hosts ask for the login as if no profile were stored.
+      </p>
+    {:else}
+      <p class="detail">
+        This workspace declares the identifier
+        <code>{visible(asked.id)}</code>, whose credential profiles on this
+        computer were approved for
+        <span data-folder-approval-folders
+          >{asked.approved.map((folder) => visible(folder)).join(", ")}</span
+        >. It may be a copy of that workspace, or another one using its
+        identifier to reach its stored passwords. Until you say yes, its hosts
+        ask for the login as if no profile were stored.
+      </p>
+    {/if}
     {#if message}<p class="detail" data-folder-approval-message>
         {message}
       </p>{/if}

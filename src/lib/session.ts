@@ -3,7 +3,7 @@
 // shell, which forwards to the core.
 
 import { Channel, invoke } from "@tauri-apps/api/core";
-import type { AddressChanges } from "./credentials";
+import type { AddressChange, AddressChanges } from "./credentials";
 import type { GitOutcome } from "./jobs";
 import type { TabId } from "./layout";
 import type { InputOrigin } from "./terminalInput";
@@ -327,8 +327,13 @@ export interface Session {
    * reached that way, or the session is still open.
    */
   /** `automatic`: the automatic reconnect, which follows no change of
-   * the host's address (#93). */
-  reconnect(size: TerminalSize, automatic?: boolean): Promise<string | null>;
+   * the host's address (#93). `confirmed`: the address changes the user
+   * just said yes to (a `ReconnectFailure`'s `confirm`). */
+  reconnect(
+    size: TerminalSize,
+    automatic?: boolean,
+    confirmed?: AddressChange[],
+  ): Promise<string | null>;
   /** Forgets the session (closing it if open), when its terminal goes. */
   discard(): void;
   /**
@@ -831,7 +836,7 @@ export async function openSession(
       send(id, "session_decide_login_backup", { decision }),
     resize: (size) => send(id, "session_resize", { size }),
     close: () => stopSession(id, "session_close"),
-    async reconnect(size, automatic = false) {
+    async reconnect(size, automatic = false, confirmed = []) {
       // What waits for the old connection is dropped; what is on its way
       // has been answered before the new one starts (#220).
       connections.set(id, (connections.get(id) ?? 0) + 1);
@@ -847,6 +852,7 @@ export async function openSession(
         id,
         size,
         automatic,
+        confirmed,
         ...eventsOf(current),
       });
       current.ready(id, reconnected.consumer);

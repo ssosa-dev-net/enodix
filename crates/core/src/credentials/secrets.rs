@@ -10,7 +10,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::{CredentialStore, StoreError};
+use super::{CredentialStore, LoginPlaces, StoreError};
 use crate::workspace::Workspace;
 
 /// The longest secret name accepted, in characters.
@@ -54,12 +54,21 @@ pub enum SecretError {
     Invalid(String),
     #[error("the credential store failed: {0}")]
     Store(#[from] StoreError),
+    /// The workspace's folder is not approved for the secrets stored under
+    /// its identifier on this computer (#93).
+    #[error(
+        "this folder is not approved for the secrets stored under the workspace's identifier {0}: approve it in the app first"
+    )]
+    FolderNotApproved(String),
 }
 
 /// The named secrets of one workspace.
 pub struct Secrets<'a> {
     store: &'a dyn CredentialStore,
     scope: String,
+    /// The workspace's folder may use the secrets stored under its
+    /// identifier ([`LoginPlaces::folder_access`]).
+    approved: bool,
 }
 
 impl<'a> Secrets<'a> {
@@ -67,6 +76,24 @@ impl<'a> Secrets<'a> {
         Self {
             store,
             scope: workspace.credential_scope(),
+            approved: true,
+        }
+    }
+
+    /// These secrets, gated like the credential profiles (#93,
+    /// [`super::Profiles::with_places`]): while `workspace`'s folder is not
+    /// approved for its identifier, reading a value and every change are
+    /// refused ([`SecretError::FolderNotApproved`]).
+    pub fn with_places(mut self, places: &LoginPlaces, workspace: &Workspace) -> Self {
+        self.approved = places.folder_access(workspace).approved();
+        self
+    }
+
+    fn refuse_unapproved(&self) -> Result<(), SecretError> {
+        if self.approved {
+            Ok(())
+        } else {
+            Err(SecretError::FolderNotApproved(self.scope.clone()))
         }
     }
 
@@ -80,13 +107,16 @@ impl<'a> Secrets<'a> {
 
     /// The value of the secret called `name` (ignoring case), if there is
     /// one. For consumers that use the value; nothing shows it.
+    /// Refused while the workspace's folder is not approved for them (#93).
     pub fn get(&self, name: &str) -> Result<Option<SecretValue>, SecretError> {
+        self.refuse_unapproved()?;
         Ok(self.store.get_secret(&self.scope, name.trim())?)
     }
 
     /// Keeps a new secret; refused if one of that name (ignoring case)
     /// exists. Returns the name as stored (trimmed).
     pub fn add(&self, name: &str, value: &str) -> Result<String, SecretError> {
+        self.refuse_unapproved()?;
         let name = name.trim();
         validate_name(name)?;
         validate_value(value)?;
@@ -101,6 +131,7 @@ impl<'a> Secrets<'a> {
     /// Replaces the value of the secret called `name` (ignoring case),
     /// keeping its name as first written.
     pub fn replace(&self, name: &str, value: &str) -> Result<(), SecretError> {
+        self.refuse_unapproved()?;
         let name = name.trim();
         validate_value(value)?;
         let stored = self
@@ -115,6 +146,7 @@ impl<'a> Secrets<'a> {
 
     /// Deletes the secret called `name` (ignoring case).
     pub fn delete(&self, name: &str) -> Result<(), SecretError> {
+        self.refuse_unapproved()?;
         let name = name.trim();
         if self.store.delete_secret(&self.scope, name)? {
             Ok(())

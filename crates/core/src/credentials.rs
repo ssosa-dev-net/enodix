@@ -876,13 +876,9 @@ impl<'a> Profiles<'a> {
     /// address changed since its stored password last went there: #93).
     pub fn host_profile(&self, id: &HostId) -> Result<CredentialProfile, ProfileError> {
         let host = self.resolve(id)?;
-        let waiting = self.waiting(&host, true)?;
-        if !waiting.is_empty() {
-            return Err(ProfileError::AddressChanged(AddressChanges {
-                host: id.clone(),
-                changes: waiting,
-            }));
-        }
+        // Refused at a new address; else the place is kept, so that a host
+        // only scripts reach is guarded too.
+        self.settle(&host, true)?;
         let Some(name) = host.settings.credential_profile.as_ref() else {
             return Err(ProfileError::Invalid(format!(
                 "{id} has no credential profile"
@@ -1050,15 +1046,34 @@ impl<'a> Profiles<'a> {
         Ok(self.changes_of(&self.legs(&host, true)?))
     }
 
-    /// The user confirmed the addresses of now: logins to the host `id`
-    /// and its jump hosts with their stored profiles go there from now on,
-    /// without asking again (#93).
-    pub fn accept_address(&self, id: &HostId) -> Result<(), ProfileError> {
+    /// The user confirmed the changes they were `shown` (from
+    /// [`HostLogin::Moved`] or [`ProfileError::AddressChanged`]): logins to
+    /// the host `id` and its jump hosts with their stored profiles go there
+    /// from now on, without asking again (#93). Refused, with the changes
+    /// of now ([`ProfileError::AddressChanged`]), when the workspace moved
+    /// a host meanwhile: a place nobody was shown is never kept.
+    pub fn accept_address(&self, id: &HostId, shown: &[AddressChange]) -> Result<(), ProfileError> {
         let host = self.resolve(id)?;
         let Some(places) = &self.places else {
             return Ok(());
         };
-        for leg in self.legs(&host, true)? {
+        let legs = self.legs(&host, true)?;
+        let now = self.changes_of(&legs);
+        let unseen = legs.iter().any(|leg| {
+            match shown.iter().find(|change| change.host == leg.host) {
+                // Shown, at another place than the workspace says now.
+                Some(change) => !change.now.same(&leg.now),
+                // Not shown, yet moved.
+                None => now.iter().any(|change| change.host == leg.host),
+            }
+        });
+        if unseen {
+            return Err(ProfileError::AddressChanged(AddressChanges {
+                host: id.clone(),
+                changes: now,
+            }));
+        }
+        for leg in legs {
             places
                 .remember(&self.scope, &leg.host, &leg.now)
                 .map_err(|error| {

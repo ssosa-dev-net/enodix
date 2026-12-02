@@ -2911,11 +2911,12 @@
             {#if view.kind === "moved"}
               {@const host = view.host}
               {@const protocol = view.protocol}
+              {@const changes = view.changes}
               {#key host.id}
                 <AddressCheck
-                  changes={view.changes}
+                  {changes}
                   ongo={() =>
-                    void acceptLoginAddress(host.id).then(
+                    void acceptLoginAddress({ host: host.id, changes }).then(
                       () => prompt(host, protocol),
                       (error) => {
                         inventory.editError = `The new address of ${host.name} could not be kept: ${error}`;

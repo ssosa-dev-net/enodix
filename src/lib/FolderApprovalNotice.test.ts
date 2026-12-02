@@ -77,3 +77,11 @@ test("Not now approves nothing", async () => {
   expect(card()).toBeNull();
   expect(shell.called("workspace_folder_approve")).toHaveLength(0);
 });
+
+test("an unreadable file of approved folders says so, and still asks", async () => {
+  await show({ kind: "unapproved", id: "3f2b8c4e", approved: [] });
+  expect(
+    target.querySelector("[data-folder-approval-unreadable]")?.textContent,
+  ).toContain("login-places.json");
+  expect(target.querySelector("[data-folder-approval-folders]")).toBeNull();
+});

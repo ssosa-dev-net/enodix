@@ -134,7 +134,10 @@ pub fn secret(args: &[String]) -> Result<(), Failure> {
     let workspace = open_workspace(root)?;
     crate::job_scope(&workspace)?;
     let store = open_store()?;
+    // Not for a folder the workspace's identifier was not approved at (#93).
+    let places = LoginPlaces::in_data_folder(&data_folder()?);
     let value = Secrets::new(store.store(), &workspace)
+        .with_places(&places, &workspace)
         .get(name)
         .map_err(|error| Failure::Error(error.to_string()))?
         .ok_or_else(|| Failure::Error(format!("there is no secret called {name}")))?;

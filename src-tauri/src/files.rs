@@ -46,11 +46,17 @@ pub(super) async fn files_open(
     if calling_window(&window)? != WindowId::MAIN {
         return Err("the Files tab opens in the main window".into());
     }
-    let target = with_open_profiles(&shell, |profiles| match credentials {
-        Some(Prompted { username, password }) => {
-            profiles.prompted_target(&host, username, password)
-        }
-        None => profiles.profile_target(&host),
+    let (target, moves) = with_open_profiles(&shell, |profiles| {
+        // Before the target, which keeps a key login's new address (#93):
+        // the host-key card says it.
+        let moves = profiles.address_changes(&host)?;
+        let target = match credentials {
+            Some(Prompted { username, password }) => {
+                profiles.prompted_target(&host, username, password)
+            }
+            None => profiles.profile_target(&host),
+        }?;
+        Ok((target, moves))
     })?;
     let (start, platform, check) = {
         let workspace = shell.workspace();
@@ -72,6 +78,7 @@ pub(super) async fn files_open(
         start,
         platform.as_ref(),
         check,
+        moves,
     );
     tauri::async_runtime::spawn(async move {
         while let Some(event) = events.recv().await {

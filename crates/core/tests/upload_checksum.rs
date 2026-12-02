@@ -73,6 +73,7 @@ async fn connected(
         Some("/".into()),
         None,
         check,
+        Vec::new(),
     );
     match next(&mut events).await {
         BrowserEvent::Connected { .. } => {}
@@ -395,6 +396,7 @@ async fn a_device_with_no_sftp_is_checked_over_a_connection_of_its_own() {
         None,
         Some(&built_in("ios")),
         check,
+        Vec::new(),
     );
     match next(&mut events).await {
         BrowserEvent::TransferOnly { .. } => {}

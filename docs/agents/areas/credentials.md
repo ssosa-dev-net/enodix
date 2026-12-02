@@ -713,8 +713,11 @@ profile|secret]` (`[data-profile-action=delete]` /
 
 - Where a stored login goes (#93, `src/credentials/places.rs`).
   `LoginPlaces` (`in_data_folder(dir)` = `<data folder>/login-places.json`,
-  `LOGIN_PLACES_FILE`; `in_memory()`; read on every call, an unreadable
-  file counts as empty and is never written over, as `approvals.json`):
+  `LOGIN_PLACES_FILE`; `in_memory()`; read on every call; an unreadable
+  file is never written over, as `approvals.json`, holds no place and
+  approves no folder: `folder_access` → `Unapproved { id, approved: [] }`,
+  which the card words as "the file cannot be read"
+  (`[data-folder-approval-unreadable]`), and the yes cannot be kept):
   `hosts` = per credential scope + host id the `LoginPlace { address, port }`
   its profile last logged in at (`last`, `remember`; `same` ignores the
   address's case), `folders` = per workspace id the approved folders
@@ -740,19 +743,28 @@ profile|secret]` (`[data-profile-action=delete]` /
   `telnet_target`, `jump_hosts_through`) `settle`: refused with
   `ProfileError::AddressChanged` while one waits, else every leg's place is
   kept (first login, or a key/agent login's new address: said, not waited
-  on). `host_profile` refuses a waiting one and keeps nothing.
-  `accept_address(id)` keeps every leg's place of now (the user's yes). A
+  on). `host_profile` settles too, so a host only scripts or the cli
+  reach is kept and guarded. `accept_address(id, shown)` keeps every leg's
+  place of now only if each moved leg is in `shown` (the changes the user
+  was shown) at the same `now`, and no shown leg is elsewhere now; else
+  `ProfileError::AddressChanged` with the changes of now (a reload between
+  the card and the click). A
   failed write of a place is ignored (the next login is a first one).
   Decision on keys and the agent: not waited on, as neither gives the
   device anything reusable (the agent's forwarding has its own approval,
   per address); `HostKeyQuestion.moved` says it (`sessions.md`). Shell:
   `Shell.places`, `shell.profiles(ws)` (every `Profiles` of the shell;
-  locks nothing), `login_address_accept { id }`, `workspace_folder_access`,
+  locks nothing), `login_address_accept { id, changes }`, `workspace_folder_access`,
   `workspace_folder_approve` (emits `profiles-changed`); `answer_for` opens
   the agent's scope only for an approved folder; `host_login` →
   `LoginView::Moved`. Cli: `credentials <ws> <host>` and `tunnel` use
-  `with_places` on the data folder. Interface: `credentials.ts`
-  (`HostLogin` kind `moved`, `addressChangeText`, `acceptLoginAddress`,
+  `with_places` on the data folder. Named secrets: `Secrets::with_places(
+  &places, &ws)`: an unapproved folder → `get`, `add`, `replace`, `delete`
+  → `SecretError::FolderNotApproved` (`list` unchanged); used by the
+  shell's `with_profiles` (`secret_save`/`secret_delete`), `enodix-cli
+  credentials secret` and `netbox`. Interface: `credentials.ts`
+  (`HostLogin` kind `moved`, `addressChangeText`, `acceptLoginAddress(
+  changes)`,
   `folderAccess`, `approveFolder`), `AddressCheck.svelte`
   (`[data-address-check]`, items `[data-address-change=<host id>]`, buttons
   `[data-address-check=stop|go]`, Stop focused, Escape stops), shown by
@@ -769,13 +781,17 @@ profile|secret]` (`[data-profile-action=delete]` /
   it; a jump host's password, telnet through it; a job skips the host;
   automatic reconnect refused, by hand asks, after the yes reconnects; a
   moved jump host stops the automatic one whatever the login; a second
-  folder with the same id; the file kept and an unreadable one left;
-  nothing without places), `src/lib/AddressCheck.test.ts`,
+  folder with the same id, its secrets too; the file kept and an
+  unreadable one left; an unreadable one approves no folder; a yes keeps
+  only what was shown; a typed login's reconnect by hand asks;
+  `host_profile` keeps the first place; a file connection's host-key
+  question says the move; nothing without places), `src/lib/AddressCheck.test.ts`,
   `src/lib/FolderApprovalNotice.test.ts`, `TerminalSession.test.ts` ("a
   host whose address changed"). Smoke: `credentialProfiles` (smoke-r1
-  moved to `localhost`: Enter's reconnect asks, Stop; double-click asks in
-  the connect view, Send it there, host key trusted once; moved back the
-  same way), `workspaces` (a copy of the smoke workspace's
+  moved to `127.0.0.2`, where nothing answers, as the test server
+  listens on 127.0.0.1 only: Enter's reconnect asks, Stop; double-click
+  asks in the connect view, Send it there keeps the address and the try
+  fails; moved back the same way, and it connects), `workspaces` (a copy of the smoke workspace's
   `_workspace.yaml` in `customers/copy-of-smoke`: the card, approve).
   Known limits: a new host naming an existing profile, or a host whose
   profile never logged in here, has nothing to compare with (its first

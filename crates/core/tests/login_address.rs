@@ -14,13 +14,16 @@ use std::path::Path;
 
 use enodix_core::credentials::{
     AuthDraft, CredentialProfile, CredentialStore, FolderAccess, HostLogin, LoginPlace,
-    LoginPlaces, MemoryStore, ProfileAuth, ProfileDraft, ProfileError, Profiles,
+    LoginPlaces, MemoryStore, ProfileAuth, ProfileDraft, ProfileError, Profiles, SecretError,
+    Secrets,
 };
+use enodix_core::files::{FileConnection, OpeningEvent};
 use enodix_core::job::{self, JobStep, JobTarget, SkipReason};
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::{
-    CloseReason, HostKeyDecision, HostWay, OpenError, OpenOptions, ReconnectRefused, Reconnection,
-    SessionEvents, SessionId, SessionManager, SessionState, TerminalSize, TypedLogin,
+    CloseReason, HostKeyDecision, HostSession, HostWay, OpenError, OpenOptions, ReconnectRefused,
+    Reconnection, SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshAuth,
+    TerminalSize, TypedLogin,
 };
 use enodix_core::workspace::{HostId, Workspace};
 use support::{
@@ -88,6 +91,12 @@ impl Lab {
     fn rewrite(&mut self, path: &str, text: &str) {
         fs::write(self.workspace.root().join(path), text).unwrap();
         assert!(self.workspace.refresh().unwrap());
+    }
+
+    /// The user says yes to the changes the app shows for `id` now.
+    fn accept(&self, id: &HostId) {
+        let shown = self.profiles().address_changes(id).unwrap();
+        self.profiles().accept_address(id, &shown).unwrap();
     }
 
     fn open(&self, manager: &SessionManager, id: &str) -> (SessionId, SessionEvents) {
@@ -179,7 +188,7 @@ async fn a_stored_password_waits_for_a_yes_before_it_goes_to_a_new_address() {
     assert_eq!(new.connections(), 0);
 
     // The user says go on: it logs in there, and asks no more.
-    lab.profiles().accept_address(&r1).unwrap();
+    lab.accept(&r1);
     assert!(matches!(
         lab.profiles().login(&r1).unwrap(),
         HostLogin::Profile { .. }
@@ -350,7 +359,7 @@ async fn a_jump_host_s_stored_password_waits_for_a_yes_too() {
     assert!(lab.profiles().telnet_target(&router_id).is_err());
     assert_eq!(moved.connections(), 0);
 
-    lab.profiles().accept_address(&router_id).unwrap();
+    lab.accept(&router_id);
     let target = lab
         .profiles()
         .prompted_target(&router_id, USERNAME.into(), PASSWORD.into())
@@ -451,7 +460,9 @@ async fn the_automatic_reconnect_stops_when_the_address_changed_while_it_waited(
         panic!("expected the address to be confirmed, got {by_hand:?}");
     };
     assert_eq!(changes.host, host_id("r1.yaml"));
-    lab.profiles().accept_address(&changes.host).unwrap();
+    lab.profiles()
+        .accept_address(&changes.host, &changes.changes)
+        .unwrap();
     let Reconnection::Again(session) =
         Reconnection::work_out(&origin, Some(&lab.profiles())).unwrap()
     else {
@@ -590,6 +601,28 @@ fn a_workspace_id_seen_at_a_new_folder_asks_before_it_uses_the_stored_profiles()
         profiles.delete("lab"),
         Err(ProfileError::FolderNotApproved(_))
     ));
+    // Its named secrets wait for the yes as well (#93).
+    Secrets::new(&store, &original)
+        .with_places(&places, &original)
+        .add("token", "s3cret")
+        .unwrap();
+    let secrets = Secrets::new(&store, &copy).with_places(&places, &copy);
+    assert!(matches!(
+        secrets.get("token"),
+        Err(SecretError::FolderNotApproved(_))
+    ));
+    assert!(matches!(
+        secrets.add("other", "x"),
+        Err(SecretError::FolderNotApproved(_))
+    ));
+    assert!(matches!(
+        secrets.replace("token", "x"),
+        Err(SecretError::FolderNotApproved(_))
+    ));
+    assert!(matches!(
+        secrets.delete("token"),
+        Err(SecretError::FolderNotApproved(_))
+    ));
     // The first folder goes on as before.
     let at_first = Profiles::new(&store, &original).with_places(places.clone());
     assert!(matches!(
@@ -599,6 +632,15 @@ fn a_workspace_id_seen_at_a_new_folder_asks_before_it_uses_the_stored_profiles()
 
     places.approve_folder(&copy).unwrap();
     assert_eq!(places.note_folder(&copy).unwrap(), FolderAccess::Approved);
+    assert_eq!(
+        Secrets::new(&store, &copy)
+            .with_places(&places, &copy)
+            .get("token")
+            .unwrap()
+            .unwrap()
+            .expose(),
+        "s3cret"
+    );
     let profiles = Profiles::new(&store, &copy).with_places(places);
     assert!(matches!(
         profiles.login(&r1).unwrap(),
@@ -664,4 +706,193 @@ fn without_places_nothing_is_checked() {
         .address_changes(&host_id("r1.yaml"))
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn a_yes_keeps_only_the_address_that_was_shown() {
+    let mut lab = Lab::new(&[("r1.yaml", host(2201, "credential_profile: lab\n"))]);
+    lab.password_profile("lab");
+    let r1 = host_id("r1.yaml");
+    let scope = lab.workspace.credential_scope();
+    lab.profiles().profile_target(&r1).unwrap();
+    lab.rewrite("r1.yaml", &host(2202, "credential_profile: lab\n"));
+    let shown = lab.profiles().address_changes(&r1).unwrap();
+    assert_eq!(shown[0].now, LoginPlace::new("127.0.0.1", 2202));
+
+    // A reload between the question and the yes moves r1 again: the yes
+    // was not given for where it is now.
+    lab.rewrite("r1.yaml", &host(2203, "credential_profile: lab\n"));
+    let refused = said(lab.profiles().accept_address(&r1, &shown).unwrap_err());
+    assert!(
+        refused.starts_with("r1 was 127.0.0.1 port 2201 and is now 127.0.0.1 port 2203"),
+        "{refused}"
+    );
+    assert_eq!(
+        lab.places.last(&scope, &r1),
+        Some(LoginPlace::new("127.0.0.1", 2201))
+    );
+    // No change shown is no yes either.
+    assert!(lab.profiles().accept_address(&r1, &[]).is_err());
+    assert!(lab.profiles().profile_target(&r1).is_err());
+
+    // The yes to what is shown now counts.
+    lab.accept(&r1);
+    assert_eq!(
+        lab.places.last(&scope, &r1),
+        Some(LoginPlace::new("127.0.0.1", 2203))
+    );
+    assert!(lab.profiles().profile_target(&r1).is_ok());
+}
+
+/// The port a reconnect goes to, and whether it logs in with the typed
+/// password.
+fn typed_port(session: &HostSession) -> (u16, bool) {
+    match &session.target {
+        SessionTarget::Ssh(target) => (
+            target.port,
+            matches!(&target.auth, SshAuth::Password(password) if password == PASSWORD),
+        ),
+        other => panic!("expected SSH, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_reconnect_by_hand_asks_before_a_typed_password_goes_to_a_new_address() {
+    let mut lab = Lab::new(&[("r1.yaml", host(2201, ""))]);
+    let r1 = host_id("r1.yaml");
+    let typed = HostWay::Ssh {
+        typed: Some(TypedLogin {
+            username: USERNAME.into(),
+            password: PASSWORD.into(),
+        }),
+    };
+    let origin = lab.profiles().host_session(&r1, typed).unwrap().origin;
+
+    // Where it was: it goes on with the typed login.
+    let Reconnection::Again(session) =
+        Reconnection::work_out(&origin, Some(&lab.profiles())).unwrap()
+    else {
+        panic!("the workspace is open");
+    };
+    assert_eq!(typed_port(&session), (2201, true));
+
+    lab.rewrite("r1.yaml", &host(2202, ""));
+    let refused = Reconnection::work_out(&origin, Some(&lab.profiles()))
+        .err()
+        .unwrap();
+    let ReconnectRefused::AddressToConfirm(changes) = refused else {
+        panic!("expected the address to be confirmed, got {refused:?}");
+    };
+    assert_eq!(changes.host, r1);
+    assert_eq!(
+        changes.changes[0].to_string(),
+        "r1 was 127.0.0.1 port 2201 and is now 127.0.0.1 port 2202"
+    );
+
+    // Confirmed: the kept login goes there.
+    let Reconnection::Again(session) =
+        Reconnection::work_out_confirmed(&origin, Some(&lab.profiles()), &changes.changes).unwrap()
+    else {
+        panic!("the workspace is open");
+    };
+    assert_eq!(typed_port(&session), (2202, true));
+
+    // A yes to another place is no yes for this one.
+    lab.rewrite("r1.yaml", &host(2203, ""));
+    assert!(matches!(
+        Reconnection::work_out_confirmed(&origin, Some(&lab.profiles()), &changes.changes),
+        Err(ReconnectRefused::AddressToConfirm(_))
+    ));
+}
+
+#[test]
+fn a_host_only_scripts_reach_is_guarded_too() {
+    let mut lab = Lab::new(&[("r1.yaml", host(2201, "credential_profile: lab\n"))]);
+    lab.password_profile("lab");
+    let r1 = host_id("r1.yaml");
+    // The first handing out (the headless binary's `credentials`) keeps
+    // the place.
+    lab.profiles().host_profile(&r1).unwrap();
+    assert_eq!(
+        lab.places.last(&lab.workspace.credential_scope(), &r1),
+        Some(LoginPlace::new("127.0.0.1", 2201))
+    );
+    lab.rewrite("r1.yaml", &host(2202, "credential_profile: lab\n"));
+    let refused = said(lab.profiles().host_profile(&r1).unwrap_err());
+    assert!(
+        refused.starts_with("r1 was 127.0.0.1 port 2201 and is now 127.0.0.1 port 2202"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn an_unreadable_places_file_approves_no_folder() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("lab");
+    write_all(&root, &[("r1.yaml", "address: 10.0.0.1\n".to_string())]);
+    let mut workspace = Workspace::open(&root).unwrap();
+    workspace.ensure_id().unwrap();
+    let data = TempDir::new().unwrap();
+    let file = data
+        .path()
+        .join(enodix_core::credentials::LOGIN_PLACES_FILE);
+    fs::write(&file, "not json").unwrap();
+    let places = LoginPlaces::in_data_folder(data.path());
+
+    let unapproved = FolderAccess::Unapproved {
+        id: workspace.id().unwrap().to_owned(),
+        approved: Vec::new(),
+    };
+    assert_eq!(places.folder_access(&workspace), unapproved);
+    assert_eq!(places.note_folder(&workspace).unwrap(), unapproved);
+    // The yes cannot be kept, and the file is left as it was.
+    assert!(places.approve_folder(&workspace).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "not json");
+    let store = MemoryStore::new();
+    assert!(!Profiles::new(&store, &workspace)
+        .with_places(places)
+        .folder_approved());
+}
+
+#[tokio::test]
+async fn a_file_connection_s_host_key_card_says_the_host_moved_too() {
+    let old = TestSshServer::start().await;
+    let new = TestSshServer::start().await;
+    let mut lab = Lab::new(&[("r1.yaml", host(old.port(), "credential_profile: lab\n"))]);
+    let key = lab._temp.path().join("id_ed25519");
+    new.write_client_key(&key, None);
+    lab.put(
+        "lab",
+        ProfileAuth::PrivateKey {
+            key_file: key,
+            passphrase: None,
+        },
+        None,
+    );
+    let r1 = host_id("r1.yaml");
+    lab.profiles().profile_target(&r1).unwrap();
+    lab.rewrite("r1.yaml", &host(new.port(), "credential_profile: lab\n"));
+
+    // As the Files tab does: the changes before the target.
+    let moves = lab.profiles().address_changes(&r1).unwrap();
+    let target = lab.profiles().profile_target(&r1).unwrap();
+    let data = TempDir::new().unwrap();
+    let mut opening =
+        FileConnection::open_moved(target, KnownHosts::in_data_folder(data.path()), moves);
+    let question = match opening.next().await {
+        Some(OpeningEvent::HostKey(question)) => question,
+        other => panic!("expected the host-key question, got {other:?}"),
+    };
+    assert_eq!(
+        question.moved.as_deref(),
+        Some(
+            format!(
+                "r1 was 127.0.0.1 port {} and is now 127.0.0.1 port {}",
+                old.port(),
+                new.port()
+            )
+            .as_str()
+        )
+    );
+    opening.decide_host_key(HostKeyDecision::Cancel);
 }

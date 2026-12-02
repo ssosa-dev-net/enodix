@@ -8,6 +8,8 @@ Security
   203.0.113.9"). A key or agent login goes on, and the host-key card says
   where the host was. The automatic reconnect stops when the address
   changed while it waited, a job skips such a host with the reason, and
-  `enodix-cli` hands out no such password. A workspace id opened from a
-  folder other than the one first seen asks, in a card, before it may use
-  the profiles stored under it [93].
+  `enodix-cli` hands out no such password. A reconnect by hand with a
+  typed password asks the same before it goes to a new address. A
+  workspace id opened from a folder other than the one first seen asks, in
+  a card, before it may use the profiles and named secrets stored under it
+  [93].

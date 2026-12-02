@@ -309,6 +309,20 @@ impl Reconnection {
         origin: &HostOrigin,
         open: Option<&Profiles<'_>>,
     ) -> Result<Self, ReconnectRefused> {
+        Self::work_out_confirmed(origin, open, &[])
+    }
+
+    /// [`Self::work_out`] once the user confirmed the changes `confirmed`
+    /// ([`ReconnectRefused::AddressToConfirm`]). A session with a typed
+    /// login whose host has another address than when the login was typed
+    /// is refused with [`ReconnectRefused::AddressToConfirm`] until its new
+    /// place is among `confirmed` (#93): the kept password never follows
+    /// a change by itself.
+    pub fn work_out_confirmed(
+        origin: &HostOrigin,
+        open: Option<&Profiles<'_>>,
+        confirmed: &[AddressChange],
+    ) -> Result<Self, ReconnectRefused> {
         let Some(profiles) =
             open.filter(|profiles| profiles.workspace().root() == origin.workspace)
         else {
@@ -401,6 +415,36 @@ impl Reconnection {
                         session
                     }
                     None => {
+                        // The kept password goes to a new address only once the
+                        // user said yes to it.
+                        let moved: Vec<AddressChange> = profiles
+                            .reached(&host, transport)
+                            .into_iter()
+                            .filter(|now| !now.jump_host)
+                            .filter_map(|now| {
+                                let was = origin.reached.iter().find(|was| was.host == now.host)?;
+                                (!was.place.same(&now.place)).then(|| AddressChange {
+                                    host: now.host.clone(),
+                                    name: now.name.clone(),
+                                    profile: String::new(),
+                                    was: was.place.clone(),
+                                    now: now.place.clone(),
+                                    sends_secret: true,
+                                    jump_host: false,
+                                })
+                            })
+                            .filter(|change| {
+                                !confirmed
+                                    .iter()
+                                    .any(|yes| yes.host == change.host && yes.now.same(&change.now))
+                            })
+                            .collect();
+                        if !moved.is_empty() {
+                            return Err(ReconnectRefused::AddressToConfirm(AddressChanges {
+                                host: id.clone(),
+                                changes: moved,
+                            }));
+                        }
                         let mut session = profiles
                             .host_session(
                                 id,

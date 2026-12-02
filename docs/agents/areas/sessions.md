@@ -1899,5 +1899,14 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   login; then `work_out`. `work_out` maps `ProfileError::AddressChanged` to
   `ReconnectRefused::AddressToConfirm(AddressChanges)`, which the shell
   passes as `ReconnectFailure.confirm`; the terminal shows `AddressCheck`
-  and on "Send it there" calls `login_address_accept` then reconnects.
+  and on "Send it there" calls `login_address_accept { id, changes }`, then
+  reconnects with `session_reconnect { confirmed: changes }`
+  (`Reconnection::work_out_confirmed`). A typed login reused by hand
+  (`OriginLogin::Typed`, no profile taking over) whose host's reached place
+  differs now is `AddressToConfirm` too (`sends_secret`, no profile) until
+  `confirmed` holds that host at that place. File connections:
+  `FileConnection::open_moved(target, known_hosts, moves)` and
+  `FileBrowsers::open_checking(.., moves)`; the shell's `files_open` works
+  `address_changes` out before the target, so the Files tab's host-key
+  card says the move.
   Tests in `tests/login_address.rs`.

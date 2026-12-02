@@ -2520,10 +2520,13 @@ describe("a host whose address changed (#93)", () => {
       .querySelector<HTMLButtonElement>('[data-address-check="go"]')!
       .click();
     await settle();
+    // What was shown is what is confirmed, and the reconnect says so.
     expect(
-      shell.called("login_address_accept").map((call) => call.args.id),
-    ).toEqual(["r1.yaml"]);
-    expect(shell.called("session_reconnect")).toHaveLength(2);
+      shell.called("login_address_accept").map((call) => call.args),
+    ).toEqual([{ id: "r1.yaml", changes: [change] }]);
+    expect(
+      shell.called("session_reconnect").map((call) => call.args.confirmed),
+    ).toEqual([[], [change]]);
     expect(card()).toBeNull();
   });
 

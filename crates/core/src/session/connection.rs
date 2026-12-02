@@ -117,6 +117,18 @@ impl FileConnection {
     ///
     /// Must be called from within a Tokio runtime.
     pub fn open(target: SshTarget, known_hosts: KnownHosts) -> Opening {
+        Self::open_moved(target, known_hosts, Vec::new())
+    }
+
+    /// As [`Self::open`], for a host (or jump host) that `moves` says is at
+    /// a new address since its stored login last went there (#93,
+    /// [`crate::credentials::Profiles::address_changes`]): a host-key
+    /// question about it says so ([`HostKeyQuestion::moved`]).
+    pub fn open_moved(
+        target: SshTarget,
+        known_hosts: KnownHosts,
+        moves: Vec<crate::credentials::AddressChange>,
+    ) -> Opening {
         let (events_tx, events) = mpsc::unbounded_channel();
         let (asked_tx, mut asked) = mpsc::unbounded_channel();
         let (answers_tx, answers) = mpsc::unbounded_channel();
@@ -139,7 +151,7 @@ impl FileConnection {
             decisions,
             user,
             ids,
-            moves: std::sync::Arc::from([]),
+            moves: moves.into(),
         };
         let task = tokio::spawn(async move {
             let opened = {

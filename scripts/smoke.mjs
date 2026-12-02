@@ -15744,7 +15744,10 @@ async function credentialProfiles({
   // A pulled change gives the host another address (#93): Enter's
   // reconnect asks in the pane before the stored password goes there, and
   // Stop sends nothing; a double-click asks the same in the connect view,
-  // and "Send it there" connects and keeps the new address.
+  // and "Send it there" keeps the new address and connects there. The test
+  // server listens on 127.0.0.1 only, so the new address (127.0.0.2) is
+  // one nothing answers at: the try fails, and the move back is confirmed
+  // the same way and connects.
   const loginKind = () =>
     evaluate(
       `window.__TAURI_INTERNALS__.invoke("host_login", { id: "Lab/smoke-r1.yaml", protocol: null }).then((login) => login.kind)`,
@@ -15767,14 +15770,14 @@ async function credentialProfiles({
   await until("the session closed again", async () =>
     (await status()).startsWith("Closed"),
   );
-  await moveHost("127.0.0.1", "localhost");
+  await moveHost("127.0.0.1", "127.0.0.2");
   await pressEnter();
   const asked = await until("the address question in the pane", () =>
     text(addressCheck(SHOWN_SESSION)),
   );
   if (
     !asked.includes(
-      `smoke-r1 was 127.0.0.1 port ${SSH_PORT} and is now localhost port ${SSH_PORT}`,
+      `smoke-r1 was 127.0.0.1 port ${SSH_PORT} and is now 127.0.0.2 port ${SSH_PORT}`,
     )
   ) {
     fail(`the address question says: ${asked}`);
@@ -15795,16 +15798,16 @@ async function credentialProfiles({
     exists(addressCheck(".slot.connect")),
   );
   await clickOn(`${addressCheck(".slot.connect")} [data-address-check=go]`);
-  // localhost's key is not known yet.
-  await until("the host-key card", () =>
-    exists(`${SHOWN_SESSION} [data-decision=trustOnce]:not([disabled])`),
+  // Kept before connecting; nothing answers there.
+  await until(
+    "the new address kept",
+    async () => (await loginKind()) === "profile",
   );
-  await clickOn(`${SHOWN_SESSION} [data-decision=trustOnce]`);
-  await connected();
-  if ((await loginKind()) !== "profile") fail("the new address was not kept");
+  await until("the try at 127.0.0.2 ended", async () =>
+    (await status()).startsWith("Closed"),
+  );
   // Back where it was, confirmed the same way, for the steps after.
-  await sessionAction(evaluate, "disconnect");
-  await moveHost("localhost", "127.0.0.1");
+  await moveHost("127.0.0.2", "127.0.0.1");
   await doubleClick(hostRow);
   await until("the address question again", () =>
     exists(addressCheck(".slot.connect")),
