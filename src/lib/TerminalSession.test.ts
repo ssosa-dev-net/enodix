@@ -556,6 +556,8 @@ describe("the backup on login's question (#89)", () => {
         pagerPattern: null,
         quietTimeout: null,
         commandTimeout: null,
+        checksumCommand: null,
+        checksumAlgorithm: null,
         fileFolder: null,
       },
       source: "workspace",

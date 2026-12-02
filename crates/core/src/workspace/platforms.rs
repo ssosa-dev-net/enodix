@@ -10,12 +10,16 @@
 //!   privilege_prompt: 'Password:' #   privilege_prompt, show_config,
 //!   show_config: /export          #   ignored_lines, file_folder,
 //!                                 #   error_patterns, pager_pattern,
-//!                                 #   quiet_timeout, command_timeout
+//!                                 #   quiet_timeout, command_timeout,
+//!                                 #   checksum_command,
+//!                                 #   checksum_algorithm
 //!   file_folder: 'flash:'         # where files belong on the device
 //!   error_patterns: '^% '         # lines that mean a command was refused
 //!   pager_pattern: '--More--'     # a pager waiting for a key (answered)
 //!   quiet_timeout: 120            # seconds quiet before a host fails
 //!   command_timeout: 3600         # seconds one command may take
+//!   checksum_command: 'md5sum {path}' # prints a file's checksum (#166)
+//!   checksum_algorithm: md5       # md5 (default) or sha256
 //! eos:                            # a built-in name: changes only the keys
 //!   disable_paging: terminal pager 0  # given ('' clears a built-in value)
 //! ```
@@ -31,16 +35,16 @@ use serde_norway::{Mapping, Value};
 use super::scalar_text;
 use crate::platform::{
     built_in_platform, built_in_platforms, same, BuiltInPlatform, ListedPlatform,
-    PlatformDefinition, PlatformSource, COMMAND_TIMEOUT, DISABLE_PAGING, ERROR_PATTERNS,
-    FILE_FOLDER, IGNORED_LINES, OTHER_NAMES, PAGER_PATTERN, PRIVILEGE_COMMAND, PRIVILEGE_PROMPT,
-    PROMPT, QUIET_TIMEOUT, SHOW_CONFIG,
+    PlatformDefinition, PlatformSource, CHECKSUM_ALGORITHM, CHECKSUM_COMMAND, COMMAND_TIMEOUT,
+    DISABLE_PAGING, ERROR_PATTERNS, FILE_FOLDER, IGNORED_LINES, OTHER_NAMES, PAGER_PATTERN,
+    PRIVILEGE_COMMAND, PRIVILEGE_PROMPT, PROMPT, QUIET_TIMEOUT, SHOW_CONFIG,
 };
 
 /// The file at the workspace root holding its platform definitions.
 pub const PLATFORMS_FILE: &str = "_platforms.yaml";
 
 /// The optional text values, in file order after the prompt.
-const OPTIONAL: [&str; 10] = [
+const OPTIONAL: [&str; 12] = [
     DISABLE_PAGING,
     PRIVILEGE_COMMAND,
     PRIVILEGE_PROMPT,
@@ -51,6 +55,8 @@ const OPTIONAL: [&str; 10] = [
     PAGER_PATTERN,
     QUIET_TIMEOUT,
     COMMAND_TIMEOUT,
+    CHECKSUM_COMMAND,
+    CHECKSUM_ALGORITHM,
 ];
 
 /// The definitions of the platforms file (`document`) and the built-in
@@ -188,7 +194,7 @@ fn optional_value(key: &str, value: Option<String>) -> Option<String> {
 }
 
 /// The optional values of `definition`, in [`OPTIONAL`] order.
-fn optional_values(definition: &mut PlatformDefinition) -> [&mut Option<String>; 10] {
+fn optional_values(definition: &mut PlatformDefinition) -> [&mut Option<String>; 12] {
     [
         &mut definition.disable_paging,
         &mut definition.privilege_command,
@@ -200,6 +206,8 @@ fn optional_values(definition: &mut PlatformDefinition) -> [&mut Option<String>;
         &mut definition.pager_pattern,
         &mut definition.quiet_timeout,
         &mut definition.command_timeout,
+        &mut definition.checksum_command,
+        &mut definition.checksum_algorithm,
     ]
 }
 
@@ -221,6 +229,8 @@ fn own(name: &str, values: &Value) -> Result<PlatformDefinition, String> {
         pager_pattern: None,
         quiet_timeout: None,
         command_timeout: None,
+        checksum_command: None,
+        checksum_algorithm: None,
     };
     for (key, value) in OPTIONAL.into_iter().zip(optional_values(&mut definition)) {
         *value = optional_value(key, text(fields, key)?);

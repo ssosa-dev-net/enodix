@@ -10792,6 +10792,8 @@ async function fileTransfers({
   const r1 = "Transfers/xfer-r1.yaml";
   const prod = "Transfers/xfer-prod.yaml";
   const scp = "Transfers/xfer-scp.yaml";
+  // On a built-in platform with a checksum command (#166).
+  const verifyHost = "Transfers/xfer-verify.yaml";
   // At the top, out of the folder's profile: a typed login.
   const otp = "xfer-otp.yaml";
   const otpFile = join(workspace, otp);
@@ -10831,7 +10833,9 @@ async function fileTransfers({
       async () => {
         const each = await transferAt(host, index)();
         return each &&
-          !["waiting", "connecting", "running"].includes(each.state)
+          !["waiting", "connecting", "running", "verifying"].includes(
+            each.state,
+          )
           ? each
           : null;
       },
@@ -10965,6 +10969,10 @@ async function fileTransfers({
       "address: 127.0.0.1\nenvironment: production\n",
     );
     writeFileSync(
+      join(folder, "xfer-verify.yaml"),
+      "address: 127.0.0.1\nplatform: srlinux\n",
+    );
+    writeFileSync(
       join(folder, "xfer-scp.yaml"),
       `address: 127.0.0.1\nport: ${SCP_PORT}\nplatform: smoke-scp\n`,
     );
@@ -10972,6 +10980,7 @@ async function fileTransfers({
     await until("the Transfers folder in the tree", () => exists(folderRow));
     await expandFolder(evaluate, folderRow);
     await until("the transfer hosts in the tree", () => exists(row(scp)));
+    await until("the verified host in the tree", () => exists(row(verifyHost)));
 
     // A terminal to the same server, for its test shell's commands.
     await doubleClick(row(r1));
@@ -11025,6 +11034,48 @@ async function fileTransfers({
     step(
       "Upload puts the files chosen in the folder shown, the listing shows them; the list gives each upload's MD5 and SHA-256, copied with a click",
     );
+
+    // The check on the device (#166): a host on the built-in SR Linux
+    // platform runs its checksum command after the upload (the test
+    // server answers it for the files in its folder), and the row says
+    // Verified with the SHA-256 the device printed, which is the file's.
+    await openFiles(verifyHost);
+    await until(
+      "xfer-verify's files listed",
+      async () => (await filesState(verifyHost)) === "connected",
+    );
+    if (!(await answerDialogs([[localFile("up3.cfg")]])))
+      fail("the file dialog could not be answered");
+    await clickOn(`${tabOf(verifyHost)} [data-files-action=upload]`);
+    await ended(verifyHost, 0, "done");
+    const mark = await transferSelector(
+      verifyHost,
+      0,
+      "[data-transfer-verification=verified]",
+    );
+    if (!(await exists(mark)))
+      fail(
+        `the upload was not marked verified: ${(await transfers(verifyHost))[0]?.text}`,
+      );
+    const deviceSum = await evaluate(
+      `document.querySelector(${json(`${mark} [data-transfer-checksum=device]`)})?.textContent ?? ""`,
+    );
+    if (deviceSum !== sha256(localFile("up3.cfg")))
+      fail(`the verified checksum was ${deviceSum}, not the file's`);
+    await screenshot("files-verified");
+    step(
+      "An upload on a platform with a checksum command is checked on the device afterwards: the row says Verified with the checksum the device printed, which is the file's",
+    );
+    rmSync(remote("up3.cfg"), { force: true });
+    // The verify host's tab is done with: closed, so later counts of
+    // connections hold; the steps below are on r1's Files tab.
+    const verifyTab = await tabIdOf(tabOf(verifyHost));
+    await clickOn(`[data-tab-bar] [data-tab="${verifyTab}"] [data-tab-close]`);
+    await until(
+      "the verify host's Files tab closed",
+      async () => !(await exists(tabOf(verifyHost))),
+    );
+    await showTab(await tabIdOf(tabOf(r1)));
 
     // Drops: elsewhere does nothing; on the tab over an existing name asks
     // once for several, Cancel keeps the device's files, Replace sends.

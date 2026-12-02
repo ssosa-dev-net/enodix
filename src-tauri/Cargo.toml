@@ -30,6 +30,7 @@ tauri = { version = "2", features = ["test"] }
 # The core's test servers (`crates/core/tests/support`) and what they need,
 # as the core's own dev-dependencies.
 futures = "0.3"
+md5 = "0.8"
 rand = { version = "0.10", features = ["thread_rng"] }
 russh = { workspace = true }
 russh-sftp = { workspace = true }

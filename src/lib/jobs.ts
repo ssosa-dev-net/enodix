@@ -132,6 +132,11 @@ export interface PlannedHost {
    * on this computer: the job cannot start with the host.
    */
   platformWarning?: string;
+  /**
+   * For sending a file: whether the upload is checked on the device
+   * afterwards (#166), and with which command.
+   */
+  verification?: UploadVerification;
   /** For a snippet job: what happens to the host when its device prints an error. */
   onError?: ErrorRule;
   /**
@@ -195,6 +200,12 @@ export function allLinesText(plan: JobPlan): string {
     .map((host) => `# ${host.name}\n${hostLinesText(host)}`)
     .join("\n\n");
 }
+
+/** How a file job checks an upload on a host, as pre-flight shows it (#166). */
+export type UploadVerification =
+  | { kind: "command"; command: string; algorithm: string }
+  | { kind: "off" }
+  | { kind: "unavailable"; reason: string };
 
 /** The rule a snippet job applies to a host's errors (#156). */
 export type ErrorRule =

@@ -142,9 +142,8 @@ direction, name, progress and speed.
   device announced, an SFTP upload against what the device then holds. An
   SCP upload cannot be checked this way, and the transfer says so.
 - An upload shows the MD5 and SHA-256 of the local file, each with a copy
-  button, to compare with the device's own check: `verify /md5 flash:x`
-  on IOS, `bash md5sum /mnt/flash/x` on EOS, `file checksum md5 /var/tmp/x`
-  on Junos. The app does not run that command for you.
+  button, and is checked on the device (see "Checking an upload on the
+  device" below).
 - A failed or cancelled transfer keeps the file that was there. An SFTP
   upload is written under a hidden name in the same folder
   (`.<name>.part-<digits>`) and put in place when it is whole; a download is
@@ -243,6 +242,72 @@ The kept run records the file's name, size, MD5 and SHA-256, the
 destination and what happened on each host. A file job cannot be saved as
 a job (it names a file on this computer); "Run again" works.
 
+## Checking an upload on the device
+
+After an upload (the Files tab, and each host of a file job) the app runs
+the platform's **checksum command** on the device, reads the checksum it
+prints and compares it with the local file's. The row then says one of:
+
+- **Verified**: the device's checksum is the file's.
+- **Failed**, with both checksums: they differ. The file as it was sent is
+  left on the device; nothing is removed.
+- **Not verified**, with the reason: the check could not be made. The
+  upload itself stands. The reasons: the platform has no checksum command
+  (or the host has no platform), the device answered with one of its error
+  lines (the platform's `error_patterns`), its answer holds no checksum or
+  two different ones, the command would not run or did not finish in time,
+  the path cannot be put in a command line (below), or the platform
+  definition comes from the workspace and is not approved on this computer.
+
+An SCP upload cannot be size-checked; the checksum is the only check it
+gets.
+
+The built-in platforms:
+
+| Platform | Command run | Checksum |
+| -------- | ----------- | -------- |
+| Cisco IOS, IOS-XE | `verify /md5 {path}` | MD5 |
+| Arista EOS | `bash sha256sum {path}` | SHA-256 |
+| Cisco NX-OS | `show file {path} sha256sum` | SHA-256 |
+| Juniper Junos | `file checksum sha-256 {path}` | SHA-256 |
+| Nokia SR Linux | `bash sha256sum {path}` | SHA-256 |
+| FRR (a shell login) | `sha256sum {path}` | SHA-256 |
+
+Change them, or give your own platform one, in `_platforms.yaml`:
+`checksum_command` (with `{path}` where the file goes) and
+`checksum_algorithm` (`md5`, the default, or `sha256`). The answer is read
+for the one run of hexadecimal digits of that length, wherever it stands in
+the output (`<hash>  <path>`, `verify /md5 (flash:x) = <hash>`,
+`SHA256 (x) = <hash>`, the hash alone); the path itself is left out, so a
+file named for its own hash is not mistaken for it.
+
+- The command runs on an exec channel, as SCP does. Over SFTP it runs
+  beside SFTP on the same connection. Over SCP it runs on a connection of
+  its own, so a login that asks a one-time code asks once more.
+- `{path}` goes into the command bare, and only a path of letters, digits
+  and `/ . _ - : + @ ~ ,` that does not start with `-` is checked: the
+  device's own command line reads the command before any shell, so quotes
+  cannot be trusted. A path with a space, a quote, `;`, `$`, a backquote
+  or a character outside ASCII is not checked, with the reason shown, and
+  nothing but the upload is sent. Over SFTP such a path uploads fine; only
+  its check is skipped.
+- A device that prints nothing for the platform's quiet time
+  (`quiet_timeout`, 5 minutes unless set, since some devices print nothing until the hash is done) is Not verified, "the device did
+  not answer the check". An FRR login into `vtysh` answers `% Unknown
+  command`, which is Not verified too.
+- A Files tab reads the setting when it opens: after changing
+  `verify_uploads` or a platform's command, open the tab again.
+- Turn it off for a host, a folder or the whole workspace with
+  `verify_uploads: off` (Settings, "Check uploads on the device"). A device
+  that is slow to hash a large file is given the platform's longest
+  command time (`command_timeout`, 30 minutes unless set).
+- A platform definition from the workspace sends its checksum command out
+  of sight, so it is run only once the definition is approved on this
+  computer, like every command a definition sends; a change to the command
+  asks again. Built-in definitions need no approval.
+- A file job's pre-flight lists, for each host, the command that will run,
+  that the check is off, or why the upload cannot be checked.
+
 ## Where files belong
 
 Each platform definition can name the folder where files belong on that
@@ -318,8 +383,12 @@ Which device platforms and versions this was tried on is in the
   device for one. An upload goes back 2 MiB from the end of the part and
   sends that again, so a device that wrote requests out of order and was
   cut leaves no hole; the size shown after the transfer is still checked,
-  and an upload shows the file's MD5 and SHA-256 to compare with the
-  device's.
+  and an upload is checked against the device's own checksum.
+- **The checksum commands are mostly unchecked on the lab.** What each
+  platform runs is in the table above; the lab check (`lab_upload_checksum`)
+  says which of them a device answers over an exec channel, and a device
+  that does not run its command shows Not verified with the device's words.
+  NX-OS's was never tried on a device.
 - No whole folders, no editing in place, no change of
   permissions, no free-space display, no fetching a file from many hosts.
   A Files tab lives in the main window only.

@@ -52,21 +52,26 @@ pub(super) async fn files_open(
         }
         None => profiles.profile_target(&host),
     })?;
-    let (start, platform) = {
+    let (start, platform, check) = {
         let workspace = shell.workspace();
         let workspace = workspace.as_ref();
         let start = folder.or_else(|| {
             workspace.and_then(|workspace| workspace.host_file_folder(&host).map(str::to_owned))
         });
         let platform = workspace.and_then(|workspace| workspace.host_platform(&host).cloned());
-        (start, platform)
+        // How an upload is checked on the device afterwards (#166).
+        let check = workspace
+            .map(|workspace| workspace.upload_check(&host, &shell.approvals))
+            .unwrap_or_default();
+        (start, platform, check)
     };
-    let (id, mut events) = files.browsers.open(
+    let (id, mut events) = files.browsers.open_checking(
         host.as_str(),
         target,
         files.known_hosts.clone(),
         start,
         platform.as_ref(),
+        check,
     );
     tauri::async_runtime::spawn(async move {
         while let Some(event) = events.recv().await {

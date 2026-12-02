@@ -225,6 +225,8 @@ fn edit(workspace: &mut Workspace, kind: &Kind) -> Option<Result<(), EditError>>
                 pager_pattern: None,
                 quiet_timeout: None,
                 command_timeout: None,
+                checksum_command: None,
+                checksum_algorithm: None,
             },
         ),
         "_filters.yaml" => workspace.save_filter(&SavedFilter {

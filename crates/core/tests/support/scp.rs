@@ -47,6 +47,9 @@ pub struct ScpMode {
     /// The name a fetch's header gives the file instead of its own (a
     /// device naming it as it likes, #91).
     pub header_name: Option<String>,
+    /// How an exec request that is not `scp` is answered, as a device
+    /// answers its checksum command (#166).
+    pub checks: Option<super::checksum::CheckMode>,
 }
 
 /// The plain text cEOS answers at privilege 1.
@@ -158,7 +161,7 @@ pub fn parse(command: &str) -> Option<(bool, String)> {
 }
 
 /// The path on disk of the device's `path`.
-fn local(root: &Path, path: &str) -> PathBuf {
+pub fn local(root: &Path, path: &str) -> PathBuf {
     let path = match path.split_once(':') {
         Some((_, rest)) if !path.starts_with('/') => rest,
         _ => path,

@@ -1274,6 +1274,10 @@ pub enum Check {
     /// SFTP (list, upload, download and compare, rename, delete) or, on a
     /// device without it, SCP by the fall back (send, fetch and compare).
     Files,
+    /// An upload checked on the device with the platform's checksum
+    /// command (#166): sent through the transfer engine, the device's
+    /// answer to the command read and compared with the file's checksum.
+    UploadChecksum,
 }
 
 pub const ALL_CHECKS: &[Check] = &[
@@ -1292,6 +1296,7 @@ pub const ALL_CHECKS: &[Check] = &[
     Check::Privilege,
     Check::SecondChannel,
     Check::Files,
+    Check::UploadChecksum,
 ];
 
 impl Check {
@@ -1312,6 +1317,7 @@ impl Check {
             Check::Privilege => "privileged mode",
             Check::SecondChannel => "second channel and backup on login",
             Check::Files => "files",
+            Check::UploadChecksum => "upload checksum",
         }
     }
 
@@ -1343,6 +1349,7 @@ impl Check {
                 _ => login_banner(run, device).await.into(),
             },
             Check::Files => files::check(run, device).await,
+            Check::UploadChecksum => files::check_checksum(run, device).await,
             Check::Telnet => match device.telnet_port {
                 None => Outcome::NotApplicable("telnet is not enabled for this device".into()),
                 Some(_) if run.lab.jump_host.is_some() && device.telnet_address.is_none() => {

@@ -173,6 +173,8 @@ pub struct ExportedSettings {
     /// nothing the device shows.
     pub anti_idle_send: Option<String>,
     pub logging: bool,
+    /// Whether uploads are checked on the device (#166).
+    pub verify_uploads: bool,
     pub auto_reconnect: bool,
     pub log_timestamps: bool,
     pub backup_on_login: bool,
@@ -464,6 +466,7 @@ fn exported_settings(resolved: &ResolvedHost) -> ExportedSettings {
             .as_ref()
             .map(|send| send.value.clone()),
         logging: settings.logging.value,
+        verify_uploads: settings.verify_uploads.value,
         auto_reconnect: settings.auto_reconnect.value,
         log_timestamps: settings.log_timestamps.value,
         backup_on_login: settings.backup_on_login.value,

@@ -436,7 +436,8 @@ platform: Option<Effective<String>>` (`None` when nothing sets it).
 - Platform definitions (#41, `src/platform.rs`, `src/workspace/platforms.rs`).
   `PlatformDefinition { name, other_names, prompt, disable_paging,
 privilege_command, privilege_prompt, show_config, ignored_lines,
-file_folder, error_patterns, pager_pattern, quiet_timeout, command_timeout }`
+file_folder, error_patterns, pager_pattern, quiet_timeout, command_timeout,
+checksum_command, checksum_algorithm }`
   (camelCase over IPC; patterns = `prompt`, `privilege_prompt`,
   `ignored_lines`, `error_patterns` (#156), `regex` syntax; `check()` names
   each bad one). `error_patterns` is one regex matched per output line of
@@ -454,7 +455,24 @@ file_folder, error_patterns, pager_pattern, quiet_timeout, command_timeout }`
   `platform::parse_seconds`; a job's own setting wins, see `jobs.md`) are
   optional keys of `_platforms.yaml` too, in the digest and in
   `PlatformReview` and the Platforms editor; approvals of changed built-ins
-  given before #157 ask once more. Only checked against IOS-style output on
+  given before #157 ask once more. `checksum_command` (a command with
+  `{path}` in it, one line like the other commands: `check()` refuses a
+  command without the placeholder and a control or invisible character)
+  and `checksum_algorithm` (`md5`, the default, or `sha256`/`sha-256`) are
+  optional keys too (#166, see `files.md`): built in for ios (`verify /md5
+  {path}`, md5), eos (`bash sha256sum {path}`), nxos (`show file {path}
+  sha256sum`), junos (`file checksum sha-256 {path}`), srlinux (`file
+  checksum sha256 {path}`) and none for frr; in the digest, `PlatformReview`
+  and the Platforms editor; approvals of changed built-ins given before #166
+  ask once more. The host setting `verify_uploads` (`Settings`, `bool`,
+  inherited like `logging`, default on; the file may say `on`/`off` as well
+  as `true`/`false`, `read_on_off`; in the settings editor, `HOST_KEY_ORDER`
+  and `FOLDER_KEY_ORDER`, the inventory export as `verify_uploads`) turns the
+  check off. `Workspace::upload_check(id, &Approvals) -> UploadCheck` is what
+  the Files tab opens its browser with (shell `files_open`): the platform's
+  command unless the setting is off, `Unavailable(why)` (no platform, no
+  command, or a definition from the workspace not approved:
+  `Approvals::gate_check`). Only checked against IOS-style output on
   the in-process test server and, via `lab_error_stop`, on the lab
   (not run by the implementer).
   `check()` since #89 also refuses `platform::invisible` characters

@@ -138,11 +138,28 @@ export interface Added {
   resumeNote: string | null;
 }
 
+/** What the check of an upload on the device said (#166). */
+export type Verification =
+  | { kind: "off" }
+  | { kind: "verified"; algorithm: string; hash: string }
+  | { kind: "notVerified"; reason: string };
+
+/** The two checksums of an upload that did not arrive as it was sent. */
+export interface ChecksumMismatch {
+  algorithm: string;
+  /** The local file's. */
+  sent: string;
+  /** The device's. */
+  device: string;
+}
+
 /** Where a transfer is, in the core's words. */
 export type TransferState =
   | { kind: "waiting" }
   | { kind: "connecting" }
   | { kind: "running"; done: number; total: number | null }
+  /** Sent, and being checked on the device (#166). */
+  | { kind: "verifying" }
   | {
       kind: "done";
       bytes: number;
@@ -151,6 +168,8 @@ export type TransferState =
       checked: boolean;
       /** How it came to be at its name, when that is worth saying (#168). */
       placed: string | null;
+      /** What the check of the upload on the device said (#166). */
+      verification: Verification;
     }
   | {
       kind: "failed";
@@ -163,6 +182,9 @@ export type TransferState =
       /** The partial file was kept: `resumeTransfer` goes on from it
        * (#164). */
       resumable: boolean;
+      /** For an upload whose checksum on the device differs: both values
+       * (#166). */
+      checksum: ChecksumMismatch | null;
     }
   | { kind: "cancelled"; partial: string; resumable: boolean };
 

@@ -98,6 +98,7 @@
 
 pub mod agent;
 pub mod algorithms;
+pub mod checksum;
 pub mod credentials;
 pub mod http;
 pub mod jobs;
@@ -939,11 +940,20 @@ impl TestSshServer {
 
     /// From now on, serves `folder` over SCP (see [`scp`]), with no quirks.
     pub fn serve_scp(&self, folder: &std::path::Path) {
-        *self.scp.lock().unwrap() = scp::ScpMode {
-            root: Some(folder.to_path_buf()),
-            quirks: Vec::new(),
-            header_name: None,
-        };
+        let mut mode = self.scp.lock().unwrap();
+        mode.root = Some(folder.to_path_buf());
+        mode.quirks = Vec::new();
+        mode.header_name = None;
+    }
+
+    /// From now on, an exec request that is not `scp` is answered as a
+    /// device answers its checksum command for a file in `folder`, as
+    /// `answer` says (#166). Call it after [`Self::serve_scp`].
+    pub fn serve_checksums(&self, folder: &std::path::Path, answer: checksum::Answer) {
+        self.scp.lock().unwrap().checks = Some(checksum::CheckMode {
+            root: folder.to_path_buf(),
+            answer,
+        });
     }
 
     /// From now on, a fetch's header names the file `name`, whatever it
@@ -2728,6 +2738,17 @@ impl Handler for ScriptedShell {
                     session.handle(),
                     self.scp_running.clone(),
                 ));
+            }
+            (None, _, Some(claimed))
+                if mode
+                    .checks
+                    .as_ref()
+                    .is_some_and(|c| checksum::accepts(c, &command)) =>
+            {
+                self.channels.remove(&channel);
+                session.channel_success(channel)?;
+                let checks = mode.checks.clone().expect("checked above");
+                tokio::spawn(checksum::serve(claimed, command, checks));
             }
             _ => session.channel_failure(channel)?,
         }

@@ -25,6 +25,8 @@ const MINE: PlatformInUse = {
     pagerPattern: null,
     quietTimeout: null,
     commandTimeout: null,
+    checksumCommand: null,
+    checksumAlgorithm: null,
     fileFolder: "/stage",
   },
   source: "workspace",
@@ -455,4 +457,57 @@ test("Start passes back the digest the pre-flight showed (#158)", async () => {
     plan: 1,
     previewed: "digest-1",
   });
+});
+
+test("a file job's pre-flight says which hosts are checked on the device and why not (#166)", async () => {
+  const plan = planned(1, SEND, true);
+  plan.hosts = [
+    {
+      ...plan.hosts[0],
+      verification: {
+        kind: "command",
+        command: "verify /md5 flash:image.bin",
+        algorithm: "MD5",
+      },
+    },
+    {
+      ...plan.hosts[0],
+      id: "r2.yaml",
+      name: "r2",
+      verification: { kind: "off" },
+    },
+    {
+      ...plan.hosts[0],
+      id: "r3.yaml",
+      name: "r3",
+      verification: {
+        kind: "unavailable",
+        reason: "the platform frr has no checksum command",
+      },
+    },
+  ];
+  const subject = addDraft({
+    kind: "file",
+    target: { kind: "folder", path: "" },
+    label: "lab",
+    planned: plan,
+  });
+  component = mount(JobTab, {
+    target: document.body.appendChild(document.createElement("div")),
+    props: { subject, onclose: () => {} },
+  });
+  await settle();
+
+  const cell = (id: string) =>
+    document.querySelector(`[data-job-host="${id}"] [data-job-verification]`);
+  expect(cell("r1.yaml")?.getAttribute("data-job-verification")).toBe(
+    "command",
+  );
+  expect(cell("r1.yaml")?.textContent).toContain(
+    "Checked on the device with verify /md5 flash:image.bin (MD5)",
+  );
+  expect(cell("r2.yaml")?.textContent).toContain("not checked (switched off)");
+  expect(cell("r3.yaml")?.textContent).toContain(
+    "not checked: the platform frr has no checksum command",
+  );
 });

@@ -28,7 +28,7 @@ use super::{
 use crate::approvals::Approvals;
 use crate::files::{
     hash_file, Done, FileConnection, Files, Hashes, Link, Outcome, Partial, Presence, Status,
-    Transfer, Transfers,
+    Transfer, Transfers, Verification,
 };
 use crate::known_hosts::KnownHosts;
 use crate::workspace::HostId;
@@ -223,7 +223,15 @@ struct Ready {
     link: Link,
     /// The SFTP connection, closed once the file is sent (SCP connects
     /// per transfer, in the engine).
-    connection: Option<FileConnection>,
+    connection: Option<Arc<FileConnection>>,
+}
+
+/// Closes the SFTP connection once the file is sent: the link's own handle
+/// on it is weak, so this is the last one.
+async fn close_connection(connection: Option<Arc<FileConnection>>) {
+    if let Some(connection) = connection.and_then(|shared| Arc::try_unwrap(shared).ok()) {
+        connection.close().await;
+    }
 }
 
 impl Sender {
@@ -282,7 +290,8 @@ impl Sender {
         let (link, connection) = match files {
             Files::Sftp { connection, sftp } => {
                 self.line("Connected over SFTP.");
-                (Link::sftp(sftp), Some(connection))
+                let connection = Arc::new(connection);
+                (Link::sftp_on(sftp, &connection), Some(connection))
             }
             Files::Scp(scp) => {
                 self.line(&format!(
@@ -319,9 +328,7 @@ impl Sender {
         match ended {
             None => Ok(ready),
             Some(state) => {
-                if let Some(connection) = ready.connection {
-                    connection.close().await;
-                }
+                close_connection(ready.connection).await;
                 Err(state)
             }
         }
@@ -340,9 +347,7 @@ impl Sender {
         // A file gone is the engine's to say (it names the file).
         if let Ok(metadata) = tokio::fs::metadata(&self.file.path).await {
             if let Some(how) = differs(&self.file, &metadata) {
-                if let Some(connection) = ready.connection {
-                    connection.close().await;
-                }
+                close_connection(ready.connection).await;
                 return (failed(changed_before(&how)), None);
             }
         }
@@ -350,13 +355,21 @@ impl Sender {
         self.line(&format!("Sending {} to {remote}.", self.file.name));
         let key = host.id.as_str();
         self.transfers.connect(key, ready.link);
+        // The platform's checksum command is sent out of sight: only as an
+        // approved definition's (#166).
+        let check = self
+            .approvals
+            .gate_check(host.work.upload_check.clone(), host.work.listed.as_ref());
         let (id, mut watch) = self.transfers.add(
             key,
-            Transfer::upload(&self.file.path, remote).in_place(self.overwrite),
+            Transfer::upload(&self.file.path, remote)
+                .in_place(self.overwrite)
+                .checking(check),
         );
         let mut sent_at: Option<Instant> = None;
         let mut unsent: Option<(u64, Option<u64>)> = None;
         let mut cancelling = false;
+        let mut verifying = false;
         let outcome = loop {
             let flush = sent_at.map_or_else(Instant::now, |at| at + PROGRESS_EVERY);
             tokio::select! {
@@ -375,6 +388,14 @@ impl Sender {
                             unsent = None;
                         }
                     }
+                    Some(Status::Verifying) => {
+                        if !verifying {
+                            verifying = true;
+                            self.line(&format!(
+                                "Sent {remote}: checking it on the device."
+                            ));
+                        }
+                    }
                     Some(Status::Waiting | Status::Connecting) => {}
                 },
                 () = tokio::time::sleep_until(flush), if unsent.is_some() => {
@@ -390,9 +411,7 @@ impl Sender {
             }
         };
         self.transfers.close(key);
-        if let Some(connection) = ready.connection {
-            connection.close().await;
-        }
+        close_connection(ready.connection).await;
         match outcome {
             Outcome::Done(done) => {
                 self.line(&format!(
@@ -401,6 +420,15 @@ impl Sender {
                 ));
                 if let Some(note) = done.placed.note() {
                     self.line(&format!("Note: {note}."));
+                }
+                match &done.verification {
+                    Verification::Off => {}
+                    Verification::Verified { algorithm, hash } => self.line(&format!(
+                        "Verified on the device: its {algorithm} checksum {hash} is the file's."
+                    )),
+                    Verification::NotVerified { reason } => {
+                        self.line(&format!("Not verified on the device: {reason}."));
+                    }
                 }
                 match self.checked(&done, cancel).await {
                     None => (HostState::Done, Some(done.bytes)),

@@ -87,7 +87,7 @@ use settings::{
     AUTO_RECONNECT, BACKSPACE, BACKUP_ON_LOGIN, BUTTONS, CONNECT_TIMEOUT, CREDENTIAL_PROFILE,
     DELETE_KEY, ENCODING, ENVIRONMENT, FORWARDS, JUMP_HOST, KEEPALIVE, KEEPALIVE_MAX,
     LEGACY_CRYPTO, LOGGING, LOG_TIMESTAMPS, PASTE_LINE_DELAY, PLATFORM, PORT, PROTOCOL, SERIAL,
-    TERMINAL_TYPE, WEB_LINKS,
+    TERMINAL_TYPE, VERIFY_UPLOADS, WEB_LINKS,
 };
 pub use settings::{
     BackspaceKey, DeleteKey, Effective, EffectiveSerial, EffectiveSettings, Encoding, Environment,
@@ -123,7 +123,7 @@ const CUSTOM: &str = "custom";
 /// Where the app puts a built-in key that a host file does not have yet:
 /// right after the nearest key before it in this list that the file has.
 /// Keys the app does not know stay where they are.
-pub const HOST_KEY_ORDER: [&str; 40] = [
+pub const HOST_KEY_ORDER: [&str; 41] = [
     NAME,
     ADDRESS,
     PROTOCOL,
@@ -138,6 +138,7 @@ pub const HOST_KEY_ORDER: [&str; 40] = [
     ANTI_IDLE,
     ANTI_IDLE_SEND,
     LOGGING,
+    VERIFY_UPLOADS,
     AUTO_RECONNECT,
     LOG_TIMESTAMPS,
     BACKUP_ON_LOGIN,
@@ -167,7 +168,7 @@ pub const HOST_KEY_ORDER: [&str; 40] = [
 ];
 
 /// The same for a folder's settings file.
-pub const FOLDER_KEY_ORDER: [&str; 28] = [
+pub const FOLDER_KEY_ORDER: [&str; 29] = [
     DESCRIPTION,
     TAGS,
     PLATFORM,
@@ -183,6 +184,7 @@ pub const FOLDER_KEY_ORDER: [&str; 28] = [
     ANTI_IDLE,
     ANTI_IDLE_SEND,
     LOGGING,
+    VERIFY_UPLOADS,
     AUTO_RECONNECT,
     LOG_TIMESTAMPS,
     BACKUP_ON_LOGIN,
@@ -1020,6 +1022,26 @@ impl Workspace {
         let found =
             crate::platform::find_listed(&self.platforms, &resolved.settings.platform?.value)?;
         found.error.is_none().then_some(found)
+    }
+
+    /// How an upload to host `id` is checked on the device (#166): its
+    /// platform's checksum command, unless the host's `verify_uploads` is
+    /// off, or unavailable with why (no platform, no command, a
+    /// definition from the workspace not approved in `approvals`).
+    pub fn upload_check(
+        &self,
+        id: &HostId,
+        approvals: &crate::approvals::Approvals,
+    ) -> crate::files::UploadCheck {
+        let Some(resolved) = self.resolve_host(id) else {
+            return crate::files::UploadCheck::Off;
+        };
+        let listed = self.host_platform_listed(id);
+        let check = crate::files::UploadCheck::of(
+            listed.map(|listed| &listed.definition),
+            resolved.settings.verify_uploads.value,
+        );
+        approvals.gate_check(check, listed)
     }
 
     /// Where files belong on host `id`: the file folder of the definition

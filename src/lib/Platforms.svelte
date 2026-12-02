@@ -25,6 +25,8 @@
     | "pagerPattern"
     | "quietTimeout"
     | "commandTimeout"
+    | "checksumCommand"
+    | "checksumAlgorithm"
     | "fileFolder";
   const FIELDS: readonly {
     key: Field;
@@ -99,6 +101,22 @@
       note: "How long one command may go on showing output without getting back to the prompt, unless the job sets its own.",
     },
     {
+      key: "checksumCommand",
+      id: "checksum-command",
+      label: "Checksum command",
+      mono: false,
+      placeholder: "optional, e.g. verify /md5 {path}",
+      note: "Run on the device after an upload, with {path} where the file goes (put in quoted as SCP quotes a path), to compare its checksum with the file's. Blank: uploads are not checked on this platform.",
+    },
+    {
+      key: "checksumAlgorithm",
+      id: "checksum-algorithm",
+      label: "Checksum it prints",
+      mono: false,
+      placeholder: "md5 or sha256, default md5",
+      note: "Which checksum that command prints: the answer is read for the one run of hexadecimal digits of that length.",
+    },
+    {
       key: "fileFolder",
       id: "file-folder",
       label: "File folder",
@@ -145,6 +163,8 @@
         pagerPattern: definition.pagerPattern ?? "",
         quietTimeout: definition.quietTimeout ?? "",
         commandTimeout: definition.commandTimeout ?? "",
+        checksumCommand: definition.checksumCommand ?? "",
+        checksumAlgorithm: definition.checksumAlgorithm ?? "",
         fileFolder: definition.fileFolder ?? "",
       },
     };
@@ -168,6 +188,8 @@
       pagerPattern: value(form.values.pagerPattern),
       quietTimeout: value(form.values.quietTimeout),
       commandTimeout: value(form.values.commandTimeout),
+      checksumCommand: value(form.values.checksumCommand),
+      checksumAlgorithm: value(form.values.checksumAlgorithm),
       fileFolder: value(form.values.fileFolder),
     };
   }
@@ -216,6 +238,8 @@
         pagerPattern: null,
         quietTimeout: null,
         commandTimeout: null,
+        checksumCommand: null,
+        checksumAlgorithm: null,
         fileFolder: null,
       }),
     };

@@ -182,6 +182,32 @@ impl Approvals {
         trusted(platform.source, &platform.definition, &self.kept())
     }
 
+    /// `check` as it may run: its command is a platform definition's,
+    /// sent out of sight after an upload (#166), so one from the workspace
+    /// that the user has not approved is not run (the check is then
+    /// unavailable, with why), as for every command a definition sends.
+    pub fn gate_check(
+        &self,
+        check: crate::files::UploadCheck,
+        listed: Option<&crate::platform::ListedPlatform>,
+    ) -> crate::files::UploadCheck {
+        let Some(listed) = listed else {
+            return check;
+        };
+        let platform = PlatformInUse::from(listed);
+        if !matches!(check, crate::files::UploadCheck::Command(_)) || self.trusts(&platform) {
+            return check;
+        }
+        let whose = match platform.source {
+            PlatformSource::Changed => "is a built-in one the workspace changes",
+            _ => "comes from the workspace",
+        };
+        check.unavailable_for(&format!(
+            "the platform definition {} {whose} and is not approved on this computer, so its checksum command was not run",
+            platform.definition.name
+        ))
+    }
+
     /// Whether the definition whose digest is `digest` is approved.
     pub fn platform_approved(&self, digest: &str) -> bool {
         self.kept().platforms.iter().any(|p| p.digest == digest)

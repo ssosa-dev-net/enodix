@@ -183,6 +183,77 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   engine's (below); every transfer the browser adds is `keep_part(true)`.
   `follow(watch, every, send)` sends the state now, then at most one
   change per `every`, always the last. `TransferId` deserialises.
+- Checking an upload on the device (#166, `src/files/verify.rs`, public as
+  `enodix_core::files::{UploadCheck, ChecksumCommand, Algorithm, Verification,
+  ChecksumMismatch, command_line, parse_checksum, PATH_PLACEHOLDER}`).
+  `Transfer::checking(UploadCheck)` (default `Off`) makes the engine, once an
+  upload is `Done` (`run()`, after `sftp_upload` / `scp_upload`; status
+  `Status::Verifying` meanwhile, `TransferState::Verifying`), run the
+  platform's command on the device: `FileConnection::run_command(command,
+  limit)` (an exec channel collecting data and stderr until close, EOF with
+  a 2 s close wait, `limit` = the definition's `command_timeout` else 30 min
+  `DEFAULT_CHECK_LIMIT`; it does **not** take the connection's one-channel
+  permit, which SFTP holds for as long as it lives). Over an SFTP link the
+  command runs on the connection SFTP is on: `Link::sftp_on(sftp, &Arc<
+  FileConnection>)` keeps a `Weak` to it (the browser holds the `Arc`,
+  `Browser.connection`; the file job holds it in `Ready.connection` and
+  closes it with `close_connection`; `Link::from(Files)` owns one); a
+  `Link::sftp` with none says "no open connection". Over an SCP link the
+  engine calls the link's `Connect` again (a second login per upload, as
+  each SCP transfer has; in the Files tab it asks over the tab as the
+  transfer's login did). `{path}` is put in by `command_line`, bare
+  and only if it is empty-free, does not start with `-` and holds only
+  letters, digits and `/ . _ - : + @ ~ ,` (the device's CLI reads the line
+  before any shell, so quoting is not trusted); any other path is
+  `NotVerified("... cannot be trusted ...")` and nothing is sent. No
+  output for the platform's quiet time (`quiet_timeout`, 300 s unless set),
+  before the first byte or between bursts, is `NotVerified("the device did
+  not answer the check")`; a non-zero exit status is `NotVerified` before
+  any comparison. The check of a Files tab is fixed when the tab opens
+  (`files_open` reads `Workspace::upload_check` once). The answer: the platform's `error_patterns`
+  on any line is `NotVerified("the device answered with an error: ...")`;
+  `parse_checksum(output, algorithm, path)` takes the one run of exactly 32
+  (MD5) or 64 (SHA-256) hex digits not part of the path (the path is
+  removed from the output first as a whole word, so a file named for its own hash is not
+  mistaken for it), none or two different is `NotVerified`, an exit status
+  other than 0 is added to that reason only; equal (ignoring case) to
+  `Done.hashes` is `Verified { algorithm, hash }`, else the transfer is
+  `Failed { error: TransferError::ChecksumDiffers { algorithm, sent,
+  device }, partial: Partial::SentWhole }` (the file stays on the device;
+  `TransferState::Failed.checksum` carries both values for the tab, the
+  reason has them in words). Cancelling during the check ends it `NotVerified`
+  and the upload stays done. `Done.verification` is `Verification::Off`
+  | `Verified` | `NotVerified { reason }` (camelCase `kind` over IPC).
+  `UploadCheck::of(definition, on)` builds the check (`Off`, `Unavailable
+  (why)`, `Command(ChecksumCommand { template, algorithm, errors, limit })`),
+  `Workspace::upload_check` adds the host setting and approvals
+  (`workspace.md`). `FileBrowsers::open_checking(.., check)` (`open` is
+  `Off`) stores it on the slot; every upload the browser adds, resumes
+  included (the engine keeps the `Transfer`), carries it. Shell:
+  `files_open` calls `open_checking` with `workspace.upload_check(&host,
+  &shell.approvals)` (read under the workspace lock, nothing else locks).
+  Interface: `TransferVerification.svelte` (marks `data-transfer-
+  verification` = `verified` | `not-verified` | `failed`,
+  `data-transfer-checksum` = `sent` | `device`; the row reads "Checking on
+  the device…", `data-transfer-verifying`, meanwhile and Cancel works).
+  File job: see `jobs.md`. Tests: `tests/upload_checksum.rs` (every built-in
+  platform's command and output format on the test server, mismatch,
+  not verified for an error line / no checksum / two checksums / a refused
+  exec, quoting and a refused path, SCP link with a connection of its own,
+  off, the definition's keys and digest, the host setting inherited from a
+  folder, approvals, the file job and its pre-flight), whose server side
+  is `tests/support/checksum.rs` (`TestSshServer::serve_checksums(folder,
+  Answer)`, answers an exec request that is not `scp`, reading the command
+  as a POSIX shell does; the example server answers it for `--sftp`'s
+  folder); `TransferVerification.test.ts`; the smoke's `fileTransfers` step
+  (a host on built-in `srlinux`, Verified with the file's SHA-256). Lab:
+  `lab_upload_checksum` (`Check::UploadChecksum`, `lab/files.rs`), run on 2026-12-02: verified on srl1, ceos1, csr1 (SCP) and cjunos1; frr1-vtysh not verified as designed; NX-OS untried.
+  Known limits: the built-in commands are not checked on a device (the
+  lab check is what finds out which a device answers over an exec channel;
+  NX-OS has no lab device); a device that refuses an exec channel beside SFTP
+  would show Not verified; the SFTP check shares the connection with SFTP,
+  untried on devices that allow one channel; no hash is read through SFTP
+  (russh-sftp has no `check-file`).
 - Shell (`src-tauri/src/files.rs`, managed `FileTabs { browsers,
   known_hosts }`, the same `KnownHosts` as the `SessionManager`):
   `files_open { host, credentials?, folder?, onEvent }` (main window only;

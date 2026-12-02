@@ -36,6 +36,7 @@
   import LoginQuestions from "./LoginQuestions.svelte";
   import { hostLogin } from "./credentials";
   import { setActiveTransfers } from "./fileTransfers.svelte";
+  import TransferVerification from "./TransferVerification.svelte";
   import {
     answerFiles,
     baseName,
@@ -230,7 +231,8 @@
   const isActive = (state: TransferState) =>
     state.kind === "waiting" ||
     state.kind === "connecting" ||
-    state.kind === "running";
+    state.kind === "running" ||
+    state.kind === "verifying";
 
   // The app asks before closing the tab, the window or the workspace
   // while any of these run or wait.
@@ -1244,6 +1246,8 @@
                   {sizeText(state.done)}{state.total !== null
                     ? ` of ${sizeText(state.total)}`
                     : ""}
+                {:else if state.kind === "verifying"}
+                  <span data-transfer-verifying>Checking on the device…</span>
                 {:else if state.kind === "done"}
                   Done, {sizeText(state.bytes)}
                 {:else if state.kind === "failed"}
@@ -1292,6 +1296,7 @@
                   {sentence(state.placed)}
                 </p>
               {/if}
+              <TransferVerification verification={state.verification} />
               {#if state.hashes}
                 <dl class="hashes">
                   <dt>MD5</dt>
@@ -1318,6 +1323,7 @@
               <p class="outcome error" data-transfer-outcome>
                 <span data-transfer-reason>{state.reason}</span>
               </p>
+              <TransferVerification mismatch={state.checksum} />
               {#if state.hint}
                 <p class="outcome note" data-transfer-hint>{state.hint}</p>
               {/if}

@@ -35,6 +35,8 @@ fn definition(name: &str, prompt: &str) -> PlatformDefinition {
         pager_pattern: None,
         quiet_timeout: None,
         command_timeout: None,
+        checksum_command: None,
+        checksum_algorithm: None,
     }
 }
 
