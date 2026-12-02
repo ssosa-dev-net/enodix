@@ -146,6 +146,28 @@ versions in order, with the line numbers of each side: lines only in the
 older version are marked with a minus, lines only in the newer with a plus,
 and shared lines with neither. Ignored lines are shown too.
 
+### Compare two hosts
+
+When another host has a backup, **Compare the latest with that of** offers
+it. Choose it and press **Compare hosts** to see the diff between this host's
+newest version and the other host's newest version, in the same view as above
+(this host's lines are the old side). A line above the diff names both hosts
+and their versions. Useful for two devices that should be configured alike.
+
+### Search every host
+
+**Search all hosts** in the header opens a search over the newest version of
+each host's configuration, to answer "where is this access list?". Type text
+and press **Search**. It is literal text and ignores upper and lower case; tick
+**Regex** to use a regular expression, and **Match case** to make case count.
+Each hit shows the host (click it to open its history), the line number and the
+line, with two lines before and after. Older versions are not searched.
+
+A search shows at most 500 lines and says when there were more; make it
+narrower to see the rest. Characters that show as nothing or turn text around
+(zero-width characters, bidirectional controls) are shown written out as
+`\u{200B}`, so what you read is what is in the configuration.
+
 ### Save a version
 
 Type a folder, or press **Browse…**, then **Save to…**. The version is copied

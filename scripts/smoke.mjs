@@ -9275,6 +9275,104 @@ async function jobs({
     await screenshot("config-history");
     step("the host's config history lists both versions and diffs them");
 
+    // Search every host's latest configuration (#163): literal and
+    // case-insensitive first, then with Match case, then as a regex.
+    const searchPanel = `${history} [data-config-search]`;
+    await clickOn(`${history} [data-config-action=search-toggle]`);
+    await until("the search panel", () => exists(searchPanel));
+    const findHits = () =>
+      evaluate(
+        `[...document.querySelectorAll(${json(`${searchPanel} [data-config-match]`)})].map((m) => ({ host: m.dataset.host, line: m.dataset.line, text: m.querySelector("[data-config-match-text]").textContent }))`,
+      );
+    const searchFor = async (query, label) => {
+      await fillForm({ "config-search-query": query }, `${searchPanel} form`);
+      await until(label, () =>
+        exists(`${searchPanel} [data-config-search-summary]`),
+      );
+    };
+    const toggleOption = (name) =>
+      evaluate(
+        `document.querySelector(${json(`${searchPanel} [name=${name}]`)}).click()`,
+      );
+    await searchFor("INTERFACE LOOPBACK9", "the search's result");
+    const hits = await findHits();
+    if (
+      hits.length !== 1 ||
+      hits[0].host !== backupHost ||
+      hits[0].text !== "interface Loopback9" ||
+      !(Number(hits[0].line) > 0)
+    ) {
+      fail(`the search found ${json(hits)}`);
+    }
+    await toggleOption("config-search-case");
+    await searchFor("INTERFACE LOOPBACK9", "the case-sensitive result");
+    await until(
+      "no hit with Match case",
+      async () => (await findHits()).length === 0,
+    );
+    await toggleOption("config-search-case");
+    await toggleOption("config-search-regex");
+    await searchFor("^interface Loopback[0-9]$", "the regex result");
+    await until(
+      "a hit for the regex",
+      async () => (await findHits()).length === 1,
+    );
+    await screenshot("config-search");
+    step(
+      "the config search found the line across hosts, ignoring case unless asked, literally or as a regex",
+    );
+
+    // Compare two hosts' latest versions (#163): a second host with a
+    // version of its own, until it is removed again.
+    const otherHostFile = join(folder, "jobs-c1.yaml");
+    const otherHostId = "Jobs/jobs-c1.yaml";
+    const otherHistory = readdirSync(join(appData, "configs"))
+      .map((id) => join(appData, "configs", id, "Jobs", "jobs-c1"))
+      .find((_, index, all) => existsSync(join(all[index], "..", "jobs-b1")));
+    if (!otherHistory) fail("the history folder of a second host is unknown");
+    try {
+      writeFileSync(otherHostFile, "address: 127.0.0.1\nplatform: eos\n");
+      mkdirSync(otherHistory, { recursive: true });
+      writeFileSync(
+        join(otherHistory, "2026-01-01_00-00-00Z.txt"),
+        "hostname jobs-c1\ninterface Loopback9\n",
+      );
+      await until("the second host to compare with", () =>
+        exists(
+          `${history} [name=config-other-host] option[value="${otherHostId}"]`,
+        ),
+      );
+      await clickOn(`${history} [data-config-action=compare-host]`);
+      await until("the hosts' diff", () =>
+        exists(`${history} [data-diff-caption]`),
+      );
+      const caption = await text(`${history} [data-diff-caption]`);
+      const addedLines = await evaluate(
+        `[...document.querySelectorAll('${history} [data-diff-line="added"] .text')].map((l) => l.textContent)`,
+      );
+      if (
+        !caption.includes("jobs-b1") ||
+        !caption.includes("jobs-c1") ||
+        !addedLines.includes("hostname jobs-c1")
+      ) {
+        fail(
+          `the diff of two hosts: ${json(caption)} adds ${json(addedLines)}`,
+        );
+      }
+      await screenshot("config-compare-hosts");
+      step(
+        "two hosts' latest configurations were compared in the history's diff",
+      );
+    } finally {
+      rmSync(otherHostFile, { force: true });
+      rmSync(otherHistory, { recursive: true, force: true });
+    }
+    await until(
+      "the second host gone from the comparison",
+      async () => !(await exists(`${history} [name=config-other-host]`)),
+    );
+    await clickOn(`${history} [data-config-action=search-toggle]`);
+
     const saveConfigTo = mkdtempSync(join(tmpdir(), "enodix-config-export-"));
     try {
       await fillForm(

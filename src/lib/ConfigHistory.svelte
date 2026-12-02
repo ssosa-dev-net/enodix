@@ -4,17 +4,22 @@
   // and back up now. It refetches whenever a backup keeps or checks a
   // configuration. It can open in a window of its own and dock back (#78).
   import { untrack } from "svelte";
+  import ConfigSearchPanel from "./ConfigSearchPanel.svelte";
+  import { visible } from "./visible";
   import {
+    backedUpHosts,
+    compareHostConfigs,
     configVersion,
     configVersions,
     diffConfigs,
     exportConfig,
     versionTime,
+    type BackedUpHost,
     type ConfigVersion,
     type DiffLine,
   } from "./jobs";
   import { liveJobs } from "./jobs.svelte";
-  import { inventory, openBackup } from "./inventory.svelte";
+  import { inventory, openBackup, openConfigHistory } from "./inventory.svelte";
   import { findHost, pickWorkspaceFolder } from "./workspace";
   import { backUpInMainWindow, detachConfigs, dockBack } from "./windows";
 
@@ -45,6 +50,13 @@
   let older = $state("");
   let newer = $state("");
   let diff = $state<DiffLine[] | null>(null);
+  /** What a diff of two hosts compares (none for two versions of one). */
+  let diffCaption = $state<string | null>(null);
+  /** The search over every host's latest configuration is open. */
+  let searching = $state(false);
+  /** The other hosts with a backup, to compare this one's latest with. */
+  let others = $state<BackedUpHost[]>([]);
+  let otherHost = $state("");
   let exportFolder = $state("");
   let notice = $state<string | null>(null);
   let error = $state<string | null>(null);
@@ -113,8 +125,47 @@
   $effect(() => {
     void older;
     void newer;
-    untrack(() => (diff = null));
+    untrack(() => {
+      diff = null;
+      diffCaption = null;
+    });
   });
+
+  // The hosts this one can be compared with: the others that have a
+  // backup (refetched with the versions).
+  $effect(() => {
+    void liveJobs.configs;
+    void inventory.workspace?.revision;
+    const id = host;
+    backedUpHosts().then(
+      (list) => {
+        if (host !== id) return;
+        others = list.filter((entry) => entry.host !== id);
+        if (!others.some((entry) => entry.host === otherHost)) {
+          otherHost = others[0]?.host ?? "";
+        }
+      },
+      () => (others = []),
+    );
+  });
+
+  function nameOf(id: string): string {
+    return (
+      (inventory.workspace && findHost(inventory.workspace.tree, id)?.name) ||
+      id
+    );
+  }
+
+  function compareHosts() {
+    const id = host;
+    const other = otherHost;
+    if (!other) return;
+    return attempt(async () => {
+      const result = await compareHostConfigs(id, other);
+      diff = result.lines;
+      diffCaption = `${nameOf(id)} (${versionTime(result.oldVersion)}) and ${nameOf(other)} (${versionTime(result.newVersion)}), the latest of each`;
+    });
+  }
 
   function compare() {
     const id = host;
@@ -176,6 +227,13 @@
         >
       {/if}
       <span class="spacer"></span>
+      <button
+        type="button"
+        data-config-action="search-toggle"
+        aria-pressed={searching}
+        title="Search the latest configuration of every host"
+        onclick={() => (searching = !searching)}>Search all hosts</button
+      >
       {#if detached}
         <button
           type="button"
@@ -200,6 +258,12 @@
       never deleted automatically. They are as sensitive as the configurations
       themselves: passwords and keys in a configuration are in its backups too.
     </p>
+
+    {#if searching}
+      <ConfigSearchPanel
+        onopen={detached ? undefined : (id) => openConfigHistory(id)}
+      />
+    {/if}
 
     {#if versions === null}
       <p class="note">Loading…</p>
@@ -295,6 +359,27 @@
               onclick={compare}>Compare</button
             >
           </div>
+          {#if others.length > 0}
+            <div class="row">
+              <label>
+                Compare the latest with that of
+                <select name="config-other-host" bind:value={otherHost}>
+                  {#each others as other (other.host)}
+                    <option value={other.host}>{nameOf(other.host)}</option>
+                  {/each}
+                </select>
+              </label>
+              <button
+                type="button"
+                data-config-action="compare-host"
+                disabled={busy || !otherHost}
+                onclick={compareHosts}>Compare hosts</button
+              >
+            </div>
+          {/if}
+          {#if diff !== null && diffCaption}
+            <p class="note" data-diff-caption>{visible(diffCaption)}</p>
+          {/if}
           {#if diff !== null}
             <div
               class="diff"
@@ -317,7 +402,7 @@
                         ? "−"
                         : " "}</span
                   >
-                  <span class="text">{line.text}</span>
+                  <span class="text">{visible(line.text)}</span>
                 </div>
               {/each}
             </div>

@@ -429,7 +429,8 @@ export function planAgain(run: string) {
 
 /** A kept version of a host's configuration. */
 export interface ConfigVersion {
-  /** Its name: the local time it was saved, `YYYY-MM-DD_HH-MM-SS[_n]`. */
+  /** Its name: the UTC time it was saved, `YYYY-MM-DD_HH-MM-SSZ[_n]`
+   * (older ones: local time, no `Z`). */
   id: string;
   lines: number;
   bytes: number;
@@ -468,6 +469,55 @@ export function configVersion(host: string, version: string) {
 /** A line diff of two versions of a host's configuration, `old` first. */
 export function diffConfigs(host: string, old: string, new_: string) {
   return invoke<DiffLine[]>("config_diff", { host, old, new: new_ });
+}
+
+/** A search over every host's latest configuration (#163). */
+export interface ConfigSearchQuery {
+  query: string;
+  /** `query` is a regular expression, else literal text. */
+  regex: boolean;
+  /** Letter case counts; off by default. */
+  caseSensitive: boolean;
+}
+
+/** A line of a host's latest configuration that matched. */
+export interface ConfigMatch {
+  host: string;
+  version: string;
+  /** The line's number, from 1. */
+  line: number;
+  text: string;
+  before: string[];
+  after: string[];
+}
+
+export interface ConfigSearchResults {
+  matches: ConfigMatch[];
+  /** More lines matched than the search returned. */
+  capped: boolean;
+  /** How many hosts with a backed-up configuration were searched. */
+  hostsSearched: number;
+  /** Hosts whose latest version could not be read, with why. */
+  unreadable: string[];
+}
+
+/** Searches the newest version of every host's configuration. */
+export function searchConfigs(search: ConfigSearchQuery) {
+  return invoke<ConfigSearchResults>("config_search", {
+    search: { ...search, context: 2 },
+  });
+}
+
+/** The newest versions of two hosts and the diff between them. */
+export interface HostComparison {
+  oldVersion: string;
+  newVersion: string;
+  lines: DiffLine[];
+}
+
+/** A line diff of the newest configurations of two hosts, `first` old. */
+export function compareHostConfigs(first: string, second: string) {
+  return invoke<HostComparison>("config_compare_hosts", { first, second });
 }
 
 /** Copies a version into `folder`; the copy's path. */

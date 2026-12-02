@@ -350,3 +350,38 @@ left: [(HostId, String)] }`, under the save lock, gives each host whose
   Not verified: an old local name from a repeated hour (resolved by the
   file's modification time, `stamp_instant`); `chrono::Local` follows the
   machine's zone and a test cannot pin one portably (Windows ignores `TZ`).
+- Search and compare two hosts (#163, part 2). `ConfigStore::search(ws,
+  &[HostId], ConfigSearch { query, regex, case_sensitive, limit, context })
+  -> ConfigSearchResults { matches: [ConfigMatch { host, version, line (from
+  1), text, before, after }], capped, hosts_searched, unreadable }` is async
+  (`spawn_blocking` over `search_blocking`). It reads only the newest
+  version of each host (`version_ids`, so a file not named like a version is
+  never read), per line: literal text is `regex::escape`d, case-insensitive
+  unless `case_sensitive`, regex size-limited; an empty or bad query is
+  `ConfigError::Pattern`. Capped at `SEARCH_LIMIT` (500; `limit` 0 = that;
+  `context` at most `SEARCH_CONTEXT` 5, interface asks 2): the first extra
+  match sets `capped` and stops. A host with no versions is skipped (not
+  counted); one whose folder or file cannot be read is in `unreadable`.
+  `ConfigStore::compare_hosts(ws, first, second) -> HostComparison {
+  old_version, new_version, lines }` diffs the two newest versions (first =
+  old); a host with none is `ConfigError::NoVersions`. Shell `config_search
+  { search }` (async; hosts in tree order, the workspace lock let go before
+  awaiting) and `config_compare_hosts { first, second }`. Interface:
+  `ConfigSearchPanel.svelte` (`[data-config-search]`, inputs
+  `config-search-query`, `config-search-regex`, `config-search-case`,
+  `[data-config-action=search]`, `[data-config-search-summary][data-count]
+  [data-capped]`, hits `[data-config-match][data-host][data-line]` with
+  `[data-config-match-text]`, `[data-config-match-open]` opens the host's tab
+  outside a window; text goes through `visible()`), toggled by
+  `[data-config-action=search-toggle]` in ConfigHistory's header. Compare:
+  select `config-other-host` (the other backed-up hosts, from
+  `backedUpHosts()`), `[data-config-action=compare-host]`, the result in the
+  existing `[data-diff]` with `[data-diff-caption]`; diff text now goes
+  through `visible()` too. Tests: `tests/config_search.rs`,
+  `ConfigHistory.test.ts`. Smoke `jobs`, right after the history tab's
+  diff: search (case ignored, Match case, regex), then a second host
+  `jobs-c1` (host file plus a version file written into its history folder,
+  both removed after) compared with `jobs-b1`. Known limits: the search is
+  not indexed (reads every host's newest file each time); the window's
+  search hits cannot open a host's tab; `unreadable` is shown as a line, not
+  per host.
