@@ -15654,16 +15654,18 @@ async function quickConnectModes({
     ["key-file", encryptedKey],
   ]);
   await submit(form("[name=login]"));
+  let asked = false;
   await until("the key's login", async () => {
     await answerHostKey();
     const card = "[data-login-prompt][data-passphrase-prompt]";
-    if (await exists(card)) {
+    if (!asked && (await exists(card))) {
+      asked = true;
       await evaluate(`(() => {
         const card = document.querySelector(${JSON.stringify(card)});
         const input = card.querySelector("input[name=answer-0]");
         input.value = ${JSON.stringify(KEY_PASSPHRASE)};
         input.dispatchEvent(new Event("input", { bubbles: true }));
-        card.querySelector("form").requestSubmit();
+        card.requestSubmit();
       })()`);
     }
     return (await status()) === "Connected";
@@ -15723,16 +15725,21 @@ async function quickConnectModes({
   await submit(form("[name=login]"));
   // The bastion has no profile: it asks for its login, then the device is
   // reached through it.
+  let loggedIn = false;
   await until("through the jump host", async () => {
     await answerHostKey();
-    if (await exists("[data-login-prompt]:not([data-passphrase-prompt])")) {
+    if (
+      !loggedIn &&
+      (await exists("[data-login-prompt]:not([data-passphrase-prompt])"))
+    ) {
+      loggedIn = true;
       await evaluate(`(() => {
         const card = document.querySelector("[data-login-prompt]");
         [...card.querySelectorAll("input")].forEach((input, index) => {
           input.value = index === 0 ? ${JSON.stringify(USERNAME)} : ${JSON.stringify(PASSWORD)};
           input.dispatchEvent(new Event("input", { bubbles: true }));
         });
-        card.querySelector("form").requestSubmit();
+        card.requestSubmit();
       })()`);
     }
     return (await status()) === "Connected";
@@ -15749,8 +15756,13 @@ async function quickConnectModes({
   }
   await set("name", "saved-from-quick");
   await submit("[role=dialog] form");
-  const saved = join(workspace, "saved-from-quick.yaml");
-  await until("the saved host's file", () => existsSync(saved));
+  // In the folder selected in the tree, whichever an earlier step left.
+  const places = [workspace, join(workspace, "Lab")].map((folder) =>
+    join(folder, "saved-from-quick.yaml"),
+  );
+  const saved = await until("the saved host's file", () =>
+    places.find((file) => existsSync(file)),
+  );
   const written = readFileSync(saved, "utf8");
   if (
     !written.includes("jump_host: Lab/quick-bastion.yaml") ||
@@ -15762,8 +15774,8 @@ async function quickConnectModes({
   step(
     "Save as host wrote the quick session's host (jump host included, no password)",
   );
-  rmSync(saved);
-  rmSync(bastion);
+  rmSync(saved, { force: true });
+  rmSync(bastion, { force: true });
   await sessionAction(evaluate, "disconnect", SHOWN_SESSION, 0).catch(() => {});
 }
 

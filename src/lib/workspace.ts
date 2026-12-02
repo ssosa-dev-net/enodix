@@ -833,7 +833,6 @@ export function resolveSettings(
   return invoke<EffectiveSettings>("settings_resolve", { item });
 }
 
-/** Returns the new host's id. */
 /** Saves a host from a quick connection (#132): what it used, never a
  * secret. */
 export function saveQuickHost(
@@ -855,6 +854,7 @@ export function saveQuickHost(
   });
 }
 
+/** Returns the new host's id. */
 export function createHost(folder: string, name: string, address: string) {
   return invoke<Edited<string>>("host_create", { folder, name, address });
 }

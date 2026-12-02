@@ -20,7 +20,7 @@ use enodix_core::session::{
 };
 use enodix_core::workspace::{HostId, Protocol, TerminalType, Workspace};
 use russh::keys::{Algorithm, PrivateKey};
-use russh::{cipher, Preferred};
+use russh::{cipher, MethodKind, Preferred};
 use support::agent::TestAgent;
 use support::telnet::{TestTelnetServer, USERNAME_PROMPT};
 use support::{
@@ -216,21 +216,37 @@ fn store_for(workspace: &Workspace) -> MemoryStore {
 }
 
 #[tokio::test]
-async fn a_jump_host_of_the_workspace_is_gone_through_with_its_own_jump_hosts() {
-    let core = TestSshServer::start().await;
-    let site = TestSshServer::start().await;
-    let device = TestSshServer::start().await;
-    let (_temp, workspace) = workspace(&[
-        ("_folder.yaml", "credential_profile: lab\n".into()),
+async fn a_jump_host_of_the_workspace_is_gone_through_with_its_own_login() {
+    // The hops take a password only and the device a key only, so a
+    // login that leaked from one to the other would be refused.
+    let core = TestSshServer::start_offering(&[MethodKind::Password]).await;
+    let site = TestSshServer::start_offering(&[MethodKind::Password]).await;
+    let device = TestSshServer::start_offering(&[MethodKind::PublicKey]).await;
+    let (temp, workspace) = workspace(&[
+        (
+            "_folder.yaml",
+            "credential_profile: lab
+"
+            .into(),
+        ),
         ("core.yaml", host(core.port(), "")),
-        ("site.yaml", host(site.port(), "jump_host: core.yaml\n")),
+        (
+            "site.yaml",
+            host(
+                site.port(),
+                "jump_host: core.yaml
+",
+            ),
+        ),
     ]);
+    let key = temp.path().join("device_key");
+    device.write_client_key(&key, None);
     let store = store_for(&workspace);
     let profiles = Profiles::new(&store, &workspace);
 
     let quick = QuickSsh {
         jump_host: Some(HostId::new("site.yaml")),
-        ..ssh(device.port(), QuickLogin::Password(PASSWORD.into()))
+        ..ssh(device.port(), QuickLogin::KeyFile(key.clone()))
     };
     let target = quick_ssh_target(Some(&profiles), quick.clone()).unwrap();
     let names: Vec<&str> = target.jump_hosts.iter().map(|j| j.name.as_str()).collect();
@@ -240,6 +256,7 @@ async fn a_jump_host_of_the_workspace_is_gone_through_with_its_own_jump_hosts() 
         target.jump_hosts[1].auth,
         SshAuth::Password(PASSWORD.into())
     );
+    assert!(matches!(target.auth, SshAuth::PrivateKey { .. }));
 
     let (_manager, _id, mut events) = open_ssh(Some(&profiles), quick);
     connected(&mut events).await;
@@ -430,4 +447,103 @@ fn a_host_is_not_saved_when_its_jump_host_is_refused_or_its_name_is_taken() {
     assert!(workspace
         .save_quick_host("", "taken", &quick(None))
         .is_err());
+}
+
+#[test]
+fn a_saved_host_writes_what_differs_from_its_folder_and_inherits_the_rest() {
+    let (temp, mut workspace) = workspace(&[
+        (
+            "Lab/_folder.yaml",
+            "protocol: telnet
+port: 2001
+legacy_crypto: true
+terminal_type: linux
+"
+            .into(),
+        ),
+        ("bastion.yaml", host(22, "")),
+    ]);
+    let root = temp.path().join("quick");
+    let saved = |workspace: &mut Workspace, name: &str, quick: QuickHost| {
+        let id = workspace.save_quick_host("Lab", name, &quick).unwrap();
+        let resolved = workspace.resolve_host(&id).unwrap();
+        (read(&root, &id), resolved)
+    };
+
+    // What the connection used is what the host resolves to, whatever the
+    // folder sets.
+    let (text, resolved) = saved(
+        &mut workspace,
+        "ssh-default",
+        QuickHost {
+            address: "10.0.0.9".into(),
+            protocol: Protocol::Ssh,
+            port: 22,
+            jump_host: Some(HostId::new("bastion.yaml")),
+            legacy_crypto: false,
+            terminal_type: TerminalType::default(),
+        },
+    );
+    for expected in [
+        "protocol: ssh",
+        "port: 22",
+        "legacy_crypto: false",
+        "terminal_type: xterm-256color",
+        "jump_host: bastion.yaml",
+    ] {
+        assert!(text.contains(expected), "{expected} missing from {text}");
+    }
+    assert_eq!(resolved.settings.protocol.value, Protocol::Ssh);
+    assert_eq!(resolved.settings.port.as_ref().unwrap().value, 22);
+    assert!(!resolved.settings.legacy_crypto.value);
+
+    // What the folder already sets is left to be inherited.
+    let (text, _) = saved(
+        &mut workspace,
+        "as-folder",
+        QuickHost {
+            address: "10.0.0.8".into(),
+            protocol: Protocol::Telnet,
+            port: 2001,
+            jump_host: Some(HostId::new("bastion.yaml")),
+            legacy_crypto: true,
+            terminal_type: TerminalType::Linux,
+        },
+    );
+    assert_eq!(
+        text.trim(),
+        "address: 10.0.0.8
+jump_host: bastion.yaml"
+    );
+}
+
+#[test]
+fn a_folders_jump_host_that_a_host_cannot_switch_off_refuses_the_save() {
+    let (temp, mut workspace) = workspace(&[
+        (
+            "Site/_folder.yaml",
+            "jump_host: bastion.yaml
+"
+            .into(),
+        ),
+        ("bastion.yaml", host(22, "")),
+    ]);
+    let quick = |jump: Option<&str>| QuickHost {
+        address: "10.0.0.9".into(),
+        protocol: Protocol::Ssh,
+        port: 22,
+        jump_host: jump.map(HostId::new),
+        legacy_crypto: false,
+        terminal_type: TerminalType::default(),
+    };
+    let error = workspace
+        .save_quick_host("Site", "direct", &quick(None))
+        .unwrap_err();
+    assert!(error.to_string().contains("jump host"), "{error}");
+    assert!(!temp.path().join("quick/Site/direct.yaml").exists());
+    // The folder's own jump host is inherited, not repeated.
+    let id = workspace
+        .save_quick_host("Site", "through", &quick(Some("BASTION.yaml")))
+        .unwrap();
+    assert!(!read(&temp.path().join("quick"), &id).contains("jump_host"));
 }

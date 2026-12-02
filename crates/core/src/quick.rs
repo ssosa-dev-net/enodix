@@ -137,8 +137,8 @@ pub struct QuickHost {
 impl Workspace {
     /// Creates the host `name` in the folder at `folder` from a quick
     /// connection: its address, protocol, port (when not the protocol's
-    /// own), jump host, legacy-crypto switch and terminal type (when not
-    /// the default). No username, password or key: the host logs in through
+    /// own), jump host, legacy-crypto switch and terminal type (each only
+    /// when it differs from what the host inherits from its folders). No username, password or key: the host logs in through
     /// a credential profile, chosen as for any host. Returns its id; the
     /// host is not left half made when a setting is refused.
     pub fn save_quick_host(
@@ -147,43 +147,93 @@ impl Workspace {
         name: &str,
         quick: &QuickHost,
     ) -> Result<HostId, EditError> {
-        if let Some(jump) = &quick.jump_host {
-            let Some(found) = self.find_host_id(jump.as_str()) else {
-                return Err(EditError::Invalid(format!(
-                    "the jump host {jump} is not in the workspace"
-                )));
-            };
-            if self
-                .resolve_host(&found)
-                .is_none_or(|host| host.settings.protocol.value != Protocol::Ssh)
-            {
-                return Err(EditError::Invalid(format!(
-                    "the jump host {jump} is not reached over SSH"
-                )));
+        let jump = match &quick.jump_host {
+            Some(jump) => {
+                let Some(found) = self.find_host_id(jump.as_str()) else {
+                    return Err(EditError::Invalid(format!(
+                        "the jump host {jump} is not in the workspace"
+                    )));
+                };
+                if self
+                    .resolve_host(&found)
+                    .is_none_or(|host| host.settings.protocol.value != Protocol::Ssh)
+                {
+                    return Err(EditError::Invalid(format!(
+                        "the jump host {jump} is not reached over SSH"
+                    )));
+                }
+                Some(found)
+            }
+            None => None,
+        };
+        let id = self.create_host(folder, name, &quick.address)?;
+        match self.quick_settings(&id, folder, quick, jump) {
+            Ok(host) => {
+                if let Err(error) = self.write_host(&host) {
+                    let _ = self.delete_host(&id);
+                    return Err(error);
+                }
+                Ok(id)
+            }
+            Err(error) => {
+                let _ = self.delete_host(&id);
+                Err(error)
             }
         }
-        let id = self.create_host(folder, name, &quick.address)?;
+    }
+
+    /// The new host `id` with the settings that make it connect as `quick`
+    /// did: each one is written when what the host inherits from its
+    /// folders differs, and left to be inherited when it is the same. A
+    /// jump host the folders set cannot be switched off, so a quick
+    /// connection without one is refused there.
+    fn quick_settings(
+        &self,
+        id: &HostId,
+        folder: &str,
+        quick: &QuickHost,
+        jump: Option<HostId>,
+    ) -> Result<crate::workspace::Host, EditError> {
+        let mut host = self
+            .host(id)
+            .cloned()
+            .ok_or_else(|| EditError::Invalid(format!("{id} was not created")))?;
+        let inherited = self
+            .resolve_host(id)
+            .ok_or_else(|| EditError::Invalid(format!("{id} was not created")))?
+            .settings;
+        let inherited_jump = inherited
+            .jump_host
+            .as_ref()
+            .map(|jump| jump.value.clone())
+            .and_then(|reference| self.find_host_id(&reference));
+        if jump.is_none() && inherited.jump_host.is_some() {
+            return Err(EditError::Invalid(format!(
+                "the folder {folder:?} sets a jump host that a host cannot switch off: \
+                 save this connection in a folder without one"
+            )));
+        }
         let default_port = match quick.protocol {
             Protocol::Telnet => DEFAULT_TELNET_PORT,
             _ => DEFAULT_SSH_PORT,
         };
-        let mut host = self
-            .host(&id)
-            .cloned()
-            .ok_or_else(|| EditError::Invalid(format!("{id} was not created")))?;
+        let inherited_port = inherited
+            .port
+            .as_ref()
+            .map_or(default_port, |port| port.value);
         host.settings = Settings {
-            protocol: (quick.protocol != Protocol::Ssh).then_some(quick.protocol),
-            port: (quick.port != default_port).then_some(quick.port),
-            jump_host: quick.jump_host.as_ref().map(|jump| jump.to_string()),
-            legacy_crypto: quick.legacy_crypto.then_some(true),
-            terminal_type: (quick.terminal_type != TerminalType::default())
+            protocol: (inherited.protocol.value != quick.protocol).then_some(quick.protocol),
+            port: (inherited_port != quick.port).then_some(quick.port),
+            jump_host: jump
+                .as_ref()
+                .filter(|jump| inherited_jump.as_ref() != Some(*jump))
+                .map(|jump| jump.to_string()),
+            legacy_crypto: (inherited.legacy_crypto.value != quick.legacy_crypto)
+                .then_some(quick.legacy_crypto),
+            terminal_type: (inherited.terminal_type.value != quick.terminal_type)
                 .then_some(quick.terminal_type),
             ..host.settings
         };
-        if let Err(error) = self.write_host(&host) {
-            let _ = self.delete_host(&id);
-            return Err(error);
-        }
-        Ok(id)
+        Ok(host)
     }
 }

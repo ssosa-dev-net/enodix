@@ -1721,10 +1721,14 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   jump host needs them.
 - `Workspace::save_quick_host(folder, name, &QuickHost)` creates the host
   (`create_host`) and writes its settings with `write_host`: protocol when
-  telnet, port when not the protocol's own, `jump_host`, `legacy_crypto`
-  when on, `terminal_type` when not the default. It checks the jump host
-  first (in the workspace, SSH) and deletes the host again if the write
-  fails. Never a username, password, passphrase or key file.
+  each of protocol, port, `jump_host`, `legacy_crypto` and `terminal_type`
+  only when it differs from what the new host inherits from its folders
+  (so a quick session saved into a folder that sets another protocol or
+  port still connects as it did; `false` is written explicitly). A folder's
+  jump host cannot be switched off by a host, so a quick connection without
+  one is refused in that folder. It checks the jump host first (in the
+  workspace, SSH, written by its canonical id) and deletes the host again
+  if the write fails. Never a username, password, passphrase or key file.
 - Shell: `ConnectTarget::Quick { host, port, username, login, jump_host,
   legacy_crypto, terminal_type }` with `login` tagged `password` / `key {
   key_file }` / `agent`, and `QuickTelnet { host, port, jump_host,
