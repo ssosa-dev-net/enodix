@@ -1029,7 +1029,8 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   TerminalSession. Known limits: two workspaces with the same folder
   name share a log folder; closing a session waits up to 3 s for the
   log thread to finish its queue (a hung disk delays `Closed` that long,
-  then the log is reported unfinished); on app exit, output queued but
+  then the log is reported unfinished; a slow but working share with
+  much queued loses the end of the log the same way); on app exit, output queued but
   not yet written is lost (before #155 every complete line was on disk
   as it came);
   nothing checks the log root is outside the workspace; the smoke does

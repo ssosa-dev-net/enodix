@@ -2428,6 +2428,8 @@ impl Link {
     /// for (#155).
     async fn close(&mut self, reason: CloseReason) {
         self.log = None;
+        // Watchers end now, not after the log's wait.
+        self.watchers.close();
         if let Some(logger) = self.logger.take() {
             logger.finish().await;
         }
