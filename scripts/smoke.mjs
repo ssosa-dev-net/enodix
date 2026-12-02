@@ -3972,6 +3972,8 @@ async function main() {
     step,
   });
 
+  await exportHosts({ evaluate, step });
+
   await secureCrtImport({ evaluate, fillForm, text, screenshot, step });
 
   await mobaXtermImport({ evaluate, fillForm, text, screenshot, step });
@@ -7444,6 +7446,63 @@ async function secureCrtImport({ evaluate, fillForm, text, screenshot, step }) {
   );
   step(
     "a SecureCRT export is previewed with its profiles proposed and its stored password left behind, then imported with its jump host",
+  );
+}
+
+/**
+ * Export hosts… (#148): the add menu's last entry is there. The system's
+ * save dialog cannot be driven, so the command behind it is called through
+ * the page with a file in the user data folder: a CSV of the hosts a filter
+ * shows, and the JSON of the same.
+ */
+async function exportHosts({ evaluate, step }) {
+  const json = (value) => JSON.stringify(value);
+  await mouseClick(evaluate, "[data-add-menu]");
+  await until("the add menu lists Export hosts…", async () =>
+    evaluate(
+      `document.querySelector("[data-add-entries] [data-add=export][data-export-hosts]")?.textContent.trim() === "Export hosts…"`,
+    ),
+  );
+  const last = await evaluate(
+    `[...document.querySelectorAll("[data-add-entries] [data-add]")].pop()?.dataset.add`,
+  );
+  if (last !== "export") fail(`Export hosts… is not the last entry (${last})`);
+  await mouseClick(evaluate, "[data-add-menu]");
+  await until("the add menu closed", async () =>
+    evaluate(`!document.querySelector("[data-add-entries]")`),
+  );
+
+  const invoke = (path, conditions) =>
+    evaluate(
+      `window.__TAURI_INTERNALS__.invoke("hosts_export", { filter: { name: "", conditions: ${json(conditions)} }, path: ${json(path)} })`,
+    );
+  const everything = join(userData, "export-all.csv");
+  const some = join(userData, "export-some.json");
+  const all = await invoke(everything, []);
+  const csv = readFileSync(everything, "utf8");
+  if (!csv.startsWith("﻿name,address"))
+    fail(
+      `the CSV does not start with the import's columns: ${csv.slice(0, 40)}`,
+    );
+  if (all.hosts < 1) fail("the export of everything holds no host");
+  await invoke(some, []);
+  const first = JSON.parse(readFileSync(some, "utf8")).hosts[0].name;
+  const one = await invoke(some, [{ field: "text", value: first }]);
+  const inventory = JSON.parse(readFileSync(some, "utf8"));
+  if (
+    one.hosts < 1 ||
+    one.hosts > all.hosts ||
+    inventory.hosts.length !== one.hosts ||
+    !inventory.hosts.some((host) => host.name === first)
+  )
+    fail(`the JSON export of the filter is wrong: ${json(one)} for ${first}`);
+  for (const file of [everything, some])
+    if (readFileSync(file, "utf8").includes("hunter2"))
+      fail(`${file} holds a password`);
+  rmSync(everything);
+  rmSync(some);
+  step(
+    "Export hosts… ends the add menu, and its command writes the hosts a filter shows as CSV in the import's columns, or as the inventory JSON, with no secret",
   );
 }
 

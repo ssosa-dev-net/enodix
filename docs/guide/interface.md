@@ -59,6 +59,7 @@ it, and the terminals in tabs and split panes.
 - **Side view**: what the rail selected, resizable by its edge
   (double-click resets it). The side view, its width and whether it is
   folded are remembered.
+- **Export hosts…** is the last entry of the Hosts view's **+** menu: it saves the hosts the tree shows (the typed words and the active filter) as CSV or JSON; a notice under the filter says how many were saved and what was left out (see [inventory](inventory.md#exporting-hosts)).
 - **Details sheet**: a host's or folder's details, opened when asked for
   (the row's details control, the tree's context menu, Ctrl+Shift+D, or
   Details in a session's menu), over the lower part of the Hosts view. It

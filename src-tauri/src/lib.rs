@@ -1464,6 +1464,21 @@ fn read<T>(shell: &Shell, query: impl FnOnce(&Workspace) -> T) -> Result<T, Stri
     Ok(query(workspace))
 }
 
+/// Writes the hosts the window shows (the typed words and the saved filter,
+/// as `filter` holds them) to the file the user picked: JSON for a `.json`
+/// name, else CSV in the import's columns (#148).
+#[tauri::command]
+fn hosts_export(
+    shell: State<'_, Shell>,
+    filter: SavedFilter,
+    path: PathBuf,
+) -> Result<enodix_core::export::HostsSaved, String> {
+    read(&shell, |workspace| {
+        enodix_core::export::save_shown(workspace, &filter, &path)
+            .map_err(|error| error.to_string())
+    })?
+}
+
 #[tauri::command]
 fn filter_save(shell: State<'_, Shell>, filter: SavedFilter) -> Result<Edited<()>, String> {
     edit(&shell, |workspace| workspace.save_filter(&filter))
@@ -5702,6 +5717,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             settings_resolve,
             workspace_search,
             filter_apply,
+            hosts_export,
             filter_save,
             filter_delete,
             highlight_lines,

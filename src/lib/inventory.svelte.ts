@@ -4,6 +4,7 @@
 // the reloaded workspace.
 
 import { untrack } from "svelte";
+import { save } from "@tauri-apps/plugin-dialog";
 import {
   planSavedJob,
   type JobSettings,
@@ -110,6 +111,8 @@ export const inventory = $state({
    * everything.
    */
   moveReport: null as MoveReport | null,
+  /** What the last "Export hosts…" saved, until it is dismissed. */
+  exportNotice: null as string | null,
 });
 
 /** What a rename or move of `item` (its new path) could not bring along. */
@@ -356,6 +359,7 @@ export function setWorkspace(workspace: WorkspaceView | null) {
   expandedBeforeFilter = null;
   inventory.editError = null;
   inventory.moveReport = null;
+  inventory.exportNotice = null;
   inventory.activeFilter = null;
   inventory.query = "";
   inventory.filterView = null;
@@ -566,6 +570,49 @@ export function revealHost(id: string) {
   }
   reveal(id);
   select({ kind: "host", id });
+}
+
+/** The conditions that make the tree show what it shows: the active saved
+ * filter's, and the typed words as a `text` condition. */
+function shownConditions() {
+  const filter = inventory.workspace?.filters.find(
+    (f) => f.name === inventory.activeFilter,
+  );
+  const words = inventory.query.trim();
+  return [
+    ...(filter ? $state.snapshot(filter.conditions) : []),
+    ...(words ? [{ field: "text", value: words }] : []),
+  ];
+}
+
+/**
+ * "Export hosts…" (#148): asks where to save, then has the core write the
+ * hosts the tree shows (all of them when nothing is typed or filtered), as
+ * CSV in the import's columns or, for a `.json` name, as the inventory.
+ */
+export async function exportHosts() {
+  inventory.exportNotice = null;
+  try {
+    const path = await save({
+      title: "Export the hosts shown as",
+      defaultPath: "hosts.csv",
+      filters: [
+        { name: "CSV", extensions: ["csv"] },
+        { name: "JSON", extensions: ["json"] },
+      ],
+    });
+    if (path === null) return;
+    const saved = await api.exportHostsTo(
+      { name: "", conditions: shownConditions() },
+      path,
+    );
+    const left = saved.leftOut.length
+      ? ` Left out: ${saved.leftOut.join(", ")}.`
+      : "";
+    inventory.exportNotice = `Saved ${saved.hosts} ${saved.hosts === 1 ? "host" : "hosts"} to ${path}.${left}`;
+  } catch (error) {
+    inventory.editError = String(error);
+  }
 }
 
 /** Views the tree through the saved filter `name`, or no saved filter

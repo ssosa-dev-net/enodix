@@ -538,6 +538,22 @@ As with the other imports, you see a preview first, and existing hosts are repla
 
 Every import finishes with a report of what was created, replaced, skipped and what failed. A host whose file was changed or removed in another program after the preview is not replaced: it is listed as failed, and your edit stays.
 
+## Exporting hosts
+
+**Export hosts…** in the **+** menu of the Hosts view saves the hosts the tree shows: everything, or what the typed words and the active saved filter leave. Name the file `.csv` or `.json` in the save dialog.
+
+- **CSV** uses the columns of the CSV import (`name`, `address`, `vendor`, `platform`, `tags`, `folder`, the settings, your custom fields…), so **Import from CSV…** with the suggested mapping brings the hosts back, folders included. A column nobody fills is left out.
+- **JSON** is what `enodix-cli inventory` prints for those hosts: the settings as they apply once inherited, the jump hosts in order, the folders and the problems of the workspace.
+
+The CSV holds what each host sets **itself**. A port, tag or environment a host takes from its folder is not written, so after an import the host still inherits it from whatever folder it lands in. The CSV cannot carry:
+
+- the settings, descriptions and tags of folders;
+- the settings the import has no column for (timeouts, keepalives, anti-idle, backups, paste pacing, encoding, keys, agent forwarding, log options, upload checks, reconnect), web links, port forwards and pinned buttons (the JSON has most of them);
+- the username (a host stores only a credential profile name);
+- a custom field whose name the import would read as a built-in column, such as `role` when no host has a role, and a tag containing `,`, `;` or `|`.
+
+What was left out is listed when the file is saved. **No secret is ever written**: custom fields named like a password or token are left out of both formats and listed, and credentials are not read at all.
+
 ## Limits
 
 - A host id is its file path, so renaming or moving a host changes its id. The app rewrites the references it can find (`jump_host`, saved jobs); a reference in a file it cannot rewrite is listed so you can fix it. Session logs and config history follow the host; anything that could not follow is listed too.
