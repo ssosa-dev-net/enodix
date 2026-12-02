@@ -9471,23 +9471,17 @@ async function jobs({
         );
         return who.every((text) => text.includes("@"));
       });
-      // Refresh must ask the shell again: count its activity_day calls.
-      await evaluate(`(() => {
-        const internals = window.__TAURI_INTERNALS__;
-        window.__activityCalls = 0;
-        if (!internals.__activityWrapped) {
-          const original = internals.invoke.bind(internals);
-          internals.invoke = (command, ...rest) => {
-            if (command === "activity_day") window.__activityCalls += 1;
-            return original(command, ...rest);
-          };
-          internals.__activityWrapped = true;
-        }
-      })()`);
+      // Refresh must ask the shell again: the section counts the answers it
+      // has shown (Tauri's invoke cannot be wrapped: it is read-only).
+      const answers = () =>
+        evaluate(
+          `Number(document.querySelector("${JOBS_SIDE} [data-activity]")?.dataset.activityAnswers ?? 0)`,
+        );
+      const before = await answers();
       await clickOn(`${JOBS_SIDE} [data-activity-refresh]`);
       await until(
         "Refresh asked for today's activity again",
-        async () => (await evaluate("window.__activityCalls")) >= 1,
+        async () => (await answers()) > before,
       );
       await until("today's activity still lists the runs after Refresh", () =>
         exists(`${JOBS_SIDE} [data-activity-run="${runs[0].id}"]`),

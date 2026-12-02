@@ -3,7 +3,8 @@
   // computer today, newest first: job runs, snippet steps and confirmed
   // pastes, each with who did it. The core keeps and orders the list; this
   // only shows it. It is fetched when the view opens, when a job starts or
-  // finishes, and by Refresh (steps and pastes announce nothing).
+  // finishes, by Refresh (steps and pastes announce nothing), on focus or
+  // visibility, and when the date changes.
   import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import IconButton from "./IconButton.svelte";
   import {
@@ -16,6 +17,8 @@
 
   let entries = $state<ActivityEntry[] | null>(null);
   let error = $state<string | null>(null);
+  // How many answers were shown (the smoke test's proof that Refresh asked).
+  let answers = $state(0);
 
   // Each request is numbered: an answer that is not of the latest is dropped.
   let latest = 0;
@@ -26,6 +29,7 @@
       if (mine !== latest) return;
       entries = got;
       error = null;
+      answers += 1;
     } catch (reason) {
       if (mine !== latest) return;
       error = String(reason);
@@ -68,7 +72,7 @@
   }
 </script>
 
-<section class="group" data-activity>
+<section class="group" data-activity data-activity-answers={answers}>
   <h3>
     Today
     <IconButton

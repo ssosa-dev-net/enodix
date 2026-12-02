@@ -48,10 +48,11 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  vi.useRealTimers();
-  vi.unstubAllGlobals();
   if (shown) void unmount(shown);
   shown = null;
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   target.remove();
 });
 
@@ -114,6 +115,10 @@ test("Refresh asks the core again", async () => {
   await settle();
   expect(shell.called("activity_day")).toHaveLength(2);
   expect(rows()).toHaveLength(3);
+  expect(
+    target.querySelector<HTMLElement>("[data-activity]")?.dataset
+      .activityAnswers,
+  ).toBe("2");
 });
 
 test("a refusal is shown", async () => {
@@ -178,7 +183,6 @@ test("it asks again when the window becomes visible, not when it hides", async (
   document.dispatchEvent(new Event("visibilitychange"));
   await settle();
   expect(shell.called("activity_day")).toHaveLength(2);
-  vi.restoreAllMocks();
 });
 
 test("it asks again when the date rolls over while open, and only then", async () => {
