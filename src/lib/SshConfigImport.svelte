@@ -93,7 +93,7 @@
     });
 
   function how(login: ProfileLogin | null): string {
-    if (login === null) return "";
+    if (login === null) return "no login yet: to set up";
     return login.kind === "agent"
       ? "the SSH agent"
       : `the key file ${login.path}`;
@@ -235,9 +235,9 @@
           host, with its values worked out as <code>ssh</code> does: HostName is the
           address, Port the port, and a ProxyJump to another host of the file its
           jump host (several hops become a chain). A User, with its IdentityFile or
-          the SSH agent, is proposed as a credential profile you name in the preview;
-          no key is copied. Include lines are followed, legacy algorithms turn legacy
-          crypto on, and forwards and keepalives are kept.
+          the SSH agent when the config shows it, is proposed as a credential profile
+          you name in the preview; no key is copied. Include lines are followed, legacy
+          algorithms turn legacy crypto on, and forwards and keepalives are kept.
         </p>
         <div class="actions">
           <button
@@ -290,16 +290,21 @@
         <div class="profiles" data-proposed-profiles>
           <p class="note">
             Credential profiles for the users of the file. Name the one each
-            login uses, or leave the name empty for none. A profile refers to
-            its key file where it is, or uses the SSH agent: the import copies
-            no key and stores no password.
+            login uses, or leave the name empty for none. Import creates these
+            profiles in your credential store: one that has a key file refers to
+            it where it is, one that uses the SSH agent has no key of its own,
+            and an existing profile with the same name is never overwritten. A
+            login that says no key and no agent is left to set up in
+            Credentials. The import copies no key and stores no password.
           </p>
           {#each preview.proposedProfiles as proposed, index (profileKey(proposed))}
             <label
               class="row"
               data-proposed-profile={proposed.username}
               data-problem={proposed.problem ? "" : undefined}
-              title="Logs in with {how(proposed.login)}"
+              title={proposed.login === null
+                ? "How it logs in is set up in Credentials"
+                : `Logs in with ${how(proposed.login)}`}
             >
               <span class="user">{proposed.username}</span>
               <input

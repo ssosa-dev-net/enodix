@@ -6917,8 +6917,8 @@ async function sshConfigImport({ evaluate, fillForm, text, screenshot, step }) {
     fail("the included host was not imported");
   if (!(await exists(`${dialog} [data-report-file]`)))
     fail("the report does not list the included file");
-  if (!(await exists(`${dialog} [data-report-profile=sshops]`)))
-    fail("the report does not list the profile");
+  if (!(await exists(`${dialog} [data-report-profile=sshops][data-created]`)))
+    fail("the report does not list the profile as created");
   for (const file of ["ssh-core", "ssh-gw", "ssh-inc"])
     rmSync(join(workspace, `${file}.yaml`));
   await clickOn(`${dialog} [data-ssh-config=close]`);

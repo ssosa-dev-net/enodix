@@ -7,7 +7,7 @@ mod support;
 
 use std::fs;
 
-use enodix_core::credentials::{AuthSummary, MemoryStore, Profiles};
+use enodix_core::credentials::{AuthDraft, AuthSummary, MemoryStore, ProfileDraft, Profiles};
 use enodix_core::import::ssh_config::{
     SshConfig, SshConfigError, SshConfigImport, SshConfigImportError,
 };
@@ -147,7 +147,6 @@ Host bastion
 
 Host core-r1
     HostName 10.0.0.1
-    ProxyJump admin@bastion:2222
 
 Host * !bastion
     ProxyJump bastion
@@ -414,15 +413,13 @@ Host r2
     // The user of the hop is proposed as a profile on the made host.
     assert_eq!(preview.proposed_profiles.len(), 1);
     assert_eq!(preview.proposed_profiles[0].username, "ops");
-    assert_eq!(
-        preview.proposed_profiles[0].login,
-        Some(ProfileLogin::Agent)
-    );
+    // Nothing shows the agent: how it logs in is left to set up.
+    assert_eq!(preview.proposed_profiles[0].login, None);
 
     job.profiles = vec![ProfileChoice {
         username: "ops".into(),
         name: "ops-agent".into(),
-        login: Some(ProfileLogin::Agent),
+        login: None,
     }];
     let report = job.run(&mut ws, &[]).unwrap();
     assert_eq!(
@@ -446,13 +443,14 @@ Host r2
 }
 
 #[test]
-fn a_hop_that_differs_from_its_host_keeps_the_hosts_own_user_and_port() {
+fn a_hop_that_differs_from_its_host_makes_a_jump_host_entry_of_its_own() {
     let (_temp, _root, ws) = workspace();
     let config = "\
 Host bastion
     HostName 192.0.2.10
     Port 2222
     User root
+    IdentityFile ~/.ssh/root-key
 
 Host r1
     ProxyJump admin@bastion:2200
@@ -462,27 +460,47 @@ Host b2
 
 Host r2
     ProxyJump bastion,b2
+
+Host r3
+    ProxyJump bastion
+
+Host r4
+    ProxyJump root@bastion:2222
 ";
     let preview = import(config, "Empty").preview(&ws).unwrap();
-    let skipped = entries(&preview.skipped);
-    assert!(
-        skipped.contains(&(
-            Some(7),
-            "r1: ProxyJump admin@bastion:2200".to_string(),
-            Some("user admin not kept: bastion logs in as root".to_string())
-        )),
-        "{skipped:?}"
-    );
-    assert!(
-        skipped.contains(&(
-            Some(7),
-            "r1: ProxyJump admin@bastion:2200".to_string(),
-            Some("port 2200 not kept: bastion uses port 2222".to_string())
-        )),
-        "{skipped:?}"
+    let host = |name: &str| {
+        preview
+            .hosts
+            .iter()
+            .find(|h| h.name == name)
+            .unwrap_or_else(|| panic!("no entry {name}"))
+    };
+    let jump = |name: &str| host(name).host.as_ref().unwrap().settings.jump_host.clone();
+    // r1 goes through bastion as admin on 2200: its own entry, same address.
+    let made = host("admin@bastion-2200");
+    assert_eq!(made.host.as_ref().unwrap().address, "192.0.2.10");
+    assert_eq!(made.host.as_ref().unwrap().settings.port, Some(2200));
+    assert_eq!(made.username.as_deref(), Some("admin"));
+    // The key of the Host is that of the new user too.
+    assert!(matches!(made.login, Some(ProfileLogin::KeyFile { .. })));
+    assert!(made
+        .note
+        .as_deref()
+        .unwrap()
+        .contains("made for the ProxyJump of r1"));
+    assert_eq!(jump("r1").as_deref(), Some("Empty/admin@bastion-2200.yaml"));
+    // r3 and r4 say what the Host says: the Host itself.
+    assert_eq!(jump("r3").as_deref(), Some("Empty/bastion.yaml"));
+    assert_eq!(jump("r4").as_deref(), Some("Empty/bastion.yaml"));
+    // The Host keeps its own values.
+    assert_eq!(host("bastion").username.as_deref(), Some("root"));
+    assert_eq!(
+        host("bastion").host.as_ref().unwrap().settings.port,
+        Some(2222)
     );
     // b2 goes through "other" (a host that is made) on its own, so the chain
     // of r2 does not change that.
+    let skipped = entries(&preview.skipped);
     assert!(
         skipped
             .iter()
@@ -490,6 +508,95 @@ Host r2
                 && reason
                     .as_deref()
                     .is_some_and(|r| r.starts_with("b2 goes through other on its own"))),
+        "{skipped:?}"
+    );
+    // Only a port that differs: named after the port; only a user: the user.
+    let config = "\
+Host gw
+    HostName 192.0.2.20
+Host a
+    ProxyJump gw:2200
+Host b
+    ProxyJump jump@gw
+";
+    let preview = import(config, "Empty").preview(&ws).unwrap();
+    let names: Vec<&str> = preview.hosts.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(names, ["gw", "a", "b", "gw-2200", "jump@gw"]);
+}
+
+#[test]
+fn a_hop_user_of_a_host_with_a_key_file_and_no_user_logs_in_with_that_key() {
+    let (_temp, dir) = ssh_folder(&[(
+        "config",
+        "\
+Host gw
+    IdentityFile ~/.ssh/gw-key
+Host r1
+    ProxyJump ops@gw
+",
+    )]);
+    let (_workspace_temp, _root, ws) = workspace();
+    let preview = SshConfigImport::new(read_ssh(&dir), "Empty")
+        .preview(&ws)
+        .unwrap();
+    assert_eq!(preview.proposed_profiles.len(), 1);
+    assert_eq!(preview.proposed_profiles[0].username, "ops");
+    assert_eq!(
+        preview.proposed_profiles[0].login,
+        Some(ProfileLogin::KeyFile {
+            path: dir.join("gw-key").to_string_lossy().to_string()
+        })
+    );
+}
+
+#[test]
+fn a_hop_that_is_not_a_host_takes_the_global_and_wildcard_lines_ssh_applies() {
+    let (_temp, dir) = ssh_folder(&[(
+        "config",
+        "\
+Host r1
+    ProxyJump bastion1
+
+Host r2
+    ProxyJump bad1
+
+Host bastion*
+    HostName %h.corp.net
+    User jump
+    IdentityFile ~/.ssh/jump
+    Port 2201
+
+Host bad*
+    HostName %n.corp.net
+",
+    )]);
+    let (_workspace_temp, _root, ws) = workspace();
+    let preview = SshConfigImport::new(read_ssh(&dir), "Empty")
+        .preview(&ws)
+        .unwrap();
+    let made = preview
+        .hosts
+        .iter()
+        .find(|h| h.name == "bastion1")
+        .expect("the hop is made");
+    let host = made.host.as_ref().unwrap();
+    assert_eq!(host.address, "bastion1.corp.net");
+    assert_eq!(host.settings.port, Some(2201));
+    assert_eq!(made.username.as_deref(), Some("jump"));
+    assert_eq!(
+        made.login,
+        Some(ProfileLogin::KeyFile {
+            path: dir.join("jump").to_string_lossy().to_string()
+        })
+    );
+    // A token that is not expanded lists the host with the reason, as for
+    // a Host of the file.
+    let skipped = entries(&preview.skipped);
+    assert!(
+        skipped
+            .iter()
+            .any(|(_, name, reason)| name == "r2: ProxyJump bad1"
+                && reason.as_deref().is_some_and(|r| r.contains("%n"))),
         "{skipped:?}"
     );
 }
@@ -589,6 +696,7 @@ Host r2
     IdentityFile ~/.ssh/id_ed25519
 Host r3
     User admin
+    ForwardAgent yes
 Host r4
     User operator
     IdentityFile ~/.ssh/ops
@@ -646,7 +754,7 @@ Host r6
     assert_eq!(
         entries(&preview.skipped),
         [(
-            Some(13),
+            Some(14),
             "r5: IdentityFile".to_string(),
             Some("there is no User for it: a credential profile needs a username".to_string())
         )]
@@ -747,6 +855,7 @@ Host r1
     IdentityFile ~/.ssh/a
 Host r2
     User admin
+    IdentityAgent ~/.ssh/agent.sock
 ",
     )]);
     let (_workspace_temp, _root, ws) = workspace();
@@ -1053,4 +1162,180 @@ fn a_replaced_host_keeps_its_other_forwards() {
         .forwards
         .iter()
         .any(|f| f.name == "socks-1080"));
+}
+
+#[test]
+fn a_user_with_no_key_is_left_to_set_up_unless_the_config_shows_the_agent() {
+    let (_temp, dir) = ssh_folder(&[(
+        "config",
+        "Host plain
+    User admin
+Host forwarded
+    User fwd
+    ForwardAgent yes
+Host socket
+    User sock
+    IdentityAgent ~/.ssh/agent.sock
+Host never
+    User nev
+    ForwardAgent yes
+    IdentityAgent none
+",
+    )]);
+    let (_workspace_temp, _root, ws) = workspace();
+    let preview = SshConfigImport::new(read_ssh(&dir), "Empty")
+        .preview(&ws)
+        .unwrap();
+    let logins: Vec<_> = preview
+        .proposed_profiles
+        .iter()
+        .map(|p| (p.username.as_str(), p.login.clone()))
+        .collect();
+    assert_eq!(
+        logins,
+        [
+            ("admin", None),
+            ("fwd", Some(ProfileLogin::Agent)),
+            ("sock", Some(ProfileLogin::Agent)),
+            ("nev", None),
+        ]
+    );
+}
+
+#[test]
+fn a_profile_that_exists_under_the_name_is_never_overwritten() {
+    let (_temp, dir) = ssh_folder(&[(
+        "config",
+        "Host r1
+    User admin
+    IdentityFile ~/.ssh/new-key
+",
+    )]);
+    let (_workspace_temp, _root, mut ws) = workspace();
+    let store = MemoryStore::new();
+    let first_key = dir.join("old-key");
+    Profiles::new(&store, &ws)
+        .save(
+            None,
+            &ProfileDraft {
+                name: "lab".into(),
+                username: "admin".into(),
+                auth: AuthDraft::PrivateKey {
+                    key_file: first_key.clone(),
+                    passphrase: Some(String::new()),
+                },
+                enable_secret: None,
+            },
+        )
+        .unwrap();
+    let mut job = SshConfigImport::new(read_ssh(&dir), "Empty");
+    job.existing_profiles = vec![ExistingProfile {
+        name: "lab".into(),
+        username: "admin".into(),
+    }];
+    job.profiles = vec![ProfileChoice {
+        username: "admin".into(),
+        name: "lab".into(),
+        login: Some(ProfileLogin::KeyFile {
+            path: dir.join("new-key").to_string_lossy().to_string(),
+        }),
+    }];
+    let mut report = job.run(&mut ws, &[]).unwrap();
+    report.create_profiles(&Profiles::new(&store, &ws));
+    let stored = Profiles::new(&store, &ws).list().unwrap();
+    let lab: Vec<_> = stored.iter().filter(|p| p.name == "lab").collect();
+    assert_eq!(lab.len(), 1);
+    assert_eq!(
+        lab[0].auth,
+        AuthSummary::PrivateKey {
+            key_file: first_key,
+            has_passphrase: false
+        }
+    );
+}
+
+#[test]
+fn a_relative_identity_file_is_read_below_the_ssh_folder() {
+    let (_temp, dir) = ssh_folder(&[(
+        "config",
+        "Host r1
+    User admin
+    IdentityFile keys/r1
+Host r2
+    User ops
+    IdentityFile /srv/keys/r2
+",
+    )]);
+    let (_workspace_temp, _root, ws) = workspace();
+    let preview = SshConfigImport::new(read_ssh(&dir), "Empty")
+        .preview(&ws)
+        .unwrap();
+    let key = |user: &str| {
+        preview
+            .proposed_profiles
+            .iter()
+            .find(|p| p.username == user)
+            .and_then(|p| p.login.clone())
+    };
+    assert_eq!(
+        key("admin"),
+        Some(ProfileLogin::KeyFile {
+            path: dir.join("keys").join("r1").to_string_lossy().to_string()
+        })
+    );
+    assert_eq!(
+        key("ops"),
+        Some(ProfileLogin::KeyFile {
+            path: "/srv/keys/r2".to_string()
+        })
+    );
+    // With no .ssh folder known, a relative path is listed, not stored.
+    let preview = import(
+        "Host r1
+    User admin
+    IdentityFile keys/r1
+",
+        "Empty",
+    )
+    .preview(&ws)
+    .unwrap();
+    assert!(preview.skipped.iter().any(|e| e
+        .reason
+        .as_deref()
+        .is_some_and(|r| r.contains("relative path"))));
+}
+
+#[test]
+fn an_include_in_a_match_block_is_listed_with_why_it_is_not_followed() {
+    let (_temp, dir) = ssh_folder(&[
+        (
+            "config",
+            "Host r1
+
+Match host *.corp
+    Include extra.conf
+",
+        ),
+        (
+            "extra.conf",
+            "Host hidden
+",
+        ),
+    ]);
+    let (_workspace_temp, _root, ws) = workspace();
+    let preview = SshConfigImport::new(read_ssh(&dir), "Empty")
+        .preview(&ws)
+        .unwrap();
+    assert!(preview.hosts.iter().all(|h| h.name != "hidden"));
+    let include = preview
+        .skipped
+        .iter()
+        .find(|e| e.name == "Include")
+        .expect("the Include is listed");
+    assert_eq!(include.line, Some(4));
+    assert!(include
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("inside a Match block is not followed"));
 }

@@ -173,7 +173,11 @@ ws, replace)`. Resolution as Nornir: host, then its groups depth first
   `host: Keyword` at that line.
   **Profiles**: the user of a host with `IdentityFile` proposes a profile
   with `ProfileLogin::KeyFile { path }` (`~` expanded; the key is never read
-  or copied; a `%` token is listed), without it `ProfileLogin::Agent`; an
+  or copied; a `%` token is listed), without it `ProfileLogin::Agent` only when the config shows the agent
+  (`IdentityAgent` not `none`, or `ForwardAgent yes`; both are read, so not
+  listed as skipped), else `None` (to set up). A relative `IdentityFile`
+  starts in `ssh_dir` (UNC and rooted paths as written; a known limit); with
+  no `ssh_dir` it is listed. An
   `IdentityFile` with no `User` is listed (no profile). `ProfileChoice`,
   `ProposedProfile` and `ProfileToSetUp` got `login: Option<ProfileLogin>`
   (`#[serde(tag = "kind")]`: `{"kind":"agent"}`, `{"kind":"keyFile","path"}`);
@@ -193,9 +197,13 @@ ws, replace)`. Resolution as Nornir: host, then its groups depth first
   host imported with no jump. The last hop is the host's jump host and
   `settle_entries` settles them (loops fail their hosts); each hop's jump is
   the hop before it unless it has one already (its own `ProxyJump`, or an
-  earlier chain: listed, kept). A hop's user goes to the entry when it has
-  none (`Agent` login), a port when it has none (not 22); a different one is
-  listed (`user x not kept: h logs in as y`). Preview and run:
+  earlier chain: listed, kept). A hop that is not a `Host` is built by `host_values` over
+  `lines_for(hop)` (wildcards, globals, `%h`). A hop's user and port are laid
+  on the name's values; a pair that differs from the Host's own makes an
+  entry of its own (`user@host`, `host-port`; `Hops.logins` finds it again
+  by name, user and port; a made name takes a later hop that gives no user
+  or port); its login is the Host's key file, else the agent hint, else
+  none. An `Include` inside a `Match` is listed with why. Preview and run:
   `SshConfigImport { config, target, profiles, existing_profiles }`
   (`SshConfigImport::new`), `preview(&ws)` → `SshConfigPreview { hosts,
   skipped, included, proposed_profiles }`, `run(&mut ws, replace)` (via

@@ -658,7 +658,7 @@ pub(crate) fn plan_profiles<'a>(
         {
             Some(format!(
                 "the profile name {name} is also chosen for user {}: a profile has one \
-                 username, so give each username its own name",
+                 login, so give each login (key or agent) its own name",
                 proposed[*other].username
             ))
         } else {
