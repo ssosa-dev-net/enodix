@@ -38,6 +38,8 @@ fn definition(name: &str, prompt: &str) -> PlatformDefinition {
         checksum_command: None,
         checksum_algorithm: None,
         guarded_commands: None,
+        username_prompt: None,
+        password_prompt: None,
     }
 }
 

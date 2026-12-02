@@ -179,7 +179,46 @@ What happens at connect depends on the host:
   `AuthenticationMethods publickey,password`) accepts the profile's key or
   agent key first; the pane then asks for the password the same way.
 - **Telnet and serial** have no login of their own: the device asks in the
-  terminal.
+  terminal, and you answer. With the **Answer the login (telnet, serial)**
+  setting on (`answer_login: true` in a host or folder file; off unless
+  set), the session answers the device's username and password questions
+  itself, from the host's credential profile. It is careful about it:
+  - it answers only a question that is the whole last line the device shows,
+    with nothing after it for a quarter of a second: a banner sentence with
+    the word `Password:` in it is not a question. A banner with a line that
+    is only `Password:`, after which the device pauses longer than that,
+    looks like a question: if it comes before the username question, the
+    session stops answering and the login is yours;
+  - it answers the username question and the password question once each.
+    Asked again (a wrong password), it stops and leaves the login to you;
+  - it answers the password only right after the username it answered. A
+    console keeps its state between connections: the `Password:` it shows
+    when you press Enter may be someone's `enable`, or an `ssh` to another
+    device, so a password question first is never answered and stops the
+    session answering. A device that asks only a password is logged in by
+    you;
+  - on a console server with its own login, the username and password go
+    to the console server (its questions come first); the device's own
+    questions after it are then asked again and left to you;
+  - a console left at another device's username question (someone ran
+    `telnet` or `ssh` to a third device from it and walked away) cannot be
+    told from the device's own: the stored username and password go to
+    that device. Log out of a console before you leave it;
+  - it stops at the device's first prompt, as soon as you type anything but
+    Enter (a paste, a snippet and the multi-send group count as typing),
+    and 30 seconds or 32 KiB after the device's first output;
+  - the password is never shown in the terminal nor written to the session
+    log, even when the session echoes what you type itself;
+  - the questions are the host's platform's (`username_prompt`,
+    `password_prompt`, and its prompt pattern), else `Username:`, `login:`
+    or `User:` and `Password:`; a platform definition from the workspace
+    counts only once you approved it;
+  - a stored password does not follow a changed address, port or serial
+    port: as for SSH, the pane asks first (see
+    [credentials.md](credentials.md)).
+
+  The header then says **Login answered**. Entering privileged mode with
+  the enable secret is not done for telnet and serial yet.
 - **The SSH agent.** If a host's profile logs in through the agent and the
   agent fails, the app says why and offers a password login instead.
 

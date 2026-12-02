@@ -18004,6 +18004,52 @@ async function telnet({
   await sessionAction(evaluate, "disconnect");
   await newConnection();
 
+  // Answered from the credential profile (#131): with `answer_login` on,
+  // the session answers the device's username and password questions once
+  // each, and the header says so, never with the secret.
+  writeFileSync(
+    hostFile,
+    `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: telnet\ncredential_profile: lab-login\nanswer_login: true\n`,
+  );
+  await mouseClick(evaluate, hostRow);
+  await showDetails(evaluate);
+  await until("the answer_login setting in the host's details", () =>
+    evaluate(
+      `document.querySelector("[name=setting-answer_login]")?.value === "on"`,
+    ),
+  );
+  await doubleClick(hostRow);
+  const answered = `${SHOWN_SESSION} [data-login-answered=password]`;
+  await until("the Login answered marker", () => exists(answered));
+  // The profile's username may be another than the device's by now (the
+  // credential profile steps change it): either the device's prompt, or
+  // its refusal and a username question left to the user.
+  const outcome = await until(
+    "the device's prompt or its refusal",
+    async () => {
+      const shown = await screen();
+      if (shown.includes("test-telnet>")) return "logged in";
+      if (/Login invalid[\s\S]*Username:\s*$/.test(shown)) return "refused";
+      return null;
+    },
+  );
+  if ((await screen()).includes(PASSWORD)) fail("the password was shown");
+  if (!(await text(answered)).includes("Login answered"))
+    fail(`the marker says "${await text(answered)}"`);
+  if (outcome === "refused") {
+    // Asked again: not answered a second time.
+    const before = await screen();
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    if ((await screen()) !== before)
+      fail("a login question asked again was answered again");
+  }
+  await screenshot("telnet-login-answered");
+  step(
+    `a telnet login was answered from the credential profile (${outcome}), the header saying so`,
+  );
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+
   rmSync(hostFile);
   await until(
     "the telnet host gone from the tree",

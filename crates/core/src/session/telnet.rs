@@ -20,7 +20,10 @@
 //! and Enter (CR) goes out as the telnet end of line, CR LF.
 //!
 //! Telnet has no login of its own: the device asks for a username and
-//! password in its output, and the user answers in the terminal.
+//! password in its output, and the user answers in the terminal, unless the
+//! host's settings have the session answer them from its credential profile
+//! (#131, [`super::login_answer`]). The password it answers is never echoed
+//! by the session, even while it echoes typed input itself.
 //!
 //! Telnet has no keepalives either, so a link that goes silent (a cable
 //! pulled further along, a firewall that dropped the state) is noticed two
@@ -50,10 +53,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, Notify};
 
 use super::anti_idle::AntiIdleTimer;
+use super::login_answer;
 use super::ssh::{self, JumpConnections};
 use super::{
-    tcp, CloseReason, Command, Link, OpenError, SessionState, TelnetTarget, TerminalSize,
-    TerminalType,
+    tcp, CloseReason, Command, Link, OpenError, SessionEvent, SessionState, TelnetTarget,
+    TerminalSize, TerminalType,
 };
 use crate::known_hosts::KnownHosts;
 
@@ -160,7 +164,12 @@ pub(super) async fn run(
     tokio::pin!(silence);
     let mut probes = Probes::default();
     let mut idle = AntiIdleTimer::new(target.anti_idle.as_ref());
+    let mut login = link.login_watch();
     let reason = loop {
+        if login.as_ref().is_some_and(|watch| !watch.watching()) {
+            login = None;
+        }
+        let login_due = login.as_ref().and_then(login_answer::LoginWatch::deadline);
         tokio::select! {
             // The writer stops early only when writing failed.
             _ = &mut writing => break CloseReason::ConnectionLost,
@@ -193,11 +202,44 @@ pub(super) async fn run(
                     }
                 }
             }
+            () = login_answer::until(login_due), if login_due.is_some() => {
+                let due = login
+                    .as_mut()
+                    .and_then(|watch| watch.due(std::time::Instant::now()));
+                if let Some((answer, answered)) = due {
+                    let bytes = link.login_input(&answer);
+                    let (encoded, echo) = telnet.input(&bytes);
+                    let _ = to_device.send(Out {
+                        bytes: encoded,
+                        reply: 0,
+                        held: super::input::Held::default(),
+                    });
+                    // The username shows as if typed; of the password only
+                    // its line end, which keeps what follows off the
+                    // question's line.
+                    let echo: Vec<u8> = if answer.secret {
+                        let echo = zeroize::Zeroizing::new(echo);
+                        echo.iter()
+                            .copied()
+                            .filter(|byte| matches!(byte, b'\r' | b'\n'))
+                            .collect()
+                    } else {
+                        echo
+                    };
+                    if !echo.is_empty() && !link.output(echo) {
+                        break CloseReason::ClosedLocally;
+                    }
+                    link.report(SessionEvent::LoginAnswered(answered));
+                }
+            }
             command = link.command() => match command {
                 Command::Write(input) => {
                     // The user is at work: the wait for anti-idle starts again.
                     AntiIdleTimer::reset(&mut idle);
                     let (bytes, held) = input.into_parts();
+                    if let Some(watch) = &mut login {
+                        watch.typed(&bytes);
+                    }
                     let (encoded, echo) = telnet.input(&bytes);
                     let _ = to_device.send(Out {
                         bytes: encoded,
@@ -244,6 +286,11 @@ pub(super) async fn run(
                             bytes: answers,
                             held: super::input::Held::default(),
                         });
+                    }
+                    if let Some(watch) = &mut login {
+                        if !data.is_empty() {
+                            watch.output(&data, std::time::Instant::now());
+                        }
                     }
                     if !data.is_empty() && !link.output(data) {
                         break CloseReason::ClosedLocally;
@@ -426,6 +473,8 @@ async fn write_out(
     replies: Arc<PendingReplies>,
 ) -> std::io::Result<()> {
     while let Some(Out { bytes, reply, held }) = queued.recv().await {
+        // Wiped once written (or dropped): it may be a login answer (#131).
+        let bytes = zeroize::Zeroizing::new(bytes);
         if !bytes.is_empty() {
             writer.write_all(&bytes).await?;
         }

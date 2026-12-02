@@ -3,6 +3,7 @@
 // shell, which forwards to the core.
 
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { AddressChange, AddressChanges } from "./credentials";
 import type { GitOutcome } from "./jobs";
 import type { TabId } from "./layout";
@@ -370,6 +371,33 @@ export interface Reported {
   /** Why its log could not be written. */
   logFailure: string | null;
   backup: LoginBackupOutcome | null;
+  /** The login questions it answered from the credential profile (#131). */
+  loginAnswered: LoginAnswered | null;
+}
+
+/**
+ * A telnet or serial session answered its device's login questions from
+ * the host's credential profile (#131): which ones, never the secret.
+ */
+export interface LoginAnswered {
+  /** The profile the answers came from. */
+  profile: string;
+  username: boolean;
+  password: boolean;
+}
+
+/** Calls `handler` each time the session `id` answers a login question
+ * of its device from the credential profile (#131). */
+export function followLoginAnswers(
+  id: number,
+  handler: (answered: LoginAnswered) => void,
+): Promise<UnlistenFn> {
+  return listen<{ id: number; answered: LoginAnswered }>(
+    "session-login-answered",
+    (event) => {
+      if (event.payload.id === id) handler(event.payload.answered);
+    },
+  );
 }
 
 /**
@@ -766,8 +794,15 @@ export async function openSession(
     current = attached.current;
     ({ encrypted, agentForwarded, transport } = attached.attached);
     id = source.id;
-    const { state, algorithms, logFailure, backup } = attached.attached;
-    taken = { state, algorithms, logFailure, backup };
+    const { state, algorithms, logFailure, backup, loginAnswered } =
+      attached.attached;
+    taken = {
+      state,
+      algorithms,
+      logFailure,
+      backup,
+      loginAnswered: loginAnswered ?? null,
+    };
     record = (await sessionRecord(id)) ?? NO_RECORD;
   } else {
     current = channels(handlers);

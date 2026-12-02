@@ -94,6 +94,9 @@ export interface AddressChange {
   /** A stored password (or enable secret) would go there. */
   sendsSecret: boolean;
   jumpHost: boolean;
+  /** How the login goes: over SSH, or a telnet or serial login answered
+   * from the profile (#131; the place of a serial one is its port). */
+  way?: "ssh" | "telnet" | "serial";
 }
 
 /** The changes a login to `host` waits on (#93). */
@@ -106,7 +109,11 @@ export interface AddressChanges {
 export function addressChangeText(change: AddressChange): string {
   const ports = change.was.port !== change.now.port || change.now.port !== 22;
   const place = (place: LoginPlace) =>
-    ports ? `${place.address} port ${place.port}` : place.address;
+    change.way === "serial"
+      ? `the serial port ${place.address}`
+      : ports
+        ? `${place.address} port ${place.port}`
+        : place.address;
   const kind = change.jumpHost ? "the jump host " : "";
   return `${kind}${change.name} was ${place(change.was)} and is now ${place(change.now)}`;
 }

@@ -261,6 +261,20 @@
         "session is open.",
     },
     {
+      key: "answer_login",
+      label: "Answer the login (telnet, serial)",
+      input: { kind: "choice", options: ON_OFF },
+      own: (s) => flag(s.answer_login),
+      set: (s, v) => ({ ...s, answer_login: toFlag(v) }),
+      effective: (e) => e.answer_login,
+      note:
+        "Telnet and serial sessions answer the device's own username and " +
+        "password questions from the credential profile: once each, only " +
+        "while the device's first output asks them as a whole line, never " +
+        "after its prompt or once you type. A password goes to a changed " +
+        "address or serial port only after you confirm it.",
+    },
+    {
       key: "connect_timeout",
       label: "Connect timeout (seconds)",
       input: { kind: "number", min: 1, max: 3600 },

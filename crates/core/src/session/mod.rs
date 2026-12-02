@@ -16,6 +16,7 @@ mod encoding;
 mod forward;
 mod input;
 mod local;
+mod login_answer;
 mod modem;
 mod origin;
 mod output;
@@ -62,6 +63,11 @@ pub use input::{INPUT_ROOM, MAX_INPUT_QUEUED};
 pub use local::{
     local_environment, local_shell_for, local_shells, local_start_folder, pick_local_shell,
     LocalShell, LocalTarget, CLI_VARIABLE, WORKSPACE_VARIABLE,
+};
+pub use login_answer::{
+    LoginAnswered, LoginAnswers, LoginPatterns, DEFAULT_PASSWORD_PROMPT, DEFAULT_PROMPT,
+    DEFAULT_USERNAME_PROMPT, MAX_OUTPUT as LOGIN_ANSWER_MAX_OUTPUT,
+    MAX_TIME as LOGIN_ANSWER_MAX_TIME, SETTLE as LOGIN_ANSWER_SETTLE,
 };
 pub use modem::{
     ModemProtocol, TransferAction, TransferDirection, TransferError, TransferRequest,
@@ -384,6 +390,10 @@ pub enum SessionEvent {
     /// While it runs, the device's output goes to the transfer, not to
     /// [`SessionEvent::Output`].
     Transfer(TransferStatus),
+    /// A telnet or serial session answered a login question of the device
+    /// from the host's credential profile (#131): sent after each answer,
+    /// saying which questions were answered so far. Never the secret.
+    LoginAnswered(LoginAnswered),
 }
 
 /// Names one question a session or file connection asks its owner (a
@@ -1643,6 +1653,13 @@ impl SessionManager {
             .as_ref()
             .map(|origin| origin.address_moves().into())
             .unwrap_or_else(|| Arc::from([]));
+        let login_answers = match &entry.target {
+            SessionTarget::Telnet(_) | SessionTarget::Serial(_) => entry
+                .origin
+                .as_ref()
+                .and_then(|origin| origin.login_answers().cloned()),
+            _ => None,
+        };
         let when_connected = entry.options.when_connected.clone().map(|hook| {
             let manager = manager.clone();
             Box::new(move |events: &mpsc::UnboundedSender<SessionEvent>| {
@@ -1676,6 +1693,7 @@ impl SessionManager {
                 multi_send,
                 step_runs,
                 moves,
+                login_answers,
             };
             link.state(SessionState::Connecting);
             let reason = match target {
@@ -2258,9 +2276,30 @@ struct Link {
     /// The hosts on the way at another address than their stored profile
     /// last logged in at (#93): a host-key question about one says so.
     moves: Arc<[crate::credentials::AddressChange]>,
+    /// What a telnet or serial session answers the device's login
+    /// questions with (#131), if its host's settings say so.
+    login_answers: Option<LoginAnswers>,
 }
 
 impl Link {
+    /// A watch of this connection's first output for the device's login
+    /// questions, if the session answers them (#131).
+    fn login_watch(&self) -> Option<login_answer::LoginWatch> {
+        self.login_answers
+            .clone()
+            .map(login_answer::LoginWatch::new)
+    }
+
+    /// `answer` as input in the device's encoding, counted against no
+    /// queue; wiped when dropped, as the writers wipe what they wrote.
+    fn login_input(&self, answer: &login_answer::Answer) -> zeroize::Zeroizing<Vec<u8>> {
+        zeroize::Zeroizing::new(if self.encoding == Encoding::Utf8 {
+            answer.text.clone()
+        } else {
+            self.encoding.encode(&answer.text)
+        })
+    }
+
     /// The anti-idle string to send the device now, as input in the
     /// device's encoding and counted against no queue; `None` while the
     /// session is in the multi-send group or snippet steps run on it

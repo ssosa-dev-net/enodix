@@ -13,6 +13,10 @@
 //! The bytes go through unchanged both ways: the device echoes, and Enter
 //! is a bare CR as consoles expect. A serial line has no window size.
 //!
+//! The console's login questions are the user's to answer, unless the
+//! host's settings have the session answer them from its credential
+//! profile (#131, [`super::login_answer`]).
+//!
 //! [`SerialPorts`] is the seam to the system: [`SystemSerialPorts`] is the
 //! real one; tests put a virtual port pair behind it.
 
@@ -28,6 +32,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+use super::login_answer;
 use super::modem::Transfer;
 use super::output::Flow;
 use super::{CloseReason, Command, Link, OpenError, SessionEvent, SessionState, TransferError};
@@ -557,15 +562,36 @@ pub(super) async fn run(
     // sends is its, and typed input and breaks wait in `held`.
     let mut transfer: Option<Box<Transfer>> = None;
     let mut held: Vec<Job> = Vec::new();
+    let mut login = link.login_watch();
     let reason = loop {
         let deadline = transfer
             .as_ref()
             .map(|transfer| tokio::time::Instant::from_std(transfer.deadline()));
+        if login.as_ref().is_some_and(|watch| !watch.watching()) {
+            login = None;
+        }
+        let login_due = login.as_ref().and_then(login_answer::LoginWatch::deadline);
         tokio::select! {
+            () = login_answer::until(login_due), if login_due.is_some() && transfer.is_none() => {
+                let due = login
+                    .as_mut()
+                    .and_then(|watch| watch.due(Instant::now()));
+                if let Some((answer, answered)) = due {
+                    // The device echoes what it shows; the session never.
+                    // Moved, not copied: the writer wipes it once written.
+                    let mut bytes = link.login_input(&answer);
+                    let bytes = std::mem::take(&mut *bytes);
+                    let _ = jobs.send(Job::Write(super::Input::free(bytes)));
+                    link.report(SessionEvent::LoginAnswered(answered));
+                }
+            }
             command = link.command() => match command {
                 Command::Write(bytes) if transfer.is_some() => held.push(Job::Write(bytes)),
                 Command::Break if transfer.is_some() => held.push(Job::Break),
                 Command::Write(bytes) => {
+                    if let Some(watch) = &mut login {
+                        watch.typed(&bytes.bytes);
+                    }
                     let _ = jobs.send(Job::Write(bytes));
                 }
                 Command::Break => {
@@ -601,6 +627,9 @@ pub(super) async fn run(
                         transfer.received(&bytes, Instant::now());
                     }
                     None => {
+                        if let Some(watch) = &mut login {
+                            watch.output(&bytes, Instant::now());
+                        }
                         if !link.forward_counted(bytes) {
                             break CloseReason::ClosedLocally;
                         }
@@ -775,7 +804,12 @@ fn write_port(
 ) {
     while let Ok(job) = queued.recv() {
         let done = match job {
-            Job::Write(input) => write_all(line.as_mut(), &input.bytes, stop),
+            // Wiped once written: it may be a login answer (#131).
+            Job::Write(mut input) => {
+                let done = write_all(line.as_mut(), &input.bytes, stop);
+                zeroize::Zeroize::zeroize(&mut input.bytes);
+                done
+            }
             Job::Break => send_break(line.as_mut()),
         };
         if let Err(error) = done {

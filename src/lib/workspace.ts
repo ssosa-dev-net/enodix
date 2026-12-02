@@ -97,6 +97,9 @@ export interface Settings {
   legacy_crypto: boolean | null;
   /** Forward the SSH agent to the host (off unless set). */
   agent_forwarding: boolean | null;
+  /** Telnet and serial sessions answer the device's login questions from
+   * the credential profile (off unless set, #131). */
+  answer_login: boolean | null;
   /** Seconds opening a session may wait on the device. */
   connect_timeout: number | null;
   /** Seconds between SSH keepalives, or "off" (null: one per connect
@@ -184,6 +187,8 @@ export interface EffectiveSettings {
   legacy_crypto: Effective<boolean>;
   /** Off by default. */
   agent_forwarding: Effective<boolean>;
+  /** Off by default (#131). */
+  answer_login: Effective<boolean>;
   /** In seconds. */
   connect_timeout: Effective<number>;
   /** Null: one per connect timeout. */
@@ -482,6 +487,11 @@ export interface PlatformDefinition {
    * `rel[oad]` (the part in brackets may be left out). Only adds.
    */
   guardedCommands: string | null;
+  /** The whole last line of a telnet or serial login's username question,
+   * answered from the credential profile when the host says so (#131). */
+  usernamePrompt?: string | null;
+  /** The same for the password question. */
+  passwordPrompt?: string | null;
 }
 
 /**

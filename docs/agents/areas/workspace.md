@@ -54,7 +54,7 @@ The workspace folder format and everything read from it (`crates/core/src/worksp
   which YAML 1.1 readers (PyYAML/Nornir) take as a boolean.
 - `src/workspace/settings.rs` — inherited settings. Keys, the same in
   host files and `_folder.yaml`: `protocol` (ssh/telnet/serial), `port`,
-  `platform` (any text; #40), `credential_profile` (a name), `jump_host` (a host id; see `jumps.rs`), `legacy_crypto`, `agent_forwarding` (#26, off by default), `logging`, `backup_on_login` (#46, off by default) (bools), `backup_keep_versions` (0-100000) and `backup_keep_days` (0-36500) (#163: the config history retention, 0 = keep all, the default; `configs::Retention::from_settings`),
+  `platform` (any text; #40), `credential_profile` (a name), `jump_host` (a host id; see `jumps.rs`), `legacy_crypto`, `agent_forwarding` (#26, off by default), `answer_login` (#131, off by default: telnet and serial sessions answer the device's login questions from the profile, `sessions.md`), `logging`, `backup_on_login` (#46, off by default) (bools), `backup_keep_versions` (0-100000) and `backup_keep_days` (0-36500) (#163: the config history retention, 0 = keep all, the default; `configs::Retention::from_settings`),
   `connect_timeout` (seconds, 1–3600, default 15 = `session::DEFAULT_CONNECT_TIMEOUT`),
   `keepalive` (#111: seconds 1–86400 or `off`, as `Interval::Seconds|Off`: a
   number or `"off"` in the file and over the IPC (own `Serialize`); unset =
@@ -461,7 +461,12 @@ platform: Option<Effective<String>>` (`None` when nothing sets it).
   `PlatformDefinition { name, other_names, prompt, disable_paging,
 privilege_command, privilege_prompt, show_config, ignored_lines,
 file_folder, error_patterns, pager_pattern, quiet_timeout, command_timeout,
-checksum_command, checksum_algorithm }`
+checksum_command, checksum_algorithm, username_prompt, password_prompt }`
+  (`username_prompt` / `password_prompt`, #131: regexes matched against
+  the whole last line of a telnet or serial login's questions, checked
+  by `check()`, in the digest when set, in `PlatformReview` and the
+  Platforms editor; none of the built-ins sets them, so the defaults of
+  `session::login_answer` apply)
   (camelCase over IPC; patterns = `prompt`, `privilege_prompt`,
   `ignored_lines`, `error_patterns` (#156), `regex` syntax; `check()` names
   each bad one). `error_patterns` is one regex matched per output line of

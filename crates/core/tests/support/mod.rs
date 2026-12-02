@@ -2922,6 +2922,8 @@ pub async fn next_state(events: &mut SessionEvents) -> SessionState {
                 Some(SessionEvent::Forwards(_)) => {}
                 // Transfer progress: `serial_transfer.rs` reads it.
                 Some(SessionEvent::Transfer(_)) => {}
+                // Login answers: `login_answers.rs` reads them.
+                Some(SessionEvent::LoginAnswered(_)) => {}
                 Some(SessionEvent::LogFailed(failure)) => {
                     panic!("expected a state change, got the log failure {failure:?}")
                 }

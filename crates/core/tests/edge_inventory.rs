@@ -228,6 +228,8 @@ fn edit(workspace: &mut Workspace, kind: &Kind) -> Option<Result<(), EditError>>
                 checksum_command: None,
                 checksum_algorithm: None,
                 guarded_commands: None,
+                username_prompt: None,
+                password_prompt: None,
             },
         ),
         "_filters.yaml" => workspace.save_filter(&SavedFilter {

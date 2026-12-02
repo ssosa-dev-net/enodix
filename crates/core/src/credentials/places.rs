@@ -36,6 +36,26 @@ use crate::workspace::{HostId, Workspace};
 /// The file's name inside the data folder.
 pub const FILE_NAME: &str = "login-places.json";
 
+/// How a stored login reaches its host (#131): over SSH (the profile logs
+/// in), or by answering the device's own login questions over telnet or on
+/// its serial console. Each way keeps its own place, so a host reached both
+/// ways (port 22 and port 23) is not taken for a moved one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LoginWay {
+    #[default]
+    Ssh,
+    Telnet,
+    /// The place is the serial port's name (port number 0).
+    Serial,
+}
+
+impl LoginWay {
+    fn is_ssh(&self) -> bool {
+        *self == Self::Ssh
+    }
+}
+
 /// An address and port a host is reached at.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoginPlace {
@@ -81,6 +101,10 @@ pub struct AddressChange {
     pub sends_secret: bool,
     /// It is a jump host on the way, not the host connected to.
     pub jump_host: bool,
+    /// The way the login goes (#131): SSH unless a telnet or serial login
+    /// is answered from the profile.
+    #[serde(default)]
+    pub way: LoginWay,
 }
 
 impl fmt::Display for AddressChange {
@@ -88,7 +112,9 @@ impl fmt::Display for AddressChange {
         // Ports are said when they differ or are not SSH's.
         let ports = self.was.port != self.now.port || self.now.port != 22;
         let place = |place: &LoginPlace| {
-            if ports {
+            if self.way == LoginWay::Serial {
+                format!("the serial port {}", place.address)
+            } else if ports {
                 format!("{} port {}", place.address, place.port)
             } else {
                 place.address.clone()
@@ -156,6 +182,9 @@ impl FolderAccess {
 struct KeptHost {
     workspace: String,
     host: String,
+    /// SSH when not written (the files of before #131).
+    #[serde(default, skip_serializing_if = "LoginWay::is_ssh")]
+    way: LoginWay,
     address: String,
     port: u16,
 }
@@ -257,28 +286,47 @@ impl LoginPlaces {
     }
 
     /// The place the host `host` of the workspace whose credential scope
-    /// is `scope` last logged in at with its profile, if it ever did here.
+    /// is `scope` last logged in at with its profile over SSH, if it ever
+    /// did here.
     pub fn last(&self, scope: &str, host: &HostId) -> Option<LoginPlace> {
+        self.last_by(scope, host, LoginWay::Ssh)
+    }
+
+    /// [`Self::last`] for the login going `way` (#131).
+    pub fn last_by(&self, scope: &str, host: &HostId, way: LoginWay) -> Option<LoginPlace> {
         let host = host.to_string();
         self.kept()
             .hosts
             .into_iter()
-            .find(|kept| kept.workspace == scope && kept.host == host)
+            .find(|kept| kept.workspace == scope && kept.host == host && kept.way == way)
             .map(|kept| LoginPlace {
                 address: kept.address,
                 port: kept.port,
             })
     }
 
-    /// Keeps `place` as where the host `host` of `scope` logs in now.
+    /// Keeps `place` as where the host `host` of `scope` logs in now over
+    /// SSH.
     pub fn remember(&self, scope: &str, host: &HostId, place: &LoginPlace) -> io::Result<()> {
+        self.remember_by(scope, host, LoginWay::Ssh, place)
+    }
+
+    /// [`Self::remember`] for the login going `way` (#131).
+    pub fn remember_by(
+        &self,
+        scope: &str,
+        host: &HostId,
+        way: LoginWay,
+        place: &LoginPlace,
+    ) -> io::Result<()> {
         let host = host.to_string();
         self.update(|kept| {
             kept.hosts
-                .retain(|kept| !(kept.workspace == scope && kept.host == host));
+                .retain(|kept| !(kept.workspace == scope && kept.host == host && kept.way == way));
             kept.hosts.push(KeptHost {
                 workspace: scope.to_owned(),
                 host,
+                way,
                 address: place.address.clone(),
                 port: place.port,
             });

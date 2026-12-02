@@ -15,7 +15,8 @@
 //!   not have when the login was typed (a new or another profile, or the
 //!   one set up meanwhile). Then the profile logs in, and the note says so;
 //!   the typed login is dropped.
-//! - **Telnet or serial**: the host's telnet or serial target of now.
+//! - **Telnet or serial**: the host's telnet or serial target of now, and
+//!   the login answers its settings and profile give now (#131).
 //!
 //! In every case: a host gone from the workspace (deleted, moved outside
 //! the app, its file unreadable), with no address, or whose protocol setting
@@ -29,8 +30,12 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use super::{SessionTarget, SshAuth, Transport, DEFAULT_SSH_PORT, DEFAULT_TELNET_PORT};
-use crate::credentials::{AddressChange, AddressChanges, LoginPlace, ProfileError, Profiles};
+use super::{
+    LoginAnswers, SessionTarget, SshAuth, Transport, DEFAULT_SSH_PORT, DEFAULT_TELNET_PORT,
+};
+use crate::credentials::{
+    AddressChange, AddressChanges, LoginPlace, LoginWay, ProfileError, Profiles,
+};
 use crate::job::SessionLogin;
 use crate::workspace::{HostId, HostMove, Protocol, ResolvedHost};
 
@@ -98,6 +103,10 @@ pub struct HostOrigin {
     /// The hosts on the way whose address differs from the one their
     /// stored profile last logged in at (#93): the host-key card says so.
     moves: Vec<AddressChange>,
+    /// What a telnet or serial session answers the device's login
+    /// questions with (#131): `None` unless the host's `answer_login`
+    /// setting is on and its profile is usable here.
+    login_answers: Option<LoginAnswers>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +143,12 @@ impl HostOrigin {
     /// profile last logged in at, when the session was worked out (#93).
     pub fn address_moves(&self) -> &[AddressChange] {
         &self.moves
+    }
+
+    /// What the session answers a telnet or serial device's login
+    /// questions with, if anything (#131).
+    pub fn login_answers(&self) -> Option<&LoginAnswers> {
+        self.login_answers.as_ref()
     }
 
     /// The workspace's identity, as an approval to forward the agent is
@@ -272,7 +287,8 @@ impl Reconnection {
             Some((profiles, host))
         });
         if let Some((profiles, host)) = found {
-            let now = profiles.reached(&host, origin.transport());
+            let transport_now = origin.transport();
+            let now = profiles.reached(&host, transport_now);
             let changes: Vec<String> = origin
                 .reached
                 .iter()
@@ -287,6 +303,11 @@ impl Reconnection {
                             now: now.place.clone(),
                             sends_secret: false,
                             jump_host: now.jump_host,
+                            way: if now.jump_host {
+                                LoginWay::Ssh
+                            } else {
+                                way_of(transport_now)
+                            },
                         }
                         .to_string()
                     })
@@ -431,6 +452,7 @@ impl Reconnection {
                                     now: now.place.clone(),
                                     sends_secret: true,
                                     jump_host: false,
+                                    way: LoginWay::Ssh,
                                 })
                             })
                             .filter(|change| {
@@ -468,6 +490,15 @@ impl Reconnection {
     }
 }
 
+/// The way a login over `transport` goes, for saying a change of place.
+fn way_of(transport: Transport) -> LoginWay {
+    match transport {
+        Transport::Telnet => LoginWay::Telnet,
+        Transport::Serial => LoginWay::Serial,
+        Transport::Ssh | Transport::Local => LoginWay::Ssh,
+    }
+}
+
 /// Whether a host set to `protocol` is reached over `transport`.
 fn carries(protocol: Protocol, transport: Transport) -> bool {
     matches!(
@@ -499,6 +530,7 @@ impl Profiles<'_> {
             HostWay::Serial => Vec::new(),
             HostWay::Ssh { .. } | HostWay::Telnet => self.address_changes(id)?,
         };
+        let mut login_answers = None;
         let (target, login, session_login) = match way {
             HostWay::Ssh { typed: None } => {
                 let target = self.profile_target(id)?;
@@ -522,19 +554,28 @@ impl Profiles<'_> {
                     SessionLogin::Typed,
                 )
             }
-            HostWay::Telnet => (
-                SessionTarget::Telnet(self.telnet_target(id)?),
-                OriginLogin::Telnet,
-                SessionLogin::Typed,
-            ),
-            HostWay::Serial => (
-                SessionTarget::Serial(self.serial_target(id)?),
-                OriginLogin::Serial,
-                SessionLogin::Typed,
-            ),
+            HostWay::Telnet => {
+                let target = self.telnet_target(id)?;
+                login_answers = self.login_answers(&host, LoginWay::Telnet)?;
+                (
+                    SessionTarget::Telnet(target),
+                    OriginLogin::Telnet,
+                    SessionLogin::Typed,
+                )
+            }
+            HostWay::Serial => {
+                let target = self.serial_target(id)?;
+                login_answers = self.login_answers(&host, LoginWay::Serial)?;
+                (
+                    SessionTarget::Serial(target),
+                    OriginLogin::Serial,
+                    SessionLogin::Typed,
+                )
+            }
         };
         let mut origin = self.origin(&host, login);
         origin.moves = moves;
+        origin.login_answers = login_answers;
         Ok(HostSession {
             target,
             origin,
@@ -582,6 +623,7 @@ impl Profiles<'_> {
             login,
             reached: Vec::new(),
             moves: Vec::new(),
+            login_answers: None,
         };
         origin.reached = self.reached(host, origin.transport());
         origin

@@ -83,6 +83,14 @@ pub struct PlatformDefinition {
     /// the built-in ones are not in the definition and cannot be cleared.
     #[serde(default)]
     pub guarded_commands: Option<String>,
+    /// A pattern matching the whole last line of the device's question for
+    /// the username, on a telnet or serial login (`Username:`): a session
+    /// whose host answers the login from its credential profile answers it
+    /// (#131). Not set: [`crate::session::DEFAULT_USERNAME_PROMPT`].
+    pub username_prompt: Option<String>,
+    /// The same for the password question (`Password:`). Not set:
+    /// [`crate::session::DEFAULT_PASSWORD_PROMPT`].
+    pub password_prompt: Option<String>,
 }
 
 impl PlatformDefinition {
@@ -131,6 +139,8 @@ impl PlatformDefinition {
             (CHECKSUM_COMMAND, &self.checksum_command),
             (CHECKSUM_ALGORITHM, &self.checksum_algorithm),
             (GUARDED_COMMANDS, &self.guarded_commands),
+            (USERNAME_PROMPT, &self.username_prompt),
+            (PASSWORD_PROMPT_KEY, &self.password_prompt),
         ] {
             if let Some(value) = value {
                 field(key, value);
@@ -223,6 +233,8 @@ impl PlatformDefinition {
             (IGNORED_LINES, &self.ignored_lines),
             (ERROR_PATTERNS, &self.error_patterns),
             (PAGER_PATTERN, &self.pager_pattern),
+            (USERNAME_PROMPT, &self.username_prompt),
+            (PASSWORD_PROMPT_KEY, &self.password_prompt),
         ] {
             if let Some(pattern) = pattern {
                 if let Err(error) = check_pattern(pattern) {
@@ -264,6 +276,8 @@ pub(crate) const COMMAND_TIMEOUT: &str = "command_timeout";
 pub(crate) const CHECKSUM_COMMAND: &str = "checksum_command";
 pub(crate) const CHECKSUM_ALGORITHM: &str = "checksum_algorithm";
 pub(crate) const GUARDED_COMMANDS: &str = "guarded_commands";
+pub(crate) const USERNAME_PROMPT: &str = "username_prompt";
+pub(crate) const PASSWORD_PROMPT_KEY: &str = "password_prompt";
 
 /// The most seconds a timeout may be: a day.
 pub const MAX_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
@@ -370,6 +384,8 @@ pub struct BuiltInPlatform {
     /// of [`crate::guard::EVERYWHERE`] (#120). Not part of the definition
     /// (nor its digest): no workspace can take them away.
     pub guarded_commands: &'static [&'static str],
+    pub username_prompt: Option<&'static str>,
+    pub password_prompt: Option<&'static str>,
 }
 
 impl BuiltInPlatform {
@@ -396,6 +412,8 @@ impl BuiltInPlatform {
             checksum_command: text(self.checksum_command),
             checksum_algorithm: text(self.checksum_algorithm),
             guarded_commands: None,
+            username_prompt: text(self.username_prompt),
+            password_prompt: text(self.password_prompt),
         }
     }
 }
@@ -444,6 +462,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         command_timeout: None,
         checksum_command: Some("bash sha256sum {path}"),
         checksum_algorithm: Some("sha256"),
+        username_prompt: None,
+        password_prompt: None,
         // `Parsing error: Unknown token 'x'`, `Error: ...` (a refused path or commit).
         error_patterns: Some(r"^(Parsing error:|Error:)"),
         guarded_commands: &[
@@ -468,6 +488,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         command_timeout: None,
         checksum_command: Some("bash sha256sum {path}"),
         checksum_algorithm: Some("sha256"),
+        username_prompt: None,
+        password_prompt: None,
         // `% Invalid input`, `% Incomplete command`, `% Ambiguous command`.
         error_patterns: Some(PERCENT_ERRORS),
         guarded_commands: &[
@@ -493,6 +515,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         command_timeout: None,
         checksum_command: Some("sha256sum {path}"),
         checksum_algorithm: Some("sha256"),
+        username_prompt: None,
+        password_prompt: None,
         // vtysh: `% Unknown command: x`, `% Command incomplete`.
         error_patterns: Some(
             r"^(% ?(Unknown|Command incomplete|Incomplete|Ambiguous|Invalid|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Unknown command)",
@@ -523,6 +547,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         command_timeout: None,
         checksum_command: Some("verify /md5 {path}"),
         checksum_algorithm: Some("md5"),
+        username_prompt: None,
+        password_prompt: None,
         // `% Invalid input detected at '^' marker.` (the marker line above it is not matched: the `%` line is always there), `Command rejected: ...`.
         error_patterns: Some(PERCENT_ERRORS),
         guarded_commands: &[
@@ -551,6 +577,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         command_timeout: None,
         checksum_command: Some("show file {path} sha256sum"),
         checksum_algorithm: Some("sha256"),
+        username_prompt: None,
+        password_prompt: None,
         // `% Invalid command at '^' marker.`, `Syntax error while parsing`, `ERROR: ...`.
         error_patterns: Some(
             r"^(% ?(Invalid|Incomplete|Ambiguous|Unknown|Unrecognized|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Syntax error|ERROR:|Invalid command|Unknown command)",
@@ -580,6 +608,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         command_timeout: None,
         checksum_command: Some("file checksum sha-256 {path}"),
         checksum_algorithm: Some("sha256"),
+        username_prompt: None,
+        password_prompt: None,
         // `syntax error, expecting <command>.`, `unknown command.`, `error: ...`.
         error_patterns: Some(
             r"^(error:|syntax error|unknown command|missing argument|statement not found|invalid (command|value))",

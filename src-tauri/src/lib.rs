@@ -65,11 +65,11 @@ use enodix_core::session::{
     local_start_folder, system_ssh_target, AgentApprovals, AgentForwardingDecision,
     AgentForwardingQuestion, AlgorithmKind, AlgorithmLists, AutoReconnects, Consumer, ConsumerGone,
     ConsumerKey, ForwardStatus, HostKeyDecision, HostKeyQuestion, HostSession, HostWay,
-    LoginPrompt, NegotiatedAlgorithms, OpenOptions, OutputOptions, QuestionId, ReconnectRefused,
-    Reconnection, SerialParameters, SerialPortInfo, SerialPorts, SerialTarget, SessionEvent,
-    SessionId, SessionManager, SessionRecord, SessionRecords, SessionRelays, SessionState,
-    SessionTarget, SshAgent, TerminalSize, TerminalType, TransferRequest, TransferStatus,
-    Transport, TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
+    LoginAnswered, LoginPrompt, NegotiatedAlgorithms, OpenOptions, OutputOptions, QuestionId,
+    ReconnectRefused, Reconnection, SerialParameters, SerialPortInfo, SerialPorts, SerialTarget,
+    SessionEvent, SessionId, SessionManager, SessionRecord, SessionRecords, SessionRelays,
+    SessionState, SessionTarget, SshAgent, TerminalSize, TerminalType, TransferRequest,
+    TransferStatus, Transport, TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
 };
 use enodix_core::steps::StepRuns;
 use enodix_core::template::Variables;
@@ -193,6 +193,18 @@ const PROFILES_CHANGED_EVENT: &str = "profiles-changed";
 /// session moves (#47), with the session's id and the transfer's status:
 /// the window showing the session updates its progress card.
 const TRANSFER_EVENT: &str = "session-transfer";
+/// Told to every window when a telnet or serial session answered a login
+/// question of its device from the credential profile (#131), with the
+/// session's id and what was answered (never the secret): the window
+/// showing it says so in its header.
+const LOGIN_ANSWERED_EVENT: &str = "session-login-answered";
+
+/// A login answered, as [`LOGIN_ANSWERED_EVENT`] carries it.
+#[derive(Clone, Serialize)]
+struct LoginAnsweredMessage {
+    id: u64,
+    answered: LoginAnswered,
+}
 
 /// A transfer's progress, as [`TRANSFER_EVENT`] carries it.
 #[derive(Clone, Serialize)]
@@ -275,7 +287,9 @@ impl Shell {
     /// logins went before and the folders approved for them (#93). Locks
     /// nothing.
     fn profiles<'a>(&'a self, workspace: &'a Workspace) -> Profiles<'a> {
-        Profiles::new(&*self.credentials, workspace).with_places(self.places.clone())
+        Profiles::new(&*self.credentials, workspace)
+            .with_places(self.places.clone())
+            .with_approvals(self.approvals.clone())
     }
 
     /// The open workspace, held until the guard is dropped. Never call
@@ -3663,6 +3677,14 @@ impl Consumer for Channels {
                     status,
                 };
                 let _ = self.app.emit(TRANSFER_EVENT, message);
+                Ok(())
+            }
+            SessionEvent::LoginAnswered(answered) => {
+                let message = LoginAnsweredMessage {
+                    id: self.session.0,
+                    answered,
+                };
+                let _ = self.app.emit(LOGIN_ANSWERED_EVENT, message);
                 Ok(())
             }
         };

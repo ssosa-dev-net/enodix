@@ -12,7 +12,8 @@
 //!                                 #   error_patterns, pager_pattern,
 //!                                 #   quiet_timeout, command_timeout,
 //!                                 #   checksum_command,
-//!                                 #   checksum_algorithm
+//!                                 #   checksum_algorithm,
+//!                                 #   username_prompt, password_prompt
 //!   file_folder: 'flash:'         # where files belong on the device
 //!   error_patterns: '^% '         # lines that mean a command was refused
 //!   pager_pattern: '--More--'     # a pager waiting for a key (answered)
@@ -21,6 +22,8 @@
 //!   checksum_command: 'md5sum {path}' # prints a file's checksum (#166)
 //!   checksum_algorithm: md5       # md5 (default) or sha256
 //!   guarded_commands: 'sys[tem] reset' # adds to what the guard asks (#120)
+//!   username_prompt: 'Username:'  # telnet/serial login questions (#131)
+//!   password_prompt: 'Password:'  #   answered from the credential profile
 //! eos:                            # a built-in name: changes only the keys
 //!   disable_paging: terminal pager 0  # given ('' clears a built-in value)
 //! ```
@@ -43,14 +46,15 @@ use crate::platform::{
     built_in_platform, built_in_platforms, same, BuiltInPlatform, ListedPlatform,
     PlatformDefinition, PlatformSource, CHECKSUM_ALGORITHM, CHECKSUM_COMMAND, COMMAND_TIMEOUT,
     DISABLE_PAGING, ERROR_PATTERNS, FILE_FOLDER, GUARDED_COMMANDS, IGNORED_LINES, OTHER_NAMES,
-    PAGER_PATTERN, PRIVILEGE_COMMAND, PRIVILEGE_PROMPT, PROMPT, QUIET_TIMEOUT, SHOW_CONFIG,
+    PAGER_PATTERN, PASSWORD_PROMPT_KEY, PRIVILEGE_COMMAND, PRIVILEGE_PROMPT, PROMPT, QUIET_TIMEOUT,
+    SHOW_CONFIG, USERNAME_PROMPT,
 };
 
 /// The file at the workspace root holding its platform definitions.
 pub const PLATFORMS_FILE: &str = "_platforms.yaml";
 
 /// The optional text values, in file order after the prompt.
-const OPTIONAL: [&str; 13] = [
+const OPTIONAL: [&str; 15] = [
     DISABLE_PAGING,
     PRIVILEGE_COMMAND,
     PRIVILEGE_PROMPT,
@@ -64,6 +68,8 @@ const OPTIONAL: [&str; 13] = [
     CHECKSUM_COMMAND,
     CHECKSUM_ALGORITHM,
     GUARDED_COMMANDS,
+    USERNAME_PROMPT,
+    PASSWORD_PROMPT_KEY,
 ];
 
 /// The definitions of the platforms file (`document`) and the built-in
@@ -208,7 +214,7 @@ fn optional_value(key: &str, value: Option<String>) -> Option<String> {
 }
 
 /// The optional values of `definition`, in [`OPTIONAL`] order.
-fn optional_values(definition: &mut PlatformDefinition) -> [&mut Option<String>; 13] {
+fn optional_values(definition: &mut PlatformDefinition) -> [&mut Option<String>; 15] {
     [
         &mut definition.disable_paging,
         &mut definition.privilege_command,
@@ -223,6 +229,8 @@ fn optional_values(definition: &mut PlatformDefinition) -> [&mut Option<String>;
         &mut definition.checksum_command,
         &mut definition.checksum_algorithm,
         &mut definition.guarded_commands,
+        &mut definition.username_prompt,
+        &mut definition.password_prompt,
     ]
 }
 
@@ -247,6 +255,8 @@ fn own(name: &str, values: &Value) -> Result<PlatformDefinition, String> {
         checksum_command: None,
         checksum_algorithm: None,
         guarded_commands: None,
+        username_prompt: None,
+        password_prompt: None,
     };
     for (key, value) in OPTIONAL.into_iter().zip(optional_values(&mut definition)) {
         *value = optional_value(key, text(fields, key)?);
