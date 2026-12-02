@@ -11,6 +11,7 @@ fn safety(environment: Option<Environment>, line_delay_ms: u32) -> PasteSafety {
     PasteSafety {
         environment,
         line_delay_ms,
+        wait_prompt_secs: 0,
         ..PasteSafety::default()
     }
 }
@@ -18,6 +19,7 @@ fn safety(environment: Option<Environment>, line_delay_ms: u32) -> PasteSafety {
 const NONE: PasteSafety = PasteSafety {
     environment: None,
     line_delay_ms: 0,
+    wait_prompt_secs: 0,
     encoding: enodix_core::workspace::Encoding::Utf8,
 };
 

@@ -186,6 +186,8 @@ pub struct ExportedSettings {
     pub environment: Option<Environment>,
     /// Milliseconds.
     pub paste_line_delay: u32,
+    /// Seconds; 0 does not wait for the prompt.
+    pub paste_wait_prompt: u32,
     pub terminal_type: TerminalType,
     pub encoding: Encoding,
     pub platform: Option<String>,
@@ -477,6 +479,7 @@ fn exported_settings(resolved: &ResolvedHost) -> ExportedSettings {
         backup_keep_days: settings.backup_keep_days.value,
         environment: settings.environment.as_ref().map(|e| e.value),
         paste_line_delay: settings.paste_line_delay.value,
+        paste_wait_prompt: settings.paste_wait_prompt.value,
         terminal_type: settings.terminal_type.value,
         encoding: settings.encoding.value,
         platform: settings.platform.as_ref().map(|p| p.value.clone()),

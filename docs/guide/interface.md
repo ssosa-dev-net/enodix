@@ -279,6 +279,13 @@ it, and the terminals in tabs and split panes.
   sits at the bottom of the terminal, so the banner stays readable (and
   scrollable) above it. Jobs, config backups, the backup on login and the
   Files tab never show or keep it.
+- **A paste in flight**: while a paste of several lines goes out, a bar
+  under its terminal names it (its first line), counts the lines sent and
+  says when it waits for the device's prompt (the host's `paste_wait_prompt`
+  setting), with **Stop**. Typing in the terminal stops it too, without
+  sending the key. If the prompt does not come in time the bar says after
+  which line the paste stopped, until you dismiss it. See
+  [Sessions](sessions.md#paste-safety).
 - **Snippet steps**: while a snippet's steps run on a session, a bar under
   its terminal names the snippet, the step and what it waits for, with
   **Stop** (typing in the terminal stops it too, without sending the key).

@@ -63,6 +63,13 @@ impl OutputWatch {
     }
 }
 
+impl OutputWatch {
+    /// What was read since the last call, if anything, without waiting.
+    pub fn take_now(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.shared.lock().pending)
+    }
+}
+
 impl std::fmt::Debug for OutputWatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OutputWatch").finish_non_exhaustive()

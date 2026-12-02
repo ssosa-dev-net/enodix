@@ -91,6 +91,7 @@ pub(crate) type WebviewWindow = tauri::WebviewWindow<Runtime>;
 mod files;
 mod group;
 mod page_watch;
+mod paste_wait;
 mod python;
 mod session_windows;
 mod steps;
@@ -5053,6 +5054,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(SessionRecords::new());
             app.manage(AutoReconnects::new());
             app.manage(StepRuns::new());
+            app.manage(enodix_core::paste::PasteWaits::new());
             app.manage(CsvFile(Mutex::new(None)));
             app.manage(NornirFiles(Mutex::new(None)));
             app.manage(SshConfigFiles(Mutex::new(None)));
@@ -5314,6 +5316,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             steps::steps_preview,
             steps::steps_start,
             steps::steps_stop,
+            paste_wait::paste_wait_begin,
+            paste_wait::paste_wait_line,
+            paste_wait::paste_wait_end,
             session_answer,
             session_decide_host_key,
             session_decide_agent_forwarding,

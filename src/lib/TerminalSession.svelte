@@ -1,3 +1,18 @@
+<script module lang="ts">
+  /**
+   * The members of a group paste in this window share its stop: Stop, or a
+   * key typed in any member's terminal, stops every member's part (the
+   * group plan's token names it). A part that has not begun yet finds the
+   * token stopped and sends nothing.
+   */
+  const groupStops = new Map<string, Set<() => void>>();
+  const groupStopped = new Set<string>();
+  function stopGroupPaste(token: string) {
+    groupStopped.add(token);
+    for (const stop of [...(groupStops.get(token) ?? [])]) stop();
+  }
+</script>
+
 <script lang="ts">
   import { FitAddon } from "@xterm/addon-fit";
   import { SearchAddon, type ISearchOptions } from "@xterm/addon-search";
@@ -51,6 +66,9 @@
     approvePaste,
     forgetPaste,
     onInputRefused,
+    pasteWaitBegin,
+    pasteWaitEnd,
+    pasteWaitLine,
     planPaste,
     type PastePlan,
   } from "./paste";
@@ -358,6 +376,28 @@
     kind: string;
     message: string;
   } | null>(null);
+
+  /** A paste of several lines being sent (#115): which, how far, and
+   * whether it waits for the device's prompt before the next line. */
+  let pasteRun = $state<{
+    name: string;
+    lines: number;
+    sent: number;
+    waiting: boolean;
+  } | null>(null);
+  const pasteProgress = $derived(
+    pasteRun ? `${pasteRun.sent} of ${pasteRun.lines} lines sent` : "",
+  );
+  /** Why the last paste ended before its last line, until dismissed. */
+  let pasteEnded = $state<{ kind: string; message: string } | null>(null);
+  /** Stops the paste being sent now (set while one is). */
+  let stopPasteNow: () => void = () => {};
+
+  /** The Stop button of a paste in flight. */
+  function stopPaste() {
+    stopPasteNow();
+    xterm?.focus();
+  }
 
   function answerSteps(run: boolean) {
     stepsQuestion?.answer(run);
@@ -1296,8 +1336,6 @@
       const text = terminal.getSelection();
       if (text) void navigator.clipboard.writeText(text).catch(() => {});
     };
-    const wait = (ms: number) =>
-      new Promise<void>((resolve) => setTimeout(resolve, ms));
     const ask = (plan: PastePlan, rules: PasteSafety) =>
       new Promise<boolean>((answer) => {
         pasteQuestion = {
@@ -1358,7 +1396,22 @@
         if (!(await approvePaste(plan.token)))
           return dropped("it waited too long; paste again.");
       }
-      await pasteEach(plan.lines, plan.lineDelayMs, false, plan.token);
+      await pasteEach(
+        plan.lines,
+        plan.lineDelayMs,
+        false,
+        plan.token,
+        plan.waitPromptSecs,
+        pasteName(plan.shown),
+      );
+    };
+    /** What the bar calls a paste: its first line, as the core shows it. */
+    const pasteName = (shown: string) => {
+      const first = shown
+        .split(/\r\n|\n|\r/)
+        .find((line) => line.trim() !== "");
+      const text = (first ?? "").trim();
+      return text.length > 40 ? `${text.slice(0, 40)}…` : text;
     };
     /**
      * Sends the lines to this session (never fanned out, #123); `group`:
@@ -1370,27 +1423,120 @@
       lineDelayMs: number,
       group: boolean,
       token: string,
+      waitPromptSecs = 0,
+      name = "",
     ) => {
       // One id for the paste: the core refuses all of it or none.
       const id = newPasteId();
-      for (const [index, line] of lines.entries()) {
-        if (index > 0 && lineDelayMs > 0) await wait(lineDelayMs);
-        // A session that ended (or a terminal gone) takes no more lines.
-        if (ended())
-          return dropped(`${closed} Lines from ${index + 1} on were not sent.`);
-        // A paste belongs to the group it began in: a member that left
-        // gets no more of it.
-        if (group && untrack(() => groupSize) === null) return;
-        pastingGroup = group;
-        pasteId = id;
-        pasteToken = token;
-        try {
-          input?.paste(line);
-        } finally {
-          pastingGroup = false;
-          pasteId = undefined;
-          pasteToken = undefined;
+      const sessionId = session?.id;
+      // Several lines show their progress and can be stopped; one goes at
+      // once. Stopping (the button, a key typed) is read between lines and
+      // ends a wait for the prompt or for the delay at once.
+      const shows = lines.length > 1;
+      const run = { stopped: false, wake: () => {} };
+      // The core watches the device's output from before the first line;
+      // a host that does not wait for the prompt says so (a group paste
+      // only keeps its delay: each member's prompt is its own).
+      let watching = false;
+      if (shows && waitPromptSecs > 0 && !group && sessionId !== undefined)
+        watching = await pasteWaitBegin(sessionId).catch(() => false);
+      const nap = (ms: number) =>
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, ms);
+          run.wake = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+      const stopHere = () => {
+        run.stopped = true;
+        run.wake();
+        if (watching && sessionId !== undefined)
+          void pasteWaitEnd(sessionId).catch(() => {});
+      };
+      if (shows) {
+        pasteEnded = null;
+        pasteRun = { name, lines: lines.length, sent: 0, waiting: false };
+        if (group) {
+          // Every member's part stops together.
+          const stops = groupStops.get(token) ?? new Set<() => void>();
+          stops.add(stopHere);
+          groupStops.set(token, stops);
+          if (groupStopped.has(token)) run.stopped = true;
+          stopPasteNow = () => stopGroupPaste(token);
+        } else {
+          stopPasteNow = stopHere;
         }
+      }
+      /** Says a paste ended early, on the bar and the terminal. */
+      const stoppedAt = (kind: string, message: string) => {
+        if (!disposed) {
+          terminal.write(`\r\n\x1b[2m${message}\x1b[0m\r\n`);
+          if (kind !== "stopped") pasteEnded = { kind, message };
+        }
+      };
+      try {
+        for (const [index, line] of lines.entries()) {
+          if (index > 0 && !run.stopped) {
+            if (watching && sessionId !== undefined) {
+              if (pasteRun) pasteRun = { ...pasteRun, waiting: true };
+              const waited = await pasteWaitLine(
+                sessionId,
+                index,
+                lines[index - 1],
+              ).catch(() => ({ kind: "failed" }) as const);
+              if (pasteRun) pasteRun = { ...pasteRun, waiting: false };
+              if (waited.kind === "timedOut")
+                return stoppedAt("timedOut", waited.message);
+              // A wait that did not run (cancelled without Stop, or it
+              // failed) still keeps the line delay.
+              if (
+                (waited.kind === "cancelled" || waited.kind === "failed") &&
+                !run.stopped &&
+                lineDelayMs > 0
+              )
+                await nap(lineDelayMs);
+            } else if (lineDelayMs > 0) {
+              await nap(lineDelayMs);
+            }
+          }
+          if (run.stopped)
+            return stoppedAt(
+              "stopped",
+              `Paste stopped: ${index} of ${lines.length} lines were sent.`,
+            );
+          // A session that ended (or a terminal gone) takes no more lines.
+          if (ended())
+            return dropped(
+              `${closed} Lines from ${index + 1} on were not sent.`,
+            );
+          // A paste belongs to the group it began in: a member that left
+          // gets no more of it.
+          if (group && untrack(() => groupSize) === null) return;
+          pastingGroup = group;
+          pasteId = id;
+          pasteToken = token;
+          try {
+            input?.paste(line);
+          } finally {
+            pastingGroup = false;
+            pasteId = undefined;
+            pasteToken = undefined;
+          }
+          if (pasteRun) pasteRun = { ...pasteRun, sent: index + 1 };
+        }
+      } finally {
+        if (shows) {
+          pasteRun = null;
+          stopPasteNow = () => {};
+          if (group) {
+            const stops = groupStops.get(token);
+            stops?.delete(stopHere);
+            if (stops?.size === 0) groupStops.delete(token);
+          }
+        }
+        if (watching && sessionId !== undefined)
+          void pasteWaitEnd(sessionId).catch(() => {});
       }
     };
     let pasting: Promise<void> = Promise.resolve();
@@ -1583,6 +1729,12 @@
       // about, never sent as typed (the core would refuse it).
       if (origin === "typed" && !binary && !isTyping(data)) {
         pasteText(data);
+        return;
+      }
+      // A key typed while a paste is being sent stops it, as it stops a
+      // snippet's steps, and is not sent (#115).
+      if (origin === "typed" && !binary && pasteRun) {
+        stopPasteNow();
         return;
       }
       // A closed session keeps its scrollback; Enter reconnects it.
@@ -2107,6 +2259,43 @@
           onclick={closeSearch}>&times;</button
         >
       </form>
+    {/if}
+    {#if pasteRun}
+      <div
+        class="steps-run paste-run"
+        role="status"
+        data-paste-run
+        data-paste-sent={pasteRun.sent}
+        data-paste-total={pasteRun.lines}
+        data-paste-waiting={pasteRun.waiting}
+      >
+        <span class="reason"
+          >Pasting{" "}{#if pasteRun.name}<strong>{pasteRun.name}</strong
+            >:{" "}{/if}{pasteProgress}{#if pasteRun.waiting}<span
+              class="answered"
+              data-paste-waiting-text>; waiting for the prompt</span
+            >{/if}</span
+        >
+        <span class="hint">Typing stops it</span>
+        <button data-paste-stop onclick={stopPaste}>Stop</button>
+      </div>
+    {:else if pasteEnded}
+      <div
+        class="steps-run paste-run failed"
+        role="status"
+        data-paste-ended={pasteEnded.kind}
+      >
+        <span class="reason">{pasteEnded.message}</span>
+        <button
+          data-paste-dismiss
+          onclick={() => {
+            pasteEnded = null;
+            xterm?.focus();
+          }}
+        >
+          Dismiss
+        </button>
+      </div>
     {/if}
     {#if stepsRun}
       <div

@@ -22,6 +22,9 @@ use serde::{Deserialize, Serialize};
 use crate::workspace::{EffectiveSettings, Encoding, Environment};
 
 mod gate;
+mod wait;
+
+pub use wait::{LineWait, PasteWaits};
 
 pub use gate::{
     is_mouse_report, is_typing, sent_as_pasted, sent_as_pasted_in, GatedGroupPastePlan,
@@ -32,6 +35,10 @@ pub use gate::{
 /// The longest delay between pasted lines, in milliseconds.
 pub const MAX_PASTE_LINE_DELAY_MS: u32 = 10_000;
 
+/// The longest a paste waits for the device's prompt after a line, in
+/// seconds (the inherited `paste_wait_prompt` setting, #115).
+pub const MAX_PASTE_WAIT_PROMPT_SECS: u32 = 3_600;
+
 /// What applies to pastes into one session: its host's resolved
 /// environment and paste line delay. The default (no environment, no delay)
 /// is for sessions without an inventory host, such as quick connects.
@@ -41,6 +48,11 @@ pub struct PasteSafety {
     pub environment: Option<Environment>,
     /// Milliseconds to wait after each pasted line before the next one.
     pub line_delay_ms: u32,
+    /// Seconds a paste waits for the device's prompt after a line before it
+    /// stops, the line delay being the least wait; 0: it does not wait for
+    /// the prompt (#115).
+    #[serde(default)]
+    pub wait_prompt_secs: u32,
     // A confirmation token for a paste (#116) is a digest over what will be
     // sent, so it must be taken after this encoding step: the paste is
     // refused before it, and what is confirmed is what goes out.
@@ -55,6 +67,7 @@ impl PasteSafety {
         Self {
             environment: settings.environment.as_ref().map(|e| e.value),
             line_delay_ms: settings.paste_line_delay.value,
+            wait_prompt_secs: settings.paste_wait_prompt.value,
             encoding: settings.encoding.value,
         }
     }
@@ -116,6 +129,10 @@ pub struct PastePlan {
     pub confirm: bool,
     /// Milliseconds to wait between two lines.
     pub line_delay_ms: u32,
+    /// Seconds to wait for the device's prompt after each line before the
+    /// next goes, at most; 0: do not wait for it (#115). The interface asks
+    /// the core to wait ([`PasteWaits`]) and shows how far the paste got.
+    pub wait_prompt_secs: u32,
     /// The text as the question shows it: control characters as marks
     /// (`^[`, `^H`, `^?`), everything else as sent.
     pub shown: String,
@@ -157,6 +174,7 @@ pub fn plan_paste(text: &str, safety: &PasteSafety, rules: PasteRules) -> PasteP
         lines: paste_lines(&clean),
         confirm: false,
         line_delay_ms: safety.line_delay_ms.min(MAX_PASTE_LINE_DELAY_MS),
+        wait_prompt_secs: safety.wait_prompt_secs.min(MAX_PASTE_WAIT_PROMPT_SECS),
         shown: shown(&clean),
         controls,
         marker_removed,

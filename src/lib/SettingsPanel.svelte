@@ -23,6 +23,7 @@
     MAX_INTERVAL_SECONDS,
     MAX_KEEPALIVE_MAX,
     MAX_PASTE_LINE_DELAY_MS,
+    MAX_PASTE_WAIT_PROMPT_SECS,
     type Effective,
     type Interval,
     type EffectiveSettings,
@@ -478,6 +479,18 @@
       set: (s, v) => ({ ...s, paste_line_delay: toNumber(v) }),
       effective: (e) => e.paste_line_delay,
       note: "A wait between pasted lines, for devices that drop fast input.",
+    },
+    {
+      key: "paste_wait_prompt",
+      label: "Paste waits for the prompt (s)",
+      input: { kind: "number", min: 0, max: MAX_PASTE_WAIT_PROMPT_SECS },
+      own: (s) => s.paste_wait_prompt?.toString() ?? "",
+      set: (s, v) => ({ ...s, paste_wait_prompt: toNumber(v) }),
+      effective: (e) => e.paste_wait_prompt,
+      note:
+        "Seconds to wait for the device's prompt after each pasted line " +
+        "before giving up and stopping the paste (the line delay is the " +
+        "least wait). 0 does not wait for it.",
     },
     {
       key: "backspace",

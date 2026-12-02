@@ -12,10 +12,16 @@ import {
 } from "./groupPaste";
 import { fakeShell, pending, settle, type FakeShell } from "../test/shell";
 
-const SAFE = { environment: null, lineDelayMs: 0, encoding: "utf-8" };
+const SAFE = {
+  environment: null,
+  lineDelayMs: 0,
+  waitPromptSecs: 0,
+  encoding: "utf-8",
+};
 const PRODUCTION = {
   environment: "production",
   lineDelayMs: 50,
+  waitPromptSecs: 0,
   encoding: "utf-8",
 } as const;
 

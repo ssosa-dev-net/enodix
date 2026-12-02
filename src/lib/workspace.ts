@@ -37,6 +37,9 @@ export interface PasteSafety {
   environment: Environment | null;
   /** Milliseconds to wait between pasted lines. */
   lineDelayMs: number;
+  /** Seconds a paste waits for the device's prompt after each line, at
+   * most (0: it does not wait for it). */
+  waitPromptSecs: number;
   /** How the device takes characters ("utf-8", "iso-8859-1", ...). */
   encoding: string;
 }
@@ -56,6 +59,8 @@ export type Interval = number | "off";
 
 /** The core's limit on `paste_line_delay`, in milliseconds. */
 export const MAX_PASTE_LINE_DELAY_MS = 10_000;
+/** The core's limit on `paste_wait_prompt`, in seconds. */
+export const MAX_PASTE_WAIT_PROMPT_SECS = 3_600;
 
 export interface WebLink {
   name: string;
@@ -114,6 +119,9 @@ export interface Settings {
   environment: Environment | null;
   /** Milliseconds between pasted lines (0 to `MAX_PASTE_LINE_DELAY_MS`). */
   paste_line_delay: number | null;
+  /** Seconds a paste waits for the device's prompt after each line (0 or
+   * null: it does not). */
+  paste_wait_prompt: number | null;
   terminal_type: TerminalType | null;
   encoding: Encoding | null;
   /** What the Backspace key sends. */
@@ -181,6 +189,8 @@ export interface EffectiveSettings {
   environment: Effective<Environment> | null;
   /** In milliseconds; 0 by default. */
   paste_line_delay: Effective<number>;
+  /** In seconds; 0 (do not wait for the prompt) by default. */
+  paste_wait_prompt: Effective<number>;
   /** `xterm-256color` by default. */
   terminal_type: Effective<TerminalType>;
   /** `utf-8` by default. */

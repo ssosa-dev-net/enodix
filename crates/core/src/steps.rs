@@ -296,15 +296,7 @@ impl Steps {
                 .map_err(FillError::Missing)
         };
         let pattern = |source: &str| Pattern::new(source).map_err(FillError::Invalid);
-        let prompt = prompt
-            .map(str::trim)
-            .filter(|prompt| !prompt.is_empty())
-            .unwrap_or(DEFAULT_PROMPT);
-        let prompt_end = Regex::new(&format!(r"(?:{prompt})[ \t]*\z")).map_err(|error| {
-            FillError::Invalid(format!(
-                "the prompt pattern {prompt:?} cannot be used: {error}"
-            ))
-        })?;
+        let (prompt, prompt_end) = prompt_end(prompt).map_err(FillError::Invalid)?;
         let mut steps = Vec::new();
         for step in &self.steps {
             steps.push(PlannedStep {
@@ -335,10 +327,23 @@ impl Steps {
             steps,
             answers,
             stops,
-            prompt: prompt.to_string(),
+            prompt,
             prompt_end,
         })
     }
+}
+
+/// The prompt pattern to wait for (`prompt`: a platform's; none or empty:
+/// [`DEFAULT_PROMPT`]) and the expression that finds it at the end of the
+/// current line. Steps and a paste waiting for the prompt (#115) share it.
+pub(crate) fn prompt_end(prompt: Option<&str>) -> Result<(String, Regex), String> {
+    let prompt = prompt
+        .map(str::trim)
+        .filter(|prompt| !prompt.is_empty())
+        .unwrap_or(DEFAULT_PROMPT);
+    let end = Regex::new(&format!(r"(?:{prompt})[ \t]*\z"))
+        .map_err(|error| format!("the prompt pattern {prompt:?} cannot be used: {error}"))?;
+    Ok((prompt.to_string(), end))
 }
 
 /// A line to send never holds a line break of its own: a value with one
@@ -951,7 +956,7 @@ impl StepRuns {
 /// What the device showed since a run began, as plain text, and where the
 /// part still to look in starts.
 #[derive(Default)]
-struct Screen {
+pub(crate) struct Screen {
     text: PlainText,
     /// The lines completed (kept up to [`KEPT_TEXT`]).
     done: String,
@@ -960,13 +965,13 @@ struct Screen {
     from: usize,
     /// Whether output came since the last line was sent: until it does, a
     /// prompt shown is the one it was typed at.
-    fresh: bool,
+    pub(crate) fresh: bool,
     /// The line last sent: its echo is not looked in.
     echo: Option<String>,
 }
 
 impl Screen {
-    fn push(&mut self, bytes: &[u8]) {
+    pub(crate) fn push(&mut self, bytes: &[u8]) {
         self.done.push_str(&self.text.push(bytes));
         self.fresh = true;
         let over = self.done.len().saturating_sub(KEPT_TEXT);
@@ -980,7 +985,7 @@ impl Screen {
         }
     }
 
-    fn all(&self) -> String {
+    pub(crate) fn all(&self) -> String {
         let mut all = self.done.clone();
         all.push_str(&self.text.current_line());
         all
@@ -1004,14 +1009,14 @@ impl Screen {
     }
 
     /// Nothing up to `end` (in [`Self::all`]) is looked in again.
-    fn consume(&mut self, end: usize) {
+    pub(crate) fn consume(&mut self, end: usize) {
         self.from = end;
         self.echo = None;
     }
 
     /// A line is about to be sent (`echo`: a step's, whose echo is not
     /// looked in): only what comes after counts.
-    fn sent(&mut self, echo: Option<&str>) {
+    pub(crate) fn sent(&mut self, echo: Option<&str>) {
         self.from = self.all().len();
         self.fresh = false;
         self.echo = echo
@@ -1019,7 +1024,26 @@ impl Screen {
             .map(str::to_string);
     }
 
-    fn current_line(&self) -> String {
+    /// The line just sent (after [`Self::sent`]) was `echo`: its echo is not
+    /// looked in.
+    pub(crate) fn echoes(&mut self, echo: &str) {
+        self.echo = Some(echo.to_string()).filter(|line| !line.trim().is_empty());
+    }
+
+    /// Whether the current line is a prompt as `prompt_end` finds it: not
+    /// the echo of the line sent (set by [`Self::echoes`]), which can end in
+    /// `#`, `>` or `$` as a prompt does.
+    pub(crate) fn at_prompt(&self, prompt_end: &Regex) -> bool {
+        let line = self.text.current_line();
+        if let Some(echo) = &self.echo {
+            if line.trim_end().ends_with(echo.trim_end()) {
+                return false;
+            }
+        }
+        prompt_end.is_match(&line)
+    }
+
+    pub(crate) fn current_line(&self) -> String {
         self.text.current_line()
     }
 

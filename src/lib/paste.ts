@@ -14,6 +14,9 @@ export interface PastePlan {
   confirm: boolean;
   /** Milliseconds to wait between two lines. */
   lineDelayMs: number;
+  /** Seconds to wait for the device's prompt after each line, at most; 0:
+   * do not (#115). */
+  waitPromptSecs: number;
   /** The text as the question shows it: control characters as `^[`, `^H`. */
   shown: string;
   /** The paste holds control characters other than tab and line breaks. */
@@ -35,6 +38,7 @@ export interface PastePlan {
 export const NO_SAFETY: PasteSafety = {
   environment: null,
   lineDelayMs: 0,
+  waitPromptSecs: 0,
   encoding: "utf-8",
 };
 
@@ -109,4 +113,36 @@ export function planPaste(
   id: number,
 ): Promise<PastePlan> {
   return invoke<PastePlan>("paste_plan", { id, text, safety });
+}
+
+/** How a wait for the prompt after a pasted line ended (the core's words). */
+export type LineWait =
+  | { kind: "ready" }
+  | { kind: "timedOut"; line: number; seconds: number; message: string }
+  | { kind: "cancelled" }
+  | { kind: "sessionEnded" };
+
+/**
+ * A paste to the session `id` begins: the core watches its output so that
+ * the prompt after each line is seen. False: the host does not make pastes
+ * wait for the prompt (nothing to ask after each line).
+ */
+export function pasteWaitBegin(id: number): Promise<boolean> {
+  return invoke<boolean>("paste_wait_begin", { id });
+}
+
+/** Waits after line `line` (from 1, sent as `text`: its echo is not
+ * taken for a prompt) until the device shows its prompt, at
+ * least the host's line delay, at most its wait for the prompt. */
+export function pasteWaitLine(
+  id: number,
+  line: number,
+  text: string,
+): Promise<LineWait> {
+  return invoke<LineWait>("paste_wait_line", { id, line, text });
+}
+
+/** The paste on the session `id` is over: ends a wait in progress. */
+export function pasteWaitEnd(id: number): Promise<void> {
+  return invoke<void>("paste_wait_end", { id });
 }

@@ -145,7 +145,12 @@ export function opened(id: number) {
       jumpHost: null,
       host: null,
       workspace: null,
-      safety: { environment: null, lineDelayMs: 0, encoding: "utf-8" },
+      safety: {
+        environment: null,
+        lineDelayMs: 0,
+        waitPromptSecs: 0,
+        encoding: "utf-8",
+      },
       role: null,
       insecure: null,
     },

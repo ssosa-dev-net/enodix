@@ -392,6 +392,26 @@ Lines go out one at a time. For a device that drops fast input, set the
 host's **Paste line delay (ms)**; the card shows it. Snippets are sent the
 same way, so they get the same question (see [Snippets](snippets.md)).
 
+A paste of more than one line shows a bar under its terminal while it goes
+out: it names the paste (its first line), counts the lines sent ("2 of 5
+lines sent") and has **Stop**. Typing a key in the terminal stops it too,
+and that key is not sent; the dim line "Paste stopped: 2 of 5 lines were
+sent." says how far it got. Lines already sent cannot be taken back.
+
+For a device that is still working on a line when the next arrives, set the
+host's (or folder's) **Paste waits for the prompt (s)**, or `paste_wait_prompt`
+in its file. After each line the paste waits until the device shows its
+prompt again (the platform's prompt, else a word ending in `>`, `#`, `$` or
+`%`, quiet for a moment), and the bar says "waiting for the prompt". The
+line delay is the least wait. If the prompt does not come within the number
+of seconds, the paste stops and the bar says after which line. 0 (the
+default) does not wait for the prompt. A line that leaves the device
+without a prompt (banner `motd` text, a `[confirm]` or `[yes/no]` question,
+`load merge terminal`, a heredoc) times out and stops the paste: a known
+limit, so leave the setting at 0 for such text. A paste to the
+[multi-send](multi-send.md) group keeps only the line delay; its Stop, or a
+key typed in a member's terminal, stops every member's paste.
+
 Text of more than one line that the system enters for you (an input method,
 dictation, clipboard history, a tool that types) is a paste too, with the
 same question. Behind the window, the app's core checks every pasted line

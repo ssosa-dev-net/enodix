@@ -13477,6 +13477,38 @@ async function pasteSafety({
       `the confirmed paste went out line by line, ${took} ms for two lines (delay 400 ms)`,
     );
 
+    // A paste in flight shows a bar that names it and counts the lines
+    // sent, and Stop ends it: the lines after it are never sent (#115).
+    writeClipboard(
+      Array.from({ length: 10 }, (_, i) => `later 0 stop-${i + 1}\n`).join(""),
+    );
+    await pasteKeys();
+    await until("the production paste confirmation", confirmation);
+    await clickOn(`${SHOWN_SESSION} [data-paste=send]`);
+    const progress = await until("the paste bar", () =>
+      evaluate(`(() => {
+        const bar = document.querySelector("${SHOWN_SESSION} [data-paste-run]");
+        return bar && { total: bar.dataset.pasteTotal, text: bar.textContent };
+      })()`),
+    );
+    if (
+      progress.total !== "10" ||
+      !/of 10 lines sent/.test(progress.text) ||
+      !progress.text.includes("later 0 stop-1") ||
+      !progress.text.includes("Typing stops it")
+    ) {
+      fail(`the paste bar shows ${json(progress)}`);
+    }
+    await until("the first line of the stopped paste run", () => ran("stop-1"));
+    await clickOn(`${SHOWN_SESSION} [data-paste-stop]`);
+    await until(
+      "the paste bar gone",
+      async () => !(await exists(`${SHOWN_SESSION} [data-paste-run]`)),
+    );
+    await sleep(1500);
+    if (await ran("stop-10")) fail("a stopped paste went on to its last line");
+    step("a paste in flight showed its bar with the lines sent; Stop ended it");
+
     // A multi-line snippet into production goes through the same question.
     const snippetsFile = join(workspace, "_snippets.yaml");
     writeFileSync(

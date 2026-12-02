@@ -17,12 +17,14 @@ use enodix_core::workspace::{Encoding, Environment};
 const LAB: PasteSafety = PasteSafety {
     environment: None,
     line_delay_ms: 0,
+    wait_prompt_secs: 0,
     encoding: Encoding::Utf8,
 };
 
 const PRODUCTION: PasteSafety = PasteSafety {
     environment: Some(Environment::Production),
     line_delay_ms: 0,
+    wait_prompt_secs: 0,
     encoding: Encoding::Utf8,
 };
 
