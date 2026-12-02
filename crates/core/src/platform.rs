@@ -460,8 +460,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         pager_pattern: Some(PAGER),
         quiet_timeout: None,
         command_timeout: None,
-        checksum_command: None,
-        checksum_algorithm: None,
+        checksum_command: Some("sha256sum {path}"),
+        checksum_algorithm: Some("sha256"),
         // vtysh: `% Unknown command: x`, `% Command incomplete`.
         error_patterns: Some(
             r"^(% ?(Unknown|Command incomplete|Incomplete|Ambiguous|Invalid|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Unknown command)",

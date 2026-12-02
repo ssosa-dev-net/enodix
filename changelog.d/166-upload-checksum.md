@@ -6,7 +6,7 @@ New
   and compared with the file's checksum. The transfer is marked Verified, or
   Failed with both checksums when they differ (the file is left on the
   device), or Not verified with the reason (no command, the device's error,
-  no checksum to read, a path SCP quoting refuses). A platform's
+  no checksum to read, a path with characters a device's command line cannot be trusted with, a device that stays silent). A platform's
   `checksum_command` (with `{path}`) and `checksum_algorithm` (`md5` or
   `sha256`) are changeable in `_platforms.yaml`; `verify_uploads: off` turns
   the check off for a host or folder, and a file job's pre-flight says which

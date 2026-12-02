@@ -271,7 +271,7 @@ The built-in platforms:
 | Cisco NX-OS | `show file {path} sha256sum` | SHA-256 |
 | Juniper Junos | `file checksum sha-256 {path}` | SHA-256 |
 | Nokia SR Linux | `file checksum sha256 {path}` | SHA-256 |
-| FRR | none | not verified |
+| FRR (a shell login) | `sha256sum {path}` | SHA-256 |
 
 Change them, or give your own platform one, in `_platforms.yaml`:
 `checksum_command` (with `{path}` where the file goes) and
@@ -284,11 +284,19 @@ file named for its own hash is not mistaken for it.
 - The command runs on an exec channel, as SCP does. Over SFTP it runs
   beside SFTP on the same connection. Over SCP it runs on a connection of
   its own, so a login that asks a one-time code asks once more.
-- `{path}` is never put in raw: it is written as SCP writes a path
-  (bare, or in single quotes when it holds a space or a character such as
-  `;` or `$`), and a path SCP refuses (a quote, a backslash, a line break,
-  a character outside ASCII, a leading `-`) is not checked, with the reason
-  shown. Over SFTP such a path uploads fine; only its check is skipped.
+- `{path}` goes into the command bare, and only a path of letters, digits
+  and `/ . _ - : + @ ~ ,` that does not start with `-` is checked: the
+  device's own command line reads the command before any shell, so quotes
+  cannot be trusted. A path with a space, a quote, `;`, `$`, a backquote
+  or a character outside ASCII is not checked, with the reason shown, and
+  nothing but the upload is sent. Over SFTP such a path uploads fine; only
+  its check is skipped.
+- A device that prints nothing for the platform's quiet time
+  (`quiet_timeout`, 60 seconds unless set) is Not verified, "the device did
+  not answer the check". An FRR login into `vtysh` answers `% Unknown
+  command`, which is Not verified too.
+- A Files tab reads the setting when it opens: after changing
+  `verify_uploads` or a platform's command, open the tab again.
 - Turn it off for a host, a folder or the whole workspace with
   `verify_uploads: off` (Settings, "Check uploads on the device"). A device
   that is slow to hash a large file is given the platform's longest

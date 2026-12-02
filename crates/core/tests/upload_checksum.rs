@@ -181,13 +181,15 @@ async fn each_built_in_platform_runs_its_own_command_and_reads_its_own_answer() 
 #[tokio::test]
 async fn a_platform_with_no_checksum_command_is_not_verified_and_says_why() {
     let remote = TempDir::new().unwrap();
-    let check = UploadCheck::of(Some(&built_in("frr")), true);
+    let mut bare = built_in("eos");
+    bare.checksum_command = None;
+    let check = UploadCheck::of(Some(&bare), true);
     let (server, browsers, id, _events) =
         connected(remote.path(), Answer::Correct(Format::Bare), check).await;
     match upload(&browsers, id, "a.bin", BYTES).await {
         TransferState::Done { verification, .. } => match verification {
             Verification::NotVerified { reason } => {
-                assert!(reason.contains("frr has no checksum command"), "{reason}")
+                assert!(reason.contains("eos has no checksum command"), "{reason}")
             }
             other => panic!("expected not verified, got {other:?}"),
         },
@@ -265,60 +267,117 @@ async fn an_error_from_the_device_or_no_checksum_to_read_is_not_verified_and_not
 }
 
 #[tokio::test]
-async fn a_path_goes_into_the_command_quoted_as_scp_quotes_it_and_a_refused_one_is_not_checked() {
+async fn only_a_bare_safe_path_goes_into_the_command_and_any_other_is_not_checked() {
     assert_eq!(
         command_line("verify /md5 {path}", "flash:x.bin").unwrap(),
         "verify /md5 flash:x.bin"
     );
     assert_eq!(
-        command_line("bash md5sum {path}", "/mnt/flash/my file.bin").unwrap(),
-        "bash md5sum '/mnt/flash/my file.bin'"
+        command_line("md5sum {path}", "/a/b+c@d~e,f-g_h.bin").unwrap(),
+        "md5sum /a/b+c@d~e,f-g_h.bin"
     );
-    for refused in [
+    let refused = [
+        "/my file.bin",
         "/it's.bin",
-        "/a;b|c.bin",
+        "/a;b.bin",
+        "/a$(x).bin",
+        "/a`x`.bin",
+        "/a\"b.bin",
+        "/a|b.bin",
         "/a\nb.bin",
         "-x.bin",
-        "/é.bin",
+        "/\u{e9}.bin",
         "",
-    ] {
-        let why = command_line("md5sum {path}", refused).unwrap_err();
-        assert!(why.contains("not checked"), "{refused:?}: {why}");
+    ];
+    for path in refused {
+        let why = command_line("md5sum {path}", path).unwrap_err();
+        assert!(why.contains("cannot be trusted"), "{path:?}: {why}");
     }
 
-    // A path with a space: one quoted word, which the device reads whole.
+    // Over SFTP a path is data: each uploads, and nothing but the upload
+    // is sent to the device.
     let remote = TempDir::new().unwrap();
     let check = UploadCheck::of(Some(&built_in("eos")), true);
     let (server, browsers, id, _events) =
         connected(remote.path(), Answer::Correct(Format::Coreutils), check).await;
-    match upload(&browsers, id, "my file.bin", BYTES).await {
+    let local = TempDir::new().unwrap();
+    fs::write(local.path().join("plain.bin"), BYTES).unwrap();
+    for name in [
+        "my file.bin",
+        "a;b.bin",
+        "a$(x).bin",
+        "a`x`.bin",
+        "it's.bin",
+    ] {
+        let destination = format!("/{name}");
+        let (added, watch) = browsers
+            .send(id, local.path().join("plain.bin"), &destination)
+            .unwrap();
+        assert_eq!(added.remote, destination);
+        match last(watch).await {
+            TransferState::Done {
+                verification: Verification::NotVerified { reason },
+                ..
+            } => assert!(reason.contains("cannot be trusted"), "{name}: {reason}"),
+            other => panic!("{name}: expected not verified, got {other:?}"),
+        }
+        assert_eq!(fs::read(remote.path().join(name)).unwrap(), BYTES, "{name}");
+    }
+    assert!(checks(&server).is_empty(), "no checksum command was sent");
+
+    // A plain name still is checked.
+    match upload(&browsers, id, "ok.bin", BYTES).await {
         TransferState::Done { verification, .. } => {
             assert!(matches!(verification, Verification::Verified { .. }))
         }
         other => panic!("expected done, got {other:?}"),
     }
-    assert_eq!(checks(&server), ["bash sha256sum '/my file.bin'"]);
+    assert_eq!(checks(&server), ["bash sha256sum /ok.bin"]);
+}
 
-    // A path the rule refuses: sent over SFTP (a path there is data) but
-    // never put in a command.
-    let local = TempDir::new().unwrap();
-    fs::write(local.path().join("plain.bin"), BYTES).unwrap();
-    let (added, watch) = browsers
-        .send(id, local.path().join("plain.bin"), "/it's.bin")
-        .unwrap();
-    assert_eq!(added.remote, "/it's.bin");
-    match last(watch).await {
+#[tokio::test]
+async fn frr_checks_a_shell_login_and_a_vtysh_login_is_not_verified() {
+    let remote = TempDir::new().unwrap();
+    let check = UploadCheck::of(Some(&built_in("frr")), true);
+    let (server, browsers, id, _events) =
+        connected(remote.path(), Answer::Correct(Format::Coreutils), check).await;
+    match upload(&browsers, id, "a.bin", BYTES).await {
+        TransferState::Done { verification, .. } => assert!(
+            matches!(verification, Verification::Verified { .. }),
+            "{verification:?}"
+        ),
+        other => panic!("expected done, got {other:?}"),
+    }
+    assert_eq!(checks(&server), ["sha256sum /a.bin"]);
+
+    let remote = TempDir::new().unwrap();
+    let check = UploadCheck::of(Some(&built_in("frr")), true);
+    let answer = Answer::Text("% Unknown command: sha256sum /a.bin".into());
+    let (_server, browsers, id, _events) = connected(remote.path(), answer, check).await;
+    match upload(&browsers, id, "a.bin", BYTES).await {
         TransferState::Done {
             verification: Verification::NotVerified { reason },
             ..
-        } => {
-            assert!(reason.contains("cannot go in a command line"), "{reason}");
-            assert!(reason.contains('\''), "{reason}");
-        }
+        } => assert!(reason.contains("% Unknown command"), "{reason}"),
         other => panic!("expected not verified, got {other:?}"),
     }
-    assert_eq!(checks(&server).len(), 1, "no second command was sent");
-    assert_eq!(fs::read(remote.path().join("it's.bin")).unwrap(), BYTES);
+}
+
+#[tokio::test]
+async fn a_device_that_stays_silent_is_not_verified_when_its_quiet_time_is_up() {
+    let remote = TempDir::new().unwrap();
+    let mut definition = built_in("eos");
+    definition.quiet_timeout = Some("1".into());
+    let check = UploadCheck::of(Some(&definition), true);
+    let (_server, browsers, id, _events) = connected(remote.path(), Answer::Silent, check).await;
+    match upload(&browsers, id, "a.bin", BYTES).await {
+        TransferState::Done {
+            verification: Verification::NotVerified { reason },
+            ..
+        } => assert!(reason.contains("did not answer the check"), "{reason}"),
+        other => panic!("expected not verified, got {other:?}"),
+    }
+    assert_eq!(fs::read(remote.path().join("a.bin")).unwrap(), BYTES);
 }
 
 #[tokio::test]
@@ -511,7 +570,7 @@ fn the_platforms_file_sets_and_clears_the_checksum_command_and_it_is_part_of_the
             Some("file checksum sha256 {path}"),
             Some("sha256"),
         ),
-        ("frr", None, None),
+        ("frr", Some("sha256sum {path}"), Some("sha256")),
     ] {
         let definition = built_in(name);
         assert_eq!(definition.checksum_command.as_deref(), command, "{name}");
@@ -847,4 +906,58 @@ async fn a_file_job_checks_each_host_and_pre_flight_says_which_can_be_checked() 
     })
     .await
     .expect("a file connection stayed open");
+}
+
+#[tokio::test]
+async fn a_file_job_with_a_typed_destination_and_an_unapproved_definition_runs_no_check() {
+    let temp = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    let file = local.path().join("image.bin");
+    fs::write(&file, b"configuration\n").unwrap();
+    let server = TestSshServer::start().await;
+    let folder = TempDir::new().unwrap();
+    fs::create_dir(folder.path().join("images")).unwrap();
+    server.serve_sftp(folder.path());
+    server.serve_checksums(folder.path(), Answer::Correct(Format::Coreutils));
+    let workspace = make_workspace(
+        &temp,
+        &[
+            ("_platforms.yaml", PLATFORMS.to_string()),
+            ("Site/typed.yaml", host_file(&server, "checked", "")),
+        ],
+    );
+    let planned = plan(&workspace, "/images", &file);
+
+    // No approval of the workspace's definition.
+    let options = JobOptions {
+        parallel: planned.default_parallel,
+        approvals: Approvals::in_memory(),
+        ..JobOptions::default()
+    };
+    let mut job = job::start(&support::manager(), planned, options).unwrap();
+    let report = tokio::time::timeout(WAIT * 3, async {
+        loop {
+            if let JobEvent::Finished(report) = job.next().await.expect("a report") {
+                return report;
+            }
+        }
+    })
+    .await
+    .expect("the job finished");
+    let host = &report.hosts[0];
+    assert_eq!(host.state, HostState::Done, "{}", host.output);
+    assert!(host.output.contains("Not verified"), "{}", host.output);
+    assert!(host.output.contains("not approved"), "{}", host.output);
+    assert!(folder.path().join("images/image.bin").exists());
+    assert!(checks(&server).is_empty(), "{:?}", checks(&server));
+}
+
+#[test]
+fn a_path_is_left_out_of_the_answer_as_a_whole_word_and_a_device_error_is_not_read() {
+    let sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    // A path that is a piece of the hash's line is not cut out of it.
+    assert_eq!(
+        parse_checksum(&format!("{sha}  /e3b0\n"), Algorithm::Sha256, "e3b0").unwrap(),
+        sha
+    );
 }

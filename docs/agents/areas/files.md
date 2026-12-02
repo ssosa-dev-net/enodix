@@ -201,13 +201,20 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   `Link::sftp` with none says "no open connection". Over an SCP link the
   engine calls the link's `Connect` again (a second login per upload, as
   each SCP transfer has; in the Files tab it asks over the tab as the
-  transfer's login did). `{path}` is put in by `command_line`, which is
-  `scp_path` (#91), so a refused path is `NotVerified` with the rule's
-  words and nothing is sent. The answer: the platform's `error_patterns`
+  transfer's login did). `{path}` is put in by `command_line`, bare
+  and only if it is empty-free, does not start with `-` and holds only
+  letters, digits and `/ . _ - : + @ ~ ,` (the device's CLI reads the line
+  before any shell, so quoting is not trusted); any other path is
+  `NotVerified("... cannot be trusted ...")` and nothing is sent. No
+  output for the platform's quiet time (`quiet_timeout`, 60 s unless set),
+  before the first byte or between bursts, is `NotVerified("the device did
+  not answer the check")`; a non-zero exit status is `NotVerified` before
+  any comparison. The check of a Files tab is fixed when the tab opens
+  (`files_open` reads `Workspace::upload_check` once). The answer: the platform's `error_patterns`
   on any line is `NotVerified("the device answered with an error: ...")`;
   `parse_checksum(output, algorithm, path)` takes the one run of exactly 32
   (MD5) or 64 (SHA-256) hex digits not part of the path (the path is
-  removed from the output first, so a file named for its own hash is not
+  removed from the output first as a whole word, so a file named for its own hash is not
   mistaken for it), none or two different is `NotVerified`, an exit status
   other than 0 is added to that reason only; equal (ignoring case) to
   `Done.hashes` is `Verified { algorithm, hash }`, else the transfer is

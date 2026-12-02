@@ -43,6 +43,8 @@ pub enum Answer {
     Two,
     /// Refuses the exec request.
     Refuse,
+    /// Takes the request and says nothing, ever.
+    Silent,
 }
 
 /// The checksum side of the server: the folder it hashes files in, and how
@@ -106,7 +108,7 @@ fn output(mode: &CheckMode, words: &[String], md5: bool) -> (String, u32) {
         Answer::Text(text) => (format!("{text}\n"), 1),
         Answer::NoChecksum => ("the file could not be read\n".into(), 0),
         Answer::Two => (format!("{hash}\n{}\n", wrong(&hash)), 0),
-        Answer::Refuse => (String::new(), 1),
+        Answer::Refuse | Answer::Silent => (String::new(), 1),
     }
 }
 
@@ -115,6 +117,10 @@ pub async fn serve(channel: Channel<Msg>, command: String, mode: CheckMode) {
     let Some((words, md5)) = read(&command) else {
         return;
     };
+    if mode.answer == Answer::Silent {
+        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+        return;
+    }
     let (text, status) = output(&mode, &words, md5);
     let _ = channel.data_bytes(text.into_bytes()).await;
     let _ = channel.exit_status(status).await;

@@ -4,9 +4,11 @@
 //!
 //! The command comes from the platform definition (`checksum_command`, with
 //! `{path}` where the file goes; `checksum_algorithm` says whether it
-//! prints an MD5 or a SHA-256). The path is put in with the SCP path rule
-//! ([`scp_path`]), never raw: a path the rule refuses is not checked, and
-//! the reason says so. The command runs on an exec channel, as SCP does:
+//! prints an MD5 or a SHA-256). The command line is read by the device's own
+//! command line first (EOS's `bash sha256sum x` goes through its CLI, then
+//! `bash -c`), so quoting cannot be trusted: only a path of bare, safe
+//! characters ([`command_line`]) is put in, and any other is not checked,
+//! with the reason said. The command runs on an exec channel, as SCP does:
 //! over an SFTP link on the connection SFTP uses, over an SCP link on a
 //! connection of its own (as each SCP transfer has).
 //!
@@ -29,7 +31,6 @@ use russh::ChannelMsg;
 use serde::Serialize;
 use tokio::sync::watch;
 
-use super::scp::scp_path;
 use super::transfer::{cancelled, Done, Hashes, Link, LinkInner, Outcome, Partial, TransferError};
 use super::ConnectFailure;
 use crate::platform::PlatformDefinition;
@@ -41,6 +42,10 @@ pub const PATH_PLACEHOLDER: &str = "{path}";
 /// How long a checksum command may take when the platform names no
 /// longest command: an image of a gigabyte takes minutes on some devices.
 pub const DEFAULT_CHECK_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+/// How long the device may stay silent (before its first byte, and between
+/// two bursts of output) when the platform names no quiet time.
+pub const DEFAULT_QUIET: Duration = Duration::from_secs(60);
 
 /// How much of a command's output is kept: a checksum is a line.
 const OUTPUT_LIMIT: usize = 256 * 1024;
@@ -109,6 +114,8 @@ pub struct ChecksumCommand {
     pub errors: Option<String>,
     /// How long it may take.
     pub limit: Duration,
+    /// How long the device may say nothing.
+    pub quiet: Duration,
 }
 
 /// What is done to check an upload on the device.
@@ -156,6 +163,11 @@ impl UploadCheck {
             .as_deref()
             .and_then(|text| crate::platform::parse_seconds(text).ok())
             .map_or(DEFAULT_CHECK_LIMIT, Duration::from_secs);
+        let quiet = definition
+            .quiet_timeout
+            .as_deref()
+            .and_then(|text| crate::platform::parse_seconds(text).ok())
+            .map_or(DEFAULT_QUIET, Duration::from_secs);
         Self::Command(ChecksumCommand {
             template: template.to_string(),
             algorithm,
@@ -164,6 +176,7 @@ impl UploadCheck {
                 .clone()
                 .filter(|pattern| !pattern.trim().is_empty()),
             limit,
+            quiet,
         })
     }
 
@@ -178,14 +191,33 @@ impl UploadCheck {
     }
 }
 
+/// Characters a path may hold to go in a checksum command: letters, digits
+/// and `/ . _ - : + @ ~ ,`. None of them means anything to a POSIX shell,
+/// `cmd.exe`, PowerShell or a device's command line when it is a bare word.
+fn safe_in_command(character: char) -> bool {
+    character.is_ascii_alphanumeric()
+        || matches!(
+            character,
+            '/' | '.' | '_' | '-' | ':' | '+' | '@' | '~' | ','
+        )
+}
+
 /// The command line that checks the file at `path`: the template with the
-/// path in place of [`PATH_PLACEHOLDER`], as [`scp_path`] writes it (bare,
-/// or in single quotes). A path the rule refuses is refused, with why.
+/// path, bare, in place of [`PATH_PLACEHOLDER`]. A path that is empty,
+/// starts with `-` or holds a character outside [`safe_in_command`] (a
+/// space, a quote, `; $ ( )`, a backquote...) is refused, with why: no
+/// quoting is trusted to get through a device's command line.
 pub fn command_line(template: &str, path: &str) -> Result<String, String> {
-    let quoted = scp_path(path).map_err(|why| {
-        format!("the path {path:?} cannot go in a command line, so the file is not checked: {why}")
-    })?;
-    Ok(template.replace(PATH_PLACEHOLDER, &quoted))
+    let refused = path.is_empty()
+        || path.starts_with('-')
+        || path.len() > 1024
+        || !path.chars().all(safe_in_command);
+    if refused {
+        return Err(format!(
+            "the path {path:?} holds characters the device's command line cannot be trusted with, so the file is not checked"
+        ));
+    }
+    Ok(template.replace(PATH_PLACEHOLDER, path))
 }
 
 /// What an upload's check said, once it went through.
@@ -218,10 +250,19 @@ pub struct ChecksumMismatch {
 /// `SHA256 (<path>) = <hash>`, NX-OS just the hash; all read the same way.
 /// Lower-cased. Why not, if there is none or there are two different ones.
 pub fn parse_checksum(output: &str, algorithm: Algorithm, path: &str) -> Result<String, String> {
+    // The path is left out as a whole word (`<hash>  <path>`, `(<path>)`),
+    // not wherever its letters occur.
     let text: Cow<'_, str> = if path.is_empty() {
         Cow::Borrowed(output)
     } else {
-        Cow::Owned(output.replace(path, " "))
+        let punctuation = |c: char| matches!(c, '(' | ')' | '\'' | '"' | ',' | ';' | '=' | ':');
+        Cow::Owned(
+            output
+                .split_whitespace()
+                .filter(|word| *word != path && word.trim_matches(punctuation) != path)
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
     };
     let mut found: Vec<String> = Vec::new();
     for run in text.split(|c: char| !c.is_ascii_alphanumeric()) {
@@ -262,6 +303,7 @@ impl FileConnection {
         &self,
         command: &str,
         limit: Duration,
+        quiet: Duration,
     ) -> Result<CommandOutput, String> {
         if !self.is_open() {
             return Err("the connection was lost".into());
@@ -279,7 +321,10 @@ impl FileConnection {
                         .await
                         .unwrap_or_default()
                 } else {
-                    read.wait().await
+                    match tokio::time::timeout(quiet, read.wait()).await {
+                        Ok(message) => message,
+                        Err(_) => return Err("the device did not answer the check".to_string()),
+                    }
                 };
                 match message {
                     Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
@@ -321,14 +366,19 @@ impl FileConnection {
 }
 
 /// The connection to run the check over, and run it.
-async fn run_over(link: &Link, command: &str, limit: Duration) -> Result<CommandOutput, String> {
+async fn run_over(
+    link: &Link,
+    command: &str,
+    limit: Duration,
+    quiet: Duration,
+) -> Result<CommandOutput, String> {
     match &link.inner {
         LinkInner::Sftp { commands, .. } => {
             let connection = commands
                 .as_ref()
                 .and_then(std::sync::Weak::upgrade)
                 .ok_or_else(|| "there is no open connection to run the command on".to_string())?;
-            connection.run_command(command, limit).await
+            connection.run_command(command, limit, quiet).await
         }
         LinkInner::Scp(connect) => {
             let connection = connect.connect().await.map_err(|failure| match failure {
@@ -337,7 +387,7 @@ async fn run_over(link: &Link, command: &str, limit: Duration) -> Result<Command
                 }
                 ConnectFailure::Declined(reason) => reason,
             })?;
-            let run = connection.run_command(command, limit).await;
+            let run = connection.run_command(command, limit, quiet).await;
             connection.close().await;
             run
         }
@@ -372,7 +422,7 @@ async fn check(
         Err(reason) => return not_verified(reason),
     };
     let output = tokio::select! {
-        output = run_over(link, &line, command.limit) => output,
+        output = run_over(link, &line, command.limit, command.quiet) => output,
         () = cancelled(cancel) => return not_verified("the transfer was cancelled while it was checked".into()),
     };
     let output = match output {
@@ -382,15 +432,13 @@ async fn check(
     if let Some(error) = error_line(&output.text, command.errors.as_deref()) {
         return not_verified(format!("the device answered with an error: {error}"));
     }
+    // A device's error is never a different checksum.
+    if let Some(status) = output.exit_status.filter(|status| *status != 0) {
+        return not_verified(format!("the command ended with status {status}"));
+    }
     let device = match parse_checksum(&output.text, command.algorithm, remote) {
         Ok(device) => device,
-        Err(reason) => {
-            let status = match output.exit_status {
-                Some(status) if status != 0 => format!(" (the command ended with status {status})"),
-                _ => String::new(),
-            };
-            return not_verified(format!("{reason}{status}"));
-        }
+        Err(reason) => return not_verified(reason),
     };
     let local = command.algorithm.of(hashes);
     if device.eq_ignore_ascii_case(local) {
