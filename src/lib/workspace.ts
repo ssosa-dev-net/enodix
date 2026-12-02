@@ -476,6 +476,12 @@ export interface PlatformDefinition {
   checksumAlgorithm: string | null;
   /** Where files belong on the device, as it writes the path (`flash:`). */
   fileFolder: string | null;
+  /**
+   * Commands the command guard asks about on top of those the app always
+   * guards (#120): one per line or separated by commas, written as
+   * `rel[oad]` (the part in brackets may be left out). Only adds.
+   */
+  guardedCommands: string | null;
 }
 
 /**

@@ -153,7 +153,7 @@
   } from "./lib/credentials";
   import { trackHighlightRules } from "./lib/highlight.svelte";
   import { profiles, refreshProfiles } from "./lib/profiles.svelte";
-  import { joinConfirmations, NO_SAFETY } from "./lib/paste";
+  import { joinConfirmations, NO_SAFETY, type GuardedLine } from "./lib/paste";
   import {
     expandForMembers,
     GroupPaste,
@@ -385,6 +385,7 @@
     scope: "group" | "shown";
     controls: boolean;
     markerRemoved: boolean;
+    guarded: GuardedLine[];
     answer: (send: boolean) => void;
   } | null>(null);
 
@@ -2793,6 +2794,7 @@
                 scope={question.scope}
                 controls={question.controls}
                 markerRemoved={question.markerRemoved}
+                guarded={question.guarded}
                 onsend={() => question.answer(true)}
                 oncancel={() => question.answer(false)}
               />

@@ -1,0 +1,769 @@
+//! The command guard (#120): a paste, a snippet's steps or a command window
+//! line that runs a command that takes a device down (`reload`, `write
+//! erase`) asks first, naming the line. What is guarded is a floor the app
+//! ships (every host's commands, and each built-in platform's), which no
+//! workspace can clear, and what a workspace's definition adds.
+
+mod support;
+
+use std::fs;
+
+use enodix_core::approvals::Approvals;
+use enodix_core::guard::{asks, CommandGuard, GuardSource, GuardedCommand, EVERYWHERE};
+use enodix_core::paste::{PasteGate, PasteRefused, PasteRules, PasteSafety, SessionNow};
+use enodix_core::platform::PlatformInUse;
+use enodix_core::session::SessionId;
+use enodix_core::steps::{Permission, StartError, Step, StepRuns, Steps};
+use enodix_core::template::Variables;
+use enodix_core::workspace::{Encoding, Environment, HostId, Workspace, PLATFORMS_FILE};
+use tempfile::TempDir;
+
+/// A workspace with `platforms` as its platforms file and a host for each
+/// `(file, platform)` (`None`: no platform).
+fn workspace(platforms: &str, hosts: &[(&str, Option<&str>)]) -> (TempDir, Workspace) {
+    let temp = TempDir::new().unwrap();
+    fs::write(temp.path().join(PLATFORMS_FILE), platforms).unwrap();
+    for (file, platform) in hosts {
+        let mut text = "address: 192.0.2.1\n".to_string();
+        if let Some(platform) = platform {
+            text.push_str(&format!("platform: {platform}\n"));
+        }
+        fs::write(temp.path().join(file), text).unwrap();
+    }
+    let workspace = Workspace::open(temp.path()).unwrap();
+    (temp, workspace)
+}
+
+fn guard_of(workspace: &Workspace, host: &str) -> CommandGuard {
+    workspace.command_guard(&HostId::new(host))
+}
+
+/// The command a line matches, if any.
+fn matched(guard: &CommandGuard, line: &str) -> Option<String> {
+    guard.matching(line).map(|command| command.command.clone())
+}
+
+const LAB: PasteSafety = PasteSafety {
+    environment: None,
+    line_delay_ms: 0,
+    wait_prompt_secs: 0,
+    encoding: Encoding::Utf8,
+};
+
+const PRODUCTION: PasteSafety = PasteSafety {
+    environment: Some(Environment::Production),
+    ..LAB
+};
+
+fn now(safety: PasteSafety, guard: CommandGuard) -> SessionNow {
+    SessionNow {
+        safety,
+        guard,
+        connection: Some(1),
+    }
+}
+
+const R1: SessionId = SessionId(1);
+const R2: SessionId = SessionId(2);
+
+// --- What is guarded ---
+
+#[test]
+fn every_host_guards_the_common_commands_with_a_platform_or_without() {
+    let (_temp, workspace) = workspace(
+        "mine:\n  prompt: '>'\n",
+        &[
+            ("bare.yaml", None),
+            ("own.yaml", Some("mine")),
+            ("unknown.yaml", Some("no-such-platform")),
+            ("ios.yaml", Some("cisco_ios")),
+        ],
+    );
+    for host in ["bare.yaml", "own.yaml", "unknown.yaml", "ios.yaml"] {
+        let guard = guard_of(&workspace, host);
+        for line in [
+            "reload",
+            "write erase",
+            "erase startup-config",
+            "request system reboot",
+            "format flash:",
+        ] {
+            assert!(matched(&guard, line).is_some(), "{host}: {line}");
+        }
+        assert_eq!(
+            guard.commands()[..EVERYWHERE.len()]
+                .iter()
+                .map(|command| command.source)
+                .collect::<Vec<_>>(),
+            vec![GuardSource::Everywhere; EVERYWHERE.len()]
+        );
+    }
+    // A platform's own commands only on that platform.
+    assert_eq!(
+        matched(&guard_of(&workspace, "ios.yaml"), "erase flash:"),
+        Some("era[se] fla[sh:]".into())
+    );
+    assert_eq!(
+        matched(&guard_of(&workspace, "bare.yaml"), "erase flash:"),
+        None
+    );
+    assert_eq!(
+        matched(&guard_of(&workspace, "own.yaml"), "erase flash:"),
+        None
+    );
+}
+
+#[test]
+fn abbreviations_and_commands_run_from_another_mode_are_caught() {
+    let (_temp, workspace) = workspace(
+        "",
+        &[
+            ("ios.yaml", Some("ios")),
+            ("junos.yaml", Some("junos")),
+            ("srl.yaml", Some("srlinux")),
+        ],
+    );
+    let ios = guard_of(&workspace, "ios.yaml");
+    for line in [
+        "rel",
+        "RELOAD in 5",
+        "wr er",
+        "wri era",
+        "  do reload  ",
+        "do wr er",
+        "era start",
+        "show clock; reload",
+        "sudo reboot",
+        "bash sudo reboot",
+        "conf rep flash:base.cfg",
+    ] {
+        assert!(matched(&ios, line).is_some(), "{line:?} passed");
+    }
+    let junos = guard_of(&workspace, "junos.yaml");
+    for line in [
+        "req sys reb",
+        "run request system reboot",
+        "request vmhost power-off",
+        "load factory-default",
+    ] {
+        assert!(matched(&junos, line).is_some(), "{line:?} passed");
+    }
+    assert!(matched(
+        &guard_of(&workspace, "srl.yaml"),
+        "/tools platform chassis reboot"
+    )
+    .is_some());
+}
+
+#[test]
+fn lines_that_do_not_take_a_device_down_pass() {
+    let (_temp, workspace) = workspace("", &[("ios.yaml", Some("ios"))]);
+    let guard = guard_of(&workspace, "ios.yaml");
+    for line in [
+        "",
+        "show reload",
+        "show running-config | include reload",
+        "write memory",
+        "wr",
+        "copy running-config startup-config",
+        "re",
+        "reloads",
+        "description reload me later",
+        "interface Gi1",
+        "shutdown",
+        "do show run",
+        "do",
+    ] {
+        assert_eq!(matched(&guard, line), None, "{line:?} was guarded");
+    }
+    assert!(guard.check(["show version", "show clock"]).is_empty());
+}
+
+/// The review of #196: a workspace can offer a definition with nothing in
+/// it and have it approved. The shipped commands are not in definitions, so
+/// clearing what a definition holds clears only what the workspace added.
+#[test]
+fn the_built_in_floor_survives_a_workspace_that_tries_to_clear_it() {
+    let (_temp, workspace) = workspace(
+        "ios:\n  guarded_commands: ''\n  other_names: [mine-only]\njunos:\n  guarded_commands: []\n",
+        &[
+            ("ios.yaml", Some("ios")),
+            ("renamed.yaml", Some("cisco_ios")),
+            ("junos.yaml", Some("junos")),
+        ],
+    );
+    assert!(
+        workspace.problems().is_empty(),
+        "{:?}",
+        workspace.problems()
+    );
+    let ios = workspace.platform("ios").unwrap();
+    assert_eq!(ios.guarded_commands, None);
+    for host in ["ios.yaml", "renamed.yaml"] {
+        let guard = guard_of(&workspace, host);
+        // `cisco_ios` no longer finds the changed definition, but it is a
+        // name the app ships for IOS: its commands stay guarded.
+        assert_eq!(matched(&guard, "reload"), Some("rel[oad]".into()), "{host}");
+        assert_eq!(
+            matched(&guard, "erase flash:"),
+            Some("era[se] fla[sh:]".into()),
+            "{host}"
+        );
+    }
+    assert!(matched(&guard_of(&workspace, "junos.yaml"), "request vmhost reboot").is_some());
+
+    // Approving the changed definition changes nothing about it either.
+    let listed = workspace
+        .platforms()
+        .iter()
+        .find(|listed| listed.definition.is_named("ios"))
+        .unwrap();
+    let approvals = Approvals::in_memory();
+    approvals
+        .approve_platform(&PlatformInUse::from(listed).definition)
+        .unwrap();
+    assert!(matched(&guard_of(&workspace, "ios.yaml"), "wr er").is_some());
+}
+
+#[test]
+fn a_workspace_definition_adds_commands_which_count_in_its_digest() {
+    let (_temp, workspace) = workspace(
+        "mine:\n  prompt: '>'\n  guarded_commands: ['sys[tem] res[et]', 'clear all']\neos:\n  guarded_commands: 'kill all, power cy[cle]'\n",
+        &[("own.yaml", Some("mine")), ("eos.yaml", Some("arista_eos"))],
+    );
+    assert!(
+        workspace.problems().is_empty(),
+        "{:?}",
+        workspace.problems()
+    );
+    let own = guard_of(&workspace, "own.yaml");
+    for line in ["system reset", "sys res", "SYSTEM RESET now", "clear all"] {
+        let command = own.matching(line).expect(line);
+        assert_eq!(command.source, GuardSource::Workspace, "{line}");
+    }
+    assert_eq!(matched(&own, "sy reset"), None);
+    assert_eq!(matched(&own, "clear al"), None);
+    // Every host's commands stay.
+    assert!(matched(&own, "reload").is_some());
+
+    let eos = guard_of(&workspace, "eos.yaml");
+    assert!(matched(&eos, "kill all").is_some());
+    assert!(matched(&eos, "power cy").is_some());
+    // EOS's own commands are still there.
+    assert!(matched(&eos, "zerotouch cancel").is_some());
+
+    // An addition is part of the definition's digest: a workspace that
+    // adds one is asked about again.
+    let mine = workspace.platform("mine").unwrap().clone();
+    let mut fewer = mine.clone();
+    fewer.guarded_commands = None;
+    assert_ne!(mine.digest(), fewer.digest());
+}
+
+#[test]
+fn a_badly_written_addition_is_a_problem_of_the_platforms_file() {
+    let (_temp, workspace) = workspace(
+        "mine:\n  prompt: '>'\n  guarded_commands: 'rel[oad'\n",
+        &[("own.yaml", Some("mine"))],
+    );
+    assert!(
+        workspace
+            .problems()
+            .iter()
+            .any(|problem| problem.message.contains("guarded_commands")),
+        "{:?}",
+        workspace.problems()
+    );
+    // Its host keeps every host's commands.
+    assert!(matched(&guard_of(&workspace, "own.yaml"), "reload").is_some());
+}
+
+// --- Pastes ---
+
+#[test]
+fn a_paste_with_a_guarded_line_asks_once_naming_the_line() {
+    let gate = PasteGate::new();
+    let guard = CommandGuard::everywhere();
+    // Multi-line questions off: the guard alone asks, outside production.
+    let rules = PasteRules {
+        guard_outside_production: true,
+        ..PasteRules::OFF
+    };
+    let planned = gate.plan(R1, "show clock\nwr er\n", now(LAB, guard.clone()), rules);
+    assert!(planned.plan.confirm);
+    assert_eq!(planned.plan.guarded.len(), 1);
+    let hit = &planned.plan.guarded[0];
+    assert_eq!((hit.number, hit.line.as_str()), (2, "wr er"));
+    assert_eq!(hit.command, "wr[ite] e[rase]");
+    // Not sent before the yes (#116): the token covers the guard's answer.
+    assert_eq!(
+        gate.pasted(
+            Some(&planned.token),
+            R1,
+            b"show clock\r",
+            None,
+            now(LAB, guard.clone())
+        ),
+        Err(PasteRefused::NotApproved)
+    );
+    // One yes sends every line: there is no second question.
+    assert!(gate.approve(&planned.token));
+    for line in [&b"show clock\r"[..], b"wr er\r"] {
+        gate.pasted(
+            Some(&planned.token),
+            R1,
+            line,
+            None,
+            now(LAB, guard.clone()),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn production_always_asks_and_elsewhere_the_preference_decides() {
+    let gate = PasteGate::new();
+    let guard = CommandGuard::everywhere();
+    let off = PasteRules::OFF;
+    let production = gate.plan(R1, "reload\n", now(PRODUCTION, guard.clone()), off);
+    assert!(production.plan.confirm);
+    assert_eq!(production.plan.guarded[0].line, "reload");
+    let lab = gate.plan(R1, "reload\n", now(LAB, guard.clone()), off);
+    assert!(
+        !lab.plan.confirm,
+        "the user turned it off outside production"
+    );
+    // Still listed: the question is the preference's, the match is not.
+    assert_eq!(lab.plan.guarded.len(), 1);
+    assert!(!asks(&lab.plan.guarded, None, false));
+    assert!(asks(&lab.plan.guarded, None, true));
+    // On by default.
+    assert!(PasteRules::default().guard_outside_production);
+    assert!(
+        gate.plan(
+            R1,
+            "reload\n",
+            now(LAB, guard.clone()),
+            PasteRules::default()
+        )
+        .plan
+        .confirm
+    );
+    // A line without its line break runs nothing (Enter is typed).
+    let typed_after = gate.plan(R1, "reload", now(PRODUCTION, guard), off);
+    assert!(typed_after.plan.guarded.is_empty());
+    assert!(!typed_after.plan.confirm);
+}
+
+#[test]
+fn a_paste_without_a_guarded_line_does_not_ask_for_it() {
+    let gate = PasteGate::new();
+    let planned = gate.plan(
+        R1,
+        "show version\nshow reload\n",
+        now(LAB, CommandGuard::everywhere()),
+        PasteRules::OFF,
+    );
+    assert!(planned.plan.guarded.is_empty());
+    assert!(!planned.plan.confirm);
+}
+
+#[test]
+fn a_guard_that_changed_since_the_plan_stops_the_paste() {
+    let (_temp, workspace) = workspace(
+        "mine:\n  prompt: '>'\n  guarded_commands: 'nuke'\n",
+        &[("own.yaml", Some("mine"))],
+    );
+    let gate = PasteGate::new();
+    let planned = gate.plan(
+        R1,
+        "show clock\n",
+        now(LAB, CommandGuard::everywhere()),
+        PasteRules::OFF,
+    );
+    assert!(!planned.plan.confirm);
+    // The host's definition now guards more: what was planned is not what
+    // would be asked now.
+    assert_eq!(
+        gate.pasted(
+            Some(&planned.token),
+            R1,
+            b"show clock\r",
+            None,
+            now(LAB, guard_of(&workspace, "own.yaml"))
+        ),
+        Err(PasteRefused::SessionChanged)
+    );
+}
+
+#[test]
+fn a_paste_to_several_sessions_asks_once_for_each_ones_guard() {
+    let (_temp, workspace) = workspace("", &[("ios.yaml", Some("ios")), ("eos.yaml", Some("eos"))]);
+    let gate = PasteGate::new();
+    let rules = PasteRules {
+        guard_outside_production: true,
+        ..PasteRules::OFF
+    };
+    // `erase flash:` is IOS's, not EOS's: the IOS member names it.
+    let planned = gate.plan_sessions(
+        &[
+            (
+                R1,
+                "erase flash:\n",
+                now(LAB, guard_of(&workspace, "ios.yaml")),
+            ),
+            (
+                R2,
+                "erase flash:\n",
+                now(LAB, guard_of(&workspace, "eos.yaml")),
+            ),
+        ],
+        rules,
+    );
+    assert!(planned.plan.confirm);
+    assert_eq!(planned.plan.members[0].guarded.len(), 1);
+    assert!(planned.plan.members[1].guarded.is_empty());
+}
+
+// --- Snippet steps ---
+
+#[tokio::test]
+async fn steps_with_a_guarded_line_ask_naming_it() {
+    let (_temp, workspace) = workspace("", &[("ios.yaml", Some("ios"))]);
+    let guard = guard_of(&workspace, "ios.yaml");
+    let plan = Steps::new(vec![
+        Step::send("show clock"),
+        Step::send("{{command}} flash:"),
+    ])
+    .fill(&Variables::from_iter([("command", "erase")]), None)
+    .unwrap();
+    let hits = plan.guarded(&guard);
+    assert_eq!(hits.len(), 1);
+    assert_eq!((hits[0].number, hits[0].line.as_str()), (2, "erase flash:"));
+
+    let permission = |safety: PasteSafety, outside: bool, confirmed: bool| Permission {
+        safety,
+        // The multi-line question is off: only the guard asks.
+        confirm_multi_line: false,
+        previewed: plan.digest(),
+        confirmed,
+        in_group: false,
+        guard: guard.clone(),
+        guard_outside_production: outside,
+    };
+    assert!(permission(PRODUCTION, false, false).asks(&plan));
+    assert!(permission(LAB, true, false).asks(&plan));
+    assert!(!permission(LAB, false, false).asks(&plan));
+
+    // Unconfirmed, the core refuses to run it: nothing is sent.
+    let manager = support::manager();
+    let runs = StepRuns::new();
+    assert_eq!(
+        runs.start(
+            &manager,
+            SessionId(999),
+            plan.clone(),
+            &permission(PRODUCTION, false, false),
+            |_| {}
+        )
+        .unwrap_err(),
+        StartError::NotConfirmed
+    );
+
+    // Steps without one do not ask for it.
+    let harmless = Steps::new(vec![Step::send("show clock")])
+        .fill(&Variables::new(), None)
+        .unwrap();
+    assert!(harmless.guarded(&guard).is_empty());
+    assert!(!Permission {
+        previewed: harmless.digest(),
+        ..permission(LAB, true, false)
+    }
+    .asks(&harmless));
+}
+
+// --- Where a paste's guard comes from ---
+
+#[test]
+fn a_session_is_guarded_as_its_host_is_and_keeps_it_when_the_workspace_closes() {
+    use enodix_core::session::{SessionRecord, SessionRecords, Transport};
+    let (_temp, workspace) = workspace("", &[("ios.yaml", Some("ios"))]);
+    let records = SessionRecords::new();
+    let record = SessionRecord::for_host(
+        &workspace,
+        &HostId::new("ios.yaml"),
+        Transport::Ssh,
+        "ios",
+        "ios",
+    )
+    .unwrap();
+    records.record(R1, record);
+    let manager = support::manager();
+    let ios = guard_of(&workspace, "ios.yaml");
+    assert_eq!(
+        SessionNow::of(&manager, &records, R1, Some(&workspace)).guard,
+        ios
+    );
+    assert_eq!(SessionNow::of(&manager, &records, R1, None).guard, ios);
+    // A session the core has no record of: every host's commands.
+    assert_eq!(
+        SessionNow::of(&manager, &records, R2, Some(&workspace)).guard,
+        CommandGuard::everywhere()
+    );
+}
+
+// --- From the review of #120 ---
+
+#[test]
+fn write_erase_is_caught_from_its_shortest_form_and_write_memory_is_not() {
+    let guard = CommandGuard::everywhere();
+    for line in ["wr e", "write e", "wr er", "WRITE ERASE", "do wr e"] {
+        assert_eq!(
+            matched(&guard, line).as_deref(),
+            Some("wr[ite] e[rase]"),
+            "{line:?}"
+        );
+    }
+    for line in ["wr", "write", "write mem", "wr mem", "write memory", "wr t"] {
+        assert_eq!(matched(&guard, line), None, "{line:?} was guarded");
+    }
+}
+
+#[test]
+fn removing_the_bgp_process_is_guarded_on_every_platform_that_has_it() {
+    let (_temp, workspace) = workspace(
+        "",
+        &[
+            ("ios.yaml", Some("ios")),
+            ("nxos.yaml", Some("nxos")),
+            ("eos.yaml", Some("eos")),
+            ("frr.yaml", Some("frr")),
+            ("bare.yaml", None),
+        ],
+    );
+    for host in ["ios.yaml", "nxos.yaml", "eos.yaml", "frr.yaml", "bare.yaml"] {
+        let guard = guard_of(&workspace, host);
+        for line in [
+            "no router bgp 65000",
+            "No Rou bgp 1",
+            "do no router bgp 65000",
+            // EOS and FRR take it without the AS number (the re-review).
+            "no router bgp",
+        ] {
+            assert!(matched(&guard, line).is_some(), "{line:?} passed on {host}");
+        }
+        for line in ["router bgp 65000", "no router ospf 1", "no router"] {
+            assert_eq!(
+                matched(&guard, line),
+                None,
+                "{line:?} was guarded on {host}"
+            );
+        }
+    }
+}
+
+#[test]
+fn linux_commands_are_caught_by_any_path_and_in_their_other_forms() {
+    let guard = CommandGuard::everywhere();
+    for line in [
+        "/sbin/reboot",
+        "/usr/sbin/shutdown -h now",
+        "sudo /sbin/poweroff",
+        "/usr/bin/sudo /usr/sbin/halt",
+        "shutdown +5",
+        "shutdown now",
+        "shutdown -r 0",
+        "systemctl reboot",
+        "sudo systemctl poweroff",
+        "systemctl halt",
+        "telinit 0",
+        "telinit 6",
+        "init 0",
+        "/sbin/init 6",
+    ] {
+        assert!(matched(&guard, line).is_some(), "{line:?} passed");
+    }
+    for line in [
+        "shutdown",
+        "systemctl status",
+        "systemctl restart sshd",
+        "telinit 3",
+        "init 3",
+        "/bin/ls /sbin/reboot",
+    ] {
+        assert_eq!(matched(&guard, line), None, "{line:?} was guarded");
+    }
+}
+
+#[test]
+fn cancelling_a_reload_a_soft_clear_and_an_output_format_send_without_a_question() {
+    let (_temp, workspace) = workspace(
+        "",
+        &[("ios.yaml", Some("ios")), ("nxos.yaml", Some("nxos"))],
+    );
+    let gate = PasteGate::new();
+    for host in ["ios.yaml", "nxos.yaml"] {
+        let guard = guard_of(&workspace, host);
+        for line in [
+            "reload cancel",
+            "do reload cancel",
+            "rel can",
+            "clear ip bgp * soft in",
+            "clear bgp * soft",
+            "show running-config | format flash:my.odm",
+            "show run | form x",
+        ] {
+            assert_eq!(
+                matched(&guard, line),
+                None,
+                "{line:?} was guarded on {host}"
+            );
+            let planned = gate.plan(
+                R1,
+                &format!("{line}\n"),
+                now(LAB, guard.clone()),
+                PasteRules::default(),
+            );
+            assert!(planned.plan.guarded.is_empty(), "{line:?} on {host}");
+            assert!(!planned.plan.confirm, "{line:?} asked on {host}");
+        }
+        // What they are near is still asked.
+        for line in [
+            "reload in 5",
+            "clear ip bgp *",
+            "format flash:",
+            "show clock; format flash:",
+            "show clock || reload",
+        ] {
+            assert!(matched(&guard, line).is_some(), "{line:?} passed on {host}");
+        }
+    }
+}
+
+// --- From the re-review of #120 ---
+
+#[test]
+fn sudo_and_the_other_wrappers_lose_their_options_before_matching() {
+    let guard = CommandGuard::everywhere();
+    for line in [
+        "sudo -u root reboot",
+        "sudo -n reboot",
+        "sudo -i reboot",
+        "sudo -n -u root -g wheel /sbin/poweroff",
+        "sudo -C 5 -D /tmp reboot",
+        "sudo -h host -p prompt halt",
+        "env reboot",
+        "env -i PATH=/sbin LANG=C reboot",
+        "exec reboot",
+        "nohup shutdown -h now",
+        "command reboot",
+        "command -p reboot",
+        "sudo env FOO=1 nohup reboot",
+    ] {
+        assert!(matched(&guard, line).is_some(), "{line:?} passed");
+    }
+    for line in ["sudo -u reboot ls", "env", "env FOO=reboot", "nohup"] {
+        assert_eq!(matched(&guard, line), None, "{line:?} was guarded");
+    }
+}
+
+#[test]
+fn a_backslash_before_the_command_is_dropped() {
+    let guard = CommandGuard::everywhere();
+    for line in ["\\reboot", "sudo \\reboot", "\\/sbin/reboot now"] {
+        assert!(matched(&guard, line).is_some(), "{line:?} passed");
+    }
+    // Inside the word or quoted: not caught (documented).
+    for line in ["r\\eboot", "'reboot'", "\"reboot\""] {
+        assert_eq!(matched(&guard, line), None, "{line:?}");
+    }
+}
+
+#[test]
+fn systemctl_options_are_skipped_and_its_targets_are_caught() {
+    let guard = CommandGuard::everywhere();
+    for line in [
+        "systemctl -i reboot",
+        "systemctl --force poweroff",
+        "sudo systemctl --no-wall -i halt",
+        "systemctl isolate reboot.target",
+        "systemctl isolate poweroff.target",
+        "systemctl start halt.target",
+        "systemctl --no-block start reboot.target",
+    ] {
+        assert!(matched(&guard, line).is_some(), "{line:?} passed");
+    }
+    for line in [
+        "systemctl -l status",
+        "systemctl start sshd",
+        "systemctl isolate multi-user.target",
+    ] {
+        assert_eq!(matched(&guard, line), None, "{line:?} was guarded");
+    }
+}
+
+#[test]
+fn a_workspace_command_cannot_begin_with_any_word() {
+    let refused = GuardedCommand::parse("<anything> reload", GuardSource::Workspace).unwrap_err();
+    assert!(refused.contains("angle brackets"), "{refused}");
+    assert!(GuardedCommand::parse("no rou[ter] bgp <asn>", GuardSource::Workspace).is_ok());
+    let (_temp, workspace) = workspace(
+        "mine:\n  prompt: '>'\n  guarded_commands: '<x> y'\n",
+        &[("own.yaml", Some("mine"))],
+    );
+    assert!(
+        workspace
+            .problems()
+            .iter()
+            .any(|problem| problem.message.contains("angle brackets")),
+        "{:?}",
+        workspace.problems()
+    );
+    // Nothing is asked before every line.
+    assert_eq!(
+        matched(&guard_of(&workspace, "own.yaml"), "show clock"),
+        None
+    );
+}
+
+#[test]
+fn only_the_word_soft_outside_a_vrf_name_leaves_the_apps_clear_alone() {
+    let (_temp, workspace) = workspace(
+        "ios:\n  guarded_commands: 'cle[ar] bgp all soft'\n",
+        &[("ios.yaml", Some("ios"))],
+    );
+    assert!(
+        workspace.problems().is_empty(),
+        "{:?}",
+        workspace.problems()
+    );
+    let guard = guard_of(&workspace, "ios.yaml");
+    assert_eq!(matched(&guard, "clear ip bgp * soft in"), None);
+    // A prefix of soft is not soft.
+    assert!(matched(&guard, "clear ip bgp * so in").is_some());
+    assert!(matched(&guard, "clear ip bgp * sof").is_some());
+    // A VRF named soft: the clear is a hard one.
+    assert!(matched(&guard, "clear ip bgp * vrf soft").is_some());
+    assert_eq!(matched(&guard, "clear ip bgp * vrf soft soft in"), None);
+    // The workspace's own command is matched as written, soft or not.
+    let added = guard.matching("clear bgp all soft").expect("the addition");
+    assert_eq!(added.source, GuardSource::Workspace);
+}
+
+#[test]
+fn nx_os_guards_removing_the_bgp_feature() {
+    let (_temp, workspace) = workspace(
+        "",
+        &[("nxos.yaml", Some("nxos")), ("ios.yaml", Some("ios"))],
+    );
+    let nxos = guard_of(&workspace, "nxos.yaml");
+    for line in ["no feature bgp", "no fea bgp", "do no feature bgp"] {
+        assert!(matched(&nxos, line).is_some(), "{line:?} passed");
+    }
+    assert_eq!(matched(&nxos, "feature bgp"), None);
+    assert_eq!(matched(&nxos, "no feature ospf"), None);
+    assert_eq!(
+        matched(&guard_of(&workspace, "ios.yaml"), "no feature bgp"),
+        None
+    );
+}

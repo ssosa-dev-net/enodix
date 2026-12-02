@@ -483,6 +483,55 @@ fault in the window. It is not a guard against a program that has taken
 over the window: the window is what shows the question and passes on your
 yes, and a paste typed into it a line at a time looks like typing.
 
+### Commands that take a device down
+
+A paste, a snippet, a snippet's steps or a line from the command window
+that runs a command able to take a device down asks first, and the card
+names the line and the command it matched. **Cancel** has the focus. It is
+the same card as the paste's own question, never a second one.
+
+- On a production host it always asks.
+- Elsewhere **Ask before a line that can take a device down, such as
+  reload** in Preferences decides. It is on by default, because most hosts
+  are not marked with an environment (an import marks none), and the card
+  comes up only for these few commands.
+
+What is guarded on every host, with a platform or without: `reload`,
+`write erase`, `erase startup-config`, `erase nvram:`, `request system
+reboot`, `halt`, `power-off` and `zeroize`, `format`, and on a Linux shell
+`reboot`, `poweroff`, `halt`, `shutdown` with any argument, `systemctl
+reboot`, `poweroff` and `halt` (also as `systemctl isolate` or `start` of
+`reboot.target`, `poweroff.target` or `halt.target`), `init 0`/`6` and
+`telinit 0`/`6` (by any path, as `/sbin/reboot`, or as `\reboot`), and
+removing the BGP process, `no router bgp` with its AS number or without.
+Each built-in platform adds its own: on IOS `erase flash:`, `configure
+replace`, `factory-reset`, `install activate` and clearing every BGP
+session; on NX-OS `init system`, `install all`, `no feature bgp`; on EOS `zerotouch
+cancel`; on Junos `request vmhost reboot`, `load factory-default`, `restart
+routing`; on SR Linux `tools platform chassis reboot`. A workspace adds
+more for a platform with `guarded_commands` in its platform definitions
+(see [Inventory](inventory.md#platforms)); it cannot remove the app's.
+
+Short forms count down to the shortest the app knows: `rel`, `wr e`,
+`era start`, `req sys reb`. So does a command run from another mode or
+another command: `do reload` (IOS configuration mode), `run request system
+reboot` (Junos), `sudo reboot` (with its options, as `sudo -u root
+reboot`), `env`, `exec`, `nohup`, `command` and `bash` before it, options of
+`systemctl` (`systemctl --force poweroff`), and a command after `;`, `&&` or
+`|` on the same line. Left alone, though they begin the same: `reload
+cancel`, a soft BGP reset (`clear ip bgp * soft in`, the word `soft` in
+full, not a VRF named soft) and `format` as an output filter (`show run |
+format ...`); a command your workspace adds is matched as written, even
+then. What is not caught: a line you type yourself (keys are yours, and only
+a paste is checked), a shorter form than the app's (`re`), aliases, macros
+and scripts on the device, a command quoted or escaped inside the word
+(`'reboot'`, `"reboot"`, `r\eboot`, `bash -c "reboot"`), a command split
+over two lines, and a
+configuration change that cuts the device off (an access list, `shutdown`
+on the management interface). A line with no line break is not checked:
+it runs nothing until you press Enter. The forms were written from the
+platforms' documentation, not checked on each device.
+
 ## Session logs
 
 Every session is saved as a plain text file on your computer, outside the

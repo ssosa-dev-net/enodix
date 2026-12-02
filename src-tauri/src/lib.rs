@@ -38,9 +38,9 @@ use enodix_core::import::ssh_config::{SshConfig, SshConfigImport, SshConfigPrevi
 use enodix_core::import::ImportReport;
 use enodix_core::job::results::{OutputRef, RunList, RunStore, SearchHit, StoredRun};
 use enodix_core::job::{
-    self, JobEvent, JobOptions, JobPlan, JobSettings, JobStep, JobTarget, KeptPlan, KeptPlans,
-    LiveJob, LiveJobs, LoginBackup, LoginBackupDecision, LoginBackupGate, LoginBackupOutcome,
-    NewLiveJob, PlanId, RunningJobs,
+    self, GuardAnswer, JobEvent, JobOptions, JobPlan, JobSettings, JobStep, JobTarget, KeptPlan,
+    KeptPlans, LiveJob, LiveJobs, LoginBackup, LoginBackupDecision, LoginBackupGate,
+    LoginBackupOutcome, NewLiveJob, PlanId, RunningJobs,
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::layout::{
@@ -2547,9 +2547,10 @@ fn jobs_forget_finished(live: State<'_, Arc<Live>>, keep: Option<String>) {
 /// Starts the kept plan `plan` (the one its pre-flight showed), with its
 /// own sessions (never logged, never a terminal's), at most `parallel`
 /// hosts at once (default: the plan's), keeping its run on disk. Refused
-/// if the plan is no longer kept (plan again), or if it has production
+/// if the plan is no longer kept (plan again), if it has production
 /// hosts that `confirmed_production` (the production hosts its pre-flight's
-/// user confirmed) does not all name. It is recorded in `Live` (`label` =
+/// user confirmed) does not all name, or if it sends a line the command
+/// guard asks about (#120) and `confirmed_guarded` is not set. It is recorded in `Live` (`label` =
 /// what it runs on) and announced to every window (`job-started`), and its
 /// progress is broadcast (`job-event`) until `finished`, whoever listens.
 #[tauri::command]
@@ -2557,6 +2558,7 @@ fn jobs_forget_finished(live: State<'_, Arc<Live>>, keep: Option<String>) {
 async fn job_start(
     app: AppHandle,
     shell: State<'_, Shell>,
+    preferred: State<'_, UserPreferences>,
     manager: State<'_, SessionManager>,
     plans: State<'_, JobPlans>,
     runs: State<'_, Runs>,
@@ -2567,6 +2569,8 @@ async fn job_start(
     agent: State<'_, AgentRequests>,
     plan: PlanId,
     confirmed_production: Vec<HostId>,
+    // Absent: not confirmed.
+    confirmed_guarded: Option<bool>,
     parallel: Option<usize>,
     label: String,
     // The digest the pre-flight showed; the interface always sends it.
@@ -2578,9 +2582,13 @@ async fn job_start(
         .as_ref()
         .map(|workspace| workspace.root().display().to_string())
         .ok_or("no workspace is open")?;
+    let guard = GuardAnswer {
+        confirmed: confirmed_guarded.unwrap_or(false),
+        outside_production: preferred.lock().guard_outside_production,
+    };
     let peeked = plans
         .lock()
-        .ready(plan, &confirmed_production)
+        .ready(plan, &confirmed_production, guard)
         .map_err(|refused| refused.to_string())?
         .plan
         .clone();
@@ -2602,7 +2610,7 @@ async fn job_start(
     // Kept since the look before the interpreter check (a plan under an
     // id never changes).
     let planned = plans
-        .ready(plan, &confirmed_production)
+        .ready(plan, &confirmed_production, guard)
         .map_err(|refused| refused.to_string())?
         .clone();
     let workspace = planned.workspace.clone().ok_or_else(no_workspace_id)?;

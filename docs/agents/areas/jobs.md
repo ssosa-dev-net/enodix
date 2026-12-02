@@ -411,6 +411,26 @@ confirmedProduction, parallel?, label }` checks `ready` before and after
   started with no confirmation or with the lab host's, then it runs
   `echo prod-plan` on jobs-r1 only; the lab tab runs `echo lab-plan` on
   its host only; the started plan cannot start again.
+- Command guard in jobs (#120; the guard itself is in `terminal.md`).
+  `PlannedHost.guarded: Vec<GuardHit>` (`fill_lines` checks each line sent,
+  with the host's `CommandGuard`, kept on the plan but not serialized; the
+  hit's `line` is the shown text, secrets hidden, `number` counts the
+  host's pre-flight lines). `JobPlan::guard_asks(outside_production)`.
+  `KeptPlans::ready(id, confirmed, GuardAnswer { confirmed,
+  outside_production })` checks production first, then refuses with
+  `PlanRefused::GuardedNotConfirmed` ("...can take a device down...") when
+  `guard::asks` holds for a host with hits and the answer is not
+  confirmed. Shell `job_start` gained `confirmedGuarded?` (false when
+  absent) and reads the preference itself. Interface: `jobs.ts`
+  `jobGuardedLines` / `guardAsks`, `startJob(..., confirmedGuarded)`;
+  JobTab shows `[data-job-guarded]` (`GuardedLines`, the line and its
+  hosts) with checkbox `job-confirm-guarded`, Start disabled until ticked;
+  re-planning clears it. Tests: `tests/kept_plans.rs` (lines listed and
+  numbered, refused unconfirmed, preference off outside production,
+  production always, a plan with none needs no yes), `JobTab.test.ts`.
+  Smoke: in `jobs`, `Job reload` on the production host: pre-flight names
+  `reload`, Start stays disabled after the production yes until
+  `job-confirm-guarded`, then Back (not started).
 - Approved platform definitions (#89, `src/approvals.rs`, `job.rs`
   `JobPlan::check_platforms`, `run.rs` `HostRunner::run`). A definition
   from the workspace (`PlatformSource::Changed | Workspace`,

@@ -13,12 +13,22 @@
 //! sent line by line, each line with its own line break, with an optional delay
 //! between lines for slow devices (the inherited `paste_line_delay` setting).
 //!
+//! A line that runs a command the command guard knows (`reload`, `write
+//! erase`: [`crate::guard`], #120) asks too, naming the line: on a
+//! production host always, elsewhere as the user's preference says
+//! ([`PasteRules::guard_outside_production`]). It is the same question as
+//! the paste's own, never a second one, and the plan's token is not good
+//! until it is answered (#116). Only a line sent with its line break counts:
+//! the last line of a paste without one runs nothing until the user types
+//! Enter, and typed keys are out of the guard's reach.
+//!
 //! The environment a host is marked as (production, staging, lab) also gives
 //! its sessions their tab and border colour; the interface draws them from
 //! [`PasteSafety::environment`].
 
 use serde::{Deserialize, Serialize};
 
+use crate::guard::{CommandGuard, GuardHit};
 use crate::workspace::{EffectiveSettings, Encoding, Environment};
 
 mod gate;
@@ -96,14 +106,18 @@ pub struct PasteRules {
     pub confirm_multi_line: bool,
     /// A single line that ends with its line break asks.
     pub confirm_line_break: bool,
+    /// A line the command guard knows asks on a host that is not marked
+    /// production (#120); on production it always asks.
+    pub guard_outside_production: bool,
 }
 
 impl PasteRules {
-    /// Both questions turned off: only production hosts and control
+    /// Every question turned off: only production hosts and control
     /// characters still ask.
     pub const OFF: PasteRules = PasteRules {
         confirm_multi_line: false,
         confirm_line_break: false,
+        guard_outside_production: false,
     };
 }
 
@@ -112,6 +126,7 @@ impl Default for PasteRules {
         Self {
             confirm_multi_line: true,
             confirm_line_break: false,
+            guard_outside_production: true,
         }
     }
 }
@@ -151,23 +166,40 @@ pub struct PastePlan {
     /// code alone (`U+200B`), so an invisible, right-to-left or control
     /// character is named, never drawn or written to a terminal.
     pub unencodable_shown: String,
+    /// The lines that run a command the command guard knows (#120), sent
+    /// with their line break, each with the command it matched. When the
+    /// guard asks ([`crate::guard::asks`]) the plan is confirmed, and the
+    /// question names them.
+    pub guarded: Vec<GuardHit>,
 }
 
 impl PastePlan {
     /// Whether any line ends with a line break.
     pub fn has_line_break(&self) -> bool {
-        self.lines
-            .iter()
-            .any(|line| line.ends_with('\n') || line.ends_with('\r'))
+        self.lines.iter().any(|line| ends_with_break(line))
     }
 }
 
-/// How `text` is pasted into a session with `safety`. It asks when it holds
-/// control characters; on a production host when it holds a line break;
-/// else when it has more than one line (`confirm_multi_line`) or a line
-/// break (`confirm_line_break`). A line with no line break goes in at once:
-/// it runs nothing.
+/// How `text` is pasted into a session with `safety`, guarded by what
+/// every host guards ([`CommandGuard::everywhere`]): see
+/// [`plan_guarded_paste`].
 pub fn plan_paste(text: &str, safety: &PasteSafety, rules: PasteRules) -> PastePlan {
+    plan_guarded_paste(text, safety, rules, &CommandGuard::everywhere())
+}
+
+/// How `text` is pasted into a session with `safety` and `guard`. It asks
+/// when it holds control characters; on a production host when it holds a
+/// line break; else when it has more than one line (`confirm_multi_line`)
+/// or a line break (`confirm_line_break`); and when a line sent with its
+/// line break runs a guarded command, on production always, elsewhere
+/// under `guard_outside_production`. A line with no line break goes in at
+/// once: it runs nothing.
+pub fn plan_guarded_paste(
+    text: &str,
+    safety: &PasteSafety,
+    rules: PasteRules,
+    guard: &CommandGuard,
+) -> PastePlan {
     let (clean, marker_removed) = without_paste_end(text);
     let controls = has_controls(text) || has_lone_return(&clean);
     let mut plan = PastePlan {
@@ -180,13 +212,28 @@ pub fn plan_paste(text: &str, safety: &PasteSafety, rules: PasteRules) -> PasteP
         marker_removed,
         unencodable: safety.encoding.unencodable(&clean),
         unencodable_shown: String::new(),
+        guarded: Vec::new(),
     };
     plan.unencodable_shown = shown_characters(&plan.unencodable);
+    plan.guarded = guard
+        .check(plan.lines.iter().map(String::as_str))
+        .into_iter()
+        .filter(|hit| ends_with_break(&plan.lines[hit.number - 1]))
+        .collect();
     let line_break = plan.has_line_break();
     plan.confirm = controls
         || (line_break && (safety.always_confirms() || rules.confirm_line_break))
-        || (plan.lines.len() > 1 && rules.confirm_multi_line);
+        || (plan.lines.len() > 1 && rules.confirm_multi_line)
+        || crate::guard::asks(
+            &plan.guarded,
+            safety.environment,
+            rules.guard_outside_production,
+        );
     plan
+}
+
+fn ends_with_break(line: &str) -> bool {
+    line.ends_with('\n') || line.ends_with('\r')
 }
 
 /// Characters the user cannot see, or that change what they see, which is
@@ -341,11 +388,27 @@ pub struct GroupPastePlan {
 
 /// How a paste goes out to the group's `members`, each the text it is to
 /// receive (the same for a paste; a snippet is filled per member) and its
-/// safety. See [`plan_paste`] for each member's own rules.
+/// safety, each guarded by what every host guards. See
+/// [`plan_guarded_group_paste`].
 pub fn plan_group_paste(members: &[(&str, PasteSafety)], rules: PasteRules) -> GroupPastePlan {
+    let everywhere = CommandGuard::everywhere();
+    let members: Vec<(&str, PasteSafety, &CommandGuard)> = members
+        .iter()
+        .map(|(text, safety)| (*text, *safety, &everywhere))
+        .collect();
+    plan_guarded_group_paste(&members, rules)
+}
+
+/// How a paste goes out to the group's `members`, each the text it is to
+/// receive, its safety and its command guard. See [`plan_guarded_paste`]
+/// for each member's own rules: the group asks once if any member would.
+pub fn plan_guarded_group_paste(
+    members: &[(&str, PasteSafety, &CommandGuard)],
+    rules: PasteRules,
+) -> GroupPastePlan {
     let plans: Vec<PastePlan> = members
         .iter()
-        .map(|(text, safety)| plan_paste(text, safety, rules))
+        .map(|(text, safety, guard)| plan_guarded_paste(text, safety, rules, guard))
         .collect();
     // Several sessions at once: a line break anywhere runs on all of them,
     // and most imported hosts are not marked, so it asks under the
@@ -356,7 +419,7 @@ pub fn plan_group_paste(members: &[(&str, PasteSafety)], rules: PasteRules) -> G
             || (several && rules.confirm_multi_line && plans.iter().any(PastePlan::has_line_break)),
         environment: members
             .iter()
-            .filter_map(|(_, safety)| safety.environment)
+            .filter_map(|(_, safety, _)| safety.environment)
             .max_by_key(|&environment| strictness(environment)),
         members: plans,
     }

@@ -491,6 +491,69 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   session close end a wait), `paste_safety.rs` (setting inherits, written,
   checked), `src-tauri` `tests/paste.rs` (the commands), `TerminalSession.test.ts`
   "a paste in flight". Smoke: in `pasteSafety` (bar and Stop).
+- Command guard (#120, `src/guard.rs`, option B of the issue's memo). What
+  is guarded on a host is `CommandGuard::for_platform(platform setting,
+  workspace.platforms())` (`Workspace::command_guard(id)`): `guard::EVERYWHERE`
+  (every host, no platform and a workspace's own definition included), plus
+  `BuiltInPlatform::guarded_commands` of the built-in definition the
+  setting finds *and* of every built-in whose shipped name or other name
+  the setting gives (so a workspace that renames ios's other names keeps
+  them), plus the definition's `guarded_commands` field (additions). The
+  shipped lists are code, not `PlatformDefinition` fields, so outside the
+  digest: `''` in `_platforms.yaml` (`workspace/platforms.rs` `changed()`)
+  clears only additions, and approving a definition cannot drop them.
+  Additions are in the digest (`GUARDED_COMMANDS` key) and `check()`
+  (`guard::parse_commands`), and are used approved or not (they only ask).
+  Command syntax: words, `rel[oad]` = shortest form + rest, `<asn>` = any
+  one word, lower-cased; a line matches when its first words do. A line is
+  cut at `;`, `&`, `|` (`parts`, remembering a single `|` before a part),
+  then `command_words`: drops leading `RUNS_ANOTHER` (`do`, `ru[n]`,
+  `sudo`, `bash`, `env`, `exec`, `nohup`, `command`) with the options after
+  them (`-x`; `sudo`'s `SUDO_VALUES` `-u -g -h -p -C -D` take the next word
+  too; `env`'s `NAME=value`), a leading `\` and the first word's path
+  (`/sbin/reboot`, SR Linux's `/tools`), and `systemctl`'s options. Left
+  alone (`left_alone`, reviews of #120), for the app's commands only (a
+  `GuardSource::Workspace` one is matched as written): `NOT_GUARDED`
+  (`reload cancel`), `clear` with the whole word `soft` not right after
+  `vrf`, `format` after a single `|`. A command whose first word is `<...>`
+  is refused by `GuardedCommand::parse`. `EVERYWHERE` has `wr[ite]
+  e[rase]` (`wr e`), `shutdown <when>` (never bare `shutdown`, an IOS
+  interface's), `systemctl reboot|poweroff|halt` and `isolate|start` of
+  their `.target`s, `init`/`telinit 0|6` and `no rou[ter] bgp` (the issue's
+  example; EOS and FRR take it without the AS number; every host, so hosts
+  with no platform get it); NX-OS adds `no fea[ture] bgp`.
+  `CommandGuard::default()` is `everywhere()` (never empty). `guard::asks(hits,
+  environment, outside_production)`: production always, else the preference
+  `Preferences.guard_outside_production` (default **true**: imports mark no
+  environment, so off would leave most hosts unguarded; the question is
+  rare), `preference-guard-outside-production`, carried as
+  `PasteRules.guard_outside_production` (`OFF` has it false).
+  Pastes: `plan_guarded_paste(text, safety, rules, guard)` (`plan_paste` =
+  with `everywhere()`) sets `PastePlan.guarded: Vec<GuardHit { number, line,
+  command, source }>` for lines sent with their line break only, and
+  `confirm` if `asks`; one card (`PasteConfirm` `guarded` prop →
+  `GuardedLines.svelte`, `[data-guarded=<n>]`, `[data-guarded-line=<n>]
+  [data-guarded-source]`, Cancel focused). `SessionNow` gained `guard`
+  (`SessionRecords::command_guard(session, workspace)`: the host's now, else
+  `SessionRecord.guard` it opened with, else `everywhere()`), so it is no
+  longer `Copy`; the gate plans with it and a guard changed since the plan
+  is `SessionChanged` (the token covers the guard's answer, #116). Group and
+  shown-sessions pastes (#119, the command window) go through
+  `plan_guarded_group_paste`; `groupPaste.ts` merges the members' hits
+  (`paste.ts` `guardedLines`, one entry per line with its sessions).
+  Steps: `StepsPlan::guarded(guard)` (lines, then answers),
+  `Permission { guard, guard_outside_production }` and `Permission::asks(plan)`
+  (`confirms_steps` or the guard), used by `StepRuns::start` and by the
+  shell's `steps_preview` (`StepsPreview.guarded`, `StepsConfirm` `guarded`).
+  Not caught (documented in `docs/guide/sessions.md`): typed keys, shorter
+  forms than given, aliases/macros/EEM, quoted commands, a command split
+  over lines, config that cuts the device off. The per-platform forms come
+  from documentation, not the lab. Tests: `tests/command_guard.rs`,
+  `GuardedLines.test.ts`, `TerminalSession.test.ts` "a line that takes a
+  device down". Jobs: pre-flight lists the hits and Start needs a yes
+  (`jobs.md`). Smoke: in `snippets` (a pinned snippet with `reload`:
+  the card names line 2, Cancel focused, nothing sent) and in the platforms
+  part (`platform-guarded-commands` written as eos's difference, reset).
 - Snippet steps (#23, `src/steps.rs`, `src/session/output_watch.rs`,
   `src-tauri/src/steps.rs`, `src/lib/steps.ts`, `StepsConfirm.svelte`).
   Decided for the ticket: snippets gain steps (no interpreter, no Python

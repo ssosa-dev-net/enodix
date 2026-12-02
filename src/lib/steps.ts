@@ -3,6 +3,7 @@
 // the run's progress until it ends.
 
 import { Channel, invoke } from "@tauri-apps/api/core";
+import type { GuardHit } from "./paste";
 import type { Environment, SnippetSteps } from "./workspace";
 
 /** What the steps of a snippet will do on a session, or what to ask. */
@@ -12,8 +13,11 @@ export type StepsPreview =
       /** One line each: the answers and stops, then each step. */
       preview: string[];
       count: number;
-      /** Whether the user confirms them first (always on production). */
+      /** Whether the user confirms them first (always on production; and
+       * when a line runs a command the command guard knows, #120). */
       confirm: boolean;
+      /** The lines sent that run a command the command guard knows. */
+      guarded: GuardHit[];
       environment: Environment | null;
       /** What identifies the steps shown: given back to run them. */
       digest: string;

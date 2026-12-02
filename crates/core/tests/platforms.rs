@@ -37,6 +37,7 @@ fn definition(name: &str, prompt: &str) -> PlatformDefinition {
         command_timeout: None,
         checksum_command: None,
         checksum_algorithm: None,
+        guarded_commands: None,
     }
 }
 

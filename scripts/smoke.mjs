@@ -6688,6 +6688,42 @@ async function snippets({
   await until("the bar shown again", () => exists(bar));
   step("the button bar was hidden and shown again");
 
+  // The command guard (#120): a snippet with a line that takes a device
+  // down asks first, naming the line, with Cancel focused (the host is not
+  // marked production: the preference asks, on by default). Cancelled,
+  // nothing is sent.
+  writeFileSync(file, "Guard check: |\n  guard-not-sent\n  reload\n");
+  writeFileSync(hostFile, `${hostText}buttons: [guard check]\n`);
+  await until("the guard check button", () =>
+    exists(`${bar} [data-button="guard check"]`),
+  );
+  await clickOn(`${bar} [data-button="guard check"]`);
+  const guarded = await until("the paste question naming the line", () =>
+    evaluate(`(() => {
+      const card = document.querySelector("${SHOWN_SESSION} [data-paste-confirm]");
+      const line = card?.querySelector("[data-guarded-line='2']");
+      return line && {
+        count: card.querySelector("[data-guarded]").dataset.guarded,
+        line: line.querySelector("code").textContent,
+        focused: document.activeElement?.dataset.paste ?? null,
+      };
+    })()`),
+  );
+  if (json(guarded) !== json({ count: "1", line: "reload", focused: "cancel" }))
+    fail(`the guarded line was shown as ${json(guarded)}`);
+  await screenshot("guarded-paste");
+  await clickOn(`${SHOWN_SESSION} [data-paste=cancel]`);
+  await until(
+    "the question answered",
+    async () => !(await exists(`${SHOWN_SESSION} [data-paste-confirm]`)),
+  );
+  await sleep(500);
+  if ((await screen()).includes("guard-not-sent"))
+    fail("a cancelled guarded paste sent a line");
+  step(
+    "a snippet with reload asked first, naming the line, and Cancel sent nothing",
+  );
+
   writeFileSync(hostFile, hostText);
   rmSync(file);
   await until("the bar gone with the pins", async () => !(await exists(bar)));
@@ -9138,7 +9174,7 @@ async function jobs({
   );
   writeFileSync(
     snippetsFile,
-    `${savedSnippets ?? ""}Job check: "show hostname\\necho site {{site}}\\n"\nJob hang: hang\nJob configure: configure interface Loopback9\n`,
+    `${savedSnippets ?? ""}Job check: "show hostname\\necho site {{site}}\\n"\nJob hang: hang\nJob configure: configure interface Loopback9\nJob reload: reload\n`,
   );
   const folderRow = 'nav button[data-item=folder][data-path="Jobs"]';
   await until("the Jobs folder in the tree", () => exists(folderRow));
@@ -9405,6 +9441,37 @@ async function jobs({
 
     // A command that never returns: cancelled, its output kept.
     await hostAction(evaluate, "data-host-run-snippet");
+    await until("the run-snippet tab again", () => atStep("snippet"));
+
+    // The command guard (#120): pre-flight names the line that can take
+    // the device down, and Start waits for its own yes besides the
+    // production host's. Not started: Back to the snippet.
+    await pickSnippet("Job reload");
+    await until("the reload snippet shown", async () =>
+      (await text(`${dialog} [data-job-snippet-text]`)).includes("reload"),
+    );
+    await clickOn(`${dialog} [data-job=plan]`);
+    await until("the reload pre-flight", () => atStep("preflight"));
+    const guardedJob = await until("the guarded line in pre-flight", () =>
+      evaluate(
+        `document.querySelector("${dialog} [data-job-guarded] [data-guarded-line] code")?.textContent ?? null`,
+      ),
+    );
+    if (guardedJob !== "reload")
+      fail(`pre-flight named ${json(guardedJob)} as the guarded line`);
+    await clickOn(`${dialog} [name=job-confirm-production]`);
+    await sleep(300);
+    if (!(await startDisabled()))
+      fail("a job that sends reload could start without its own yes");
+    await clickOn(`${dialog} [name=job-confirm-guarded]`);
+    await until(
+      "the start button enabled",
+      async () => !(await startDisabled()),
+    );
+    step(
+      "a job's pre-flight named its reload line and Start waited for its yes",
+    );
+    await clickButton(evaluate, "Back", dialog);
     await until("the run-snippet tab again", () => atStep("snippet"));
     await pickSnippet("Job hang");
     await until("the hang snippet shown", async () =>
@@ -18727,6 +18794,27 @@ async function editInventory({
     "eos listed as built in again",
     async () => (await platformSource("eos")) === "builtIn",
   );
+
+  // Guarded commands (#120): a built-in definition starts with none of
+  // its own (the app's are not in it); what the form adds is written as
+  // the difference, and reset takes it away again.
+  await clickOn(`${platformRow("eos")} [data-platform-action=edit]`);
+  await until("the eos form", formOpen);
+  const guardedField = await evaluate(
+    `document.querySelector(${JSON.stringify(`${platformForm} [name=platform-guarded-commands]`)})?.value ?? null`,
+  );
+  if (guardedField !== "")
+    fail(`eos's guarded commands field shows ${JSON.stringify(guardedField)}`);
+  await fillForm({ "platform-guarded-commands": "kill all" }, platformForm);
+  await until("the added guarded command in the platforms file", () =>
+    contents(platformsFile)?.endsWith("eos:\n  guarded_commands: kill all\n"),
+  );
+  await clickOn(`${platformRow("eos")} [data-platform-action=reset]`);
+  await until(
+    "the guarded command gone with the reset",
+    () => !contents(platformsFile)?.includes("eos:"),
+  );
+  step("a platform definition added a guarded command, and reset removed it");
 
   // A pattern that cannot be used is refused, and the file stays.
   const before = contents(platformsFile);

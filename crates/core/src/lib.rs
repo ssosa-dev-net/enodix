@@ -15,6 +15,7 @@ pub mod diff;
 pub mod enrich;
 pub mod export;
 pub mod files;
+pub mod guard;
 pub mod highlight;
 pub mod history;
 pub mod import;

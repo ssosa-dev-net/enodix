@@ -28,6 +28,7 @@ const MINE: PlatformInUse = {
     checksumCommand: null,
     checksumAlgorithm: null,
     fileFolder: "/stage",
+    guardedCommands: null,
   },
   source: "workspace",
   digest: "ab".repeat(32),
@@ -510,4 +511,53 @@ test("a file job's pre-flight says which hosts are checked on the device and why
   expect(cell("r3.yaml")?.textContent).toContain(
     "not checked: the platform frr has no checksum command",
   );
+});
+
+/** A plan whose two hosts are sent `reload` (#120). */
+function withReload(): ShownPlan {
+  const plan = withLines();
+  const line = (kind: string, text: string) => ({ kind, text }) as never;
+  const hit = {
+    number: 2,
+    line: "reload",
+    command: "rel[oad]",
+    source: "everywhere" as const,
+  };
+  plan.hosts = plan.hosts.map((host) => ({
+    ...host,
+    lines: [line("paging", "terminal length 0"), line("line", "reload")],
+    guarded: [hit],
+  }));
+  return plan;
+}
+
+test("pre-flight names a line that can take a device down, and Start waits for its yes (#120)", async () => {
+  shell.answer("jobs_live", () => []);
+  shell.answer("job_start", () => ({ id: 1, run: "run-1" }));
+  mountPlan(withReload());
+  await settle();
+
+  const guarded = document.querySelector("[data-job-guarded]")!;
+  const line = guarded.querySelector("[data-guarded-line='2']")!;
+  expect(line.textContent).toContain("reload");
+  expect(line.textContent).toContain("to r1, r2");
+  expect(start().disabled).toBe(true);
+
+  guarded
+    .querySelector<HTMLInputElement>("[name=job-confirm-guarded]")!
+    .click();
+  await settle();
+  expect(start().disabled).toBe(false);
+  start().click();
+  await settle();
+  expect(shell.called("job_start")[0]?.args).toMatchObject({
+    confirmedGuarded: true,
+  });
+});
+
+test("a job with no such line asks nothing more (#120)", async () => {
+  mountPlan(withLines());
+  await settle();
+  expect(document.querySelector("[data-job-guarded]")).toBe(null);
+  expect(start().disabled).toBe(false);
 });

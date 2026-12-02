@@ -36,6 +36,10 @@ export interface Preferences {
   confirmMultiLinePaste: boolean;
   /** A single line that ends with its line break asks first too. */
   confirmLineBreakPaste: boolean;
+  /** A line that runs a command that can take a device down (`reload`,
+   * #120) asks first on hosts not marked production too; production hosts
+   * always ask. */
+  guardOutsideProduction: boolean;
   /** A restored layout connects its tabs at once, production hosts
    * excepted (#104). Off: each tab waits, closed. */
   reconnectRestoredTabs: boolean;
@@ -120,6 +124,7 @@ export const preferences = $state({
     highlighting: true,
     confirmMultiLinePaste: true,
     confirmLineBreakPaste: false,
+    guardOutsideProduction: true,
     reconnectRestoredTabs: false,
     checkForUpdates: true,
     sideView: "hosts",

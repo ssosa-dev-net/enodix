@@ -20,9 +20,15 @@
 //!   command_timeout: 3600         # seconds one command may take
 //!   checksum_command: 'md5sum {path}' # prints a file's checksum (#166)
 //!   checksum_algorithm: md5       # md5 (default) or sha256
+//!   guarded_commands: 'sys[tem] reset' # adds to what the guard asks (#120)
 //! eos:                            # a built-in name: changes only the keys
 //!   disable_paging: terminal pager 0  # given ('' clears a built-in value)
 //! ```
+//!
+//! `guarded_commands` only adds (a list, or text with one command per line
+//! or separated by commas): the commands the app guards on a built-in
+//! platform are not part of the definition, so `''` clears only what the
+//! workspace added (`crate::guard`).
 //!
 //! The built-in definitions come first, then the workspace's own in file
 //! order. A definition defined badly is a problem on the file and is left
@@ -36,15 +42,15 @@ use super::scalar_text;
 use crate::platform::{
     built_in_platform, built_in_platforms, same, BuiltInPlatform, ListedPlatform,
     PlatformDefinition, PlatformSource, CHECKSUM_ALGORITHM, CHECKSUM_COMMAND, COMMAND_TIMEOUT,
-    DISABLE_PAGING, ERROR_PATTERNS, FILE_FOLDER, IGNORED_LINES, OTHER_NAMES, PAGER_PATTERN,
-    PRIVILEGE_COMMAND, PRIVILEGE_PROMPT, PROMPT, QUIET_TIMEOUT, SHOW_CONFIG,
+    DISABLE_PAGING, ERROR_PATTERNS, FILE_FOLDER, GUARDED_COMMANDS, IGNORED_LINES, OTHER_NAMES,
+    PAGER_PATTERN, PRIVILEGE_COMMAND, PRIVILEGE_PROMPT, PROMPT, QUIET_TIMEOUT, SHOW_CONFIG,
 };
 
 /// The file at the workspace root holding its platform definitions.
 pub const PLATFORMS_FILE: &str = "_platforms.yaml";
 
 /// The optional text values, in file order after the prompt.
-const OPTIONAL: [&str; 12] = [
+const OPTIONAL: [&str; 13] = [
     DISABLE_PAGING,
     PRIVILEGE_COMMAND,
     PRIVILEGE_PROMPT,
@@ -57,6 +63,7 @@ const OPTIONAL: [&str; 12] = [
     COMMAND_TIMEOUT,
     CHECKSUM_COMMAND,
     CHECKSUM_ALGORITHM,
+    GUARDED_COMMANDS,
 ];
 
 /// The definitions of the platforms file (`document`) and the built-in
@@ -147,6 +154,13 @@ fn text(fields: &Mapping, key: &str) -> Result<Option<String>, String> {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => Ok(Some(text.clone())),
         Some(Value::Number(number)) => Ok(Some(number.to_string())),
+        // Guarded commands may be a list (#120): kept one per line.
+        Some(Value::Sequence(items)) if key == GUARDED_COMMANDS => items
+            .iter()
+            .map(|item| scalar_text(item).ok_or(()))
+            .collect::<Result<Vec<_>, _>>()
+            .map(|commands| Some(commands.join("\n")))
+            .map_err(|()| format!("`{key}` must be text or a list of commands")),
         Some(_) => Err(format!("`{key}` must be text")),
     }
 }
@@ -194,7 +208,7 @@ fn optional_value(key: &str, value: Option<String>) -> Option<String> {
 }
 
 /// The optional values of `definition`, in [`OPTIONAL`] order.
-fn optional_values(definition: &mut PlatformDefinition) -> [&mut Option<String>; 12] {
+fn optional_values(definition: &mut PlatformDefinition) -> [&mut Option<String>; 13] {
     [
         &mut definition.disable_paging,
         &mut definition.privilege_command,
@@ -208,6 +222,7 @@ fn optional_values(definition: &mut PlatformDefinition) -> [&mut Option<String>;
         &mut definition.command_timeout,
         &mut definition.checksum_command,
         &mut definition.checksum_algorithm,
+        &mut definition.guarded_commands,
     ]
 }
 
@@ -231,6 +246,7 @@ fn own(name: &str, values: &Value) -> Result<PlatformDefinition, String> {
         command_timeout: None,
         checksum_command: None,
         checksum_algorithm: None,
+        guarded_commands: None,
     };
     for (key, value) in OPTIONAL.into_iter().zip(optional_values(&mut definition)) {
         *value = optional_value(key, text(fields, key)?);

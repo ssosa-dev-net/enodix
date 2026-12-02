@@ -79,6 +79,7 @@
     pasteWaitEnd,
     pasteWaitLine,
     planPaste,
+    type GuardedLine,
     type PastePlan,
   } from "./paste";
   import {
@@ -382,6 +383,7 @@
     lineDelayMs: number;
     controls: boolean;
     markerRemoved: boolean;
+    guarded: GuardedLine[];
     answer: (send: boolean) => void;
   } | null>(null);
 
@@ -397,6 +399,7 @@
     preview: string[];
     count: number;
     environment: Environment | null;
+    guarded: GuardedLine[];
     answer: (run: boolean) => void;
   } | null>(null);
   /** The snippet's steps running on the session: which, and where. */
@@ -474,7 +477,14 @@
     if (preview.confirm) {
       const lines = preview.preview;
       const run = await new Promise<boolean>((answer) => {
-        stepsQuestion = { snippet, preview: lines, count, environment, answer };
+        stepsQuestion = {
+          snippet,
+          preview: lines,
+          count,
+          environment,
+          guarded: preview.guarded.map((hit) => ({ ...hit, sessions: [] })),
+          answer,
+        };
       });
       if (!run) return null;
       if (status.state !== "connected")
@@ -1474,6 +1484,7 @@
           lineDelayMs: plan.lineDelayMs,
           controls: plan.controls,
           markerRemoved: plan.markerRemoved,
+          guarded: plan.guarded.map((hit) => ({ ...hit, sessions: [] })),
           answer,
         };
       });
@@ -2725,6 +2736,7 @@
         lineDelayMs={pasteQuestion.lineDelayMs}
         controls={pasteQuestion.controls}
         markerRemoved={pasteQuestion.markerRemoved}
+        guarded={pasteQuestion.guarded}
         onsend={() => answerPaste(true)}
         oncancel={() => answerPaste(false)}
       />
@@ -2747,6 +2759,7 @@
         count={stepsQuestion.count}
         target={name}
         environment={stepsQuestion.environment}
+        guarded={stepsQuestion.guarded}
         onrun={() => answerSteps(true)}
         oncancel={() => answerSteps(false)}
       />

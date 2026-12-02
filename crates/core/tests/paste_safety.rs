@@ -69,7 +69,8 @@ fn production_asks_for_a_line_break_anywhere_whatever_the_preferences_say() {
 
 #[test]
 fn other_hosts_ask_for_a_line_that_ends_with_a_line_break_by_preference() {
-    let text = "reload\n";
+    // Not a command the guard knows (#120): that asks by its own rule.
+    let text = "show clock\n";
     for environment in NOT_MARKED {
         let host = safety(environment);
         // As before: one line, with its line break, goes in at once unless
@@ -80,12 +81,14 @@ fn other_hosts_ask_for_a_line_that_ends_with_a_line_break_by_preference() {
         let multi_only = PasteRules {
             confirm_multi_line: true,
             confirm_line_break: false,
+            guard_outside_production: false,
         };
         assert!(!plan_paste(text, &host, multi_only).confirm);
         assert!(!PasteRules::default().confirm_line_break);
         let line_break_only = PasteRules {
             confirm_multi_line: false,
             confirm_line_break: true,
+            guard_outside_production: false,
         };
         assert!(plan_paste(text, &host, line_break_only).confirm);
         // No line break: nothing runs.
@@ -420,14 +423,17 @@ const ALL_RULES: [PasteRules; 4] = [
     PasteRules {
         confirm_multi_line: true,
         confirm_line_break: false,
+        guard_outside_production: false,
     },
     PasteRules {
         confirm_multi_line: false,
         confirm_line_break: true,
+        guard_outside_production: false,
     },
     PasteRules {
         confirm_multi_line: true,
         confirm_line_break: true,
+        guard_outside_production: false,
     },
 ];
 

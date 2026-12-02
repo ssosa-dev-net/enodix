@@ -4,6 +4,7 @@
 // only shows the pre-flight list and the progress.
 
 import { invoke } from "@tauri-apps/api/core";
+import { guardedLines, type GuardHit, type GuardedLine } from "./paste";
 import type { Environment, PlatformInUse } from "./workspace";
 
 /** Which hosts a job runs on. */
@@ -156,6 +157,33 @@ export interface PlannedHost {
   lines?: PlannedLine[];
   /** Whether those lines differ from what most hosts get. */
   differs?: boolean;
+  /**
+   * Which of `lines` run a command that can take a device down (#120),
+   * numbered as those lines from 1; the start needs them confirmed where
+   * the guard asks (`guardAsks`).
+   */
+  guarded?: GuardHit[];
+}
+
+/** Whether a job's start needs the user's yes to its guarded lines
+ * (#120): a production host's always, another host's when the user's
+ * preference says so. The shell holds a start to the same rule. */
+export function guardAsks(plan: JobPlan, outsideProduction: boolean): boolean {
+  return plan.hosts.some(
+    (host) =>
+      (host.guarded ?? []).length > 0 &&
+      (host.environment === "production" || outsideProduction),
+  );
+}
+
+/** Every host's guarded lines, each line once with the hosts it goes to. */
+export function jobGuardedLines(plan: JobPlan): GuardedLine[] {
+  return guardedLines(
+    plan.hosts.map((host) => ({
+      name: host.name,
+      guarded: host.guarded ?? [],
+    })),
+  );
 }
 
 /** What a line of a host's pre-flight is for. */
@@ -396,11 +424,13 @@ export function startJob(
   parallel: number,
   label: string,
   previewed: string,
+  confirmedGuarded = false,
 ) {
   return invoke<StartedJob>("job_start", {
     plan,
     previewed,
     confirmedProduction,
+    confirmedGuarded,
     parallel,
     label,
   });

@@ -69,6 +69,13 @@ A host is skipped when:
 The list also tells you which hosts are **production**. You tick one box to
 confirm them all before the job can start, and the tab shows their names.
 
+If a host would be sent a command that can take a device down (`reload`,
+`write erase`, `request system reboot` and the others listed in
+[Sessions](sessions.md#commands-that-take-a-device-down)), the list names
+the line and its hosts, and the job starts only once you tick the box under
+it. On production hosts it always asks; elsewhere the same preference as
+for pastes decides.
+
 If a host's SSH key has not been trusted yet (the device's, or a jump
 host's), the host stays in the list with a warning: the job will refuse it.
 Connect to it once in a terminal and choose **Trust and remember**, and the

@@ -62,6 +62,7 @@ use crate::approvals::Approvals;
 use crate::configs::Retention;
 use crate::credentials::{HostLogin, ProfileError, Profiles};
 use crate::files::{Algorithm, UploadCheck};
+use crate::guard::{CommandGuard, GuardHit};
 use crate::known_hosts::KnownHosts;
 use crate::platform::{ListedPlatform, PlatformDefinition, PlatformInUse};
 use crate::session::{SshAuth, SshTarget};
@@ -71,7 +72,7 @@ use crate::workspace::{
     ScriptError, Workspace,
 };
 
-pub use kept::{KeptPlan, KeptPlans, PlanId, PlanRefused, MAX_KEPT_PLANS};
+pub use kept::{GuardAnswer, KeptPlan, KeptPlans, PlanId, PlanRefused, MAX_KEPT_PLANS};
 pub use live::{LiveJob, LiveJobs, NewLiveJob};
 pub use login::{
     LoginBackup, LoginBackupDecision, LoginBackupGate, LoginBackupOutcome, LoginBackupQuestion,
@@ -482,6 +483,14 @@ pub struct PlannedHost {
     /// Whether these lines differ from those most hosts get (the first
     /// group of equal lines, when there is a tie).
     pub differs: bool,
+    /// Which of [`Self::lines`] run a command the command guard knows on
+    /// this host (#120), numbered as those lines (from 1), shown with
+    /// secrets hidden. Pre-flight lists them; the start needs them
+    /// confirmed where the guard asks ([`JobPlan::guard_asks`]).
+    pub guarded: Vec<GuardHit>,
+    /// What the command guard asks about on this host.
+    #[serde(skip)]
+    guard: CommandGuard,
     /// What the job sends and how it connects: not shown.
     #[serde(skip)]
     work: HostWork,
@@ -632,12 +641,36 @@ impl JobPlan {
             .map(|one| common.is_some_and(|(common, _)| one != common))
             .collect();
         for ((host, lines), differs) in self.hosts.iter_mut().zip(sent).zip(differs) {
+            // Checked as sent, named as shown (a secret stays hidden); the
+            // enable secret is never a command.
+            host.guarded = host
+                .guard
+                .check(lines.iter().map(|(kind, _, sent)| match kind {
+                    LineKind::EnableSecret => "",
+                    _ => sent.as_str(),
+                }))
+                .into_iter()
+                .map(|hit| GuardHit {
+                    line: lines[hit.number - 1].1.clone(),
+                    ..hit
+                })
+                .collect();
             host.lines = lines
                 .into_iter()
                 .map(|(kind, text, _)| PlannedLine { kind, text })
                 .collect();
             host.differs = differs;
         }
+    }
+
+    /// Whether the start needs the user's yes to the lines that run a
+    /// command the command guard knows (#120, [`PlannedHost::guarded`]):
+    /// when a production host has one, always; when another host has one,
+    /// if `outside_production` (the user's preference) says so.
+    pub fn guard_asks(&self, outside_production: bool) -> bool {
+        self.hosts
+            .iter()
+            .any(|host| crate::guard::asks(&host.guarded, host.environment, outside_production))
     }
 
     /// What identifies exactly what the job will send each host, unhidden:
@@ -1205,6 +1238,7 @@ fn plan_hosts(
             }
             _ => runnable(workspace, profiles, &host, step),
         };
+        let guard = workspace.command_guard(&id);
         match runs {
             Ok((work, platform)) => {
                 let environment = host.settings.environment.as_ref().map(|e| e.value);
@@ -1224,6 +1258,8 @@ fn plan_hosts(
                     host_keys: None,
                     lines: Vec::new(),
                     differs: false,
+                    guarded: Vec::new(),
+                    guard,
                     on_error: match step {
                         JobStep::Snippet { carry_on: true, .. } => Some(ErrorRule::CarryOn),
                         JobStep::Snippet { .. } => Some(match &work.error_patterns {
