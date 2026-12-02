@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use super::{HostState, JobEvent, JobPlan, JobTarget, SentFile};
-use crate::configs::SaveOutcome;
+use crate::configs::{GitOutcome, SaveOutcome};
 use crate::workspace::HostId;
 
 /// A job as it starts: what the record keeps besides its progress.
@@ -44,6 +44,9 @@ pub struct LiveJob {
     pub outputs: BTreeMap<HostId, String>,
     /// What a config backup kept, per host.
     pub backups: BTreeMap<HostId, SaveOutcome>,
+    /// What writing a config backup's run to the git store did, if a
+    /// repository is named.
+    pub git_store: Option<GitOutcome>,
     /// A script's exit status, once it ended with one.
     pub exits: BTreeMap<HostId, i32>,
     /// A file job's latest progress per host, as `[done, total]`.
@@ -70,6 +73,7 @@ impl LiveJob {
             states: BTreeMap::new(),
             outputs: BTreeMap::new(),
             backups: BTreeMap::new(),
+            git_store: None,
             exits: BTreeMap::new(),
             progress: BTreeMap::new(),
             bytes: BTreeMap::new(),
@@ -90,6 +94,9 @@ impl LiveJob {
             }
             JobEvent::Backup { host, outcome } => {
                 self.backups.insert(host.clone(), outcome.clone());
+            }
+            JobEvent::GitStore { outcome } => {
+                self.git_store = Some(outcome.clone());
             }
             JobEvent::Progress { host, done, total } => {
                 self.progress.insert(host.clone(), (*done, *total));

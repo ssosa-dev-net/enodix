@@ -785,6 +785,8 @@ impl RunRecorder {
                 }
                 self.save_now_and_then()
             }
+            // The git store's outcome is live only.
+            JobEvent::GitStore { .. } => Ok(()),
             // Progress is live only.
             JobEvent::Progress { .. } => self.save_now_and_then(),
             JobEvent::Output { host, text } => {

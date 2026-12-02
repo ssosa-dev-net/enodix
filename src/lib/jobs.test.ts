@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { versionTime } from "./jobs";
+import { gitOutcomeText, versionTime } from "./jobs";
 
 // Local time is pinned, so the expected text is a literal.
 vi.stubEnv("TZ", "Europe/Madrid");
@@ -19,5 +19,24 @@ describe("versionTime", () => {
       "2020-01-02 03:04:05 (2)",
     );
     expect(versionTime("odd")).toBe("odd");
+  });
+});
+
+describe("gitOutcomeText", () => {
+  it("says what was committed, or why not", () => {
+    expect(
+      gitOutcomeText({
+        kind: "committed",
+        commit: "abc1234",
+        hosts: 3,
+        files: ["a.cfg"],
+      }),
+    ).toBe("Committed abc1234 to the git store: 1 of 3 hosts changed.");
+    expect(gitOutcomeText({ kind: "unchanged", hosts: 1 })).toBe(
+      "Nothing to commit to the git store: 1 host unchanged.",
+    );
+    expect(gitOutcomeText({ kind: "failed", reason: "no git" })).toBe(
+      "The git store was not updated: no git",
+    );
   });
 });

@@ -39,6 +39,9 @@ use serde::{Deserialize, Serialize};
 use crate::diff::{diff_lines, lines, DiffLine};
 use crate::workspace::{Host, HostId, Workspace};
 
+mod git;
+pub use git::{GitOutcome, GIT_FILE_EXTENSION};
+
 /// The extension of a version's file.
 pub const VERSION_EXTENSION: &str = "txt";
 
@@ -261,6 +264,12 @@ pub struct ConfigStore {
     root: PathBuf,
     saving: Arc<Mutex<()>>,
     clock: Clock,
+    /// The git repository a run is committed to (#163), if one is named.
+    git: Arc<Mutex<Option<PathBuf>>>,
+    /// Held while a run is written and committed there.
+    git_running: Arc<Mutex<()>>,
+    /// How long one `git` call may take (#163).
+    git_timeout: Arc<Mutex<std::time::Duration>>,
 }
 
 /// What tells the store the time (tests set it).
@@ -280,6 +289,9 @@ impl ConfigStore {
             root: root.into(),
             saving: Arc::default(),
             clock: Clock(Arc::new(Utc::now)),
+            git: Arc::default(),
+            git_running: Arc::default(),
+            git_timeout: Arc::new(Mutex::new(git::GIT_TIMEOUT)),
         }
     }
 

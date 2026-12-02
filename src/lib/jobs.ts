@@ -316,10 +316,27 @@ export interface HostResult {
   bytes: number | null;
 }
 
+/** What writing a backup run to the git store did (#163). */
+export type GitOutcome =
+  | { kind: "committed"; commit: string; hosts: number; files: string[] }
+  | { kind: "unchanged"; hosts: number }
+  | { kind: "failed"; reason: string };
+
+/** One line for the user about a git store outcome. */
+export function gitOutcomeText(outcome: GitOutcome): string {
+  if (outcome.kind === "failed")
+    return `The git store was not updated: ${outcome.reason}`;
+  const hosts = `${outcome.hosts} host${outcome.hosts === 1 ? "" : "s"}`;
+  return outcome.kind === "committed"
+    ? `Committed ${outcome.commit} to the git store: ${outcome.files.length} of ${hosts} changed.`
+    : `Nothing to commit to the git store: ${hosts} unchanged.`;
+}
+
 export type JobEvent =
   | { kind: "state"; host: string; state: HostState }
   | { kind: "output"; host: string; text: string }
   | { kind: "backup"; host: string; outcome: SaveOutcome }
+  | { kind: "gitStore"; outcome: GitOutcome }
   | { kind: "progress"; host: string; done: number; total: number | null }
   | { kind: "finished"; hosts: HostResult[]; file?: SentFile };
 

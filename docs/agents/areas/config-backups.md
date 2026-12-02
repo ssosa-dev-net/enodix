@@ -350,6 +350,55 @@ left: [(HostId, String)] }`, under the save lock, gives each host whose
   Not verified: an old local name from a repeated hour (resolved by the
   file's modification time, `stamp_instant`); `chrono::Local` follows the
   machine's zone and a test cannot pin one portably (Windows ignores `TZ`).
+- Git store (#163, part 3, `configs/git.rs`). `ConfigStore::set_git_repository(Option<PathBuf>)`
+  / `git_repository()` (shared by clones, off by default; the shell sets it
+  from the preference `Preferences::config_git_repository` at start and in
+  `adopt_preferences`: a per-computer folder is a preference, never a
+  workspace setting). `commit_run(ws, &[HostId], label) -> Option<GitOutcome>`
+  (`None` when off; blocking, callers use `spawn_blocking`): checks the folder
+  (`rev-parse --is-inside-work-tree`), writes the newest version of each host
+  that has one to `<tree path>/<host folder>.cfg` (`/`-joined, only when the
+  bytes differ), `git add --pathspec-from-file=- --pathspec-file-nul` (paths
+  on stdin, NUL separated: no command line limit, 1500 hosts tested),
+  `git diff --cached --name-only -z` with no pathspec (filtered to the run's
+  own paths in Rust; none: `Unchanged { hosts }`), then ONE `git commit -m
+  <label stamp: N host(s), M changed> -m <first 50 paths, "... and N more">
+  --pathspec-from-file=- --pathspec-file-nul` (`--only`: other staged or
+  dirty files stay out), `rev-parse --short HEAD`. When the diff or commit
+  fails, `git reset -q` of the run's paths (stdin again) leaves nothing
+  staged. System `git` through `std::process::Command` (global
+  `--literal-pathspecs`, so a host `r[1]` is no pattern; `-C repo`,
+  `core.quotepath=off`, `GIT_TERMINAL_PROMPT=0`, stdin null or the
+  pathspecs, inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and the
+  other repository-pointing variables removed, `NO_WINDOW`; every call has a
+  60 s deadline, `GIT_TIMEOUT`, per store `set_git_timeout`: on expiry the
+  child is killed and the run is `Failed { "git did not finish within N s (a
+  hook or a signing prompt?)" }`, the `git_running` lock is released; needs
+  git 2.25+ for `--pathspec-from-file`), the user's own config,
+  hooks and signing; never pushes. `GitOutcome::Committed { commit, hosts,
+  files } | Unchanged { hosts } | Failed { reason }` (`summary()`); git
+  missing, not a repository, not a folder and a refusing hook are `Failed`
+  and never fail the backup. The job engine calls it once after every host
+  ended (hosts with `backup` set; label "Config backup") and sends
+  `JobEvent::GitStore { outcome }` before `Finished` (live only: `LiveJob.git_store`,
+  not kept in run.yaml); back up on login calls it after reporting
+  `Saved`/`Unchanged` ("Back up on login") and then reports
+  `LoginBackupOutcome::GitStore { outcome }` (the terminal ignores it for its
+  marker; a failure shows `[data-login-backup-git-failed]` with
+  `[data-login-backup-git-dismiss]`). Interface: PreferencesView row
+  `preference-config-git-repository` + `[data-config-git-browse]`; JobTab
+  `[data-job-git-store=committed|unchanged|failed]`. Tests:
+  `tests/config_git_store.rs` (skipped with a message without git: off, one
+  commit per run and none unchanged, dirty tree, not a repository, job engine
+  incl. a failing store keeps the backup; pattern-named host, 1500 hosts, hook
+  past the deadline, refused commit leaves nothing staged),
+  `tests/login_backup.rs` (commit and bad repository on login),
+  `tests/preferences.rs`, `jobs.test.ts`. Smoke: a step sets, keeps and clears
+  the folder in Preferences.
+  Known limits: secrets are in the repository as in the history (masking on
+  export is part 4); a hook outliving its killed git may keep running; one
+  repository per workspace (paths carry no workspace id); a host removed from
+  the workspace keeps its file.
 - Search and compare two hosts (#163, part 2). `ConfigStore::search(ws,
   &[HostId], ConfigSearch { query, regex, case_sensitive, limit, context })
   -> ConfigSearchResults { matches: [ConfigMatch { host, version, line (from

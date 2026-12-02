@@ -12,7 +12,7 @@ use tokio::time::Instant;
 use super::script::{self, ScriptOptions};
 use super::{file, BackupWork, EnableSecret, JobPlan, JobStep, PlannedHost, TimeoutSource};
 use crate::approvals::Approvals;
-use crate::configs::{ConfigStore, SaveOutcome};
+use crate::configs::{ConfigStore, GitOutcome, SaveOutcome};
 use crate::enrich::CollectedFacts;
 use crate::files::Hashes;
 use crate::logging::PlainText;
@@ -157,6 +157,9 @@ pub enum JobEvent {
     /// A config backup kept (or found unchanged) the host's configuration;
     /// the host's [`HostState::Done`] follows.
     Backup { host: HostId, outcome: SaveOutcome },
+    /// A config backup's run was written to the git store (#163): sent
+    /// once, only when a repository is named, before [`JobEvent::Finished`].
+    GitStore { outcome: GitOutcome },
     /// A file job's host has sent `done` bytes of `total` (`None` while
     /// not known). Sent at most every [`PROGRESS_EVERY`], and not kept
     /// with the run.
@@ -389,6 +392,7 @@ pub fn start(
             state: HostState::Waiting,
         });
     }
+    let git_store = configs.clone();
     let tasks: Vec<_> = plan
         .hosts
         .into_iter()
@@ -429,6 +433,27 @@ pub fn start(
                 }
             });
             hosts.push(result);
+        }
+        if let Some((store, workspace)) = git_store {
+            let backed_up: Vec<HostId> = hosts
+                .iter()
+                .filter(|host| host.backup.is_some())
+                .map(|host| host.id.clone())
+                .collect();
+            if !backed_up.is_empty() {
+                let outcome = tokio::task::spawn_blocking(move || {
+                    store.commit_run(&workspace, &backed_up, "Config backup")
+                })
+                .await
+                .unwrap_or_else(|error| {
+                    Some(GitOutcome::Failed {
+                        reason: error.to_string(),
+                    })
+                });
+                if let Some(outcome) = outcome {
+                    let _ = events_tx.send(JobEvent::GitStore { outcome });
+                }
+            }
         }
         let _ = events_tx.send(JobEvent::Finished(JobReport { hosts, file: None }));
     });

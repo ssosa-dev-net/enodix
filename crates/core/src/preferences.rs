@@ -293,6 +293,11 @@ pub struct Preferences {
     /// [`crate::session::local_shells`]. Empty: the first one (on Windows
     /// PowerShell, elsewhere the login shell).
     pub local_shell: String,
+    /// A git repository on this computer (#163) that each config backup run
+    /// is committed to, one file per host and one commit per run. Empty:
+    /// none, as it starts. A preference, not a workspace setting: a shared
+    /// workspace must not choose a folder on someone's disk.
+    pub config_git_repository: String,
     /// The terminal's colour scheme (#24).
     pub color_scheme: ColorScheme,
     /// What a terminal's bell does (#106).
@@ -327,6 +332,7 @@ impl Default for Preferences {
             left_panel_hidden: false,
             button_bar_hidden: false,
             local_shell: String::new(),
+            config_git_repository: String::new(),
             color_scheme: ColorScheme::Default,
             bell: Bell::default(),
             custom_colors: BTreeMap::new(),
@@ -379,6 +385,8 @@ impl Preferences {
             button_bar_hidden: read(&mapping, "button_bar_hidden")
                 .unwrap_or(defaults.button_bar_hidden),
             local_shell: read(&mapping, "local_shell").unwrap_or(defaults.local_shell),
+            config_git_repository: read(&mapping, "config_git_repository")
+                .unwrap_or(defaults.config_git_repository),
             color_scheme: read(&mapping, "color_scheme").unwrap_or(defaults.color_scheme),
             bell: read(&mapping, "bell").unwrap_or(defaults.bell),
             custom_colors: read::<BTreeMap<String, Value>>(&mapping, "custom_colors")
@@ -435,6 +443,10 @@ impl Preferences {
         put("button_bar_hidden", preferences.button_bar_hidden.into());
         put("local_shell", Value::String(preferences.local_shell));
         put(
+            "config_git_repository",
+            Value::String(preferences.config_git_repository),
+        );
+        put(
             "bell",
             serde_norway::to_value(preferences.bell).map_err(io::Error::other)?,
         );
@@ -479,6 +491,7 @@ impl Preferences {
             family.into()
         };
         self.local_shell = self.local_shell.trim().to_string();
+        self.config_git_repository = self.config_git_repository.trim().to_string();
         self.custom_colors = self
             .custom_colors
             .into_iter()

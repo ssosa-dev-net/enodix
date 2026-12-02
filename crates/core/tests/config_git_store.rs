@@ -1,0 +1,473 @@
+//! The git store (#163, part 3): after a config backup run the newest
+//! configuration of each host is written into a git repository the user
+//! names, one file per host and one commit per run. The tests use a
+//! temporary repository and the system's `git`; without it they say so and
+//! pass.
+
+mod support;
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use enodix_core::configs::{ConfigStore, GitOutcome, SaveOutcome};
+use enodix_core::credentials::{
+    CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
+};
+use enodix_core::job::{self, JobEvent, JobOptions, JobPlan, JobStep, JobTarget};
+use enodix_core::workspace::{HostId, Workspace};
+use support::{TestSshServer, PASSWORD, USERNAME, WAIT};
+use tempfile::TempDir;
+
+fn git_installed() -> bool {
+    let found = Command::new("git").arg("--version").output().is_ok();
+    if !found {
+        eprintln!("skipped: git is not on the PATH");
+    }
+    found
+}
+
+/// Runs git in `folder`, with an identity of its own so that the test does
+/// not depend on the machine's configuration.
+fn git(folder: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(folder)
+        .args([
+            "-c",
+            "user.name=Tester",
+            "-c",
+            "user.email=tester@example.com",
+        ])
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// A fresh repository that can commit (identity and no signing, in its own
+/// configuration).
+fn repository(temp: &TempDir) -> std::path::PathBuf {
+    let folder = temp.path().join("repo");
+    fs::create_dir_all(&folder).unwrap();
+    git(&folder, &["init", "-q"]);
+    git(&folder, &["config", "user.name", "Tester"]);
+    git(&folder, &["config", "user.email", "tester@example.com"]);
+    git(&folder, &["config", "commit.gpgsign", "false"]);
+    folder
+}
+
+fn commits(folder: &Path) -> usize {
+    match Command::new("git")
+        .arg("-C")
+        .arg(folder)
+        .args(["rev-list", "--count", "HEAD"])
+        .output()
+    {
+        Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .unwrap(),
+        _ => 0,
+    }
+}
+
+fn host(name: &str) -> HostId {
+    HostId::new(format!("Site/{name}.yaml"))
+}
+
+fn kept(store: &ConfigStore, name: &str, text: &str) {
+    let saved = store.save("ws", &host(name), text, None).unwrap();
+    assert!(matches!(saved, SaveOutcome::Saved { .. }), "{saved:?}");
+}
+
+fn committed(outcome: Option<GitOutcome>) -> (usize, Vec<String>) {
+    match outcome {
+        Some(GitOutcome::Committed { hosts, files, .. }) => (hosts, files),
+        other => panic!("expected a commit, got {other:?}"),
+    }
+}
+
+#[test]
+fn nothing_is_written_while_no_repository_is_named() {
+    let temp = TempDir::new().unwrap();
+    let store = ConfigStore::new(temp.path().join("configs"));
+    kept(&store, "r1", "hostname r1\n");
+
+    assert_eq!(store.git_repository(), None);
+    assert_eq!(store.commit_run("ws", &[host("r1")], "Config backup"), None);
+}
+
+#[test]
+fn a_folder_inside_a_repository_commits_its_own_files() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let repo = repository(&temp);
+    // The folder the user names is a subfolder of the work tree.
+    let folder = repo.join("netops").join("configs");
+    fs::create_dir_all(&folder).unwrap();
+    let store = ConfigStore::new(temp.path().join("configs"));
+    store.set_git_repository(Some(folder.clone()));
+    kept(
+        &store,
+        "r1",
+        "hostname r1
+",
+    );
+
+    let (count, files) = committed(store.commit_run("ws", &[host("r1")], "Config backup"));
+    assert_eq!((count, files), (1, vec!["Site/r1.cfg".to_string()]));
+    assert_eq!(commits(&repo), 1);
+    assert!(git(&repo, &["status", "--porcelain"]).trim().is_empty());
+}
+
+#[test]
+fn a_run_is_one_commit_and_an_unchanged_run_makes_none() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let repo = repository(&temp);
+    let store = ConfigStore::new(temp.path().join("configs"));
+    store.set_git_repository(Some(repo.clone()));
+    kept(&store, "r1", "hostname r1\n");
+    kept(&store, "r2", "hostname r2\n");
+
+    let hosts = [host("r1"), host("r2")];
+    let (count, mut files) = committed(store.commit_run("ws", &hosts, "Config backup"));
+    files.sort();
+    assert_eq!(count, 2);
+    assert_eq!(files, ["Site/r1.cfg", "Site/r2.cfg"]);
+    assert_eq!(commits(&repo), 1);
+    assert_eq!(
+        fs::read_to_string(repo.join("Site").join("r1.cfg")).unwrap(),
+        "hostname r1\n"
+    );
+    let message = git(&repo, &["log", "-1", "--format=%B"]);
+    assert!(message.contains("Config backup"), "{message}");
+    assert!(message.contains("2 host(s), 2 changed"), "{message}");
+    assert!(message.contains("Site/r1.cfg"), "{message}");
+
+    // The same configurations again: nothing to commit.
+    assert_eq!(
+        store.commit_run("ws", &hosts, "Config backup"),
+        Some(GitOutcome::Unchanged { hosts: 2 })
+    );
+    assert_eq!(commits(&repo), 1);
+
+    // One host changed: a second commit with that file alone.
+    kept(&store, "r2", "hostname r2\ninterface Loopback1\n");
+    let (count, files) = committed(store.commit_run("ws", &hosts, "Config backup"));
+    assert_eq!((count, files), (2, vec!["Site/r2.cfg".to_string()]));
+    assert_eq!(commits(&repo), 2);
+    let message = git(&repo, &["log", "-1", "--format=%B"]);
+    assert!(message.contains("2 host(s), 1 changed"), "{message}");
+}
+
+#[test]
+fn only_the_runs_own_files_are_committed_in_a_dirty_tree() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let repo = repository(&temp);
+    fs::write(repo.join("notes.txt"), "first\n").unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    git(&repo, &["commit", "-q", "-m", "notes"]);
+    // Unrelated work: a change, a staged file and an untracked one.
+    fs::write(repo.join("notes.txt"), "second\n").unwrap();
+    fs::write(repo.join("staged.txt"), "staged\n").unwrap();
+    git(&repo, &["add", "staged.txt"]);
+    fs::write(repo.join("untracked.txt"), "loose\n").unwrap();
+
+    let store = ConfigStore::new(temp.path().join("configs"));
+    store.set_git_repository(Some(repo.clone()));
+    kept(&store, "r1", "hostname r1\n");
+    committed(store.commit_run("ws", &[host("r1")], "Config backup"));
+
+    let in_commit = git(&repo, &["show", "--name-only", "--format=", "HEAD"]);
+    assert_eq!(in_commit.trim(), "Site/r1.cfg");
+    let status = git(&repo, &["status", "--porcelain"]);
+    assert!(status.contains("M notes.txt"), "{status}");
+    assert!(status.contains("A  staged.txt"), "{status}");
+    assert!(status.contains("?? untracked.txt"), "{status}");
+}
+
+#[test]
+fn a_folder_that_is_not_a_repository_is_reported() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let plain = temp.path().join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    let store = ConfigStore::new(temp.path().join("configs"));
+    kept(&store, "r1", "hostname r1\n");
+
+    store.set_git_repository(Some(plain.clone()));
+    match store.commit_run("ws", &[host("r1")], "Config backup") {
+        Some(GitOutcome::Failed { reason }) => {
+            assert!(reason.contains("not a git repository"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!plain.join("Site").exists(), "nothing is written there");
+
+    store.set_git_repository(Some(temp.path().join("gone")));
+    match store.commit_run("ws", &[host("r1")], "Config backup") {
+        Some(GitOutcome::Failed { reason }) => {
+            assert!(reason.contains("not a folder"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+fn workspace(temp: &TempDir, server: &TestSshServer) -> Workspace {
+    let root = temp.path().join("workspace");
+    fs::create_dir_all(root.join("Site")).unwrap();
+    fs::write(root.join("Site/_folder.yaml"), "credential_profile: lab\n").unwrap();
+    fs::write(
+        root.join("Site/r1.yaml"),
+        format!(
+            "address: 127.0.0.1\nport: {}\nplatform: eos\n",
+            server.port()
+        ),
+    )
+    .unwrap();
+    let mut workspace = Workspace::open(&root).unwrap();
+    workspace.ensure_id().unwrap();
+    workspace
+}
+
+fn credentials(workspace: &Workspace) -> MemoryStore {
+    let store = MemoryStore::new();
+    store
+        .put(
+            &workspace.credential_scope(),
+            &CredentialProfile {
+                name: "lab".into(),
+                username: USERNAME.into(),
+                auth: ProfileAuth::Password {
+                    password: PASSWORD.into(),
+                },
+                enable_secret: None,
+            },
+        )
+        .unwrap();
+    store
+}
+
+/// Runs a backup of the `Site` folder; its host's outcome and the git
+/// store's, if the job reported one.
+async fn back_up(
+    workspace: &Workspace,
+    configs: &ConfigStore,
+) -> (SaveOutcome, Option<GitOutcome>) {
+    let credentials = credentials(workspace);
+    let plan: JobPlan = job::plan(
+        workspace,
+        &Profiles::new(&credentials, workspace),
+        &JobTarget::Folder {
+            path: "Site".into(),
+        },
+        &JobStep::ConfigBackup,
+    )
+    .unwrap();
+    let options = JobOptions {
+        approvals: support::jobs::approving(&plan),
+        configs: Some(configs.clone()),
+        ..JobOptions::default()
+    };
+    let mut job = job::start(&support::manager(), plan, options).unwrap();
+    let mut git = None;
+    let report = tokio::time::timeout(WAIT * 3, async {
+        loop {
+            match job.next().await.expect("the job ended without a report") {
+                JobEvent::GitStore { outcome } => git = Some(outcome),
+                JobEvent::Finished(report) => return report,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the job did not finish");
+    let outcome = report.hosts[0]
+        .backup
+        .clone()
+        .unwrap_or_else(|| panic!("no backup: {:?}", report.hosts[0].state));
+    (outcome, git)
+}
+
+#[tokio::test]
+async fn a_backup_job_commits_its_run_and_never_fails_for_the_store() {
+    if !git_installed() {
+        return;
+    }
+    let server = TestSshServer::start_device("r1").await;
+    let temp = TempDir::new().unwrap();
+    let workspace = workspace(&temp, &server);
+    let repo = repository(&temp);
+    let configs = ConfigStore::new(temp.path().join("configs"));
+
+    // Off: no event.
+    let (outcome, git_store) = back_up(&workspace, &configs).await;
+    assert!(matches!(outcome, SaveOutcome::Saved { .. }));
+    assert_eq!(git_store, None);
+
+    // On: the run's newest configuration is committed (the version was
+    // kept before; this run found it unchanged and the repository is new).
+    configs.set_git_repository(Some(repo.clone()));
+    let (outcome, git_store) = back_up(&workspace, &configs).await;
+    assert!(matches!(outcome, SaveOutcome::Unchanged { .. }));
+    match git_store {
+        Some(GitOutcome::Committed { hosts, files, .. }) => {
+            assert_eq!((hosts, files), (1, vec!["Site/r1.cfg".to_string()]));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(commits(&repo), 1);
+    let text = fs::read_to_string(repo.join("Site").join("r1.cfg")).unwrap();
+    assert!(text.contains("hostname r1"), "{text}");
+
+    // Again, nothing changed: no second commit.
+    let (_, git_store) = back_up(&workspace, &configs).await;
+    assert_eq!(git_store, Some(GitOutcome::Unchanged { hosts: 1 }));
+    assert_eq!(commits(&repo), 1);
+
+    // A change on the device is a new version and a second commit.
+    server.configure("interface Loopback9");
+    let (outcome, git_store) = back_up(&workspace, &configs).await;
+    assert!(matches!(outcome, SaveOutcome::Saved { .. }));
+    assert!(matches!(git_store, Some(GitOutcome::Committed { .. })));
+    assert_eq!(commits(&repo), 2);
+
+    // A repository that cannot be used does not fail the backup: it is
+    // reported, and the version is kept.
+    let plain = temp.path().join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    configs.set_git_repository(Some(plain));
+    server.configure("interface Loopback10");
+    let (outcome, git_store) = back_up(&workspace, &configs).await;
+    assert!(matches!(outcome, SaveOutcome::Saved { .. }));
+    assert!(matches!(git_store, Some(GitOutcome::Failed { .. })));
+    assert_eq!(
+        configs
+            .versions(workspace.id().unwrap(), &host("r1"))
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+/// Installs `script` (a shell script) as the repository's pre-commit hook.
+fn pre_commit_hook(repo: &Path, script: &str) {
+    let hook = repo.join(".git").join("hooks").join("pre-commit");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn a_host_named_like_a_pattern_commits_only_its_own_file() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let repo = repository(&temp);
+    fs::create_dir_all(repo.join("Site")).unwrap();
+    fs::write(repo.join("Site").join("r1.cfg"), "mine\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+    fs::write(repo.join("Site").join("r1.cfg"), "mine, edited\n").unwrap();
+
+    let store = ConfigStore::new(temp.path().join("configs"));
+    store.set_git_repository(Some(repo.clone()));
+    kept(&store, "r[1]", "hostname r[1]\n");
+    let (_, files) = committed(store.commit_run("ws", &[host("r[1]")], "Config backup"));
+    assert_eq!(files, ["Site/r[1].cfg"]);
+
+    let in_commit = git(&repo, &["show", "--name-only", "--format=", "HEAD"]);
+    assert_eq!(in_commit.trim(), "Site/r[1].cfg");
+    let status = git(&repo, &["status", "--porcelain"]);
+    assert!(status.contains("M Site/r1.cfg"), "{status}");
+}
+
+#[test]
+fn a_thousand_hosts_do_not_ride_on_the_command_line() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let repo = repository(&temp);
+    let store = ConfigStore::new(temp.path().join("configs"));
+    store.set_git_repository(Some(repo.clone()));
+    let names: Vec<String> = (0..1500)
+        .map(|n| format!("router-with-a-long-name-{n:04}"))
+        .collect();
+    for name in &names {
+        kept(&store, name, &format!("hostname {name}\n"));
+    }
+    let hosts: Vec<HostId> = names.iter().map(|name| host(name)).collect();
+    let (count, files) = committed(store.commit_run("ws", &hosts, "Config backup"));
+    assert_eq!((count, files.len()), (1500, 1500));
+    assert_eq!(commits(&repo), 1);
+}
+
+#[test]
+fn a_hook_that_never_ends_is_killed_and_reported() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let repo = repository(&temp);
+    pre_commit_hook(&repo, "sleep 30");
+    let store = ConfigStore::new(temp.path().join("configs"));
+    store.set_git_repository(Some(repo.clone()));
+    store.set_git_timeout(std::time::Duration::from_secs(2));
+    kept(&store, "r1", "hostname r1\n");
+
+    let started = std::time::Instant::now();
+    match store.commit_run("ws", &[host("r1")], "Config backup") {
+        Some(GitOutcome::Failed { reason }) => {
+            assert!(reason.contains("did not finish within 2 s"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    assert_eq!(commits(&repo), 0);
+}
+
+#[test]
+fn a_refused_commit_leaves_nothing_staged() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let repo = repository(&temp);
+    pre_commit_hook(&repo, "echo refused >&2\nexit 1");
+    fs::write(repo.join("staged.txt"), "staged\n").unwrap();
+    git(&repo, &["add", "staged.txt"]);
+    let store = ConfigStore::new(temp.path().join("configs"));
+    store.set_git_repository(Some(repo.clone()));
+    kept(&store, "r1", "hostname r1\n");
+
+    match store.commit_run("ws", &[host("r1")], "Config backup") {
+        Some(GitOutcome::Failed { reason }) => assert!(reason.contains("commit"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    let status = git(&repo, &["status", "--porcelain"]);
+    assert!(status.contains("A  staged.txt"), "{status}");
+    assert!(status.contains("?? Site/"), "{status}");
+    assert!(!status.contains("A  Site"), "{status}");
+}
