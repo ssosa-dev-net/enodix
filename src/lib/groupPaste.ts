@@ -19,7 +19,12 @@ import { invoke } from "@tauri-apps/api/core";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { Layout, TabId } from "./layout";
-import { approvePaste, forgetPaste, planGroupPaste } from "./paste";
+import {
+  approvePaste,
+  forgetPaste,
+  planGroupPaste,
+  planSessionsPaste,
+} from "./paste";
 import type { PasteMember } from "./PasteConfirm.svelte";
 import type { Environment, PasteSafety } from "./workspace";
 import { expandSnippetForGroup } from "./workspace";
@@ -98,16 +103,32 @@ export interface GroupPasteQuestion {
   /** Any member's text holds control characters (shown as marks). */
   controls: boolean;
   markerRemoved: boolean;
+  /** Whose members they are: the group's, or the sessions the window
+   * shows (#119). */
+  scope: "group" | "shown";
 }
 
 /** A window's terminal, as a member's lines go through it. */
 export interface MemberTerminal {
   sessionId(): number | null;
+  /** `group` false: a part of a paste to the sessions shown (#119). */
   pasteLines(
     lines: string[],
     lineDelayMs: number,
     token: string,
+    group?: boolean,
   ): Promise<void>;
+}
+
+/** A session this window shows, as the command window's "shown" target
+ * names it (#119). */
+export interface ShownSession {
+  tab: TabId;
+  session: number;
+  name: string;
+  /** What the window shows for it, for the question only: the core plans
+   * from its own record. */
+  safety: PasteSafety;
 }
 
 /** What a window lends the group's pastes. */
@@ -123,6 +144,9 @@ export interface GroupPasteHooks {
    * group changed while it was open. */
   withdraw: () => void;
   failed: (reason: unknown) => void;
+  /** Says why a paste to the sessions shown (#119) failed; `failed` when
+   * not given, which speaks of the group. */
+  failedShown?: (reason: unknown) => void;
 }
 
 /**
@@ -215,8 +239,88 @@ export class GroupPaste {
     );
   }
 
-  #queue(send: () => Promise<void>) {
-    this.#chain = this.#chain.then(send).catch(this.hooks.failed);
+  /**
+   * Pastes `text` into the sessions this window shows (#119, the command
+   * window's third target), asked from the tab `from`: the core plans it
+   * once for all of them (`paste_plan_sessions`), so the production
+   * question and the line-break question apply as to a group paste, asked
+   * once over `from`. Then each session gets its lines through its own
+   * terminal as a paste of its own, `Stop` stopping them all. These
+   * sessions are not the group: no revision is checked. A session that
+   * ends or reconnects meanwhile makes the core refuse the plan's remaining
+   * lines for every session (the plan is dropped), said in each terminal.
+   * The shown target ignores a host's wait for the prompt, as a group paste
+   * does: only the line delay is kept.
+   */
+  pasteShown(from: TabId, shown: ShownSession[], text: string) {
+    this.#queue(
+      () => this.#sendShown(from, shown, text),
+      this.hooks.failedShown ?? this.hooks.failed,
+    );
+  }
+
+  async #sendShown(from: TabId, shown: ShownSession[], text: string) {
+    const failed = this.hooks.failedShown ?? this.hooks.failed;
+    // Only what can take a paste now.
+    const sessions = shown.filter(
+      (each) =>
+        this.hooks.ready(each.tab) && !!this.#terminal(each.tab, each.session),
+    );
+    if (sessions.length === 0)
+      throw "no session shown in this window is connected, so nothing was pasted";
+    const plan = await planSessionsPaste(
+      sessions.map((each) => ({ session: each.session, text })),
+    );
+    for (const [index, each] of sessions.entries()) {
+      if (plan.members[index].unencodable !== "") {
+        void forgetPaste(plan.token);
+        throw `${each.name}'s encoding cannot hold ${plan.members[index].unencodableShown}, so nothing was pasted`;
+      }
+    }
+    if (plan.confirm) {
+      const send = await this.hooks.ask(from, {
+        text: plan.members[0].shown,
+        lineCount: plan.members[0].lines.length,
+        scope: "shown",
+        environment: plan.environment,
+        controls: plan.members.some((each) => each.controls),
+        markerRemoved: plan.members.some((each) => each.markerRemoved),
+        members: sessions.map((each, index) => ({
+          name: each.name,
+          environment: each.safety.environment,
+          lineDelayMs: plan.members[index].lineDelayMs,
+          text: null,
+        })),
+      });
+      if (!send) {
+        void forgetPaste(plan.token);
+        return;
+      }
+      if (!(await approvePaste(plan.token)))
+        throw "the paste was not sent: it waited too long; paste again";
+    }
+    for (const [index, each] of sessions.entries()) {
+      const terminal = this.#terminal(each.tab, each.session);
+      if (!terminal) {
+        failed(`${each.name} closed before it got the paste`);
+        continue;
+      }
+      terminal
+        .pasteLines(
+          plan.members[index].lines,
+          plan.members[index].lineDelayMs,
+          plan.token,
+          false,
+        )
+        .catch(failed);
+    }
+  }
+
+  #queue(
+    send: () => Promise<void>,
+    failed: (reason: unknown) => void = this.hooks.failed,
+  ) {
+    this.#chain = this.#chain.then(send).catch(failed);
   }
 
   async #send(
@@ -252,6 +356,7 @@ export class GroupPaste {
           send = await this.hooks.ask(from, {
             text: shown,
             lineCount: plan.members[0].lines.length,
+            scope: "group",
             environment: plan.environment,
             controls: plan.members.some((each) => each.controls),
             markerRemoved: plan.members.some((each) => each.markerRemoved),

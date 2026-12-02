@@ -566,6 +566,9 @@ reconnect|new-connection|multi-send|end-group|send-break]`, Escape/outside click
   changes in `pending` and reapplies them over every answer from the
   core, so an older answer cannot undo a newer change. Smoke:
   `sidePanels` (widens the window to 1400 px).
+- Command window (#119): `CommandBar.svelte` is the row above the button
+  bar in the main window (`.window` grid rows `1fr auto auto auto`); details
+  in `terminal.md`. Tokens only (`--multi-send*` for the group target).
 - Button bar (#107): `ButtonBar.svelte` in a row between the panes and
   `StatusLine` in both windows (grid rows `1fr auto auto`); details in
   `terminal.md`. Hidden per window (main: `button_bar_hidden` preference; session windows: in memory); `interface.md`

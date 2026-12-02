@@ -375,3 +375,206 @@ describe("a group paste", () => {
     expect(failures).toHaveLength(1);
   });
 });
+
+describe("a paste to the sessions shown (the command window, #119)", () => {
+  const SHOWN = [
+    { tab: 1, session: 11, name: "edge-1", safety: SAFE },
+    { tab: 2, session: 12, name: "core-1", safety: PRODUCTION },
+  ];
+
+  /** The core's plan for sessions that are not the group: one token, asked
+   * when `ask`, a line per line. */
+  function plansSessions(ask: boolean) {
+    shell.answer("paste_plan_sessions", (args) => {
+      const members = args.members as { session: number; text: string }[];
+      return {
+        members: members.map(({ text }) => ({
+          lines: text.split(/(?<=\n)/),
+          confirm: ask,
+          lineDelayMs: 0,
+          shown: text,
+          controls: false,
+          markerRemoved: false,
+          unencodable: "",
+          unencodableShown: "",
+        })),
+        confirm: ask,
+        environment: ask ? "production" : null,
+        token: "shown-1",
+      };
+    });
+  }
+
+  function window_() {
+    const questions: {
+      tab: number;
+      question: GroupPasteQuestion;
+      answer: (send: boolean) => void;
+    }[] = [];
+    const failures: unknown[] = [];
+    const shownFailures: unknown[] = [];
+    const sent: {
+      session: number;
+      lines: string[];
+      token: string;
+      group: boolean | undefined;
+    }[] = [];
+    const terminal = (session: number): MemberTerminal => ({
+      sessionId: () => session,
+      pasteLines: async (lines, _delay, token, group) =>
+        void sent.push({ session, lines, token, group }),
+    });
+    const paste = new GroupPaste({
+      terminals: { 1: terminal(11), 2: terminal(12) },
+      ready: () => true,
+      ask: (tab, question) => {
+        const answer = pending<boolean>();
+        questions.push({ tab, question, answer: answer.resolve });
+        return answer.promise;
+      },
+      withdraw: () => {},
+      failed: (reason) => failures.push(reason),
+      failedShown: (reason) => shownFailures.push(reason),
+    });
+    return { paste, questions, failures, shownFailures, sent };
+  }
+
+  test("is planned by the core for all of them, asked once, then sent to each alone", async () => {
+    plansSessions(true);
+    const { paste, questions, sent } = window_();
+    paste.pasteShown(1, SHOWN, "reload\n");
+    await settle();
+    expect(shell.called("paste_plan_sessions")[0].args).toEqual({
+      members: [
+        { session: 11, text: "reload\n" },
+        { session: 12, text: "reload\n" },
+      ],
+    });
+    expect(questions).toHaveLength(1);
+    expect(questions[0].question.scope).toBe("shown");
+    expect(questions[0].question.environment).toBe("production");
+    expect(questions[0].question.members.map((each) => each.name)).toEqual([
+      "edge-1",
+      "core-1",
+    ]);
+    // Nothing went anywhere, and nothing was approved, before the answer.
+    expect(sent).toEqual([]);
+    expect(shell.called("paste_approve")).toEqual([]);
+
+    questions[0].answer(true);
+    await settle();
+    expect(shell.called("paste_approve").map((call) => call.args)).toEqual([
+      { token: "shown-1" },
+    ]);
+    // Each session's lines through its own terminal, as a paste of its own
+    // (`group` false), never through the group's send.
+    expect(sent).toEqual([
+      { session: 11, lines: ["reload\n"], token: "shown-1", group: false },
+      { session: 12, lines: ["reload\n"], token: "shown-1", group: false },
+    ]);
+    expect(shell.called("group_paste_send")).toEqual([]);
+    expect(shell.called("group_members")).toEqual([]);
+  });
+
+  test("answered Cancel sends nothing and forgets the plan", async () => {
+    plansSessions(true);
+    const { paste, questions, sent, shownFailures } = window_();
+    shell.answer("paste_forget", () => undefined);
+    paste.pasteShown(1, SHOWN, "reload\n");
+    await settle();
+    questions[0].answer(false);
+    await settle();
+    expect(sent).toEqual([]);
+    expect(shownFailures).toEqual([]);
+    expect(shell.called("paste_forget").map((call) => call.args)).toEqual([
+      { token: "shown-1" },
+    ]);
+  });
+
+  test("a plan that does not ask is sent at once", async () => {
+    plansSessions(false);
+    const { paste, questions, sent } = window_();
+    paste.pasteShown(1, SHOWN, "show clock\n");
+    await settle();
+    expect(questions).toEqual([]);
+    expect(shell.called("paste_approve")).toEqual([]);
+    expect(sent.map((each) => each.session)).toEqual([11, 12]);
+  });
+
+  test("a yes the core does not take sends nothing", async () => {
+    plansSessions(true);
+    shell.answer("paste_approve", () => false);
+    const { paste, questions, sent, shownFailures, failures } = window_();
+    paste.pasteShown(1, SHOWN, "reload\n");
+    await settle();
+    questions[0].answer(true);
+    await settle();
+    expect(sent).toEqual([]);
+    // Said as the shown sessions', not the group's.
+    expect(shownFailures).toHaveLength(1);
+    expect(failures).toEqual([]);
+  });
+
+  test("a session whose encoding cannot hold the text stops the whole paste", async () => {
+    shell.answer("paste_plan_sessions", () => ({
+      members: [
+        {
+          lines: ["x\n"],
+          confirm: false,
+          lineDelayMs: 0,
+          shown: "x\n",
+          controls: false,
+          markerRemoved: false,
+          unencodable: "€",
+          unencodableShown: "€ (U+20AC)",
+        },
+        {
+          lines: ["x\n"],
+          confirm: false,
+          lineDelayMs: 0,
+          shown: "x\n",
+          controls: false,
+          markerRemoved: false,
+          unencodable: "",
+          unencodableShown: "",
+        },
+      ],
+      confirm: false,
+      environment: null,
+      token: "shown-2",
+    }));
+    const { paste, sent, shownFailures } = window_();
+    paste.pasteShown(1, SHOWN, "x\n");
+    await settle();
+    expect(sent).toEqual([]);
+    expect(shownFailures).toEqual([
+      "edge-1's encoding cannot hold € (U+20AC), so nothing was pasted",
+    ]);
+  });
+
+  test("sessions with no terminal here or no connection are left out, and none left is said", async () => {
+    plansSessions(false);
+    const { paste, sent, shownFailures } = window_();
+    paste.pasteShown(
+      1,
+      [...SHOWN, { tab: 3, session: 13, name: "gone", safety: SAFE }],
+      "show clock\n",
+    );
+    await settle();
+    expect(shell.called("paste_plan_sessions")[0].args).toEqual({
+      members: [
+        { session: 11, text: "show clock\n" },
+        { session: 12, text: "show clock\n" },
+      ],
+    });
+    expect(sent).toHaveLength(2);
+
+    paste.pasteShown(
+      3,
+      [{ tab: 3, session: 13, name: "gone", safety: SAFE }],
+      "x\n",
+    );
+    await settle();
+    expect(shownFailures).toHaveLength(1);
+  });
+});

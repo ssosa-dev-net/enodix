@@ -901,6 +901,7 @@
     lines: string[],
     lineDelayMs: number,
     token: string,
+    group: boolean,
   ) => Promise<void> = async () => {};
 
   /**
@@ -910,13 +911,20 @@
    * its tab leaves the group (#123; the shell refuses such a line too).
    * Resolves once the last line is sent (or it stopped). `token`: the
    * group plan's, which every line goes out with (#116).
+   *
+   * `group` false (#119): this session's part of a paste to the sessions a
+   * window shows, which are not the group: the lines go out as a paste of
+   * this session alone (the plan's own kind), do not stop when the tab is
+   * not in the group, and Stop or a typed key stops every session's part
+   * together, as for a group.
    */
   export function pasteLines(
     lines: string[],
     lineDelayMs: number,
     token: string,
+    group = true,
   ): Promise<void> {
-    return sendLines(lines, lineDelayMs, token);
+    return sendLines(lines, lineDelayMs, token, group);
   }
 
   /** The core's id for the session, once it has opened. */
@@ -1440,6 +1448,7 @@
       token: string,
       waitPromptSecs = 0,
       name = "",
+      together = group,
     ) => {
       // One id for the paste: the core refuses all of it or none.
       const id = newPasteId();
@@ -1472,7 +1481,7 @@
       if (shows) {
         pasteEnded = null;
         pasteRun = { name, lines: lines.length, sent: 0, waiting: false };
-        if (group) {
+        if (together) {
           // Every member's part stops together.
           const stops = groupStops.get(token) ?? new Set<() => void>();
           stops.add(stopHere);
@@ -1544,7 +1553,7 @@
         if (shows) {
           pasteRun = null;
           stopPasteNow = () => {};
-          if (group) {
+          if (together) {
             const stops = groupStops.get(token);
             stops?.delete(stopHere);
             if (stops?.size === 0) groupStops.delete(token);
@@ -1576,8 +1585,10 @@
       }
       void queuePaste(() => sendPaste(text));
     };
-    sendLines = (lines, lineDelayMs, token) =>
-      queuePaste(() => pasteEach(lines, lineDelayMs, true, token));
+    sendLines = (lines, lineDelayMs, token, group) =>
+      queuePaste(() =>
+        pasteEach(lines, lineDelayMs, group, token, 0, "", true),
+      );
     const paste = async () => {
       try {
         pasteText(await navigator.clipboard.readText());

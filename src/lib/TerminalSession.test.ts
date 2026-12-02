@@ -2371,6 +2371,38 @@ describe("a paste in flight", () => {
     expect(bar()).toBeNull();
   });
 
+  test("a part of a paste to the sessions shown goes out as this session's own paste, and Stop stops every part (#119)", async () => {
+    // Not in the group: its lines are not group lines, and the tab need
+    // not be a member.
+    const tab = await openTab();
+    await tab.connect();
+    const parts = tab.terminal as unknown as {
+      pasteLines(
+        l: string[],
+        d: number,
+        t: string,
+        group: boolean,
+      ): Promise<void>;
+    };
+    const first = parts.pasteLines(THREE, 5000, "shown-1", false);
+    const second = parts.pasteLines(THREE, 5000, "shown-1", false);
+    await settle();
+    expect(members_sent()).toEqual([]);
+    expect(pasted()).toHaveLength(1);
+    expect(
+      shell
+        .called("session_input")
+        .filter((call) => call.args.origin === "pasted")
+        .map((call) => call.args.token),
+    ).toEqual(["shown-1"]);
+    bar()!.querySelector<HTMLButtonElement>("[data-paste-stop]")!.click();
+    await Promise.all([first, second]);
+    await settle();
+    // The part not begun found the token stopped and sent nothing.
+    expect(pasted()).toHaveLength(1);
+    expect(bar()).toBeNull();
+  });
+
   test("a host that does not wait for the prompt sends the lines at once", async () => {
     await pasteThree(0);
     expect(pasted()).toHaveLength(3);

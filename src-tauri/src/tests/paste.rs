@@ -125,6 +125,49 @@ fn a_production_hosts_paste_asks_whatever_the_window_claims_and_waits_for_the_ye
 }
 
 #[test]
+fn a_paste_planned_for_the_sessions_shown_is_asked_on_production_and_sent_as_planned() {
+    // The command window's third target (#119): several sessions that are
+    // not the multi-send group, one plan, one token.
+    let server = block_on(TestSshServer::start());
+    let (_temp, root) = workspace(&server, "environment: production\n");
+    let app = TestApp::start();
+    let mut session = connect(&app, &root);
+
+    let planned = app.call(
+        "paste_plan_sessions",
+        json!({ "members": [{ "session": session.id, "text": "shown-line\n" }] }),
+    );
+    // The core knows the host is production, whatever the window says.
+    assert_eq!(planned["confirm"], true, "{planned}");
+    assert_eq!(planned["members"][0]["lines"], json!(["shown-line\n"]));
+    // A session named twice is planned once.
+    let twice = app.call(
+        "paste_plan_sessions",
+        json!({ "members": [
+            { "session": session.id, "text": "shown-line\n" },
+            { "session": session.id, "text": "shown-line\n" },
+        ] }),
+    );
+    assert_eq!(twice["members"].as_array().unwrap().len(), 1, "{twice}");
+    let token = planned["token"].clone();
+    session.send_with(b"shown-line\r", "pasted", token.clone());
+    let shown = after_marker(&mut session, "marker-one");
+    assert!(!shown.contains("shown-line"), "{shown}");
+
+    assert_eq!(
+        app.call("paste_approve", json!({ "token": token })),
+        json!(true)
+    );
+    // As a paste of that session alone; not as a group paste.
+    session.send_with(b"shown-line\r", "group-paste", token.clone());
+    let shown = after_marker(&mut session, "marker-two");
+    assert!(!shown.contains("shown-line"), "{shown}");
+    session.send_with(b"shown-line\r", "pasted", token);
+    session.output_showing("shown-line");
+    session.close();
+}
+
+#[test]
 fn a_cancelled_paste_sends_nothing() {
     let server = block_on(TestSshServer::start());
     let (_temp, root) = workspace(&server, "");

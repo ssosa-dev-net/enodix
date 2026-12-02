@@ -70,6 +70,41 @@ the members as they are when you press **Paste**: if someone joins or leaves,
 a member closes, or the group ends while the card is open, the card closes,
 nothing is sent and a message says so. Paste again.
 
+## Write first, then send: the command window
+
+Typed keys reach every member as they are typed, mistakes included. The
+command window is the other way: press Ctrl+Shift+Y (or choose **Command
+window** in the palette, Ctrl+K) and a bar opens under the terminals with a
+field. Write a line, or several, and correct it there; **nothing is sent until
+Enter**. Shift+Enter starts a new line in the field. Up (on the first line)
+and Down (on the last) walk what you sent before in this window, and a line
+recalled is sent only when you press Enter again. Escape closes the bar and
+hands the keys back to the terminal; what you wrote and the history stay
+until the window closes (about the last hundred lines, in memory only, never
+saved). The history records everything you send, including a password or an
+enable secret typed at a prompt, and Up recalls it in clear text: type those
+in the terminal, not in the command window, or close the window afterwards.
+
+The bar says where Enter sends the text:
+
+- **This session**: the session that is active, alone, even if it is a member
+  of the group;
+- **Multi-send group**: every connected member, from the active session,
+  which has to be a member;
+- **Shown here**: the sessions this window shows, one per pane (the active tab
+  of each), with no group needed. Sessions in a session window or in a tab
+  that is not on screen are not reached.
+
+Each target shows how many sessions it reaches, and one that reaches none
+says why and cannot be sent to. Every send is a paste: the text goes out one
+line at a time, ends with its line break, and the same questions apply as for
+any paste. A paste to the group or to the sessions shown asks once (a card
+that lists the sessions) when any of them is a production host, when the text
+holds control characters, and for a line break unless you turned **Ask before
+pasting more than one line** off; a line sent to one session asks only on a
+production host. The bar with **Stop** appears for a paste of several lines,
+and Stop, or a key typed in a terminal, stops every session's part.
+
 ## Production devices
 
 Adding a production host to the group asks first. The card is headed **Add

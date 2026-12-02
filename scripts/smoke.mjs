@@ -19641,6 +19641,141 @@ async function multiSend({
   if (await ran(a, "multisend4")) fail("typing still reached the old member");
   await show(b);
   step("ending the group removed the markers and made typing local again");
+
+  // The command window (#119): a line is written and corrected first and
+  // sent on Enter, to this session, the group or the sessions shown, by the
+  // paste path (the card asks where the core says).
+  const bar = () => exists("[data-command-window]");
+  // The field's text while it has the keys (null when they are elsewhere).
+  const field = () =>
+    evaluate(
+      `document.activeElement?.matches("[data-command-input]") ? document.activeElement.value : null`,
+    );
+  // The field's text wherever the keys are.
+  const fieldText = () =>
+    evaluate(`document.querySelector("[data-command-input]")?.value ?? null`);
+  // A click in the field, as a user gives it the keys back.
+  const intoField = async () => {
+    await clickOn("[data-command-input]");
+    await until(
+      "the keys in the command window",
+      async () => (await field()) !== null,
+    );
+  };
+  const targetOption = (target) => `[data-command-target-option=${target}]`;
+  // Sends with Enter and says yes to the card if one is asked. Looking at
+  // each tab clicks it, which hands the keys to its terminal.
+  const sendFromBar = async (word, tabs, what) => {
+    await press("Enter", "Enter", 13, 0);
+    await until(
+      `${what} asked or sent`,
+      async () =>
+        (await exists("[data-paste-confirm]")) || (await ran(tabs[0], word)),
+    );
+    if (await exists("[data-paste-confirm]")) {
+      await clickOn("[data-paste=send]");
+    }
+    for (const tab of tabs) {
+      await show(tab);
+      await until(`${what} in tab ${tab}`, () => ran(tab, word));
+    }
+  };
+  await show(b);
+  await press("Y", "KeyY", 89, CTRL | SHIFT);
+  await until(
+    "the command window open and focused",
+    async () => (await field()) === "",
+  );
+  await screenshot("command-window");
+  // Written, not sent: the line is in the field and on no terminal.
+  await type("cmdwin1");
+  await sleep(300);
+  if ((await field()) !== "cmdwin1") fail(`the field holds ${await field()}`);
+  if (await ran(b, "cmdwin1")) fail("the command window sent before Enter");
+  // This session alone: the other tabs get nothing.
+  await sendFromBar("cmdwin1", [b], "the line to this session");
+  if ((await fieldText()) !== "") {
+    fail(`the field kept a line that was sent: ${await fieldText()}`);
+  }
+  await show(a);
+  await sleep(300);
+  if (await ran(a, "cmdwin1")) fail("this session's line reached another tab");
+  await show(b);
+  // The group: both members get it, asked once if the preferences say so.
+  // The group ended above: this builds its own, each tab joined from its
+  // own header (a hidden tab's header cannot be clicked).
+  await show(a);
+  await sessionAction(evaluate, "multi-send", slot(a));
+  await show(b);
+  await sessionAction(evaluate, "multi-send", slot(b));
+  await until(
+    "a and b in the group",
+    async () => (await tabOf(a)).member && (await tabOf(b)).member,
+  );
+  // The key, pressed with the keys in a terminal, takes them into the
+  // open bar; pressed in the bar, it shuts it.
+  await focusTerminal(b);
+  await press("Y", "KeyY", 89, CTRL | SHIFT);
+  await until(
+    "the keys taken into the open command window",
+    async () => (await bar()) && (await field()) === "",
+  );
+  await press("Y", "KeyY", 89, CTRL | SHIFT);
+  await until("the command window shut", async () => !(await bar()));
+  await press("Y", "KeyY", 89, CTRL | SHIFT);
+  await until(
+    "the command window open again",
+    async () => (await bar()) && (await field()) !== null,
+  );
+  await clickOn(targetOption("group"));
+  if (
+    (await evaluate(
+      `document.querySelector(${json(targetOption("group"))}).dataset.commandTargetCount`,
+    )) !== "2"
+  )
+    fail("the group target does not count two members");
+  await intoField();
+  await type("cmdwin2");
+  await sendFromBar("cmdwin2", [a, b], "the line to the group");
+  // Up recalls what was sent; it is sent again only on Enter.
+  await intoField();
+  await press("ArrowUp", "ArrowUp", 38, 0);
+  if ((await field()) !== "cmdwin2") fail(`Up recalled ${await field()}`);
+  // The sessions shown: the visible terminals, group or not.
+  await show(b);
+  await sessionAction(evaluate, "end-group", slot(b));
+  await until(
+    "the group ended again",
+    async () => !(await exists("[data-multi-send-bar]")),
+  );
+  const visible = await evaluate(
+    `[...document.querySelectorAll(".slot[data-tab]:not([hidden])")].map((each) => Number(each.dataset.tab))`,
+  );
+  await clickOn(targetOption("shown"));
+  if (
+    (await evaluate(
+      `document.querySelector(${json(targetOption("shown"))}).dataset.commandTargetCount`,
+    )) !== String(visible.length)
+  )
+    fail(`the shown target does not count ${visible.length} sessions`);
+  await intoField();
+  await evaluate(`document.querySelector("[data-command-input]").select()`);
+  await type("cmdwin3");
+  await sendFromBar("cmdwin3", visible, "the line to the sessions shown");
+  // Escape gives the keys back to the terminal.
+  await press("Y", "KeyY", 89, CTRL | SHIFT);
+  await until(
+    "the command window open for Escape",
+    async () => (await field()) !== null,
+  );
+  await press("Escape", "Escape", 27, 0);
+  await until(
+    "the command window closed by Escape",
+    async () => !(await bar()),
+  );
+  step(
+    "the command window (Ctrl+Shift+Y) held a written line until Enter, sent it to this session alone, the group and the sessions shown through the paste path, recalled it with Up, and Escape closed it",
+  );
 }
 
 /**

@@ -27,6 +27,9 @@
      * each with its own delay; `environment` is then the strictest one.
      */
     members?: PasteMember[];
+    /** Which sessions `members` are: the multi-send group's, or the ones a
+     * window shows (#119, the command window). */
+    scope?: "group" | "shown";
     /** The paste holds control characters, shown as marks (`^[`, `^H`). */
     controls?: boolean;
     /** The bracketed-paste end marker was taken out of it. */
@@ -42,6 +45,7 @@
     environment,
     lineDelayMs,
     members,
+    scope = "group",
     controls = false,
     markerRemoved = false,
     onsend,
@@ -76,6 +80,7 @@
     class:production={environment === "production"}
     data-paste-confirm={environment ?? "none"}
     data-paste-members={members?.length}
+    data-paste-scope={members ? scope : undefined}
     onsubmit={(event) => {
       event.preventDefault();
       onsend();
@@ -86,13 +91,13 @@
         >{lineCount} {lineCount === 1 ? "line" : "lines"}</span
       >
       into {members
-        ? `${members.length} ${members.length === 1 ? "session" : "sessions"} of the multi-send group`
+        ? `${members.length} ${members.length === 1 ? "session" : "sessions"} ${scope === "shown" ? "shown in this window" : "of the multi-send group"}`
         : target}?
     </h2>
     {#if environment === "production" && members}
       <p class="warning" data-paste-production>
-        The group includes production devices. Check that they are the right
-        ones.
+        {scope === "shown" ? "These sessions include" : "The group includes"} production
+        devices. Check that they are the right ones.
       </p>
     {:else if environment === "production"}
       <p class="warning" data-paste-production>

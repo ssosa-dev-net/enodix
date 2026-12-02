@@ -92,6 +92,11 @@
   import SessionMenu, { type SessionAction } from "./lib/SessionMenu.svelte";
   import StatusLine from "./lib/StatusLine.svelte";
   import ButtonBar from "./lib/ButtonBar.svelte";
+  import CommandBar, { type Reach } from "./lib/CommandBar.svelte";
+  import {
+    commandWindow,
+    type CommandTarget,
+  } from "./lib/commandWindow.svelte";
   import { jumpHostOf } from "./lib/ways";
   import UnlockVault from "./lib/UnlockVault.svelte";
   import UpdateNotice from "./lib/UpdateNotice.svelte";
@@ -157,6 +162,7 @@
     expandForMembers,
     GroupPaste,
     onLayoutChanged,
+    type ShownSession,
   } from "./lib/groupPaste";
   import {
     changePreferences,
@@ -352,6 +358,8 @@
     lineCount: number;
     environment: Environment | null;
     members: PasteMember[];
+    /** The group's members, or the sessions shown (#119). */
+    scope: "group" | "shown";
     controls: boolean;
     markerRemoved: boolean;
     answer: (send: boolean) => void;
@@ -741,7 +749,99 @@
     failed: (error) => {
       inventory.editError = `Cannot paste to the multi-send group: ${error}`;
     },
+    failedShown: (error) => {
+      inventory.editError = `Cannot paste to the sessions shown: ${error}`;
+    },
   });
+
+  /** The command window's targets (#119): what each reaches now, or why
+   * it reaches nothing. The active session is the active pane's tab. */
+  const commandReach = $derived.by((): Record<CommandTarget, Reach> => {
+    const tab = activePane?.active ?? null;
+    const connected = (each: TabId) =>
+      !!sessions[each] &&
+      !sessions[each].restored &&
+      states[each] === "connected";
+    const shown = panes
+      .map((pane) => pane.active)
+      .filter((each): each is TabId => each !== null && connected(each));
+    const group = layout?.groupSize ?? 0;
+    return {
+      session:
+        tab !== null && connected(tab)
+          ? { count: 1, why: null }
+          : { count: 0, why: "No connected session is active." },
+      group:
+        tab === null || !inGroup(tab)
+          ? {
+              count: group,
+              why: "The active session is not in the multi-send group.",
+            }
+          : !connected(tab)
+            ? { count: group, why: "The active session is not connected." }
+            : { count: group, why: null },
+      shown:
+        shown.length > 0
+          ? { count: shown.length, why: null }
+          : { count: 0, why: "No session shown in this window is connected." },
+    };
+  });
+
+  /** Opens the command window, or closes it if the keys are in it. */
+  function toggleCommandWindow() {
+    const inside = document.activeElement?.closest("[data-command-window]");
+    if (commandWindow.open && inside) {
+      closeCommandWindow();
+      return;
+    }
+    commandWindow.open = true;
+    commandWindow.focusRequest += 1;
+  }
+
+  function closeCommandWindow() {
+    commandWindow.open = false;
+    requestKeys();
+  }
+
+  /**
+   * Enter in the command window (#119): the text goes where the user chose
+   * by the window's own paste paths, so the production question and the
+   * line-break question apply. This session alone is a paste into it
+   * (`sendText`), the group a group paste from it, the sessions shown one
+   * plan for all of them (`GroupPaste.pasteShown`, planned by the core).
+   */
+  function sendCommand(text: string, target: CommandTarget): boolean {
+    const tab = activePane?.active ?? null;
+    if (target === "shown") {
+      const shown: ShownSession[] = [];
+      for (const pane of panes) {
+        const each = pane.active;
+        const session = each === null ? null : sessions[each];
+        const id = each === null ? null : terminals[each]?.sessionId();
+        if (each === null || !session || session.restored) continue;
+        if (states[each] !== "connected" || id == null) continue;
+        shown.push({
+          tab: each,
+          session: id,
+          name: session.name,
+          safety: safetyOf(session),
+        });
+      }
+      if (shown.length === 0 || tab === null) return false;
+      // The question is shown over the active session, or the first.
+      const over = shown.some((each) => each.tab === tab) ? tab : shown[0].tab;
+      groupPaste.pasteShown(over, shown, text);
+    } else if (tab === null) {
+      return false;
+    } else if (target === "group") {
+      if (!inGroup(tab)) return false;
+      groupPaste.paste(tab, text);
+    } else if (!terminals[tab]?.sendText(text)) {
+      inventory.editError = "Cannot send: the session is no longer connected.";
+      return false;
+    }
+    return true;
+  }
 
   // The group changed in another window: its markers and size here too.
   void onLayoutChanged((next) => adopt(next));
@@ -1433,6 +1533,18 @@
       detail: "Ctrl+Shift+B",
       icon: PanelLeft,
       run: toggleSideView,
+    },
+    {
+      id: "command-window",
+      label: "Command window",
+      words: "send line type write multi-send broadcast all sessions shown",
+      detail: "Write a line, then send it · Ctrl+Shift+Y",
+      icon: SquareTerminal,
+      run: () => {
+        commandWindow.open = true;
+        // After the palette has closed and handed its focus back.
+        setTimeout(() => (commandWindow.focusRequest += 1), 0);
+      },
     },
     {
       id: "local-shell",
@@ -2308,6 +2420,8 @@
         case "details":
           if (inventory.details) return closeDetails;
           return inventory.selected ? () => showDetails() : null;
+        case "command-window":
+          return toggleCommandWindow;
       }
       const snippet = bound.snippet;
       if (snippet !== null) {
@@ -2539,6 +2653,7 @@
                 environment={question.environment}
                 lineDelayMs={0}
                 members={question.members}
+                scope={question.scope}
                 controls={question.controls}
                 markerRemoved={question.markerRemoved}
                 onsend={() => question.answer(true)}
@@ -2818,6 +2933,14 @@
       </div>
     {/if}
   </div>
+  {#if commandWindow.open}
+    <CommandBar
+      cmd={commandWindow}
+      reach={commandReach}
+      onsend={sendCommand}
+      onclose={closeCommandWindow}
+    />
+  {/if}
   <ButtonBar
     source={buttonSource}
     hidden={preferences.current.buttonBarHidden}
@@ -3046,7 +3169,7 @@
   .window {
     height: 100%;
     display: grid;
-    grid-template-rows: minmax(0, 1fr) auto auto;
+    grid-template-rows: minmax(0, 1fr) auto auto auto;
   }
 
   .layout {

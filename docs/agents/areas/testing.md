@@ -173,7 +173,9 @@ The core's integration tests and their support, the interface tests, the contain
   `keyBindings.test.ts` (`typedLetter`, `chordsOf`, `bindingOf` on QWERTY,
   AZERTY, Dvorak and Russian), `groupPaste.test.ts` (the group changing
   while asked, before asking, or unseen by the window sends nothing; lines
-  from other windows), `HostTree.test.ts` (#146: a tree of 5,100 rows
+  from other windows; #119: a paste to the sessions shown), `CommandBar.test.ts`
+  (#119: nothing sent before Enter, Shift+Enter, history, a target that
+  reaches nothing), `HostTree.test.ts` (#146: a tree of 5,100 rows
   puts a screenful in the page and the scrolled-to rows when scrolled, a
   host selected far below is scrolled to, a small tree keeps every row,
   rows say their place among all (`aria-posinset`/`aria-setsize`), words

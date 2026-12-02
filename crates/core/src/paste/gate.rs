@@ -1,7 +1,8 @@
 //! The paste question, enforced (#116): a paste reaches a device only as
 //! the core planned it, with the token the core gave for that plan.
 //!
-//! Planning a paste ([`PasteGate::plan`], [`PasteGate::plan_group`]) uses
+//! Planning a paste ([`PasteGate::plan`], [`PasteGate::plan_group`],
+//! [`PasteGate::plan_sessions`]) uses
 //! the core's own record of each session ([`SessionNow::of`]: the
 //! environment and line delay [`crate::session::SessionRecords::paste_safety`]
 //! gives, the encoding the open session writes in, never what the window
@@ -236,6 +237,35 @@ impl PasteGate {
         rules: PasteRules,
         revision: u64,
     ) -> GatedGroupPastePlan {
+        self.plan_many(members, rules, Some(revision))
+    }
+
+    /// Plans one text for several sessions that are not the multi-send
+    /// group (#119: the sessions a window shows, for its command window):
+    /// asked once for all, as a group paste is (production, a line break
+    /// under the multi-line preference, control characters), with one token
+    /// for every session's lines. Unlike a group paste, each session's lines
+    /// go out as a paste of that session alone (`group: None` in
+    /// [`Self::pasted`]) and no group's revision is checked. Each session
+    /// is given its text.
+    pub fn plan_sessions(
+        &self,
+        members: &[(SessionId, &str, SessionNow)],
+        rules: PasteRules,
+    ) -> GatedGroupPastePlan {
+        let members: Vec<(SessionId, Option<&str>, SessionNow)> = members
+            .iter()
+            .map(|(session, text, now)| (*session, Some(*text), *now))
+            .collect();
+        self.plan_many(&members, rules, None)
+    }
+
+    fn plan_many(
+        &self,
+        members: &[(SessionId, Option<&str>, SessionNow)],
+        rules: PasteRules,
+        revision: Option<u64>,
+    ) -> GatedGroupPastePlan {
         let common = members.iter().find_map(|(_, text, _)| *text).unwrap_or("");
         let all: Vec<(&str, PasteSafety)> = members
             .iter()
@@ -266,7 +296,7 @@ impl PasteGate {
             .zip(&plan.members)
             .map(|((session, _, now), member)| (*session, (member.lines.clone(), *now)))
             .collect();
-        let token = self.keep(sessions, Some(revision), !plan.confirm, refused);
+        let token = self.keep(sessions, revision, !plan.confirm, refused);
         GatedGroupPastePlan { plan, token }
     }
 
