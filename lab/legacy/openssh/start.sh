@@ -68,7 +68,6 @@ Ciphers ${cipher}
 MACs ${mac}
 PasswordAuthentication yes
 PermitRootLogin no
-UsePAM no
 UseDNS no
 PrintMotd no
 EOF

@@ -15,10 +15,12 @@
 //! - switch on: the session connects and the negotiated algorithms (the
 //!   header's "Legacy crypto" mark) name the set's algorithms. Exceptions:
 //!   the MD5-only node fails the same way ("even with legacy crypto on"),
-//!   and the 1024-bit group exchange node either refuses the group
-//!   (the session takes groups of 2048 bits and more) or, as OpenSSH does
-//!   when its moduli are all too small for the client's range, connects
-//!   with a group of its own: the note says which happened;
+//!   and the 1024-bit group exchange node, whose OpenSSH sshd (7.0 and
+//!   later) never sends a group under 2048 bits and falls back to a
+//!   built-in one, is expected to connect: this checks that fallback. The
+//!   core's refusal of a 1024-bit group (`refused_group_size`) is kept as
+//!   an accepted alternative, but no lab node is expected to produce it:
+//!   `tests/group_exchange.rs` covers it in-process;
 //! - MD5-only: what the core gives the app to offer the system ssh client
 //!   (`unsupported_even_with_legacy_crypto`, then `system_ssh_target`).
 //!   Logging in with that client in a tab is the interface's and stays a
@@ -26,7 +28,7 @@
 
 use enodix_core::session::{
     system_ssh_target, AlgorithmKind, ClientAlgorithms, CloseReason, NegotiationFailure, OpenError,
-    SessionTarget, SystemSshHost, SYSTEM_SSH_PROGRAM,
+    SessionManager, SessionTarget, SystemSshHost, SYSTEM_SSH_PROGRAM,
 };
 use enodix_core::workspace::HostId;
 use serde::Deserialize;
@@ -180,14 +182,12 @@ impl LegacyNode {
 const LEGACY_ON: &str = "-legacy-on";
 
 /// Opens the node with the switch off or on, and says how it ended.
-async fn open(
+async fn open<'a>(
     run: &LabRun,
+    manager: &'a SessionManager,
     node: &LegacyNode,
     switch_on: bool,
-) -> Result<Result<Conversation<'static>, Failure>, String> {
-    // The manager must outlive the conversation; one per call, leaked for
-    // the length of the test process (a handful per run).
-    let manager: &'static _ = Box::leak(Box::new(run.manager()));
+) -> Result<Result<Conversation<'a>, Failure>, String> {
     let stem = if switch_on {
         node.legacy_host_stem()
     } else {
@@ -239,9 +239,11 @@ pub async fn check(run: &LabRun, node: &LegacyNode) -> Outcome {
 
 async fn check_node(run: &LabRun, node: &LegacyNode) -> Result<String, String> {
     let set = node.set;
+    // One manager for the whole check; sessions end before it does.
+    let manager = run.manager();
 
     // The switch off.
-    let failure = match open(run, node, false).await? {
+    let failure = match open(run, &manager, node, false).await? {
         Ok(mut session) => {
             session.close().await?;
             return Err("the session connected with legacy crypto off".into());
@@ -293,14 +295,18 @@ async fn check_node(run: &LabRun, node: &LegacyNode) -> Result<String, String> {
 
     // The switch on.
     match set {
-        LegacySet::Md5 => md5_with_the_switch_on(run, node, &message).await,
-        LegacySet::Gex1024 => gex1024_with_the_switch_on(run, node).await,
-        _ => connects_with_the_switch_on(run, node).await,
+        LegacySet::Md5 => md5_with_the_switch_on(run, &manager, node, &message).await,
+        LegacySet::Gex1024 => gex1024_with_the_switch_on(run, &manager, node).await,
+        _ => connects_with_the_switch_on(run, &manager, node).await,
     }
 }
 
-async fn connects_with_the_switch_on(run: &LabRun, node: &LegacyNode) -> Result<String, String> {
-    let mut session = open(run, node, true)
+async fn connects_with_the_switch_on(
+    run: &LabRun,
+    manager: &SessionManager,
+    node: &LegacyNode,
+) -> Result<String, String> {
+    let mut session = open(run, manager, node, true)
         .await?
         .map_err(|failure| format!("with legacy crypto on, did not connect: {failure}"))?;
     let hops = session.algorithms.len();
@@ -328,12 +334,17 @@ async fn connects_with_the_switch_on(run: &LabRun, node: &LegacyNode) -> Result<
     ))
 }
 
-/// The core takes groups of 2048 bits and more with the switch on. A node
-/// whose moduli are all 1024 bits is refused for the group size, or, when
-/// its sshd falls back to a built-in group, connects: both are told apart
-/// in the note.
-async fn gex1024_with_the_switch_on(run: &LabRun, node: &LegacyNode) -> Result<String, String> {
-    match open(run, node, true).await? {
+/// A node whose moduli are all 1024 bits: OpenSSH 7.x clamps the group
+/// size to at least 2048 and, with no modulus in the client's range,
+/// falls back to a built-in group, so the expected outcome is a connection
+/// (this checks the fallback). A refusal for the 1024-bit group, which the
+/// core's own tests cover, is accepted too; the note says which happened.
+async fn gex1024_with_the_switch_on(
+    run: &LabRun,
+    manager: &SessionManager,
+    node: &LegacyNode,
+) -> Result<String, String> {
+    match open(run, manager, node, true).await? {
         Ok(mut session) => {
             let used = session.algorithms.last().cloned();
             session.close().await?;
@@ -371,10 +382,11 @@ async fn gex1024_with_the_switch_on(run: &LabRun, node: &LegacyNode) -> Result<S
 
 async fn md5_with_the_switch_on(
     run: &LabRun,
+    manager: &SessionManager,
     node: &LegacyNode,
     off_message: &str,
 ) -> Result<String, String> {
-    let failure = match open(run, node, true).await? {
+    let failure = match open(run, manager, node, true).await? {
         Ok(mut session) => {
             session.close().await?;
             return Err(

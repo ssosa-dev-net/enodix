@@ -494,9 +494,9 @@ The core's integration tests and their support, the interface tests, the contain
   `legacy_nodes`): switch off, a `NegotiationFailure` of the set's kind that
   lists the node's algorithm and has `legacy_crypto_would_help()` (md5: it
   does not, `unsupported_even_with_legacy_crypto()` is the MAC); switch on,
-  `NegotiatedAlgorithms.legacy` names the set (gex1024: refused for its
-  group size or connected through the sshd's fallback group, whichever
-  happens is in the note; md5: refused again and `system_ssh_target` built for
+  `NegotiatedAlgorithms.legacy` names the set (gex1024: the node checks the sshd's fallback to a built-in group, as OpenSSH 7.x never sends a
+  group under 2048 bits; the 1024-bit refusal (`refused_group_size`) is accepted if it happens but
+  covered only in-process, `tests/group_exchange.rs`; md5: refused again and `system_ssh_target` built for
   the node, because `Profiles::system_ssh_host` refuses a host behind the jump
   host). The check's logic runs on every `cargo test` against in-process
   servers (`the_legacy_check_*` in `containerlab.rs`: group1, dss, aes128-cbc,
