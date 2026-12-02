@@ -296,6 +296,17 @@ connection, so it reconnects by itself; one the device closes does not.
   that cannot be written is said on the terminal. These three keys belong
   to the app: a snippet or shortcut that an older version bound to
   Ctrl+Shift+A, K or X is dropped, so bind it to another key.
+- **Hex view**: the session menu (and the tab's right-click menu) has
+  **Hex view**, which opens a panel over the bottom of the terminal with the
+  raw bytes the session received: the offset, 16 bytes in hex and the
+  printable ASCII (a dot for any other byte), to debug a device or a
+  terminal that sends something odd. It keeps the last 64 KiB received
+  (counted from when the session started, so it also shows what came before
+  you opened it); older bytes drop off. **Pause** stops capturing and
+  **Resume** goes on, **Copy** puts the dump on the clipboard as text,
+  **Clear** forgets the captured bytes and Escape or the close button
+  hides the panel. It is display only: nothing is sent to the device, and
+  the terminal and the session log are not changed.
 - **Copy**: Ctrl+Shift+C or Ctrl+Insert. Ctrl+C copies only while text is
   selected; otherwise it goes to the device as usual. In **Preferences**,
   **Copy text when it is selected** copies as soon as you select.

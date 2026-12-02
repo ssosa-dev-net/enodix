@@ -14,6 +14,8 @@
   import { typedLetter } from "./keyBindings";
   import { scrollbackText } from "./scrollbackText";
   import { saveScrollbackText } from "./scrollback";
+  import { HexCapture } from "./hexdump";
+  import HexView from "./HexView.svelte";
   import { highlighting, highlightTerminal } from "./highlight.svelte";
   import AgentForwardingCheck from "./AgentForwardingCheck.svelte";
   import LoginBackupCheck from "./LoginBackupCheck.svelte";
@@ -716,6 +718,31 @@
     );
   }
 
+  /**
+   * The last bytes the session sent, for the hex view (#108). Kept from the
+   * start, so opening the view shows what came before; a copy only: it never
+   * holds an acknowledgement back.
+   */
+  const hexCapture = new HexCapture();
+  let hexOpen = $state(false);
+  /** Bumped (at most every 200 ms) while the hex view is open. */
+  let hexRevision = $state(0);
+  let hexTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function hexChanged() {
+    if (!hexOpen || hexTimer !== undefined) return;
+    hexTimer = setTimeout(() => {
+      hexTimer = undefined;
+      hexRevision++;
+    }, 200);
+  }
+
+  function toggleHex() {
+    hexOpen = !hexOpen;
+    if (hexOpen) hexRevision++;
+    else xterm?.focus();
+  }
+
   /** Whether the scrollback search bar is open. */
   let searching = $state(false);
   let query = $state("");
@@ -940,6 +967,17 @@
         attributes: { "data-save-scrollback": "" },
         run: () => {
           void saveScrollback();
+          back();
+        },
+      },
+      {
+        id: "hex-view",
+        label: hexOpen ? "Hide the hex view" : "Hex view",
+        title:
+          "Show the raw bytes this session received (offset, hex, ASCII); display only",
+        attributes: { "data-hex-toggle": "" },
+        run: () => {
+          toggleHex();
           back();
         },
       },
@@ -1656,6 +1694,8 @@
           if (preferences.current.bell !== "off" && bells.feed(bytes))
             onbell?.();
           if (status.state === "connecting") bannerShown = true;
+          hexCapture.push(bytes);
+          hexChanged();
           deliver(bytes, consumed);
         },
         onState: (state) => {
@@ -1760,6 +1800,7 @@
         else if (adopted.kind === "adopt") discardSession(adopted.id);
       }
       stopCountdown();
+      clearTimeout(hexTimer);
       highlights.dispose();
       input?.dispose();
       webgl.dispose();
@@ -1975,6 +2016,13 @@
           reaches {groupProduction === 1 ? "it" : "them"}
         </div>
       {/if}
+    {/if}
+    {#if hexOpen}
+      <HexView
+        capture={hexCapture}
+        revision={hexRevision}
+        onclose={toggleHex}
+      />
     {/if}
     {#if searching}
       <!-- Escape from any of its controls (the bar's own key, not a widget's). -->

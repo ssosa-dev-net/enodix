@@ -1676,6 +1676,59 @@ describe("the multi-send warning is the focused member's (#117)", () => {
   });
 });
 
+// The hex view of what the session received (#108).
+describe("the hex view", () => {
+  const dumpText = () =>
+    document.querySelector<HTMLElement>("[data-hex-dump]")?.textContent ?? "";
+  const press = (id: string) =>
+    document.querySelector<HTMLElement>(`[data-hex-${id}]`)!.click();
+
+  test("shows the bytes received, also those from before it was opened", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await tab.output("hello\x1b[1m!\r\n");
+    tab.terminal
+      .actions()
+      .find((each) => each.id === "hex-view")!
+      .run();
+    flushSync();
+
+    expect(dumpText()).toContain(
+      "00000000  68 65 6c 6c 6f 1b 5b 31  6d 21 0d 0a",
+    );
+    expect(dumpText()).toContain("|hello.[1m!..|");
+    expect(document.querySelector("[data-hex-note]")?.textContent).toContain(
+      "64 KiB",
+    );
+    expect(sent()).toEqual([]);
+  });
+
+  test("Pause stops capturing, Clear forgets, and the terminal is unchanged", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    tab.terminal
+      .actions()
+      .find((each) => each.id === "hex-view")!
+      .run();
+    flushSync();
+    await tab.output("one");
+    press("pause");
+    flushSync();
+    await tab.output("two");
+    press("pause");
+    await tab.output("three");
+    press("copy");
+    press("clear");
+    await tab.output("x");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    flushSync();
+
+    expect(dumpText()).toContain("00000000  78");
+    expect(dumpText()).not.toContain("74 77");
+    expect(sent()).toEqual([]);
+  });
+});
+
 // Select all, clear and save, from the session's menu and by key (#105).
 describe("the scrollback actions", () => {
   const lines = (count: number, word = "line") =>
