@@ -51,6 +51,8 @@ export interface DialogField {
 export interface DialogRequest {
   title: string;
   message?: string;
+  /** Lines shown in a scrolling list below the message (files, hosts). */
+  list?: string[];
   fields: DialogField[];
   confirm: string;
   danger?: boolean;
@@ -1124,6 +1126,247 @@ export function remove(item: Item) {
         }),
     };
   });
+}
+
+// --- Acting on several hosts at once (#147) ---
+
+/** Shows `request` once the dialog now open has closed itself (a dialog
+ * that answers null closes after it answers, which would close this one). */
+function thenAsk(request: DialogRequest) {
+  setTimeout(() => (inventory.dialog = request), 0);
+}
+
+/** The host's name for lists, or its id when the tree has no such host. */
+function hostLabel(id: string): string {
+  const tree = inventory.workspace?.tree;
+  const host = tree ? api.findHost(tree, id) : null;
+  return host && host.name !== id ? `${host.name} (${id})` : id;
+}
+
+function countOf(count: number): string {
+  return count === 1 ? "1 host" : `${count} hosts`;
+}
+
+/** Says which hosts an action did not do, in the Hosts view's error. */
+function reportFailures(what: string, failed: api.HostFailure[]) {
+  if (failed.length === 0) return;
+  inventory.editError =
+    `${what} for ${failed.length} of the hosts: ` +
+    failed.map((each) => `${each.host} (${each.reason})`).join("; ");
+}
+
+/**
+ * Connects to each host of `selection` in a tab of its own: asks once
+ * when there are more than the core's limit, and once more when production
+ * hosts are among them (the core counts both). `open` connects one host
+ * as a click on it does; nothing joins multi-send by itself.
+ */
+export async function connectHosts(
+  selection: api.HostSelection,
+  open: (id: string) => Promise<void> | void,
+) {
+  let plan: api.ConnectPlan;
+  try {
+    plan = await api.connectPlan(selection);
+  } catch (error) {
+    inventory.editError = String(error);
+    return;
+  }
+  if (plan.hosts.length === 0) {
+    inventory.editError =
+      selection.kind === "folder"
+        ? "There are no hosts in this folder to connect to."
+        : "None of the selected hosts is in the workspace any more.";
+    return;
+  }
+  const go = async () => {
+    for (const id of plan.hosts) await open(id);
+  };
+  const askProduction = () => {
+    if (plan.production.length === 0) {
+      void go();
+      return;
+    }
+    inventory.dialog = {
+      title: "Connect to production hosts",
+      message:
+        plan.production.length === 1
+          ? "1 of the hosts is production:"
+          : `${plan.production.length} of the hosts are production:`,
+      list: plan.production.map(hostLabel),
+      fields: [],
+      confirm: `Connect to ${countOf(plan.hosts.length)}`,
+      danger: true,
+      onconfirm: async () => {
+        void go();
+        return null;
+      },
+    };
+  };
+  if (!plan.asksForCount) {
+    askProduction();
+    return;
+  }
+  inventory.dialog = {
+    title: `Connect to ${countOf(plan.hosts.length)}`,
+    message: `This opens ${plan.hosts.length} sessions, each in a tab of its own. They do not join multi-send.`,
+    fields: [],
+    confirm: `Open ${plan.hosts.length} tabs`,
+    onconfirm: async () => {
+      if (plan.production.length === 0) {
+        void go();
+      } else {
+        // Production asks again, after this dialog has closed.
+        setTimeout(askProduction, 0);
+      }
+      return null;
+    },
+  };
+}
+
+/** The settings that can be written to many hosts, as the core reads them. */
+const SETTING_LABELS: [api.ImportSetting, string][] = [
+  ["protocol", "Protocol"],
+  ["port", "Port"],
+  ["credential_profile", "Credential profile"],
+  ["jump_host", "Jump host"],
+  ["environment", "Environment"],
+  ["legacy_crypto", "Legacy crypto"],
+  ["terminal_type", "Terminal type"],
+  ["logging", "Logging"],
+  ["serial_port", "Serial port"],
+  ["baud_rate", "Baud rate"],
+  ["data_bits", "Data bits"],
+  ["parity", "Parity"],
+  ["stop_bits", "Stop bits"],
+  ["flow_control", "Flow control"],
+];
+
+/**
+ * Writes one setting to each of the hosts `ids`: asks which and what
+ * value, then lists the files that will change and asks to confirm.
+ */
+export function editSettingOf(ids: string[]) {
+  inventory.dialog = {
+    title: `Edit a setting of ${countOf(ids.length)}`,
+    fields: [
+      {
+        name: "setting",
+        label: "Setting",
+        value: SETTING_LABELS[0][0],
+        options: SETTING_LABELS.map(([value, label]) => ({ value, label })),
+      },
+      {
+        name: "value",
+        label: "Value",
+        value: "",
+        hint: "A number, a name, a choice or on/off, as a host file holds it. Leave blank to remove the setting from each host, which then inherits it.",
+      },
+    ],
+    confirm: "Review the files",
+    onconfirm: ({ setting, value }) =>
+      inDialog(async () => {
+        const edit: api.SettingEdit = {
+          setting: setting as api.ImportSetting,
+          value: value.trim() === "" ? null : value.trim(),
+        };
+        const plan = await api.settingPlan(ids, edit);
+        if (plan.willChange.length === 0) {
+          throw new Error(
+            "No file would change: every host already has this setting.",
+          );
+        }
+        const label =
+          SETTING_LABELS.find(([key]) => key === edit.setting)?.[1] ??
+          edit.setting;
+        const files = plan.willChange.length === 1 ? "file" : "files";
+        const untouched = plan.unchanged.length;
+        thenAsk({
+          title: `Write ${label} to ${plan.willChange.length} ${files}`,
+          message:
+            (edit.value === null
+              ? `${label} is removed from these files`
+              : `${label} is set to ${edit.value} in these files`) +
+            (untouched > 0
+              ? ` (${countOf(untouched)} already ${untouched === 1 ? "has" : "have"} it, and ${untouched === 1 ? "is" : "are"} left alone):`
+              : ":"),
+          list: plan.willChange,
+          fields: [],
+          confirm: `Write ${plan.willChange.length} ${files}`,
+          onconfirm: () =>
+            inDialog(async () => {
+              const written = apply(await api.writeSetting(ids, edit));
+              reportFailures(
+                "The setting could not be written",
+                written.failed,
+              );
+            }),
+        });
+      }),
+  };
+}
+
+/** Moves the hosts `ids` into a folder the user picks. */
+export function moveHostsOf(ids: string[]) {
+  const tree = inventory.workspace?.tree;
+  if (!tree) return;
+  const options = api.allFolders(tree).map((folder) => ({
+    value: folder.path,
+    label: folder.path === "" ? `${tree.name} (top)` : folder.path,
+  }));
+  inventory.dialog = {
+    title: `Move ${countOf(ids.length)}`,
+    fields: [
+      { name: "folder", label: "To folder", value: options[0].value, options },
+    ],
+    confirm: "Move",
+    onconfirm: ({ folder }) =>
+      inDialog(async () => {
+        const selected = inventory.several;
+        const relocation = await api.moveHosts(ids, folder);
+        apply(relocation);
+        // The selection follows its hosts (taking in the workspace drops the
+        // ids it no longer has, so it is put back under the new ones).
+        const to = new Map(
+          relocation.moved.map((host) => [host.from, host.to]),
+        );
+        selectHosts(selected.map((id) => to.get(id) ?? id));
+        for (const host of relocation.moved) moved(host.from, host.to);
+        const root = relocation.workspace.root;
+        if (relocation.moved.length > 0) {
+          for (const listener of hostsMovedListeners)
+            listener(relocation.moved, root);
+        }
+        inventory.moveReport =
+          relocation.left.length > 0 || relocation.notRewritten.length > 0
+            ? {
+                item: folder,
+                left: relocation.left,
+                notRewritten: relocation.notRewritten,
+              }
+            : null;
+        reportFailures("The move failed", relocation.result);
+      }),
+  };
+}
+
+/** Asks, naming the count, before deleting the hosts `ids`. */
+export function removeHostsOf(ids: string[]) {
+  const count = countOf(ids.length);
+  inventory.dialog = {
+    title: `Delete ${count}`,
+    message: `Delete ${count}? Their files are deleted:`,
+    list: ids,
+    fields: [],
+    confirm: `Delete ${count}`,
+    danger: true,
+    onconfirm: () =>
+      inDialog(async () => {
+        const answer = apply(await api.deleteHosts(ids));
+        clearSelection();
+        reportFailures("The files could not be deleted", answer.failed);
+      }),
+  };
 }
 
 // Host saves run one after another, each on the host as the last one left

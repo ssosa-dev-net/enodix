@@ -68,8 +68,12 @@ it, and the terminals in tabs and split panes.
   folders only, and under a filter only the hosts shown). The foot of the
   Hosts view says how many are selected, with a button to clear them;
   Escape in the tree clears them too. The context menu on one of them
-  offers only the jobs (Run snippet…, Run script…, Send file…, Back up
-  configs, Fill in from devices), each on exactly those hosts. A plain
+  offers Connect (a tab for each host; more than 5 ask first, production
+  hosts ask again), the jobs (Run snippet…, Run script…, Send file…, Back
+  up configs, Fill in from devices), each on exactly those hosts, and
+  Edit setting… (one setting written to each, the files that will change
+  listed first), Move to… and Delete… (which names the count). A folder's
+  menu has Connect to all hosts. A plain
   click, a drag, a right-click on another row or another workspace ends
   the selection; a host removed from the workspace leaves it. Folders are
   not part of it: Ctrl or Shift on a folder is a plain click.

@@ -375,6 +375,15 @@ See [sessions.md](sessions.md) and [multi-send.md](multi-send.md) for how this p
 
 Click a host, then **Ctrl+click** (or **Cmd+click**) to add or remove hosts, or **Shift+click** to select a range. Right-click the selection for jobs on exactly those hosts: **Run snippet…**, **Run script…**, **Send file…**, **Back up configs** and **Fill in from devices…**. **Escape** ends the selection. Dragging a host moves only that host and ends the selection.
 
+The same menu acts on the hosts themselves:
+
+- **Connect** opens each selected host in a tab of its own, as clicking **Connect** on each would. On a folder, **Connect to all hosts** does the same for every host in it and below it. More than 5 sessions ask first; production hosts among them ask once more, naming them. Nothing joins multi-send by itself.
+- **Edit setting…** writes one setting (protocol, port, credential profile, jump host, environment, legacy crypto, terminal type, logging or a serial line setting) to every selected host. A second window lists the files that will change before anything is written; hosts that already have the value are left alone. A blank value removes the setting from each host, which then inherits it again. A value no host file could hold, or a file changed outside the app since it was loaded, stops the whole edit with nothing written.
+- **Move to…** moves the hosts into a folder; the references to them (jump hosts, saved jobs) follow, as with one host. If a name is taken in that folder, nothing is moved.
+- **Delete…** asks, naming the number of hosts and listing their files, then deletes them. Deleting cannot be undone.
+
+If the file system refuses one host after the checks, the others are still done and the Hosts view names the host and the reason.
+
 ## Edit in the app
 
 Everything in a host file can be changed in the app, and the app writes the YAML for you.

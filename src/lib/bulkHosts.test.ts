@@ -1,0 +1,486 @@
+// Acting on several hosts at once (#147): the Hosts view's menu for a
+// selection and for a folder, and the dialogs behind it. The core decides
+// what a selection comes to (the shell answers `hosts_connect_plan` and the
+// rest here as it does); the page asks before it acts and shows what the
+// core says it will change.
+
+import { flushSync, mount, unmount } from "svelte";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import HostsView from "./HostsView.svelte";
+import Dialog from "./Dialog.svelte";
+import { inventory, setWorkspace } from "./inventory.svelte";
+import { fakeShell, type FakeShell } from "../test/shell";
+import type { Folder, Host, WorkspaceView } from "./workspace";
+
+const SETTINGS = {} as Folder["settings"];
+
+function host(path: string, name: string): Host {
+  return {
+    id: path ? `${path}/${name}.yaml` : `${name}.yaml`,
+    name,
+    address: "10.0.0.1",
+    vendor: null,
+    model: null,
+    serial_number: null,
+    site: null,
+    building: null,
+    room: null,
+    rack: null,
+    rack_unit: null,
+    role: null,
+    description: null,
+    tags: [],
+    custom: [],
+    settings: SETTINGS,
+  };
+}
+
+function folder(path: string, hosts: Host[], folders: Folder[] = []): Folder {
+  return {
+    name: path.split("/").pop() ?? "ws",
+    path,
+    description: null,
+    tags: [],
+    settings: SETTINGS,
+    folders,
+    hosts,
+  };
+}
+
+const TREE = folder(
+  "",
+  [],
+  [
+    folder("Madrid", [host("Madrid", "r1"), host("Madrid", "r2")]),
+    folder("Paris", [host("Paris", "p1")]),
+  ],
+);
+
+function view(tree: Folder, revision = 1): WorkspaceView {
+  return {
+    revision,
+    root: "C:/ws",
+    tree,
+    roles: [],
+    host_roles: {},
+    reconnecting_hosts: [],
+    host_safety: {},
+    filters: [],
+    problems: [],
+  } as unknown as WorkspaceView;
+}
+
+let shell: FakeShell;
+let components: ReturnType<typeof mount>[] = [];
+const opened: string[] = [];
+
+beforeEach(() => {
+  shell = fakeShell();
+  opened.length = 0;
+  setWorkspace(view(TREE));
+  inventory.expanded = { Madrid: true, Paris: true };
+});
+
+afterEach(() => {
+  for (const component of components) unmount(component);
+  components = [];
+  inventory.dialog = null;
+  setWorkspace(null);
+  document.body.innerHTML = "";
+  vi.useRealTimers();
+});
+
+function show() {
+  components.push(
+    mount(HostsView, {
+      target: document.body,
+      props: {
+        onopen: () => {},
+        onconnect: (chosen: Host) => {
+          opened.push(chosen.id);
+        },
+        ondetails: () => {},
+      },
+    }),
+  );
+  flushSync();
+}
+
+/** What a dialog in front of the window shows, mounted as `App` does. */
+function dialog() {
+  const request = inventory.dialog;
+  if (!request) return null;
+  components.push(
+    mount(Dialog, {
+      target: document.body,
+      props: { request, onclose: () => (inventory.dialog = null) },
+    }),
+  );
+  flushSync();
+  return request;
+}
+
+const settle = async () => {
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  await new Promise((done) => setTimeout(done, 5));
+  flushSync();
+};
+
+function rightClick(selector: string) {
+  document
+    .querySelector(selector)!
+    .dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
+    );
+  flushSync();
+}
+
+const entries = () =>
+  [...document.querySelectorAll<HTMLElement>("[role=menu] [data-menu]")].map(
+    (button) => button.dataset.menu,
+  );
+
+function choose(entry: string) {
+  document
+    .querySelector<HTMLElement>(`[role=menu] [data-menu=${entry}]`)!
+    .click();
+  flushSync();
+}
+
+function selectSeveral(ids: string[]) {
+  inventory.selected = null;
+  inventory.several = ids;
+  flushSync();
+}
+
+const PLAN = {
+  hosts: ["Madrid/r1.yaml", "Madrid/r2.yaml"],
+  missing: [],
+  production: [] as string[],
+  askAbove: 5,
+  asksForCount: false,
+};
+
+describe("the menu of a selection of several hosts", () => {
+  test("offers connecting, the jobs, editing a setting, moving and deleting", () => {
+    show();
+    selectSeveral(["Madrid/r1.yaml", "Paris/p1.yaml"]);
+    rightClick('[data-item="host"][data-path="Madrid/r1.yaml"]');
+    expect(entries()).toEqual([
+      "connect-all",
+      "run-snippet",
+      "run-script",
+      "send-file",
+      "back-up",
+      "enrich",
+      "edit-setting",
+      "move",
+      "delete",
+    ]);
+  });
+
+  test("a folder's menu connects to all its hosts", () => {
+    show();
+    rightClick('[data-item="folder"][data-path="Madrid"]');
+    expect(entries()).toContain("connect-all");
+  });
+});
+
+describe("connecting to a selection", () => {
+  test("opens each host the core lists, in its order, without asking", async () => {
+    shell.answer("hosts_connect_plan", () => PLAN);
+    show();
+    selectSeveral(["Madrid/r2.yaml", "Madrid/r1.yaml"]);
+    rightClick('[data-item="host"][data-path="Madrid/r1.yaml"]');
+    choose("connect-all");
+    await settle();
+    expect(shell.called("hosts_connect_plan")[0].args).toEqual({
+      selection: {
+        kind: "hosts",
+        ids: ["Madrid/r1.yaml", "Madrid/r2.yaml"],
+      },
+    });
+    expect(inventory.dialog).toBeNull();
+    expect(opened).toEqual(["Madrid/r1.yaml", "Madrid/r2.yaml"]);
+  });
+
+  test("a folder asks the core for every host of the folder", async () => {
+    shell.answer("hosts_connect_plan", () => PLAN);
+    show();
+    rightClick('[data-item="folder"][data-path="Madrid"]');
+    choose("connect-all");
+    await settle();
+    expect(shell.called("hosts_connect_plan")[0].args).toEqual({
+      selection: { kind: "folder", path: "Madrid" },
+    });
+    expect(opened).toEqual(PLAN.hosts);
+  });
+
+  test("asks once above the number the core names, and opens nothing until yes", async () => {
+    shell.answer("hosts_connect_plan", () => ({
+      ...PLAN,
+      asksForCount: true,
+    }));
+    show();
+    rightClick('[data-item="folder"][data-path="Madrid"]');
+    choose("connect-all");
+    await settle();
+    expect(opened).toEqual([]);
+    const request = dialog();
+    expect(request?.title).toBe("Connect to 2 hosts");
+    expect(request?.message).toContain("do not join multi-send");
+    document.querySelector<HTMLButtonElement>("button[type=submit]")!.click();
+    await settle();
+    expect(opened).toEqual(PLAN.hosts);
+    expect(inventory.dialog).toBeNull();
+  });
+
+  test("asks again when production hosts are among them, naming them", async () => {
+    shell.answer("hosts_connect_plan", () => ({
+      ...PLAN,
+      asksForCount: true,
+      production: ["Madrid/r2.yaml"],
+    }));
+    show();
+    rightClick('[data-item="folder"][data-path="Madrid"]');
+    choose("connect-all");
+    await settle();
+    dialog();
+    document.querySelector<HTMLButtonElement>("button[type=submit]")!.click();
+    await settle();
+    // The count was answered; production is asked next, and nothing opened.
+    expect(opened).toEqual([]);
+    const second = inventory.dialog;
+    expect(second?.title).toBe("Connect to production hosts");
+    expect(second?.danger).toBe(true);
+    expect(second?.list).toEqual(["r2 (Madrid/r2.yaml)"]);
+    await second?.onconfirm({});
+    await settle();
+    expect(opened).toEqual(PLAN.hosts);
+  });
+
+  test("production alone asks once", async () => {
+    shell.answer("hosts_connect_plan", () => ({
+      ...PLAN,
+      production: ["Madrid/r1.yaml"],
+    }));
+    show();
+    rightClick('[data-item="folder"][data-path="Madrid"]');
+    choose("connect-all");
+    await settle();
+    expect(inventory.dialog?.title).toBe("Connect to production hosts");
+    expect(opened).toEqual([]);
+  });
+
+  test("a folder without hosts says so and opens nothing", async () => {
+    shell.answer("hosts_connect_plan", () => ({ ...PLAN, hosts: [] }));
+    show();
+    rightClick('[data-item="folder"][data-path="Paris"]');
+    choose("connect-all");
+    await settle();
+    expect(inventory.editError).toContain("no hosts");
+    expect(opened).toEqual([]);
+  });
+});
+
+describe("editing a setting of several hosts", () => {
+  const ids = ["Madrid/r1.yaml", "Paris/p1.yaml"];
+
+  test("lists the files that will change before writing any", async () => {
+    shell.answer("hosts_setting_plan", () => ({
+      willChange: ["Madrid/r1.yaml"],
+      unchanged: ["Paris/p1.yaml"],
+    }));
+    shell.answer("hosts_setting_write", () => ({
+      workspace: view(TREE, 2),
+      result: {
+        written: ["Madrid/r1.yaml"],
+        unchanged: ["Paris/p1.yaml"],
+        failed: [],
+      },
+    }));
+    show();
+    selectSeveral(ids);
+    rightClick('[data-item="host"][data-path="Madrid/r1.yaml"]');
+    choose("edit-setting");
+    const first = dialog()!;
+    expect(first.title).toBe("Edit a setting of 2 hosts");
+    const result = await first.onconfirm({ setting: "port", value: " 2222 " });
+    expect(result).toBeNull();
+    expect(shell.called("hosts_setting_plan")[0].args).toEqual({
+      ids,
+      edit: { setting: "port", value: "2222" },
+    });
+    // Nothing is written until the list is confirmed.
+    expect(shell.called("hosts_setting_write")).toEqual([]);
+    await settle();
+    const review = inventory.dialog!;
+    expect(review.title).toBe("Write Port to 1 file");
+    expect(review.list).toEqual(["Madrid/r1.yaml"]);
+    expect(review.message).toContain("1 host already has it");
+    expect(await review.onconfirm({})).toBeNull();
+    expect(shell.called("hosts_setting_write")[0].args).toEqual({
+      ids,
+      setting: { setting: "port", value: "2222" },
+    });
+  });
+
+  test("a blank value removes the setting", async () => {
+    shell.answer("hosts_setting_plan", () => ({
+      willChange: ids,
+      unchanged: [],
+    }));
+    show();
+    selectSeveral(ids);
+    rightClick('[data-item="host"][data-path="Madrid/r1.yaml"]');
+    choose("edit-setting");
+    await dialog()!.onconfirm({ setting: "port", value: "  " });
+    expect(shell.called("hosts_setting_plan")[0].args).toEqual({
+      ids,
+      edit: { setting: "port", value: null },
+    });
+    await settle();
+    expect(inventory.dialog?.message).toContain("is removed");
+  });
+
+  test("says in the dialog when no file would change, or the core refuses", async () => {
+    shell.answer("hosts_setting_plan", () => ({
+      willChange: [],
+      unchanged: ids,
+    }));
+    show();
+    selectSeveral(ids);
+    rightClick('[data-item="host"][data-path="Madrid/r1.yaml"]');
+    choose("edit-setting");
+    const asked = dialog()!;
+    expect(await asked.onconfirm({ setting: "port", value: "22" })).toContain(
+      "No file would change",
+    );
+    shell.answer("hosts_setting_plan", () => {
+      throw "port: `abc` is not a number";
+    });
+    expect(await asked.onconfirm({ setting: "port", value: "abc" })).toContain(
+      "is not a number",
+    );
+    await settle();
+    expect(shell.called("hosts_setting_write")).toEqual([]);
+  });
+
+  test("names the hosts a write failed for", async () => {
+    shell.answer("hosts_setting_plan", () => ({
+      willChange: ids,
+      unchanged: [],
+    }));
+    shell.answer("hosts_setting_write", () => ({
+      workspace: view(TREE, 2),
+      result: {
+        written: ["Madrid/r1.yaml"],
+        unchanged: [],
+        failed: [{ host: "Paris/p1.yaml", reason: "access denied" }],
+      },
+    }));
+    show();
+    selectSeveral(ids);
+    rightClick('[data-item="host"][data-path="Madrid/r1.yaml"]');
+    choose("edit-setting");
+    await dialog()!.onconfirm({ setting: "port", value: "22" });
+    await settle();
+    await inventory.dialog!.onconfirm({});
+    expect(inventory.editError).toContain("Paris/p1.yaml (access denied)");
+  });
+});
+
+describe("moving several hosts", () => {
+  test("asks the core to move them all and follows them in the selection", async () => {
+    const after = folder(
+      "",
+      [],
+      [
+        folder("Madrid", [host("Madrid", "r2")]),
+        folder("Paris", [host("Paris", "p1"), host("Paris", "r1")]),
+      ],
+    );
+    shell.answer("hosts_move", () => ({
+      workspace: view(after, 2),
+      result: [],
+      moved: [{ from: "Madrid/r1.yaml", to: "Paris/r1.yaml" }],
+      notRewritten: [],
+      left: [],
+    }));
+    show();
+    selectSeveral(["Madrid/r1.yaml", "Paris/p1.yaml"]);
+    rightClick('[data-item="host"][data-path="Madrid/r1.yaml"]');
+    choose("move");
+    const request = dialog()!;
+    expect(request.title).toBe("Move 2 hosts");
+    expect(await request.onconfirm({ folder: "Paris" })).toBeNull();
+    expect(shell.called("hosts_move")[0].args).toEqual({
+      ids: ["Madrid/r1.yaml", "Paris/p1.yaml"],
+      folder: "Paris",
+    });
+    expect(inventory.several).toEqual(["Paris/r1.yaml", "Paris/p1.yaml"]);
+  });
+
+  test("shows the core's refusal in the dialog", async () => {
+    shell.answer("hosts_move", () => {
+      throw "p1 already exists";
+    });
+    show();
+    selectSeveral(["Madrid/r1.yaml", "Paris/p1.yaml"]);
+    rightClick('[data-item="host"][data-path="Madrid/r1.yaml"]');
+    choose("move");
+    expect(await dialog()!.onconfirm({ folder: "Paris" })).toContain(
+      "already exists",
+    );
+  });
+});
+
+describe("deleting several hosts", () => {
+  const ids = ["Madrid/r1.yaml", "Madrid/r2.yaml", "Paris/p1.yaml"];
+
+  test("names the count and lists the files, and deletes nothing before yes", async () => {
+    show();
+    selectSeveral(ids);
+    rightClick('[data-item="host"][data-path="Madrid/r1.yaml"]');
+    choose("delete");
+    const request = dialog()!;
+    expect(request.title).toBe("Delete 3 hosts");
+    expect(request.message).toContain("Delete 3 hosts?");
+    expect(request.list).toEqual(ids);
+    expect(request.danger).toBe(true);
+    expect(request.confirm).toBe("Delete 3 hosts");
+    expect(shell.called("hosts_delete")).toEqual([]);
+    expect(document.querySelectorAll("[data-dialog-list] li")).toHaveLength(3);
+  });
+
+  test("deletes them together and ends the selection", async () => {
+    shell.answer("hosts_delete", () => ({
+      workspace: view(folder("", [], [folder("Madrid", [])]), 2),
+      result: { deleted: ids, failed: [] },
+    }));
+    show();
+    selectSeveral(ids);
+    rightClick('[data-item="host"][data-path="Madrid/r1.yaml"]');
+    choose("delete");
+    expect(await dialog()!.onconfirm({})).toBeNull();
+    expect(shell.called("hosts_delete")[0].args).toEqual({ ids });
+    expect(inventory.several).toEqual([]);
+    expect(inventory.editError).toBeNull();
+  });
+
+  test("says which hosts could not be deleted", async () => {
+    shell.answer("hosts_delete", () => ({
+      workspace: view(TREE, 2),
+      result: {
+        deleted: [ids[0]],
+        failed: [{ host: ids[2], reason: "in use" }],
+      },
+    }));
+    show();
+    selectSeveral(ids);
+    rightClick('[data-item="host"][data-path="Madrid/r1.yaml"]');
+    choose("delete");
+    await dialog()!.onconfirm({});
+    expect(inventory.editError).toContain("Paris/p1.yaml (in use)");
+  });
+});

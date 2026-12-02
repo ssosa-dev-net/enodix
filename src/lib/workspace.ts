@@ -1313,6 +1313,80 @@ export function deleteHost(id: string) {
   return invoke<Edited<null>>("host_delete", { id });
 }
 
+// --- Several hosts at once (#147; see `enodix_core::workspace::bulk`) ---
+
+/** The hosts an action on several is about. */
+export type HostSelection =
+  | { kind: "hosts"; ids: string[] }
+  /** Every host in the folder and the folders below it. */
+  | { kind: "folder"; path: string };
+
+/** What connecting to a selection comes to; the core counts. */
+export interface ConnectPlan {
+  /** The hosts to open a tab for, in tree order. */
+  hosts: string[];
+  /** Hosts of the selection the workspace no longer has. */
+  missing: string[];
+  /** Those of `hosts` that are production or reached through one. */
+  production: string[];
+  /** More hosts than this asks first. */
+  askAbove: number;
+  asksForCount: boolean;
+}
+
+/** One setting to write to hosts; a null value removes it. */
+export interface SettingEdit {
+  setting: ImportSetting;
+  value: string | null;
+}
+
+/** The files writing a setting would change. */
+export interface SettingPlan {
+  willChange: string[];
+  unchanged: string[];
+}
+
+/** A host an action did not do, and why. */
+export interface HostFailure {
+  host: string;
+  reason: string;
+}
+
+export interface SettingWritten {
+  written: string[];
+  unchanged: string[];
+  failed: HostFailure[];
+}
+
+export interface HostsDeleted {
+  deleted: string[];
+  failed: HostFailure[];
+}
+
+export function connectPlan(selection: HostSelection) {
+  return invoke<ConnectPlan>("hosts_connect_plan", { selection });
+}
+
+export function settingPlan(ids: string[], edit: SettingEdit) {
+  return invoke<SettingPlan>("hosts_setting_plan", { ids, edit });
+}
+
+export function writeSetting(ids: string[], setting: SettingEdit) {
+  return invoke<Edited<SettingWritten>>("hosts_setting_write", {
+    ids,
+    setting,
+  });
+}
+
+/** The answer's result lists the hosts that could not be moved. */
+export function moveHosts(ids: string[], folder: string) {
+  return invoke<Relocated<HostFailure[]>>("hosts_move", { ids, folder });
+}
+
+export function deleteHosts(ids: string[]) {
+  return invoke<Edited<HostsDeleted>>("hosts_delete", { ids });
+}
+
 /** Saves a host's fields (not its name or place: see rename and move). */
 export function saveHost(host: Host) {
   return invoke<Edited<null>>("host_save", { host });

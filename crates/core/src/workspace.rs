@@ -47,6 +47,7 @@ use crate::session::{
 };
 use crate::template::{MissingVariables, Variables};
 
+mod bulk;
 mod buttons;
 mod depth;
 mod filters;
@@ -69,6 +70,10 @@ mod watch;
 mod web_links;
 
 use crate::paste::PasteSafety;
+pub use bulk::{
+    ConnectPlan, HostFailure, HostSelection, HostsDeleted, SettingEdit, SettingPlan,
+    SettingWritten, CONNECT_ASK_ABOVE,
+};
 pub use buttons::{ButtonSnippet, ButtonSource, HostButton, BUTTONS_FILE};
 pub use filters::{Condition, MatchKind, SavedFilter, FILTERS_FILE};
 pub use highlights::HIGHLIGHTS_FILE;

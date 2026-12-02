@@ -643,6 +643,35 @@ reconnect|new-connection|multi-send|end-group|send-break]`, Escape/outside click
   deleted on disk; `fileJob` ends with Send file… on two Staging hosts
   picked with Ctrl, pre-flight in tree order. Not verified: Cmd on macOS
   (no macOS build), the keyboard (Tab to a row then Escape aside).
+- Acting on several hosts (#147, the menu and its dialogs; the core is
+  `bulk.rs`, see `workspace.md`). `severalEntries` is now `connect-all`,
+  the five jobs, `edit-setting`, `move`, `delete`; a folder's menu gets
+  `connect-all` ("Connect to all hosts") after `details`. All the logic is
+  in `inventory.svelte.ts`: `connectHosts(selection, open)` asks the shell
+  for the plan (`hosts_connect_plan`), opens nothing for an empty one (an
+  error in the Hosts view), shows the count dialog when `asksForCount`
+  and, when `production` is not empty, a second danger dialog naming them
+  (`list`); the second follows the first by `setTimeout` because a dialog
+  that answers null closes after answering and would close a successor
+  (`thenAsk` does the same for the edit's review). `open` is
+  `HostsView.connectAll`, which calls App's `prompt(host)` for each host
+  in the plan's order, one after the other (`onconnect` may now return a
+  promise): every host connects as a click would, through its profile,
+  never joins multi-send; a host whose credentials must be asked shows its
+  connect view like a click on it. `editSettingOf(ids)`: dialog (setting
+  select over the core's 14 `ImportSetting`s, value, blank removes) ->
+  `hosts_setting_plan` -> review dialog with `list` = the files ->
+  `hosts_setting_write`. `moveHostsOf(ids)`, `removeHostsOf(ids)` (title
+  and button name the count, `list` = ids, danger). Failures after the
+  core's checks are named in `inventory.editError` (`reportFailures`).
+  `moveHostsOf` puts the selection back under the new ids after `apply`
+  (taking in the workspace drops ids it lacks). `Dialog.svelte` got an
+  optional `list` (`[data-dialog-list] li`, scrolls). Tests:
+  `src/lib/bulkHosts.test.ts`. Smoke: `hostSelection` expects the nine
+  menu entries and opens Edit setting (the two files listed), Delete
+  ("Delete 2 hosts") and Move to, cancelling each (written, not run in
+  the lane). Not covered: Connect itself in the smoke test (it opens
+  tabs), the Delete key on a selection (still one item only).
 - Activity rail and Hosts view (#63, redesign spec #61).
   `Preferences.side_view: SideView` (`hosts|snippets|jobs|backups|
 credentials`, default hosts; file key `side_view`, camelCase `sideView`;

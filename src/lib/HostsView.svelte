@@ -21,10 +21,13 @@
   import {
     canMoveInto,
     clearSelection,
+    connectHosts,
+    editSettingOf,
     inTreeOrder,
     inventory,
     jobTargetLabel,
     move,
+    moveHostsOf,
     moveInto,
     newFilter,
     newFolder,
@@ -42,6 +45,7 @@
     openFiles,
     remove,
     removeFilter,
+    removeHostsOf,
     rename,
     select,
     targetFolder,
@@ -55,6 +59,7 @@
     resolveSettings,
     type EffectiveSettings,
     type Host,
+    type HostSelection,
     type Protocol,
   } from "./workspace";
   import { otherWays, ownWayBlocked, PROTOCOL_NAMES } from "./ways";
@@ -62,7 +67,7 @@
   interface Props {
     /** Opens the workspace switcher. */
     onopen: () => void;
-    onconnect: (host: Host, protocol?: Protocol) => void;
+    onconnect: (host: Host, protocol?: Protocol) => Promise<void> | void;
     /** Opens the details sheet on an item. */
     ondetails: (item: Item) => void;
   }
@@ -262,6 +267,14 @@
     if (host) onconnect(host, protocol);
   }
 
+  /** Connects to each of `selection`'s hosts in a tab of its own (#147). */
+  function connectAll(selection: HostSelection) {
+    return connectHosts(selection, async (id) => {
+      const host = workspace ? findHost(workspace.tree, id) : null;
+      if (host) await onconnect(host);
+    });
+  }
+
   /** The name a job tab gives a folder. */
   function folderLabel(path: string): string {
     if (path === "") return workspace?.tree.name ?? "the workspace";
@@ -315,12 +328,18 @@
     blocked?: string | null;
   }
 
-  /** The menu's entries for a selection of several hosts: the jobs only,
-   * each on exactly those hosts (#110). */
+  /** The menu's entries for a selection of several hosts: connecting to
+   * each (#147), the jobs, each on exactly those hosts (#110), and
+   * changing, moving and deleting them (#147). */
   function severalEntries(ids: string[]): Entry[] {
     const target = { kind: "hosts" as const, ids };
     const label = jobTargetLabel(target);
     return [
+      {
+        id: "connect-all",
+        label: "Connect",
+        action: () => void connectAll({ kind: "hosts", ids }),
+      },
       {
         id: "run-snippet",
         label: "Run snippet…",
@@ -346,6 +365,13 @@
         label: "Fill in from devices…",
         action: () => openEnrich(target, label),
       },
+      {
+        id: "edit-setting",
+        label: "Edit setting…",
+        action: () => editSettingOf(ids),
+      },
+      { id: "move", label: "Move to…", action: () => moveHostsOf(ids) },
+      { id: "delete", label: "Delete…", action: () => removeHostsOf(ids) },
     ];
   }
 
@@ -426,6 +452,11 @@
     const label = folderLabel(item.path);
     const creating: Entry[] = [
       { id: "details", label: "Details", action: () => ondetails(item) },
+      {
+        id: "connect-all",
+        label: "Connect to all hosts",
+        action: () => void connectAll({ kind: "folder", path: item.path }),
+      },
       {
         id: "new-folder",
         label: "New folder…",

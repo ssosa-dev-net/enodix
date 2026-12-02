@@ -47,6 +47,13 @@
     {#if request.message}
       <p>{request.message}</p>
     {/if}
+    {#if request.list && request.list.length > 0}
+      <ul data-dialog-list>
+        {#each request.list as entry, index (index)}
+          <li>{entry}</li>
+        {/each}
+      </ul>
+    {/if}
 
     {#each request.fields as field, index (field.name)}
       {#if field.checkbox}
@@ -145,6 +152,19 @@
 
   .error {
     color: var(--danger);
+  }
+
+  ul {
+    margin: 0;
+    padding: var(--space-2) var(--space-3) var(--space-2) var(--space-5);
+    max-height: 12rem;
+    overflow-y: auto;
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    overflow-wrap: anywhere;
   }
 
   label {
