@@ -766,6 +766,26 @@ async function showSideView(evaluate, view) {
   });
 }
 
+/** Puts the open session tab named `name` in front (a view tab, such as a
+ * snippet's editor, may be): what follows the active pane (the Snippets
+ * view's target, the button bar) then follows that session. */
+async function showSessionTab(evaluate, name) {
+  const tab = await evaluate(`(() => {
+    const tab = [...document.querySelectorAll("[role=tab]")].find(
+      (candidate) =>
+        candidate.querySelector("[data-tab-name]")?.textContent.trim() === ${JSON.stringify(name)},
+    );
+    return tab?.dataset.tab ?? null;
+  })()`);
+  if (tab === null) fail(`the session's tab (${name}) is not there`);
+  await mouseClick(evaluate, `[data-tab-bar] [data-tab="${tab}"]`);
+  await until(`the session's tab (${name}) shown`, () =>
+    evaluate(
+      `!!document.querySelector('.slot[data-tab="${tab}"][data-active]')`,
+    ),
+  );
+}
+
 /** Opens the details sheet on the tree's selection by its row's details
  * control, unless the sheet is open (it follows the selection). */
 async function showDetails(evaluate) {
@@ -6247,7 +6267,10 @@ async function snippets({
 
   // The button bar (#107): a snippet the host pins (by a name in another
   // case) is a button under the terminal; a click sends it as a key does,
-  // and the bar can be hidden and brought back.
+  // and the bar can be hidden and brought back. The bar follows the
+  // active pane, and the rename above left the snippet's editor tab in
+  // front (the session is still open in its own tab): the session first.
+  await showSessionTab(evaluate, "snip-r1");
   const hostText = readFileSync(hostFile, "utf8");
   writeFileSync(file, "Bar check: later 0 bar-click-ok\n");
   writeFileSync(hostFile, `${hostText}buttons: [bar check, No such snippet]\n`);
@@ -6362,22 +6385,10 @@ async function snippetSteps({
     );
   };
 
-  // The session's tab on screen: the editor tab of the part before is
-  // shown, and snippets go to the session shown (the picture of the first
-  // CI failure of this part showed "Open a session to send snippets to
-  // it").
-  const sessionTab = await evaluate(`(() => {
-    const tab = [...document.querySelectorAll("[role=tab]")].find(
-      (candidate) =>
-        candidate.querySelector("[data-tab-name]")?.textContent.trim() === "snip-r1",
-    );
-    return tab?.dataset.tab ?? null;
-  })()`);
-  if (sessionTab === null) fail("the session's tab (snip-r1) is not there");
-  await clickOn(`[data-tab-bar] [data-tab="${sessionTab}"]`);
-  await until("the session's tab shown", () =>
-    exists(`.slot[data-tab="${sessionTab}"][data-active]`),
-  );
+  // The session's tab on screen (the part before leaves it there, but
+  // snippets go to the session shown: the picture of the first CI failure
+  // of this part showed "Open a session to send snippets to it").
+  await showSessionTab(evaluate, "snip-r1");
 
   // The preview, Cancel, then Run to the bar's end.
   written("Smoke steps", [
