@@ -458,6 +458,131 @@ async fn a_log_that_cannot_be_written_is_reported_and_the_session_goes_on() {
     assert_eq!(fs::read_to_string(&blocked).unwrap(), "not a folder");
 }
 
+/// A disk that takes `delay` for each write.
+fn slow_disk(log: SessionLog, delay: std::time::Duration) -> SessionLog {
+    struct Slow(std::fs::File, std::time::Duration);
+    impl std::io::Write for Slow {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            std::thread::sleep(self.1);
+            self.0.write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+    log.with_sink(move |file| Box::new(Slow(file, delay)))
+}
+
+/// Reads and acknowledges a session's events until it closes; resolves to
+/// the output's end (as a parked terminal keeps it) and the log failures.
+fn drain(
+    mut events: SessionEvents,
+) -> tokio::task::JoinHandle<(Vec<u8>, Vec<enodix_core::logging::LogFailure>)> {
+    tokio::spawn(async move {
+        let (mut kept, mut failures) = (Vec::new(), Vec::new());
+        while let Some(event) = events.next().await {
+            match event {
+                SessionEvent::Output(bytes) => {
+                    kept.extend_from_slice(&bytes);
+                    if kept.len() > 64 * 1024 {
+                        kept.drain(..kept.len() - 64 * 1024);
+                    }
+                    events.acknowledge(bytes.len());
+                }
+                SessionEvent::LogFailed(failure) => failures.push(failure),
+                _ => {}
+            }
+        }
+        (kept, failures)
+    })
+}
+
+#[tokio::test]
+async fn a_slow_disk_does_not_hold_the_session_back_and_ends_the_log() {
+    let server = TestSshServer::start().await;
+    let (_temp, workspace) = workspace(&[("r1.yaml", host(&server, ""))]);
+    let log_root = TempDir::new().unwrap();
+    let logs = LogFolder::new(log_root.path());
+    let manager = support::manager();
+    let id = HostId::new("r1.yaml");
+    let target = workspace
+        .resolve_host(&id)
+        .unwrap()
+        .ssh_target(USERNAME.into(), PASSWORD.into());
+    // Half a second a write and room for 64 KiB: writing the 5 MiB listing
+    // to this disk would take for ever.
+    let log = slow_disk(
+        logs.host_log(&workspace, &id).unwrap(),
+        std::time::Duration::from_millis(500),
+    )
+    .with_queue_limit(64 * 1024);
+    let (id, mut events) = manager.open_logged(SessionTarget::Ssh(target), SIZE, Some(log));
+    connected(&mut events).await;
+    let drained = drain(events);
+
+    const COUNT: u32 = 450_000;
+    manager
+        .write(id, format!("lines {COUNT}\r").into_bytes())
+        .unwrap();
+    // The device is read to its prompt all the same.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let started = std::time::Instant::now();
+    manager.write(id, b"exit\r".to_vec()).unwrap();
+    let (kept, failures) = tokio::time::timeout(4 * WAIT, drained)
+        .await
+        .expect("the slow disk held the session back")
+        .unwrap();
+    assert!(started.elapsed() < 2 * WAIT);
+    assert!(String::from_utf8_lossy(&kept).contains(&format!("line {COUNT}")));
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].to_string().contains("too slow"),
+        "{}",
+        failures[0]
+    );
+    assert!(failures[0].to_string().contains("not logged"));
+}
+
+#[tokio::test]
+async fn a_disk_that_keeps_up_gets_every_byte_in_order_and_is_complete_at_close() {
+    let server = TestSshServer::start().await;
+    let (_temp, workspace) = workspace(&[("r1.yaml", host(&server, ""))]);
+    let log_root = TempDir::new().unwrap();
+    let logs = LogFolder::new(log_root.path());
+    let manager = support::manager();
+    let id = HostId::new("r1.yaml");
+    let target = workspace
+        .resolve_host(&id)
+        .unwrap()
+        .ssh_target(USERNAME.into(), PASSWORD.into());
+    // A little slow, with room for what the listing sends meanwhile.
+    let log = slow_disk(
+        logs.host_log(&workspace, &id).unwrap(),
+        std::time::Duration::from_millis(2),
+    );
+    let (id, mut events) = manager.open_logged(SessionTarget::Ssh(target), SIZE, Some(log));
+    connected(&mut events).await;
+
+    const COUNT: u32 = 20_000;
+    manager
+        .write(id, format!("lines {COUNT}\r").into_bytes())
+        .unwrap();
+    output_ending_with(&mut events, PROMPT).await;
+    manager.write(id, b"exit\r".to_vec()).unwrap();
+    closed(&mut events).await;
+
+    // Complete the moment the session reports closed.
+    let folder = log_root.path().join("workspaces").join("lab").join("r1");
+    let text = fs::read_to_string(&logs_in(&folder)[0]).unwrap();
+    let expected: String = std::iter::once(format!("test-ssh$ lines {COUNT}\n"))
+        .chain((1..=COUNT).map(|n| format!("line {n}\n")))
+        .collect();
+    assert!(
+        text.starts_with(&expected),
+        "the log lost or reordered output"
+    );
+}
+
 #[tokio::test]
 async fn quick_connections_are_logged_by_their_address() {
     let server = TestSshServer::start().await;

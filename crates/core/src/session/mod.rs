@@ -42,7 +42,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 use crate::known_hosts::{HostKey, KnownHosts};
-use crate::logging::{LogFailure, Logger, SessionLog};
+use crate::logging::{LogFailure, LogReporter, Logger, SessionLog};
 pub use crate::workspace::{Encoding, TerminalType};
 pub use agent::{list_agent_keys, AgentKey};
 pub use agent_approval::{
@@ -2330,9 +2330,9 @@ impl Link {
         };
         self.start_log();
         if let Some(logger) = &mut self.logger {
-            if let Err(failure) = logger.write(&bytes) {
+            // Queued for the log's own thread: never waits for the disk.
+            if !logger.write(&bytes) {
                 self.logger = None;
-                self.log_failed(failure);
             }
         }
         self.watchers.output(&bytes);
@@ -2343,7 +2343,11 @@ impl Link {
     /// once connected, or on output that comes earlier.
     fn start_log(&mut self) {
         if let Some(log) = self.log.take() {
-            match Logger::start(&log) {
+            let events = self.events.clone();
+            let reporter = LogReporter::new(move |failure| {
+                let _ = events.send(SessionEvent::LogFailed(failure));
+            });
+            match Logger::start(&log, reporter) {
                 Ok(logger) => self.logger = Some(logger),
                 Err(failure) => self.log_failed(failure),
             }
@@ -2424,8 +2428,8 @@ impl Link {
             // the session closed.
             self.watchers.close();
             self.log = None;
-            if let Some(Err(failure)) = self.logger.take().map(Logger::finish) {
-                self.log_failed(failure);
+            if let Some(logger) = self.logger.take() {
+                logger.finish();
             }
         }
         let connected = state == SessionState::Connected;

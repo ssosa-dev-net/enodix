@@ -987,11 +987,21 @@ path>/<host file stem>`, `host_log(&ws, id)` → `Option<SessionLog>`
   = unlogged); the log is kept in the entry, so reconnect/duplicate log
   too, each connection its own file `YYYY-MM-DD_HH-MM-SS[_n].log` (local
   time, chrono), created on `Connected` (or earlier output). `Link`
-  tees output to a `Logger` (sync `write_all` per chunk on the session
-  task; complete lines only, the unfinished last line on close) and
-  finishes it before sending `Closed`. Any failure →
-  `SessionEvent::LogFailed(LogFailure { path, reason })`, once; logging
-  stops, the session goes on (`next_state` panics on it). Text:
+  tees output to a `Logger` (#155): `Logger::write` only queues the chunk
+  (byte-bounded, `SessionLog::with_queue_limit`, default 64 MiB, `Writer`
+  thread "session log" owns the file and `PlainText`; complete lines
+  only, the unfinished last line on close) and never waits for the disk.
+  A queue over the limit, or a write error on the thread, →
+  `SessionEvent::LogFailed(LogFailure { path, reason })`, once
+  (`LogReporter` guards it; queue full says "the disk or share is too slow
+  to keep up"); logging stops ("Not logging"), what was queued is still
+  written, the session goes on (`next_state` panics on it). `Logger::
+  finish` (on close, before `Closed`) joins the thread: flushed,
+  `sync_all`, closed. `[timestamp]`s are taken when the output is read.
+  Test seam: `SessionLog::with_sink(|file| Box<dyn Write + Send>)` (a slow
+  or failing disk on the log thread), `with_queue_limit`; tests
+  `a_slow_disk_does_not_hold_the_session_back_and_ends_the_log` and
+  `a_disk_that_keeps_up_gets_every_byte_in_order_and_is_complete_at_close`. Text:
   `PlainText` (public; push → complete lines, finish → the rest) drops
   sequences and applies BS/CR/CSI K,X,P,@,C,D,G within a line (lines
   capped at 4096 columns), trims trailing blanks, LF endings. Shell:
@@ -1005,7 +1015,7 @@ path>/<host file stem>`, `host_log(&ws, id)` → `Option<SessionLog>`
   Interface: `[data-open-logs]` in HostDetails, `[data-setting-note=
 logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   TerminalSession. Known limits: two workspaces with the same folder
-  name share a log folder; a stalled disk blocks the session task;
+  name share a log folder; closing a session waits for the log thread to finish its queue (a stalled disk delays `Closed`, not the reading);
   nothing checks the log root is outside the workspace; the smoke does
   not click "Open log folder" (it would open Explorer). Tests:
   `tests/session_logging.rs` (temp folders only).
