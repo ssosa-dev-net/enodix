@@ -315,7 +315,9 @@ class DashedNames(BridgeTest):
 
     def test_a_folder_a_host_and_a_workspace_named_with_a_dash(self) -> None:
         self.workspace.write("-old/r9.yaml", "address: 192.0.2.9\n")
-        self.workspace.write("-spare.yaml", "address: 127.0.0.1\ncredential_profile: lab\n")
+        # The device's port from the start: a stored password does not follow a
+        # host to a new address or port unasked (#93).
+        self.workspace.write("-spare.yaml", f"address: 127.0.0.1\nport: {self.server.device_port}\ncredential_profile: lab\n")
         root = self.workspace.root
         self.assertEqual(
             [host["id"] for host in enodix.inventory(root, folder="-old")["hosts"]], ["-old/r9.yaml"]
@@ -326,7 +328,6 @@ class DashedNames(BridgeTest):
         login = enodix.credentials(root, "-spare.yaml")
         self.assertEqual(login["username"], self.server.profile("lab")["username"])
         self.trust_device()
-        self.workspace.write("-spare.yaml", f"address: 127.0.0.1\nport: {self.server.device_port}\ncredential_profile: lab\n")
         inventory = EnodixInventory(str(root), hosts=["-spare.yaml"]).load()
         self.assertEqual(
             inventory.hosts["-spare.yaml"].get_connection_parameters("netmiko").username, login["username"]
