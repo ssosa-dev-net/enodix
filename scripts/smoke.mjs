@@ -15610,8 +15610,13 @@ async function quickConnectModes({
     await sessionAction(evaluate, "disconnect", SHOWN_SESSION, 0).catch(
       () => {},
     );
-    await click("New connection").catch(() => {});
-    await until("the quick-connect form", () => exists("[data-quick-mode]"));
+    // The button may not be there yet while the tab closes: click until the
+    // form shows.
+    await until("the quick-connect form", async () => {
+      if (await exists("[data-quick-mode]")) return true;
+      await click("New connection").catch(() => {});
+      return false;
+    });
   };
   // A host key not met before is trusted once.
   const answerHostKey = async () => {
