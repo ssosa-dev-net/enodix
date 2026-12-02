@@ -28,4 +28,9 @@ async function start() {
   return mount(App, { target });
 }
 
-export default start();
+// A chunk that cannot be loaded leaves a plain message, not a blank window.
+export default start().catch((error) => {
+  console.error("The window could not be loaded:", error);
+  target.textContent =
+    "The window could not be loaded. Close it and open it again.";
+});

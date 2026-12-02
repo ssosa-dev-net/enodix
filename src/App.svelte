@@ -2705,7 +2705,7 @@
                 load={views.loadJobTab}
                 props={{
                   subject: item.subject,
-                  onclose: (quiet: boolean) => closeViewTab(item.tab, quiet),
+                  onclose: (quiet?: boolean) => closeViewTab(item.tab, quiet),
                 }}
               />
             {:else if item.view === "run" && item.subject && inventory.workspace}
@@ -2754,7 +2754,8 @@
               <Lazy
                 load={views.loadSessionImport}
                 props={{
-                  tool: item.view.slice(0, -"-import".length),
+                  tool: item.view.slice(0, -"-import".length) as
+                    "securecrt" | "mobaxterm" | "putty",
                   folder: inventory.sessionImport ?? "",
                   onclose: () => closeViewTab(item.tab, true),
                 }}

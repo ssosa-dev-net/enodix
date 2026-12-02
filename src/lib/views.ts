@@ -5,7 +5,8 @@
 // does terminals.
 //
 // Adding a view: its name in `ViewName` (`layout.ts`), an entry in `VIEWS`
-// (title, icon), and a branch in `App.svelte`'s view slot.
+// (title, icon), a loader in `viewLoaders.ts`, and a branch in `App.svelte`'s
+// view slot that renders it through `Lazy` (#81).
 
 import Archive from "@lucide/svelte/icons/archive";
 import ClipboardCheck from "@lucide/svelte/icons/clipboard-check";
