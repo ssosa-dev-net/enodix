@@ -20,7 +20,8 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 
-use super::filters::{Condition, SavedFilter, CUSTOM_PREFIX, TAG, TEXT};
+use super::filters::{Condition, SavedFilter, CUSTOM_PREFIX, TAG};
+use super::patterns::{self, Matcher};
 use super::{Folder, Host, HostId, ADDRESS, NAME, PLATFORM};
 use crate::names;
 
@@ -137,11 +138,13 @@ impl Entry {
 
     fn satisfies(&self, rule: &Rule) -> bool {
         match rule {
-            Rule::Text(terms) => terms.iter().all(|term| self.best(term).is_some()),
-            Rule::Field { key, pattern } => self
+            Rule::Text(alternatives) => alternatives
+                .iter()
+                .any(|terms| terms.iter().all(|term| self.best(term).is_some())),
+            Rule::Field { key, matcher } => self
                 .fields
                 .iter()
-                .any(|field| field.key == *key && glob(pattern, &field.lower)),
+                .any(|field| field.key == *key && matcher.matches(field)),
         }
     }
 }
@@ -169,26 +172,50 @@ fn kind(text: &str, term: &str) -> Option<u32> {
     found
 }
 
-/// A condition of a saved filter, ready to test.
+/// A condition of a saved filter, compiled once to test every host.
 enum Rule {
-    /// Every word is part of some field, as in a search.
-    Text(Vec<String>),
-    /// A field with this key matches the pattern (lower case, `*` for any
-    /// text).
-    Field { key: String, pattern: String },
+    /// Alternatives of words that must all be part of some field, as in a
+    /// search.
+    Text(Vec<Vec<String>>),
+    /// A field with this key matches.
+    Field { key: String, matcher: Matcher },
 }
 
-impl Rule {
-    fn of(condition: &Condition) -> Self {
-        let value = names::folded(condition.value.trim());
-        if condition.field == TEXT {
-            Rule::Text(value.split_whitespace().map(str::to_string).collect())
-        } else {
-            Rule::Field {
-                key: condition.field.trim().to_string(),
-                pattern: value,
-            }
+impl Matcher {
+    fn matches(&self, field: &Field) -> bool {
+        match self {
+            Matcher::Glob(patterns) => patterns.iter().any(|pattern| glob(pattern, &field.lower)),
+            Matcher::Regex(set) => set.is_match(&field.value),
+            Matcher::Net(nets) => patterns::in_any(nets, &field.value),
+            Matcher::Text(_) => false,
         }
+    }
+}
+
+/// A condition and whether it holds when it does not match.
+struct Compiled {
+    rule: Rule,
+    negate: bool,
+}
+
+impl Compiled {
+    /// `condition` compiled, or why it cannot be.
+    fn of(condition: &Condition) -> Result<Self, String> {
+        let rule = match patterns::compile(condition)? {
+            Matcher::Text(alternatives) => Rule::Text(alternatives),
+            matcher => Rule::Field {
+                key: condition.field.trim().to_string(),
+                matcher,
+            },
+        };
+        Ok(Self {
+            rule,
+            negate: condition.negate,
+        })
+    }
+
+    fn holds_for(&self, entry: &Entry) -> bool {
+        entry.satisfies(&self.rule) != self.negate
     }
 }
 
@@ -386,16 +413,22 @@ impl SearchIndex {
     }
 
     /// The hosts matching every condition of `filter`, and their folders.
-    pub(super) fn apply(&self, filter: &SavedFilter) -> FilterView {
-        let rules: Vec<Rule> = filter.conditions.iter().map(Rule::of).collect();
-        let mut hosts: Vec<HostId> = if rules.is_empty() {
-            Vec::new()
-        } else {
+    pub(super) fn apply(&self, filter: &SavedFilter) -> Result<FilterView, String> {
+        // A condition that does not compile (a filter built in memory and
+        // never saved) is an error.
+        let rules: Vec<Compiled> = filter
+            .conditions
+            .iter()
+            .map(Compiled::of)
+            .collect::<Result<_, _>>()?;
+        let mut hosts: Vec<HostId> = if !rules.is_empty() {
             self.entries
                 .iter()
-                .filter(|entry| rules.iter().all(|rule| entry.satisfies(rule)))
+                .filter(|entry| rules.iter().all(|rule| rule.holds_for(entry)))
                 .map(|entry| entry.id.clone())
                 .collect()
+        } else {
+            Vec::new()
         };
         hosts.sort();
         let mut folders = BTreeSet::new();
@@ -408,9 +441,9 @@ impl SearchIndex {
                 path = path.rsplit_once('/').map_or("", |(parent, _)| parent);
             }
         }
-        FilterView {
+        Ok(FilterView {
             hosts,
             folders: folders.into_iter().collect(),
-        }
+        })
     }
 }

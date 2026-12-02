@@ -49,25 +49,46 @@
     {/if}
 
     {#each request.fields as field, index (field.name)}
-      <label>
-        {field.label}
-        {#if field.options}
-          <select name={field.name} bind:value={values[field.name]}>
-            {#each field.options as option (option.value)}
-              <option value={option.value}>{option.label}</option>
-            {/each}
-          </select>
-        {:else}
-          <!-- svelte-ignore a11y_autofocus -->
+      {#if field.checkbox}
+        <label class="tick">
           <input
+            type="checkbox"
             name={field.name}
-            bind:value={values[field.name]}
-            autofocus={index === 0}
-            autocomplete="off"
-            spellcheck="false"
+            checked={values[field.name] === "true"}
+            onchange={(event) =>
+              (values[field.name] = String(event.currentTarget.checked))}
           />
-        {/if}
-      </label>
+          {field.label}
+        </label>
+      {:else}
+        <label>
+          {field.label}
+          {#if field.options}
+            <select name={field.name} bind:value={values[field.name]}>
+              {#each field.options as option (option.value)}
+                <option value={option.value}>{option.label}</option>
+              {/each}
+            </select>
+          {:else if field.multiline}
+            <textarea
+              name={field.name}
+              rows="3"
+              bind:value={values[field.name]}
+              autocomplete="off"
+              spellcheck="false"></textarea>
+          {:else}
+            <!-- svelte-ignore a11y_autofocus -->
+            <input
+              name={field.name}
+              bind:value={values[field.name]}
+              autofocus={index === 0}
+              autocomplete="off"
+              spellcheck="false"
+            />
+          {/if}
+          {#if field.hint}<small>{field.hint}</small>{/if}
+        </label>
+      {/if}
     {/each}
 
     {#if error}
@@ -131,6 +152,23 @@
     gap: var(--space-1);
     font-size: var(--text-xs);
     color: var(--muted);
+  }
+
+  .tick {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  small {
+    font-size: var(--text-xs);
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+
+  textarea {
+    resize: vertical;
+    font-family: var(--font-mono);
   }
 
   .actions {

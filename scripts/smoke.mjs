@@ -14909,6 +14909,110 @@ async function searchAndFilter({
     async () => (await exists(odd)) && !(await exists(chip("Lab routers"))),
   );
   step("the filter was deleted");
+
+  // Conditions beyond "equals" (#148): "not", and an address range, with a
+  // bad prefix refused in the dialog with the core's reason.
+  const setControl = (name, value) =>
+    evaluate(`(() => {
+      const control = document.querySelector("[role=dialog] [name=${name}]");
+      control.value = ${JSON.stringify(value)};
+      control.dispatchEvent(new Event("input", { bubbles: true }));
+      control.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+  const dialogError = () =>
+    evaluate(
+      `document.querySelector("[role=dialog] [role=alert]")?.textContent ?? ""`,
+    );
+  const deleteActiveFilter = async () => {
+    await clickOn("[data-filter-delete]");
+    await until("the delete confirmation", () => exists("[role=dialog] form"));
+    await clickOn("[role=dialog] form button[type=submit]");
+    await until("the filters file removed", () => !existsSync(filters));
+    await until(
+      "every host back",
+      async () => (await exists(odd)) && (await exists(hostRow)),
+    );
+  };
+
+  // A selected host stays in the tree whatever the filter, so the host that
+  // was selected before (the lab router) would not show it leaving: select
+  // one the negated filter shows anyway.
+  await clickOn(odd);
+  await clickOn("[data-save-filter]");
+  await until("the save filter dialog", () => exists("[role=dialog] form"));
+  await setControl("field", "role");
+  await evaluate(`(() => {
+    const tick = document.querySelector("[role=dialog] [name=negate]");
+    tick.checked = true;
+    tick.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await fillForm(
+    { "filter-name": "Not lab routers", value: "lab_router" },
+    "[role=dialog] form",
+  );
+  await until(
+    "the negated filter in the workspace",
+    () =>
+      existsSync(filters) &&
+      readFileSync(filters, "utf8").includes("not: true"),
+  );
+  await until(
+    "the tree viewed through the negated filter: the lab router out, the others in",
+    async () => {
+      const shown = await evaluate(
+        `[...document.querySelectorAll("nav [data-host]")].map((row) => row.dataset.host).join(", ")`,
+      );
+      const pressed = await chipPressed("Not lab routers");
+      if (pressed && (await exists(odd)) && !(await exists(hostRow))) {
+        return true;
+      }
+      throw new Error(
+        `chip pressed: ${pressed}; hosts shown: ${shown || "none"}`,
+      );
+    },
+  );
+  // The range filter below must show the host it keeps even though the one
+  // selected is another: select the lab router, which it keeps.
+  const selectLabRouter = async () => {
+    await until("the lab router row", () => exists(hostRow));
+    await clickOn(hostRow);
+  };
+  await screenshot("filter-not");
+  await deleteActiveFilter();
+  step(
+    "a negated condition was saved and showed every host but the lab router",
+  );
+
+  await selectLabRouter();
+  await clickOn("[data-save-filter]");
+  await until("the save filter dialog", () => exists("[role=dialog] form"));
+  await setControl("field", "address");
+  await setControl("match", "cidr");
+  await fillForm(
+    { "filter-name": "Loopback", value: "127.0.0.0/33" },
+    "[role=dialog] form",
+  );
+  await until("the bad prefix refused with its reason", async () =>
+    (await dialogError()).includes("prefix length"),
+  );
+  if (existsSync(filters)) fail("a bad prefix was saved");
+  await setControl("match", "range");
+  await fillForm(
+    { "filter-name": "Loopback", value: "127.0.0.1-127.0.0.9" },
+    "[role=dialog] form",
+  );
+  await until(
+    "the tree viewed through the address range",
+    async () =>
+      (await exists(hostRow)) &&
+      !(await exists(odd)) &&
+      (await chipPressed("Loopback")),
+  );
+  await screenshot("filter-range");
+  await deleteActiveFilter();
+  step(
+    "an address range filter showed the hosts in it; a bad prefix was refused with its reason",
+  );
 }
 
 /** Files changed outside the app (as by a git pull or an editor) show in

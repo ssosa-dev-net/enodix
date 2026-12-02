@@ -246,7 +246,27 @@ Core text:
 - `text` is different: it is words that must each be found in some field, as in a search.
 - Each field can appear once per filter (tags can list several).
 
-You can also create one in the app: type words in the filter box and click **Save filter…**.
+A condition can say more than "equals". Write it as a mapping with `value` (one text) or `any` (a list of alternatives), `not` and `match`:
+
+```yaml
+Not Cisco, in Madrid or Bilbao:
+  vendor: {value: cisco, not: true}
+  site: [Madrid, Bilbao]
+Lab network:
+  address: {any: [10.20.0.0/16, 2001:db8::/32], match: cidr}
+Pool:
+  address: {value: 10.0.0.10-10.0.0.50, match: range}
+Edge or core names:
+  name: {any: ["^edge-[0-9]+$", "-core-"], match: regex}
+```
+
+- **Either/or.** A list under a field (`site: [Madrid, Bilbao]`) or `any:` holds when any of its values matches. Under `tags`, a list still means every tag, so write `tags: {any: [edge, core]}` for either.
+- **Not.** `not: true` holds when none of the values matches. A host without that field is not a match, so `vendor: {value: cisco, not: true}` also shows hosts with no vendor.
+- **Regular expressions.** `match: regex` finds the expression anywhere in the value, ignoring case; anchor it with `^` and `$` for the whole value. The syntax is that of Rust's `regex` crate, a pattern is at most 1,000 characters and one that compiles to something very large is refused.
+- **Address prefixes and ranges.** For `address` only: `match: cidr` takes `10.20.0.0/16` or `2001:db8::/32` (a bare address is one host), and `match: range` takes `first-last`, both ends included, of one family. An IPv4-mapped address (`::ffff:10.0.0.1`) counts as the IPv4 address. A host whose address is a name, not an IP address, is in neither, so with `not` it is shown: `not 10.0.0.0/8` includes DNS-named hosts that may resolve into 10/8. An address written with leading zeros (`010.0.0.1`) is not read as an IP address.
+- All conditions still must hold. A bad expression, prefix or range is refused when you save, with the reason; in a file edited by hand, that filter is listed as a problem and left out.
+
+You can also create one in the app: type words in the filter box and click **Save filter…**. The dialog offers the field, how to compare (equals, regular expression, address prefix, address range), the values (one per line, any of them matches) and **Not**.
 
 ### `_snippets.yaml`
 
@@ -510,7 +530,7 @@ Every import finishes with a report of what was created, replaced, skipped and w
 
 - A host id is its file path, so renaming or moving a host changes its id. The app rewrites the references it can find (`jump_host`, saved jobs); a reference in a file it cannot rewrite is listed so you can fix it. Session logs and config history follow the host; anything that could not follow is listed too.
 - Only the `_roles.yaml` at the workspace root is read; the same file in a subfolder is ignored.
-- A `_filters.yaml` filter needs at least one condition, and each field may appear only once.
+- A `_filters.yaml` filter needs at least one condition, and each field may appear only once: to include and exclude on one field use alternatives and `not`, or a regular expression (an address prefix cannot be combined with a second prefix to exclude from it). The app's **Save filter…** makes one condition; a filter with more is written in the file.
 - Only `http` and `https` web links open. The app keeps no web logins.
 - A workspace cannot be reached while its folder is missing (an unplugged network drive, say). The tree says so and reloads when the folder is back.
 - Imports create hosts as files in your workspace; undoing one is a matter of deleting those hosts or using git.

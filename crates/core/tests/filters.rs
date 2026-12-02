@@ -101,7 +101,7 @@ fn an_unreadable_filters_file_is_a_problem() {
 #[test]
 fn a_filter_shows_the_hosts_it_matches_and_the_folders_holding_them() {
     let workspace = Workspace::open(fixture("search")).unwrap();
-    let apply = |name: &str| workspace.apply_filter(named(&workspace, name));
+    let apply = |name: &str| workspace.apply_filter(named(&workspace, name)).unwrap();
 
     let firewalls = apply("Firewalls");
     assert_eq!(hosts(&firewalls), ["Madrid/mad-fw1.yaml"]);
@@ -123,7 +123,7 @@ fn a_filter_shows_the_hosts_it_matches_and_the_folders_holding_them() {
 fn each_kind_of_condition_matches() {
     let workspace = Workspace::open(fixture("search")).unwrap();
     let matching = |conditions: &[(&str, &str)]| {
-        let view = workspace.apply_filter(&filter("Test", conditions));
+        let view = workspace.apply_filter(&filter("Test", conditions)).unwrap();
         view.hosts
             .into_iter()
             .map(|id| id.to_string())
@@ -237,7 +237,7 @@ Ciscos:
   vendor: cisco
 "
     );
-    let ciscos = workspace.apply_filter(&workspace.filters()[1]);
+    let ciscos = workspace.apply_filter(&workspace.filters()[1]).unwrap();
     assert_eq!(hosts(&ciscos), ["r1.yaml"]);
 }
 
@@ -269,8 +269,7 @@ fn saving_under_an_existing_name_replaces_that_filter_in_place() {
     );
     assert!(workspace
         .apply_filter(&workspace.filters()[0])
-        .hosts
-        .is_empty());
+        .map_or(true, |view| view.hosts.is_empty()));
     // The badly defined filters are still in the file, still reported.
     assert_eq!(workspace.problems().len(), 2);
     assert!(read(&root, FILTERS_FILE).contains("Colour:\n  colour: red\n"));
@@ -344,7 +343,9 @@ fn a_platform_condition_matches_the_platform_that_applies() {
     fs::write(root.join("Lisbon/_folder.yaml"), "platform: ios\n").unwrap();
     let workspace = Workspace::open(&root).unwrap();
     let matching = |value: &str| {
-        let view = workspace.apply_filter(&filter("Test", &[("platform", value)]));
+        let view = workspace
+            .apply_filter(&filter("Test", &[("platform", value)]))
+            .unwrap();
         view.hosts
             .into_iter()
             .map(|id| id.to_string())

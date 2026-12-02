@@ -57,6 +57,7 @@ mod jobs;
 mod jumps;
 mod kind;
 mod moves;
+mod patterns;
 mod platforms;
 mod reach;
 mod roles;
@@ -69,7 +70,7 @@ mod web_links;
 
 use crate::paste::PasteSafety;
 pub use buttons::{ButtonSnippet, ButtonSource, HostButton, BUTTONS_FILE};
-pub use filters::{Condition, SavedFilter, FILTERS_FILE};
+pub use filters::{Condition, MatchKind, SavedFilter, FILTERS_FILE};
 pub use highlights::HIGHLIGHTS_FILE;
 pub use identity::WORKSPACE_FILE;
 pub use jobs::{secret_answer_values, secret_answers, without_secret_answers, SavedJob, JOBS_FILE};
@@ -879,8 +880,9 @@ impl Workspace {
             .find(|filter| names::folded(filter.name.trim()) == name)
     }
 
-    /// The hosts `filter` matches and the folders holding them.
-    pub fn apply_filter(&self, filter: &SavedFilter) -> FilterView {
+    /// The hosts `filter` matches and the folders holding them, or why one of
+    /// its conditions is not valid (a filter made by hand, never saved).
+    pub fn apply_filter(&self, filter: &SavedFilter) -> Result<FilterView, String> {
         self.index.apply(filter)
     }
 

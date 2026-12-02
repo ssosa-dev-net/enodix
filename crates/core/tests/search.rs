@@ -348,7 +348,7 @@ fn searching_5000_hosts_takes_no_perceptible_time() {
     ];
     for saved in &filters {
         let started = Instant::now();
-        let view = workspace.apply_filter(saved);
+        let view = workspace.apply_filter(saved).unwrap();
         let took = started.elapsed();
         assert!(took < budget, "{saved:?} took {took:?}");
         assert!(!view.hosts.is_empty());
