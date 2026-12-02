@@ -739,9 +739,17 @@ async fn pump(
     let flow = link.flow();
     // Anti-idle (#111) is the session's own: a second channel has none.
     let mut idle = connection.and(AntiIdleTimer::new(anti_idle));
+    // An anti-idle string waiting for its turn: it goes after what the user
+    // wrote, and whether it may go is asked right before (#111).
+    let mut idle_text: Option<Vec<u8>> = None;
     loop {
         if sending.is_none() {
-            if let Some(input) = unsent.pop_front() {
+            let next = unsent.pop_front().or_else(|| {
+                idle_text
+                    .take()
+                    .and_then(|bytes| link.anti_idle_input(&bytes))
+            });
+            if let Some(input) = next {
                 // Counted against the session's input until the device's
                 // window took it (#98).
                 let (bytes, held) = input.into_parts();
@@ -779,17 +787,25 @@ async fn pump(
                     // device shows nothing.
                     None => {
                         if let Some(connection) = connection {
+                            // `want_reply: false` still queues a pending
+                            // global request in russh 0.65.4 (see
+                            // sessions.md): no public call avoids it.
                             if connection.send_keepalive(false).await.is_err() {
                                 return Ended::There(CloseReason::ConnectionLost);
                             }
                         }
                     }
                     // Typed into the device: never into a group member.
-                    Some(bytes) => unsent.extend(link.anti_idle_input(bytes)),
+                    Some(bytes) => idle_text = Some(bytes.clone()),
                 }
             }
             command = link.command() => match command {
-                Command::Write(input) => unsent.push_back(input),
+                Command::Write(input) => {
+                    // The user is at work: the wait for anti-idle starts again.
+                    AntiIdleTimer::reset(&mut idle);
+                    idle_text = None;
+                    unsent.push_back(input);
+                }
                 Command::Resize(size) => {
                     if resize(&outgoing, size).await.is_err() {
                         return Ended::There(CloseReason::ConnectionLost);

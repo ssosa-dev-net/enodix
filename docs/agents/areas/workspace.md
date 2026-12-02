@@ -66,7 +66,7 @@ The workspace folder format and everything read from it (`crates/core/src/worksp
   like the others. `ResolvedHost::ssh_target_with` makes them
   `SshTarget.keepalive/keepalive_max/anti_idle`, `telnet_target` makes
   `TelnetTarget.anti_idle` (`anti_idle` without a string: `send: None`).
-  Not in the inventory export (`ExportedSettings`) yet. Tests
+  All four are in the inventory export (`ExportedSettings`: `keepalive` is `None` when unset; test in `inventory_export.rs`). `keepalive: false` reads as `off`. Serial hosts ignore `anti_idle`. Tests
   `tests/keepalive_anti_idle.rs`,
   `backspace` (`delete` default | `control-h`) and `delete_key` (`vt220` default | `delete` | `control-h`) (#100: `BackspaceKey`, `DeleteKey`; the keys are rewritten in the core by `keys::KeyMap::translate`, only for a lone `Typed` chunk `0x7F` or `ESC [ 3 ~`, per target, from `SessionRecord::keys` (set when the session opens and again in `session_reconnect`, which every reconnect goes through: by hand, Enter, or the automatic tries; `SessionRecords::reconnected`; a duplicate copies its original's, a session moved to another window keeps its record; so typing never takes the workspace lock) through `SessionRecords::route_input`, which the shell's `session_input` calls; pastes, replies and mouse reports never change; not in the inventory export; tests `tests/key_map.rs` and the shell's `backspace_and_delete_send_what_the_host_wants_and_only_when_typed`),
   `terminal_type` (#24: `xterm-256color` default, `xterm`, `vt100`, `ansi`, `linux`;

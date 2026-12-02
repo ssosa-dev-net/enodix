@@ -52,7 +52,7 @@ pub use algorithms::{
     is_legacy, offered_algorithms, AlgorithmKind, AlgorithmLists, NegotiatedAlgorithms,
     NegotiationFailure, LEGACY_ALGORITHMS, UNSUPPORTED_ALGORITHMS,
 };
-pub use anti_idle::{AntiIdle, Keepalive, MultiSendSessions, DEFAULT_KEEPALIVE_MAX};
+pub use anti_idle::{AntiIdle, Keepalive, MultiSendSessions, SessionSet, DEFAULT_KEEPALIVE_MAX};
 pub use auto_reconnect::{
     AutoReconnect, AutoReconnects, Retry, AUTO_RECONNECT_DELAYS, AUTO_RECONNECT_STABLE,
 };
@@ -1069,6 +1069,8 @@ struct Inner {
     group_line_pause: Duration,
     /// The sessions in the multi-send group (#111).
     multi_send: MultiSendSessions,
+    /// The sessions snippet steps run on now (#111).
+    step_runs: SessionSet,
 }
 
 /// How long nothing typed in the multi-send group ends the line being
@@ -1195,6 +1197,7 @@ impl SessionManager {
                 group_line: Mutex::default(),
                 group_line_pause: GROUP_LINE_PAUSE,
                 multi_send: MultiSendSessions::default(),
+                step_runs: SessionSet::default(),
             }),
         }
     }
@@ -1224,6 +1227,12 @@ impl SessionManager {
     /// (`Windows::share_group_with`), which keeps it current.
     pub fn multi_send_sessions(&self) -> MultiSendSessions {
         self.inner.multi_send.clone()
+    }
+
+    /// The sessions snippet steps run on now (kept by
+    /// [`crate::steps::StepRuns`]): no anti-idle string is typed into one.
+    pub fn step_run_sessions(&self) -> SessionSet {
+        self.inner.step_runs.clone()
     }
 
     /// The hosts its sessions always forward the agent to (shared: the
@@ -1603,6 +1612,7 @@ impl SessionManager {
             _ => None,
         };
         let multi_send = self.inner.multi_send.clone();
+        let step_runs = self.inner.step_runs.clone();
         let when_connected = entry.options.when_connected.clone().map(|hook| {
             let manager = manager.clone();
             Box::new(move |events: &mpsc::UnboundedSender<SessionEvent>| {
@@ -1632,6 +1642,7 @@ impl SessionManager {
                 forwards,
                 id,
                 multi_send,
+                step_runs,
             };
             link.state(SessionState::Connecting);
             let reason = match target {
@@ -2189,14 +2200,16 @@ struct Link {
     /// This session, and the sessions in the multi-send group (#111).
     id: SessionId,
     multi_send: MultiSendSessions,
+    step_runs: SessionSet,
 }
 
 impl Link {
     /// The anti-idle string to send the device now, as input in the
     /// device's encoding and counted against no queue; `None` while the
-    /// session is in the multi-send group (#111).
+    /// session is in the multi-send group or snippet steps run on it
+    /// (#111). Asked right before the bytes are written.
     fn anti_idle_input(&self, bytes: &[u8]) -> Option<Input> {
-        if self.multi_send.contains(self.id) {
+        if self.multi_send.contains(self.id) || self.step_runs.contains(self.id) {
             return None;
         }
         let bytes = if self.encoding == Encoding::Utf8 {

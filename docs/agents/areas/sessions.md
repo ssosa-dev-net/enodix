@@ -477,8 +477,9 @@ legacy_crypto })` with `legacy_crypto_would_help()` /
   timeout).
 - Anti-idle (#111, `session/anti_idle.rs`). `SshTarget.anti_idle` and
   `TelnetTarget.anti_idle`: `AntiIdle { every, send: Option<Vec<u8>> }`.
-  `AntiIdleTimer` ticks once per `every` (first one a whole interval after
-  connecting, `MissedTickBehavior::Delay`) in `ssh::pump` (the session's
+  `AntiIdleTimer` ticks after `every` without a user write (every
+  `Command::Write`, a paste too, calls `AntiIdleTimer::reset`; first tick a
+  whole interval after connecting, `MissedTickBehavior::Delay`) in `ssh::pump` (the session's
   own channel only: a duplicated terminal's second channel has none) and
   telnet's `run` loop. Without a string: SSH sends a `keepalive@openssh.com`
   global request that asks for no reply (`Handle::send_keepalive(false)`;
@@ -486,7 +487,13 @@ legacy_crypto })` with `legacy_crypto_would_help()` /
   russh counts no unanswered keepalive for it), telnet `IAC NOP`. With a
   string: `Link::anti_idle_input` gives `Input::free(bytes)` in the device's
   encoding (SSH: pushed to `unsent`; telnet: through `Telnet::input`, whose
-  echo is dropped), and `None` while the session is in the multi-send group.
+  echo is dropped), and `None` while the session is in the multi-send group
+  or snippet steps run on it (`SessionManager::step_run_sessions()`, kept
+  by `StepRuns::start`). On SSH the string waits in `idle_text` until the
+  send slot is free and the gate is asked again right before it is written;
+  a user write drops a waiting one. Jobs open their sessions with
+  `anti_idle: None` (`job/run.rs`), a second channel has no timer, serial
+  ignores the setting.
   The group is known through `MultiSendSessions` (an `Arc` set of session
   ids): every `SessionManager` has one (`multi_send_sessions()`), the layout
   publishes into it (`Windows::share_group_with`, kept current by
@@ -494,7 +501,13 @@ legacy_crypto })` with `legacy_crypto_would_help()` /
   the two in setup. Anti-idle never goes through `route_input`, input
   origins or `StepRuns::user_input` (it stops no snippet run and is not
   recorded as typed), and is counted against no `InputQueue`. Known limits:
-  the string lands in a half-typed command line (the settings editor warns);
+  `send_keepalive(false)` in russh 0.65.4 still pushes a
+  `GlobalRequestResponse::Keepalive` onto `open_global_requests` that is
+  never answered (it grows one entry per tick and could mismatch a later
+  reply-carrying global request); no public call avoids it, so it is kept
+  (the client sends no other global request that waits for a reply);
+  the string can still land in a half-typed line if the pause was shorter
+  than the interval at the time it was written (the settings editor warns);
   a device that only resets its idle timer on a shell byte is not helped
   by the no-string form; the device's echo of a string is ordinary output
   (the tab shows activity). Tests `tests/keepalive_anti_idle.rs`: keepalive

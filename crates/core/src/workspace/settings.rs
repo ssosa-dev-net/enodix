@@ -755,6 +755,8 @@ fn read_interval(document: &Mapping, key: &str) -> Result<Option<Interval>, Stri
     let error = || interval_error(&format!("`{key}`"));
     match document.get(key) {
         None | Some(Value::Null) => Ok(None),
+        // YAML turns an unquoted `off` into false in some readers: both mean off.
+        Some(Value::Bool(false)) => Ok(Some(Interval::Off)),
         Some(Value::String(text)) if text.trim().eq_ignore_ascii_case("off") => {
             Ok(Some(Interval::Off))
         }

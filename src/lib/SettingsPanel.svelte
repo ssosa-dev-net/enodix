@@ -302,8 +302,9 @@
       effective: (e) => e.anti_idle,
       validate: checkInterval("Anti-idle"),
       note:
-        "Every so many seconds the session sends the device something, so that a " +
-        "device that logs you out after a while without input does not. Without " +
+        "After this many seconds without you typing, the session sends the device " +
+        "something, so that a device that logs you out after a while without input " +
+        "does not. SSH and telnet only: a serial line ignores it. Without " +
         "a string below, it is nothing the device shows (an SSH request that asks " +
         "for no answer, a telnet NOP). Off by default. Applies to the next " +
         "connection.",
@@ -331,7 +332,8 @@
         "a carriage return (\\r) runs whatever is on the command line. Write " +
         "\\r, \\n, \\t for those keys and \\\\ for a backslash. Choose " +
         "something harmless, such as a single space. It is " +
-        "never sent to a session in the multi-send group.",
+        "never sent to a session in the multi-send group or while a snippet's " +
+        "steps run, and never in a job. A serial line ignores it.",
     },
     {
       key: "logging",

@@ -5,7 +5,7 @@
 mod support;
 
 use enodix_core::inventory::{export, ExportError, ExportedHost, InventoryExport, Limit};
-use enodix_core::workspace::{Environment, HostId, Protocol, Workspace};
+use enodix_core::workspace::{Environment, HostId, Interval, Protocol, Workspace};
 use support::workspaces::fixture;
 
 fn workspace() -> Workspace {
@@ -325,4 +325,47 @@ fn the_config_history_retention_is_exported_with_the_other_settings() {
     let settings = &json["hosts"][0]["settings"];
     assert_eq!(settings["backup_keep_versions"], 7);
     assert_eq!(settings["backup_keep_days"], 30);
+}
+
+#[test]
+fn keepalive_and_anti_idle_are_exported_with_the_other_settings() {
+    let export = all();
+    let core = &host(&export, "Madrid/core-r1.yaml").settings;
+    assert_eq!(core.keepalive, None);
+    assert_eq!(core.keepalive_max, 2);
+    assert_eq!(core.anti_idle, Interval::Off);
+    assert_eq!(core.anti_idle_send, None);
+
+    let temp = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        temp.path().join("_folder.yaml"),
+        "keepalive: 20
+anti_idle: 60
+anti_idle_send: \" \"
+",
+    )
+    .unwrap();
+    std::fs::write(
+        temp.path().join("r1.yaml"),
+        "address: 10.0.0.1
+keepalive_max: 5
+",
+    )
+    .unwrap();
+    std::fs::write(
+        temp.path().join("r2.yaml"),
+        "address: 10.0.0.2
+keepalive: false
+",
+    )
+    .unwrap();
+    let workspace = Workspace::open(temp.path()).unwrap();
+    let json = serde_json::to_value(export_of(&workspace, Limit::All)).unwrap();
+    let settings = &json["hosts"][0]["settings"];
+    assert_eq!(settings["keepalive"], 20);
+    assert_eq!(settings["keepalive_max"], 5);
+    assert_eq!(settings["anti_idle"], 60);
+    assert_eq!(settings["anti_idle_send"], " ");
+    // `keepalive: false` reads as off.
+    assert_eq!(json["hosts"][1]["settings"]["keepalive"], "off");
 }

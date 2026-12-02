@@ -195,6 +195,8 @@ pub(super) async fn run(
             }
             command = link.command() => match command {
                 Command::Write(input) => {
+                    // The user is at work: the wait for anti-idle starts again.
+                    AntiIdleTimer::reset(&mut idle);
                     let (bytes, held) = input.into_parts();
                     let (encoded, echo) = telnet.input(&bytes);
                     let _ = to_device.send(Out {

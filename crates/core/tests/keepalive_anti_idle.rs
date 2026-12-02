@@ -10,12 +10,18 @@ mod support;
 use std::fs;
 use std::time::{Duration, Instant};
 
-use enodix_core::credentials::{MemoryStore, Profiles};
+use enodix_core::credentials::{
+    CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
+};
+use enodix_core::job::{self, HostState, JobEvent, JobOptions, JobStep, JobTarget};
 use enodix_core::layout::{WindowId, Windows};
+use enodix_core::paste::PasteSafety;
 use enodix_core::session::{
     AntiIdle, CloseReason, Keepalive, SessionEvent, SessionEvents, SessionId, SessionManager,
     SessionState, SessionTarget, SshTarget, TelnetTarget, TerminalSize, DEFAULT_KEEPALIVE_MAX,
 };
+use enodix_core::steps::{Permission, Step, StepRuns, Steps};
+use enodix_core::template::Variables;
 use enodix_core::workspace::{
     EditError, Effective, HostId, Interval, Origin, Settings, Workspace, MAX_ANTI_IDLE_SEND_BYTES,
     MAX_INTERVAL_SECONDS, MAX_KEEPALIVE_MAX,
@@ -239,7 +245,8 @@ async fn without_anti_idle_nothing_is_typed() {
 }
 
 /// A session in the multi-send group is never typed into by anti-idle: the
-/// string waits for the session to leave the group.
+/// string due while it is a member is dropped, and the next one goes out
+/// once the session has left the group.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_anti_idle_string_is_never_sent_to_a_session_in_the_multi_send_group() {
     let server = TestSshServer::start().await;
@@ -264,10 +271,160 @@ async fn an_anti_idle_string_is_never_sent_to_a_session_in_the_multi_send_group(
     let output = output_for(&mut events, Duration::from_millis(1000)).await;
     assert!(count(&output, b'Z') >= 2, "{output:?}");
 
-    // A tab that joins before its session is known joins it once it is.
+    // Ending the group empties the set the manager reads.
     windows.join_group(WindowId::MAIN, tab).unwrap();
+    assert!(manager.multi_send_sessions().contains(id));
     windows.end_group();
     assert!(!manager.multi_send_sessions().contains(id));
+}
+
+/// A member tab moved to another window is still a member, and closing a
+/// member tab takes its session out of the group.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_group_the_manager_reads_follows_a_tab_moved_or_closed() {
+    let server = TestSshServer::start().await;
+    let manager = support::manager();
+    let mut windows = Windows::new();
+    windows.share_group_with(manager.multi_send_sessions());
+    let target = SshTarget {
+        anti_idle: typed_z(Duration::from_millis(200)),
+        ..server.target()
+    };
+    let (id, mut events) = open(&manager, target).await;
+    let tab = windows.layout_mut(WindowId::MAIN).unwrap().open_tab();
+    windows.attach_session(WindowId::MAIN, tab, id).unwrap();
+    windows.join_group(WindowId::MAIN, tab).unwrap();
+
+    let other = windows.open_session_window();
+    let moved = windows.move_session(WindowId::MAIN, tab, other).unwrap();
+    assert!(manager.multi_send_sessions().contains(id));
+    let output = output_for(&mut events, Duration::from_millis(900)).await;
+    assert_eq!(count(&output, b'Z'), 0, "typed into a member: {output:?}");
+
+    windows.layout_mut(other).unwrap().close_tab(moved).unwrap();
+    assert!(!manager.multi_send_sessions().contains(id));
+}
+
+/// What the user writes starts the wait for anti-idle again: nothing is
+/// typed while the user keeps typing, and the string comes after a pause.
+#[tokio::test(flavor = "multi_thread")]
+async fn anti_idle_waits_for_a_pause_in_what_the_user_types() {
+    let server = TestSshServer::start().await;
+    let manager = support::manager();
+    let target = SshTarget {
+        anti_idle: typed_z(Duration::from_millis(500)),
+        ..server.target()
+    };
+    let (id, mut events) = open(&manager, target).await;
+
+    let mut output = Vec::new();
+    for _ in 0..10 {
+        manager.write(id, b"a".to_vec()).unwrap();
+        output.extend(output_for(&mut events, Duration::from_millis(200)).await);
+    }
+    assert_eq!(count(&output, b'Z'), 0, "typed meanwhile: {output:?}");
+    assert!(count(&output, b'a') >= 5, "{output:?}");
+
+    let output = output_for(&mut events, Duration::from_millis(1500)).await;
+    assert!(count(&output, b'Z') >= 1, "{output:?}");
+}
+
+/// No string is typed between the lines of a snippet's steps.
+#[tokio::test(flavor = "multi_thread")]
+async fn anti_idle_is_not_typed_while_snippet_steps_run() {
+    let server = TestSshServer::start_device("r1").await;
+    let manager = support::manager();
+    let target = SshTarget {
+        anti_idle: typed_z(Duration::from_millis(300)),
+        ..server.target()
+    };
+    let (id, mut events) = manager.open(SessionTarget::Ssh(target), SIZE);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    output_ending_with(&mut events, &support::device_prompt("r1")).await;
+
+    // `drip` shows a line every 700 ms for about two seconds, then the prompt.
+    let plan = Steps::new(vec![Step::send("drip 3 700")])
+        .fill(&Variables::new(), None)
+        .unwrap();
+    let permission = Permission {
+        safety: PasteSafety::default(),
+        confirm_multi_line: true,
+        previewed: plan.digest(),
+        confirmed: true,
+        in_group: false,
+    };
+    let runs = StepRuns::new();
+    runs.start(&manager, id, plan, &permission, |_| {}).unwrap();
+    let mut output = Vec::new();
+    while runs.running(id) {
+        output.extend(output_for(&mut events, Duration::from_millis(100)).await);
+    }
+    assert_eq!(count(&output, b'Z'), 0, "typed during the run: {output:?}");
+
+    // Afterwards the session is typed into again.
+    let output = output_for(&mut events, Duration::from_millis(1200)).await;
+    assert!(count(&output, b'Z') >= 1, "{output:?}");
+}
+
+/// A job never types the host's anti-idle string into the device.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_never_receives_the_hosts_anti_idle_string() {
+    let server = TestSshServer::start_device("r1").await;
+    let host = format!(
+        "address: 127.0.0.1\nport: {}\nplatform: frr\ncredential_profile: lab\n\
+         anti_idle: 1\nanti_idle_send: Q\n",
+        server.port()
+    );
+    let (_temp, workspace) =
+        workspace_of(&[("r1.yaml", &host), ("_snippets.yaml", "Slow: drip 4 700\n")]);
+    let store = MemoryStore::new();
+    store
+        .put(
+            &workspace.credential_scope(),
+            &CredentialProfile {
+                name: "lab".into(),
+                username: USERNAME.into(),
+                auth: ProfileAuth::Password {
+                    password: PASSWORD.into(),
+                },
+                enable_secret: None,
+            },
+        )
+        .unwrap();
+    let step = JobStep::Snippet {
+        name: "Slow".into(),
+        answers: Default::default(),
+        carry_on: false,
+    };
+    let plan = job::plan(
+        &workspace,
+        &Profiles::new(&store, &workspace),
+        &JobTarget::Folder {
+            path: String::new(),
+        },
+        &step,
+    )
+    .unwrap();
+    let manager = support::manager();
+    let mut running = job::start(&manager, plan, JobOptions::default()).unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let JobEvent::Finished(report) = running.next().await.expect("no report") {
+                return report;
+            }
+        }
+    })
+    .await
+    .expect("the job did not finish");
+    let host = &report.hosts[0];
+    assert_eq!(host.state, HostState::Done, "{}", host.output);
+    assert!(host.output.contains("line 4"), "{}", host.output);
+    assert!(
+        !host.output.contains('Q'),
+        "typed into a job: {}",
+        host.output
+    );
 }
 
 /// Without a string the group does not matter: nothing is typed anywhere.
