@@ -1108,10 +1108,11 @@ impl HostRunner {
         open: Open,
     ) -> Result<(), String> {
         let connect = |runner: &Self, target: &SshTarget| {
-            // A job never forwards the agent (#26): only a terminal the user
-            // works in does.
+            // A job never forwards the agent (#26) and never types anti-idle
+            // text (#111): only a terminal the user works in does.
             let target = SshTarget {
                 agent_forwarding: false,
+                anti_idle: None,
                 ..target.clone()
             };
             runner

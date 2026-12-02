@@ -519,6 +519,9 @@ impl From<&CredentialProfile> for ProfileSummary {
 
 /// How a host logs in.
 #[derive(Debug, Clone, PartialEq, Eq)]
+// An `SshTarget` is large (its keepalive and anti-idle settings, #111), and
+// one is built per connection, so boxing it would only add noise.
+#[allow(clippy::large_enum_variant)]
 pub enum HostLogin {
     /// With its profile, without asking.
     Profile {

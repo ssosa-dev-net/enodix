@@ -125,8 +125,9 @@ use std::sync::OnceLock;
 
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::{
-    HostKeyQuestion, LoginPrompt, NegotiatedAlgorithms, OutputOptions, SessionEvent, SessionEvents,
-    SessionManager, SessionState, SshAuth, SshTarget, TerminalType, DEFAULT_CONNECT_TIMEOUT,
+    HostKeyQuestion, Keepalive, LoginPrompt, NegotiatedAlgorithms, OutputOptions, SessionEvent,
+    SessionEvents, SessionManager, SessionState, SshAuth, SshTarget, TerminalType,
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_KEEPALIVE_MAX,
 };
 use russh::client::GexParams;
 use russh::kex::dh::groups::{DhGroup, DH_GROUP14, DH_GROUP16};
@@ -1314,7 +1315,9 @@ pub fn target_at(host: &str, port: u16) -> SshTarget {
         legacy_crypto: false,
         agent_forwarding: false,
         connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-        keepalive_interval: None,
+        keepalive: Keepalive::PerConnectTimeout,
+        keepalive_max: DEFAULT_KEEPALIVE_MAX,
+        anti_idle: None,
         terminal_type: TerminalType::default(),
     }
 }

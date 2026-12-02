@@ -9,6 +9,7 @@
 mod agent;
 mod agent_approval;
 mod algorithms;
+mod anti_idle;
 mod auto_reconnect;
 pub(crate) mod connection;
 mod encoding;
@@ -51,6 +52,7 @@ pub use algorithms::{
     is_legacy, offered_algorithms, AlgorithmKind, AlgorithmLists, NegotiatedAlgorithms,
     NegotiationFailure, LEGACY_ALGORITHMS, UNSUPPORTED_ALGORITHMS,
 };
+pub use anti_idle::{AntiIdle, Keepalive, MultiSendSessions, SessionSet, DEFAULT_KEEPALIVE_MAX};
 pub use auto_reconnect::{
     AutoReconnect, AutoReconnects, Retry, AUTO_RECONNECT_DELAYS, AUTO_RECONNECT_STABLE,
 };
@@ -197,12 +199,16 @@ pub struct SshTarget {
     /// again after each answer. Jump hosts have their own.
     pub connect_timeout: Duration,
     /// How often an open session sends the device a keepalive, to notice a
-    /// link that went silent: the connection is lost once
-    /// `KEEPALIVES_UNANSWERED` of them have gone unanswered. `None` (the
-    /// default everywhere): one per [`Self::connect_timeout`]. It applies to
-    /// the target only; jump hosts keep sending one per their own connect
-    /// timeout.
-    pub keepalive_interval: Option<Duration>,
+    /// link that went silent (#111): by default one per
+    /// [`Self::connect_timeout`], or none. It applies to the target only;
+    /// jump hosts keep sending one per their own connect timeout.
+    pub keepalive: Keepalive,
+    /// How many keepalives may go unanswered before the connection is
+    /// lost ([`DEFAULT_KEEPALIVE_MAX`] when nothing sets it, 1 at least).
+    pub keepalive_max: u32,
+    /// What the session sends every so often while it is open, to keep the
+    /// device from logging the user out (#111).
+    pub anti_idle: Option<AntiIdle>,
     /// The terminal type announced in the pty request.
     pub terminal_type: TerminalType,
 }
@@ -215,6 +221,9 @@ pub struct TelnetTarget {
     pub port: u16,
     /// How long opening the session may wait for the TCP connection.
     pub connect_timeout: Duration,
+    /// What the session sends every so often while it is open (#111): a
+    /// telnet NOP, or a string.
+    pub anti_idle: Option<AntiIdle>,
     /// The SSH jump hosts to go through, in connect order (none: connect
     /// directly). The last one opens the TCP connection to `host:port`
     /// (`direct-tcpip`), so only the leg from it to the device is in the
@@ -1058,6 +1067,10 @@ struct Inner {
     group_line: Mutex<GroupLine>,
     /// How long nothing typed ends a multi-send line.
     group_line_pause: Duration,
+    /// The sessions in the multi-send group (#111).
+    multi_send: MultiSendSessions,
+    /// The sessions snippet steps run on now (#111).
+    step_runs: SessionSet,
 }
 
 /// How long nothing typed in the multi-send group ends the line being
@@ -1183,6 +1196,8 @@ impl SessionManager {
                 sessions: Mutex::default(),
                 group_line: Mutex::default(),
                 group_line_pause: GROUP_LINE_PAUSE,
+                multi_send: MultiSendSessions::default(),
+                step_runs: SessionSet::default(),
             }),
         }
     }
@@ -1205,6 +1220,19 @@ impl SessionManager {
             .expect("the pause is set on a new manager")
             .group_line_pause = pause;
         self
+    }
+
+    /// The sessions in the multi-send group, which anti-idle strings are
+    /// never sent to (#111). Give it to the layout
+    /// (`Windows::share_group_with`), which keeps it current.
+    pub fn multi_send_sessions(&self) -> MultiSendSessions {
+        self.inner.multi_send.clone()
+    }
+
+    /// The sessions snippet steps run on now (kept by
+    /// [`crate::steps::StepRuns`]): no anti-idle string is typed into one.
+    pub fn step_run_sessions(&self) -> SessionSet {
+        self.inner.step_runs.clone()
     }
 
     /// The hosts its sessions always forward the agent to (shared: the
@@ -1583,6 +1611,8 @@ impl SessionManager {
             }
             _ => None,
         };
+        let multi_send = self.inner.multi_send.clone();
+        let step_runs = self.inner.step_runs.clone();
         let when_connected = entry.options.when_connected.clone().map(|hook| {
             let manager = manager.clone();
             Box::new(move |events: &mpsc::UnboundedSender<SessionEvent>| {
@@ -1610,6 +1640,9 @@ impl SessionManager {
                 encoding,
                 forward_options,
                 forwards,
+                id,
+                multi_send,
+                step_runs,
             };
             link.state(SessionState::Connecting);
             let reason = match target {
@@ -2164,9 +2197,29 @@ struct Link {
     forward_options: Vec<PortForward>,
     /// Those forwards, as they run (shared with the manager's handle).
     forwards: Arc<forward::Forwards>,
+    /// This session, and the sessions in the multi-send group (#111).
+    id: SessionId,
+    multi_send: MultiSendSessions,
+    step_runs: SessionSet,
 }
 
 impl Link {
+    /// The anti-idle string to send the device now, as input in the
+    /// device's encoding and counted against no queue; `None` while the
+    /// session is in the multi-send group or snippet steps run on it
+    /// (#111). Asked right before the bytes are written.
+    fn anti_idle_input(&self, bytes: &[u8]) -> Option<Input> {
+        if self.multi_send.contains(self.id) || self.step_runs.contains(self.id) {
+            return None;
+        }
+        let bytes = if self.encoding == Encoding::Utf8 {
+            bytes.to_vec()
+        } else {
+            self.encoding.encode(bytes)
+        };
+        Some(Input::free(bytes))
+    }
+
     /// The next command. Losing the session's owner counts as `Close`, and
     /// so does losing its events' reader: a session whose output is paused
     /// (flow control) sends nothing that would tell it otherwise (#118).

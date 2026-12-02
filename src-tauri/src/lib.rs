@@ -55,12 +55,12 @@ use enodix_core::session::{
     ask_client_algorithms, list_agent_keys, local_environment, local_shell_for, local_shells,
     local_start_folder, system_ssh_target, AgentApprovals, AgentForwardingDecision,
     AgentForwardingQuestion, AlgorithmKind, AlgorithmLists, AutoReconnects, Consumer, ConsumerGone,
-    ConsumerKey, ForwardStatus, HostKeyDecision, HostKeyQuestion, HostSession, HostWay,
+    ConsumerKey, ForwardStatus, HostKeyDecision, HostKeyQuestion, HostSession, HostWay, Keepalive,
     LoginPrompt, NegotiatedAlgorithms, OpenOptions, OutputOptions, QuestionId, Reconnection,
     SerialParameters, SerialPortInfo, SerialPorts, SerialTarget, SessionEvent, SessionId,
     SessionManager, SessionRecord, SessionRecords, SessionRelays, SessionState, SessionTarget,
     SshAuth, SshTarget, TerminalSize, TerminalType, TransferRequest, TransferStatus, Transport,
-    TypedLogin, WhenConnected, DEFAULT_CONNECT_TIMEOUT, SYSTEM_SSH_WARNING,
+    TypedLogin, WhenConnected, DEFAULT_CONNECT_TIMEOUT, DEFAULT_KEEPALIVE_MAX, SYSTEM_SSH_WARNING,
 };
 use enodix_core::steps::StepRuns;
 use enodix_core::template::Variables;
@@ -2667,7 +2667,9 @@ async fn session_open(
                 legacy_crypto: false,
                 agent_forwarding: false,
                 connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-                keepalive_interval: None,
+                keepalive: Keepalive::PerConnectTimeout,
+                keepalive_max: DEFAULT_KEEPALIVE_MAX,
+                anti_idle: None,
                 terminal_type: TerminalType::default(),
             });
             (
@@ -4891,7 +4893,12 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                     ports,
                 ),
             };
-            app.manage(manager.with_agent_approvals(AgentApprovals::in_data_folder(&data_folder)));
+            let manager =
+                manager.with_agent_approvals(AgentApprovals::in_data_folder(&data_folder));
+            // Anti-idle strings are never sent to a multi-send member (#111).
+            let tabs = Tabs::new();
+            tabs.lock().share_group_with(manager.multi_send_sessions());
+            app.manage(manager);
             // A key's passphrase the user chose to save in the profile (#121)
             // goes where the profile's secrets go.
             let saving = app.handle().clone();
@@ -4917,7 +4924,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 browsers: enodix_core::files::FileBrowsers::new(),
                 known_hosts,
             });
-            app.manage(Tabs::new());
+            app.manage(tabs);
             // The paste plans given out and not yet sent (#116).
             app.manage(PasteGate::new());
             app.manage(PasteStops::default());

@@ -18,9 +18,13 @@
   import { serialPorts, type SerialPortInfo } from "./session";
   import {
     MAX_BACKUP_KEEP_DAYS,
+    MAX_ANTI_IDLE_SEND_BYTES,
     MAX_BACKUP_KEEP_VERSIONS,
+    MAX_INTERVAL_SECONDS,
+    MAX_KEEPALIVE_MAX,
     MAX_PASTE_LINE_DELAY_MS,
     type Effective,
+    type Interval,
     type EffectiveSettings,
     type Folder,
     type Origin,
@@ -82,6 +86,10 @@
     unset?: string;
     /** What the user should know about the setting, shown under it. */
     note?: string;
+    /** The note is a warning, shown whenever the setting is. */
+    warns?: boolean;
+    /** Why a value cannot be used, when that is plain to see. */
+    validate?: (value: string) => string | null;
   }
 
   const ON_OFF: Options = [
@@ -94,6 +102,38 @@
   const toNumber = (value: string) =>
     value.trim() === "" ? null : Number(value);
   const toText = (value: string) => (value.trim() === "" ? null : value);
+  /** A number of seconds, or off: as the settings files write it. */
+  const interval = (value: Interval | null) =>
+    value === null ? "" : String(value);
+  const toInterval = (value: string): Interval | null => {
+    const text = value.trim();
+    if (text === "") return null;
+    return /^off$/i.test(text) ? "off" : Number(text);
+  };
+  const checkInterval = (label: string) => (value: string) => {
+    const text = value.trim();
+    if (text === "" || /^off$/i.test(text)) return null;
+    const number = Number(text);
+    return Number.isInteger(number) &&
+      number >= 1 &&
+      number <= MAX_INTERVAL_SECONDS
+      ? null
+      : `${label} must be a number of seconds from 1 to ${MAX_INTERVAL_SECONDS}, or off.`;
+  };
+  /** The anti-idle string as the field shows it: control characters as
+   * \r, \n and \t, and a backslash doubled. */
+  const escapeSend = (value: string | null) =>
+    (value ?? "")
+      .replace(/\\/g, "\\\\")
+      .replace(/\r/g, "\\r")
+      .replace(/\n/g, "\\n")
+      .replace(/\t/g, "\\t");
+  const unescapeSend = (value: string) =>
+    value === ""
+      ? null
+      : value.replace(/\\([\\rnt])/g, (_, c: string) =>
+          c === "r" ? "\r" : c === "n" ? "\n" : c === "t" ? "\t" : "\\",
+        );
   const show = (value: unknown) =>
     typeof value === "boolean" ? (value ? "on" : "off") : String(value);
 
@@ -224,6 +264,76 @@
       own: (s) => s.connect_timeout?.toString() ?? "",
       set: (s, v) => ({ ...s, connect_timeout: toNumber(v) }),
       effective: (e) => e.connect_timeout,
+    },
+    {
+      key: "keepalive",
+      label: "Keepalive (seconds, or off)",
+      input: { kind: "text" },
+      own: (s) => interval(s.keepalive),
+      set: (s, v) => ({ ...s, keepalive: toInterval(v) }),
+      effective: (e) => e.keepalive,
+      unset: "one per connect timeout",
+      validate: checkInterval("Keepalive"),
+      note:
+        "How long an SSH session may hear nothing from the device before it asks " +
+        "whether the link still answers. Without a setting, as often as the " +
+        "connect timeout. Off sends none, so a link that goes silent is never " +
+        "noticed: the terminal just stops answering. Applies to the next " +
+        "connection; telnet checks its link by itself.",
+    },
+    {
+      key: "keepalive_max",
+      label: "Keepalives that may go unanswered",
+      input: { kind: "number", min: 1, max: MAX_KEEPALIVE_MAX },
+      own: (s) => s.keepalive_max?.toString() ?? "",
+      set: (s, v) => ({ ...s, keepalive_max: toNumber(v) }),
+      effective: (e) => e.keepalive_max,
+      note:
+        "The session is lost once this many keepalives in a row went unanswered " +
+        "(2 unless set). Raise it, with a longer keepalive, for a link that " +
+        "drops out for a while and comes back.",
+    },
+    {
+      key: "anti_idle",
+      label: "Anti-idle (seconds, or off)",
+      input: { kind: "text" },
+      own: (s) => interval(s.anti_idle),
+      set: (s, v) => ({ ...s, anti_idle: toInterval(v) }),
+      effective: (e) => e.anti_idle,
+      validate: checkInterval("Anti-idle"),
+      note:
+        "After this many seconds without you typing, the session sends the device " +
+        "something, so that a device that logs you out after a while without input " +
+        "does not. SSH and telnet only: a serial line ignores it. Without " +
+        "a string below, it is nothing the device shows (an SSH request that asks " +
+        "for no answer, a telnet NOP). Off by default. Applies to the next " +
+        "connection.",
+    },
+    {
+      key: "anti_idle_send",
+      label: "Anti-idle string",
+      input: { kind: "text" },
+      own: (s) => escapeSend(s.anti_idle_send),
+      set: (s, v) => ({ ...s, anti_idle_send: unescapeSend(v) }),
+      effective: (e) =>
+        e.anti_idle_send && {
+          ...e.anti_idle_send,
+          value: escapeSend(e.anti_idle_send.value),
+        },
+      unset: "nothing the device shows",
+      warns: true,
+      validate: (value) =>
+        new TextEncoder().encode(unescapeSend(value) ?? "").length >
+        MAX_ANTI_IDLE_SEND_BYTES
+          ? `The anti-idle string can be at most ${MAX_ANTI_IDLE_SEND_BYTES} bytes.`
+          : null,
+      note:
+        "Typed into the device at each interval, exactly as if you typed it: " +
+        "a carriage return (\\r) runs whatever is on the command line. Write " +
+        "\\r, \\n, \\t for those keys and \\\\ for a backslash. Choose " +
+        "something harmless, such as a single space. It is " +
+        "never sent to a session in the multi-send group or while a snippet's " +
+        "steps run, and never in a job. A serial line ignores it.",
     },
     {
       key: "logging",
@@ -511,6 +621,8 @@
 
   /** Why `value` cannot be a setting's value, when that is plain to see. */
   function check(row: Row, value: string): string | null {
+    const invalid = row.validate?.(value);
+    if (invalid) return invalid;
     if (row.input.kind !== "number" || value.trim() === "") return null;
     const number = Number(value);
     const { min, max } = row.input;
@@ -633,8 +745,9 @@
   {@const error = errors[row.key]}
   {@const inherits = own === "" && !overriding[row.key] && !error}
   {@const warning =
-    row.key === "logging" &&
-    (own === "" ? applied?.value === true : own === "on")}
+    row.warns === true ||
+    (row.key === "logging" &&
+      (own === "" ? applied?.value === true : own === "on"))}
   {@const describedBy =
     [
       error ? errorId(row) : null,
@@ -764,7 +877,7 @@
       <p
         id="{uid}-note-{row.key}"
         class="note"
-        class:warn={row.key === "logging"}
+        class:warn={row.key === "logging" || row.warns === true}
         hidden={!warning && noteShown[row.key] !== true}
         data-setting-note={row.key}
       >

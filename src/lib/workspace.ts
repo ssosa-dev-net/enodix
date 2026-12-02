@@ -45,6 +45,15 @@ export interface PasteSafety {
 export const MAX_BACKUP_KEEP_VERSIONS = 100_000;
 export const MAX_BACKUP_KEEP_DAYS = 36_500;
 
+/** The core's limits on `keepalive` and `anti_idle` (seconds), on
+ * `keepalive_max`, and on the anti-idle string (bytes). */
+export const MAX_INTERVAL_SECONDS = 86_400;
+export const MAX_KEEPALIVE_MAX = 100;
+export const MAX_ANTI_IDLE_SEND_BYTES = 256;
+
+/** A number of seconds, or "off". */
+export type Interval = number | "off";
+
 /** The core's limit on `paste_line_delay`, in milliseconds. */
 export const MAX_PASTE_LINE_DELAY_MS = 10_000;
 
@@ -78,6 +87,16 @@ export interface Settings {
   agent_forwarding: boolean | null;
   /** Seconds opening a session may wait on the device. */
   connect_timeout: number | null;
+  /** Seconds between SSH keepalives, or "off" (null: one per connect
+   * timeout). */
+  keepalive: Interval | null;
+  /** Keepalives that may go unanswered before the session is lost. */
+  keepalive_max: number | null;
+  /** Seconds between anti-idle sends, or "off". */
+  anti_idle: Interval | null;
+  /** What anti-idle types into the device (null: nothing the device
+   * shows). Never sent in the multi-send group. */
+  anti_idle_send: string | null;
   logging: boolean | null;
   /** Whether a session that drops tries again by itself. */
   auto_reconnect: boolean | null;
@@ -134,6 +153,13 @@ export interface EffectiveSettings {
   agent_forwarding: Effective<boolean>;
   /** In seconds. */
   connect_timeout: Effective<number>;
+  /** Null: one per connect timeout. */
+  keepalive: Effective<Interval> | null;
+  /** 2 by default. */
+  keepalive_max: Effective<number>;
+  /** Off by default. */
+  anti_idle: Effective<Interval>;
+  anti_idle_send: Effective<string> | null;
   logging: Effective<boolean>;
   /** Off by default. */
   auto_reconnect: Effective<boolean>;

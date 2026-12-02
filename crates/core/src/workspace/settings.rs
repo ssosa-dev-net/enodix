@@ -29,6 +29,10 @@ pub(super) const JUMP_HOST: &str = "jump_host";
 pub(super) const LEGACY_CRYPTO: &str = "legacy_crypto";
 pub(super) const AGENT_FORWARDING: &str = "agent_forwarding";
 pub(super) const CONNECT_TIMEOUT: &str = "connect_timeout";
+pub(super) const KEEPALIVE: &str = "keepalive";
+pub(super) const KEEPALIVE_MAX: &str = "keepalive_max";
+pub(super) const ANTI_IDLE: &str = "anti_idle";
+pub(super) const ANTI_IDLE_SEND: &str = "anti_idle_send";
 pub(super) const LOGGING: &str = "logging";
 pub(super) const AUTO_RECONNECT: &str = "auto_reconnect";
 pub(super) const LOG_TIMESTAMPS: &str = "log_timestamps";
@@ -67,6 +71,64 @@ pub const DEFAULT_CONNECT_TIMEOUT_SECONDS: u32 =
     crate::session::DEFAULT_CONNECT_TIMEOUT.as_secs() as u32;
 pub const MAX_CONNECT_TIMEOUT_SECONDS: u32 = 3600;
 
+/// The longest interval, in seconds, a keepalive or anti-idle can be set to
+/// (a day), and the most keepalives that can be left unanswered (#111).
+pub const MAX_INTERVAL_SECONDS: u32 = 86_400;
+pub const MAX_KEEPALIVE_MAX: u32 = 100;
+/// The longest anti-idle string, in bytes.
+pub const MAX_ANTI_IDLE_SEND_BYTES: usize = 256;
+
+/// A time in seconds that may be turned off (`keepalive`, `anti_idle`):
+/// written `30` or `off` in the file, a number or `"off"` over the IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interval {
+    Off,
+    /// 1 to [`MAX_INTERVAL_SECONDS`].
+    Seconds(u32),
+}
+
+impl Interval {
+    fn is_valid(self) -> bool {
+        match self {
+            Self::Off => true,
+            Self::Seconds(seconds) => (1..=MAX_INTERVAL_SECONDS).contains(&seconds),
+        }
+    }
+
+    /// `None` for off.
+    pub fn duration(self) -> Option<std::time::Duration> {
+        match self {
+            Self::Off => None,
+            Self::Seconds(seconds) => Some(std::time::Duration::from_secs(seconds.into())),
+        }
+    }
+}
+
+impl Serialize for Interval {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Off => serializer.serialize_str("off"),
+            Self::Seconds(seconds) => serializer.serialize_u32(*seconds),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Interval {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Seconds(u32),
+            Text(String),
+        }
+        match Raw::deserialize(deserializer)? {
+            Raw::Seconds(seconds) => Ok(Self::Seconds(seconds)),
+            Raw::Text(text) if text.trim().eq_ignore_ascii_case("off") => Ok(Self::Off),
+            Raw::Text(_) => Err(serde::de::Error::custom("expected a number or \"off\"")),
+        }
+    }
+}
+
 /// The most versions, and the most days, a config history can be told to
 /// keep (#163).
 pub const MAX_BACKUP_KEEP_VERSIONS: u32 = 100_000;
@@ -92,6 +154,19 @@ pub struct Settings {
     /// How long, in seconds, opening a session may wait on the device (1
     /// to [`MAX_CONNECT_TIMEOUT_SECONDS`]).
     pub connect_timeout: Option<u32>,
+    /// How often an SSH session sends a keepalive when the device is
+    /// silent, in seconds, or `off` (#111). Unset: one per connect timeout.
+    pub keepalive: Option<Interval>,
+    /// How many keepalives may go unanswered before the session is lost (1
+    /// to [`MAX_KEEPALIVE_MAX`]; 2 unless set).
+    pub keepalive_max: Option<u32>,
+    /// How often the session sends the device something to keep it from
+    /// logging the user out, in seconds, or `off` (#111).
+    pub anti_idle: Option<Interval>,
+    /// What anti-idle sends, as typed input: never to a session in the
+    /// multi-send group. Unset: nothing the device shows (an SSH
+    /// keepalive request that asks for no answer, a telnet NOP).
+    pub anti_idle_send: Option<String>,
     pub logging: Option<bool>,
     /// Whether a session that drops tries again by itself (see
     /// [`crate::session::CloseReason::allows_auto_reconnect`]).
@@ -415,6 +490,14 @@ pub struct EffectiveSettings {
     pub agent_forwarding: Effective<bool>,
     /// In seconds.
     pub connect_timeout: Effective<u32>,
+    /// `None`: one per connect timeout.
+    pub keepalive: Option<Effective<Interval>>,
+    /// 2 by default.
+    pub keepalive_max: Effective<u32>,
+    /// Off by default.
+    pub anti_idle: Effective<Interval>,
+    /// `None`: nothing the device shows.
+    pub anti_idle_send: Option<Effective<String>>,
     pub logging: Effective<bool>,
     /// Off by default.
     pub auto_reconnect: Effective<bool>,
@@ -532,6 +615,13 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
             nearest(levels, |s| s.connect_timeout),
             DEFAULT_CONNECT_TIMEOUT_SECONDS,
         ),
+        keepalive: nearest(levels, |s| s.keepalive),
+        keepalive_max: or_default(
+            nearest(levels, |s| s.keepalive_max),
+            crate::session::DEFAULT_KEEPALIVE_MAX,
+        ),
+        anti_idle: or_default(nearest(levels, |s| s.anti_idle), Interval::Off),
+        anti_idle_send: nearest(levels, |s| s.anti_idle_send.clone()),
         logging: or_default(nearest(levels, |s| s.logging), true),
         auto_reconnect: or_default(nearest(levels, |s| s.auto_reconnect), false),
         log_timestamps: or_default(nearest(levels, |s| s.log_timestamps), false),
@@ -582,6 +672,10 @@ pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, Str
         legacy_crypto: read_flag(document, LEGACY_CRYPTO)?,
         agent_forwarding: read_flag(document, AGENT_FORWARDING)?,
         connect_timeout: read_connect_timeout(document)?,
+        keepalive: read_interval(document, KEEPALIVE)?,
+        keepalive_max: read_keepalive_max(document)?,
+        anti_idle: read_interval(document, ANTI_IDLE)?,
+        anti_idle_send: read_anti_idle_send(document)?,
         logging: read_flag(document, LOGGING)?,
         auto_reconnect: read_flag(document, AUTO_RECONNECT)?,
         log_timestamps: read_flag(document, LOG_TIMESTAMPS)?,
@@ -651,6 +745,63 @@ fn read_connect_timeout(document: &Mapping) -> Result<Option<u32>, String> {
 
 fn connect_timeout_error(what: &str) -> String {
     format!("{what} must be a number of seconds from 1 to {MAX_CONNECT_TIMEOUT_SECONDS}")
+}
+
+fn interval_error(what: &str) -> String {
+    format!("{what} must be a number of seconds from 1 to {MAX_INTERVAL_SECONDS}, or off")
+}
+
+fn read_interval(document: &Mapping, key: &str) -> Result<Option<Interval>, String> {
+    let error = || interval_error(&format!("`{key}`"));
+    match document.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        // YAML turns an unquoted `off` into false in some readers: both mean off.
+        Some(Value::Bool(false)) => Ok(Some(Interval::Off)),
+        Some(Value::String(text)) if text.trim().eq_ignore_ascii_case("off") => {
+            Ok(Some(Interval::Off))
+        }
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .and_then(|seconds| u32::try_from(seconds).ok())
+            .map(Interval::Seconds)
+            .filter(|interval| interval.is_valid())
+            .map(Some)
+            .ok_or_else(error),
+        Some(_) => Err(error()),
+    }
+}
+
+fn keepalive_max_error(what: &str) -> String {
+    format!("{what} must be a number from 1 to {MAX_KEEPALIVE_MAX}")
+}
+
+fn read_keepalive_max(document: &Mapping) -> Result<Option<u32>, String> {
+    let error = || keepalive_max_error(&format!("`{KEEPALIVE_MAX}`"));
+    match document.get(KEEPALIVE_MAX) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .filter(|count| (1..=u64::from(MAX_KEEPALIVE_MAX)).contains(count))
+            .map(|count| Some(count as u32))
+            .ok_or_else(error),
+        Some(_) => Err(error()),
+    }
+}
+
+fn anti_idle_send_error(what: &str) -> String {
+    format!("{what} must be text of at most {MAX_ANTI_IDLE_SEND_BYTES} bytes")
+}
+
+/// Read as written, not trimmed: a space is a valid string.
+fn read_anti_idle_send(document: &Mapping) -> Result<Option<String>, String> {
+    match document.get(ANTI_IDLE_SEND) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) if text.is_empty() => Ok(None),
+        Some(Value::String(text)) if text.len() <= MAX_ANTI_IDLE_SEND_BYTES => {
+            Ok(Some(text.clone()))
+        }
+        Some(_) => Err(anti_idle_send_error(&format!("`{ANTI_IDLE_SEND}`"))),
+    }
 }
 
 fn read_keep(document: &Mapping, key: &str, max: u32, unit: &str) -> Result<Option<u32>, String> {
@@ -832,6 +983,31 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
             "the connect timeout",
         )));
     }
+    for (interval, what) in [
+        (edit.keepalive, "the keepalive"),
+        (edit.anti_idle, "the anti-idle interval"),
+    ] {
+        if interval.is_some_and(|interval| !interval.is_valid()) {
+            return Err(EditError::Invalid(interval_error(what)));
+        }
+    }
+    if edit
+        .keepalive_max
+        .is_some_and(|count| !(1..=MAX_KEEPALIVE_MAX).contains(&count))
+    {
+        return Err(EditError::Invalid(keepalive_max_error(
+            "the number of keepalives that may go unanswered",
+        )));
+    }
+    if edit
+        .anti_idle_send
+        .as_ref()
+        .is_some_and(|text| text.len() > MAX_ANTI_IDLE_SEND_BYTES)
+    {
+        return Err(EditError::Invalid(anti_idle_send_error(
+            "the anti-idle string",
+        )));
+    }
     if edit
         .paste_line_delay
         .is_some_and(|ms| ms > MAX_PASTE_LINE_DELAY_MS)
@@ -928,6 +1104,7 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
         credential_profile: normalize(edit.credential_profile.as_deref()),
         jump_host: normalize(edit.jump_host.as_deref()),
         platform: normalize(edit.platform.as_deref()),
+        anti_idle_send: edit.anti_idle_send.clone().filter(|text| !text.is_empty()),
         web_links,
         forwards,
         serial: SerialSettings {
@@ -973,6 +1150,32 @@ pub(super) fn apply_settings(
         CONNECT_TIMEOUT,
         current.connect_timeout.map(Value::from),
         edit.connect_timeout.map(Value::from),
+    );
+    let interval = |value: Option<Interval>| {
+        value.map(|interval| match interval {
+            Interval::Off => Value::from("off"),
+            Interval::Seconds(seconds) => Value::from(seconds),
+        })
+    };
+    update(
+        KEEPALIVE,
+        interval(current.keepalive),
+        interval(edit.keepalive),
+    );
+    update(
+        KEEPALIVE_MAX,
+        current.keepalive_max.map(Value::from),
+        edit.keepalive_max.map(Value::from),
+    );
+    update(
+        ANTI_IDLE,
+        interval(current.anti_idle),
+        interval(edit.anti_idle),
+    );
+    update(
+        ANTI_IDLE_SEND,
+        current.anti_idle_send.clone().map(Value::from),
+        edit.anti_idle_send.clone().map(Value::from),
     );
     for (key, old, new) in [
         (

@@ -42,8 +42,8 @@ use crate::highlight::{HighlightRule, HighlightSource, Highlighter, ListedRule};
 use crate::names;
 use crate::platform::{ListedPlatform, PlatformDefinition, PlatformName, PlatformSource};
 use crate::session::{
-    SerialParameters, SerialTarget, SshAuth, SshTarget, TelnetTarget, DEFAULT_SSH_PORT,
-    DEFAULT_TELNET_PORT,
+    AntiIdle, Keepalive, SerialParameters, SerialTarget, SshAuth, SshTarget, TelnetTarget,
+    DEFAULT_SSH_PORT, DEFAULT_TELNET_PORT,
 };
 use crate::template::{MissingVariables, Variables};
 
@@ -81,16 +81,17 @@ pub use scripts::{ScriptError, SCRIPT_EXTENSION};
 use search::SearchIndex;
 pub use search::{FieldMatch, FilterView, SearchHit, SearchResults};
 use settings::{
-    apply_settings, settings_from_document, Level, AGENT_FORWARDING, AUTO_RECONNECT, BACKSPACE,
-    BACKUP_ON_LOGIN, CONNECT_TIMEOUT, CREDENTIAL_PROFILE, DELETE_KEY, ENCODING, ENVIRONMENT,
-    FORWARDS, JUMP_HOST, LEGACY_CRYPTO, LOGGING, LOG_TIMESTAMPS, PASTE_LINE_DELAY, PLATFORM, PORT,
-    PROTOCOL, SERIAL, TERMINAL_TYPE, WEB_LINKS,
+    apply_settings, settings_from_document, Level, AGENT_FORWARDING, ANTI_IDLE, ANTI_IDLE_SEND,
+    AUTO_RECONNECT, BACKSPACE, BACKUP_ON_LOGIN, CONNECT_TIMEOUT, CREDENTIAL_PROFILE, DELETE_KEY,
+    ENCODING, ENVIRONMENT, FORWARDS, JUMP_HOST, KEEPALIVE, KEEPALIVE_MAX, LEGACY_CRYPTO, LOGGING,
+    LOG_TIMESTAMPS, PASTE_LINE_DELAY, PLATFORM, PORT, PROTOCOL, SERIAL, TERMINAL_TYPE, WEB_LINKS,
 };
 pub use settings::{
     BackspaceKey, DeleteKey, Effective, EffectiveSerial, EffectiveSettings, Encoding, Environment,
-    FlowControl, ForwardSetting, Origin, Parity, Protocol, SerialSettings, Settings, TerminalType,
-    WebLink, DEFAULT_BAUD_RATE, DEFAULT_CONNECT_TIMEOUT_SECONDS, DEFAULT_DATA_BITS,
-    DEFAULT_STOP_BITS, FORWARD_OFF, MAX_CONNECT_TIMEOUT_SECONDS,
+    FlowControl, ForwardSetting, Interval, Origin, Parity, Protocol, SerialSettings, Settings,
+    TerminalType, WebLink, DEFAULT_BAUD_RATE, DEFAULT_CONNECT_TIMEOUT_SECONDS, DEFAULT_DATA_BITS,
+    DEFAULT_STOP_BITS, FORWARD_OFF, MAX_ANTI_IDLE_SEND_BYTES, MAX_CONNECT_TIMEOUT_SECONDS,
+    MAX_INTERVAL_SECONDS, MAX_KEEPALIVE_MAX,
 };
 pub use snippets::{ExpandError, Snippet, SNIPPETS_FILE};
 pub use watch::{Changes, WatchError, WatchOptions, WorkspaceWatcher};
@@ -119,7 +120,7 @@ const CUSTOM: &str = "custom";
 /// Where the app puts a built-in key that a host file does not have yet:
 /// right after the nearest key before it in this list that the file has.
 /// Keys the app does not know stay where they are.
-pub const HOST_KEY_ORDER: [&str; 35] = [
+pub const HOST_KEY_ORDER: [&str; 39] = [
     NAME,
     ADDRESS,
     PROTOCOL,
@@ -129,6 +130,10 @@ pub const HOST_KEY_ORDER: [&str; 35] = [
     LEGACY_CRYPTO,
     AGENT_FORWARDING,
     CONNECT_TIMEOUT,
+    KEEPALIVE,
+    KEEPALIVE_MAX,
+    ANTI_IDLE,
+    ANTI_IDLE_SEND,
     LOGGING,
     AUTO_RECONNECT,
     LOG_TIMESTAMPS,
@@ -158,7 +163,7 @@ pub const HOST_KEY_ORDER: [&str; 35] = [
 ];
 
 /// The same for a folder's settings file.
-pub const FOLDER_KEY_ORDER: [&str; 23] = [
+pub const FOLDER_KEY_ORDER: [&str; 27] = [
     DESCRIPTION,
     TAGS,
     PLATFORM,
@@ -169,6 +174,10 @@ pub const FOLDER_KEY_ORDER: [&str; 23] = [
     LEGACY_CRYPTO,
     AGENT_FORWARDING,
     CONNECT_TIMEOUT,
+    KEEPALIVE,
+    KEEPALIVE_MAX,
+    ANTI_IDLE,
+    ANTI_IDLE_SEND,
     LOGGING,
     AUTO_RECONNECT,
     LOG_TIMESTAMPS,
@@ -465,7 +474,9 @@ impl ResolvedHost {
             legacy_crypto: self.settings.legacy_crypto.value,
             agent_forwarding: self.settings.agent_forwarding.value,
             connect_timeout: self.connect_timeout(),
-            keepalive_interval: None,
+            keepalive: self.keepalive(),
+            keepalive_max: self.settings.keepalive_max.value,
+            anti_idle: self.anti_idle(),
             terminal_type: self.settings.terminal_type.value,
         }
     }
@@ -490,6 +501,7 @@ impl ResolvedHost {
             host: self.host.address.clone(),
             port: self.port_or(DEFAULT_TELNET_PORT),
             connect_timeout: self.connect_timeout(),
+            anti_idle: self.anti_idle(),
             jump_hosts: Vec::new(),
             terminal_type: self.settings.terminal_type.value,
         }
@@ -517,6 +529,35 @@ impl ResolvedHost {
             .port
             .as_ref()
             .map_or(default, |port| port.value)
+    }
+
+    fn keepalive(&self) -> Keepalive {
+        match self
+            .settings
+            .keepalive
+            .as_ref()
+            .map(|keepalive| keepalive.value)
+        {
+            None => Keepalive::PerConnectTimeout,
+            Some(Interval::Off) => Keepalive::Off,
+            Some(Interval::Seconds(seconds)) => {
+                Keepalive::Every(Duration::from_secs(seconds.into()))
+            }
+        }
+    }
+
+    /// What the host's sessions send while open to keep the device from
+    /// logging the user out (#111), if anything.
+    fn anti_idle(&self) -> Option<AntiIdle> {
+        let every = self.settings.anti_idle.value.duration()?;
+        Some(AntiIdle {
+            every,
+            send: self
+                .settings
+                .anti_idle_send
+                .as_ref()
+                .map(|text| text.value.clone().into_bytes()),
+        })
     }
 
     fn connect_timeout(&self) -> Duration {

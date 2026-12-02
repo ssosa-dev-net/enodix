@@ -63,6 +63,8 @@ const NAWS: u8 = 31;
 const TIMING_MARK: u8 = 6;
 /// The telnet BREAK command (RFC 854).
 const BRK: u8 = 243;
+/// The telnet NOP command (RFC 854).
+const NOP: u8 = 241;
 const TTYPE_IS: u8 = 0;
 const TTYPE_SEND: u8 = 1;
 
@@ -82,6 +84,7 @@ pub struct TestTelnetServer {
     port: u16,
     task: tokio::task::JoinHandle<()>,
     probes: Arc<AtomicUsize>,
+    nops: Arc<AtomicUsize>,
 }
 
 impl TestTelnetServer {
@@ -113,19 +116,31 @@ impl TestTelnetServer {
         let port = listener.local_addr().unwrap().port();
         let probes = Arc::<AtomicUsize>::default();
         let counted = probes.clone();
+        let nops = Arc::<AtomicUsize>::default();
+        let nopped = nops.clone();
         let task = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 let _ = socket.set_nodelay(true);
-                tokio::spawn(serve(socket, mode, asks, counted.clone()));
+                tokio::spawn(serve(socket, mode, asks, counted.clone(), nopped.clone()));
             }
         });
-        Self { port, task, probes }
+        Self {
+            port,
+            task,
+            probes,
+            nops,
+        }
     }
 
     /// How many timing marks (`DO TIMING-MARK`) it has answered, on every
     /// connection.
     pub fn probes(&self) -> usize {
         self.probes.load(Ordering::SeqCst)
+    }
+
+    /// How many `IAC NOP` it has received, on every connection.
+    pub fn nops(&self) -> usize {
+        self.nops.load(Ordering::SeqCst)
     }
 
     pub fn port(&self) -> u16 {
@@ -135,6 +150,7 @@ impl TestTelnetServer {
     /// A target for this server.
     pub fn target(&self) -> TelnetTarget {
         TelnetTarget {
+            anti_idle: None,
             host: "127.0.0.1".into(),
             port: self.port,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
@@ -192,9 +208,17 @@ struct Device {
     asks: bool,
     /// Timing marks answered.
     probes: Arc<AtomicUsize>,
+    /// `IAC NOP` received.
+    nops: Arc<AtomicUsize>,
 }
 
-async fn serve(socket: TcpStream, mode: EchoMode, asks: bool, probes: Arc<AtomicUsize>) {
+async fn serve(
+    socket: TcpStream,
+    mode: EchoMode,
+    asks: bool,
+    probes: Arc<AtomicUsize>,
+    nops: Arc<AtomicUsize>,
+) {
     let (mut reader, writer) = socket.into_split();
     // Bounded, so that a flood waits for the client like a real device.
     let (output, queued) = mpsc::channel(4);
@@ -215,6 +239,7 @@ async fn serve(socket: TcpStream, mode: EchoMode, asks: bool, probes: Arc<Atomic
         mode,
         asks,
         probes,
+        nops,
     };
     let mut greeting = if asks {
         vec![IAC, DO, TTYPE, IAC, DO, NAWS]
@@ -290,6 +315,9 @@ impl Device {
                 match byte {
                     IAC => return self.character(IAC).await,
                     BRK => self.breaks += 1,
+                    NOP => {
+                        self.nops.fetch_add(1, Ordering::SeqCst);
+                    }
                     WILL | WONT | DO | DONT => self.parse = Parse::Verb(byte),
                     SB => {
                         self.sub.clear();

@@ -836,6 +836,8 @@ impl StepRuns {
         let run = runs.next;
         runs.running.insert(session, Running { run, call_off });
         drop(runs);
+        // No anti-idle string is typed between the lines of the run.
+        manager.step_run_sessions().insert(session);
 
         let manager = manager.clone();
         let runs = self.clone();
@@ -852,6 +854,7 @@ impl StepRuns {
                 report: &mut report,
             };
             let end = runner.run().await;
+            runner.manager.step_run_sessions().remove(session);
             // Gone from the runs before anybody learns it ended.
             let mut all = runs.lock();
             if all

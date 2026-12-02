@@ -23,8 +23,8 @@ use crate::import::is_secret_name;
 use crate::names;
 use crate::session::{DEFAULT_SSH_PORT, DEFAULT_TELNET_PORT};
 use crate::workspace::{
-    CustomField, Encoding, Environment, FlowControl, Folder, HostId, Parity, Problem, Protocol,
-    ResolvedHost, TerminalType, Workspace,
+    CustomField, Encoding, Environment, FlowControl, Folder, HostId, Interval, Parity, Problem,
+    Protocol, ResolvedHost, TerminalType, Workspace,
 };
 
 /// The version of the export's format. It goes up when a field changes
@@ -162,6 +162,16 @@ pub struct ExportedSettings {
     pub legacy_crypto: bool,
     /// Seconds.
     pub connect_timeout: u32,
+    /// Seconds or `"off"`; `None` when nothing sets it (one per connect
+    /// timeout).
+    pub keepalive: Option<Interval>,
+    /// How many keepalives may go unanswered.
+    pub keepalive_max: u32,
+    /// Seconds or `"off"`.
+    pub anti_idle: Interval,
+    /// The text typed into the device at each anti-idle interval; `None`:
+    /// nothing the device shows.
+    pub anti_idle_send: Option<String>,
     pub logging: bool,
     pub auto_reconnect: bool,
     pub log_timestamps: bool,
@@ -446,6 +456,13 @@ fn exported_settings(resolved: &ResolvedHost) -> ExportedSettings {
         jump_host: settings.jump_host.as_ref().map(|jump| jump.value.clone()),
         legacy_crypto: settings.legacy_crypto.value,
         connect_timeout: settings.connect_timeout.value,
+        keepalive: settings.keepalive.as_ref().map(|keepalive| keepalive.value),
+        keepalive_max: settings.keepalive_max.value,
+        anti_idle: settings.anti_idle.value,
+        anti_idle_send: settings
+            .anti_idle_send
+            .as_ref()
+            .map(|send| send.value.clone()),
         logging: settings.logging.value,
         auto_reconnect: settings.auto_reconnect.value,
         log_timestamps: settings.log_timestamps.value,

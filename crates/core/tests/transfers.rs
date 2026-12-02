@@ -13,7 +13,7 @@ use enodix_core::files::{
     Done, FileConnection, Files, Hashes, Link, Lost, Outcome, Partial, Placed, Presence,
     ResumeError, ResumeKind, SizeCheck, Status, Transfer, TransferError, TransferWatch, Transfers,
 };
-use enodix_core::session::SshTarget;
+use enodix_core::session::{Keepalive, SshTarget};
 use sha2::Digest;
 use support::scp::ScpQuirk;
 use support::sftp::SftpQuirks;
@@ -67,7 +67,7 @@ fn impatient(server: &TestSshServer) -> SshTarget {
     // The test server stops answering keepalives with everything else when
     // it holds a request: with the default (one a second) the connection
     // would be found lost just before the stall rule fires.
-    target.keepalive_interval = Some(Duration::from_secs(30));
+    target.keepalive = Keepalive::Every(Duration::from_secs(30));
     target
 }
 

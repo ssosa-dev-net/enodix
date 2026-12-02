@@ -2162,6 +2162,7 @@ async fn telnet(
 ) -> Result<String, String> {
     let manager = run.manager();
     let target = SessionTarget::Telnet(TelnetTarget {
+        anti_idle: None,
         host: device
             .telnet_address
             .clone()
@@ -2200,6 +2201,7 @@ async fn telnet(
     let quiet_for = PROBE_EVERY * 4;
     let manager = run.manager();
     let target = SessionTarget::Telnet(TelnetTarget {
+        anti_idle: None,
         host: device
             .telnet_address
             .clone()

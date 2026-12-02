@@ -49,6 +49,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, Notify};
 
+use super::anti_idle::AntiIdleTimer;
 use super::ssh::{self, JumpConnections};
 use super::{
     tcp, CloseReason, Command, Link, OpenError, SessionState, TelnetTarget, TerminalSize,
@@ -80,6 +81,8 @@ const WINDOW_SIZE: u8 = 31;
 /// The BREAK command (RFC 854): what a console reached through a terminal
 /// server takes for a serial break.
 const BRK: u8 = 243;
+/// No operation: what anti-idle sends when it sends nothing the device shows.
+const NOP: u8 = 241;
 
 /// Terminal-type subnegotiation: "here it is" and "send it".
 const TERMINAL_TYPE_IS: u8 = 0;
@@ -156,6 +159,7 @@ pub(super) async fn run(
     let silence = tokio::time::sleep(interval);
     tokio::pin!(silence);
     let mut probes = Probes::default();
+    let mut idle = AntiIdleTimer::new(target.anti_idle.as_ref());
     let reason = loop {
         tokio::select! {
             // The writer stops early only when writing failed.
@@ -170,8 +174,29 @@ pub(super) async fn run(
                     Probe::Wait => {}
                 }
             }
+            () = AntiIdleTimer::tick(&mut idle) => {
+                let plan = &idle.as_ref().expect("a tick came from the timer").plan;
+                match &plan.send {
+                    None => send(vec![IAC, NOP]),
+                    // Typed into the device (never echoed on the terminal):
+                    // never into a group member.
+                    Some(bytes) => {
+                        if let Some(input) = link.anti_idle_input(bytes) {
+                            let (bytes, held) = input.into_parts();
+                            let (encoded, _echo) = telnet.input(&bytes);
+                            let _ = to_device.send(Out {
+                                bytes: encoded,
+                                reply: 0,
+                                held,
+                            });
+                        }
+                    }
+                }
+            }
             command = link.command() => match command {
                 Command::Write(input) => {
+                    // The user is at work: the wait for anti-idle starts again.
+                    AntiIdleTimer::reset(&mut idle);
                     let (bytes, held) = input.into_parts();
                     let (encoded, echo) = telnet.input(&bytes);
                     let _ = to_device.send(Out {

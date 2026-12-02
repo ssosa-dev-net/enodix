@@ -5,8 +5,8 @@ mod support;
 use std::time::{Duration, Instant};
 
 use enodix_core::session::{
-    CloseReason, OpenError, SessionError, SessionEvents, SessionId, SessionManager, SessionState,
-    SessionTarget, SshTarget, TerminalSize,
+    CloseReason, Keepalive, OpenError, SessionError, SessionEvents, SessionId, SessionManager,
+    SessionState, SessionTarget, SshTarget, TerminalSize,
 };
 use support::{closed_port, next_state, output_ending_with, target_at, TestSshServer, PROMPT};
 
@@ -64,7 +64,7 @@ async fn a_connection_that_goes_silent_is_lost_and_reconnects() {
     let server = TestSshServer::start().await;
     let manager = support::manager();
     let target = SshTarget {
-        connect_timeout: Duration::from_secs(1),
+        keepalive: Keepalive::Every(Duration::from_secs(1)),
         ..server.target()
     };
     let (id, mut events) = manager.open(SessionTarget::Ssh(target), SIZE);
@@ -72,7 +72,7 @@ async fn a_connection_that_goes_silent_is_lost_and_reconnects() {
 
     manager.write(id, b"freeze\r".to_vec()).unwrap();
 
-    // Unanswered keepalives: lost after about three connect timeouts.
+    // Unanswered keepalives: lost after about three keepalive intervals.
     let started = Instant::now();
     assert_eq!(
         next_state(&mut events).await,
