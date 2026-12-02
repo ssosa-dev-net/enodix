@@ -274,15 +274,28 @@ impl ActivityLog {
         let mut key = vec![0u8; 32];
         getrandom::fill(&mut key).ok()?;
         self.make_folder().ok()?;
-        let temporary = self.folder.join(".key.new");
-        let _ = fs::remove_file(&temporary);
+        // A name of its own: another process may be making a key too.
+        let mut unique = [0u8; 8];
+        getrandom::fill(&mut unique).ok()?;
+        let temporary = self.folder.join(format!(
+            ".key.{}.{}",
+            std::process::id(),
+            unique
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        ));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         options
             .open(&temporary)
-            .and_then(|mut open| open.write_all(&key))
+            .and_then(|mut open| {
+                open.write_all(&key)?;
+                // On disk before it is linked as the key.
+                open.sync_all()
+            })
             .ok()?;
         let linked = fs::hard_link(&temporary, &path);
         let _ = fs::remove_file(&temporary);

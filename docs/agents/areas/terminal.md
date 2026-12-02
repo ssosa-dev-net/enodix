@@ -1265,7 +1265,8 @@ Core (`crates/core/src/activity.rs`, `logging.rs`, `steps.rs`,
   `StepsPlan::digest` covers typed answers, which can be secrets. A group
   paste makes one entry per distinct text.
   The key is never replaced (linked into place, a wrong-length one means no
-  digest); on unix it is 0600 in a 0700 folder. Digests compare only on the
+  digest); on unix it is 0600 in a 0700 folder (an `.activity` folder that
+  exists already keeps its permissions). Digests compare only on the
   same install and only while `.key` lasts.
   A line that does not parse (a crash) is skipped. A day that is not
   `YYYY-MM-DD` is refused (it names a file).
