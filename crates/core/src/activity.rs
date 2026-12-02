@@ -193,6 +193,10 @@ impl ActivityLog {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(ActivityError::Io { path: file, error }),
         };
+        // The file is kept in the order things happened: reversed, two
+        // entries of the same millisecond stay newest first through the
+        // stable sort below.
+        entries.reverse();
         entries.extend(self.runs.started_on(day).iter().map(run_entry));
         // RFC 3339 in one zone sorts as text; runs and entries of another
         // zone (the clock moved) fall where their text puts them.
