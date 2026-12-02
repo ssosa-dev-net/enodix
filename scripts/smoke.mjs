@@ -17503,7 +17503,8 @@ async function screensOf080({
   await until("F5 recorded", async () => (await valueOf(mapKey)) === "F5");
   await evaluate(`(() => {
     const input = document.querySelector(${JSON.stringify(`${bindings} [name=preference-new-keymap-text]`)});
-    input.value = "later 0 keymap-f5-ok\\r";
+    // The escape as typed (backslash r): a single-line field drops a real CR.
+    input.value = "later 0 keymap-f5-ok\\\\r";
     input.dispatchEvent(new Event("input", { bubbles: true }));
   })()`);
   await mouseClick(evaluate, `${bindings} [data-keymap-add]`);
