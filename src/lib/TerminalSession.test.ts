@@ -2462,3 +2462,85 @@ describe("a paste in flight", () => {
     expect(bar()).toBeNull();
   });
 });
+
+// #93: a reconnect by hand whose stored password would go to a new address
+// asks in the pane first; only the yes keeps the address and reconnects.
+describe("a host whose address changed (#93)", () => {
+  const change = {
+    host: "r1.yaml",
+    name: "r1",
+    profile: "lab",
+    was: { address: "10.0.0.1", port: 22 },
+    now: { address: "203.0.113.9", port: 22 },
+    sendsSecret: true,
+    jumpHost: false,
+  };
+
+  /** A tab whose session closed; its first reconnect is refused until
+   * the address is confirmed. */
+  async function closedTab() {
+    let refused = false;
+    shell.answer("session_reconnect", () => {
+      if (!refused) {
+        refused = true;
+        return Promise.reject({
+          reason: "r1 was 10.0.0.1 and is now 203.0.113.9",
+          advice: "Confirm the new address",
+          confirm: { host: "r1.yaml", changes: [change] },
+        });
+      }
+      return { consumer: 2, note: null };
+    });
+    shell.answer("login_address_accept", () => undefined);
+    const tab = await openTab();
+    await tab.connect();
+    tab.events.closed("the connection was lost");
+    await settle();
+    tab.press({ key: "Enter", code: "Enter", keyCode: 13 });
+    await settle();
+    return tab;
+  }
+
+  const card = () => document.querySelector("[data-address-check]");
+
+  test("Enter asks before the stored password goes there, and the yes reconnects", async () => {
+    await closedTab();
+    expect(
+      shell.called("session_reconnect").map((call) => call.args.automatic),
+    ).toEqual([false]);
+    expect(card()?.textContent).toContain(
+      "r1 was 10.0.0.1 and is now 203.0.113.9",
+    );
+    // Stop is the safe answer, and has the keys.
+    expect(
+      (document.activeElement as HTMLElement | null)?.dataset.addressCheck,
+    ).toBe("stop");
+
+    document
+      .querySelector<HTMLButtonElement>('[data-address-check="go"]')!
+      .click();
+    await settle();
+    // What was shown is what is confirmed, and the reconnect says so.
+    expect(
+      shell.called("login_address_accept").map((call) => call.args),
+    ).toEqual([{ id: "r1.yaml", changes: [change] }]);
+    expect(
+      shell.called("session_reconnect").map((call) => call.args.confirmed),
+    ).toEqual([[], [change]]);
+    expect(card()).toBeNull();
+  });
+
+  test("Stop sends nothing and keeps nothing", async () => {
+    await closedTab();
+    document
+      .querySelector<HTMLButtonElement>('[data-address-check="stop"]')!
+      .click();
+    await settle();
+    expect(card()).toBeNull();
+    expect(shell.called("login_address_accept")).toHaveLength(0);
+    expect(shell.called("session_reconnect")).toHaveLength(1);
+    expect(document.querySelector("[data-session-advice]")?.textContent).toBe(
+      "Confirm the new address",
+    );
+  });
+});

@@ -16,7 +16,7 @@
 use std::path::{Path, PathBuf};
 
 use enodix_core::app_state::resolved_path;
-use enodix_core::credentials::Secrets;
+use enodix_core::credentials::{LoginPlaces, Secrets};
 use enodix_core::import::netbox::{
     visible, Flavor, NetBoxFilters, NetBoxPreview, NetBoxQuery, NetBoxSync,
 };
@@ -68,7 +68,9 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
     }
     let token = {
         let store = open_store()?;
+        let places = LoginPlaces::in_data_folder(&crate::credentials::data_folder()?);
         Secrets::new(store.store(), &workspace)
+            .with_places(&places, &workspace)
             .get(options.secret)
             .map_err(|error| Failure::Error(error.to_string()))?
             .ok_or_else(|| {

@@ -34,7 +34,7 @@
   import CopyButton from "./CopyButton.svelte";
   import HostKeyCheck from "./HostKeyCheck.svelte";
   import LoginQuestions from "./LoginQuestions.svelte";
-  import { hostLogin } from "./credentials";
+  import { addressChangeText, hostLogin } from "./credentials";
   import { setActiveTransfers } from "./fileTransfers.svelte";
   import TransferVerification from "./TransferVerification.svelte";
   import {
@@ -265,7 +265,9 @@
         why:
           login.kind === "notSetUp"
             ? `The profile ${login.profile} is not set up on this computer.`
-            : null,
+            : login.kind === "moved"
+              ? `${login.changes.map(addressChangeText).join("; ")}: its stored password is not sent to a new address from here. Type the login, or connect to it from the Hosts view to confirm the address.`
+              : null,
       };
   }
 

@@ -1883,3 +1883,32 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   connecting; Save as host drops the username and the login (use a
   credential profile); no keepalive, anti-idle, encoding or forward
   settings for a quick session.
+
+- A host's address changed (#93; `credentials.md` has the store).
+  `HostOrigin` keeps `reached` (the host's and each jump host's address and
+  port when worked out; not for serial) and `moves` (`address_moves()`:
+  `Profiles::address_changes` before the target was built). `Link.moves`
+  (from the origin) goes to `HostKeyAsker`, which fills
+  `HostKeyQuestion.moved` ("r1 was … and is now …") for the question whose
+  host and port are a move's new place; `HostKeyCheck.svelte` shows it
+  (`[data-host-key-moved]`). `Reconnection::work_out_automatically` (the
+  shell's `session_reconnect { automatic: true }`, which `TerminalSession`'s
+  countdown sends) refuses with `ReconnectRefused::AddressChanged { name,
+  changes }` ("…: it does not reconnect by itself to a new address";
+  advice: press Enter) when any reached place differs now, whatever the
+  login; then `work_out`. `work_out` maps `ProfileError::AddressChanged` to
+  `ReconnectRefused::AddressToConfirm(AddressChanges)`, which the shell
+  passes as `ReconnectFailure.confirm`; the terminal shows `AddressCheck`
+  and on "Send it there" calls `login_address_accept { id, changes }`, then
+  reconnects with `session_reconnect { confirmed: changes }`
+  (`Reconnection::work_out_confirmed`). A typed login reused by hand
+  (`OriginLogin::Typed`, no profile taking over) whose host's reached place
+  differs now is `AddressToConfirm` too (`sends_secret`, no profile; with
+  the jump hosts' waiting changes, `Profiles::jump_hosts_waiting`, so one
+  yes covers all) until
+  `confirmed` holds that host at that place. File connections:
+  `FileConnection::open_moved(target, known_hosts, moves)` and
+  `FileBrowsers::open_checking(.., moves)`; the shell's `files_open` works
+  `address_changes` out before the target, so the Files tab's host-key
+  card says the move.
+  Tests in `tests/login_address.rs`.

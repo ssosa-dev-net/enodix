@@ -711,3 +711,11 @@ folder (where it stays), reason }], sessions (whose records changed) }`
   host fields); no undo for delete; `delete_hosts` rewrites no jump host
   references, as `delete_host`. Not verified: a write the file system
   refuses (no test makes one fail).
+
+- A workspace id at a new folder (#93). The id is no secret, so a copy of
+  the folder or another workspace writing the same id reaches the same
+  profiles. `LoginPlaces::note_folder` (the shell's `Shell::open` and
+  `reload_from_disk`, which may see a new id) approves the first folder an
+  id is seen at; another folder is `FolderAccess::Unapproved` until
+  `approve_folder`, and its `Profiles` (with places) use no stored profile.
+  See `credentials.md` ("Where a stored login goes").

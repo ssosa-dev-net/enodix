@@ -31,6 +31,7 @@ use super::transfer::{
 };
 use super::verify::{ChecksumMismatch, UploadCheck, Verification};
 use super::{Files, Protocol, Scp};
+use crate::credentials::AddressChange;
 use crate::known_hosts::KnownHosts;
 use crate::platform::PlatformDefinition;
 use crate::session::connection::{ConnectError, FileConnection, OpeningEvent};
@@ -367,12 +368,23 @@ impl FileBrowsers {
         start: Option<String>,
         platform: Option<&PlatformDefinition>,
     ) -> (BrowserId, mpsc::UnboundedReceiver<BrowserEvent>) {
-        self.open_checking(host, target, known_hosts, start, platform, UploadCheck::Off)
+        self.open_checking(
+            host,
+            target,
+            known_hosts,
+            start,
+            platform,
+            UploadCheck::Off,
+            Vec::new(),
+        )
     }
 
     /// As [`Self::open`], and the browser's uploads are checked on the
     /// device as `check` says once sent (#166; build it with
-    /// `Workspace::upload_check`).
+    /// `Workspace::upload_check`). A host-key question about a host of
+    /// `moves` says it moved (#93; `Profiles::address_changes`, worked out
+    /// before the target).
+    #[allow(clippy::too_many_arguments)]
     pub fn open_checking(
         &self,
         host: &str,
@@ -381,6 +393,7 @@ impl FileBrowsers {
         start: Option<String>,
         platform: Option<&PlatformDefinition>,
         check: UploadCheck,
+        moves: Vec<AddressChange>,
     ) -> (BrowserId, mpsc::UnboundedReceiver<BrowserEvent>) {
         let id = BrowserId(self.next.fetch_add(1, Ordering::Relaxed) + 1);
         let (events_tx, events) = mpsc::unbounded_channel();
@@ -393,6 +406,7 @@ impl FileBrowsers {
                 transfers: self.transfers.clone(),
                 target,
                 known_hosts,
+                moves,
                 start,
                 platform: platform.cloned(),
                 asking: asking.clone(),
@@ -819,6 +833,7 @@ struct Run {
     transfers: Transfers,
     target: SshTarget,
     known_hosts: KnownHosts,
+    moves: Vec<AddressChange>,
     start: Option<String>,
     platform: Option<PlatformDefinition>,
     asking: Arc<AtomicBool>,
@@ -838,6 +853,7 @@ async fn run(
         transfers,
         target,
         known_hosts,
+        moves,
         start,
         platform,
         asking,
@@ -845,7 +861,7 @@ async fn run(
     let send = |event| {
         let _ = events.send(event);
     };
-    let mut opening = FileConnection::open(target, known_hosts);
+    let mut opening = FileConnection::open_moved(target, known_hosts, moves);
     let connection = loop {
         tokio::select! {
             event = opening.next() => match event {

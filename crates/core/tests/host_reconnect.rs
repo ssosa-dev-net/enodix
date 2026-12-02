@@ -306,7 +306,20 @@ async fn a_typed_login_is_kept_with_the_settings_of_now() {
     ));
 
     lab.rewrite("r1.yaml", &host(server.port(), ""));
-    let (session, mut events) = lab.reconnect(&manager, id);
+    // A new port: the typed password goes there once the user says yes
+    // (#93).
+    let Err(ReconnectRefused::AddressToConfirm(changes)) = lab.reconnection(&manager, id) else {
+        panic!("expected the new port to be confirmed");
+    };
+    let origin = manager.origin(id).unwrap().unwrap();
+    let Reconnection::Again(session) =
+        Reconnection::work_out_confirmed(&origin, Some(&lab.profiles()), &changes.changes).unwrap()
+    else {
+        panic!("the host is in the open workspace");
+    };
+    let mut events = manager
+        .reconnect_host(id, session.clone(), SIZE, OpenOptions::default())
+        .unwrap();
 
     assert_eq!(ssh(&session).auth, SshAuth::Password(PASSWORD.into()));
     assert_eq!(ssh(&session).port, server.port());

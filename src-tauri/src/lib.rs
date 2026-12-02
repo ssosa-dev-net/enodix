@@ -14,10 +14,10 @@ use enodix_core::configs::{
     BackedUpHost, ConfigSearch, ConfigSearchResults, ConfigStore, ConfigVersion, HostComparison,
 };
 use enodix_core::credentials::{
-    prepare_workspace, vault_file, vault_record_file, ActiveStore, AgentAccess, AgentDecision,
-    AgentEndpoint, AgentQuestion, AgentRequest, AgentServer, HostLogin, KeychainStore, MemoryStore,
-    OlderVaultFile, ProfileDraft, ProfileError, ProfileSummary, Profiles, Secrets, VaultError,
-    VaultStatus,
+    prepare_workspace, vault_file, vault_record_file, ActiveStore, AddressChange, AddressChanges,
+    AgentAccess, AgentDecision, AgentEndpoint, AgentQuestion, AgentRequest, AgentServer,
+    FolderAccess, HostLogin, KeychainStore, LoginPlaces, MemoryStore, OlderVaultFile, ProfileDraft,
+    ProfileError, ProfileSummary, Profiles, Secrets, VaultError, VaultStatus,
 };
 use enodix_core::data_folders;
 use enodix_core::diff::DiffLine;
@@ -64,11 +64,11 @@ use enodix_core::session::{
     local_start_folder, system_ssh_target, AgentApprovals, AgentForwardingDecision,
     AgentForwardingQuestion, AlgorithmKind, AlgorithmLists, AutoReconnects, Consumer, ConsumerGone,
     ConsumerKey, ForwardStatus, HostKeyDecision, HostKeyQuestion, HostSession, HostWay,
-    LoginPrompt, NegotiatedAlgorithms, OpenOptions, OutputOptions, QuestionId, Reconnection,
-    SerialParameters, SerialPortInfo, SerialPorts, SerialTarget, SessionEvent, SessionId,
-    SessionManager, SessionRecord, SessionRecords, SessionRelays, SessionState, SessionTarget,
-    SshAgent, TerminalSize, TerminalType, TransferRequest, TransferStatus, Transport, TypedLogin,
-    WhenConnected, SYSTEM_SSH_WARNING,
+    LoginPrompt, NegotiatedAlgorithms, OpenOptions, OutputOptions, QuestionId, ReconnectRefused,
+    Reconnection, SerialParameters, SerialPortInfo, SerialPorts, SerialTarget, SessionEvent,
+    SessionId, SessionManager, SessionRecord, SessionRecords, SessionRelays, SessionState,
+    SessionTarget, SshAgent, TerminalSize, TerminalType, TransferRequest, TransferStatus,
+    Transport, TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
 };
 use enodix_core::steps::StepRuns;
 use enodix_core::template::Variables;
@@ -227,10 +227,15 @@ const AGENT_QUESTION_EVENT: &str = "credential-agent-question";
 const AGENT_QUESTION_CLOSED_EVENT: &str = "credential-agent-question-closed";
 
 /// Tells the agent which workspace a program outside a job is answered
-/// for: the open one's credential scope.
-fn answer_for(app: &AppHandle, workspace: &Workspace) {
+/// for: the open one's credential scope, if its folder may use the profiles
+/// stored under it (#93); else none.
+fn answer_for(app: &AppHandle, workspace: &Workspace, places: &LoginPlaces) {
     if let Some(requests) = app.try_state::<AgentRequests>() {
-        requests.0.set_open_scopes([workspace.credential_scope()]);
+        if places.folder_access(workspace).approved() {
+            requests.0.set_open_scopes([workspace.credential_scope()]);
+        } else {
+            requests.0.set_open_scopes(std::iter::empty::<String>());
+        }
     }
 }
 
@@ -240,6 +245,9 @@ struct Shell {
     /// What the user approved on this computer of what a workspace sends
     /// out of sight (#89): platform definitions, backups on login.
     approvals: Approvals,
+    /// Where each host's stored login last went, and the folders each
+    /// workspace identifier may use its stored profiles at (#93).
+    places: LoginPlaces,
     data_folder: PathBuf,
     /// The layouts kept for the next start and the ones saved by name (#104).
     layouts: LayoutStore,
@@ -262,6 +270,13 @@ struct Shell {
 }
 
 impl Shell {
+    /// The credential profiles of `workspace`, checked against where their
+    /// logins went before and the folders approved for them (#93). Locks
+    /// nothing.
+    fn profiles<'a>(&'a self, workspace: &'a Workspace) -> Profiles<'a> {
+        Profiles::new(&*self.credentials, workspace).with_places(self.places.clone())
+    }
+
     /// The open workspace, held until the guard is dropped. Never call
     /// anything that takes it again while holding it: the second lock never
     /// returns (0.8.0's system ssh tab). The shell's tests check every call
@@ -354,7 +369,12 @@ impl Shell {
             .map(|configs| configs.0.claim_history(&workspace))
             .unwrap_or_default();
         let root = workspace.root().to_path_buf();
-        answer_for(app, &workspace);
+        // The first folder its identifier is seen at may use its profiles;
+        // another asks (#93).
+        if let Err(error) = self.places.note_folder(&workspace) {
+            eprintln!("cannot keep the workspace's folder: {error}");
+        }
+        answer_for(app, &workspace, &self.places);
         *self.workspace() = Some(workspace);
         {
             let app = app.clone();
@@ -490,8 +510,12 @@ impl Shell {
         };
         let workspace = guard.as_mut().expect("checked just above");
         let result = workspace.refresh_with(fresh);
-        // Its id may have changed with `_workspace.yaml`.
-        answer_for(app, workspace);
+        // Its id may have changed with `_workspace.yaml`: one never seen
+        // here is noted at this folder, one approved elsewhere asks (#93).
+        if let Err(error) = self.places.note_folder(workspace) {
+            eprintln!("cannot keep the workspace's folder: {error}");
+        }
+        answer_for(app, workspace, &self.places);
         let view = (workspace.revision() != revision).then(|| WorkspaceView::from(&*workspace));
         let unreachable = matches!(
             workspace.unavailable(),
@@ -1174,8 +1198,9 @@ fn with_profiles<E: std::fmt::Display>(
 ) -> Result<ProfilesView, String> {
     let guard = shell.workspace();
     let workspace = guard.as_ref().ok_or("no workspace is open")?;
-    let profiles = Profiles::new(&*shell.credentials, workspace);
-    let secrets = Secrets::new(&*shell.credentials, workspace);
+    let profiles = shell.profiles(workspace);
+    let secrets =
+        Secrets::new(&*shell.credentials, workspace).with_places(&shell.places, workspace);
     action(&profiles, &secrets).map_err(|error| error.to_string())?;
     let text = |error: ProfileError| error.to_string();
     Ok(ProfilesView {
@@ -1398,6 +1423,9 @@ enum LoginView {
     Telnet,
     /// On its serial console: connect at once, as for telnet.
     Serial,
+    /// The host or a jump host is at another address than its stored
+    /// password last went to (#93): asked before anything is sent.
+    Moved(AddressChanges),
 }
 
 /// How the host `id` logs in over `protocol`, or over its own protocol
@@ -1417,7 +1445,46 @@ fn host_login(
         HostLogin::Prompt => LoginView::Prompt,
         HostLogin::Telnet => LoginView::Telnet,
         HostLogin::Serial => LoginView::Serial,
+        HostLogin::Moved(changes) => LoginView::Moved(changes),
     })
+}
+
+/// The user confirmed `changes`, the new addresses they were shown of the
+/// open workspace's host `id` and its jump hosts: their stored logins go
+/// there from now on (#93). Refused if the workspace moved one since.
+#[tauri::command]
+fn login_address_accept(
+    shell: State<'_, Shell>,
+    id: HostId,
+    changes: Vec<AddressChange>,
+) -> Result<(), String> {
+    with_open_profiles(&shell, |profiles| profiles.accept_address(&id, &changes))
+}
+
+/// Whether the open workspace's folder may use the credential profiles
+/// stored under its identifier on this computer (#93).
+#[tauri::command]
+fn workspace_folder_access(shell: State<'_, Shell>) -> Result<FolderAccess, String> {
+    let guard = shell.workspace();
+    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    Ok(shell.places.folder_access(workspace))
+}
+
+/// The user said yes: the open workspace's folder may use the credential
+/// profiles stored under its identifier (#93). Tells every window.
+#[tauri::command]
+fn workspace_folder_approve(app: AppHandle, shell: State<'_, Shell>) -> Result<(), String> {
+    {
+        let guard = shell.workspace();
+        let workspace = guard.as_ref().ok_or("no workspace is open")?;
+        shell
+            .places
+            .approve_folder(workspace)
+            .map_err(|error| format!("the approval could not be kept: {error}"))?;
+        answer_for(&app, workspace, &shell.places);
+    }
+    let _ = app.emit(PROFILES_CHANGED_EVENT, ());
+    Ok(())
 }
 
 fn profile_login(
@@ -1438,7 +1505,7 @@ fn with_open_profiles<T>(
 ) -> Result<T, String> {
     let guard = shell.workspace();
     let workspace = guard.as_ref().ok_or("no workspace is open")?;
-    query(&Profiles::new(&*shell.credentials, workspace)).map_err(|error| error.to_string())
+    query(&shell.profiles(workspace)).map_err(|error| error.to_string())
 }
 
 /// The hosts of the open workspace matching `query` (the Ctrl+K palette).
@@ -1900,7 +1967,8 @@ fn csv_import_preview(
 /// be listed (a locked vault) gives none, and the import goes on without the
 /// check.
 fn existing_profiles(shell: &Shell, workspace: &Workspace) -> Vec<ExistingProfile> {
-    Profiles::new(&*shell.credentials, workspace)
+    shell
+        .profiles(workspace)
         .list()
         .map(|profiles| {
             profiles
@@ -2009,7 +2077,7 @@ fn ssh_config_import_run(
     let mut report = import
         .run(workspace, &replace)
         .map_err(|error| error.to_string())?;
-    report.create_profiles(&Profiles::new(&*shell.credentials, workspace));
+    report.create_profiles(&shell.profiles(workspace));
     Ok(Edited {
         workspace: WorkspaceView::from(&*workspace),
         result: report,
@@ -2304,7 +2372,7 @@ fn keep_plan(
     let kept = {
         let guard = shell.workspace();
         let workspace = guard.as_ref().ok_or("no workspace is open")?;
-        let mut plan = plan(workspace, &Profiles::new(&*shell.credentials, workspace))?;
+        let mut plan = plan(workspace, &shell.profiles(workspace))?;
         plan.check_host_keys(&manager.known_hosts());
         plan.check_platforms(&shell.approvals);
         KeptPlan {
@@ -2427,12 +2495,8 @@ fn saved_job_plan(
     let (target, plan) = {
         let guard = shell.workspace();
         let workspace = guard.as_ref().ok_or("no workspace is open")?;
-        job::plan_saved(
-            workspace,
-            &Profiles::new(&*shell.credentials, workspace),
-            &name,
-        )
-        .map_err(|error| error.to_string())?
+        job::plan_saved(workspace, &shell.profiles(workspace), &name)
+            .map_err(|error| error.to_string())?
     };
     let plan = keep_plan(&shell, &plans, &manager, target.clone(), |_, _| Ok(plan))?;
     Ok(PlannedAgain { target, plan })
@@ -3021,9 +3085,7 @@ async fn session_open(
             let target = {
                 // Locked once, here: the target is built under it.
                 let guard = shell.workspace();
-                let profiles = guard
-                    .as_ref()
-                    .map(|workspace| Profiles::new(&*shell.credentials, workspace));
+                let profiles = guard.as_ref().map(|workspace| shell.profiles(workspace));
                 quick_ssh_target(profiles.as_ref(), quick).map_err(|error| error.to_string())?
             };
             (
@@ -3047,9 +3109,7 @@ async fn session_open(
             };
             let target = {
                 let guard = shell.workspace();
-                let profiles = guard
-                    .as_ref()
-                    .map(|workspace| Profiles::new(&*shell.credentials, workspace));
+                let profiles = guard.as_ref().map(|workspace| shell.profiles(workspace));
                 quick_telnet_target(profiles.as_ref(), quick).map_err(|error| error.to_string())?
             };
             (
@@ -3089,7 +3149,7 @@ async fn session_open(
             let (folder, environment) = local_start(&shell, &python);
             let guard = shell.workspace();
             let workspace = guard.as_ref().ok_or("no workspace is open")?;
-            let profiles = Profiles::new(&*shell.credentials, workspace);
+            let profiles = shell.profiles(workspace);
             let host = profiles
                 .system_ssh_host(&id)
                 .map_err(|error| error.to_string())?;
@@ -3253,7 +3313,7 @@ fn host_made(
 ) -> Result<(Made, OpenOptions, SessionRecord), String> {
     let guard = shell.workspace();
     let workspace = guard.as_ref().ok_or("no workspace is open")?;
-    let profiles = Profiles::new(&*shell.credentials, workspace);
+    let profiles = shell.profiles(workspace);
     let session = profiles
         .host_session(&id, way)
         .map_err(|error| error.to_string())?;
@@ -3617,6 +3677,10 @@ struct Reconnected {
 struct ReconnectFailure {
     reason: String,
     advice: Option<String>,
+    /// A stored password would go to a new address (#93): the interface
+    /// asks, and `login_address_accept` with its host before reconnecting
+    /// with these changes as `confirmed`.
+    confirm: Option<AddressChanges>,
 }
 
 impl From<String> for ReconnectFailure {
@@ -3624,6 +3688,7 @@ impl From<String> for ReconnectFailure {
         Self {
             reason,
             advice: None,
+            confirm: None,
         }
     }
 }
@@ -3656,6 +3721,8 @@ async fn session_reconnect(
     on_algorithms: Channel<Vec<NegotiatedAlgorithms>>,
     on_log_failure: Channel<String>,
     on_backup: Channel<LoginBackupOutcome>,
+    automatic: Option<bool>,
+    confirmed: Option<Vec<AddressChange>>,
 ) -> Result<Reconnected, ReconnectFailure> {
     let window = calling_window(&window)?;
     let session = SessionId(id);
@@ -3665,14 +3732,27 @@ async fn session_reconnect(
         None => None,
         Some(origin) => {
             let guard = shell.workspace();
-            let open = guard
-                .as_ref()
-                .map(|workspace| Profiles::new(&*shell.credentials, workspace));
-            match Reconnection::work_out(&origin, open.as_ref()) {
+            let open = guard.as_ref().map(|workspace| shell.profiles(workspace));
+            // The automatic reconnect follows no address change (#93).
+            let worked_out = if automatic.unwrap_or(false) {
+                Reconnection::work_out_automatically(&origin, open.as_ref())
+            } else {
+                // The address changes the user just said yes to.
+                Reconnection::work_out_confirmed(
+                    &origin,
+                    open.as_ref(),
+                    confirmed.as_deref().unwrap_or_default(),
+                )
+            };
+            match worked_out {
                 Err(refused) => {
                     return Err(ReconnectFailure {
                         reason: refused.to_string(),
                         advice: refused.advice(),
+                        confirm: match &refused {
+                            ReconnectRefused::AddressToConfirm(changes) => Some(changes.clone()),
+                            _ => None,
+                        },
                     })
                 }
                 Ok(Reconnection::AsMade { note }) => Some((None, note)),
@@ -5482,7 +5562,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                     let Some(workspace) = guard.as_ref() else {
                         return Err("no workspace is open".into());
                     };
-                    Profiles::new(&*shell.credentials, workspace)
+                    shell
+                        .profiles(workspace)
                         .save_key_passphrase(owner, key_file, passphrase)
                         .map_err(|error| error.to_string())?;
                 }
@@ -5576,6 +5657,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             });
             app.manage(Shell {
                 approvals,
+                places: LoginPlaces::in_data_folder(&data_folder),
                 layouts: LayoutStore::new(data_folder.clone()),
                 data_folder,
                 app_state: Mutex::new(()),
@@ -5703,6 +5785,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             vault_forget_missing,
             workspace_open,
             workspace_folder_kind,
+            workspace_folder_access,
+            workspace_folder_approve,
             workspace_create,
             workspaces_list,
             workspace_forget,
@@ -5781,6 +5865,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             log_folder_approve,
             log_file_name_preview,
             log_ticket_needed,
+            login_address_accept,
             session_open,
             session_write,
             session_paste_stop,

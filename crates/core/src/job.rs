@@ -979,6 +979,19 @@ pub enum SkipReason {
     /// The credential store could not be read (a locked vault, say).
     #[error("{error}")]
     Credentials { error: String },
+    /// Its stored password would go to another address than it last went
+    /// to on this computer (#93): a job never sends it there unasked.
+    #[error("{changes}: a job does not send its stored password to a new address; connect to it once from the Hosts view and confirm the address")]
+    AddressChanged { changes: String },
+}
+
+impl SkipReason {
+    fn address_changed(changes: &crate::credentials::AddressChanges) -> Self {
+        let said: Vec<String> = changes.changes.iter().map(ToString::to_string).collect();
+        Self::AddressChanged {
+            changes: said.join("; "),
+        }
+    }
 }
 
 /// Why `host` has no usable platform definition: the one its platform
@@ -1391,6 +1404,7 @@ fn runnable(
     let profile = match profiles.login_with(id, Protocol::Ssh).map_err(skip)? {
         HostLogin::Profile { profile, .. } => profile,
         HostLogin::NotSetUp { profile } => return Err(SkipReason::ProfileNotSetUp { profile }),
+        HostLogin::Moved(changes) => return Err(SkipReason::address_changed(&changes)),
         HostLogin::Prompt | HostLogin::Telnet | HostLogin::Serial => {
             return Err(SkipReason::NoProfile)
         }
@@ -1517,6 +1531,7 @@ fn enrich_runnable(
     let profile = match profiles.login_with(id, Protocol::Ssh).map_err(skip)? {
         HostLogin::Profile { profile, .. } => profile,
         HostLogin::NotSetUp { profile } => return Err(SkipReason::ProfileNotSetUp { profile }),
+        HostLogin::Moved(changes) => return Err(SkipReason::address_changed(&changes)),
         HostLogin::Prompt | HostLogin::Telnet | HostLogin::Serial => {
             return Err(SkipReason::NoProfile)
         }
@@ -1597,6 +1612,7 @@ fn file_runnable(
     let profile = match profiles.login_with(id, Protocol::Ssh).map_err(skip)? {
         HostLogin::Profile { profile, .. } => profile,
         HostLogin::NotSetUp { profile } => return Err(SkipReason::ProfileNotSetUp { profile }),
+        HostLogin::Moved(changes) => return Err(SkipReason::address_changed(&changes)),
         HostLogin::Prompt | HostLogin::Telnet | HostLogin::Serial => {
             return Err(SkipReason::NoProfile)
         }
@@ -1747,6 +1763,7 @@ fn skip(error: ProfileError) -> SkipReason {
             error: error.to_string(),
         },
         ProfileError::NotSetUp(profile) => SkipReason::ProfileNotSetUp { profile },
+        ProfileError::AddressChanged(changes) => SkipReason::address_changed(&changes),
         other => SkipReason::Credentials {
             error: other.to_string(),
         },

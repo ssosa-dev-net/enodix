@@ -774,8 +774,15 @@ fn with_a_vault_and_no_app_it_asks_on_the_terminal() {
     let printed: Value = serde_json::from_str(&json).expect("the answer is JSON");
     assert_eq!(printed, r1_credentials());
 
-    // Nothing was written along the way.
-    assert_eq!(files(&setup.data), before);
+    // Nothing was written along the way but where r1's login went (#93).
+    let mut after = files(&setup.data);
+    let places = after
+        .iter()
+        .position(|(path, _)| path.ends_with("login-places.json"))
+        .expect("r1's place kept");
+    let (_, kept) = after.remove(places);
+    assert!(String::from_utf8(kept).unwrap().contains("site/r1.yaml"));
+    assert_eq!(after, before);
 }
 
 #[test]

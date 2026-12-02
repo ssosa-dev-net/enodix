@@ -71,7 +71,69 @@ export type HostLogin =
   /** Over telnet: connect at once; the device asks in the terminal. */
   | { kind: "telnet" }
   /** On its serial console: connect at once, as for telnet. */
-  | { kind: "serial" };
+  | { kind: "serial" }
+  /** The host (or a jump host on the way) is at another address than its
+   * stored password last went to on this computer (#93): ask before
+   * anything is sent, then `acceptLoginAddress` and ask again. */
+  | ({ kind: "moved" } & AddressChanges);
+
+/** An address and port a host is reached at. */
+export interface LoginPlace {
+  address: string;
+  port: number;
+}
+
+/** A host whose address differs from the one its credential profile last
+ * logged in at on this computer (#93). */
+export interface AddressChange {
+  host: string;
+  name: string;
+  profile: string;
+  was: LoginPlace;
+  now: LoginPlace;
+  /** A stored password (or enable secret) would go there. */
+  sendsSecret: boolean;
+  jumpHost: boolean;
+}
+
+/** The changes a login to `host` waits on (#93). */
+export interface AddressChanges {
+  host: string;
+  changes: AddressChange[];
+}
+
+/** "r1 was 10.0.0.1 and is now 203.0.113.9", as the core says it. */
+export function addressChangeText(change: AddressChange): string {
+  const ports = change.was.port !== change.now.port || change.now.port !== 22;
+  const place = (place: LoginPlace) =>
+    ports ? `${place.address} port ${place.port}` : place.address;
+  const kind = change.jumpHost ? "the jump host " : "";
+  return `${kind}${change.name} was ${place(change.was)} and is now ${place(change.now)}`;
+}
+
+/** The user confirmed the new addresses they were shown, of the open
+ * workspace's host `asked.host` and its jump hosts: their stored logins go
+ * there from now on (#93). Refused if the workspace moved one since. */
+export function acceptLoginAddress(asked: AddressChanges) {
+  return invoke<void>("login_address_accept", {
+    id: asked.host,
+    changes: asked.changes,
+  });
+}
+
+/** Whether the open workspace's folder may use the credential profiles
+ * stored under its identifier on this computer (#93). */
+export type FolderAccess =
+  { kind: "approved" } | { kind: "unapproved"; id: string; approved: string[] };
+
+export function folderAccess() {
+  return invoke<FolderAccess>("workspace_folder_access");
+}
+
+/** The user said yes: the open workspace's folder may use them (#93). */
+export function approveFolder() {
+  return invoke<void>("workspace_folder_approve");
+}
 
 export function listProfiles() {
   return invoke<ProfilesView>("profiles_list");

@@ -490,6 +490,9 @@ pub struct HostKeyQuestion {
     /// it presented one: the question is then about the key inside it, as
     /// OpenSSH falls back to it.
     pub certificate: Option<Box<str>>,
+    /// The host was at another address when its stored profile last logged
+    /// in on this computer (#93): "r1 was 10.0.0.1 and is now 203.0.113.9".
+    pub moved: Option<Box<str>>,
 }
 
 impl HostKeyQuestion {
@@ -1631,6 +1634,11 @@ impl SessionManager {
         };
         let multi_send = self.inner.multi_send.clone();
         let step_runs = self.inner.step_runs.clone();
+        let moves: Arc<[crate::credentials::AddressChange]> = entry
+            .origin
+            .as_ref()
+            .map(|origin| origin.address_moves().into())
+            .unwrap_or_else(|| Arc::from([]));
         let when_connected = entry.options.when_connected.clone().map(|hook| {
             let manager = manager.clone();
             Box::new(move |events: &mpsc::UnboundedSender<SessionEvent>| {
@@ -1662,6 +1670,7 @@ impl SessionManager {
                 id,
                 multi_send,
                 step_runs,
+                moves,
             };
             link.state(SessionState::Connecting);
             let reason = match target {
@@ -2222,6 +2231,9 @@ struct Link {
     id: SessionId,
     multi_send: MultiSendSessions,
     step_runs: SessionSet,
+    /// The hosts on the way at another address than their stored profile
+    /// last logged in at (#93): a host-key question about one says so.
+    moves: Arc<[crate::credentials::AddressChange]>,
 }
 
 impl Link {
@@ -2316,6 +2328,7 @@ impl Link {
             decisions,
             user,
             ids,
+            moves: self.moves.clone(),
         };
         let replies = Replies {
             answers: answers_tx,
@@ -2503,6 +2516,7 @@ pub(crate) async fn open_jump_chain_unattended(
         decisions,
         user,
         ids,
+        moves: Arc::from([]),
     };
     let error = match ssh::open_jump_chain(jump_hosts, known_hosts, asker, prompter).await {
         Ok(chain) => return Ok(chain),
@@ -2650,6 +2664,8 @@ struct HostKeyAsker {
     user: UserWait,
     /// Gives each question its id; shared with the session's prompter.
     ids: QuestionIds,
+    /// [`Link::moves`]: said in the question about the host that moved.
+    moves: Arc<[crate::credentials::AddressChange]>,
 }
 
 impl HostKeyAsker {
@@ -2657,6 +2673,16 @@ impl HostKeyAsker {
     async fn ask(&mut self, mut question: HostKeyQuestion) -> Option<HostKeyDecision> {
         let id = self.ids.next();
         question.id = id;
+        if question.moved.is_none() {
+            question.moved = self
+                .moves
+                .iter()
+                .find(|moved| {
+                    moved.now.port == question.port
+                        && moved.now.address.eq_ignore_ascii_case(question.host.trim())
+                })
+                .map(|moved| moved.to_string().into_boxed_str());
+        }
         // Decisions sent before this question was asked were not about it;
         // one arriving later that names another question is dropped too.
         while self.decisions.try_recv().is_ok() {}

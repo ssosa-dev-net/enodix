@@ -17,7 +17,7 @@
 
 use std::io::Read;
 
-use enodix_core::credentials::Profiles;
+use enodix_core::credentials::{LoginPlaces, Profiles};
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::tunnel::{self, TunnelOptions, TunnelPlan, Tunnels};
 use enodix_core::workspace::HostId;
@@ -42,7 +42,8 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
         let store = open_store()?;
         let plan = tunnel::plan(
             &workspace,
-            &Profiles::new(store.store(), &workspace),
+            &Profiles::new(store.store(), &workspace)
+                .with_places(LoginPlaces::in_data_folder(&data_folder()?)),
             &known_hosts,
             &behind,
             &ports,

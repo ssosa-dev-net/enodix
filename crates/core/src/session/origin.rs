@@ -29,10 +29,19 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use super::{SessionTarget, SshAuth, Transport};
-use crate::credentials::{ProfileError, Profiles};
+use super::{SessionTarget, SshAuth, Transport, DEFAULT_SSH_PORT, DEFAULT_TELNET_PORT};
+use crate::credentials::{AddressChange, AddressChanges, LoginPlace, ProfileError, Profiles};
 use crate::job::SessionLogin;
 use crate::workspace::{HostId, HostMove, Protocol, ResolvedHost};
+
+/// Where one host on the way was reached: the host, or a jump host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Reached {
+    host: HostId,
+    name: String,
+    place: LoginPlace,
+    jump_host: bool,
+}
 
 /// A username and password the user typed for a session. `Debug` leaves
 /// the password out.
@@ -83,6 +92,12 @@ pub struct HostOrigin {
     /// setting does not change.
     protocol: Protocol,
     login: OriginLogin,
+    /// Where the host and its jump hosts were when the session was worked
+    /// out: an automatic reconnect stops if one has moved since (#93).
+    reached: Vec<Reached>,
+    /// The hosts on the way whose address differs from the one their
+    /// stored profile last logged in at (#93): the host-key card says so.
+    moves: Vec<AddressChange>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +128,12 @@ impl HostOrigin {
     /// The host's name when the session was asked for.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The hosts on the way that were at another address than their stored
+    /// profile last logged in at, when the session was worked out (#93).
+    pub fn address_moves(&self) -> &[AddressChange] {
+        &self.moves
     }
 
     /// The workspace's identity, as an approval to forward the agent is
@@ -195,6 +216,15 @@ pub enum ReconnectRefused {
     /// no serial port, the profiles cannot be read, ...).
     #[error("{name} cannot be connected to now: {reason}")]
     Unusable { name: String, reason: ProfileError },
+    /// An automatic reconnect, and the host or a jump host on the way has
+    /// another address than when the session was opened (#93): it is not
+    /// followed without the user.
+    #[error("{changes}: it does not reconnect by itself to a new address")]
+    AddressChanged { name: String, changes: String },
+    /// A stored password would go to a new address (#93): the user
+    /// confirms it first ([`Profiles::accept_address`]), then reconnects.
+    #[error("{0}")]
+    AddressToConfirm(AddressChanges),
 }
 
 fn transport_name(transport: &Transport) -> &'static str {
@@ -216,18 +246,82 @@ impl ReconnectRefused {
                 .into(),
             Self::NoAddress { .. } => "Set its address in its details, then press Enter.".into(),
             Self::ProtocolChanged { .. } => "Connect to it again from the Hosts view.".into(),
+            Self::AddressChanged { .. } => "Press Enter to connect to the new address: a stored \
+                password is sent there only once you confirm it."
+                .into(),
+            Self::AddressToConfirm(_) => "Confirm the new address to send the stored password \
+                there, or connect from the Hosts view with a typed login."
+                .into(),
             Self::Unusable { .. } => return None,
         })
     }
 }
 
 impl Reconnection {
+    /// [`Self::work_out`] for the automatic reconnect (#24): refused with
+    /// [`ReconnectRefused::AddressChanged`] when the host or a jump host on
+    /// the way has another address or port now than when the session was
+    /// worked out (#93), whatever its login: the user reconnects by hand.
+    pub fn work_out_automatically(
+        origin: &HostOrigin,
+        open: Option<&Profiles<'_>>,
+    ) -> Result<Self, ReconnectRefused> {
+        let open_here = open.filter(|profiles| profiles.workspace().root() == origin.workspace);
+        let found = open_here.and_then(|profiles| {
+            let host = profiles.workspace().resolve_host(&origin.host)?;
+            Some((profiles, host))
+        });
+        if let Some((profiles, host)) = found {
+            let now = profiles.reached(&host, origin.transport());
+            let changes: Vec<String> = origin
+                .reached
+                .iter()
+                .filter_map(|was| {
+                    let now = now.iter().find(|now| now.host == was.host)?;
+                    (!was.place.same(&now.place)).then(|| {
+                        AddressChange {
+                            host: now.host.clone(),
+                            name: now.name.clone(),
+                            profile: String::new(),
+                            was: was.place.clone(),
+                            now: now.place.clone(),
+                            sends_secret: false,
+                            jump_host: now.jump_host,
+                        }
+                        .to_string()
+                    })
+                })
+                .collect();
+            if !changes.is_empty() {
+                return Err(ReconnectRefused::AddressChanged {
+                    name: host.host.name.clone(),
+                    changes: changes.join("; "),
+                });
+            }
+        }
+        Self::work_out(origin, open)
+    }
+
     /// What reconnecting the session that `origin` opened does, with the
     /// profiles of the workspace open now (`None`: none is). See the module
     /// documentation for the rule.
     pub fn work_out(
         origin: &HostOrigin,
         open: Option<&Profiles<'_>>,
+    ) -> Result<Self, ReconnectRefused> {
+        Self::work_out_confirmed(origin, open, &[])
+    }
+
+    /// [`Self::work_out`] once the user confirmed the changes `confirmed`
+    /// ([`ReconnectRefused::AddressToConfirm`]). A session with a typed
+    /// login whose host has another address than when the login was typed
+    /// is refused with [`ReconnectRefused::AddressToConfirm`] until its new
+    /// place is among `confirmed` (#93): the kept password never follows
+    /// a change by itself.
+    pub fn work_out_confirmed(
+        origin: &HostOrigin,
+        open: Option<&Profiles<'_>>,
+        confirmed: &[AddressChange],
     ) -> Result<Self, ReconnectRefused> {
         let Some(profiles) =
             open.filter(|profiles| profiles.workspace().root() == origin.workspace)
@@ -258,9 +352,12 @@ impl Reconnection {
         if transport != Transport::Serial && host.host.address.trim().is_empty() {
             return Err(ReconnectRefused::NoAddress { name });
         }
-        let unusable = |reason| ReconnectRefused::Unusable {
-            name: name.clone(),
-            reason,
+        let unusable = |reason| match reason {
+            ProfileError::AddressChanged(changes) => ReconnectRefused::AddressToConfirm(changes),
+            reason => ReconnectRefused::Unusable {
+                name: name.clone(),
+                reason,
+            },
         };
         let id = &origin.host;
         let session = match &origin.login {
@@ -318,6 +415,40 @@ impl Reconnection {
                         session
                     }
                     None => {
+                        // The kept password goes to a new address only once the
+                        // user said yes to it.
+                        let moved: Vec<AddressChange> = profiles
+                            .reached(&host, transport)
+                            .into_iter()
+                            .filter(|now| !now.jump_host)
+                            .filter_map(|now| {
+                                let was = origin.reached.iter().find(|was| was.host == now.host)?;
+                                (!was.place.same(&now.place)).then(|| AddressChange {
+                                    host: now.host.clone(),
+                                    name: now.name.clone(),
+                                    profile: String::new(),
+                                    was: was.place.clone(),
+                                    now: now.place.clone(),
+                                    sends_secret: true,
+                                    jump_host: false,
+                                })
+                            })
+                            .filter(|change| {
+                                !confirmed
+                                    .iter()
+                                    .any(|yes| yes.host == change.host && yes.now.same(&change.now))
+                            })
+                            .collect();
+                        if !moved.is_empty() {
+                            // With the jump hosts' stored passwords that
+                            // wait too: one yes for all of them.
+                            let mut changes = moved;
+                            changes.extend(profiles.jump_hosts_waiting(&host).map_err(unusable)?);
+                            return Err(ReconnectRefused::AddressToConfirm(AddressChanges {
+                                host: id.clone(),
+                                changes,
+                            }));
+                        }
                         let mut session = profiles
                             .host_session(
                                 id,
@@ -362,6 +493,12 @@ impl Profiles<'_> {
             .workspace()
             .resolve_host(id)
             .ok_or_else(|| ProfileError::NotFound(id.to_string()))?;
+        // Worked out before the target, which keeps the new addresses of
+        // key and agent logins (#93): the host-key card says them.
+        let moves = match way {
+            HostWay::Serial => Vec::new(),
+            HostWay::Ssh { .. } | HostWay::Telnet => self.address_changes(id)?,
+        };
         let (target, login, session_login) = match way {
             HostWay::Ssh { typed: None } => {
                 let target = self.profile_target(id)?;
@@ -396,9 +533,11 @@ impl Profiles<'_> {
                 SessionLogin::Typed,
             ),
         };
+        let mut origin = self.origin(&host, login);
+        origin.moves = moves;
         Ok(HostSession {
             target,
-            origin: self.origin(&host, login),
+            origin,
             login: session_login,
             note: None,
         })
@@ -434,13 +573,39 @@ impl Profiles<'_> {
     }
 
     fn origin(&self, host: &ResolvedHost, login: OriginLogin) -> HostOrigin {
-        HostOrigin {
+        let mut origin = HostOrigin {
             workspace: self.workspace().root().to_path_buf(),
             workspace_id: self.workspace().id().map(str::to_owned),
             host: host.host.id.clone(),
             name: host.host.name.clone(),
             protocol: host.settings.protocol.value,
             login,
+            reached: Vec::new(),
+            moves: Vec::new(),
+        };
+        origin.reached = self.reached(host, origin.transport());
+        origin
+    }
+
+    /// Where `host` (over `transport`) and its jump hosts are now. A serial
+    /// console has no address; a jump chain that cannot be worked out adds
+    /// no jump hosts (connecting says why).
+    fn reached(&self, host: &ResolvedHost, transport: Transport) -> Vec<Reached> {
+        let port = match transport {
+            Transport::Serial | Transport::Local => return Vec::new(),
+            Transport::Telnet => DEFAULT_TELNET_PORT,
+            Transport::Ssh => DEFAULT_SSH_PORT,
+        };
+        let one = |host: &ResolvedHost, port: u16, jump_host: bool| Reached {
+            host: host.host.id.clone(),
+            name: host.host.name.clone(),
+            place: LoginPlace::new(host.host.address.trim(), host.port_or(port)),
+            jump_host,
+        };
+        let mut reached = vec![one(host, port, false)];
+        if let Ok(chain) = self.workspace().jump_chain(host) {
+            reached.extend(chain.iter().map(|jump| one(jump, DEFAULT_SSH_PORT, true)));
         }
+        reached
     }
 }
