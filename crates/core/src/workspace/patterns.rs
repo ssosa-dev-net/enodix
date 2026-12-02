@@ -1,0 +1,188 @@
+//! What a saved-filter condition tests with: its alternatives compiled
+//! once (a `*` pattern, a regular expression, an address prefix or range),
+//! so that a filter over thousands of hosts parses nothing per host.
+
+use std::net::IpAddr;
+
+use regex::{RegexSet, RegexSetBuilder};
+
+use super::filters::{Condition, MatchKind, TEXT};
+use super::ADDRESS;
+use crate::names;
+
+/// The most a compiled regular expression may take (bytes); a pattern
+/// needing more is refused.
+const REGEX_SIZE_LIMIT: usize = 256 * 1024;
+/// The longest pattern accepted (characters).
+const PATTERN_LIMIT: usize = 1000;
+
+/// A condition's alternatives, ready to test a field's value.
+pub(super) enum Matcher {
+    /// Free text: each alternative is words that must each be part of some
+    /// field of the host (lower case).
+    Text(Vec<Vec<String>>),
+    /// `*` patterns, lower case, matched against the whole value.
+    Glob(Vec<String>),
+    /// Regular expressions, ignoring case, found anywhere in the value.
+    Regex(RegexSet),
+    /// Address ranges (a prefix is one).
+    Net(Vec<Net>),
+}
+
+/// The addresses from `low` to `high`, of one family.
+pub(super) struct Net {
+    v6: bool,
+    low: u128,
+    high: u128,
+}
+
+impl Net {
+    pub(super) fn contains(&self, address: &str) -> bool {
+        number(address).is_some_and(|(v6, n)| v6 == self.v6 && self.low <= n && n <= self.high)
+    }
+}
+
+/// An address as its family (true for IPv6) and number; hostnames and
+/// anything else are not addresses.
+fn number(text: &str) -> Option<(bool, u128)> {
+    let text = text.trim();
+    let text = text
+        .strip_prefix('[')
+        .and_then(|t| t.strip_suffix(']'))
+        .unwrap_or(text);
+    let text = text.split('%').next().unwrap_or(text);
+    match text.parse::<IpAddr>().ok()? {
+        IpAddr::V4(address) => Some((false, u32::from(address) as u128)),
+        IpAddr::V6(address) => Some((true, u128::from(address))),
+    }
+}
+
+fn address(text: &str) -> Result<(bool, u128), String> {
+    number(text).ok_or_else(|| format!("`{}` is not an IP address", text.trim()))
+}
+
+fn prefix(text: &str) -> Result<Net, String> {
+    let (base, length) = match text.split_once('/') {
+        Some((base, length)) => (base, Some(length.trim())),
+        None => (text, None),
+    };
+    let (v6, n) = address(base)?;
+    let bits: u32 = if v6 { 128 } else { 32 };
+    let length = match length {
+        None => bits,
+        Some(length) => length
+            .parse::<u32>()
+            .ok()
+            .filter(|length| *length <= bits)
+            .ok_or_else(|| format!("`{length}` is not a prefix length from 0 to {bits}"))?,
+    };
+    let host_bits = bits - length;
+    let host_mask = if host_bits == 0 {
+        0
+    } else {
+        u128::MAX >> (128 - host_bits)
+    };
+    Ok(Net {
+        v6,
+        low: n & !host_mask,
+        high: n | host_mask,
+    })
+}
+
+fn range(text: &str) -> Result<Net, String> {
+    let (first, last) = text
+        .split_once('-')
+        .ok_or_else(|| format!("`{text}` is not a range: write `first-last`"))?;
+    let (v6, low) = address(first)?;
+    let (v6_last, high) = address(last)?;
+    if v6 != v6_last {
+        return Err(format!("`{text}` mixes IPv4 and IPv6"));
+    }
+    if low > high {
+        return Err(format!("`{text}` ends before it starts"));
+    }
+    Ok(Net { v6, low, high })
+}
+
+/// The reason of a regex error: the last line of its message.
+fn reason(error: &regex::Error) -> String {
+    if matches!(error, regex::Error::CompiledTooBig(_)) {
+        return "the expression is too large".into();
+    }
+    let text = error.to_string();
+    let line = text
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("invalid");
+    line.trim().trim_start_matches("error:").trim().to_string()
+}
+
+/// `condition`'s alternatives compiled, or why they are not valid: the
+/// first reason is what a user is told.
+pub(super) fn compile(condition: &Condition) -> Result<Matcher, String> {
+    let field = condition.field.trim();
+    let values: Vec<&str> = std::iter::once(condition.value.as_str())
+        .chain(condition.alternatives.iter().map(String::as_str))
+        .map(str::trim)
+        .collect();
+    if values.iter().any(|value| value.is_empty()) {
+        return Err(format!("`{field}` has no value"));
+    }
+    if field == TEXT {
+        if condition.kind != MatchKind::Glob {
+            return Err("`text` is searched as words; it takes no pattern kind".into());
+        }
+        return Ok(Matcher::Text(
+            values
+                .iter()
+                .map(|value| {
+                    names::folded(value)
+                        .split_whitespace()
+                        .map(str::to_string)
+                        .collect()
+                })
+                .collect(),
+        ));
+    }
+    if matches!(condition.kind, MatchKind::Cidr | MatchKind::Range) && field != ADDRESS {
+        return Err(format!(
+            "a prefix or a range applies to `{ADDRESS}`, not `{field}`"
+        ));
+    }
+    match condition.kind {
+        MatchKind::Glob => Ok(Matcher::Glob(
+            values.iter().map(|value| names::folded(value)).collect(),
+        )),
+        MatchKind::Regex => {
+            if let Some(long) = values
+                .iter()
+                .find(|value| value.chars().count() > PATTERN_LIMIT)
+            {
+                return Err(format!(
+                    "`{field}`: the pattern is longer than {PATTERN_LIMIT} characters ({} given)",
+                    long.chars().count()
+                ));
+            }
+            RegexSetBuilder::new(&values)
+                .case_insensitive(true)
+                .size_limit(REGEX_SIZE_LIMIT)
+                .dfa_size_limit(REGEX_SIZE_LIMIT * 4)
+                .build()
+                .map(Matcher::Regex)
+                .map_err(|error| format!("`{field}`: bad regular expression: {}", reason(&error)))
+        }
+        MatchKind::Cidr => values
+            .iter()
+            .map(|value| prefix(value))
+            .collect::<Result<_, _>>()
+            .map(Matcher::Net)
+            .map_err(|error| format!("`{field}`: bad address prefix: {error}")),
+        MatchKind::Range => values
+            .iter()
+            .map(|value| range(value))
+            .collect::<Result<_, _>>()
+            .map(Matcher::Net)
+            .map_err(|error| format!("`{field}`: bad address range: {error}")),
+    }
+}

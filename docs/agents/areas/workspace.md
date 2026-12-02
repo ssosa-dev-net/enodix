@@ -131,6 +131,29 @@ origin: Default | Host | Folder{path} }`. Defaults: ssh, logging on,
   (→ `FilterView { hosts, folders }`, folders = ancestors, root excluded),
   `save_filter` (replaces same name ignoring case, in place),
   `delete_filter`. Bad definitions are `Problem`s on `_filters.yaml`.
+  #148 (part 1): a `Condition` also has optional `alternatives` (more
+  values, any matches), `negate` and `kind: MatchKind` (`glob` default,
+  `regex`, `cidr`, `range`; the last two only on `address`, IPv4 and IPv6,
+  by `std::net`, no extra crate), all `serde(default)` and left out of the
+  JSON when default, so old filters and the interface's old payloads work
+  unchanged. In the file a value is a scalar, a list (alternatives; under
+  `tags` a list is still AND, its items scalars or mappings) or a mapping
+  `{value|any, not, match}`; `to_value` writes a plain condition as a
+  scalar, as before. `workspace/patterns.rs` compiles a condition once
+  (`compile`: lower-cased globs, a case-insensitive `RegexSet` with
+  `size_limit` 256 KiB and 1,000 characters, nets as number ranges); the
+  same `compile` validates in `clean` (so `save_filter` and file loading
+  give a reason: `Invalid`/Problem) and builds the rules in
+  `SearchIndex::apply` (once per apply, not per host). Negation is "no
+  field of that key matches" (a host without the field passes). Regex runs
+  on the original value, unanchored. A condition that does not compile in
+  `apply_filter` (never saved) matches nothing. Known limit: one condition
+  per field, so no "in this prefix but not that one". Tests:
+  `tests/filter_patterns.rs`; interface: `src/lib/filterEditor.ts` (+ test),
+  the generic `Dialog.svelte` got `multiline`, `checkbox` and `hint`
+  fields; the Save filter dialog makes one condition. Smoke: negated
+  filter and address range in `searchAndFilter` (`[name=negate]`,
+  `[name=match]`).
   Writing a workspace-wide file goes through `Workspace::edit_file`.
 - `src/workspace/watch.rs` — live reload. `WorkspaceWatcher::start(root,
 WatchOptions, on_change)` (the `notify` crate, recursive) calls

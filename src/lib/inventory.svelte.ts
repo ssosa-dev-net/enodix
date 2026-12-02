@@ -12,6 +12,7 @@ import {
   type JobTarget,
   type SavedJob,
 } from "./jobs";
+import { FILTER_MATCHES, filterCondition } from "./filterEditor";
 import { kindOf } from "./jobTabs.svelte";
 import { openJobTab, openView } from "./views";
 import * as api from "./workspace";
@@ -38,6 +39,12 @@ export interface DialogField {
   value: string;
   /** A choice instead of free text. */
   options?: { value: string; label: string }[];
+  /** Several lines of text, one value per line. */
+  multiline?: boolean;
+  /** A tick box: the value is "true" or "false". */
+  checkbox?: boolean;
+  /** What the field is for, below it. */
+  hint?: string;
 }
 
 /** A small form in front of the window, for names, moves and confirmations. */
@@ -703,7 +710,7 @@ export function newFilter(words = "") {
   ].map(([value, label]) => ({ value, label }));
   inventory.dialog = {
     title: "Save filter",
-    message: "Values match whole, ignoring case; * stands for any text.",
+    message: "A filter shows the hosts that meet its condition.",
     fields: [
       { name: "filter-name", label: "Name", value: "" },
       {
@@ -712,18 +719,33 @@ export function newFilter(words = "") {
         value: words ? "text" : options[0].value,
         options,
       },
-      { name: "value", label: "Value", value: words },
+      {
+        name: "match",
+        label: "Compare as",
+        value: "glob",
+        options: FILTER_MATCHES,
+      },
+      {
+        name: "value",
+        label: "Value",
+        value: words,
+        multiline: true,
+        hint: "One value per line: a host meeting any of them matches. Equals ignores case; * stands for any text. An address prefix is 10.20.0.0/16 or 2001:db8::/32, a range 10.0.0.10-10.0.0.50.",
+      },
+      {
+        name: "negate",
+        label: "Not: show the hosts that do not match",
+        value: "false",
+        checkbox: true,
+      },
     ],
     confirm: "Save",
-    onconfirm: (values) =>
-      inDialog(async () => {
+    onconfirm: async (values) => {
+      const made = filterCondition(values);
+      if ("error" in made) return made.error;
+      return inDialog(async () => {
         const name = values["filter-name"].trim();
-        apply(
-          await api.saveFilter({
-            name,
-            conditions: [{ field: values.field, value: values.value }],
-          }),
-        );
+        apply(await api.saveFilter({ name, conditions: [made.condition] }));
         const saved = inventory.workspace?.filters.find(
           (filter) => filter.name.toLowerCase() === name.toLowerCase(),
         );
@@ -731,7 +753,8 @@ export function newFilter(words = "") {
           if (words) inventory.query = "";
           viewThrough(saved.name);
         }
-      }),
+      });
+    },
   };
 }
 

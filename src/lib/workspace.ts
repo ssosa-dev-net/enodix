@@ -289,14 +289,26 @@ export interface Problem {
 }
 
 /**
+ * How a condition's values are compared: `glob` the whole value ignoring
+ * case, `regex` found anywhere in it, `cidr` an address within a prefix,
+ * `range` an address from one to another (the last two only for `address`).
+ */
+export type MatchKind = "glob" | "regex" | "cidr" | "range";
+
+/**
  * A condition of a saved filter. `field` is a built-in host field (`name`,
  * `address`, `vendor`, ..., `role`), `tag`, `custom.<key>` or `text`;
- * `value` matches the whole value ignoring case, `*` standing for any text
- * (for `text`: words searched as the palette does).
+ * `value`, or any of `alternatives`, matches the whole value ignoring case
+ * (`kind` says otherwise), `*` standing for any text (for `text`: words
+ * searched as the palette does). With `negate` it holds when none match.
+ * The three optional fields are left out when they have their defaults.
  */
 export interface Condition {
   field: string;
   value: string;
+  alternatives?: string[];
+  negate?: boolean;
+  kind?: MatchKind;
 }
 
 /** A named view of the inventory: the hosts meeting every condition. */

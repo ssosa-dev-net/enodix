@@ -15,12 +15,29 @@
 //!   text: core north    # free text, searched as the palette does
 //! ```
 //!
+//! A condition can also be written as a mapping, to say more than "equals":
+//!
+//! ```yaml
+//! Not Cisco, in Madrid or Bilbao:
+//!   vendor: {value: cisco, not: true}    # no value of the field matches
+//!   site: [Madrid, Bilbao]               # a list: either (not for `tags`)
+//! Lab:
+//!   address: {value: 10.20.0.0/16, match: cidr}      # or `range` (a-b)
+//!   name: {any: ["^lab-[0-9]+$", "^dev-"], match: regex}
+//! ```
+//!
+//! `value` is one text, `any` a list of alternatives (either may be given);
+//! `not` negates the whole condition; `match` is `glob` (the default),
+//! `regex` (found anywhere in the value, ignoring case), `cidr` or `range`
+//! (both only for `address`, IPv4 and IPv6).
+//!
 //! A host is in a filter's view when it meets every condition. A filter
 //! defined badly is a problem on the file and is left out.
 
 use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
+use super::patterns;
 use super::{
     scalar_text, ADDRESS, BUILDING, CUSTOM, DESCRIPTION, MODEL, NAME, PLATFORM, RACK, RACK_UNIT,
     ROLE, ROOM, SERIAL_NUMBER, SITE, TAGS, VENDOR,
@@ -61,16 +78,58 @@ pub struct SavedFilter {
     pub conditions: Vec<Condition>,
 }
 
+/// How a condition's values are compared with a field's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MatchKind {
+    /// The whole value, ignoring case, `*` standing for any text.
+    #[default]
+    Glob,
+    /// A regular expression found anywhere in the value, ignoring case.
+    Regex,
+    /// An address within a prefix such as `10.20.0.0/16` or `2001:db8::/32`
+    /// (`address` only).
+    Cidr,
+    /// An address from one to another, such as `10.0.0.10-10.0.0.50`
+    /// (`address` only).
+    Range,
+}
+
+impl MatchKind {
+    fn is_default(&self) -> bool {
+        *self == Self::Glob
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Glob => "glob",
+            Self::Regex => "regex",
+            Self::Cidr => "cidr",
+            Self::Range => "range",
+        }
+    }
+}
+
 /// One condition of a filter.
 ///
 /// `field` is a built-in host field (`name`, `address`, `vendor`, ...,
 /// `role`, matched by role id or name), `tag`, `custom.<key>`, or `text`.
-/// `value` matches the field's whole value ignoring case, `*` standing for
-/// any text; for `text` it is words that must each be part of some field.
+/// `value`, or any of `alternatives`, matches the field's value as `kind`
+/// says (by default the whole value ignoring case, `*` standing for any
+/// text); for `text` each is words that must each be part of some field.
+/// With `negate` the condition holds when no value of the field matches
+/// (so also for a host without the field).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Condition {
     pub field: String,
     pub value: String,
+    /// Other values, any of which does as well as `value`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub negate: bool,
+    #[serde(default, skip_serializing_if = "MatchKind::is_default")]
+    pub kind: MatchKind,
 }
 
 impl Condition {
@@ -78,7 +137,33 @@ impl Condition {
         Self {
             field: field.into(),
             value: value.into(),
+            alternatives: Vec::new(),
+            negate: false,
+            kind: MatchKind::Glob,
         }
+    }
+
+    /// This condition holding for none of its values.
+    pub fn negated(mut self) -> Self {
+        self.negate = true;
+        self
+    }
+
+    /// This condition also holding for `value`.
+    pub fn or(mut self, value: impl Into<String>) -> Self {
+        self.alternatives.push(value.into());
+        self
+    }
+
+    /// This condition comparing as `kind`.
+    pub fn of_kind(mut self, kind: MatchKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    /// Whether this is the plain form: one value, equal, not negated.
+    fn is_plain(&self) -> bool {
+        self.alternatives.is_empty() && !self.negate && self.kind == MatchKind::Glob
     }
 }
 
@@ -106,9 +191,6 @@ fn parse(name: &str, definition: &Value) -> Result<SavedFilter, String> {
         Value::Null => return Err("it has no conditions".into()),
         _ => return Err("expected a mapping of fields to values".into()),
     };
-    let text = |key: &str, value: &Value| {
-        scalar_text(value).ok_or_else(|| format!("`{key}` must be text"))
-    };
     let mut conditions = Vec::new();
     for (key, value) in fields {
         let key = scalar_text(key).ok_or("field names must be text")?;
@@ -116,10 +198,10 @@ fn parse(name: &str, definition: &Value) -> Result<SavedFilter, String> {
             TAGS => match value {
                 Value::Sequence(tags) => {
                     for tag in tags {
-                        conditions.push(Condition::new(TAG, text(TAGS, tag)?));
+                        conditions.push(parse_condition(TAG, tag, false)?);
                     }
                 }
-                tag => conditions.push(Condition::new(TAG, text(TAGS, tag)?)),
+                tag => conditions.push(parse_condition(TAG, tag, false)?),
             },
             CUSTOM => {
                 let custom = value
@@ -127,12 +209,15 @@ fn parse(name: &str, definition: &Value) -> Result<SavedFilter, String> {
                     .ok_or_else(|| format!("`{CUSTOM}` must map field names to values"))?;
                 for (field, value) in custom {
                     let field = scalar_text(field).ok_or("field names must be text")?;
-                    let value = text(&field, value)?;
-                    conditions.push(Condition::new(format!("{CUSTOM_PREFIX}{field}"), value));
+                    conditions.push(parse_condition(
+                        &format!("{CUSTOM_PREFIX}{field}"),
+                        value,
+                        true,
+                    )?);
                 }
             }
             field if field == TEXT || FIELDS.contains(&field) => {
-                conditions.push(Condition::new(field, text(field, value)?));
+                conditions.push(parse_condition(field, value, true)?);
             }
             other => return Err(format!("unknown field `{other}`")),
         }
@@ -141,6 +226,69 @@ fn parse(name: &str, definition: &Value) -> Result<SavedFilter, String> {
         name: name.to_string(),
         conditions,
     })
+}
+
+/// One condition from its YAML `value`: a text, a list of alternatives
+/// (when `list_is_any`), or a mapping with `value`, `any`, `not` and
+/// `match`.
+fn parse_condition(field: &str, value: &Value, list_is_any: bool) -> Result<Condition, String> {
+    let label = field.strip_prefix(CUSTOM_PREFIX).map_or(field, |_| field);
+    let text = |value: &Value| scalar_text(value).ok_or_else(|| format!("`{label}` must be text"));
+    let texts = |value: &Value| -> Result<Vec<String>, String> {
+        match value {
+            Value::Sequence(items) => items.iter().map(text).collect(),
+            other => Ok(vec![text(other)?]),
+        }
+    };
+    let (values, negate, kind) = match value {
+        Value::Mapping(map) => {
+            let mut values = Vec::new();
+            let (mut negate, mut kind) = (false, MatchKind::Glob);
+            for (key, value) in map {
+                match scalar_text(key).as_deref() {
+                    Some("value") => values.insert(0, text(value)?),
+                    Some("any") => values.extend(texts(value)?),
+                    Some("not") => {
+                        negate = value
+                            .as_bool()
+                            .ok_or_else(|| format!("`not` of `{label}` must be true or false"))?;
+                    }
+                    Some("match") => {
+                        kind = match scalar_text(value).as_deref() {
+                            Some("glob") => MatchKind::Glob,
+                            Some("regex") => MatchKind::Regex,
+                            Some("cidr") => MatchKind::Cidr,
+                            Some("range") => MatchKind::Range,
+                            _ => {
+                                return Err(format!(
+                                    "`match` of `{label}` must be glob, regex, cidr or range"
+                                ))
+                            }
+                        };
+                    }
+                    other => {
+                        return Err(format!(
+                            "`{label}` has an unknown key `{}` (use value, any, not, match)",
+                            other.unwrap_or("?")
+                        ))
+                    }
+                }
+            }
+            (values, negate, kind)
+        }
+        Value::Sequence(_) if list_is_any => (texts(value)?, false, MatchKind::Glob),
+        Value::Sequence(_) => return Err(format!("`{label}` cannot be a list here")),
+        other => (vec![text(other)?], false, MatchKind::Glob),
+    };
+    let mut values = values.into_iter();
+    let first = values
+        .next()
+        .ok_or_else(|| format!("`{label}` has no value"))?;
+    let mut condition = Condition::new(field, first);
+    condition.alternatives = values.collect();
+    condition.negate = negate;
+    condition.kind = kind;
+    Ok(condition)
 }
 
 /// `filter` with its name and values trimmed and repeated tags dropped, if
@@ -160,11 +308,23 @@ pub(super) fn clean(filter: &SavedFilter) -> Result<SavedFilter, String> {
             },
         };
         let field = field.as_str();
-        let value = condition.value.trim();
-        if value.is_empty() {
+        let mut values: Vec<String> = Vec::new();
+        for value in std::iter::once(&condition.value).chain(&condition.alternatives) {
+            let value = value.trim();
+            if !value.is_empty() && !values.iter().any(|seen| seen == value) {
+                values.push(value.to_string());
+            }
+        }
+        if values.is_empty() {
             return Err(format!("`{field}` has no value"));
         }
-        let condition = Condition::new(field, value);
+        let mut values = values.into_iter();
+        let mut cleaned = Condition::new(field, values.next().unwrap_or_default());
+        cleaned.alternatives = values.collect();
+        cleaned.negate = condition.negate;
+        cleaned.kind = condition.kind;
+        patterns::compile(&cleaned)?;
+        let condition = cleaned;
         if field == TAG {
             if !conditions.contains(&condition) {
                 conditions.push(condition);
@@ -214,11 +374,12 @@ pub(super) fn remove(document: &mut Mapping, name: &str) -> bool {
 
 /// A filter's definition as written in the filters file: tags go in one
 /// `tags` list and custom fields in one `custom` mapping, each where its
-/// first condition is.
+/// first condition is. A plain condition is its value; any other is a
+/// mapping (see the module's documentation).
 fn to_value(filter: &SavedFilter) -> Value {
     let mut document = Mapping::new();
     for condition in &filter.conditions {
-        let value = Value::from(condition.value.as_str());
+        let value = condition_value(condition);
         if condition.field == TAG {
             let tags = document
                 .entry(TAGS.into())
@@ -238,6 +399,30 @@ fn to_value(filter: &SavedFilter) -> Value {
         }
     }
     Value::Mapping(document)
+}
+
+/// One condition's YAML value.
+fn condition_value(condition: &Condition) -> Value {
+    if condition.is_plain() {
+        return Value::from(condition.value.as_str());
+    }
+    let mut map = Mapping::new();
+    if condition.alternatives.is_empty() {
+        map.insert("value".into(), Value::from(condition.value.as_str()));
+    } else {
+        let any = std::iter::once(&condition.value)
+            .chain(&condition.alternatives)
+            .map(|value| Value::from(value.as_str()))
+            .collect();
+        map.insert("any".into(), Value::Sequence(any));
+    }
+    if condition.negate {
+        map.insert("not".into(), Value::Bool(true));
+    }
+    if condition.kind != MatchKind::Glob {
+        map.insert("match".into(), Value::from(condition.kind.name()));
+    }
+    Value::Mapping(map)
 }
 
 /// Whether the filters file key `key` names the filter `name`, ignoring case.
