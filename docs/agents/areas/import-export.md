@@ -128,53 +128,102 @@ ws, replace)`. Resolution as Nornir: host, then its groups depth first
   `select[name=nornir-folder-pick]`, `[data-preview-folders]`). Tests:
   `nornir_import.rs`. Smoke: `ansibleImport`. Not verified: a real Ansible
   inventory (made-up files).
-- For the SSH config import (#143, later): `ServerAliveInterval` maps to the
-  `keepalive` setting (seconds; `0` there means no keepalives: `off`) and
-  `ServerAliveCountMax` to `keepalive_max` (#111). `Settings.keepalive` is
-  `Option<Interval>`, `keepalive_max` `Option<u32>`.
-- SSH config import (#26 item 6, `src/import/ssh_config.rs`; Sosa chose
-  an import over quick connect reading it). `SshConfig::parse(text)` /
-  `read(path)` (`SshConfigError::Io`, `read_reason` words): `Keyword
-value`, `Keyword=value`, double quotes, `#` comments; blocks: global
-  (before the first `Host`/`Match`), `Host` (patterns, `!` negating,
-  `*`/`?` ignoring case), `Match` (never applied). Names = every `Host`
-  pattern without a wildcard or `!`, once each (ignoring case), line of
-  the first `Host` giving it. Values as `ssh`: global then matching
-  blocks in file order, first value per keyword. A leading UTF-8
-  byte-order mark is ignored (`parse`). `HostName` → address
-  (default the name; `%h`, `%%` expanded, another token fails the host),
-  checked by `bad_address` (a port after it fails: "write … as the
-  HostName and Port …"); `Port` → `settings.port` (1..65535 else fail);
-  a one-hop `ProxyJump` (a `user@` or `:port` is dropped and reported as a
-  skipped entry, "… not kept: the jump host … logs in with its own
-  credential profile and port") naming another
-  imported name → `ImportedHost.jump_host` = that name's id (planned or
-  existing), written by `ImportedValues.jump_host` (new: CSV and Nornir
-  give `None`); `none` → none; several hops, `://`, a name not in the
-  file, the host itself → a skipped entry `"<name>: ProxyJump <value>"`,
-  host still imported. Every other keyword (User, IdentityFile,
-  ProxyCommand, Include, unknown) → one skipped entry per keyword at its
-  first line, `Match` once per block (`skipped_reason`). `SshConfigImport
-{ config, target }`: `preview(&ws)` → `SshConfigPreview { hosts:
-[SshConfigPreviewHost { line, name, outcome, host }], skipped }`,
-  `run(&mut ws, replace)` (via `write_planned`). Shell:
-  `ssh_config_default_path` (= core `SshConfig::default_path()`: `HOME`,
-  else `USERPROFILE`, `/.ssh/config` if it is a file), `ssh_config_import_preview { path, target }` (keeps
-  the import in `SshConfigFiles`), `ssh_config_import_run { replace }`.
-  Interface: `SshConfigImport.svelte`, view tab `ssh-config-import` (one
-  tab, as the others; `[data-view=ssh-config-import][data-step=file|
-preview|report]`, input `ssh-config-file` filled with the default path,
-  select `ssh-config-target`, `[data-ssh-config=preview|import|close|
-cancel]`, rows `[data-preview-host][data-outcome]`, `[data-replace]`,
-  `[data-report=…][data-count]`), opened by `openSshConfigImport(folder)`
-  (`inventory.sshConfigImport`) from the add menu
-  (`[data-add=ssh-config][data-open-ssh-config-import]`), the folder
-  context menu (`import-ssh-config`), FolderDetails'
-  `[data-folder-ssh-config-import]` and the palette (`ssh-config-import`).
-  Tests: `ssh_config_import.rs` (10), unit tests of patterns and lines.
-  Smoke: only the palette loop opening the tab (not run when written: no
-  Windows). Not verified: the shell commands and the view by hand.
-  Limits: `Include` not followed; quick connect does not read the file.
+- SSH config import (#26 item 6, #143, `src/import/ssh_config.rs`; Sosa
+  chose an import over quick connect reading it). `SshConfig::parse(text)`
+  (no file read: an `Include` is left as a keyword and listed as not
+  followed) / `read(path)` / `read_in(path, ssh_dir)` (`~` is `ssh_dir`'s
+  parent; `read` uses `HOME/.ssh`, else the file's folder). `Keyword value`,
+  `Keyword=value`, double quotes, `#` comments; blocks: global, `Host`
+  (patterns, `!` negating, `*`/`?` ignoring case), `Match` (never applied;
+  reported once per block with its reason, also in included files). Names =
+  every `Host` pattern without a wildcard or `!`, once each (ignoring case),
+  line and file of the first `Host` giving it. Values as `ssh`: global then
+  matching blocks in file order, first value per keyword (`lines_for`);
+  `LocalForward`, `DynamicForward` and `IdentityFile` use every line.
+  **Include**: followed while feeding the text (`feed`/`include`), unless
+  the block it is in is a `Match`; relative paths start in `ssh_dir`, `~/`
+  in its parent, `*`/`?` only in the last part (sorted; a wildcard in a
+  folder name is refused, said); the lines join the block the `Include` is
+  in and, after the file, the block goes on again (a new `Block` with the
+  same patterns) as OpenSSH restores its state; depth
+  `MAX_INCLUDE_DEPTH` 16, 500 files, 4 MiB each, files decoded with
+  `sessions::decode_text`; a file already being read (canonical path, stack)
+  is not read again (a cycle). `SshConfig.included: Vec<ReportEntry>` (line
+  of the `Include`, the file as shown, reason when not read) reaches
+  `SshConfigPreview.included` and `ImportReport.files` (new field). Hosts and
+  entries of an included file carry `SshConfigPreviewHost.file`; skipped
+  entries of one are prefixed `file: `. **Imported**: `HostName` → address
+  (default the name; `%h`, `%%`; `bad_address`), `Port`, `User` + `IdentityFile`
+  → a proposed profile (below), `ProxyJump` → chain (below),
+  `KexAlgorithms` / `HostKeyAlgorithms` / `PubkeyAcceptedAlgorithms` (and
+  `PubkeyAcceptedKeyTypes`) → `legacy_crypto: true` when the first value
+  (`+`, `^` or none, not `-`) names `diffie-hellman-group1-sha1`,
+  `-group14-sha1`, `-group-exchange-sha1` (Kex) or `ssh-rsa*` / `ssh-dss*`
+  (the others), never `false`; `LocalForward port host:port` /
+  `DynamicForward port` → `forwards` named `local-<port>` / `socks-<port>`
+  (a number added when taken; the same text twice once), checked with
+  `PortForward::parse` and `ForwardSetting::port_forward` (a non-loopback
+  bind is listed, not kept); `ServerAliveInterval` → `keepalive` (`0` is
+  `off`, over 86400 listed), `ServerAliveCountMax` → `keepalive_max` (1 to
+  100). `workspace::import::overlay` now also sets `keepalive`,
+  `keepalive_max` and merges `forwards` by name (an update keeps the host's
+  other forwards). Everything else (including `ProxyCommand`) → one skipped
+  entry per keyword at its first line; what of a host's own lines is not
+  kept (second `IdentityFile`, a token, a bad number) is a skipped entry
+  `host: Keyword` at that line.
+  **Profiles**: the user of a host with `IdentityFile` proposes a profile
+  with `ProfileLogin::KeyFile { path }` (`~` expanded; the key is never read
+  or copied; a `%` token is listed), without it `ProfileLogin::Agent` only when the config shows the agent
+  (`IdentityAgent` not `none`, or `ForwardAgent yes`; both are read, so not
+  listed as skipped), else `None` (to set up). A relative `IdentityFile`
+  starts in `ssh_dir` (UNC and rooted paths as written; a known limit); with
+  no `ssh_dir` it is listed. An
+  `IdentityFile` with no `User` is listed (no profile). `ProfileChoice`,
+  `ProposedProfile` and `ProfileToSetUp` got `login: Option<ProfileLogin>`
+  (`#[serde(tag = "kind")]`: `{"kind":"agent"}`, `{"kind":"keyFile","path"}`);
+  `plan_profiles` keys proposals by `profile_key(username, login)`, so one
+  username may have a profile per login (other importers give `None`: as
+  before). `SettleEntry::login()` (default `None`),
+  `profiles_to_set_up_by` (keyed by host id, as several entries can share a
+  line). `ImportReport::create_profiles(&Profiles)` stores each profile that
+  has a login (key file with no passphrase: the session asks, #121; agent
+  with no key) and sets `ProfileToSetUp.created`; one that cannot be stored
+  stays to set up. The shell calls it after `run`. **ProxyJump**: hops are
+  `[user@]host[:port]`, `ssh://…`, `[v6]:port`, `none`; a hop is a name of
+  the file (an entry), else an entry **made** (name and address = the hop,
+  `SshConfigPreviewHost.note`; `check_import_name`, `bad_address`), the id of
+  an existing host in the target when it has that name; one of the file that
+  failed, the host itself, another scheme or a bad port is listed and the
+  host imported with no jump. The last hop is the host's jump host and
+  `settle_entries` settles them (loops fail their hosts); each hop's jump is
+  the hop before it unless it has one already (its own `ProxyJump`, or an
+  earlier chain: listed, kept). A hop that is not a `Host` is built by `host_values` over
+  `lines_for(hop)` (wildcards, globals, `%h`). A hop's user and port are laid
+  on the name's values; a pair that differs from the Host's own makes an
+  entry of its own (`user@host`, `host-port`; `Hops.logins` finds it again
+  by name, user and port; a made name takes a later hop that gives no user
+  or port); its login is the Host's key file, else the agent hint, else
+  none. An `Include` inside a `Match` is listed with why. Preview and run:
+  `SshConfigImport { config, target, profiles, existing_profiles }`
+  (`SshConfigImport::new`), `preview(&ws)` → `SshConfigPreview { hosts,
+  skipped, included, proposed_profiles }`, `run(&mut ws, replace)` (via
+  `write_planned`). Shell: `ssh_config_default_path`,
+  `ssh_config_import_preview { path: Option, target, profiles }` (keeps the
+  config in `SshConfigFiles`; no `path` reads the kept one again),
+  `ssh_config_import_run { profiles, replace }`. Interface:
+  `SshConfigImport.svelte` as before plus `[data-preview-included]`,
+  `[data-proposed-profiles]` / `[data-proposed-profile=<user>]` with inputs
+  `ssh-config-profile-<i>`, `[data-preview-note]`, report
+  `[data-report-files]`, `[data-report-profiles]` (`data-created`).
+  Tests: `ssh_config_import.rs` (23), unit tests of patterns, lines, hops and
+  algorithm lists. Smoke: `sshConfigImport` (not run when written: CI).
+  Not verified: a real `~/.ssh/config`; the profiles written to the real
+  keychain; Windows paths in `Include` beyond the temp-folder tests.
+  Limits: `Match` is never applied; `Include` inside a `Match`, tokens other
+  than `~` in paths and environment variables are not followed; only the
+  first `IdentityFile` per host; `IdentitiesOnly` and `IdentityAgent` are
+  listed, not read (an `IdentityFile` means the key-file profile whether or
+  not the agent would be tried too); quick connect does not read the file.
 - First-run words (#116). `import::read_reason(&io::Error)`: a CSV or
   Nornir file that is not there is "there is no such file; check the
   path" (`CsvError::Io`, `NornirError::Io`), not "os error 2".

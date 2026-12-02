@@ -48,6 +48,9 @@ pub struct ImportReport {
     /// Credential profiles the written hosts name that still have to be set
     /// up (an import stores no password, so it creates none).
     pub profiles: Vec<ProfileToSetUp>,
+    /// Files the import read besides the one it was given (the `Include`s of
+    /// an SSH config), with why one was not read.
+    pub files: Vec<ReportEntry>,
 }
 
 /// A credential profile an import named on hosts.
@@ -59,6 +62,12 @@ pub struct ProfileToSetUp {
     pub username: String,
     /// How many written hosts use it.
     pub hosts: usize,
+    /// How it logs in, when the import knows (SSH config).
+    pub login: Option<ProfileLogin>,
+    /// The import made the profile (a key file or the agent, no secret):
+    /// nothing is left to set up.
+    #[serde(default)]
+    pub created: bool,
 }
 
 /// One line of an [`ImportReport`].
@@ -329,6 +338,30 @@ fn values(host: &ImportedHost) -> ImportedValues {
 pub struct ProfileChoice {
     pub username: String,
     pub name: String,
+    /// How the profile logs in, for the imports that know (SSH config); a
+    /// username may then have several profiles, one per login.
+    #[serde(default)]
+    pub login: Option<ProfileLogin>,
+}
+
+/// How a proposed profile logs in (the SSH config import, which reads it
+/// from `IdentityFile`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ProfileLogin {
+    /// The keys of the SSH agent.
+    Agent,
+    /// A key file, which stays where it is: the profile refers to its path.
+    KeyFile { path: String },
+}
+
+/// What tells two proposals of one username apart.
+fn profile_key(username: &str, login: Option<&ProfileLogin>) -> String {
+    match login {
+        None => username.trim().to_string(),
+        Some(ProfileLogin::Agent) => format!("{}\u{0}agent", username.trim()),
+        Some(ProfileLogin::KeyFile { path }) => format!("{}\u{0}key:{path}", username.trim()),
+    }
 }
 
 /// A credential profile the workspace's store already has: its name and the
@@ -351,6 +384,8 @@ pub struct ProposedProfile {
     pub suggested_name: String,
     /// How many rows give this username.
     pub rows: usize,
+    /// How it logs in, when the import knows (SSH config).
+    pub login: Option<ProfileLogin>,
     /// The chosen name is a profile that already exists with this username:
     /// the hosts use it and nothing is left to set up.
     pub exists: bool,
@@ -365,6 +400,10 @@ pub struct ProposedProfile {
 pub(crate) trait SettleEntry: JumpEntry {
     /// The username the entry gives.
     fn username(&self) -> Option<&str>;
+    /// How its profile logs in, when the import knows.
+    fn login(&self) -> Option<ProfileLogin> {
+        None
+    }
     /// Whether the entry is still going to be written.
     fn imported(&self) -> bool;
     /// The entry's host logs in with the profile `name`.
@@ -394,7 +433,7 @@ pub(crate) fn settle_entries<E: SettleEntry>(
                 .iter()
                 .enumerate()
                 .filter(|(index, entry)| entry.imported() || by_profile[*index])
-                .filter_map(|(_, entry)| entry.username()),
+                .filter_map(|(_, entry)| entry.username().map(|name| (name, entry.login()))),
             choices,
             existing,
         );
@@ -403,10 +442,11 @@ pub(crate) fn settle_entries<E: SettleEntry>(
             let Some(username) = entry.username().map(str::to_string) else {
                 continue;
             };
+            let key = profile_key(&username, entry.login().as_ref());
             if !entry.imported() && !by_profile[index] {
                 continue;
             }
-            match plan.problem_for(&username) {
+            match plan.problem_for(&key) {
                 Some(problem) if !by_profile[index] => {
                     by_profile[index] = true;
                     failed_now = true;
@@ -416,7 +456,7 @@ pub(crate) fn settle_entries<E: SettleEntry>(
                 }
                 Some(_) => {}
                 None => {
-                    if let (true, Some(name)) = (entry.imported(), plan.name_for(&username)) {
+                    if let (true, Some(name)) = (entry.imported(), plan.name_for(&key)) {
                         entry.set_profile(name);
                     }
                 }
@@ -436,28 +476,50 @@ pub(crate) fn profiles_to_set_up<'a>(
     proposed: &[ProposedProfile],
     report: &ImportReport,
 ) -> Vec<ProfileToSetUp> {
-    use std::collections::HashSet;
-    let written: HashSet<usize> = report
+    let written: std::collections::HashSet<usize> = report
         .created
         .iter()
         .chain(&report.updated)
         .filter_map(|entry| entry.line)
         .collect();
-    let existing: HashSet<&str> = proposed
+    profiles_to_set_up_by(
+        entries.map(|(line, username, name)| (line, username, None, name)),
+        &written,
+        proposed,
+    )
+}
+
+/// As [`profiles_to_set_up`], for entries that are told apart by something
+/// else than their line (`written` holds the keys of those written) and that
+/// may log in in different ways.
+pub(crate) fn profiles_to_set_up_by<'a, K: std::hash::Hash + Eq>(
+    entries: impl Iterator<
+        Item = (
+            Option<K>,
+            Option<&'a str>,
+            Option<&'a ProfileLogin>,
+            Option<&'a str>,
+        ),
+    >,
+    written: &std::collections::HashSet<K>,
+    proposed: &[ProposedProfile],
+) -> Vec<ProfileToSetUp> {
+    use std::collections::HashSet;
+    let existing: HashSet<String> = proposed
         .iter()
         .filter(|proposed| proposed.exists)
-        .map(|proposed| proposed.username.as_str())
+        .map(|proposed| profile_key(&proposed.username, proposed.login.as_ref()))
         .collect();
     let mut profiles: Vec<ProfileToSetUp> = Vec::new();
     let mut index_of: HashMap<(String, String), usize> = HashMap::new();
-    for (line, username, name) in entries {
+    for (line, username, login, name) in entries {
         let (Some(line), Some(username), Some(name)) = (line, username, name) else {
             continue;
         };
-        if !written.contains(&line) || existing.contains(username.trim()) {
+        if !written.contains(&line) || existing.contains(&profile_key(username, login)) {
             continue;
         }
-        let key = (names::folded(name), username.to_string());
+        let key = (names::folded(name), profile_key(username, login));
         match index_of.get(&key) {
             Some(index) => profiles[*index].hosts += 1,
             None => {
@@ -466,6 +528,8 @@ pub(crate) fn profiles_to_set_up<'a>(
                     name: name.to_string(),
                     username: username.to_string(),
                     hosts: 1,
+                    login: login.cloned(),
+                    created: false,
                 });
             }
         }
@@ -484,13 +548,13 @@ pub(crate) struct ProfilePlan {
 
 impl ProfilePlan {
     /// The profile the hosts of `username` get.
-    pub fn name_for(&self, username: &str) -> Option<&str> {
-        self.names.get(username.trim()).map(String::as_str)
+    pub fn name_for(&self, key: &str) -> Option<&str> {
+        self.names.get(key).map(String::as_str)
     }
 
     /// Why the rows of `username` fail, if they do.
-    pub fn problem_for(&self, username: &str) -> Option<&str> {
-        self.problems.get(username.trim()).map(String::as_str)
+    pub fn problem_for(&self, key: &str) -> Option<&str> {
+        self.problems.get(key).map(String::as_str)
     }
 }
 
@@ -500,21 +564,25 @@ impl ProfilePlan {
 /// two usernames may share one, and none may take the name of an existing
 /// profile that logs in as someone else. Linear in the rows and profiles.
 pub(crate) fn plan_profiles<'a>(
-    usernames: impl Iterator<Item = &'a str>,
+    usernames: impl Iterator<Item = (&'a str, Option<ProfileLogin>)>,
     choices: &[ProfileChoice],
     existing: &[ExistingProfile],
 ) -> ProfilePlan {
     let mut proposed: Vec<ProposedProfile> = Vec::new();
-    let mut index_of: HashMap<&str, usize> = HashMap::new();
-    for username in usernames.map(str::trim).filter(|name| !name.is_empty()) {
-        match index_of.get(username) {
+    let mut index_of: HashMap<String, usize> = HashMap::new();
+    for (username, login) in usernames.map(|(name, login)| (name.trim(), login)) {
+        if username.is_empty() {
+            continue;
+        }
+        match index_of.get(&profile_key(username, login.as_ref())) {
             Some(index) => proposed[*index].rows += 1,
             None => {
-                index_of.insert(username, proposed.len());
+                index_of.insert(profile_key(username, login.as_ref()), proposed.len());
                 proposed.push(ProposedProfile {
                     username: username.to_string(),
                     suggested_name: String::new(),
                     rows: 1,
+                    login,
                     exists: false,
                     problem: None,
                 });
@@ -551,15 +619,20 @@ pub(crate) fn plan_profiles<'a>(
     }
     // The choices, checked against each other and the store.
     let chosen: Vec<Option<String>> = {
-        let by_username: HashMap<&str, &str> = choices
+        let by_username: HashMap<String, &str> = choices
             .iter()
-            .map(|choice| (choice.username.trim(), choice.name.trim()))
+            .map(|choice| {
+                (
+                    profile_key(&choice.username, choice.login.as_ref()),
+                    choice.name.trim(),
+                )
+            })
             .collect();
         proposed
             .iter()
             .map(|profile| {
                 by_username
-                    .get(profile.username.as_str())
+                    .get(&profile_key(&profile.username, profile.login.as_ref()))
                     .filter(|name| !name.is_empty())
                     .map(|name| (*name).to_string())
             })
@@ -576,6 +649,7 @@ pub(crate) fn plan_profiles<'a>(
     for (index, name) in chosen.iter().enumerate() {
         let Some(name) = name else { continue };
         let username = proposed[index].username.clone();
+        let key = profile_key(&username, proposed[index].login.as_ref());
         let problem = if let Err(reason) = check_profile_name(name) {
             Some(reason)
         } else if let Some(other) = sharing[&names::folded(name)]
@@ -584,7 +658,7 @@ pub(crate) fn plan_profiles<'a>(
         {
             Some(format!(
                 "the profile name {name} is also chosen for user {}: a profile has one \
-                 username, so give each username its own name",
+                 login, so give each login (key or agent) its own name",
                 proposed[*other].username
             ))
         } else {
@@ -599,14 +673,14 @@ pub(crate) fn plan_profiles<'a>(
         let profile = &mut proposed[index];
         match problem {
             Some(problem) => {
-                problems.insert(username, problem.clone());
+                problems.insert(key, problem.clone());
                 profile.problem = Some(problem);
             }
             None => {
                 profile.exists = stored
                     .get(&names::folded(name))
                     .is_some_and(|existing| existing.username == username);
-                names_ok.insert(username, name.clone());
+                names_ok.insert(key, name.clone());
             }
         }
     }
@@ -884,4 +958,35 @@ fn workspace_host_names(workspace: &Workspace) -> HashMap<String, Vec<HostId>> {
     let mut found = HashMap::new();
     collect(workspace, "", &mut found);
     found
+}
+
+impl ImportReport {
+    /// Creates the profiles an import knows the login of (a key file or the
+    /// agent, never a secret: the key stays in its file and a passphrase is
+    /// asked for when the key needs one) and marks them `created`. One that
+    /// cannot be stored (the store is locked, or the name is taken by
+    /// another kind of login) stays in the list to set up by hand.
+    pub fn create_profiles(&mut self, profiles: &crate::credentials::Profiles<'_>) {
+        use crate::credentials::{AuthDraft, ProfileDraft};
+        for profile in &mut self.profiles {
+            let auth = match &profile.login {
+                Some(ProfileLogin::KeyFile { path }) => AuthDraft::PrivateKey {
+                    key_file: path.into(),
+                    passphrase: Some(String::new()),
+                },
+                Some(ProfileLogin::Agent) => AuthDraft::Agent {
+                    key: None,
+                    only_this_key: false,
+                },
+                None => continue,
+            };
+            let draft = ProfileDraft {
+                name: profile.name.clone(),
+                username: profile.username.clone(),
+                auth,
+                enable_secret: None,
+            };
+            profile.created = profiles.save(None, &draft).is_ok();
+        }
+    }
 }

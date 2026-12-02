@@ -433,6 +433,15 @@ pub(crate) fn overlay(into: &mut Settings, from: &Settings) {
     set(&mut into.jump_host, &from.jump_host);
     set(&mut into.credential_profile, &from.credential_profile);
     set(&mut into.legacy_crypto, &from.legacy_crypto);
+    set(&mut into.keepalive, &from.keepalive);
+    set(&mut into.keepalive_max, &from.keepalive_max);
+    // Forwards of the same name are replaced, the others kept.
+    for forward in &from.forwards {
+        match into.forwards.iter_mut().find(|f| f.name == forward.name) {
+            Some(own) => own.clone_from(forward),
+            None => into.forwards.push(forward.clone()),
+        }
+    }
     set(&mut into.logging, &from.logging);
     set(&mut into.environment, &from.environment);
     set(&mut into.terminal_type, &from.terminal_type);

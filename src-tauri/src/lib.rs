@@ -1739,40 +1739,59 @@ fn ssh_config_default_path() -> Option<PathBuf> {
     SshConfig::default_path()
 }
 
-/// Reads an OpenSSH config file and shows what importing its hosts into
-/// `target` would do; writes nothing.
+/// Reads an OpenSSH config file (and the files it includes) and shows what
+/// importing its hosts into `target` would do; writes nothing. With no
+/// `path`, the file read last is used again (the user named a profile).
 #[tauri::command]
 fn ssh_config_import_preview(
     shell: State<'_, Shell>,
     files: State<'_, SshConfigFiles>,
-    path: PathBuf,
+    path: Option<PathBuf>,
     target: String,
+    profiles: Vec<ProfileChoice>,
 ) -> Result<SshConfigPreview, String> {
-    let config = SshConfig::read(&path).map_err(|error| error.to_string())?;
-    let import = SshConfigImport { config, target };
-    let preview =
-        read(&shell, |workspace| import.preview(workspace))?.map_err(|error| error.to_string())?;
+    let config = match path {
+        Some(path) => SshConfig::read(&path).map_err(|error| error.to_string())?,
+        None => files
+            .lock()
+            .as_ref()
+            .map(|import| import.config.clone())
+            .ok_or("no SSH config file has been read")?,
+    };
+    let mut import = SshConfigImport::new(config, target);
+    import.profiles = profiles;
+    let preview = read(&shell, |workspace| {
+        import.existing_profiles = existing_profiles(&shell, workspace);
+        import.preview(workspace)
+    })?
+    .map_err(|error| error.to_string())?;
     *files.lock() = Some(import);
     Ok(preview)
 }
 
-/// Runs the import the last preview showed. Existing hosts are only written
-/// if listed in `replace` (the user confirmed them).
+/// Runs the import the last preview showed, with the profile names the user
+/// has given since. Existing hosts are only written if listed in `replace`
+/// (the user confirmed them). The profiles the hosts name are made when
+/// their login is known (a key file or the agent).
 #[tauri::command]
 fn ssh_config_import_run(
     shell: State<'_, Shell>,
     files: State<'_, SshConfigFiles>,
+    profiles: Vec<ProfileChoice>,
     replace: Vec<HostId>,
 ) -> Result<Edited<ImportReport>, String> {
-    let import = files
+    let mut import = files
         .lock()
         .clone()
         .ok_or("no SSH config file has been previewed")?;
+    import.profiles = profiles;
     let mut guard = shell.workspace();
     let workspace = guard.as_mut().ok_or("no workspace is open")?;
-    let report = import
+    import.existing_profiles = existing_profiles(&shell, workspace);
+    let mut report = import
         .run(workspace, &replace)
         .map_err(|error| error.to_string())?;
+    report.create_profiles(&Profiles::new(&*shell.credentials, workspace));
     Ok(Edited {
         workspace: WorkspaceView::from(&*workspace),
         result: report,

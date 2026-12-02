@@ -10,6 +10,8 @@
     pickSshConfigFile,
     previewSshConfig,
     type ImportReport,
+    type ProfileChoice,
+    type ProfileLogin,
     type ReportEntry,
     type SshConfigPreview,
     type SshConfigPreviewHost,
@@ -31,6 +33,8 @@
   let path = $state("");
   let target = $state(untrack(() => folder));
   let preview = $state<SshConfigPreview | null>(null);
+  /** The name given to the profile of each login, by `profileKey`. */
+  let profileNames = $state<Record<string, string>>({});
   /** Existing hosts the user confirmed to replace, by id. */
   let replace = $state<Record<string, boolean>>({});
   let report = $state<ImportReport | null>(null);
@@ -69,6 +73,32 @@
       : [],
   );
 
+  /** What tells the proposals of one username apart: its login. */
+  function profileKey(proposed: {
+    username: string;
+    login: ProfileLogin | null;
+  }): string {
+    const login = proposed.login;
+    const how =
+      login === null ? "" : login.kind === "agent" ? "agent" : login.path;
+    return `${proposed.username}\u0000${how}`;
+  }
+
+  const profiles = (): ProfileChoice[] =>
+    (preview?.proposedProfiles ?? []).flatMap((proposed) => {
+      const name = profileNames[profileKey(proposed)];
+      return name === undefined
+        ? []
+        : [{ username: proposed.username, name, login: proposed.login }];
+    });
+
+  function how(login: ProfileLogin | null): string {
+    if (login === null) return "no login yet: to set up";
+    return login.kind === "agent"
+      ? "the SSH agent"
+      : `the key file ${login.path}`;
+  }
+
   const existing = $derived(
     preview?.hosts.flatMap((host) =>
       host.outcome.kind === "exists" ? [host.outcome.id] : [],
@@ -101,15 +131,36 @@
 
   function showPreview() {
     return attempt(async () => {
-      preview = await previewSshConfig(path.trim(), target);
+      profileNames = {};
+      let shown = await previewSshConfig(path.trim(), target, []);
+      // A login met for the first time is proposed under its username (or
+      // that with a number), until the user types another (or none).
+      const added = shown.proposedProfiles.filter(
+        (proposed) => !(profileKey(proposed) in profileNames),
+      );
+      if (added.length > 0) {
+        for (const proposed of added) {
+          profileNames[profileKey(proposed)] = proposed.suggestedName;
+        }
+        preview = shown;
+        shown = await previewSshConfig(null, target, profiles());
+      }
+      preview = shown;
       replace = {};
       step = "preview";
     });
   }
 
+  /** The preview again, after a profile was named; the ticks are kept. */
+  function refresh() {
+    return attempt(async () => {
+      preview = await previewSshConfig(null, target, profiles());
+    });
+  }
+
   function run() {
     return attempt(async () => {
-      report = await runSshConfigImport(confirmed);
+      report = await runSshConfigImport(profiles(), confirmed);
       if (target) reveal(target, true);
       step = "report";
     });
@@ -122,6 +173,16 @@
       ...(host.settings.port !== null ? [`Port: ${host.settings.port}`] : []),
       ...(host.settings.jump_host !== null
         ? [`Jump host: ${host.settings.jump_host}`]
+        : []),
+      ...(host.settings.credential_profile !== null
+        ? [`Credential profile: ${host.settings.credential_profile}`]
+        : []),
+      ...(host.settings.legacy_crypto === true ? ["Legacy crypto"] : []),
+      ...(host.settings.forwards.length > 0
+        ? [`Forwards: ${host.settings.forwards.length}`]
+        : []),
+      ...(host.settings.keepalive !== null
+        ? [`Keepalive: ${host.settings.keepalive}`]
         : []),
     ].join(" · ");
   }
@@ -173,8 +234,10 @@
           Each name on a <code>Host</code> line without a wildcard becomes a
           host, with its values worked out as <code>ssh</code> does: HostName is the
           address, Port the port, and a ProxyJump to another host of the file its
-          jump host. Users and key files are never imported: they belong in a credential
-          profile.
+          jump host (several hops become a chain). A User, with its IdentityFile or
+          the SSH agent when the config shows it, is proposed as a credential profile
+          you name in the preview; no key is copied. Include lines are followed, legacy
+          algorithms turn legacy crypto on, and forwards and keepalives are kept.
         </p>
         <div class="actions">
           <button
@@ -206,6 +269,70 @@
             {/each}
           </ul>
         </details>
+      {/if}
+      {#if preview.included.length > 0}
+        <details class="note" data-preview-included={preview.included.length}>
+          <summary
+            >{preview.included.length === 1
+              ? "1 included file"
+              : `${preview.included.length} included files`}</summary
+          >
+          <ul>
+            {#each preview.included as entry, index (index)}
+              <li data-preview-included-entry={entry.name}>
+                {describe(entry)}
+              </li>
+            {/each}
+          </ul>
+        </details>
+      {/if}
+      {#if preview.proposedProfiles.length > 0}
+        <div class="profiles" data-proposed-profiles>
+          <p class="note">
+            Credential profiles for the users of the file. Name the one each
+            login uses, or leave the name empty for none. Import creates these
+            profiles in your credential store: one that has a key file refers to
+            it where it is, one that uses the SSH agent has no key of its own,
+            and an existing profile with the same name is never overwritten. A
+            login that says no key and no agent is left to set up in
+            Credentials. The import copies no key and stores no password.
+          </p>
+          {#each preview.proposedProfiles as proposed, index (profileKey(proposed))}
+            <label
+              class="row"
+              data-proposed-profile={proposed.username}
+              data-problem={proposed.problem ? "" : undefined}
+              title={proposed.login === null
+                ? "How it logs in is set up in Credentials"
+                : `Logs in with ${how(proposed.login)}`}
+            >
+              <span class="user">{proposed.username}</span>
+              <input
+                name="ssh-config-profile-{index}"
+                aria-label="Profile name for {proposed.username} with {how(
+                  proposed.login,
+                )}"
+                bind:value={profileNames[profileKey(proposed)]}
+                onchange={refresh}
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <span class="count">
+                {how(proposed.login)}, {proposed.rows}
+                {proposed.rows === 1 ? "host" : "hosts"}
+              </span>
+            </label>
+            {#if proposed.problem}
+              <p class="note warning" data-proposed-problem={proposed.username}>
+                {proposed.problem}
+              </p>
+            {:else if proposed.exists}
+              <p class="note" data-proposed-exists={proposed.username}>
+                An existing profile: the hosts use it as it is.
+              </p>
+            {/if}
+          {/each}
+        </div>
       {/if}
       {#if existing.length > 0}
         <label class="note">
@@ -254,7 +381,11 @@
                     </label>
                   {:else}Error{/if}
                 </td>
-                <td>{entry.name}</td>
+                <td
+                  title={entry.file !== null
+                    ? `In the included file ${entry.file}`
+                    : undefined}>{entry.name}</td
+                >
                 <td>{entry.host?.address ?? ""}</td>
                 <td class="details">
                   {#if entry.outcome.kind === "fail" || entry.outcome.kind === "skip"}
@@ -265,6 +396,9 @@
                       : ""}
                   {:else}
                     {summary(entry)}
+                  {/if}
+                  {#if entry.note}
+                    <span data-preview-note>{entry.note}</span>
                   {/if}
                 </td>
               </tr>
@@ -301,6 +435,39 @@
             {/if}
           </section>
         {/each}
+        {#if report.files.length > 0}
+          <section data-report-files data-count={report.files.length}>
+            <h3>Included files: {report.files.length}</h3>
+            <ul>
+              {#each report.files as entry, index (index)}
+                <li data-report-file={entry.name}>{describe(entry)}</li>
+              {/each}
+            </ul>
+          </section>
+        {/if}
+        {#if report.profiles.length > 0}
+          <section data-report-profiles>
+            <h3>Credential profiles</h3>
+            <p class="note">
+              The import made the profiles that say how they log in. A key file
+              is only referred to: if it has a passphrase you are asked for it
+              when you connect.
+            </p>
+            <ul>
+              {#each report.profiles as profile (profile.name + " / " + profile.username)}
+                <li
+                  data-report-profile={profile.name}
+                  data-created={profile.created ? "" : undefined}
+                >
+                  {profile.name} — user {profile.username}, {profile.hosts}
+                  {profile.hosts === 1 ? "host" : "hosts"}{profile.login
+                    ? `, ${how(profile.login)}`
+                    : ""}{profile.created ? " (created)" : " (to set up)"}
+                </li>
+              {/each}
+            </ul>
+          </section>
+        {/if}
         {#if report.reloadError}
           <p class="error" data-report-reload-error>
             The hosts were written, but the workspace could not be reloaded:
@@ -439,6 +606,27 @@
     gap: var(--space-2);
     align-items: center;
     margin-top: var(--space-1);
+  }
+
+  .profiles {
+    display: grid;
+    gap: var(--space-1);
+  }
+
+  .profiles .row {
+    display: grid;
+    grid-template-columns: 8rem minmax(10rem, 20rem) 1fr;
+    gap: var(--space-2);
+    align-items: center;
+  }
+
+  .profiles .user {
+    font-weight: var(--weight-semibold);
+  }
+
+  .profiles .count {
+    color: var(--muted);
+    overflow-wrap: anywhere;
   }
 
   .note {
