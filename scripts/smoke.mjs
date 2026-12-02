@@ -14894,6 +14894,10 @@ async function searchAndFilter({
     );
   };
 
+  // A selected host stays in the tree whatever the filter, so the host that
+  // was selected before (the lab router) would not show it leaving: select
+  // one the negated filter shows anyway.
+  await clickOn(odd);
   await clickOn("[data-save-filter]");
   await until("the save filter dialog", () => exists("[role=dialog] form"));
   await setControl("field", "role");
@@ -14914,17 +14918,32 @@ async function searchAndFilter({
   );
   await until(
     "the tree viewed through the negated filter: the lab router out, the others in",
-    async () =>
-      (await exists(odd)) &&
-      !(await exists(hostRow)) &&
-      (await chipPressed("Not lab routers")),
+    async () => {
+      const shown = await evaluate(
+        `[...document.querySelectorAll("nav [data-host]")].map((row) => row.dataset.host).join(", ")`,
+      );
+      const pressed = await chipPressed("Not lab routers");
+      if (pressed && (await exists(odd)) && !(await exists(hostRow))) {
+        return true;
+      }
+      throw new Error(
+        `chip pressed: ${pressed}; hosts shown: ${shown || "none"}`,
+      );
+    },
   );
+  // The range filter below must show the host it keeps even though the one
+  // selected is another: select the lab router, which it keeps.
+  const selectLabRouter = async () => {
+    await until("the lab router row", () => exists(hostRow));
+    await clickOn(hostRow);
+  };
   await screenshot("filter-not");
   await deleteActiveFilter();
   step(
     "a negated condition was saved and showed every host but the lab router",
   );
 
+  await selectLabRouter();
   await clickOn("[data-save-filter]");
   await until("the save filter dialog", () => exists("[role=dialog] form"));
   await setControl("field", "address");
