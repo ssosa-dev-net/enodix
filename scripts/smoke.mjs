@@ -7453,7 +7453,9 @@ async function secureCrtImport({ evaluate, fillForm, text, screenshot, step }) {
  * Export hosts… (#148): the add menu's last entry is there. The system's
  * save dialog cannot be driven, so the command behind it is called through
  * the page with a file in the user data folder: a CSV of the hosts a filter
- * shows, and the JSON of the same.
+ * shows, and the JSON of the same. The notice (`[data-export-notice]`)
+ * only follows the save dialog, which cannot be answered from here, so it
+ * is not checked.
  */
 async function exportHosts({ evaluate, step }) {
   const json = (value) => JSON.stringify(value);
@@ -7472,12 +7474,43 @@ async function exportHosts({ evaluate, step }) {
     evaluate(`!document.querySelector("[data-add-entries]")`),
   );
 
-  const invoke = (path, conditions) =>
-    evaluate(
-      `window.__TAURI_INTERNALS__.invoke("hosts_export", { filter: { name: "", conditions: ${json(conditions)} }, path: ${json(path)} })`,
+  // The command's promise is awaited: plain `evaluate` returns it unsettled.
+  const invoke = async (path, conditions) => {
+    const { result, exceptionDetails } = await evaluate.devtools.send(
+      "Runtime.evaluate",
+      {
+        expression: `window.__TAURI_INTERNALS__.invoke("hosts_export", { filter: { name: "", conditions: ${json(conditions)} }, path: ${json(path)} })`,
+        awaitPromise: true,
+        returnByValue: true,
+      },
     );
+    if (exceptionDetails) {
+      const detail = exceptionDetails.exception?.description ?? "";
+      fail(`hosts_export failed: ${exceptionDetails.text} ${detail}`);
+    }
+    return result.value;
+  };
   const everything = join(userData, "export-all.csv");
   const some = join(userData, "export-some.json");
+  // A host with a secret in a custom field named like one: it is exported
+  // (the host is) without the secret, and the result says what was left out.
+  const secret = "export-probe-secret-7";
+  const probe = join(workspace, "export-probe.yaml");
+  writeFileSync(
+    probe,
+    `address: 192.0.2.77
+custom:
+  password: ${secret}
+  circuit: CID-148
+`,
+  );
+  let probed = null;
+  await until("the workspace has the export probe host", async () => {
+    probed = await invoke(some, [{ field: "text", value: "export-probe" }]);
+    return probed.hosts === 1;
+  });
+  if (!probed.leftOut.some((entry) => entry.includes("password")))
+    fail(`the export does not say it left the password out: ${json(probed)}`);
   const all = await invoke(everything, []);
   const csv = readFileSync(everything, "utf8");
   if (!csv.startsWith("﻿name,address"))
@@ -7496,9 +7529,14 @@ async function exportHosts({ evaluate, step }) {
     !inventory.hosts.some((host) => host.name === first)
   )
     fail(`the JSON export of the filter is wrong: ${json(one)} for ${first}`);
+  const probeText = readFileSync(everything, "utf8");
+  if (!probeText.includes("export-probe") || !probeText.includes("CID-148"))
+    fail("the export of everything lacks the probe host and its circuit");
+  await invoke(some, [{ field: "text", value: "export-probe" }]);
   for (const file of [everything, some])
-    if (readFileSync(file, "utf8").includes("hunter2"))
-      fail(`${file} holds a password`);
+    if (readFileSync(file, "utf8").includes(secret))
+      fail(`${file} holds the probe's password`);
+  rmSync(probe);
   rmSync(everything);
   rmSync(some);
   step(
@@ -17743,7 +17781,7 @@ async function editInventory({
   );
   if (
     JSON.stringify(additions) !==
-    '["host","folder","csv","nornir","ssh-config","securecrt","mobaxterm","putty"]'
+    '["host","folder","csv","nornir","ssh-config","securecrt","mobaxterm","putty","export"]'
   ) {
     fail(`the add control offers ${JSON.stringify(additions)}`);
   }

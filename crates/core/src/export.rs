@@ -15,17 +15,30 @@
 //! secret are never written, and neither is anything else secret: no
 //! credential store is read. Custom fields whose names the import would
 //! read as a built-in column or as a duplicate, and tags containing a
-//! separator, are left out and listed in [`HostsExport::left_out`]. The
-//! JSON is the whole resolved inventory (see [`crate::inventory`]).
+//! separator, are left out and listed in [`HostsExport::left_out`], and so
+//! is every own setting of a host that has no column (`<id>: connect_timeout`).
+//!
+//! A host's jump host is written as the id the import will give it
+//! (`folder/<name>.yaml`, which differs from the host's own id when its
+//! `name:` is not its file name). When the jump host is not among the hosts
+//! exported (a filtered export), or shares its folder and name with another
+//! exported host, the cell is left empty and the host is listed. Two hosts
+//! of one folder with one name (ignoring case) are listed too: an import
+//! writes only one of them. A cell a spreadsheet would run as a formula
+//! (starting with `=`, `+`, `-`, `@`, a tab or a carriage return) is written
+//! with a `'` in front, which the CSV import takes off again. The JSON is the
+//! whole resolved inventory (see [`crate::inventory`]).
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::Value;
 
-use crate::import::csv::{suggest_mapping, ColumnTarget, HostField, ImportSetting};
+use crate::import::csv::{guard, suggest_mapping, ColumnTarget, HostField, ImportSetting};
 use crate::inventory::{self, Limit};
+use crate::names;
 use crate::scrollback::{save_text, SaveError};
-use crate::workspace::{Host, HostId, SavedFilter, Settings, Workspace};
+use crate::workspace::{join, Host, HostId, SavedFilter, Settings, Workspace, HOST_EXTENSION};
 
 /// What a file holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +172,12 @@ fn csv(workspace: &Workspace, ids: &[HostId]) -> HostsExport {
     let hosts: Vec<&Host> = ids.iter().filter_map(|id| workspace.host(id)).collect();
     let mut left_out = Vec::new();
     let mut columns: Vec<Column> = Vec::new();
+    let jump_cells = jump_cells(workspace, &hosts, &mut left_out);
+    for host in &hosts {
+        for key in dropped_settings(&host.settings) {
+            left_out.push(format!("{}: {key}", host.id));
+        }
+    }
 
     for field in HostField::ALL {
         let value = move |host: &Host| field_text(host, field);
@@ -201,7 +220,14 @@ fn csv(workspace: &Workspace, ids: &[HostId]) -> HostsExport {
         });
     }
     for setting in ImportSetting::ALL {
-        let value = move |host: &Host| setting_text(&host.settings, setting);
+        let cells = jump_cells.clone();
+        let value = move |host: &Host| {
+            if setting == ImportSetting::JumpHost {
+                cells.get(&host.id).cloned().unwrap_or_default()
+            } else {
+                setting_text(&host.settings, setting)
+            }
+        };
         if hosts.iter().any(|host| !value(host).is_empty()) {
             columns.push(Column {
                 header: setting_header(setting).to_owned(),
@@ -220,7 +246,16 @@ fn csv(workspace: &Workspace, ids: &[HostId]) -> HostsExport {
                 if !withheld.contains(&field.key) {
                     withheld.push(field.key.clone());
                 }
-            } else if !keys.iter().any(|key| key.eq_ignore_ascii_case(&field.key)) {
+            } else if let Some(chosen) =
+                keys.iter().find(|key| key.eq_ignore_ascii_case(&field.key))
+            {
+                if *chosen != field.key {
+                    left_out.push(format!(
+                        "{}: custom.{} (written under the name custom.{chosen})",
+                        host.id, field.key
+                    ));
+                }
+            } else {
                 keys.push(field.key.clone());
             }
         }
@@ -235,7 +270,8 @@ fn csv(workspace: &Workspace, ids: &[HostId]) -> HostsExport {
         let target = ColumnTarget::Custom {
             key: header.clone(),
         };
-        if header.is_empty() || suggest_mapping(&probe).last() != Some(&target) {
+        let formula = guard(&header) != header.as_str();
+        if header.is_empty() || formula || suggest_mapping(&probe).last() != Some(&target) {
             left_out.push(format!("custom.{key}"));
             continue;
         }
@@ -257,7 +293,10 @@ fn csv(workspace: &Workspace, ids: &[HostId]) -> HostsExport {
     text.push_str(&line(columns.iter().map(|c| quote(&c.header)).collect()));
     for host in &hosts {
         text.push_str(&line(
-            columns.iter().map(|c| quote(&(c.value)(host))).collect(),
+            columns
+                .iter()
+                .map(|c| quote(&guard(&(c.value)(host))))
+                .collect(),
         ));
     }
     HostsExport {
@@ -352,4 +391,114 @@ fn setting_header(setting: ImportSetting) -> &'static str {
         ImportSetting::FlowControl => "flow_control",
         other => other.key(),
     }
+}
+
+/// The id the CSV import gives the host a row writes: its folder and
+/// `<name>.yaml`.
+fn import_id(host: &Host) -> String {
+    let folder = host
+        .id
+        .as_str()
+        .rsplit_once('/')
+        .map_or("", |(folder, _)| folder);
+    join(folder, &format!("{}.{HOST_EXTENSION}", host.name.trim()))
+}
+
+/// What each host's `jump_host` cell holds (an id the import will create),
+/// leaving out of the map the hosts whose jump host cannot be written, and
+/// listing them, and the hosts the import would write as one.
+fn jump_cells(
+    workspace: &Workspace,
+    hosts: &[&Host],
+    left_out: &mut Vec<String>,
+) -> HashMap<HostId, String> {
+    let mut first: HashMap<String, &HostId> = HashMap::new();
+    let mut shared: HashSet<String> = HashSet::new();
+    for host in hosts {
+        let key = names::folded(&import_id(host));
+        match first.get(&key) {
+            Some(earlier) => {
+                shared.insert(key);
+                left_out.push(format!(
+                    "{}: same folder and name as {earlier}, so an import writes only one of them",
+                    host.id
+                ));
+            }
+            None => {
+                first.insert(key, &host.id);
+            }
+        }
+    }
+    let exported: HashMap<&HostId, &Host> = hosts.iter().map(|host| (&host.id, *host)).collect();
+    let mut cells = HashMap::new();
+    for host in hosts {
+        let Some(reference) = host.settings.jump_host.as_deref().map(str::trim) else {
+            continue;
+        };
+        if reference.is_empty() {
+            continue;
+        }
+        let target = workspace
+            .find_host_id(reference)
+            .or_else(|| workspace.host_named(reference));
+        let Some(target) = target else {
+            left_out.push(format!(
+                "{}: jump host {reference} is not in the workspace",
+                host.id
+            ));
+            continue;
+        };
+        let Some(jump) = exported.get(&target) else {
+            left_out.push(format!(
+                "{}: jump host {reference} is not among the hosts exported",
+                host.id
+            ));
+            continue;
+        };
+        let id = import_id(jump);
+        if shared.contains(&names::folded(&id)) {
+            left_out.push(format!(
+                "{}: jump host {reference} has the folder and name of another exported host",
+                host.id
+            ));
+            continue;
+        }
+        cells.insert(host.id.clone(), id);
+    }
+    cells
+}
+
+/// The keys of the host's own settings that no CSV column carries.
+fn dropped_settings(settings: &Settings) -> Vec<&'static str> {
+    let own = [
+        ("agent_forwarding", settings.agent_forwarding.is_some()),
+        ("connect_timeout", settings.connect_timeout.is_some()),
+        ("keepalive", settings.keepalive.is_some()),
+        ("keepalive_max", settings.keepalive_max.is_some()),
+        ("anti_idle", settings.anti_idle.is_some()),
+        ("anti_idle_send", settings.anti_idle_send.is_some()),
+        ("verify_uploads", settings.verify_uploads.is_some()),
+        ("auto_reconnect", settings.auto_reconnect.is_some()),
+        ("log_timestamps", settings.log_timestamps.is_some()),
+        ("log_time_zone", settings.log_time_zone.is_some()),
+        ("log_header", settings.log_header.is_some()),
+        ("backup_on_login", settings.backup_on_login.is_some()),
+        (
+            "backup_keep_versions",
+            settings.backup_keep_versions.is_some(),
+        ),
+        ("backup_keep_days", settings.backup_keep_days.is_some()),
+        ("paste_line_delay", settings.paste_line_delay.is_some()),
+        ("paste_wait_prompt", settings.paste_wait_prompt.is_some()),
+        ("encoding", settings.encoding.is_some()),
+        ("backspace", settings.backspace.is_some()),
+        ("delete_key", settings.delete_key.is_some()),
+        ("web_links", !settings.web_links.is_empty()),
+        ("forwards", !settings.forwards.is_empty()),
+        ("buttons", !settings.buttons.is_empty()),
+    ];
+    own.into_iter()
+        .filter(|(_, set)| *set)
+        .map(|(key, _)| key)
+        .collect()
 }

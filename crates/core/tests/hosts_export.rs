@@ -247,3 +247,147 @@ fn a_filter_that_is_not_valid_exports_nothing() {
     assert!(save_shown(&source, &filter, &path).is_err());
     assert!(!path.exists());
 }
+
+fn imported(text: &str) -> (TempDir, Workspace) {
+    let dir = TempDir::new().unwrap();
+    let mut target = Workspace::open(dir.path()).unwrap();
+    import_csv(text, &mut target);
+    (dir, target)
+}
+
+#[test]
+fn a_jump_host_is_written_as_the_id_the_import_creates() {
+    let temp = TempDir::new().unwrap();
+    write(
+        temp.path(),
+        "Core/x1.yaml",
+        "name: edge1\naddress: 10.0.0.1\n",
+    );
+    write(
+        temp.path(),
+        "Core/user.yaml",
+        "address: 10.0.0.2\njump_host: Core/x1.yaml\n",
+    );
+    let workspace = Workspace::open(temp.path()).unwrap();
+    let export = export_hosts(&workspace, &all(&workspace), Format::Csv);
+    assert!(export.left_out.is_empty(), "{:?}", export.left_out);
+    assert!(export.text.contains("Core/edge1.yaml"));
+    assert!(!export.text.contains("x1.yaml"));
+
+    let (_dir, target) = imported(&export.text);
+    let user = by_name(&target, "Core", "user");
+    let jump = user.settings.jump_host.clone().unwrap();
+    assert_eq!(jump, "Core/edge1.yaml");
+    assert_eq!(by_name(&target, "Core", "edge1").id.as_str(), jump);
+}
+
+#[test]
+fn hosts_that_an_import_would_write_as_one_are_listed_and_no_jump_goes_to_them() {
+    let temp = TempDir::new().unwrap();
+    write(temp.path(), "A/one.yaml", "name: dup\naddress: 10.0.0.1\n");
+    write(temp.path(), "A/two.yaml", "name: DUP\naddress: 10.0.0.2\n");
+    write(
+        temp.path(),
+        "A/user.yaml",
+        "address: 10.0.0.3\njump_host: A/two.yaml\n",
+    );
+    let workspace = Workspace::open(temp.path()).unwrap();
+    let export = export_hosts(&workspace, &all(&workspace), Format::Csv);
+    let said = export.left_out.join("\n");
+    assert!(said.contains("A/two.yaml: same folder and name as A/one.yaml"));
+    assert!(said.contains("A/user.yaml: jump host A/two.yaml has the folder and name"));
+    assert!(!export.text.contains("A/dup.yaml"));
+}
+
+#[test]
+fn a_jump_host_left_out_of_a_filtered_export_is_listed() {
+    let temp = TempDir::new().unwrap();
+    write(temp.path(), "gw.yaml", "address: 10.0.0.1\n");
+    write(
+        temp.path(),
+        "user.yaml",
+        "address: 10.0.0.2\njump_host: gw.yaml\n",
+    );
+    let workspace = Workspace::open(temp.path()).unwrap();
+    let only = [enodix_core::workspace::HostId::new("user.yaml")];
+    let export = export_hosts(&workspace, &only, Format::Csv);
+    assert_eq!(
+        export.left_out,
+        vec!["user.yaml: jump host gw.yaml is not among the hosts exported".to_string()]
+    );
+    assert!(!export.text.contains("gw.yaml"));
+    let (_dir, target) = imported(&export.text);
+    assert_eq!(by_name(&target, "", "user").settings.jump_host, None);
+}
+
+#[test]
+fn a_cell_a_spreadsheet_would_run_is_guarded_and_the_import_takes_the_guard_off() {
+    let temp = TempDir::new().unwrap();
+    write(
+        temp.path(),
+        "a.yaml",
+        "address: 10.0.0.1\ndescription: \"=HYPERLINK(\\\"http://x\\\")\"\nsite: \"-5 degrees\"\n\
+         room: \"+1\"\nrack: \"@sum\"\nbuilding: \"'=quoted\"\nmodel: \"'plain\"\n\
+         custom:\n  note: \"\tTabbed\"\n",
+    );
+    let workspace = Workspace::open(temp.path()).unwrap();
+    let export = export_hosts(&workspace, &all(&workspace), Format::Csv);
+    assert!(export.text.contains("'=HYPERLINK"));
+    assert!(export.text.contains("'-5 degrees"));
+    assert!(export.text.contains("''=quoted"));
+    assert!(export.text.contains(",'plain"));
+    let (_dir, target) = imported(&export.text);
+    assert_eq!(
+        own(by_name(&target, "", "a"))["description"],
+        own(by_name(&workspace, "", "a"))["description"]
+    );
+    for field in ["site", "room", "rack", "building", "model", "description"] {
+        assert_eq!(
+            own(by_name(&target, "", "a"))[field],
+            own(by_name(&workspace, "", "a"))[field],
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn the_own_settings_without_a_column_are_listed_by_host() {
+    let temp = TempDir::new().unwrap();
+    write(
+        temp.path(),
+        "a.yaml",
+        "address: 10.0.0.1\nport: 22\nconnect_timeout: 30\nkeepalive: 15\n",
+    );
+    write(temp.path(), "b.yaml", "address: 10.0.0.2\n");
+    let workspace = Workspace::open(temp.path()).unwrap();
+    let export = export_hosts(&workspace, &all(&workspace), Format::Csv);
+    assert_eq!(
+        export.left_out,
+        vec![
+            "a.yaml: connect_timeout".to_string(),
+            "a.yaml: keepalive".to_string()
+        ]
+    );
+    assert!(export.text.contains("port"));
+}
+
+#[test]
+fn a_custom_field_key_that_differs_in_case_between_hosts_is_listed() {
+    let temp = TempDir::new().unwrap();
+    write(
+        temp.path(),
+        "a.yaml",
+        "address: 10.0.0.1\ncustom:\n  Owner: x\n",
+    );
+    write(
+        temp.path(),
+        "b.yaml",
+        "address: 10.0.0.2\ncustom:\n  owner: y\n",
+    );
+    let workspace = Workspace::open(temp.path()).unwrap();
+    let export = export_hosts(&workspace, &all(&workspace), Format::Csv);
+    assert_eq!(
+        export.left_out,
+        vec!["b.yaml: custom.owner (written under the name custom.Owner)".to_string()]
+    );
+}

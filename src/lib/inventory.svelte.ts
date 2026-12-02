@@ -572,17 +572,24 @@ export function revealHost(id: string) {
   select({ kind: "host", id });
 }
 
-/** The conditions that make the tree show what it shows: the active saved
- * filter's, and the typed words as a `text` condition. */
-function shownConditions() {
-  const filter = inventory.workspace?.filters.find(
+/** The saved filter the tree is viewed through, if it still exists. */
+function activeSavedFilter() {
+  return inventory.workspace?.filters.find(
     (f) => f.name === inventory.activeFilter,
   );
-  const words = inventory.query.trim();
+}
+
+/** The conditions that make the tree show what it shows: the saved filter's,
+ * and the typed words as a `text` condition. The tree's view and the export
+ * both ask the core with these. */
+function shownConditions(
+  filter: { conditions: unknown[] } | undefined,
+  words: string,
+) {
   return [
     ...(filter ? $state.snapshot(filter.conditions) : []),
     ...(words ? [{ field: "text", value: words }] : []),
-  ];
+  ] as Parameters<typeof api.applyFilter>[0]["conditions"];
 }
 
 /**
@@ -603,11 +610,19 @@ export async function exportHosts() {
     });
     if (path === null) return;
     const saved = await api.exportHostsTo(
-      { name: "", conditions: shownConditions() },
+      {
+        name: "",
+        conditions: shownConditions(
+          activeSavedFilter(),
+          inventory.query.trim(),
+        ),
+      },
       path,
     );
-    const left = saved.leftOut.length
-      ? ` Left out: ${saved.leftOut.join(", ")}.`
+    const shown = saved.leftOut.slice(0, 8);
+    const more = saved.leftOut.length - shown.length;
+    const left = shown.length
+      ? ` Left out: ${shown.join("; ")}${more > 0 ? `; and ${more} more` : ""}.`
       : "";
     inventory.exportNotice = `Saved ${saved.hosts} ${saved.hosts === 1 ? "host" : "hosts"} to ${path}.${left}`;
   } catch (error) {
@@ -645,10 +660,7 @@ export function trackFilterView() {
       // Deleted or renamed outside the app.
       inventory.activeFilter = null;
     }
-    const conditions = [
-      ...(filter ? $state.snapshot(filter.conditions) : []),
-      ...(words ? [{ field: "text", value: words }] : []),
-    ];
+    const conditions = shownConditions(filter, words);
     const typed = words !== lastWords;
     lastWords = words;
     if (conditions.length === 0) {

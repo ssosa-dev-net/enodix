@@ -597,7 +597,7 @@ ws, replace)`. Resolution as Nornir: host, then its groups depth first
   `left_out` as `<id>: tag x`. JSON = `inventory::export(Limit::Hosts)` (its
   `withheld` goes to `left_out`). Cannot carry: folder settings, settings
   without a column, the username, extra file keys (see `docs/guide/
-  inventory.md`). Tests: `tests/hosts_export.rs` (round trip, own vs
+  inventory.md`). Review fixes: `jump_host` is written as `import_id` (`folder/<name>.yaml`; the host's `name:` may differ from its file stem) and only when that host is among the exported ones and its import id is not shared; else the cell is empty and `left_out` says so, as it does for two hosts with one folder and name (ignoring case). Cells go through `csv::guard` (a `'` before `= + - @`, a tab or a carriage return, and before a `'` that would be read as a guard) and the import's `cell` through `csv::unguard`. Own settings with no column are `left_out` as `<id>: <key>` (`dropped_settings`; the interface shows eight and counts the rest, not per-key noise). A custom key differing only in case is `left_out`. Tests: `tests/hosts_export.rs` (round trip, own vs
   inherited, secrets, collisions, filter, JSON). Shell: `hosts_export {
   filter, path }` (thin, `read`). Interface: `exportHosts()` in
   `inventory.svelte.ts` (save dialog, the active filter's conditions plus the

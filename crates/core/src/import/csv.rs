@@ -774,6 +774,46 @@ pub(crate) fn path_of(setting: ImportSetting) -> Vec<&'static str> {
     setting.key().split('.').collect()
 }
 
+/// Whether a spreadsheet would read a cell starting with `c` as a formula
+/// (or, for a tab or a carriage return, as something to run).
+fn is_formula_start(c: char) -> bool {
+    matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r')
+}
+
+/// A cell the way a file writes it so that no spreadsheet runs it: one
+/// `'` in front of a cell that starts with `= + - @`, a tab or a carriage
+/// return, and in front of one that starts with `'` and would be read as
+/// guarded (see [`unguard`]). The export writes cells this way.
+pub(crate) fn guard(cell: &str) -> std::borrow::Cow<'_, str> {
+    if cell
+        .trim_start_matches('\'')
+        .chars()
+        .next()
+        .is_some_and(is_formula_start)
+    {
+        format!("'{cell}").into()
+    } else {
+        cell.into()
+    }
+}
+
+/// The value of a cell the import reads: a cell guarded as [`guard`] writes
+/// it loses its one leading `'`; any other cell is as written.
+pub(crate) fn unguard(cell: &str) -> &str {
+    match cell.strip_prefix('\'') {
+        Some(rest)
+            if rest
+                .trim_start_matches('\'')
+                .chars()
+                .next()
+                .is_some_and(is_formula_start) =>
+        {
+            rest
+        }
+        _ => cell,
+    }
+}
+
 /// The lower-case words of a header, one space between them.
 fn normal(header: &str) -> String {
     header
@@ -968,7 +1008,7 @@ impl<'a> Planner<'a> {
     fn plan_one(&mut self, row: &CsvRow, wants: &mut Wants) -> PreviewRow {
         let line = row.line;
         let columns = self.import.table.headers.len();
-        let cell = |column: usize| row.values.get(column).map_or("", |v| v.trim());
+        let cell = |column: usize| row.values.get(column).map_or("", |v| unguard(v.trim()));
 
         let mut name = String::new();
         let mut address = String::new();
