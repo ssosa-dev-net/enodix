@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use enodix_core::approvals::{Approvals, LoginBackupKey};
-use enodix_core::configs::ConfigStore;
+use enodix_core::configs::{ConfigStore, GitOutcome};
 use enodix_core::credentials::{
     CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
 };
@@ -960,4 +960,90 @@ async fn a_definition_the_workspace_changes_is_shown_and_asked_for_even_on_an_ap
     site.gate
         .decide(third, LoginBackupDecision::NotNow)
         .unwrap();
+}
+
+/// The next backup outcome in the order they came, from those kept while
+/// the terminal's output was read or from the session.
+async fn in_order(events: &mut SessionEvents, seen: &mut Seen) -> LoginBackupOutcome {
+    if !seen.backups.is_empty() {
+        return seen.backups.remove(0);
+    }
+    loop {
+        match next_backup_event(events, seen).await {
+            LoginBackupOutcome::Started => {}
+            outcome => return outcome,
+        }
+    }
+}
+
+/// A git repository that can commit, in `folder`.
+fn git_repository(folder: &std::path::Path) {
+    fs::create_dir_all(folder).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.name", "Tester"],
+        &["config", "user.email", "tester@example.com"],
+        &["config", "commit.gpgsign", "false"],
+    ] {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(folder)
+            .args(args)
+            .status()
+            .expect("git runs");
+        assert!(status.success());
+    }
+}
+
+#[tokio::test]
+async fn a_backup_on_login_is_committed_to_the_git_store_and_a_bad_one_is_reported() {
+    if std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipped: git is not on the PATH");
+        return;
+    }
+    let server = TestSshServer::start_device("r1").await;
+    let site = Site::new(&server);
+    let repository = site.temp.path().join("repo");
+    git_repository(&repository);
+    site.configs.set_git_repository(Some(repository.clone()));
+    let manager = support::manager();
+    let (_id, mut events) = site.open(&manager, SessionLogin::Profile);
+    let mut seen = Seen::default();
+    connected(&mut events, &server, &mut seen).await;
+
+    assert!(matches!(
+        in_order(&mut events, &mut seen).await,
+        LoginBackupOutcome::Saved { .. }
+    ));
+    match in_order(&mut events, &mut seen).await {
+        LoginBackupOutcome::GitStore {
+            outcome: GitOutcome::Committed { hosts, files, .. },
+        } => assert_eq!((hosts, files), (1, vec!["Site/r1.cfg".to_string()])),
+        other => panic!("expected a commit, got {other:?}"),
+    }
+    let text = fs::read_to_string(repository.join("Site").join("r1.cfg")).unwrap();
+    assert!(text.contains("hostname r1"), "{text}");
+
+    // A folder that is no repository: the version is kept all the same.
+    let plain = site.temp.path().join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    site.configs.set_git_repository(Some(plain));
+    let (_id, mut events) = site.open(&manager, SessionLogin::Profile);
+    let mut seen = Seen::default();
+    connected(&mut events, &server, &mut seen).await;
+    assert!(matches!(
+        in_order(&mut events, &mut seen).await,
+        LoginBackupOutcome::Saved { .. } | LoginBackupOutcome::Unchanged { .. }
+    ));
+    assert!(matches!(
+        in_order(&mut events, &mut seen).await,
+        LoginBackupOutcome::GitStore {
+            outcome: GitOutcome::Failed { .. }
+        }
+    ));
+    assert_eq!(site.versions().len(), 1);
 }

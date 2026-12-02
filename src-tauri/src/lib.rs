@@ -4299,14 +4299,14 @@ fn window_theme(theme: Theme) -> Option<tauri::Theme> {
     }
 }
 
-/// Makes `next` the preferences: saved (normalised) to the data folder, and
-/// the window frame given its theme. Returns what was saved.
 /// The git repository config backups are committed to (#163), if named.
 fn git_repository_of(preferences: &Preferences) -> Option<PathBuf> {
     let folder = preferences.config_git_repository.trim();
     (!folder.is_empty()).then(|| PathBuf::from(folder))
 }
 
+/// Makes `next` the preferences: saved (normalised) to the data folder, and
+/// the window frame given its theme. Returns what was saved.
 fn adopt_preferences(
     app: &AppHandle,
     shell: &Shell,

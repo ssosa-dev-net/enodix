@@ -340,3 +340,109 @@ async fn a_backup_job_commits_its_run_and_never_fails_for_the_store() {
         3
     );
 }
+
+/// Installs `script` (a shell script) as the repository's pre-commit hook.
+fn pre_commit_hook(repo: &Path, script: &str) {
+    let hook = repo.join(".git").join("hooks").join("pre-commit");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn a_host_named_like_a_pattern_commits_only_its_own_file() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let repo = repository(&temp);
+    fs::create_dir_all(repo.join("Site")).unwrap();
+    fs::write(repo.join("Site").join("r1.cfg"), "mine\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+    fs::write(repo.join("Site").join("r1.cfg"), "mine, edited\n").unwrap();
+
+    let store = ConfigStore::new(temp.path().join("configs"));
+    store.set_git_repository(Some(repo.clone()));
+    kept(&store, "r[1]", "hostname r[1]\n");
+    let (_, files) = committed(store.commit_run("ws", &[host("r[1]")], "Config backup"));
+    assert_eq!(files, ["Site/r[1].cfg"]);
+
+    let in_commit = git(&repo, &["show", "--name-only", "--format=", "HEAD"]);
+    assert_eq!(in_commit.trim(), "Site/r[1].cfg");
+    let status = git(&repo, &["status", "--porcelain"]);
+    assert!(status.contains("M Site/r1.cfg"), "{status}");
+}
+
+#[test]
+fn a_thousand_hosts_do_not_ride_on_the_command_line() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let repo = repository(&temp);
+    let store = ConfigStore::new(temp.path().join("configs"));
+    store.set_git_repository(Some(repo.clone()));
+    let names: Vec<String> = (0..1500)
+        .map(|n| format!("router-with-a-long-name-{n:04}"))
+        .collect();
+    for name in &names {
+        kept(&store, name, &format!("hostname {name}\n"));
+    }
+    let hosts: Vec<HostId> = names.iter().map(|name| host(name)).collect();
+    let (count, files) = committed(store.commit_run("ws", &hosts, "Config backup"));
+    assert_eq!((count, files.len()), (1500, 1500));
+    assert_eq!(commits(&repo), 1);
+}
+
+#[test]
+fn a_hook_that_never_ends_is_killed_and_reported() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let repo = repository(&temp);
+    pre_commit_hook(&repo, "sleep 30");
+    let store = ConfigStore::new(temp.path().join("configs"));
+    store.set_git_repository(Some(repo.clone()));
+    store.set_git_timeout(std::time::Duration::from_secs(2));
+    kept(&store, "r1", "hostname r1\n");
+
+    let started = std::time::Instant::now();
+    match store.commit_run("ws", &[host("r1")], "Config backup") {
+        Some(GitOutcome::Failed { reason }) => {
+            assert!(reason.contains("did not finish within 2 s"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    assert_eq!(commits(&repo), 0);
+}
+
+#[test]
+fn a_refused_commit_leaves_nothing_staged() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let repo = repository(&temp);
+    pre_commit_hook(&repo, "echo refused >&2\nexit 1");
+    fs::write(repo.join("staged.txt"), "staged\n").unwrap();
+    git(&repo, &["add", "staged.txt"]);
+    let store = ConfigStore::new(temp.path().join("configs"));
+    store.set_git_repository(Some(repo.clone()));
+    kept(&store, "r1", "hostname r1\n");
+
+    match store.commit_run("ws", &[host("r1")], "Config backup") {
+        Some(GitOutcome::Failed { reason }) => assert!(reason.contains("commit"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    let status = git(&repo, &["status", "--porcelain"]);
+    assert!(status.contains("A  staged.txt"), "{status}");
+    assert!(status.contains("?? Site/"), "{status}");
+    assert!(!status.contains("A  Site"), "{status}");
+}

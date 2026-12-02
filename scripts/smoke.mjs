@@ -4850,6 +4850,46 @@ async function updateCheck({ evaluate, text, screenshot, step }) {
   );
   await closePreferences(evaluate);
   step("the update check was turned off in the preferences");
+
+  // The config git store's folder (#163): a row with a field and a Browse
+  // button; what is typed stays after Preferences is closed and reopened.
+  const gitField = `${PREFERENCES} [name=preference-config-git-repository]`;
+  const setGitFolder = (folder) =>
+    evaluate(`(() => {
+      const field = document.querySelector(${JSON.stringify(gitField)});
+      field.value = ${JSON.stringify(folder)};
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+  const gitFolder = join(userData, "config-git-store");
+  await openPreferences(evaluate);
+  await until("the config git store row", () =>
+    evaluate(`!!document.querySelector("#preference-config-git-repository")
+      && !!document.querySelector("[data-config-git-browse]")`),
+  );
+  await setGitFolder(gitFolder);
+  await until("the git folder saved", () =>
+    readFileSync(join(appData, "preferences.yaml"), "utf8").includes(
+      "config_git_repository:",
+    ),
+  );
+  await closePreferences(evaluate);
+  await openPreferences(evaluate);
+  await until(
+    "the git folder kept",
+    async () =>
+      (await evaluate(
+        `document.querySelector(${JSON.stringify(gitField)})?.value`,
+      )) === gitFolder,
+  );
+  await setGitFolder("");
+  await until("the git folder cleared", () =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(gitField)})?.value === ""`,
+    ),
+  );
+  await closePreferences(evaluate);
+  step("the config git store folder was set in the preferences and kept");
 }
 
 /**

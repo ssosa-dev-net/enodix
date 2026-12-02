@@ -358,12 +358,23 @@ left: [(HostId, String)] }`, under the save lock, gives each host whose
   (`None` when off; blocking, callers use `spawn_blocking`): checks the folder
   (`rev-parse --is-inside-work-tree`), writes the newest version of each host
   that has one to `<tree path>/<host folder>.cfg` (`/`-joined, only when the
-  bytes differ), `git add -- paths`, `git diff --cached --name-only -- paths`
-  (none: `Unchanged { hosts }`), then ONE `git commit -m <label stamp: N
-  host(s), M changed> -m <paths> -- paths` (`--only`: other staged or dirty
-  files stay out), `rev-parse --short HEAD`. System `git` through
-  `std::process::Command` (`-C repo`, `core.quotepath=off`,
-  `GIT_TERMINAL_PROMPT=0`, no stdin, `NO_WINDOW`), the user's own config,
+  bytes differ), `git add --pathspec-from-file=- --pathspec-file-nul` (paths
+  on stdin, NUL separated: no command line limit, 1500 hosts tested),
+  `git diff --cached --name-only -z` with no pathspec (filtered to the run's
+  own paths in Rust; none: `Unchanged { hosts }`), then ONE `git commit -m
+  <label stamp: N host(s), M changed> -m <first 50 paths, "... and N more">
+  --pathspec-from-file=- --pathspec-file-nul` (`--only`: other staged or
+  dirty files stay out), `rev-parse --short HEAD`. When the diff or commit
+  fails, `git reset -q` of the run's paths (stdin again) leaves nothing
+  staged. System `git` through `std::process::Command` (global
+  `--literal-pathspecs`, so a host `r[1]` is no pattern; `-C repo`,
+  `core.quotepath=off`, `GIT_TERMINAL_PROMPT=0`, stdin null or the
+  pathspecs, inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and the
+  other repository-pointing variables removed, `NO_WINDOW`; every call has a
+  60 s deadline, `GIT_TIMEOUT`, per store `set_git_timeout`: on expiry the
+  child is killed and the run is `Failed { "git did not finish within N s (a
+  hook or a signing prompt?)" }`, the `git_running` lock is released; needs
+  git 2.25+ for `--pathspec-from-file`), the user's own config,
   hooks and signing; never pushes. `GitOutcome::Committed { commit, hosts,
   files } | Unchanged { hosts } | Failed { reason }` (`summary()`); git
   missing, not a repository, not a folder and a refusing hook are `Failed`
@@ -379,10 +390,13 @@ left: [(HostId, String)] }`, under the save lock, gives each host whose
   `[data-job-git-store=committed|unchanged|failed]`. Tests:
   `tests/config_git_store.rs` (skipped with a message without git: off, one
   commit per run and none unchanged, dirty tree, not a repository, job engine
-  incl. a failing store keeps the backup), `tests/preferences.rs`,
-  `jobs.test.ts`. Not in the smoke (no new screen beyond one preference row).
+  incl. a failing store keeps the backup; pattern-named host, 1500 hosts, hook
+  past the deadline, refused commit leaves nothing staged),
+  `tests/login_backup.rs` (commit and bad repository on login),
+  `tests/preferences.rs`, `jobs.test.ts`. Smoke: a step sets, keeps and clears
+  the folder in Preferences.
   Known limits: secrets are in the repository as in the history (masking on
-  export is part 4); a signing prompt or slow hook holds the run's end; one
+  export is part 4); a hook outliving its killed git may keep running; one
   repository per workspace (paths carry no workspace id); a host removed from
   the workspace keeps its file.
 - Search and compare two hosts (#163, part 2). `ConfigStore::search(ws,

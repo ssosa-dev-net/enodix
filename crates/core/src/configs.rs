@@ -268,6 +268,8 @@ pub struct ConfigStore {
     git: Arc<Mutex<Option<PathBuf>>>,
     /// Held while a run is written and committed there.
     git_running: Arc<Mutex<()>>,
+    /// How long one `git` call may take (#163).
+    git_timeout: Arc<Mutex<std::time::Duration>>,
 }
 
 /// What tells the store the time (tests set it).
@@ -289,6 +291,7 @@ impl ConfigStore {
             clock: Clock(Arc::new(Utc::now)),
             git: Arc::default(),
             git_running: Arc::default(),
+            git_timeout: Arc::new(Mutex::new(git::GIT_TIMEOUT)),
         }
     }
 

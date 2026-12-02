@@ -9,11 +9,14 @@
 //! A failure here never fails a backup: it comes back as
 //! [`GitOutcome::Failed`] for the caller to report.
 
+use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::PoisonError;
+use std::sync::{mpsc, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -22,6 +25,9 @@ use crate::workspace::HostId;
 
 /// The extension of a host's file in the repository.
 pub const GIT_FILE_EXTENSION: &str = "cfg";
+
+/// How long one `git` call may take before it is killed.
+pub const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What [`ConfigStore::commit_run`] did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -71,6 +77,15 @@ impl ConfigStore {
         *self.git.lock().unwrap_or_else(PoisonError::into_inner) = folder;
     }
 
+    /// How long one `git` call may take before it is killed and the run
+    /// reported as failed: [`GIT_TIMEOUT`] as it starts. Clones share it.
+    pub fn set_git_timeout(&self, timeout: Duration) {
+        *self
+            .git_timeout
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = timeout;
+    }
+
     /// The repository set with [`ConfigStore::set_git_repository`].
     pub fn git_repository(&self) -> Option<PathBuf> {
         self.git
@@ -98,7 +113,14 @@ impl ConfigStore {
         hosts: &[HostId],
         label: &str,
     ) -> Result<GitOutcome, String> {
-        check_repository(repository)?;
+        let git = Git {
+            repository,
+            timeout: *self
+                .git_timeout
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        };
+        check_repository(&git)?;
         // One run at a time in a repository: git itself would refuse the
         // second one's index lock.
         let _git = self
@@ -131,15 +153,35 @@ impl ConfigStore {
         if count == 0 {
             return Ok(GitOutcome::Unchanged { hosts: 0 });
         }
-        let mut add = vec!["add", "--"];
-        add.extend(paths.iter().map(String::as_str));
-        git(repository, &add)?;
-        let mut staged = vec!["diff", "--cached", "--name-only", "--"];
-        staged.extend(paths.iter().map(String::as_str));
-        let changed: Vec<String> = git(repository, &staged)?
-            .lines()
-            .map(|line| line.trim().to_string())
-            .filter(|line| !line.is_empty())
+        let own = nul_separated(&paths);
+        git.run(&["add", FROM_STDIN, NUL], Some(&own))?;
+        match self.commit_added(&git, &paths, &own, label) {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => {
+                // Nothing of ours is left staged in the user's index.
+                let _ = git.run(&["reset", "-q", FROM_STDIN, NUL], Some(&own));
+                Err(error)
+            }
+        }
+    }
+
+    /// Commits what `git add` staged of `paths`.
+    fn commit_added(
+        &self,
+        git: &Git,
+        paths: &[String],
+        own: &[u8],
+        label: &str,
+    ) -> Result<GitOutcome, String> {
+        let count = paths.len();
+        // Every staged file, the user's too: ours are picked out here, so
+        // that no path rides on the command line.
+        let ours: HashSet<&str> = paths.iter().map(String::as_str).collect();
+        let changed: Vec<String> = git
+            .run(&["diff", "--cached", "--name-only", "-z"], None)?
+            .split('\0')
+            .filter(|name| ours.contains(name))
+            .map(str::to_string)
             .collect();
         if changed.is_empty() {
             return Ok(GitOutcome::Unchanged { hosts: count });
@@ -149,11 +191,22 @@ impl ConfigStore {
             "{label} {stamp}: {count} host(s), {} changed",
             changed.len()
         );
-        let body = changed.join("\n");
-        let mut commit = vec!["commit", "-m", &subject, "-m", &body, "--"];
-        commit.extend(paths.iter().map(String::as_str));
-        git(repository, &commit)?;
-        let id = git(repository, &["rev-parse", "--short", "HEAD"])?
+        // The message rides on the command line: a long list is cut.
+        let mut body = changed
+            .iter()
+            .take(MESSAGE_FILES)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if changed.len() > MESSAGE_FILES {
+            body.push_str(&format!("\n... and {} more", changed.len() - MESSAGE_FILES));
+        }
+        git.run(
+            &["commit", "-m", &subject, "-m", &body, FROM_STDIN, NUL],
+            Some(own),
+        )?;
+        let id = git
+            .run(&["rev-parse", "--short", "HEAD"], None)?
             .trim()
             .to_string();
         Ok(GitOutcome::Committed {
@@ -203,17 +256,23 @@ fn write_if_changed(repository: &Path, relative: &str, text: &[u8]) -> Result<()
 }
 
 /// Why `repository` cannot be committed to, if it cannot.
-fn check_repository(repository: &Path) -> Result<(), String> {
+fn check_repository(git: &Git) -> Result<(), String> {
+    let repository = git.repository;
     if !repository.is_dir() {
         return Err(format!("{} is not a folder", repository.display()));
     }
-    match git(repository, &["rev-parse", "--is-inside-work-tree"]) {
+    match git.run(&["rev-parse", "--is-inside-work-tree"], None) {
         Ok(answer) if answer.trim() == "true" => Ok(()),
         Ok(_) => Err(format!(
             "{} is not a git repository with a working tree",
             repository.display()
         )),
-        Err(error) if error.starts_with("git is not installed") => Err(error),
+        Err(error)
+            if error.starts_with("git is not installed")
+                || error.starts_with("git did not finish") =>
+        {
+            Err(error)
+        }
         Err(_) => Err(format!(
             "{} is not a git repository (run git init there first)",
             repository.display()
@@ -221,43 +280,134 @@ fn check_repository(repository: &Path) -> Result<(), String> {
     }
 }
 
-/// Runs `git` in `repository` with the user's own configuration; its
-/// output, or what it said when it failed.
-fn git(repository: &Path, args: &[&str]) -> Result<String, String> {
-    let mut command = Command::new("git");
-    command
-        .args(["-c", "core.quotepath=off"])
-        .arg("-C")
-        .arg(repository)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(crate::process::NO_WINDOW);
+/// How many changed files a commit message lists.
+const MESSAGE_FILES: usize = 50;
+
+/// `git`'s options to read the pathspecs from its standard input.
+const FROM_STDIN: &str = "--pathspec-from-file=-";
+const NUL: &str = "--pathspec-file-nul";
+
+/// Environment variables that would point git somewhere else than the
+/// repository named.
+const INHERITED: [&str; 8] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_COMMON_DIR",
+];
+
+/// Paths as `git --pathspec-from-file=- --pathspec-file-nul` reads them.
+fn nul_separated(paths: &[String]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for path in paths {
+        bytes.extend_from_slice(path.as_bytes());
+        bytes.push(0);
     }
-    let output = command.output().map_err(|error| {
-        if error.kind() == io::ErrorKind::NotFound {
-            "git is not installed (or is not on the PATH)".to_string()
-        } else {
-            format!("git could not be started: {error}")
+    bytes
+}
+
+/// Where `git` runs and for how long it may.
+struct Git<'a> {
+    repository: &'a Path,
+    timeout: Duration,
+}
+
+impl Git<'_> {
+    /// Runs `git` in the repository with the user's own configuration; its
+    /// output, or what it said when it failed. Pathspecs are literal (a host
+    /// called `r[1]` is not a pattern); `stdin` is what git reads (pathspecs,
+    /// NUL separated), never a terminal; a call that outlives the timeout is
+    /// killed.
+    fn run(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
+        let mut command = Command::new("git");
+        command
+            .arg("--literal-pathspecs")
+            .args(["-c", "core.quotepath=off"])
+            .arg("-C")
+            .arg(self.repository)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // The repository is the one named, whatever the app was started with.
+        for name in INHERITED {
+            command.env_remove(name);
         }
-    })?;
-    if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(crate::process::NO_WINDOW);
+        }
+        let mut child = command.spawn().map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                "git is not installed (or is not on the PATH)".to_string()
+            } else {
+                format!("git could not be started: {error}")
+            }
+        })?;
+        if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
+            let bytes = bytes.to_vec();
+            // A thread, so that a git that stops reading cannot hold us.
+            thread::spawn(move || {
+                let _ = pipe.write_all(&bytes);
+            });
+        }
+        let out = drain(child.stdout.take());
+        let err = drain(child.stderr.take());
+        let deadline = Instant::now() + self.timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "git did not finish within {} s (a hook or a signing prompt?)",
+                        self.timeout.as_secs()
+                    ));
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(10)),
+                Err(error) => return Err(format!("git could not be waited for: {error}")),
+            }
+        };
+        // A hook that outlives git keeps the pipes open: do not wait for it.
+        let stdout = out.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+        let stderr = err.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+        if status.success() {
+            return Ok(String::from_utf8_lossy(&stdout).into_owned());
+        }
+        let said = String::from_utf8_lossy(&stderr);
+        let said = said.trim();
+        let said = if said.is_empty() {
+            String::from_utf8_lossy(&stdout).trim().to_string()
+        } else {
+            said.to_string()
+        };
+        Err(format!(
+            "git {} failed: {said}",
+            args.first().unwrap_or(&"")
+        ))
     }
-    let said = String::from_utf8_lossy(&output.stderr);
-    let said = said.trim();
-    let said = if said.is_empty() {
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    } else {
-        said.to_string()
-    };
-    Err(format!(
-        "git {} failed: {said}",
-        args.first().unwrap_or(&"")
-    ))
+}
+
+/// Reads `pipe` to its end on a thread of its own.
+fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        let _ = tx.send(bytes);
+    });
+    rx
 }

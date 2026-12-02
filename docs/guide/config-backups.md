@@ -87,15 +87,19 @@ commit.
 - The app never pushes, pulls or changes branches; pushing is your own git
   business. The folder must already be a repository (`git init`), and `git`
   must be installed.
+- Each git call may take 60 seconds: a hook that hangs or a signing prompt
+  that waits for you is stopped and reported, and the next backup goes on.
 - If the repository cannot be used (no git, not a repository, a hook that
-  refuses), the backup itself still succeeds and keeps its version; the job
+  refuses, git too slow), the backup itself still succeeds and keeps its version; the job
   tab, or a bar under the terminal for a backup on login, says why the
   repository was not updated.
 - One repository per workspace: file names do not carry the workspace.
 - The repository holds exactly what the history holds, unencrypted: passwords
   and keys in a configuration are in every commit, and stay in git's history
   even after a later commit removes them. Keep the repository as private as
-  the devices.
+  the devices: do not put it in a synced folder (OneDrive, Dropbox and the
+  like) and do not push it to a shared or public remote. Masking secrets
+  comes in a later part.
 
 ## Keep fewer versions
 
