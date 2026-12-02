@@ -1,0 +1,934 @@
+//! NetBox and Nautobot sync (#145): the devices of an inventory system as host
+//! files, one way.
+//!
+//! [`NetBoxQuery::fetch`] reads `/api/dcim/devices/` (every page, with the
+//! token as the API takes it) and [`NetBoxSync::from_devices`] maps each device
+//! to a [`Session`], which the planner every importer of session lists
+//! shares then previews and writes (see [`super::sessions`]): the same
+//! preview, the same refusal to write over a host that changed on disk since
+//! it was loaded, the same report.
+//!
+//! The mapping: the site (Nautobot: the location) is the folder; the name is
+//! the host's name; the primary IP address (else the primary IPv4, else IPv6;
+//! without the prefix length) is the address; the manufacturer is the vendor,
+//! the device type's model the model, the platform's slug the platform, the
+//! role's slug the role id, the rack, its position, the serial number and the
+//! description go to their fields; the tags' slugs are the tags; every custom
+//! field with a value is a custom field (fields whose names say they hold a
+//! secret are left out and reported). Each host also gets a custom field
+//! (`netbox_id`, `nautobot_id`) with the device's id: it is how a later
+//! sync finds the host again after it was renamed, moved or the device
+//! changed site, and how it knows which hosts came from the system.
+//!
+//! Nothing is ever deleted. A host that carries the id of a device the
+//! system no longer gave is only listed ([`NetBoxPreview::no_longer_in_netbox`]),
+//! and an existing host is written over only when the caller asks to update
+//! and only a host that carries the id of its device: a host a person wrote
+//! with the same name is never replaced.
+//!
+//! The token is never part of what is kept, printed or returned: it goes only
+//! into the request's `Authorization` header (marked sensitive) and error
+//! texts are cleaned of it.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::Serialize;
+use serde_json::Value;
+use thiserror::Error;
+use url::Url;
+
+use super::sessions::{Session, SessionImport, SessionImportError, SessionPreviewHost};
+use super::{cap_reason, is_secret_name, FieldValue, ImportReport, PreviewOutcome, ReportEntry};
+use crate::credentials::SecretValue;
+use crate::names;
+use crate::platform::PlatformSource;
+use crate::workspace::{CustomField, Folder, HostId, Workspace};
+
+use super::csv::HostField;
+
+/// The devices asked for per page.
+const PAGE_SIZE: usize = 100;
+/// The most devices one sync reads, and the most pages (a server whose
+/// paging never ends is stopped).
+pub const MAX_DEVICES: usize = 200_000;
+const MAX_PAGES: usize = 20_000;
+/// The most bytes of one page.
+const MAX_PAGE_BYTES: usize = 64 * 1024 * 1024;
+/// The most bytes of all the pages of one sync.
+pub const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+/// How long one request may take.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Which system answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Flavor {
+    NetBox,
+    Nautobot,
+}
+
+impl Flavor {
+    /// The custom field holding the device's id.
+    pub fn marker(self) -> &'static str {
+        match self {
+            Self::NetBox => "netbox_id",
+            Self::Nautobot => "nautobot_id",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NetBox => "NetBox",
+            Self::Nautobot => "Nautobot",
+        }
+    }
+}
+
+/// Why devices could not be read.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum NetBoxError {
+    #[error("{0} is not a web address")]
+    NotAUrl(String),
+    #[error("the address must be https (the token goes to it), not {0}; plain http is allowed only for this computer")]
+    NotHttps(String),
+    #[error("the token is empty")]
+    EmptyToken,
+    #[error("cannot read the certificate file {path}: {reason}")]
+    CaFile { path: String, reason: String },
+    #[error("{0}")]
+    Request(String),
+    #[error("{0}")]
+    Refused(String),
+    #[error("{0}")]
+    Unreadable(String),
+    #[error(
+        "the system lists more than {MAX_DEVICES} devices: narrow it with --site, --role or --tag"
+    )]
+    TooMany,
+}
+
+/// What narrows the devices; each list is "any of" and the lists are "and"
+/// (the systems' own filters).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetBoxFilters {
+    /// Site slugs (Nautobot: location names or ids).
+    pub sites: Vec<String>,
+    /// Role slugs.
+    pub roles: Vec<String>,
+    /// Tag slugs.
+    pub tags: Vec<String>,
+    /// Statuses (`active`, `planned`, ...).
+    pub statuses: Vec<String>,
+}
+
+/// Where the devices are and how to ask for them.
+#[derive(Debug, Clone)]
+pub struct NetBoxQuery {
+    /// The system's address: its root, such as `https://netbox.example.com`.
+    pub url: String,
+    pub flavor: Flavor,
+    pub filters: NetBoxFilters,
+    /// A PEM file of certificates to trust besides the system's (for a
+    /// private certificate authority). The certificate is always checked.
+    pub ca_file: Option<PathBuf>,
+    pub timeout: Duration,
+    /// The most bytes of all the pages together (a larger answer is an
+    /// error: narrow the query).
+    pub max_total_bytes: usize,
+}
+
+impl NetBoxQuery {
+    pub fn new(url: impl Into<String>, flavor: Flavor) -> Self {
+        Self {
+            url: url.into(),
+            flavor,
+            filters: NetBoxFilters::default(),
+            ca_file: None,
+            timeout: DEFAULT_TIMEOUT,
+            max_total_bytes: MAX_TOTAL_BYTES,
+        }
+    }
+
+    /// The address of the devices' list, with the filters, before paging.
+    fn devices_url(&self) -> Result<Url, NetBoxError> {
+        let text = self.url.trim();
+        let mut url = Url::parse(text).map_err(|_| NetBoxError::NotAUrl(text.to_string()))?;
+        let allowed = match url.scheme() {
+            "https" => true,
+            "http" => crate::update::is_this_computer(&url),
+            _ => false,
+        };
+        if !allowed {
+            return Err(if matches!(url.scheme(), "http") {
+                NetBoxError::NotHttps("http".into())
+            } else if url.host().is_none() {
+                NetBoxError::NotAUrl(text.to_string())
+            } else {
+                NetBoxError::NotHttps(url.scheme().to_string())
+            });
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(NetBoxError::NotAUrl(
+                "an address with a user name or password in it".into(),
+            ));
+        }
+        url.set_query(None);
+        url.set_fragment(None);
+        let path = url.path().trim_end_matches('/').to_string();
+        url.set_path(&format!("{path}/api/dcim/devices/"));
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("limit", &PAGE_SIZE.to_string());
+            let (site, tag) = match self.flavor {
+                Flavor::NetBox => ("site", "tag"),
+                Flavor::Nautobot => ("location", "tags"),
+            };
+            for (name, values) in [
+                (site, &self.filters.sites),
+                ("role", &self.filters.roles),
+                (tag, &self.filters.tags),
+                ("status", &self.filters.statuses),
+            ] {
+                for value in values {
+                    query.append_pair(name, value);
+                }
+            }
+            if self.flavor == Flavor::Nautobot {
+                query.append_pair("depth", "1");
+            }
+        }
+        Ok(url)
+    }
+
+    /// Every device the filters match, as the API wrote them. Reads page
+    /// after page: only the position a page's `next` link names is used,
+    /// never its host, so the token is sent to the address given and nowhere
+    /// else (and a system behind a proxy that writes the wrong host in the
+    /// links still pages).
+    pub async fn fetch(&self, token: &SecretValue) -> Result<Vec<Value>, NetBoxError> {
+        let first = self.devices_url()?;
+        let secret = token.expose().trim();
+        if secret.is_empty() {
+            return Err(NetBoxError::EmptyToken);
+        }
+        crate::update::install_crypto_provider();
+        let mut builder = reqwest::Client::builder()
+            .timeout(self.timeout)
+            .connect_timeout(self.timeout)
+            .redirect(reqwest::redirect::Policy::none());
+        if first.scheme() == "http" {
+            // Only this computer: a proxy in the environment never sees the
+            // token in clear.
+            builder = builder.no_proxy();
+        }
+        if let Some(path) = &self.ca_file {
+            let ca = |reason: String| NetBoxError::CaFile {
+                path: path.display().to_string(),
+                reason,
+            };
+            let pem = std::fs::read(path).map_err(|error| ca(super::read_reason(&error)))?;
+            let certs = reqwest::Certificate::from_pem_bundle(&pem)
+                .map_err(|error| ca(error.to_string()))?;
+            if certs.is_empty() {
+                return Err(ca("it holds no certificate".into()));
+            }
+            builder = builder.tls_certs_merge(certs);
+        }
+        let client = builder
+            .build()
+            .map_err(|error| NetBoxError::Request(format!("cannot start: {error}")))?;
+        // NetBox's newer tokens (`nbt_<key>.<secret>`) are sent as a bearer
+        // token; the others, and Nautobot's, as `Token`.
+        let mut authorization = reqwest::header::HeaderValue::from_str(&if secret
+            .starts_with("nbt_")
+            && self.flavor == Flavor::NetBox
+        {
+            format!("Bearer {secret}")
+        } else {
+            format!("Token {secret}")
+        })
+        .map_err(|_| NetBoxError::Request("the token holds a character a header cannot".into()))?;
+        authorization.set_sensitive(true);
+
+        let name = self.flavor.name();
+        let clean = |text: &str| text.replace(secret, "…");
+        let mut devices: Vec<Value> = Vec::new();
+        let mut total: usize = 0;
+        let mut url = first.clone();
+        let mut seen: HashSet<String> = HashSet::new();
+        for _ in 0..MAX_PAGES {
+            if !seen.insert(url.query().unwrap_or_default().to_string()) {
+                return Err(NetBoxError::Unreadable(format!(
+                    "{name}'s paging does not advance (it gave the same page twice)"
+                )));
+            }
+            let mut response = client
+                .get(url.clone())
+                .header(reqwest::header::AUTHORIZATION, authorization.clone())
+                .header(reqwest::header::ACCEPT, "application/json")
+                .send()
+                .await
+                .map_err(|error| {
+                    NetBoxError::Request(clean(&format!(
+                        "{name} could not be reached at {}: {}",
+                        host_of(&url),
+                        reason_of(error)
+                    )))
+                })?;
+            let status = response.status();
+            if !status.is_success() {
+                let mut body = Vec::new();
+                while let Ok(Some(chunk)) = response.chunk().await {
+                    body.extend_from_slice(&chunk);
+                    if body.len() > 4096 {
+                        break;
+                    }
+                }
+                let location = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string);
+                return Err(refused(name, status, location, &body, &clean));
+            }
+            if response
+                .content_length()
+                .is_some_and(|length| length > MAX_PAGE_BYTES as u64)
+            {
+                return Err(NetBoxError::Unreadable(format!(
+                    "a page of {name} is larger than {} MiB",
+                    MAX_PAGE_BYTES / 1024 / 1024
+                )));
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|error| {
+                NetBoxError::Request(clean(&format!(
+                    "{name} stopped answering: {}",
+                    reason_of(error)
+                )))
+            })? {
+                if body.len() + chunk.len() > MAX_PAGE_BYTES {
+                    return Err(NetBoxError::Unreadable(format!(
+                        "a page of {name} is larger than {} MiB",
+                        MAX_PAGE_BYTES / 1024 / 1024
+                    )));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            total += body.len();
+            if total > self.max_total_bytes {
+                return Err(NetBoxError::Unreadable(format!(
+                    "{name} gave more than {} MiB of devices: narrow it with --site, --role or --tag",
+                    (self.max_total_bytes / 1024 / 1024).max(1)
+                )));
+            }
+            let page: Value = serde_json::from_slice(&body).map_err(|_| {
+                NetBoxError::Unreadable(format!(
+                    "{name} did not answer with JSON: is {} the address of its API?",
+                    host_of(&url)
+                ))
+            })?;
+            let Some(results) = page.get("results").and_then(Value::as_array) else {
+                return Err(NetBoxError::Unreadable(format!(
+                    "{name}'s answer has no list of results: is {} the address of its API?",
+                    host_of(&url)
+                )));
+            };
+            devices.extend(results.iter().cloned());
+            if devices.len() > MAX_DEVICES {
+                return Err(NetBoxError::TooMany);
+            }
+            let next = page.get("next").and_then(Value::as_str);
+            match next {
+                Some(next) if !results.is_empty() => {
+                    let next = Url::parse(next).map_err(|_| {
+                        NetBoxError::Unreadable(format!(
+                            "{name} gave a next page that is no address"
+                        ))
+                    })?;
+                    url = first.clone();
+                    url.set_query(next.query());
+                }
+                _ => return Ok(devices),
+            }
+        }
+        Err(NetBoxError::Unreadable(format!(
+            "{name} has more than {MAX_PAGES} pages of devices: narrow it with a filter"
+        )))
+    }
+}
+
+/// Whether `c` is a control character or one that shows as nothing or
+/// reorders the text around it (bidirectional controls, zero-width ones).
+fn hidden(c: char) -> bool {
+    c.is_control() || crate::platform::invisible(c)
+}
+
+/// `text` for a terminal or a log: each control character and each
+/// invisible or text-reordering one as `\u{..}`. Names and server texts come
+/// from another system, so anything printed of them goes through this.
+pub fn visible(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        if hidden(c) {
+            shown.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
+}
+
+fn host_of(url: &Url) -> String {
+    match (url.host_str(), url.port()) {
+        (Some(host), Some(port)) => format!("{host}:{port}"),
+        (Some(host), None) => host.to_string(),
+        _ => url.to_string(),
+    }
+}
+
+/// A transport error in words, with what usually causes it.
+fn reason_of(error: reqwest::Error) -> String {
+    let error = error.without_url();
+    use std::error::Error as _;
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(inner) = source {
+        text = format!("{text}: {inner}");
+        source = inner.source();
+    }
+    let lower = text.to_lowercase();
+    if lower.contains("certificate") || lower.contains("unknownissuer") || lower.contains("tls") {
+        text.push_str(" (the certificate is always checked: if it is signed by your own authority, give its PEM file as the CA file)");
+    }
+    text
+}
+
+fn refused(
+    name: &str,
+    status: reqwest::StatusCode,
+    location: Option<String>,
+    body: &[u8],
+    clean: &dyn Fn(&str) -> String,
+) -> NetBoxError {
+    let code = status.as_u16();
+    let detail = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|value| match value {
+            Value::Object(map) => map
+                .get("detail")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| Some(Value::Object(map).to_string())),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let detail = cap_reason(&visible(&clean(&detail)));
+    let with = |text: String| {
+        if detail.is_empty() {
+            text
+        } else {
+            format!("{text} ({detail})")
+        }
+    };
+    NetBoxError::Refused(match code {
+        401 | 403 => with(format!(
+            "{name} refused the token (HTTP {code}): check the secret's value and that the token may read devices"
+        )),
+        404 => format!(
+            "{name} has no API at this address (HTTP 404): give the root of the site, such as https://netbox.example.com"
+        ),
+        400 => with(format!(
+            "{name} did not accept the request (HTTP 400): a filter may name something it does not have"
+        )),
+        300..=399 => format!(
+            "{name} redirects (HTTP {code}) to {}: use that address; the token is not sent on",
+            location
+                .as_deref()
+                .map_or("another address".into(), |text| visible(&clean(text)))
+        ),
+        500..=599 => with(format!("{name} failed (HTTP {code}); try again later")),
+        _ => with(format!("{name} answered HTTP {code}")),
+    })
+}
+
+// --- Mapping ---------------------------------------------------------------
+
+/// The text of a nested object: its name, else what it shows.
+fn name_of(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::String(text) => text.as_str(),
+        Value::Object(map) => ["name", "display", "label", "value"]
+            .iter()
+            .find_map(|key| map.get(*key).and_then(Value::as_str))?,
+        _ => return None,
+    };
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// The slug of a nested object, else its name.
+fn slug_of(value: &Value) -> Option<String> {
+    value
+        .get("slug")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|slug| !slug.is_empty())
+        .map(str::to_string)
+        .or_else(|| name_of(value))
+}
+
+fn text_of(value: Option<&Value>) -> Option<String> {
+    let text = value?.as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+fn id_of(value: &Value) -> Option<String> {
+    match value.get("id")? {
+        Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+/// The address of an IP address object, without its prefix length.
+fn ip_of(value: &Value) -> Option<String> {
+    let text = text_of(value.get("address")).or_else(|| text_of(value.get("host")))?;
+    let host = text.split('/').next().unwrap_or_default().trim();
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+fn position_of(value: &Value) -> Option<String> {
+    let number = value.as_f64()?;
+    Some(if number.fract() == 0.0 {
+        format!("{}", number as i64)
+    } else {
+        number.to_string()
+    })
+}
+
+/// A custom field's value as text: nothing for an empty one.
+fn custom_text(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::String(text) => {
+            let text = text.trim();
+            (!text.is_empty()).then(|| text.to_string())
+        }
+        Value::Bool(flag) => Some(flag.to_string()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().filter_map(custom_text).collect();
+            (!parts.is_empty()).then(|| parts.join(", "))
+        }
+        Value::Object(_) => name_of(value),
+    }
+}
+
+/// The platform a host gets for a NetBox slug. A definition of the
+/// workspace's own that answers to it (by name or other name, `-` and `_`
+/// told apart no more) keeps it: the slug as it is when it names that
+/// definition exactly, else the definition's name. Otherwise the built-in
+/// platform it names (`cisco-ios`, `arista-eos`, `juniper-junos`), else the
+/// slug as it is.
+fn platform_of(workspace: &Workspace, slug: &str) -> String {
+    let flat = |text: &str| text.trim().to_lowercase().replace('-', "_");
+    let wanted = flat(slug);
+    let own: Vec<_> = workspace
+        .platforms()
+        .iter()
+        .filter(|listed| listed.source == PlatformSource::Workspace)
+        .map(|listed| &listed.definition)
+        .collect();
+    if own
+        .iter()
+        .any(|definition| definition.is_named(slug) || definition.answers_to(slug))
+    {
+        return slug.to_string();
+    }
+    if let Some(definition) = own.iter().find(|definition| {
+        flat(&definition.name) == wanted
+            || definition
+                .other_names
+                .iter()
+                .any(|other| flat(other) == wanted)
+    }) {
+        return definition.name.clone();
+    }
+    crate::platform::BUILT_IN_PLATFORMS
+        .iter()
+        .find(|platform| {
+            flat(platform.name) == wanted
+                || platform
+                    .other_names
+                    .iter()
+                    .any(|other| flat(other) == wanted)
+        })
+        .map_or_else(|| slug.to_string(), |platform| platform.name.to_string())
+}
+
+fn folder_name(name: &str) -> String {
+    name.replace(['/', '\\'], "-")
+}
+
+fn field(field: HostField, value: Option<String>) -> Option<FieldValue> {
+    value.map(|value| FieldValue { field, value })
+}
+
+/// The session one device gives.
+fn session_of(flavor: Flavor, device: &Value, index: usize) -> Session {
+    let id = id_of(device);
+    let name = text_of(device.get("name"));
+    let shown = name
+        .clone()
+        .unwrap_or_else(|| format!("device {}", id.as_deref().unwrap_or("?")));
+    let mut session = Session {
+        source: visible(&shown),
+        line: Some(index + 1),
+        name: shown.clone(),
+        key: names::folded(&shown),
+        ..Session::default()
+    };
+    let Some(id) = id else {
+        session.unsupported = Some("the device has no id".into());
+        return session;
+    };
+    if name.is_none() {
+        session.unsupported = Some(format!("device {id} has no name in {}", flavor.name()));
+    } else if name.as_deref().is_some_and(|name| name.chars().any(hidden)) {
+        session.unsupported = Some(format!(
+            "device {id}: the name {} holds control or invisible characters",
+            visible(&shown)
+        ));
+    }
+    session.custom.push(CustomField::new(flavor.marker(), &id));
+    session.owner = Some(format!("{} device {id}", flavor.name()));
+
+    session.address = ["primary_ip", "primary_ip4", "primary_ip6"]
+        .iter()
+        .find_map(|key| device.get(*key).and_then(ip_of))
+        .unwrap_or_default();
+    if session.address.is_empty() && session.unsupported.is_none() {
+        session.unsupported = Some(format!(
+            "{shown} has no primary IP address in {}",
+            flavor.name()
+        ));
+    }
+
+    let place = match flavor {
+        Flavor::NetBox => device.get("site"),
+        Flavor::Nautobot => device.get("location").or_else(|| device.get("site")),
+    }
+    .and_then(name_of);
+    if let Some(place) = &place {
+        session.folders = vec![folder_name(place)];
+    }
+    let device_type = device.get("device_type");
+    let platform = device
+        .get("platform")
+        .filter(|value| !value.is_null())
+        .and_then(|platform| {
+            text_of(platform.get("slug"))
+                .or_else(|| text_of(platform.get("network_driver")))
+                .or_else(|| name_of(platform))
+        });
+    let role = device
+        .get("role")
+        .or_else(|| device.get("device_role"))
+        .filter(|value| !value.is_null())
+        .and_then(slug_of);
+    session.fields = [
+        field(
+            HostField::Vendor,
+            device_type
+                .and_then(|kind| kind.get("manufacturer"))
+                .and_then(name_of),
+        ),
+        field(HostField::Platform, platform),
+        field(
+            HostField::Model,
+            device_type.and_then(|kind| text_of(kind.get("model"))),
+        ),
+        field(HostField::SerialNumber, text_of(device.get("serial"))),
+        field(HostField::Site, place),
+        field(
+            HostField::Rack,
+            device
+                .get("rack")
+                .filter(|value| !value.is_null())
+                .and_then(name_of),
+        ),
+        field(
+            HostField::RackUnit,
+            device.get("position").and_then(position_of),
+        ),
+        field(HostField::Role, role),
+        field(
+            HostField::Description,
+            super::sessions::description(
+                device
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )
+            .map(|field| field.value),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    if let Some(tags) = device.get("tags").and_then(Value::as_array) {
+        for tag in tags.iter().filter_map(slug_of) {
+            if tag.chars().any(hidden) {
+                session.left_out.push(format!(
+                    "tag {}: it holds control or invisible characters, so it is not imported",
+                    visible(&tag)
+                ));
+            } else if !session
+                .tags
+                .iter()
+                .any(|known| names::same_name(known, &tag))
+            {
+                session.tags.push(tag);
+            }
+        }
+    }
+    if let Some(custom) = device.get("custom_fields").and_then(Value::as_object) {
+        for (key, value) in custom {
+            let Some(text) = custom_text(value) else {
+                continue;
+            };
+            if key.chars().any(hidden) || text.chars().any(hidden) {
+                session.left_out.push(format!(
+                    "custom field {}: its name or value holds control or invisible characters, so it is not imported",
+                    visible(key)
+                ));
+            } else if is_secret_name(key) {
+                session.left_out.push(format!(
+                    "custom field {key}: its name says it holds a secret, so it is not imported"
+                ));
+            } else if key != flavor.marker() {
+                session.custom.push(CustomField::new(key, text));
+            }
+        }
+    }
+    session
+}
+
+// --- The sync ---------------------------------------------------------------
+
+/// A host of the workspace that carries the id of a device the system no
+/// longer gave.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissingHost {
+    pub id: HostId,
+    pub name: String,
+    /// The device's id it carries.
+    pub device: String,
+}
+
+/// What would become of one device's host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetBoxPreviewHost {
+    #[serde(flatten)]
+    pub host: SessionPreviewHost,
+    /// True when the host carries the id of its device: `apply --update`
+    /// would write the device's values over it. False for an `exists` host
+    /// that only has the same name (never touched) and for every host that
+    /// is not `exists`.
+    pub synced: bool,
+}
+
+impl std::ops::Deref for NetBoxPreviewHost {
+    type Target = SessionPreviewHost;
+
+    fn deref(&self) -> &SessionPreviewHost {
+        &self.host
+    }
+}
+
+/// What a sync would do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetBoxPreview {
+    /// One per device, in the order the system gave them.
+    pub hosts: Vec<NetBoxPreviewHost>,
+    /// What was left out of the devices that would be imported.
+    pub skipped: Vec<ReportEntry>,
+    /// The folders it would create, parents first.
+    pub new_folders: Vec<String>,
+    /// Hosts that came from the system and are not in what it gave now (the
+    /// device is gone, or no longer matches the filters). Never touched.
+    pub no_longer_in_netbox: Vec<MissingHost>,
+}
+
+/// The devices of one system, mapped, and the folder they go to.
+#[derive(Debug, Clone)]
+pub struct NetBoxSync {
+    pub flavor: Flavor,
+    sessions: Vec<Session>,
+    /// The workspace folder the sites' folders go into (empty: the root).
+    pub target: String,
+}
+
+impl NetBoxSync {
+    /// Maps the devices `fetch` read.
+    pub fn from_devices(flavor: Flavor, devices: &[Value], target: &str) -> Self {
+        Self {
+            flavor,
+            sessions: devices
+                .iter()
+                .enumerate()
+                .map(|(index, device)| session_of(flavor, device, index))
+                .collect(),
+            target: target.to_string(),
+        }
+    }
+
+    /// How many devices there are.
+    pub fn len(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sessions.is_empty()
+    }
+
+    /// The hosts of the target folder and below that carry a device id, by
+    /// that id.
+    fn marked(&self, workspace: &Workspace) -> Vec<(String, HostId, String)> {
+        fn walk(folder: &Folder, marker: &str, found: &mut Vec<(String, HostId, String)>) {
+            for host in &folder.hosts {
+                if let Some(field) = host.custom.iter().find(|field| field.key == marker) {
+                    found.push((field.value.clone(), host.id.clone(), host.name.clone()));
+                }
+            }
+            for child in &folder.folders {
+                walk(child, marker, found);
+            }
+        }
+        let mut found = Vec::new();
+        if let Some(folder) = workspace.folder(&self.target) {
+            walk(folder, self.flavor.marker(), &mut found);
+        }
+        found
+    }
+
+    fn import(&self, workspace: &Workspace) -> (SessionImport, Vec<MissingHost>) {
+        let marked = self.marked(workspace);
+        let mut by_device: HashMap<&str, &HostId> = HashMap::new();
+        for (device, id, _) in &marked {
+            by_device.entry(device.as_str()).or_insert(id);
+        }
+        let marker = self.flavor.marker();
+        let device_of = |session: &Session| {
+            session
+                .custom
+                .iter()
+                .find(|field| field.key == marker)
+                .map(|field| field.value.clone())
+        };
+        let mut present: HashSet<String> = HashSet::new();
+        let mut sessions: Vec<Session> = self
+            .sessions
+            .iter()
+            .map(|session| {
+                let mut session = session.clone();
+                for field in &mut session.fields {
+                    if field.field == HostField::Platform {
+                        field.value = platform_of(workspace, &field.value);
+                    }
+                }
+                if let Some(device) = device_of(&session) {
+                    session.existing = by_device.get(device.as_str()).map(|id| (*id).clone());
+                    present.insert(device);
+                }
+                session
+            })
+            .collect();
+        // The hosts a device already has are planned first: a device that has
+        // only the same name as one of them must not take its place.
+        sessions.sort_by_key(|session| session.existing.is_none());
+        let missing = marked
+            .iter()
+            .filter(|(device, _, _)| !present.contains(device))
+            .map(|(device, id, name)| MissingHost {
+                id: id.clone(),
+                name: name.clone(),
+                device: device.clone(),
+            })
+            .collect();
+        (
+            SessionImport {
+                sessions,
+                target: self.target.clone(),
+                ..SessionImport::default()
+            },
+            missing,
+        )
+    }
+
+    /// What a sync would do. Writes nothing.
+    pub fn preview(&self, workspace: &Workspace) -> Result<NetBoxPreview, SessionImportError> {
+        let (import, missing) = self.import(workspace);
+        let preview = import.preview(workspace)?;
+        let mut hosts = synced(&import, preview.hosts);
+        hosts.sort_by_key(|host| host.line);
+        Ok(NetBoxPreview {
+            hosts,
+            skipped: preview.skipped,
+            new_folders: preview.new_folders,
+            no_longer_in_netbox: missing,
+        })
+    }
+
+    /// Writes the new hosts. With `update`, also the hosts that carry the id
+    /// of their device take the system's values (as every import's replace:
+    /// what the device gives, the rest kept; refused for a host edited on
+    /// disk since the workspace was loaded). A host that only has the same
+    /// name is never replaced, and nothing is ever deleted.
+    pub fn run(
+        &self,
+        workspace: &mut Workspace,
+        update: bool,
+    ) -> Result<ImportReport, SessionImportError> {
+        let (import, _) = self.import(workspace);
+        let replace: Vec<HostId> = if update {
+            // Only a row whose own device's host it is: a device with the
+            // name of another device's host is not written over it.
+            synced(&import, import.preview(workspace)?.hosts)
+                .into_iter()
+                .filter(|host| host.synced)
+                .filter_map(|host| match host.host.outcome {
+                    PreviewOutcome::Exists { id } => Some(id),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        import.run(workspace, &replace)
+    }
+}
+
+/// Pairs each previewed host with the session it came from (one per
+/// session, in order): it is `synced` when it is the host its own device's
+/// id found.
+fn synced(import: &SessionImport, hosts: Vec<SessionPreviewHost>) -> Vec<NetBoxPreviewHost> {
+    hosts
+        .into_iter()
+        .zip(&import.sessions)
+        .map(|(host, session)| {
+            let synced = matches!(
+                (&host.outcome, &session.existing),
+                (PreviewOutcome::Exists { id }, Some(existing)) if id == existing
+            );
+            NetBoxPreviewHost { host, synced }
+        })
+        .collect()
+}

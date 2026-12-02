@@ -18,7 +18,7 @@ workspace, add a host and connect, in about ten minutes.
 | [Credentials](guide/credentials.md)           | Credential profiles, named secrets, the vault and Windows Credential Manager   |
 | [Legacy crypto](guide/legacy-crypto.md)       | Reaching old devices that only speak outdated SSH algorithms                    |
 | [The window and shortcuts](guide/interface.md) | The window, panes and tabs, the palette, keyboard shortcuts           |
-| [The headless `enodix-cli`](guide/cli.md)     | Running jobs and backups from a shell or a scheduler                           |
+| [The headless `enodix-cli`](guide/cli.md)     | Running jobs and backups from a shell or a scheduler, NetBox sync              |
 | [Linux](guide/linux.md)                       | The Linux packages and what is known about them                                |
 | [Python and Nornir](../python/README.md)      | Your workspace as a Nornir inventory, scripts, Fill in from devices            |
 

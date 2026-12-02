@@ -377,6 +377,8 @@ A file enodix cannot use (invalid YAML, a missing `address`, a bad `port`) never
 
 Right-click a folder, or use the **+** menu, to import into it.
 
+From NetBox or Nautobot there is no window: the headless `enodix-cli netbox` command syncs their devices into the workspace, one way and without deleting anything (see [the headless binary](cli.md#keep-the-inventory-in-step-with-netbox-or-nautobot)).
+
 ### From a CSV file
 
 **Import from CSV…** reads a spreadsheet exported as CSV. Commas or semicolons both work, quoted values are fine, and files saved by Excel open as they are.

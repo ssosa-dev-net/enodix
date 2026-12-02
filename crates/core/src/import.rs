@@ -17,6 +17,7 @@ use crate::workspace::{CustomField, HostId, Settings, Workspace};
 pub mod ansible;
 pub mod csv;
 pub mod mobaxterm;
+pub mod netbox;
 pub mod nornir;
 pub mod putty;
 pub mod securecrt;

@@ -135,7 +135,7 @@ impl UpdateSource {
     }
 }
 
-fn is_this_computer(url: &Url) -> bool {
+pub(crate) fn is_this_computer(url: &Url) -> bool {
     match url.host() {
         Some(Host::Ipv4(ip)) => IpAddr::V4(ip).is_loopback(),
         Some(Host::Ipv6(ip)) => IpAddr::V6(ip).is_loopback(),
@@ -494,7 +494,7 @@ fn parse_version(text: &str) -> Result<semver::Version, String> {
 
 /// rustls needs a process-wide crypto provider; `ring`, as for SSH and the
 /// Tauri updater (which installs the same one if it gets there first).
-fn install_crypto_provider() {
+pub(crate) fn install_crypto_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();
     }

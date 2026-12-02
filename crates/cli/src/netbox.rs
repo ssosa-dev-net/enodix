@@ -1,0 +1,298 @@
+//! `netbox preview|apply <workspace> --url <address> --token-secret <name>`:
+//! the devices of a NetBox (or Nautobot) as host files of a workspace, one
+//! way (#145; see `enodix_core::import::netbox`).
+//!
+//! The API token is a named secret of the workspace, read as `secret` reads
+//! it (the running app, else the keychain or the vault); it is never an
+//! argument, a variable or a file, and never printed. `preview` writes
+//! nothing and prints what `apply` would do; `apply` creates the new hosts
+//! and, with `--update`, rewrites the hosts that carry a device's id with the
+//! system's values. Nothing is ever deleted: hosts whose device is gone are
+//! listed as `no_longer_in_netbox`.
+//!
+//! Stdout is one JSON document (`format` 1); a summary and every problem go
+//! to stderr.
+
+use std::path::{Path, PathBuf};
+
+use enodix_core::app_state::resolved_path;
+use enodix_core::credentials::Secrets;
+use enodix_core::import::netbox::{
+    visible, Flavor, NetBoxFilters, NetBoxPreview, NetBoxQuery, NetBoxSync,
+};
+use enodix_core::import::{ImportReport, PreviewOutcome};
+use enodix_core::job::script::ScriptTargets;
+use enodix_core::workspace::Workspace;
+use serde::Serialize;
+
+use crate::credentials::open_store;
+use crate::{option_and_value, option_value, print, unknown_option, Failure, END_OF_OPTIONS, NAME};
+
+/// The version of the JSON document's format.
+const FORMAT: u32 = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Command {
+    Preview,
+    Apply,
+}
+
+struct Options<'a> {
+    command: Command,
+    workspace: &'a str,
+    url: &'a str,
+    secret: &'a str,
+    flavor: Flavor,
+    filters: NetBoxFilters,
+    folder: &'a str,
+    ca_file: Option<PathBuf>,
+    update: bool,
+}
+
+pub fn run(args: &[String]) -> Result<(), Failure> {
+    let options = parse(args)?;
+    // The sync writes the workspace: never on behalf of a script job, whose
+    // reach is its own hosts.
+    if ScriptTargets::from_environment().is_some() {
+        return Err(Failure::Error(
+            "netbox cannot run from a script job: it writes hosts into the workspace".into(),
+        ));
+    }
+    let mut workspace = Workspace::open(resolved_path(Path::new(options.workspace)))
+        .map_err(|error| Failure::Error(error.to_string()))?;
+    if workspace.folder(options.folder).is_none() {
+        return Err(Failure::Error(format!(
+            "the folder {:?} is not in this workspace",
+            options.folder
+        )));
+    }
+    let token = {
+        let store = open_store()?;
+        Secrets::new(store.store(), &workspace)
+            .get(options.secret)
+            .map_err(|error| Failure::Error(error.to_string()))?
+            .ok_or_else(|| {
+                Failure::Error(format!(
+                    "there is no secret called {} in this workspace: add it in the Credentials view",
+                    options.secret
+                ))
+            })?
+    };
+    let mut query = NetBoxQuery::new(options.url, options.flavor);
+    query.filters = options.filters.clone();
+    query.ca_file = options.ca_file.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| Failure::Error(format!("cannot start: {error}")))?;
+    let devices = runtime
+        .block_on(query.fetch(&token))
+        .map_err(|error| Failure::Error(error.to_string()))?;
+    drop(token);
+    let sync = NetBoxSync::from_devices(options.flavor, &devices, options.folder);
+    let name = options.flavor.name();
+    eprintln!("{NAME}: {name} gave {} device(s)", devices.len());
+
+    match options.command {
+        Command::Preview => {
+            let preview = sync
+                .preview(&workspace)
+                .map_err(|error| Failure::Error(error.to_string()))?;
+            summarise(&preview);
+            show(&Previewed {
+                format: FORMAT,
+                flavor: options.flavor,
+                devices: devices.len(),
+                preview: &preview,
+            })
+        }
+        Command::Apply => {
+            let gone = sync
+                .preview(&workspace)
+                .map_err(|error| Failure::Error(error.to_string()))?
+                .no_longer_in_netbox;
+            let report = sync
+                .run(&mut workspace, options.update)
+                .map_err(|error| Failure::Error(error.to_string()))?;
+            for entry in &report.failed {
+                eprintln!(
+                    "{NAME}: warning: {}: {}",
+                    visible(&entry.name),
+                    visible(entry.reason.as_deref().unwrap_or("failed"))
+                );
+            }
+            if let Some(reason) = &report.reload_error {
+                eprintln!(
+                    "{NAME}: warning: the hosts were written but not reloaded: {}",
+                    visible(reason)
+                );
+            }
+            for host in &gone {
+                eprintln!(
+                    "{NAME}: {} is no longer in {name} (kept)",
+                    visible(host.id.as_str())
+                );
+            }
+            eprintln!(
+                "{NAME}: {} created, {} updated, {} skipped, {} failed, {} no longer in {name}",
+                report.created.len(),
+                report.updated.len(),
+                report.skipped.len(),
+                report.failed.len(),
+                gone.len()
+            );
+            show(&Applied {
+                format: FORMAT,
+                flavor: options.flavor,
+                devices: devices.len(),
+                report: &report,
+                no_longer_in_netbox: &gone,
+            })
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Previewed<'a> {
+    format: u32,
+    flavor: Flavor,
+    devices: usize,
+    preview: &'a NetBoxPreview,
+}
+
+#[derive(Serialize)]
+struct Applied<'a> {
+    format: u32,
+    flavor: Flavor,
+    devices: usize,
+    report: &'a ImportReport,
+    no_longer_in_netbox: &'a [enodix_core::import::netbox::MissingHost],
+}
+
+fn show(value: &impl Serialize) -> Result<(), Failure> {
+    let mut json = serde_json::to_string_pretty(value)
+        .map_err(|error| Failure::Error(format!("cannot write the answer: {error}")))?;
+    json.push('\n');
+    print(&json)
+}
+
+/// One line of what a preview shows, and every host it cannot write.
+fn summarise(preview: &NetBoxPreview) {
+    let (mut create, mut exists, mut synced, mut skip, mut fail) = (0, 0, 0, 0, 0);
+    for host in &preview.hosts {
+        match &host.outcome {
+            PreviewOutcome::Create { .. } => create += 1,
+            PreviewOutcome::Exists { .. } => {
+                exists += 1;
+                synced += usize::from(host.synced);
+            }
+            PreviewOutcome::Skip { reason } => {
+                skip += 1;
+                eprintln!(
+                    "{NAME}: warning: {}: {}",
+                    visible(&host.name),
+                    visible(reason)
+                );
+            }
+            PreviewOutcome::Fail { reason } => {
+                fail += 1;
+                eprintln!(
+                    "{NAME}: warning: {}: {}",
+                    visible(&host.name),
+                    visible(reason)
+                );
+            }
+        }
+    }
+    eprintln!(
+        "{NAME}: {create} to create, {exists} existing ({synced} of them from the system: apply --update would rewrite those), {skip} skipped, {fail} failing, {} no longer in the system (never deleted)",
+        preview.no_longer_in_netbox.len()
+    );
+}
+
+fn parse(args: &[String]) -> Result<Options<'_>, Failure> {
+    let mut args = args.iter();
+    let command = match args.next().map(String::as_str) {
+        Some("preview") => Command::Preview,
+        Some("apply") => Command::Apply,
+        Some(other) => {
+            return Err(Failure::Usage(format!(
+                "netbox takes preview or apply, not {other:?}"
+            )))
+        }
+        None => return Err(Failure::Usage("netbox takes preview or apply".into())),
+    };
+    let mut workspace: Option<&str> = None;
+    let mut url: Option<&str> = None;
+    let mut secret: Option<&str> = None;
+    let mut folder: Option<&str> = None;
+    let mut ca_file: Option<&str> = None;
+    let mut flavor = Flavor::NetBox;
+    let mut update = false;
+    let mut filters = NetBoxFilters::default();
+    let mut options_ended = false;
+    while let Some(arg) = args.next() {
+        if options_ended || !arg.starts_with('-') {
+            if workspace.replace(arg.as_str()).is_some() {
+                return Err(Failure::Usage(format!("unexpected argument {arg:?}")));
+            }
+            continue;
+        }
+        if arg == END_OF_OPTIONS {
+            options_ended = true;
+            continue;
+        }
+        let (option, attached) = option_and_value(arg);
+        let flag = |attached: Option<&str>| match attached {
+            None => Ok(()),
+            Some(_) => Err(Failure::Usage(format!("{option} takes no value"))),
+        };
+        let mut value = || option_value(option, attached, &mut args);
+        match option {
+            "--url" => set_once(&mut url, option, value()?)?,
+            "--token-secret" => set_once(&mut secret, option, value()?)?,
+            "--folder" => set_once(&mut folder, option, value()?)?,
+            "--ca-file" => set_once(&mut ca_file, option, value()?)?,
+            "--site" => filters.sites.push(value()?.to_owned()),
+            "--role" => filters.roles.push(value()?.to_owned()),
+            "--tag" => filters.tags.push(value()?.to_owned()),
+            "--status" => filters.statuses.push(value()?.to_owned()),
+            "--nautobot" => {
+                flag(attached)?;
+                flavor = Flavor::Nautobot;
+            }
+            "--update" => {
+                flag(attached)?;
+                if command == Command::Preview {
+                    return Err(Failure::Usage(
+                        "--update belongs to apply: a preview writes nothing".into(),
+                    ));
+                }
+                update = true;
+            }
+            _ => return Err(unknown_option(arg)),
+        }
+    }
+    Ok(Options {
+        command,
+        workspace: need(workspace, "a workspace folder")?,
+        url: need(url, "--url")?,
+        secret: need(secret, "--token-secret")?.trim(),
+        flavor,
+        filters,
+        folder: folder.unwrap_or("").trim_matches(['/', '\\']),
+        ca_file: ca_file.map(PathBuf::from),
+        update,
+    })
+}
+
+fn set_once<'a>(slot: &mut Option<&'a str>, option: &str, value: &'a str) -> Result<(), Failure> {
+    if slot.replace(value).is_some() {
+        return Err(Failure::Usage(format!("{option} given twice")));
+    }
+    Ok(())
+}
+
+fn need<'a>(value: Option<&'a str>, what: &str) -> Result<&'a str, Failure> {
+    value.ok_or_else(|| Failure::Usage(format!("{what} is needed")))
+}
