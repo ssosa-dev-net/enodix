@@ -104,6 +104,31 @@ fn nothing_is_written_while_no_repository_is_named() {
 }
 
 #[test]
+fn a_folder_inside_a_repository_commits_its_own_files() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let repo = repository(&temp);
+    // The folder the user names is a subfolder of the work tree.
+    let folder = repo.join("netops").join("configs");
+    fs::create_dir_all(&folder).unwrap();
+    let store = ConfigStore::new(temp.path().join("configs"));
+    store.set_git_repository(Some(folder.clone()));
+    kept(
+        &store,
+        "r1",
+        "hostname r1
+",
+    );
+
+    let (count, files) = committed(store.commit_run("ws", &[host("r1")], "Config backup"));
+    assert_eq!((count, files), (1, vec!["Site/r1.cfg".to_string()]));
+    assert_eq!(commits(&repo), 1);
+    assert!(git(&repo, &["status", "--porcelain"]).trim().is_empty());
+}
+
+#[test]
 fn a_run_is_one_commit_and_an_unchanged_run_makes_none() {
     if !git_installed() {
         return;

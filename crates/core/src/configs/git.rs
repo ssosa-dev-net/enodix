@@ -178,7 +178,10 @@ impl ConfigStore {
         // that no path rides on the command line.
         let ours: HashSet<&str> = paths.iter().map(String::as_str).collect();
         let changed: Vec<String> = git
-            .run(&["diff", "--cached", "--name-only", "-z"], None)?
+            .run(
+                &["diff", "--cached", "--name-only", "-z", "--relative"],
+                None,
+            )?
             .split('\0')
             .filter(|name| ours.contains(name))
             .map(str::to_string)

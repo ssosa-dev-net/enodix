@@ -86,7 +86,7 @@ commit.
   email for the commit, your hooks and signing.
 - The app never pushes, pulls or changes branches; pushing is your own git
   business. The folder must already be a repository (`git init`), and `git`
-  must be installed.
+  must be installed (version 2.26 or later).
 - Each git call may take 60 seconds: a hook that hangs or a signing prompt
   that waits for you is stopped and reported, and the next backup goes on.
 - If the repository cannot be used (no git, not a repository, a hook that
