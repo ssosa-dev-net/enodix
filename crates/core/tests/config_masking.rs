@@ -246,6 +246,23 @@ fn keywords_and_structure_are_not_masked() {
     );
 }
 
+#[test]
+fn a_keyword_after_a_type_or_a_level_is_the_secret() {
+    masks(
+        "username bob password 0 encryption",
+        "username bob password 0 <masked>",
+    );
+    masks("enable secret 0 policy", "enable secret 0 <masked>");
+    masks(
+        "enable password level 15 format",
+        "enable password level 15 <masked>",
+    );
+    masks(
+        "snmp-server community version RO",
+        "snmp-server community <masked> RO",
+    );
+}
+
 fn host() -> HostId {
     HostId::new("Site/r1.yaml")
 }

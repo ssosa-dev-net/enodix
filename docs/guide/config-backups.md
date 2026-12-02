@@ -255,6 +255,9 @@ secrets masked (see [Mask secrets](#mask-secrets)).
   the run's report.
 - Backups run over SSH only. Hosts reached over telnet or serial are skipped.
 - A backup cannot be saved as a job (see [Jobs](jobs.md#saved-jobs)).
+- Masking stops at a `{` in an unquoted secret (the rest of it stays), and an
+  all-digit `key 123456` alone on a line in a TACACS+ block is not masked: a
+  number alone is a key chain id.
 - Versions are deleted only by the retention settings above, and are not
   encrypted or masked; delete the files yourself if you need to.
 - A history is never merged into another host's. If a renamed host lands on a

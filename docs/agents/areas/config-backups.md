@@ -436,7 +436,7 @@ left: [(HostId, String)] }`, under the save lock, gives each host whose
 
 - Masking secrets on export (#163, part 4, `configs/mask.rs`).
   `mask_secrets(&str) -> String` and `MASK` (`<masked>`): line by line (a
-  `` stays, no line added or dropped), `rules()` is a list of regexes whose
+  `\r` stays, no line added or dropped), `rules()` is a list of regexes whose
   first group is kept and second (`VALUE`: quoted or a word up to `;`) is
   replaced: `password|secret [type|sha512] x`, Junos `encrypted-password`,
   `key-string`, `authentication-key` (also ntp `1 md5 x`),

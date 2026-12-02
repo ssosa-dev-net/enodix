@@ -206,7 +206,18 @@ fn mask_line(line: &str) -> String {
     }
     let keep = |captures: &Captures| {
         let value = &captures[2];
-        if NOT_A_SECRET.contains(&value.to_ascii_lowercase().as_str()) {
+        // A keyword is exempt only straight after the command word: after
+        // a type or a level (`password 0 encryption`) it is the secret.
+        let last = captures[1]
+            .split_whitespace()
+            .next_back()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let directly = matches!(
+            last.as_str(),
+            "password" | "secret" | "pre-shared-key" | "psk" | "key"
+        );
+        if directly && NOT_A_SECRET.contains(&value.to_ascii_lowercase().as_str()) {
             captures[0].to_string()
         } else {
             format!("{}{MASK}", &captures[1])
