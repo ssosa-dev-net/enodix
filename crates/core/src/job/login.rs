@@ -268,6 +268,7 @@ impl LoginBackup {
             backup: Some(BackupWork {
                 command,
                 ignored_lines: given(&definition.ignored_lines),
+                retention: super::retention_of(&host.settings),
             }),
             napalm_driver: None,
             remote: None,

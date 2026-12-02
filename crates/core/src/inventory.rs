@@ -166,6 +166,11 @@ pub struct ExportedSettings {
     pub auto_reconnect: bool,
     pub log_timestamps: bool,
     pub backup_on_login: bool,
+    /// How many config history versions are kept; 0 keeps all.
+    pub backup_keep_versions: u32,
+    /// Config history versions older than this many days are deleted; 0
+    /// keeps all.
+    pub backup_keep_days: u32,
     pub environment: Option<Environment>,
     /// Milliseconds.
     pub paste_line_delay: u32,
@@ -445,6 +450,8 @@ fn exported_settings(resolved: &ResolvedHost) -> ExportedSettings {
         auto_reconnect: settings.auto_reconnect.value,
         log_timestamps: settings.log_timestamps.value,
         backup_on_login: settings.backup_on_login.value,
+        backup_keep_versions: settings.backup_keep_versions.value,
+        backup_keep_days: settings.backup_keep_days.value,
         environment: settings.environment.as_ref().map(|e| e.value),
         paste_line_delay: settings.paste_line_delay.value,
         terminal_type: settings.terminal_type.value,

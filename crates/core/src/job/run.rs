@@ -857,6 +857,9 @@ impl HostRunner {
                 backup.ignored_lines.as_deref(),
             )
             .map_err(|error| format!("the configuration could not be kept: {error}"))?;
+        // The version is kept whatever happens here; a history that cannot
+        // be pruned is only left longer.
+        let _ = store.prune(workspace, &host.id, backup.retention);
         let _ = self.events.send(JobEvent::Backup {
             host: self.id.clone(),
             outcome: outcome.clone(),

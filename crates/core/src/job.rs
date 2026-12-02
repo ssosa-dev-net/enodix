@@ -58,14 +58,15 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::approvals::Approvals;
+use crate::configs::Retention;
 use crate::credentials::{HostLogin, ProfileError, Profiles};
 use crate::known_hosts::KnownHosts;
 use crate::platform::{PlatformDefinition, PlatformInUse};
 use crate::session::{SshAuth, SshTarget};
 use crate::template::{Template, Variables};
 use crate::workspace::{
-    Environment, ExpandError, Folder, HostId, Protocol, ResolvedHost, SavedJob, ScriptError,
-    Workspace,
+    EffectiveSettings, Environment, ExpandError, Folder, HostId, Protocol, ResolvedHost, SavedJob,
+    ScriptError, Workspace,
 };
 
 pub use kept::{KeptPlan, KeptPlans, PlanId, PlanRefused, MAX_KEPT_PLANS};
@@ -566,6 +567,8 @@ struct BackupWork {
     command: String,
     /// The definition's ignored-lines pattern, if it has one.
     ignored_lines: Option<String>,
+    /// How many versions and days the host's history keeps (#163).
+    retention: Retention,
 }
 
 /// An enable secret, kept out of `Debug` and wiped when dropped.
@@ -1036,6 +1039,7 @@ fn runnable(
                 platform: definition.name.clone(),
             })?,
             ignored_lines: given(&definition.ignored_lines),
+            retention: retention_of(&host.settings),
         }),
     };
     let profile = match profiles.login_with(id, Protocol::Ssh).map_err(skip)? {
@@ -1364,4 +1368,12 @@ fn skip(error: ProfileError) -> SkipReason {
             error: other.to_string(),
         },
     }
+}
+
+/// The retention a host's settings give its config history.
+pub(crate) fn retention_of(settings: &EffectiveSettings) -> Retention {
+    Retention::from_settings(
+        settings.backup_keep_versions.value,
+        settings.backup_keep_days.value,
+    )
 }

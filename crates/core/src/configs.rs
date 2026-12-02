@@ -4,13 +4,18 @@
 //! A [`ConfigStore`] lives under the app's data area, never in a workspace,
 //! and keeps each workspace's hosts apart by the workspace id:
 //! `<root>/<workspace id>/<tree path>/<host folder>/<version>.txt`, a
-//! version being named by its local save time (`YYYY-MM-DD_HH-MM-SS`,
-//! `_2`... when several are saved in one second). [`ConfigStore::save`]
+//! version being named by its save time in UTC (`YYYY-MM-DD_HH-MM-SSZ`,
+//! `_2`... when several are saved in one second). Until #163 versions were
+//! named by local time without the `Z`; those files are still read, never
+//! renamed, and ordered by the instant their local time names (see
+//! [`ConfigStore::versions`]), so that the hour a clock repeats when it goes
+//! back cannot put the wrong version first. [`ConfigStore::save`]
 //! keeps a new version only when the configuration changed since the latest
 //! one, leaving out of the comparison the lines that match the platform
 //! definition's ignored-lines pattern (such as a timestamp); the file kept
-//! holds every line. Nothing is pruned and nothing is encrypted: a backup is
-//! as sensitive as the configuration it holds.
+//! holds every line. Nothing is pruned unless the host's retention settings
+//! say so ([`Retention`], [`ConfigStore::prune`]; #163) and nothing is
+//! encrypted: a backup is as sensitive as the configuration it holds.
 //!
 //! A host's folder is named after its file: the file's stem for a file
 //! ending in `.yaml` (`r1.yaml` → `r1`, as every host had before #127),
@@ -27,6 +32,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use chrono::{DateTime, LocalResult, NaiveDateTime, TimeZone, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -57,10 +63,38 @@ impl SaveOutcome {
     }
 }
 
+/// How long a host's versions are kept (#163): the `backup_keep_versions`
+/// and `backup_keep_days` settings. Both unset (the default) keeps every
+/// version, for ever; when both are set a version goes if either says so.
+/// The newest version is never removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Retention {
+    /// Keep at most this many versions (at least 1).
+    pub keep_versions: Option<u32>,
+    /// Remove versions saved more than this many days ago.
+    pub keep_days: Option<u32>,
+}
+
+impl Retention {
+    /// From the settings' values, where 0 means "not set".
+    pub fn from_settings(keep_versions: u32, keep_days: u32) -> Self {
+        Self {
+            keep_versions: (keep_versions > 0).then_some(keep_versions),
+            keep_days: (keep_days > 0).then_some(keep_days),
+        }
+    }
+
+    /// Whether it keeps everything.
+    pub fn keeps_everything(&self) -> bool {
+        self.keep_versions.is_none() && self.keep_days.is_none()
+    }
+}
+
 /// A kept version of a host's configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConfigVersion {
-    /// Its name: the local time it was saved, `YYYY-MM-DD_HH-MM-SS[_n]`.
+    /// Its name: the UTC time it was saved, `YYYY-MM-DD_HH-MM-SSZ[_n]`
+    /// (older versions: the local time, `YYYY-MM-DD_HH-MM-SS[_n]`).
     pub id: String,
     /// How many lines it has.
     pub lines: usize,
@@ -94,8 +128,9 @@ pub struct BackedUpHost {
     pub versions: usize,
     /// The newest version's name.
     pub newest: String,
-    /// When it was last backed up, local time `YYYY-MM-DD_HH-MM-SS`: the
-    /// newest version's time, or a later backup's that changed nothing.
+    /// When it was last backed up, as a version's name without its
+    /// counter (`YYYY-MM-DD_HH-MM-SSZ`, UTC; older ones local): the newest
+    /// version's time, or a later backup's that changed nothing.
     pub last_backup: String,
     pub last: LastBackup,
 }
@@ -133,6 +168,17 @@ fn io_error(path: &Path) -> impl FnOnce(io::Error) -> ConfigError + '_ {
 pub struct ConfigStore {
     root: PathBuf,
     saving: Arc<Mutex<()>>,
+    clock: Clock,
+}
+
+/// What tells the store the time (tests set it).
+#[derive(Clone)]
+struct Clock(Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>);
+
+impl std::fmt::Debug for Clock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Clock")
+    }
 }
 
 impl ConfigStore {
@@ -141,7 +187,16 @@ impl ConfigStore {
         Self {
             root: root.into(),
             saving: Arc::default(),
+            clock: Clock(Arc::new(Utc::now)),
         }
+    }
+
+    /// The same store reading the time from `clock` instead of the
+    /// system's (for tests of clocks that go back).
+    #[must_use]
+    pub fn with_clock(mut self, clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static) -> Self {
+        self.clock = Clock(Arc::new(clock));
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -351,19 +406,22 @@ impl ConfigStore {
         };
         let folder = self.host_folder(workspace, host)?;
         let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(latest) = version_ids(&folder)?.into_iter().next() {
+        let mut now = (self.clock.0)();
+        if let Some((latest, at)) = version_entries(&folder)?.into_iter().next() {
+            // A clock set back never puts a new version before the newest.
+            now = now.max(at);
             let path = version_path(&folder, &latest);
             let kept = fs::read(&path).map_err(io_error(&path))?;
             let kept = String::from_utf8_lossy(&kept);
             if significant(&kept, ignored.as_ref()) == significant(text, ignored.as_ref()) {
                 // Only a note for the backups view: failing to write it
                 // does not fail the backup.
-                let _ = fs::write(folder.join(UNCHANGED_NOTE), now_stamp());
+                let _ = fs::write(folder.join(UNCHANGED_NOTE), stamp_of(now));
                 return Ok(SaveOutcome::Unchanged { version: latest });
             }
         }
         fs::create_dir_all(&folder).map_err(io_error(&folder))?;
-        let stamp = now_stamp();
+        let stamp = stamp_of(now);
         let version = (1..)
             .map(|n| match n {
                 1 => stamp.clone(),
@@ -387,6 +445,50 @@ impl ConfigStore {
         Ok(SaveOutcome::Saved { version })
     }
 
+    /// Removes the versions of `host` that `retention` no longer keeps:
+    /// those beyond the newest `keep_versions`, and those saved more than
+    /// `keep_days` days before now, never the newest, and nothing at all
+    /// for a retention that keeps everything. Only files named like a
+    /// version are considered; the ids removed, newest first. A backup
+    /// calls it after keeping a version.
+    pub fn prune(
+        &self,
+        workspace: &str,
+        host: &HostId,
+        retention: Retention,
+    ) -> Result<Vec<String>, ConfigError> {
+        if retention.keeps_everything() {
+            return Ok(Vec::new());
+        }
+        let folder = self.host_folder(workspace, host)?;
+        let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = (self.clock.0)();
+        let cutoff = retention
+            .keep_days
+            .map(|days| now - chrono::Duration::days(i64::from(days)));
+        let mut removed = Vec::new();
+        let named: Vec<_> = version_entries(&folder)?
+            .into_iter()
+            .filter(|(id, _)| split_id(id).is_some())
+            .collect();
+        for (place, (id, at)) in named.into_iter().enumerate().skip(1) {
+            let too_many = retention
+                .keep_versions
+                .is_some_and(|keep| place >= keep.max(1) as usize);
+            let too_old = cutoff.is_some_and(|cutoff| at < cutoff);
+            if !(too_many || too_old) {
+                continue;
+            }
+            let path = version_path(&folder, &id);
+            match fs::remove_file(&path) {
+                Ok(()) => removed.push(id),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_error(&path)(error)),
+            }
+        }
+        Ok(removed)
+    }
+
     /// Those of `hosts` (in that order) that have kept versions in
     /// `workspace`, each with its newest version and what its last backup
     /// did.
@@ -398,23 +500,23 @@ impl ConfigStore {
         let mut listed = Vec::new();
         for host in hosts {
             let folder = self.host_folder(workspace, host)?;
-            let ids = version_ids(&folder)?;
-            let Some(newest) = ids.first().cloned() else {
+            let entries = version_entries(&folder)?;
+            let Some((newest, newest_at)) = entries.first().cloned() else {
                 continue;
             };
-            let newest_time = newest.get(..19).unwrap_or(&newest).to_string();
+            let newest_time = split_id(&newest).map_or(newest.clone(), |(stamp, _)| stamp.into());
             let note = fs::read_to_string(folder.join(UNCHANGED_NOTE))
                 .ok()
                 .map(|text| text.trim().to_string())
-                .filter(|stamp| stamp.len() == 19 && *stamp >= newest_time);
+                .filter(|stamp| stamp_instant(stamp, None).is_some_and(|at| at >= newest_at));
             let (last, last_backup) = match note {
                 Some(stamp) => (LastBackup::Unchanged, stamp),
-                None if ids.len() == 1 => (LastBackup::First, newest_time),
+                None if entries.len() == 1 => (LastBackup::First, newest_time),
                 None => (LastBackup::Changed, newest_time),
             };
             listed.push(BackedUpHost {
                 host: host.clone(),
-                versions: ids.len(),
+                versions: entries.len(),
                 newest,
                 last_backup,
                 last,
@@ -634,10 +736,12 @@ fn same_place(a: &Path, b: &Path) -> bool {
         )
 }
 
-/// The local time now, as a version is named.
-fn now_stamp() -> String {
-    chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string()
+/// A version's name for the instant `at`: UTC, with a `Z`.
+fn stamp_of(at: DateTime<Utc>) -> String {
+    at.format(STAMP_FORMAT).to_string() + "Z"
 }
+
+const STAMP_FORMAT: &str = "%Y-%m-%d_%H-%M-%S";
 
 fn version_path(folder: &Path, version: &str) -> PathBuf {
     folder.join(format!("{version}.{VERSION_EXTENSION}"))
@@ -645,12 +749,25 @@ fn version_path(folder: &Path, version: &str) -> PathBuf {
 
 /// The versions kept in `folder`, newest first.
 fn version_ids(folder: &Path) -> Result<Vec<String>, ConfigError> {
+    Ok(version_entries(folder)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect())
+}
+
+/// The versions kept in `folder` with the instant each names, newest
+/// first: by instant, then by the counter, so that a version named in
+/// local time before #163 sorts where its time was, whatever the clock did
+/// since. A local time that happened twice (the clock went back) is taken
+/// as the one nearer the file's modification time; a name that is no time
+/// sorts first-oldest.
+fn version_entries(folder: &Path) -> Result<Vec<(String, DateTime<Utc>)>, ConfigError> {
     let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(io_error(folder)(error)),
     };
-    let mut ids = Vec::new();
+    let mut found = Vec::new();
     for entry in entries {
         let entry = entry.map_err(io_error(folder))?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -660,10 +777,68 @@ fn version_ids(folder: &Path) -> Result<Vec<String>, ConfigError> {
         if id.starts_with('.') || !entry.path().is_file() {
             continue;
         }
-        ids.push(id.to_string());
+        let modified = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .map(DateTime::<Utc>::from);
+        let at = split_id(id).and_then(|(stamp, _)| stamp_instant(stamp, modified));
+        found.push((id.to_string(), at));
     }
-    ids.sort_by(|a, b| natural(b).cmp(&natural(a)));
-    Ok(ids)
+    found.sort_by(|(a, a_at), (b, b_at)| {
+        let key = |id: &str, at: &Option<DateTime<Utc>>| {
+            // At the same instant a UTC name ranks above a local one.
+            (
+                *at,
+                id.contains('Z'),
+                split_id(id).map_or(1, |(_, n)| n),
+                id.to_string(),
+            )
+        };
+        key(b, b_at).cmp(&key(a, a_at))
+    });
+    Ok(found
+        .into_iter()
+        .map(|(id, at)| (id, at.unwrap_or(DateTime::<Utc>::MIN_UTC)))
+        .collect())
+}
+
+/// A version's name split into its time and its counter (1 when none):
+/// `None` for a name that is neither.
+fn split_id(id: &str) -> Option<(&str, u32)> {
+    let is_stamp = |s: &str| {
+        let s = s.strip_suffix('Z').unwrap_or(s);
+        NaiveDateTime::parse_from_str(s, STAMP_FORMAT).is_ok()
+    };
+    if is_stamp(id) {
+        return Some((id, 1));
+    }
+    let (stamp, n) = id.rsplit_once('_')?;
+    (is_stamp(stamp) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| (stamp, n.parse().unwrap_or(0)))
+}
+
+/// The instant a version's time (no counter) names: UTC with a `Z`, else
+/// local time (see [`version_entries`] for a repeated local time).
+fn stamp_instant(stamp: &str, modified: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    if let Some(utc) = stamp.strip_suffix('Z') {
+        return NaiveDateTime::parse_from_str(utc, STAMP_FORMAT)
+            .ok()
+            .map(|naive| naive.and_utc());
+    }
+    let naive = NaiveDateTime::parse_from_str(stamp, STAMP_FORMAT).ok()?;
+    Some(match chrono::Local.from_local_datetime(&naive) {
+        LocalResult::Single(at) => at.with_timezone(&Utc),
+        LocalResult::Ambiguous(first, second) => {
+            let (first, second) = (first.with_timezone(&Utc), second.with_timezone(&Utc));
+            match modified {
+                Some(modified) if (modified - second).abs() < (modified - first).abs() => second,
+                _ => first,
+            }
+        }
+        // A time the clock skipped: as if it were UTC.
+        LocalResult::None => naive.and_utc(),
+    })
 }
 
 /// The lines of `text` that count when comparing: those `ignored` does not
@@ -673,14 +848,6 @@ fn significant<'a>(text: &'a str, ignored: Option<&Regex>) -> Vec<&'a str> {
         .into_iter()
         .filter(|line| ignored.is_none_or(|pattern| !pattern.is_match(line)))
         .collect()
-}
-
-/// A version's sort key, so that `_10` comes after `_9`.
-fn natural(id: &str) -> (&str, u32) {
-    match id.rsplit_once('_') {
-        Some((stamp, n)) if stamp.len() >= 19 => (stamp, n.parse().unwrap_or(0)),
-        _ => (id, 1),
-    }
 }
 
 /// Whether `name` is one plain file name (no separators, not `.`/`..`).

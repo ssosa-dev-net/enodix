@@ -82,14 +82,26 @@ export function outcomeText(outcome: SaveOutcome): string {
     : `Unchanged since version ${when}`;
 }
 
-/** A version's name (`YYYY-MM-DD_HH-MM-SS[_n]`) as a date and time. */
+/**
+ * A version's name as a date and time in local time. Names end in `Z` when
+ * they are UTC (`YYYY-MM-DD_HH-MM-SSZ[_n]`, since #163); older ones are
+ * already local (`YYYY-MM-DD_HH-MM-SS[_n]`).
+ */
 export function versionTime(version: string): string {
-  const match = /^(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})(?:_(\d+))?$/.exec(
-    version,
-  );
+  const match =
+    /^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})(Z)?(?:_(\d+))?$/.exec(
+      version,
+    );
   if (!match) return version;
-  const [, day, h, m, s, n] = match;
-  return `${day} ${h}:${m}:${s}${n ? ` (${n})` : ""}`;
+  const [, y, mo, d, h, mi, s, utc, n] = match;
+  const counter = n ? ` (${n})` : "";
+  if (!utc) return `${y}-${mo}-${d} ${h}:${mi}:${s}${counter}`;
+  const at = new Date(Date.UTC(+y, +mo - 1, +d, +h, +mi, +s));
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return (
+    `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ` +
+    `${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}${counter}`
+  );
 }
 
 export interface PlannedHost {
