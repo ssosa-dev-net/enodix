@@ -18,6 +18,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
+use crate::keymap::{self, KeyAction, ResolvedKey};
+
 /// The preferences file's name inside the data folder.
 const FILE_NAME: &str = "preferences.yaml";
 
@@ -103,7 +105,7 @@ pub const COLOR_NAMES: [&str; 20] = [
 /// The window's shortcuts that can be changed (#24): the action's id and its
 /// default key. Order matters: when two actions end up on one key, the
 /// first listed keeps it.
-pub const SHORTCUT_ACTIONS: [(&str, &str); 10] = [
+pub const SHORTCUT_ACTIONS: [(&str, &str); 11] = [
     ("quick-open", "Ctrl+K"),
     ("switch-tab", "Ctrl+Shift+O"),
     ("close-tab", "Ctrl+Shift+W"),
@@ -114,13 +116,16 @@ pub const SHORTCUT_ACTIONS: [(&str, &str); 10] = [
     ("edit-host", "Ctrl+Shift+E"),
     ("details", "Ctrl+Shift+D"),
     ("command-window", "Ctrl+Shift+Y"),
+    // Arms "send the next key as it is" (#101): the next key goes to the
+    // session raw, so Ctrl+V sends 0x16.
+    ("send-next-key", "Ctrl+Shift+Q"),
 ];
 
 /// Actions whose default key gives way to the user's own bindings (#119): a
 /// snippet key or another action the user put on that chord wins, and the
 /// action is left without a key. A default added after users made their
 /// bindings must never take a key from what they set.
-pub const YIELDING_ACTIONS: [&str; 1] = ["command-window"];
+pub const YIELDING_ACTIONS: [&str; 2] = ["command-window", "send-next-key"];
 
 /// Keys the app keeps for itself, with what each does: copy and paste, the
 /// terminal search, the tab keys, the font size and the side views. No
@@ -335,6 +340,15 @@ pub struct Preferences {
     /// A key that sends a snippet to the active session (#24): chord to
     /// snippet name. A chord an app shortcut uses is not kept.
     pub snippet_keys: BTreeMap<String, String>,
+    /// The keymap (#101): chord to what the key does (a string, a snippet,
+    /// Break or an app action), see [`crate::keymap`].
+    #[serde(default)]
+    pub keymap: BTreeMap<String, KeyAction>,
+    /// Which keymap entries are in force and what a string sends, worked out
+    /// from the rest whenever the preferences are normalised; read-only (the
+    /// interface's copy is ignored) and never written to the file.
+    #[serde(skip_deserializing)]
+    pub keymap_resolved: BTreeMap<String, ResolvedKey>,
 }
 
 impl Default for Preferences {
@@ -366,6 +380,8 @@ impl Default for Preferences {
             custom_colors: BTreeMap::new(),
             shortcuts: BTreeMap::new(),
             snippet_keys: BTreeMap::new(),
+            keymap: BTreeMap::new(),
+            keymap_resolved: BTreeMap::new(),
         }
     }
 }
@@ -433,6 +449,8 @@ impl Preferences {
                 .unwrap_or(defaults.custom_colors),
             shortcuts: read_strings(&mapping, "shortcuts"),
             snippet_keys: read_strings(&mapping, "snippet_keys"),
+            keymap: read_keymap(&mapping),
+            keymap_resolved: BTreeMap::new(),
         }
         .normalized()
     }
@@ -512,6 +530,12 @@ impl Preferences {
                 put(key, serde_norway::to_value(map).map_err(io::Error::other)?);
             }
         }
+        if !preferences.keymap.is_empty() {
+            put(
+                "keymap",
+                serde_norway::to_value(preferences.keymap).map_err(io::Error::other)?,
+            );
+        }
         let text = serde_norway::to_string(&mapping).map_err(io::Error::other)?;
         fs::create_dir_all(data_folder)?;
         let temporary = data_folder.join(format!("{FILE_NAME}.tmp"));
@@ -580,6 +604,34 @@ impl Preferences {
                     .then_some((chord, snippet))
             })
             .collect();
+        // The keymap: readable chords, usable entries; one that clashes is
+        // kept and flagged (`keymap_resolved`), never dropped.
+        let mut keymap = BTreeMap::new();
+        for (chord, action) in std::mem::take(&mut self.keymap) {
+            let Some(chord) = normalize_chord(&chord) else {
+                continue;
+            };
+            let action = match action {
+                KeyAction::Snippet { name } => KeyAction::Snippet {
+                    name: name.trim().to_string(),
+                },
+                KeyAction::Action { id } => KeyAction::Action {
+                    id: id.trim().to_string(),
+                },
+                other => other,
+            };
+            let empty = match &action {
+                KeyAction::Send { text } => text.is_empty(),
+                KeyAction::Snippet { name } => name.is_empty(),
+                KeyAction::Action { id } => id.is_empty(),
+                KeyAction::Break => false,
+            };
+            if !empty {
+                keymap.entry(chord).or_insert(action);
+            }
+        }
+        self.keymap_resolved = keymap::resolve(&keymap, &self.shortcuts, &self.snippet_keys);
+        self.keymap = keymap;
         self
     }
 
@@ -594,9 +646,16 @@ impl Preferences {
                 if let Some(chord) = self.shortcuts.get(*id) {
                     return Some((id.to_string(), chord.clone()));
                 }
-                let held = YIELDING_ACTIONS.contains(id)
-                    && (self.snippet_keys.contains_key(*default)
-                        || self.shortcuts.values().any(|chord| chord == default));
+                // A keymap entry in force is the user's own binding, which
+                // wins over any default key (#101).
+                let mapped = self
+                    .keymap_resolved
+                    .get(*default)
+                    .is_some_and(|key| key.problem.is_none());
+                let held = mapped
+                    || YIELDING_ACTIONS.contains(id)
+                        && (self.snippet_keys.contains_key(*default)
+                            || self.shortcuts.values().any(|chord| chord == default));
                 (!held).then(|| (id.to_string(), default.to_string()))
             })
             .collect()
@@ -612,6 +671,15 @@ impl Preferences {
         }
         .clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
     }
+}
+
+/// The keymap of the file: entries that are no mapping at all are left out.
+fn read_keymap(mapping: &Mapping) -> BTreeMap<String, KeyAction> {
+    read::<BTreeMap<String, Value>>(mapping, "keymap")
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(chord, value)| Some((chord, serde_norway::from_value(value).ok()?)))
+        .collect()
 }
 
 /// The text-to-text map under `key`; entries of another kind are left out.

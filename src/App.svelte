@@ -210,7 +210,19 @@
   import LayoutPanelTop from "@lucide/svelte/icons/layout-panel-top";
   import Trash2 from "@lucide/svelte/icons/trash-2";
   import { askForKeys, givingKeys, keyMark, keysAsked } from "./lib/keys";
-  import { bindingOf, typedLetter } from "./lib/keyBindings";
+  import {
+    activeKeys,
+    bindingOf,
+    mappedKey,
+    markRawKey,
+    typedLetter,
+  } from "./lib/keyBindings";
+  import {
+    armedStep,
+    dispatchMapped,
+    stillArmed,
+    typingElsewhere,
+  } from "./lib/keymapDispatch";
   import {
     allHosts,
     expandSnippet,
@@ -321,6 +333,13 @@
   const terminals: Record<TabId, TerminalSession | null> = {};
   /** Whether the workspace switcher is open. */
   let switcher = $state(false);
+  /**
+   * "Send the next key as it is" (#101) is armed for this tab: the next key
+   * that is not a modifier goes to its session as xterm.js sends it. Ends
+   * with that key, the same key again, a click, the window losing focus,
+   * another tab, a dialog or a session that is no longer connected.
+   */
+  let nextKey = $state<TabId | null>(null);
   /** A switch waiting for the user to keep or close the open sessions. */
   let switching = $state<{
     from: string;
@@ -2405,13 +2424,45 @@
   function shortcut(event: KeyboardEvent): (() => void) | null {
     const tab = layout ? (activePane?.active ?? null) : null;
     {
-      const { shortcuts, snippetKeys } = preferences.current;
-      const bound = bindingOf(
+      const { shortcuts, snippetKeys, keymap, keymapResolved } =
+        preferences.current;
+      const reserved = reservedKeys.list.map((each) => each.chord);
+      const inForce = activeKeys(keymap, keymapResolved);
+      // The user's own mapping wins over the app's default keys (#101).
+      const connected =
+        tab !== null && !!sessions[tab] && states[tab] === "connected";
+      const mapped = dispatchMapped(
         event,
-        shortcuts,
-        snippetKeys,
-        reservedKeys.list.map((each) => each.chord),
+        keymap,
+        keymapResolved,
+        reserved,
+        connected,
       );
+      // A key typed in a text field outside the terminal, or with no
+      // session to send to, is not the mapping's.
+      if (mapped.kind === "pass") return null;
+      // One press, one send: a held key sends nothing more (and does not
+      // reach the device either).
+      if (mapped.kind === "swallow") return () => {};
+      if (mapped.kind === "type") {
+        const chunks = mapped.chunks;
+        return () => void terminals[tab!]?.typeKeys(chunks);
+      }
+      // More than one line is a paste: the paste path and its gates.
+      if (mapped.kind === "paste") {
+        const text = mapped.text;
+        return () => void terminals[tab!]?.pasteKeys(text);
+      }
+      if (mapped.kind === "snippet") {
+        const name = mapped.name;
+        return () => void sendSnippet(name, {}, tab!);
+      }
+      if (mapped.kind === "break")
+        return () => void terminals[tab!]?.sendBreakKey();
+      const bound =
+        mapped.kind === "action"
+          ? { action: mapped.id, snippet: null }
+          : bindingOf(event, shortcuts, snippetKeys, reserved, inForce);
       switch (bound.action) {
         case "quick-open":
           return inventory.workspace ? () => (inventory.palette = true) : null;
@@ -2437,6 +2488,12 @@
           return inventory.selected ? () => showDetails() : null;
         case "command-window":
           return toggleCommandWindow;
+        case "send-next-key":
+          // Pressed again while armed, it cancels.
+          if (nextKey !== null) return () => (nextKey = null);
+          return connected && !typingElsewhere(event)
+            ? () => (nextKey = tab)
+            : null;
       }
       const snippet = bound.snippet;
       if (snippet !== null) {
@@ -2502,6 +2559,40 @@
     return null;
   }
 
+  /** Whether a press is a key of "send the next key as it is". */
+  function shortcutIsNextKey(event: KeyboardEvent): boolean {
+    const { shortcuts, snippetKeys, keymap, keymapResolved } =
+      preferences.current;
+    const reserved = reservedKeys.list.map((each) => each.chord);
+    const mapped = mappedKey(event, keymap, keymapResolved, reserved);
+    if (mapped)
+      return (
+        mapped.action.kind === "action" && mapped.action.id === "send-next-key"
+      );
+    return (
+      bindingOf(
+        event,
+        shortcuts,
+        snippetKeys,
+        reserved,
+        activeKeys(keymap, keymapResolved),
+      ).action === "send-next-key"
+    );
+  }
+
+  // "Send the next key as it is" ends when the window loses its focus or a
+  // click moves the focus: Escape cannot cancel it, as Escape may be the
+  // key to send.
+  function cancelNextKey() {
+    nextKey = null;
+  }
+
+  $effect(() => {
+    if (nextKey === null) return;
+    const tab = nextKey;
+    if (!stillArmed(tab, activePane?.active, states[tab])) nextKey = null;
+  });
+
   // Shortcuts work from anywhere, the terminal included, so they are caught
   // before the focused element sees them.
   function onkeydowncapture(event: KeyboardEvent) {
@@ -2521,6 +2612,31 @@
       closingFiles !== null ||
       joining ||
       closing !== null;
+    if (nextKey !== null) {
+      // The press that comes after "send the next key as it is" goes to the
+      // terminal marked raw, unless it is the key that arms it (a second
+      // press cancels), the focus is not in that terminal, or something is
+      // asking a question.
+      const step = armedStep(
+        event,
+        nextKey,
+        activePane?.active ?? null,
+        !!busy,
+        shortcutIsNextKey(event),
+      );
+      if (step === "raw") {
+        nextKey = null;
+        markRawKey(event);
+        return;
+      }
+      if (step === "swallow") {
+        // A held arming key neither cancels nor arms twice.
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      if (step === "cancel") nextKey = null;
+    }
     const action = zoomShortcut(event) ?? (busy ? null : shortcut(event));
     if (!action) return;
     event.preventDefault();
@@ -2529,7 +2645,12 @@
   }
 </script>
 
-<svelte:window {onkeydowncapture} bind:innerWidth={windowWidth} />
+<svelte:window
+  {onkeydowncapture}
+  onmousedowncapture={cancelNextKey}
+  onblur={cancelNextKey}
+  bind:innerWidth={windowWidth}
+/>
 
 <div class="window">
   <div class="layout" style:grid-template-columns={columns}>
@@ -2657,6 +2778,7 @@
                   "Ctrl+Shift+N",
                 )}
                 windowQuestion={windowQuestionOf(tab)}
+                nextKeyArmed={nextKey === tab}
               />
             {/if}
             {#if groupPasteQuestion?.tab === tab}

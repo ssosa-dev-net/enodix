@@ -77,6 +77,44 @@
     "encoding": "utf-8",
     "environment": null,
     "plan": {
+      "confirm": true,
+      "controls": false,
+      "lineDelayMs": 0,
+      "lines": [
+        "conf t\n",
+        "reload\n"
+      ],
+      "markerRemoved": false,
+      "shown": "conf t\nreload\n",
+      "unencodable": "",
+      "unencodableShown": "",
+      "waitPromptSecs": 0
+    },
+    "text": "conf t\nreload\n"
+  },
+  {
+    "encoding": "utf-8",
+    "environment": "production",
+    "plan": {
+      "confirm": true,
+      "controls": false,
+      "lineDelayMs": 0,
+      "lines": [
+        "conf t\n",
+        "reload\n"
+      ],
+      "markerRemoved": false,
+      "shown": "conf t\nreload\n",
+      "unencodable": "",
+      "unencodableShown": "",
+      "waitPromptSecs": 0
+    },
+    "text": "conf t\nreload\n"
+  },
+  {
+    "encoding": "utf-8",
+    "environment": null,
+    "plan": {
       "confirm": false,
       "controls": false,
       "lineDelayMs": 0,

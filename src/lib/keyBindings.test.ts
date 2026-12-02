@@ -5,7 +5,14 @@
 
 import { describe, expect, test } from "vitest";
 import {
+  activeKeys,
   bindingOf,
+  isModifierKey,
+  isRawKey,
+  mappedKey,
+  markRawKey,
+  type KeyAction,
+  type ResolvedKey,
   chordFor,
   chordOf,
   chordsOf,
@@ -208,5 +215,107 @@ describe("Ctrl+Shift+6 (Ctrl-^)", () => {
       action: null,
       snippet: null,
     });
+  });
+});
+
+// The keymap (#101): a press finds its mapping by the chord, only where the
+// core found no problem with the entry.
+describe("the keymap", () => {
+  const keymap: Record<string, KeyAction> = {
+    F5: { kind: "send", text: "show version\\r" },
+    "Ctrl+Alt+B": { kind: "break" },
+    "Ctrl+V": { kind: "send", text: "^V" },
+    "Ctrl+K": { kind: "send", text: "^K" },
+  };
+  const resolved: Record<string, ResolvedKey> = {
+    F5: { chunks: ["show version", "\r"], paste: null, problem: null },
+    "Ctrl+Alt+B": { chunks: [], paste: null, problem: null },
+    "Ctrl+V": {
+      chunks: [],
+      paste: null,
+      problem: "Ctrl+V is kept by the app: it pastes",
+    },
+    "Ctrl+K": { chunks: ["\x0b"], paste: null, problem: null },
+  };
+
+  test("a function key stands alone", () => {
+    const found = mappedKey(press("F5", "F5"), keymap, resolved);
+    expect(found?.chord).toBe("F5");
+    expect(found?.chunks).toEqual(["show version", "\r"]);
+  });
+
+  test("a chord with Ctrl or Alt finds its mapping", () => {
+    const found = mappedKey(
+      press("b", "KeyB", { ctrl: true, alt: true }),
+      keymap,
+      resolved,
+    );
+    expect(found?.action).toEqual({ kind: "break" });
+  });
+
+  test("plain typing is no chord, mapped or not", () => {
+    expect(mappedKey(press("a", "KeyA"), keymap, resolved)).toBeNull();
+  });
+
+  test("an entry with a problem is not in force", () => {
+    expect(
+      mappedKey(press("v", "KeyV", { ctrl: true }), keymap, resolved),
+    ).toBeNull();
+    expect(Object.keys(activeKeys(keymap, resolved)).sort()).toEqual([
+      "Ctrl+Alt+B",
+      "Ctrl+K",
+      "F5",
+    ]);
+  });
+
+  test("an entry the core has not settled yet is not in force", () => {
+    expect(mappedKey(press("F5", "F5"), keymap, {})).toBeNull();
+  });
+
+  test("the printed key wins over the key's place", () => {
+    // Dvorak: the key at the V position prints K.
+    const found = mappedKey(
+      press("k", "KeyV", { ctrl: true }),
+      keymap,
+      resolved,
+      [],
+    );
+    expect(found?.chord).toBe("Ctrl+K");
+  });
+
+  test("a mapping takes the default key of an action", () => {
+    expect(chordFor("quick-open", {}, {})).toBe("Ctrl+K");
+    expect(chordFor("quick-open", {}, {}, { "Ctrl+K": true })).toBe("");
+    // A moved action keeps its own key.
+    expect(
+      chordFor("quick-open", { "quick-open": "F2" }, {}, { "Ctrl+K": true }),
+    ).toBe("F2");
+  });
+
+  test("send the next key has a default key that yields to the user's", () => {
+    expect(chordFor("send-next-key", {}, {})).toBe("Ctrl+Shift+Q");
+    expect(chordFor("send-next-key", {}, { "Ctrl+Shift+Q": "save" })).toBe("");
+  });
+
+  test("a marked press is known as raw, and a modifier alone is no key", () => {
+    const event = press("v", "KeyV", { ctrl: true });
+    expect(isRawKey(event)).toBe(false);
+    markRawKey(event);
+    expect(isRawKey(event)).toBe(true);
+    expect(isModifierKey(press("Shift", "ShiftLeft", { shift: true }))).toBe(
+      true,
+    );
+    expect(isModifierKey(press("Control", "ControlLeft", { ctrl: true }))).toBe(
+      true,
+    );
+    expect(isModifierKey(press("v", "KeyV", { ctrl: true }))).toBe(false);
+    expect(isModifierKey(press("Escape", "Escape"))).toBe(false);
+  });
+
+  test("the key for the next key as it is is found like any action's", () => {
+    expect(
+      bindingOf(press("Q", "KeyQ", { ctrl: true, shift: true }), {}, {}, [])
+        .action,
+    ).toBe("send-next-key");
   });
 });

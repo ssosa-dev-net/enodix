@@ -24,6 +24,7 @@
   import { gitOutcomeText } from "./jobs";
   import ForwardsMarker from "./ForwardsMarker.svelte";
   import MultiSendWaiting from "./MultiSendWaiting.svelte";
+  import { isRawKey } from "./keyBindings";
   import { isTyping, terminalInput, type TerminalInput } from "./terminalInput";
   import { unserializedModes } from "./handover";
   import { giveKeys } from "./keys";
@@ -208,6 +209,12 @@
      * variables, a group paste), which a move would lose; null: none.
      */
     windowQuestion?: string | null;
+    /**
+     * The window's "send the next key as it is" is armed for this tab
+     * (#101): says so on the terminal. The key itself is marked raw by the
+     * window (`markRawKey`), which this terminal then leaves to xterm.js.
+     */
+    nextKeyArmed?: boolean;
   }
 
   let {
@@ -240,6 +247,7 @@
     onfiles,
     moves = [],
     windowQuestion = null,
+    nextKeyArmed = false,
   }: Props = $props();
 
   /** Written first in a terminal whose earlier output is lost (#84). */
@@ -949,6 +957,8 @@
    * paste was begun for this tab alone (outside the group), whatever the
    * tab is now. */
   let pasteText: (text: string, alone?: boolean) => void = () => {};
+  /** Types keys into the session (set up on mount); see `typeKeys`. */
+  let typeChunks: (chunks: string[]) => void = () => {};
   /** Pastes lines into this session alone (set up on mount). */
   let sendLines: (
     lines: string[],
@@ -995,6 +1005,47 @@
   export function sendText(text: string): boolean {
     if (!session || status.state !== "connected") return false;
     pasteText(text, true);
+    return true;
+  }
+
+  /**
+   * Types `chunks` into this session as keys (a keymap string, #101), each
+   * as its own write of typed input: it reaches the multi-send group, stops
+   * a paste or a snippet's steps, and the core holds it to the rules for
+   * typing, exactly like the keys themselves. Only while connected;
+   * returns whether it was typed.
+   */
+  export function typeKeys(chunks: string[]): boolean {
+    if (!session || status.state !== "connected") return false;
+    typeChunks(chunks);
+    return true;
+  }
+
+  /**
+   * Pastes `text` for a mapped key (#101) whose text has more than one line:
+   * the way a snippet's text goes, through `pasteText` and so the paste
+   * gates (the plan, the group's plan when the tab is a member, the question
+   * on a production host or a multi-line paste). Only while connected;
+   * returns whether it was taken.
+   */
+  export function pasteKeys(text: string): boolean {
+    if (!session || status.state !== "connected") return false;
+    pasteText(text);
+    return true;
+  }
+
+  /**
+   * Sends Break for a mapped key (#101), by the same command as the menu's
+   * Send break. A session that has no break (SSH, a local shell) says so on
+   * the terminal. Returns whether the key was taken (connected).
+   */
+  export function sendBreakKey(): boolean {
+    if (!session || status.state !== "connected") return false;
+    if (session.transport !== "serial" && session.transport !== "telnet") {
+      noteReconnect("--- no break on this kind of session ---");
+      return true;
+    }
+    session.sendBreak();
     return true;
   }
 
@@ -1627,6 +1678,9 @@
         .finally(() => (pastes -= 1));
       return pasting;
     };
+    typeChunks = (chunks) => {
+      for (const chunk of chunks) terminal.input(chunk, true);
+    };
     pasteText = (text: string, alone = false) => {
       if (text === "") return;
       // A member's paste is the group's: planned once for every member.
@@ -1716,6 +1770,10 @@
         if (event.type === "keyup") taken = null;
         return false;
       }
+      // The key after "send the next key as it is" (#101): xterm.js sends
+      // it as it does any key, whatever the app does with it otherwise
+      // (Ctrl+V is then ^V, not a paste).
+      if (isRawKey(event)) return true;
       const action = terminalKey(event);
       if (!action) return true;
       // Also keeps the browser from pasting a second time by itself.
@@ -2377,6 +2435,14 @@
           onclick={closeSearch}>&times;</button
         >
       </form>
+    {/if}
+    {#if nextKeyArmed}
+      <div class="steps-run" role="status" data-next-key-hint>
+        <span class="reason">The next key is sent as it is</span>
+        <span class="hint"
+          >Click, change tab or press the same key again to cancel</span
+        >
+      </div>
     {/if}
     {#if pasteRun}
       <div
