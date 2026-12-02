@@ -3837,6 +3837,18 @@ async function main() {
     step,
   });
 
+  await terminalKeys({
+    evaluate,
+    fillForm,
+    doubleClick,
+    text,
+    status,
+    screen,
+    type,
+    devtools,
+    step,
+  });
+
   await pasteSafety({
     evaluate,
     fillForm,
@@ -6037,6 +6049,167 @@ async function highlighting({ evaluate, fillForm, type, screenshot, step }) {
   await closeRules();
   rmSync(rulesFile);
   step("a broken pattern was reported and skipped; the other rules work");
+}
+
+/**
+ * Keys of the announced terminal type (#109): a host announcing vt100 sends
+ * its own bytes for F1, F5, Home, Delete and the keypad (while the device has
+ * turned application keypad mode on), a linux host the console's, and an
+ * xterm host what xterm.js sends. The test server's `keys` command shows
+ * each chunk it receives in hex.
+ */
+async function terminalKeys({
+  evaluate,
+  fillForm,
+  doubleClick,
+  text,
+  status,
+  screen,
+  type,
+  devtools,
+  step,
+}) {
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${JSON.stringify(selector)})`);
+  const press = async (key, code, windowsVirtualKeyCode) => {
+    const event = { key, code, windowsVirtualKeyCode };
+    await devtools.send("Input.dispatchKeyEvent", {
+      type: "keyDown",
+      ...event,
+    });
+    await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...event });
+  };
+  const keys = {
+    F1: () => press("F1", "F1", 112),
+    F5: () => press("F5", "F5", 116),
+    F12: () => press("F12", "F12", 123),
+    Home: () => press("Home", "Home", 36),
+    End: () => press("End", "End", 35),
+    Delete: () => press("Delete", "Delete", 46),
+    Numpad5: () => press("5", "Numpad5", 101),
+    NumpadEnter: () => press("Enter", "NumpadEnter", 13),
+  };
+  // Each host, what it should have received for the keys in order, nothing
+  // for a key its type does not have.
+  const hosts = [
+    {
+      name: "keys-vt100",
+      type: "vt100",
+      expect: [
+        ["F1", "1b4f50"],
+        ["F5", "1b4f74"],
+        ["F12", null],
+        ["Home", null],
+        ["End", null],
+        ["Delete", "1b5b337e"],
+        ["Numpad5", "1b4f75"],
+        ["NumpadEnter", "1b4f4d"],
+      ],
+    },
+    {
+      name: "keys-linux",
+      type: "linux",
+      expect: [
+        ["F1", "1b5b5b41"],
+        ["F5", "1b5b5b45"],
+        ["F12", "1b5b32347e"],
+        ["Home", "1b5b317e"],
+        ["End", "1b5b347e"],
+        ["Delete", "1b5b337e"],
+        ["Numpad5", "35"],
+        ["NumpadEnter", "0d"],
+      ],
+    },
+    {
+      name: "keys-xterm",
+      type: "xterm-256color",
+      expect: [
+        ["F1", "1b4f50"],
+        ["F5", "1b5b31357e"],
+        ["F12", "1b5b32347e"],
+        ["Home", "1b5b48"],
+        ["End", "1b5b46"],
+        ["Delete", "1b5b337e"],
+        ["Numpad5", "35"],
+        ["NumpadEnter", "0d"],
+      ],
+    },
+  ];
+  for (const host of hosts) {
+    writeFileSync(
+      join(workspace, `${host.name}.yaml`),
+      `address: 127.0.0.1\nport: ${SSH_PORT}\nterminal_type: ${host.type}\n`,
+    );
+    const button = `[data-host="${host.name}.yaml"]`;
+    await until("the host in the tree", () => exists(button));
+    await doubleClick(button);
+    await until("the credentials prompt", async () =>
+      (await text("main h2")).includes(host.name),
+    );
+    await fillForm({ username: USERNAME, password: PASSWORD });
+    await until(
+      "the Connected status",
+      async () => (await status()) === "Connected",
+    );
+    await until("the shell prompt", async () =>
+      (await screen()).includes("test-ssh$"),
+    );
+    // The device turns application keypad mode on, as a menu program does.
+    await type("keys\r");
+    await until("the keys command running", async () =>
+      /keys\s*$/.test((await screen()).trimEnd()),
+    );
+    for (const [name, hex] of host.expect) {
+      const before = (await screen()).match(/key [0-9a-f]+/g)?.length ?? 0;
+      await keys[name]();
+      if (hex === null) {
+        // Nothing is sent: a key that is sent afterwards is the next line.
+        await keys.Delete();
+        await until(`${host.name}: Delete after ${name}`, async () => {
+          const lines = (await screen()).match(/key [0-9a-f]+/g) ?? [];
+          return lines.length === before + 1 && lines.at(-1) === "key 1b5b337e";
+        });
+        continue;
+      }
+      await until(`${host.name}: ${name} sent ${hex}`, async () => {
+        const lines = (await screen()).match(/key [0-9a-f]+/g) ?? [];
+        return lines.length > before && lines.at(-1) === `key ${hex}`;
+      });
+    }
+    await type("q");
+    await until("the prompt after keys", async () =>
+      /q\s*test-ssh\$/.test(await screen()),
+    );
+    step(`a ${host.type} host sent the keys of its terminal type`);
+    // Close the session (answering the question a live one asks) and
+    // forget the host, so later steps find the tree as it was.
+    const tab = await evaluate(
+      `document.querySelector(${JSON.stringify(SHOWN_SESSION)})?.dataset.tab ?? null`,
+    );
+    if (tab === null) fail("no tab shows the keys session");
+    await mouseClick(
+      evaluate,
+      `[data-tab-bar] [data-tab="${tab}"] [data-tab-close]`,
+    );
+    await until(
+      "the keys tab closed or its question",
+      async () =>
+        (await exists("[data-confirm-close]")) ||
+        !(await exists(`.slot[data-tab="${tab}"]`)),
+    );
+    if (await exists("[data-confirm-close]")) {
+      await mouseClick(evaluate, "[data-confirm=close]");
+    }
+    await until(
+      "the keys tab closed",
+      async () => !(await exists(`.slot[data-tab="${tab}"]`)),
+    );
+    rmSync(join(workspace, `${host.name}.yaml`));
+    await until(
+      "the keys host gone from the tree",
+      async () => !(await exists(button)),
+    );
+  }
 }
 
 /**

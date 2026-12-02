@@ -1620,6 +1620,9 @@ struct ShellState {
     line: Vec<u8>,
     /// Set while a flood is running; setting the flag stops it.
     flood: Option<Arc<AtomicBool>>,
+    /// Set by `keys` (#109): each chunk received is shown in hex, one line
+    /// per chunk, until a lone `q`.
+    keys: bool,
     /// In device mode: at the privileged prompt.
     privileged: bool,
     /// In device mode: lines per page of `lines` output (0: no paging).
@@ -1641,6 +1644,7 @@ impl Default for ShellState {
             rows: 0,
             line: Vec::new(),
             flood: None,
+            keys: false,
             privileged: true,
             page_length: PAGE_LENGTH,
             waiting: Waiting::Line,
@@ -1762,6 +1766,14 @@ impl ScriptedShell {
                 } else {
                     session.data(channel, &b"agent: not forwarded\r\n"[..])?;
                 }
+            }
+            // What the keys send: each chunk typed, in hex, as `key <hex>`;
+            // `q` ends it (the smoke test, #109). Like a menu program, it
+            // turns application keypad mode on (`ESC =`), and off at the end.
+            Some("keys") => {
+                state.keys = true;
+                session.data(channel, &[0x1b, b'='][..])?;
+                return Ok(());
             }
             Some("colors") => session.data(channel, COLOR_OUTPUT)?,
             Some("fullscreen") => session.data(channel, FULLSCREEN_OUTPUT)?,
@@ -2781,6 +2793,17 @@ impl Handler for ScriptedShell {
         let delay = *self.quirks.input_delay.lock().unwrap();
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
+        }
+        if let Some(state) = self.channels.get_mut(&channel).filter(|s| s.keys) {
+            if data == b"q" {
+                state.keys = false;
+                let prompt = self.prompt(channel);
+                session.data(channel, [&b"\x1b>q\r\n"[..], &prompt].concat())?;
+            } else {
+                let hex: String = data.iter().map(|byte| format!("{byte:02x}")).collect();
+                session.data(channel, format!("key {hex}\r\n").into_bytes())?;
+            }
+            return Ok(());
         }
         for &byte in data {
             // Enter is CR, LF or CR LF, as a tty's line discipline takes

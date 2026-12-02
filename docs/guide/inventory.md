@@ -121,7 +121,7 @@ These keys can be written in a host file or in a `_folder.yaml`, and the nearest
 | `backup_keep_days` | Config history versions saved longer ago than this many days are deleted, 0 to 36500; 0 keeps all (the newest version always stays) | `0` |
 | `paste_line_delay` | Milliseconds to wait between pasted lines, 0 to 10000, for devices that drop fast input | 0 |
 | `paste_wait_prompt` | Seconds a paste waits, at most, for the device's prompt after each line before it stops, 0 to 3600; `paste_line_delay` is the least wait. 0 does not wait for the prompt | 0 |
-| `terminal_type` | The terminal type the session announces to the device: `xterm-256color`, `xterm`, `vt100`, `ansi` or `linux` | `xterm-256color` |
+| `terminal_type` | The terminal type the session announces to the device: `xterm-256color`, `xterm`, `vt100`, `ansi` or `linux`. It also decides what the function keys, Home, End and the keypad send ([Keys of the terminal type](sessions.md#keys-of-the-terminal-type)) | `xterm-256color` |
 | `backspace` | What the Backspace key sends: `delete` (DEL, `0x7F`) or `control-h` (`^H`, `0x08`), for devices that show `^?` on the line. Only the plain key (also with Shift) changes: Ctrl+Backspace still sends `^H` and Alt+Backspace `ESC DEL`. A session keeps what the host said when it connected | `delete` |
 | `delete_key` | What the Delete key sends: `vt220` (the sequence `ESC [ 3 ~`), `delete` (DEL) or `control-h` | `vt220` |
 

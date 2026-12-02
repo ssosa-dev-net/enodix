@@ -653,6 +653,45 @@ Devices that speak only old SSH algorithms need the **Legacy crypto**
 setting. [Legacy crypto](legacy-crypto.md) explains what it enables and what
 the app shows when negotiation fails.
 
+### Keys of the terminal type
+
+The `terminal_type` setting of a host (`xterm-256color` by default) is what
+the session tells the device it is, and the keys follow it. `xterm-256color`
+and `xterm` send what the terminal does. For the others, the function keys,
+Home, End, Insert, Page Up, Page Down and the keypad send what that type's
+terminfo entry has, so a device that reads them by that type understands
+them:
+
+| Key                 | `vt100`                          | `linux`                       | `ansi`          |
+| ------------------- | -------------------------------- | ----------------------------- | --------------- |
+| F1 to F4            | `ESC O P` to `ESC O S`           | `ESC [ [ A` to `ESC [ [ D`    | nothing         |
+| F5 to F10           | `ESC O t u v l w x`              | `ESC [ [ E`, `ESC [ 17~` to `21~` | nothing     |
+| F11, F12            | nothing                          | `ESC [ 23~`, `ESC [ 24~`      | nothing         |
+| Home                | nothing                          | `ESC [ 1~`                    | `ESC [ H`       |
+| End                 | nothing                          | `ESC [ 4~`                    | nothing         |
+| Insert              | nothing                          | `ESC [ 2~`                    | `ESC [ L`       |
+| Page Up, Page Down  | nothing                          | `ESC [ 5~`, `ESC [ 6~`        | nothing         |
+| Delete              | `ESC [ 3~` (see `delete_key`)    | the same                      | the same        |
+| Arrows              | as the device set cursor keys    | as the device set cursor keys | always `ESC [ A` to `D` |
+
+"Nothing" means the type has no such key, so pressing it sends nothing
+rather than a sequence the device would not know. Shift, Ctrl and Alt do not
+change what these keys send for those three types, as on the real terminals.
+
+The keypad sends its own sequences only on a `vt100` host, and only while
+the device has turned application keypad mode on (a menu program does, with
+`ESC =`): the digits send `ESC O p` to `ESC O y`, Enter `ESC O M`, `+` and
+`,` the VT100's comma `ESC O l`, `-` `ESC O m` and the period `ESC O n`. On
+every other type, and with the mode off, the keypad types its characters.
+The mode is the one of the terminal you type in.
+
+The keys are looked up for each session on its own, so in a multi-send group
+each member gets the bytes of its own terminal type. A session keeps the
+type its host had when it connected: a change to `terminal_type` applies the
+next time it connects. Only SSH and telnet sessions announce a type; a local shell
+and a serial line send what the terminal does. The Backspace key stays the
+`backspace` setting's and Delete the `delete_key` setting's, on every type.
+
 ## Limits
 
 - Quick connect has no keepalive, anti-idle, encoding or port-forward

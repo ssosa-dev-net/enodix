@@ -290,7 +290,9 @@ The core's integration tests and their support, the interface tests, the contain
 - `tests/support/mod.rs` — the session test harness: an SSH server (russh's
   server side with a scripted shell) started inside the test process, plus
   helpers for waiting on output and state (they acknowledge what they read).
-  Its scripted shell has `flood` (endless output until Ctrl+C) and
+  Its scripted shell has `keys` (shows each chunk received as `key <hex>`,
+  turns application keypad mode on, a lone `q` ends it; #109), `flood`
+  (endless output until Ctrl+C) and
   `program` / `program off` (a full-screen program that stays: alternate
   screen, bracketed paste, application cursor keys; #84). Docker is not
   assumed. Public-key auth: it accepts a per-server Ed25519 key

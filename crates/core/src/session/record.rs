@@ -102,7 +102,13 @@ impl SessionRecord {
             host: Some(id.clone()),
             workspace: Some(workspace.root().to_path_buf()),
             safety: resolved.paste_safety(),
-            keys: KeyMap::of(&resolved.settings),
+            keys: match transport {
+                // Only these announce the terminal type (#109).
+                Transport::Ssh | Transport::Telnet => KeyMap::of(&resolved.settings),
+                Transport::Serial | Transport::Local => {
+                    KeyMap::of(&resolved.settings).without_terminal()
+                }
+            },
             role: workspace.host_role(id),
             insecure: None,
         })
@@ -191,17 +197,22 @@ impl SessionRecords {
             .host_in(workspace)
             .and_then(|host| workspace.resolve_host(host))
         {
-            record.keys = KeyMap::of(&resolved.settings);
+            let keys = KeyMap::of(&resolved.settings);
+            record.keys = if record.keys.terminal.is_some() {
+                keys
+            } else {
+                keys.without_terminal()
+            };
         }
     }
 
     /// What `targets` get of `data`, input from the terminal of `origin`
-    /// (#100): the targets that get the same bytes together, in their
+    /// (#100, #109): the targets that get the same bytes together, in their
     /// order of first appearance. Each session's Backspace and Delete keys
     /// are what its host set when it opened (a running session keeps its
     /// own, as with the terminal type), so this never waits on the
-    /// workspace: typing must not. Only a typed lone Backspace or Delete is
-    /// looked up at all.
+    /// workspace: typing must not. Only a typed lone Backspace, Delete or
+    /// special key is looked up at all.
     pub fn route_input(
         &self,
         targets: &[SessionId],
@@ -224,6 +235,8 @@ impl SessionRecords {
                 None => routes.push((vec![target], sends)),
             }
         }
+        // A key the target's terminal type does not have sends nothing.
+        routes.retain(|(_, bytes)| !bytes.is_empty());
         routes
     }
 
