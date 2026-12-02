@@ -406,7 +406,8 @@
       set: (s, v) => ({ ...s, log_timestamps: toFlag(v) }),
       effective: (e) => e.log_timestamps,
       note:
-        "Writes the local time before each line of the session log, for change " +
+        "Writes the time before each line of the session log (the zone is set by " +
+        "Log time zone), for change " +
         "records and incident timelines. Has no effect while logging is off.",
     },
     {

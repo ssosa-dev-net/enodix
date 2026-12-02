@@ -135,17 +135,6 @@ fn is_start_time_name(name: &str) -> bool {
                 .is_some_and(|n| n.parse::<u32>().is_ok()))
 }
 
-/// What the device showed, in a log: without the header and the footer.
-fn body(log: &str) -> String {
-    let text = log
-        .strip_prefix("# Session log\n")
-        .map_or(log, |rest| rest.split_once("\n\n").map_or("", |(_, b)| b));
-    match text.rfind("\n# Ended: ") {
-        Some(at) => text[..at].to_owned(),
-        None => text.to_owned(),
-    }
-}
-
 async fn closed(events: &mut SessionEvents) -> CloseReason {
     match next_state(events).await {
         SessionState::Closed(reason) => reason,
@@ -193,7 +182,7 @@ async fn an_ssh_session_is_logged_by_workspace_tree_path_host_and_start_time() {
     // Plain text: the colour sequences are gone, line ends are `\n`, and the
     // unfinished prompt line is written when the session closes.
     assert_eq!(
-        body(&fs::read_to_string(&files[0]).unwrap()),
+        support::log_body(&fs::read_to_string(&files[0]).unwrap()),
         "test-ssh$ colors\ndown up\ntest-ssh$ lines 2\nline 1\nline 2\ntest-ssh$\n"
     );
     // Nothing else was written anywhere under the log folder.
@@ -251,7 +240,7 @@ async fn hosts_beneath_a_folder_with_logging_off_are_not_logged() {
         "{files:?}"
     );
     assert_eq!(
-        body(&fs::read_to_string(log_root.path().join(&files[0])).unwrap()),
+        support::log_body(&fs::read_to_string(log_root.path().join(&files[0])).unwrap()),
         "test-ssh$ exit\n"
     );
 }
@@ -290,7 +279,7 @@ async fn each_connection_of_a_session_gets_its_own_log() {
         .map(|file| {
             let name = file.file_name().unwrap().to_string_lossy().into_owned();
             assert!(is_start_time_name(&name), "{name}");
-            body(&fs::read_to_string(file).unwrap())
+            support::log_body(&fs::read_to_string(file).unwrap())
         })
         .collect();
     contents.sort();
@@ -354,7 +343,7 @@ async fn a_session_whose_output_is_only_parked_is_read_and_logged_to_the_end() {
     let logged = tokio::time::timeout(4 * WAIT, async {
         loop {
             if let Some(file) = logs_in(&folder).first() {
-                let text = body(&fs::read_to_string(file).unwrap());
+                let text = support::log_body(&fs::read_to_string(file).unwrap());
                 if text.len() >= expected.len() {
                     return text;
                 }
@@ -698,7 +687,7 @@ async fn a_disk_that_keeps_up_gets_every_byte_in_order_and_is_complete_at_close(
         "{}",
         &raw[raw.len().saturating_sub(200)..]
     );
-    let text = body(&raw);
+    let text = support::log_body(&raw);
     let expected: String = std::iter::once(format!("test-ssh$ lines {COUNT}\n"))
         .chain((1..=COUNT).map(|n| format!("line {n}\n")))
         .collect();
@@ -728,7 +717,7 @@ async fn quick_connections_are_logged_by_their_address() {
     let files = logs_in(&log.folder());
     assert_eq!(files.len(), 1, "{files:?}");
     assert_eq!(
-        body(&fs::read_to_string(&files[0]).unwrap()),
+        support::log_body(&fs::read_to_string(&files[0]).unwrap()),
         "test-ssh$ exit\n"
     );
 }
@@ -971,7 +960,7 @@ async fn a_log_starts_with_who_where_and_when_and_ends_with_when_and_why() {
 
     // The device's text follows, then the end and why.
     assert_eq!(
-        body(&text),
+        support::log_body(&text),
         "test-ssh$ lines 1\nline 1\ntest-ssh$\n",
         "{text}"
     );
@@ -979,8 +968,11 @@ async fn a_log_starts_with_who_where_and_when_and_ends_with_when_and_why() {
     assert_eq!(footer.len(), 2, "{footer:?}");
     let ended = moment_of(&footer[0], "Ended: ");
     assert!(started <= ended && ended.with_timezone(&chrono::Local) <= after);
-    assert_eq!(footer[1], "Reason: closed by the user");
-    assert!(text.ends_with("Reason: closed by the user\n"));
+    assert_eq!(
+        footer[1],
+        "Reason: closed by the user (or when the app quit)"
+    );
+    assert!(text.ends_with("Reason: closed by the user (or when the app quit)\n"));
 
     // Never the secret: the device user is named, the password is not.
     assert!(!text.contains(PASSWORD), "{text}");
@@ -1078,7 +1070,7 @@ async fn each_connection_has_its_own_header_and_footer_and_the_header_names_the_
     assert_eq!(
         reasons,
         [
-            "Reason: closed by the user",
+            "Reason: closed by the user (or when the app quit)",
             "Reason: closed by the device (exit status 0)"
         ]
     );
@@ -1126,7 +1118,7 @@ async fn line_timestamps_can_carry_the_zone_or_be_in_utc() {
     let log_root = TempDir::new().unwrap();
     let logs = LogFolder::new(log_root.path());
     let stamp_of = |text: &str| {
-        let first = body(text).lines().next().unwrap().to_owned();
+        let first = support::log_body(text).lines().next().unwrap().to_owned();
         let end = first.find("] ").unwrap();
         first[1..end].to_owned()
     };

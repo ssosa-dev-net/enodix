@@ -1035,9 +1035,9 @@ path>/<host file stem>`, `host_log(&ws, id)` → `Option<SessionLog>`
   secret: `LogDetails::of` reads the target's names, addresses and user
   names, never `SshAuth`. Names are put on one line (`one_line`) so a
   host name cannot fake device output. It ends with a blank line, `Ended`
-  and `Reason` (`reason_text`: `closed by the user`, `closed by the
+  and `Reason` (`reason_text`: `closed by the user (or when the app quit)`, `the shell ended`, `closed by the
   device (exit status n)`, `lost (...)` for `ConnectionLost` and
-  `PortLost`, `failed (...)`). A reconnect or duplicate is a new file, so
+  `PortLost`, `failed (<error kind>, no message: it can hold a path)`). A reconnect or duplicate is a new file, so
   has its own. Both come through the queue and thread of the output: the
   header is the first thing `Writer::run` writes (looked up there, so the
   machine lookup never blocks a runtime worker); the footer is queued by
@@ -1057,7 +1057,7 @@ path>/<host file stem>`, `host_log(&ws, id)` → `Option<SessionLog>`
   operating system user and computer name are from portable code
   (`this_machine`, once: `USERNAME`/`USER`/`LOGNAME`, then
   `COMPUTERNAME`/`HOSTNAME`, `/proc/sys/kernel/hostname`,
-  `/etc/hostname`, the `hostname` command, else `unknown`);
+  `/etc/hostname`, else `unknown`);
   `SessionLog::with_machine` fixes them in tests. The core does not know
   the app's name (`productName` is the shell's): the shell passes name and
   version with `LogFolder::with_app` (from `product_name` and

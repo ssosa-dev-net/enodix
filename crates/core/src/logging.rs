@@ -797,7 +797,7 @@ impl LogDetails {
 }
 
 /// The operating system user and the computer's name, from what every
-/// system sets (the environment, then the files and command that hold the
+/// system sets (the environment, then the files that hold the
 /// name), looked up once.
 fn this_machine() -> &'static (String, String) {
     static MACHINE: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
@@ -815,11 +815,6 @@ fn this_machine() -> &'static (String, String) {
                     .find_map(|file| fs::read_to_string(file).ok())
                     .map(|name| name.trim().to_owned())
                     .filter(|name| !name.is_empty())
-            })
-            .or_else(|| {
-                let output = std::process::Command::new("hostname").output().ok()?;
-                let name = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-                (output.status.success() && !name.is_empty()).then_some(name)
             })
             .unwrap_or_else(|| "unknown".into());
         (one_line(&user), one_line(&computer))
@@ -874,15 +869,24 @@ fn reason_text(reason: &CloseReason) -> String {
         None => String::new(),
     };
     match reason {
-        CloseReason::ClosedLocally => "closed by the user".into(),
-        CloseReason::RemoteExited { exit_status } | CloseReason::LocalExited { exit_status } => {
+        // Also what the manager being dropped (the app quitting) comes to.
+        CloseReason::ClosedLocally => "closed by the user (or when the app quit)".into(),
+        CloseReason::RemoteExited { exit_status } => {
             format!("closed by the device{}", status(exit_status))
+        }
+        CloseReason::LocalExited { exit_status } => {
+            format!("the shell ended{}", status(exit_status))
         }
         CloseReason::ConnectionLost => "lost (connection lost)".into(),
         CloseReason::PortLost { port, reason } => {
             format!("lost (the serial port {port} stopped working: {reason})")
         }
-        CloseReason::Failed(error) => format!("failed ({error})"),
+        // The kind only: the message can hold a key file path.
+        CloseReason::Failed(error) => {
+            let debug = format!("{error:?}");
+            let kind: String = debug.chars().take_while(|c| c.is_alphanumeric()).collect();
+            format!("failed ({kind})")
+        }
     }
 }
 
