@@ -162,13 +162,14 @@ enodix claims support only for these device platforms, each checked by the
 project's [containerlab device suite](docs/dev/containerlab.md) at the version
 shown. Other platforms may work but have not been tested.
 
-| Platform                 | Version       | SSH | Telnet     | Files                             |
-| ------------------------ | ------------- | --- | ---------- | --------------------------------- |
-| Nokia SR Linux           | 24.10.1       | yes | not tested | SFTP                              |
-| Arista cEOS              | 4.36.0.1F     | yes | yes        | SFTP                              |
-| FRRouting                | 10.2.1        | yes | not tested | SFTP                              |
-| Cisco IOS-XE (CSR 1000v) | 17.03.08      | yes | not tested | SCP only (`ip scp server enable`) |
-| Juniper cJunos Evolved   | 25.4R1.13-EVO | yes | not tested | SFTP once its server is on; SCP   |
+| Platform                              | Version        | SSH         | Telnet     | Files                             |
+| ------------------------------------- | -------------- | ----------- | ---------- | --------------------------------- |
+| Nokia SR Linux                        | 24.10.1        | yes         | not tested | SFTP                              |
+| Arista cEOS                           | 4.36.0.1F      | yes         | yes        | SFTP                              |
+| FRRouting                             | 10.2.1         | yes         | not tested | SFTP                              |
+| Cisco IOS-XE (CSR 1000v)              | 17.03.08       | yes         | not tested | SCP only (`ip scp server enable`) |
+| Juniper cJunos Evolved                | 25.4R1.13-EVO  | yes         | not tested | SFTP once its server is on; SCP   |
+| Old OpenSSH, Dropbear (legacy crypto) | 7.5p1, 2022.83 | not yet run | not tested | not tested                        |
 
 Each was checked on 27 November 2026 for login, commands, host keys, large
 output, session logs, jobs and config backups with the built-in platform

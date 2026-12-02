@@ -1,0 +1,34 @@
+/* Dropbear limited to: diffie-hellman-group1-sha1, 3des-cbc, hmac-sha1 and an
+   ssh-rsa host key (SHA-1 signatures). */
+
+/* Key exchange: group 1 only (it is client-only by default). */
+#define DROPBEAR_DH_GROUP1 1
+#define DROPBEAR_DH_GROUP1_CLIENTONLY 0
+#define DROPBEAR_DH_GROUP14_SHA1 0
+#define DROPBEAR_DH_GROUP14_SHA256 0
+#define DROPBEAR_DH_GROUP16 0
+#define DROPBEAR_CURVE25519 0
+#define DROPBEAR_ECDH 0
+
+/* Ciphers: 3DES in CBC mode only. */
+#define DROPBEAR_3DES 1
+#define DROPBEAR_AES128 0
+#define DROPBEAR_AES256 0
+#define DROPBEAR_CHACHA20POLY1305 0
+#define DROPBEAR_ENABLE_CBC_MODE 1
+#define DROPBEAR_ENABLE_CTR_MODE 0
+#define DROPBEAR_ENABLE_GCM_MODE 0
+
+/* MACs: HMAC-SHA1 only. */
+#define DROPBEAR_SHA1_HMAC 1
+#define DROPBEAR_SHA1_96_HMAC 0
+#define DROPBEAR_SHA2_256_HMAC 0
+#define DROPBEAR_SHA2_512_HMAC 0
+
+/* Host key: RSA, signed with SHA-1 ("ssh-rsa"). */
+#define DROPBEAR_RSA 1
+#define DROPBEAR_RSA_SHA1 1
+#define DROPBEAR_RSA_SHA256 0
+#define DROPBEAR_DSS 0
+#define DROPBEAR_ECDSA 0
+#define DROPBEAR_ED25519 0

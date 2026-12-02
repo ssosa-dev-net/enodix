@@ -1,0 +1,32 @@
+/* Dropbear limited to an ssh-dss host key; the rest is modern. */
+
+/* Key exchange: curve25519 and ECDH. */
+#define DROPBEAR_CURVE25519 1
+#define DROPBEAR_ECDH 1
+#define DROPBEAR_DH_GROUP1 0
+#define DROPBEAR_DH_GROUP14_SHA1 0
+#define DROPBEAR_DH_GROUP14_SHA256 0
+#define DROPBEAR_DH_GROUP16 0
+
+/* Ciphers: AES-256 in CTR mode only. */
+#define DROPBEAR_AES256 1
+#define DROPBEAR_AES128 0
+#define DROPBEAR_3DES 0
+#define DROPBEAR_CHACHA20POLY1305 0
+#define DROPBEAR_ENABLE_CTR_MODE 1
+#define DROPBEAR_ENABLE_CBC_MODE 0
+#define DROPBEAR_ENABLE_GCM_MODE 0
+
+/* MACs: HMAC-SHA2-256 only. */
+#define DROPBEAR_SHA2_256_HMAC 1
+#define DROPBEAR_SHA1_HMAC 0
+#define DROPBEAR_SHA1_96_HMAC 0
+#define DROPBEAR_SHA2_512_HMAC 0
+
+/* Host key: DSS only. */
+#define DROPBEAR_DSS 1
+#define DROPBEAR_RSA 0
+#define DROPBEAR_RSA_SHA1 0
+#define DROPBEAR_RSA_SHA256 0
+#define DROPBEAR_ECDSA 0
+#define DROPBEAR_ED25519 0

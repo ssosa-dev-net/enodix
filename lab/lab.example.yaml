@@ -130,3 +130,47 @@ devices:
   #   platform: nxos
   #   address: 172.20.30.16
   #   password_env: ENODIX_LAB_NXOS_PASSWORD
+
+# The legacy SSH nodes of lab/enodix-test.clab.yml (#82, lab/legacy/): an
+# old OpenSSH (7.5p1) and Dropbear (2022.83), each limited to one legacy set.
+# They are not `devices`: no platform checks run on them, only the legacy
+# SSH check (`lab_legacy_ssh`), which logs in with the lab's own login
+# `enodix` and the password in ENODIX_LAB_PASSWORD (what the topology gave
+# the containers), unless `username`, `password_env` or `port` say
+# otherwise. `set` is what the node is limited to:
+#   group1      diffie-hellman-group1-sha1, 3des-cbc, hmac-sha1, ssh-rsa host key
+#   gex1024     diffie-hellman-group-exchange-sha1, 1024-bit moduli only
+#   gex2048     diffie-hellman-group-exchange-sha1, 2048-bit moduli only
+#   dss         ssh-dss host key
+#   aes128-cbc  aes128-cbc only
+#   md5         hmac-md5 only (no switch helps: the system ssh client does)
+# Leave the list out, or any node you did not deploy, and the check skips it.
+legacy_nodes:
+  - name: ossh-group1
+    set: group1
+    address: 172.20.30.21
+  - name: ossh-gex1024
+    set: gex1024
+    address: 172.20.30.22
+  - name: ossh-gex2048
+    set: gex2048
+    address: 172.20.30.23
+  - name: ossh-dss
+    set: dss
+    address: 172.20.30.24
+  - name: ossh-aes128cbc
+    set: aes128-cbc
+    address: 172.20.30.25
+  - name: ossh-md5
+    set: md5
+    address: 172.20.30.26
+  # The same sets on Dropbear (it has no group exchange and no MD5 MAC).
+  - name: dbear-group1
+    set: group1
+    address: 172.20.30.27
+  - name: dbear-dss
+    set: dss
+    address: 172.20.30.28
+  - name: dbear-aes128cbc
+    set: aes128-cbc
+    address: 172.20.30.29
