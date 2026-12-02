@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once};
 
 use enodix_core::credentials::{ProfileAuth, Profiles};
+use enodix_core::files::{BrowserEvent, FileBrowsers};
 use enodix_core::job::{JobStep, JobTarget, SkipReason};
 use enodix_core::session::{
     on_save_key_passphrase, CloseReason, KeyOwner, LoginPrompt, OpenError, SessionEvent,
@@ -17,8 +18,12 @@ use enodix_core::session::{
     TerminalSize, PASSPHRASE_ATTEMPTS,
 };
 use enodix_core::workspace::HostId;
+use russh::MethodKind;
 use support::jobs::{host, profile, Lab};
-use support::{next_prompt, next_state, output_ending_with, TestSshServer, PROMPT, USERNAME};
+use support::{
+    next_prompt, next_state, output_ending_with, TestSshServer, CODE_QUESTION, ONE_TIME_CODE,
+    OTP_USERNAME, PASSWORD, PASSWORD_QUESTION, PROMPT, USERNAME,
+};
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
 const PASSPHRASE: &str = "open sesame";
@@ -91,6 +96,41 @@ async fn a_key_with_no_passphrase_stored_asks_for_it_hidden_and_logs_in() {
     answer(&manager, id, &prompt, PASSPHRASE, "");
 
     connected(&mut events).await;
+}
+
+#[tokio::test]
+async fn a_server_that_takes_no_key_asks_its_own_questions_and_not_the_passphrase() {
+    // As with a key that needs no passphrase: refused, the login goes on
+    // to keyboard-interactive.
+    let server = TestSshServer::start_offering(&[MethodKind::KeyboardInteractive]).await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let key = encrypted_key(&server, &temp);
+    let manager = support::manager();
+    let target = SshTarget {
+        username: OTP_USERNAME.into(),
+        auth: SshAuth::PrivateKey {
+            owner: None,
+            key_file: key,
+            passphrase: None,
+        },
+        ..server.target()
+    };
+    let (id, mut events) = manager.open(SessionTarget::Ssh(target), SIZE);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+
+    let password = next_prompt(&mut events).await;
+    assert!(password.passphrase.is_none(), "{password:?}");
+    assert_eq!(password.questions[0].text, PASSWORD_QUESTION);
+    manager
+        .answer_prompt(id, password.id, vec![PASSWORD.into()])
+        .unwrap();
+    let code = next_prompt(&mut events).await;
+    assert_eq!(code.questions[0].text, CODE_QUESTION);
+    manager
+        .answer_prompt(id, code.id, vec![ONE_TIME_CODE.into()])
+        .unwrap();
+
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
 }
 
 #[tokio::test]
@@ -358,6 +398,55 @@ async fn a_save_that_fails_is_told_in_the_session_without_the_passphrase() {
         shown.contains("does not come from a credential profile"),
         "{shown}"
     );
+}
+
+#[tokio::test]
+async fn a_save_that_fails_is_told_in_the_files_tab_without_the_passphrase() {
+    install_saver();
+    let server = TestSshServer::start().await;
+    let folder = tempfile::TempDir::new().unwrap();
+    server.serve_sftp(folder.path());
+    let temp = tempfile::TempDir::new().unwrap();
+    let key = temp.path().join("locked_files_key");
+    server.write_client_key(&key, Some(PASSPHRASE));
+    let target = SshTarget {
+        username: USERNAME.into(),
+        auth: SshAuth::PrivateKey {
+            owner: Some(Box::new(owner("keyed"))),
+            key_file: key,
+            passphrase: None,
+        },
+        ..server.target()
+    };
+    let browsers = FileBrowsers::new();
+    let (id, mut events) = browsers.open("r1", target, support::known_hosts(), None, None);
+    async fn next(events: &mut tokio::sync::mpsc::UnboundedReceiver<BrowserEvent>) -> BrowserEvent {
+        tokio::time::timeout(support::WAIT, events.recv())
+            .await
+            .expect("the browser went quiet")
+            .expect("the browser ended")
+    }
+    match next(&mut events).await {
+        BrowserEvent::Prompt { prompt } => assert!(prompt.passphrase.is_some()),
+        other => panic!("expected the passphrase question, got {other:?}"),
+    }
+    browsers.answer(id, vec![PASSPHRASE.into(), "profile".into()]);
+
+    // The tab is told why nothing was saved, and the login goes on.
+    match next(&mut events).await {
+        BrowserEvent::Notice { text } => {
+            assert!(
+                text.contains("could not be saved in the profile: the vault is locked"),
+                "{text}"
+            );
+            assert!(!text.contains(PASSPHRASE), "{text}");
+        }
+        other => panic!("expected a notice, got {other:?}"),
+    }
+    assert!(matches!(
+        next(&mut events).await,
+        BrowserEvent::Connected { .. }
+    ));
 }
 
 #[test]

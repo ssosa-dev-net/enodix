@@ -254,7 +254,9 @@ pub enum SshAuth {
         key_file: PathBuf,
         passphrase: Option<String>,
         /// The profile the key comes from, if it does: where "save in the
-        /// profile" saves a passphrase asked for (#121).
+        /// profile" saves a passphrase asked for (#121). Equality compares
+        /// it too: the same key read through two profiles is two logins.
+        /// Nothing compares two key logins today (only `== Prompt`).
         owner: Option<Box<KeyOwner>>,
     },
     /// Public-key authentication with the keys an SSH agent holds: the
@@ -2232,6 +2234,7 @@ impl Link {
             jump_host: None,
             user: user.clone(),
             banners: None,
+            notices: None,
             ids,
         };
         let asker = HostKeyAsker {
@@ -2403,6 +2406,7 @@ pub(crate) async fn open_jump_chain_unattended(
         jump_host: None,
         user: user.clone(),
         banners: None,
+        notices: None,
         ids,
     };
     let asker = HostKeyAsker {
@@ -2461,6 +2465,10 @@ struct Prompter {
     /// Where the login banners of the connections it logs in go: `None`
     /// drops them (jobs, file connections, tunnels).
     banners: Option<ssh::Banners>,
+    /// Where what the login tells the user goes ([`Prompter::notice`]):
+    /// `None` writes it in the pane, as session output; a file connection,
+    /// which has no pane, passes it on as an opening event.
+    notices: Option<mpsc::UnboundedSender<String>>,
     /// Gives each prompt its id; shared with the session's host-key asker.
     ids: QuestionIds,
 }
@@ -2502,6 +2510,10 @@ impl Prompter {
     /// Tells the user something in the pane, in the dim style of the login
     /// banners. Never given a secret.
     fn notice(&self, text: &str) {
+        if let Some(notices) = &self.notices {
+            let _ = notices.send(text.to_owned());
+            return;
+        }
         let line = format!("\x1b[2m--- {text} ---\x1b[0m\r\n");
         let _ = self.events.send(SessionEvent::Output(line.into_bytes()));
     }

@@ -199,8 +199,16 @@ KeysRefused { tried }|KeyNotFound { key, tried }|Failed)`; `CloseReason::offers_
   the session's `SshAuth::PrivateKey` carries: that profile only, and only
   while the owner's workspace is the open one; the saver returns
   `Result<(), String>` and a failure is shown in the pane as a dim notice
-  line, never with the passphrase, and the login goes on). The question is
-  not asked when the server offers no publickey method. Jump hosts ask the
+  line, never with the passphrase, and the login goes on; `Prompter::notice`,
+  whose `notices` channel, when set, takes the text instead: a file
+  connection passes it on as `OpeningEvent::Notice`, the Files tab as
+  `BrowserEvent::Notice`). The question is not asked when the server
+  offers no publickey method: the login goes on as a refused key's does,
+  to keyboard-interactive if offered. `SshAuth`'s equality compares the
+  `owner` too (nothing compares key logins). Shell test:
+  `src-tauri/src/tests/sessions.rs`
+  `a_key_passphrase_the_user_saves_goes_into_the_sessions_profile` (holds
+  `TestApp::owning_saver`, the saver being one per process). Jump hosts ask the
   same way (their prompt name says which; `PassphraseAsk::profile` names the
   profile) and jobs skip a host whose jump host's key needs one too (also
   scripts and enrich jobs, in `tunnelled`). Passphrases are never logged: the
@@ -209,7 +217,7 @@ KeysRefused { tried }|KeyNotFound { key, tried }|Failed)`; `CloseReason::offers_
   `key_needing_passphrase(&SshTarget)` is what jobs check. Tests:
   `key_passphrase.rs` (asked and hidden, wrong asks again, bounded, a
   stale answer, once vs remembered vs stale remembered, the saver, the
-  the saved passphrase going to the session's profile only, the failed-save notice, a jump host's key, job and file job pre-flight and
+  the saved passphrase going to the session's profile only, the failed-save notice in a pane and in the Files tab, a server that takes no key going on to keyboard-interactive, a jump host's key, job and file job pre-flight and
   the skip lifted once remembered); the example server's
   `--encrypted-key <file>` gives the smoke test its encrypted key. Known
   limit: the global memory is shared by every test in a binary, so tests

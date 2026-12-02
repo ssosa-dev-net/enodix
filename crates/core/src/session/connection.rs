@@ -69,6 +69,10 @@ pub enum OpeningEvent {
     /// A login question (a one-time code, a jump host's password): answer
     /// with [`Opening::answer`]. Dropping the opening refuses it.
     Prompt(LoginPrompt),
+    /// Something the login tells the user, that ends nothing (a key
+    /// passphrase that could not be saved in the profile, #121). Never a
+    /// secret.
+    Notice(String),
     /// Logged in. The last event.
     Opened(FileConnection),
     /// It could not be opened. The last event.
@@ -115,6 +119,7 @@ impl FileConnection {
         let (asked_tx, mut asked) = mpsc::unbounded_channel();
         let (answers_tx, answers) = mpsc::unbounded_channel();
         let (decisions_tx, decisions) = mpsc::unbounded_channel();
+        let (notices_tx, mut notices) = mpsc::unbounded_channel();
         let user = UserWait::default();
         let ids = QuestionIds;
         let mut prompter = Prompter {
@@ -124,6 +129,7 @@ impl FileConnection {
             user: user.clone(),
             // A file connection has no terminal to show a banner in.
             banners: None,
+            notices: Some(notices_tx),
             ids,
         };
         let asker = HostKeyAsker {
@@ -148,10 +154,17 @@ impl FileConnection {
                             };
                             let _ = events_tx.send(event);
                         }
+                        Some(notice) = notices.recv() => {
+                            let _ = events_tx.send(OpeningEvent::Notice(notice));
+                        }
                         opened = &mut opening => break opened,
                     }
                 }
             };
+            // What was told as the login ended goes before its outcome.
+            while let Ok(notice) = notices.try_recv() {
+                let _ = events_tx.send(OpeningEvent::Notice(notice));
+            }
             let _ = events_tx.send(match opened {
                 Ok(connected) => OpeningEvent::Opened(FileConnection {
                     connected,
@@ -190,6 +203,7 @@ impl FileConnection {
                     opening.refuse_questions();
                     refused.get_or_insert(ConnectError::QuestionRefused(Box::new(prompt)));
                 }
+                OpeningEvent::Notice(_) => {}
                 OpeningEvent::Opened(connection) => return Ok(connection),
                 OpeningEvent::Failed(error) => {
                     return Err(refused.unwrap_or(ConnectError::Failed(error)))

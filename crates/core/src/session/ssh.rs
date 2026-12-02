@@ -1050,11 +1050,9 @@ async fn authenticate(
             asked = ask_login(username, prompter).await?;
             Login::Password(asked.1.as_str())
         }
-        Login::Passphrase(..) if !offered.contains(&MethodKind::PublicKey) => {
-            // A key cannot log in here: do not ask for what it would not
-            // be used for.
-            return Err(OpenError::AuthenticationFailed);
-        }
+        // A key cannot log in here: its passphrase is not asked for, and
+        // the login goes on as a refused key's does (below).
+        Login::Passphrase(..) if !offered.contains(&MethodKind::PublicKey) => login,
         Login::Passphrase(key_file, owner) => {
             let (key, certificate) = ask_passphrase(key_file, owner, prompter).await?;
             Login::Key(key, certificate)
@@ -1098,7 +1096,15 @@ async fn authenticate(
                 partial_success: false,
             }
         }
-        Login::Passphrase(..) => unreachable!("asked for before the login method is chosen"),
+        // The server takes no key (else it was asked for above): as a key
+        // it refused, keyboard-interactive may still log in.
+        Login::Passphrase(..) => {
+            ask_after_refusal = true;
+            AuthResult::Failure {
+                remaining_methods: offered,
+                partial_success: false,
+            }
+        }
         Login::Key(key, certificate) => {
             ask_after_refusal = true;
             let mut result = None;

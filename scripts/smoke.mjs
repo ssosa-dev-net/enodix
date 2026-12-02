@@ -15034,6 +15034,28 @@ async function agentAndKeyboardInteractive({
   }
   step("a passphrase saved in the profile is not asked for again");
   await sessionAction(evaluate, "disconnect");
+  // The profile holds it, not only this run's memory: its form says a
+  // passphrase is stored.
+  await openProfiles(evaluate);
+  await mouseClick(
+    evaluate,
+    `${profilesDialog} [data-profile="key-asks"] [data-profile-edit]`,
+  );
+  const storedPassphrase = `${profilesDialog} [name=profile-passphrase]`;
+  await until("the key profile's form", () => exists(storedPassphrase));
+  if (
+    (await evaluate(
+      `document.querySelector(${JSON.stringify(storedPassphrase)}).placeholder`,
+    )) !== "Unchanged"
+  ) {
+    fail("the passphrase was not saved in the key-asks profile");
+  }
+  await evaluate(`[...document.querySelectorAll("${profilesDialog} form.profile button")]
+    .find((button) => button.textContent.trim() === "Cancel").click()`);
+  await until("the credentials lists", () =>
+    exists(`${profilesDialog}[data-mode=list]`),
+  );
+  step("the passphrase was saved in the profile the session used");
 
   // The profile names its key, picked from the agent's list (#122): the
   // key is shown with its fingerprint, "only this key" is kept, and the

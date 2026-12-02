@@ -285,6 +285,7 @@
     confirming = null;
     transferQuestion = null;
     error = null;
+    notice = null;
     phase = { kind: "connecting" };
     opened.add(host);
     try {
@@ -307,10 +308,16 @@
       case "prompt":
         prompt = { prompt: event.prompt, key: ++questions };
         break;
+      case "notice":
+        notice = event.text;
+        break;
       case "connected":
         typed = trying;
         show(event.listing);
-        notice = event.notice;
+        // What the login said stays beside why the folder is not the one
+        // asked for.
+        notice =
+          [notice, event.notice].filter((said) => said).join("; ") || null;
         phase = { kind: "connected" };
         break;
       case "transferOnly":
