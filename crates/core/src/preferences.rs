@@ -305,6 +305,16 @@ pub struct Preferences {
     /// none, as it starts. A preference, not a workspace setting: a shared
     /// workspace must not choose a folder on someone's disk.
     pub config_git_repository: String,
+    /// Where session logs are written (#151), a full path on this computer.
+    /// Empty: the app's own folder, as it starts. A preference of this
+    /// computer: a workspace may only suggest a folder, which counts after
+    /// the user's yes (`logging::choose_root`).
+    pub log_folder: String,
+    /// How each log file is named (#151): text and `{host}`, `{address}`,
+    /// `{protocol}`, `{user}`, `{ticket}`, `{date}`, `{time}` and the parts
+    /// of the date and time (`logging::LogNameTemplate`). Empty: the
+    /// default, `{date}_{time}`.
+    pub log_file_name: String,
     /// The git store (#163) commits configurations with their secrets
     /// masked. On as it starts.
     pub config_git_mask_secrets: bool,
@@ -347,6 +357,8 @@ impl Default for Preferences {
             button_bar_hidden: false,
             local_shell: String::new(),
             config_git_repository: String::new(),
+            log_folder: String::new(),
+            log_file_name: String::new(),
             config_git_mask_secrets: true,
             config_export_mask_secrets: false,
             color_scheme: ColorScheme::Default,
@@ -403,6 +415,8 @@ impl Preferences {
             local_shell: read(&mapping, "local_shell").unwrap_or(defaults.local_shell),
             config_git_repository: read(&mapping, "config_git_repository")
                 .unwrap_or(defaults.config_git_repository),
+            log_folder: read(&mapping, "log_folder").unwrap_or(defaults.log_folder),
+            log_file_name: read(&mapping, "log_file_name").unwrap_or(defaults.log_file_name),
             config_git_mask_secrets: read(&mapping, "config_git_mask_secrets")
                 .unwrap_or(defaults.config_git_mask_secrets),
             config_export_mask_secrets: read(&mapping, "config_export_mask_secrets")
@@ -466,6 +480,8 @@ impl Preferences {
             "config_git_repository",
             Value::String(preferences.config_git_repository),
         );
+        put("log_folder", Value::String(preferences.log_folder));
+        put("log_file_name", Value::String(preferences.log_file_name));
         put(
             "config_git_mask_secrets",
             preferences.config_git_mask_secrets.into(),
@@ -520,6 +536,13 @@ impl Preferences {
         };
         self.local_shell = self.local_shell.trim().to_string();
         self.config_git_repository = self.config_git_repository.trim().to_string();
+        self.log_folder = self.log_folder.trim().to_string();
+        // A template that does not parse is not kept (the Settings panel
+        // says why before it is saved).
+        self.log_file_name = self.log_file_name.trim().to_string();
+        if crate::logging::LogNameTemplate::parse(&self.log_file_name).is_err() {
+            self.log_file_name = String::new();
+        }
         self.custom_colors = self
             .custom_colors
             .into_iter()

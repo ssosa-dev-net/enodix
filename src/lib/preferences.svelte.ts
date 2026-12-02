@@ -54,6 +54,12 @@ export interface Preferences {
   /** A local git repository each config backup run is committed to (#163);
    * empty: none. */
   configGitRepository: string;
+  /** The folder session logs go to (#151), a full path; empty: the app's
+   * own. */
+  logFolder: string;
+  /** How log files are named (#151), a template of text and `{fields}`;
+   * empty: `{date}_{time}`. */
+  logFileName: string;
   /** The git store commits configurations with secrets masked (#163). */
   configGitMaskSecrets: boolean;
   /** A configuration saved or copied out of the history is masked (#163). */
@@ -115,6 +121,8 @@ export const preferences = $state({
     buttonBarHidden: false,
     localShell: "",
     configGitRepository: "",
+    logFolder: "",
+    logFileName: "",
     configGitMaskSecrets: true,
     configExportMaskSecrets: false,
     colorScheme: "default",

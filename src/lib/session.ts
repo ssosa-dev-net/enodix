@@ -704,6 +704,14 @@ function stopSession(id: number, command: string): Promise<number> {
   return queued ? queued.then(stop) : Promise.resolve(stop());
 }
 
+/**
+ * Whether a session to `target` is logged to a file named with a
+ * `{ticket}` (#151): the window asks for one before it opens the session.
+ */
+export function logTicketNeeded(target: ConnectTarget): Promise<boolean> {
+  return invoke<boolean>("log_ticket_needed", { target });
+}
+
 /** A session just opened, as the shell returns it. */
 interface Opened {
   id: number;
@@ -724,6 +732,9 @@ export async function openSession(
   tab: TabId,
   size: TerminalSize,
   handlers: SessionHandlers,
+  /** What the user answered when asked for the log file name's ticket
+   * (#151); null: not asked, or no ticket. */
+  ticket: string | null = null,
 ): Promise<Session> {
   let current: ReturnType<typeof channels>;
   let id: number;
@@ -750,6 +761,7 @@ export async function openSession(
             name: source.name,
             title: source.title,
             size,
+            ticket,
             ...eventsOf(current),
           })
         : await invoke<Opened>("session_duplicate", {

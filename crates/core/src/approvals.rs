@@ -14,6 +14,11 @@
 //! - a host's `backup_on_login` setting: it sends those commands on a
 //!   second channel at every login.
 //!
+//! A third thing is approved the same way: a log folder the workspace
+//! suggests (`log_folder` in its `_workspace.yaml`, #151), because session
+//! logs can hold what a device shows, secrets included, and must not be
+//! written where a workspace says without the user's yes ([`LogFolderKey`]).
+//!
 //! Neither is used until the user has said so on this computer. A
 //! definition is approved by its [digest](PlatformDefinition::digest), so
 //! any change to it (a command, a pattern, a name) asks again; the same
@@ -89,9 +94,22 @@ pub struct LoginBackupKey {
     pub profile: Option<String>,
 }
 
+/// A log folder a workspace suggested that the user approved (#151): this
+/// workspace (by id) and this very path. The workspace writes the path, so
+/// a changed path, or the same files opened as another workspace, ask again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogFolderKey {
+    /// The workspace's id (`_workspace.yaml`).
+    pub workspace: String,
+    /// The folder, as the workspace wrote it.
+    pub path: String,
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Kept {
+    #[serde(default)]
+    log_folders: Vec<LogFolderKey>,
     #[serde(default)]
     platforms: Vec<ApprovedPlatform>,
     #[serde(default)]
@@ -254,6 +272,20 @@ impl Approvals {
     /// The definitions approved, in the order they were.
     pub fn approved_platforms(&self) -> Vec<ApprovedPlatform> {
         self.kept().platforms
+    }
+
+    /// Whether session logs may go to the folder `key` names (#151).
+    pub fn log_folder_approved(&self, key: &LogFolderKey) -> bool {
+        self.kept().log_folders.contains(key)
+    }
+
+    /// Approves logs going to `key`'s folder from now on.
+    pub fn approve_log_folder(&self, key: LogFolderKey) -> io::Result<()> {
+        self.update(|kept| {
+            if !kept.log_folders.contains(&key) {
+                kept.log_folders.push(key);
+            }
+        })
     }
 
     /// Whether backups on login of `key`'s host are approved.

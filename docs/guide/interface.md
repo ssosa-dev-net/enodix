@@ -249,7 +249,8 @@ it, and the terminals in tabs and split panes.
   no button of its own any more: each side view, fold the side view, new
   host or folder, a new local shell, both imports, switch workspace, Preferences, platform
   definitions, highlight rules, Python setup.
-- **Questions**: those about one terminal (host key, login questions,
+- **Questions**: those about one terminal (host key, login questions, the
+  ticket for the log file's name,
   paste confirmation, a snippet's variables, a snippet's steps, closing a
   live tab, joining multi-send) cover only that terminal's pane; the other panes stay usable.
   So do a Files tab's (its login, host key, names, production, upload

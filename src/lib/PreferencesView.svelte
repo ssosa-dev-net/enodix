@@ -28,6 +28,7 @@
   import { openView } from "./views";
   import { pickWorkspaceFolder } from "./workspace";
   import { checkNow, describeStatus, updates } from "./updates.svelte";
+  import LogSettings from "./LogSettings.svelte";
   import VaultSection from "./VaultSection.svelte";
   import PythonSection from "./PythonSection.svelte";
 
@@ -579,6 +580,8 @@
     {#if preferences.error}
       <p class="error" role="alert">{preferences.error}</p>
     {/if}
+
+    <LogSettings />
 
     <VaultSection />
 

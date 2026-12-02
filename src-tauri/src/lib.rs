@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use enodix_core::app_state::{resolved_path, AppState, KnownWorkspace};
+use enodix_core::app_state::{resolved_path, same_folder, AppState, KnownWorkspace};
 use enodix_core::approvals::Approvals;
 use enodix_core::configs::{
     BackedUpHost, ConfigSearch, ConfigSearchResults, ConfigStore, ConfigVersion, HostComparison,
@@ -46,7 +46,10 @@ use enodix_core::layout::{
     InputOrigin, LayoutError, LayoutStore, Offered, PaneId, Released, RestoredTab, SavedTab, Split,
     TabId, View, WindowId, WindowView, Windows,
 };
-use enodix_core::logging::{LogFolder, SessionLog};
+use enodix_core::logging::{
+    approve_suggestion, choose_root, LogFolder, LogNameTemplate, LogRoot, Migrated, SessionLog,
+    DEFAULT_TEMPLATE, FIELDS,
+};
 use enodix_core::paste::{
     confirm_joining, is_mouse_report, is_typing, GatedGroupPastePlan, GatedPastePlan, PasteGate,
     PasteRefused, PasteSafety, PasteToken, SessionNow,
@@ -242,8 +245,14 @@ struct Shell {
     layouts: LayoutStore,
     /// Held while `state.yaml` is read, changed and written back.
     app_state: Mutex<()>,
-    /// Where session logs go: per user, outside every workspace.
+    /// Where session logs go: per user, outside every workspace. The
+    /// app's own folder; [`Shell::log_folder`] is what applies now (the
+    /// user's folder and file name template, a workspace's approved
+    /// suggestion).
     logs: LogFolder,
+    /// The log folder and file name template of the preferences (#151),
+    /// as last saved.
+    log_preferences: Mutex<(String, String)>,
     /// The keychain, or the vault once its file exists (locked until the
     /// interface's unlock screen unlocks it).
     credentials: Arc<ActiveStore>,
@@ -271,6 +280,64 @@ impl Shell {
         WorkspaceGuard(guard)
     }
 
+    /// The log folder for sessions of `workspace` (none: a quick connection
+    /// with no workspace open): the user's folder, else the one the
+    /// workspace suggests that the user approved, else the app's own, with
+    /// the user's file name template. Takes no workspace lock, so it may be
+    /// called under one.
+    fn log_folder(&self, workspace: Option<&Workspace>) -> LogFolder {
+        let (folder, name) = self
+            .log_preferences
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let root = choose_root(self.logs.root(), &folder, workspace, &self.approvals);
+        let template = LogNameTemplate::parse(&name).unwrap_or_default();
+        self.logs
+            .clone()
+            .with_root(root.folder)
+            .with_name_template(template)
+    }
+
+    /// Moves the logs `workspace` wrote before logs were kept apart by
+    /// workspace id (#151) to its folder now, unless another workspace
+    /// known here has a folder of the same name (whose they are cannot be
+    /// told). What is left, and why, is said on stderr.
+    fn migrate_logs(&self, workspace: &Workspace) {
+        let others: Vec<PathBuf> = {
+            let _held = self
+                .app_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            AppState::load(&self.data_folder)
+                .known_workspaces(None)
+                .into_iter()
+                .map(|known| known.path)
+                .filter(|path| !same_folder(path, workspace.root()))
+                .collect()
+        };
+        // Both folders the logs could be in: the app's own, and the user's
+        // choice.
+        let mut folders = vec![self.log_folder(Some(workspace))];
+        let own = self.logs.clone();
+        if folders[0].root() != own.root() {
+            folders.push(own);
+        }
+        for logs in folders {
+            match logs.migrate_workspace_logs(workspace, &others) {
+                Migrated::Nothing | Migrated::Moved { .. } => {}
+                Migrated::Shared { folder } => eprintln!(
+                    "the logs in {} may belong to more than one workspace (their folders share the name), so they stay; move them by hand into the folder of the one they belong to",
+                    folder.display()
+                ),
+                Migrated::Left { from, files, reason } => eprintln!(
+                    "{files} log file(s) stay in {}: {reason}",
+                    from.display()
+                ),
+            }
+        }
+    }
+
     /// Makes `workspace` the open one and watches its folder, so that
     /// changes from outside (a git pull, an editor) reach the interface.
     fn open(&self, app: &AppHandle, mut workspace: Workspace) -> WorkspaceView {
@@ -278,6 +345,8 @@ impl Shell {
         // folder if it has none yet). Without one they stay under its path;
         // the interface shows why with the files that could not be loaded.
         let unprepared = prepare_workspace(&*self.credentials, &mut workspace).err();
+        // Moving old logs may touch a share: after the open, off its path.
+        let for_logs = workspace.clone();
         // Hosts whose config history changed folder (#127) get theirs
         // before anything reads it; what stays is said on stderr.
         let claimed = app
@@ -287,6 +356,12 @@ impl Shell {
         let root = workspace.root().to_path_buf();
         answer_for(app, &workspace);
         *self.workspace() = Some(workspace);
+        {
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                app.state::<Shell>().migrate_logs(&for_logs);
+            });
+        }
         // The plans on screen were the other workspace's (#121).
         if let Some(plans) = app.try_state::<JobPlans>() {
             plans.lock().clear();
@@ -525,7 +600,7 @@ enum ConnectTarget {
     Local { shell: Option<String> },
     /// A host of the open workspace through the system's ssh client in a
     /// local shell (#27): for a device the app's own SSH cannot negotiate
-    /// with. Marked insecure; not logged.
+    /// with. Marked insecure; logged like the host's other sessions (#151).
     SystemSsh { id: HostId },
 }
 
@@ -928,7 +1003,7 @@ fn relocate<T>(
     let carried = history::carry(
         workspace,
         &moved.hosts,
-        &shell.logs,
+        &shell.log_folder(Some(workspace)),
         &app.state::<Configs>().0,
         Some(history::Sessions {
             manager: &app.state::<SessionManager>(),
@@ -2900,6 +2975,7 @@ async fn session_open(
     on_backup: Channel<LoginBackupOutcome>,
     python: State<'_, Arc<python::PythonSetup>>,
     preferred: State<'_, UserPreferences>,
+    ticket: Option<String>,
 ) -> Result<Opened, String> {
     let window = calling_window(&window)?;
     // A tab a restored layout made opens no session until the core has
@@ -2917,7 +2993,7 @@ async fn session_open(
             legacy_crypto,
             terminal_type,
         } => {
-            let log = Some(shell.logs.quick_log(&host));
+            let log = Some(quick_log(&shell, &host, ticket.as_deref()));
             let quick = QuickSsh {
                 host,
                 port,
@@ -2947,7 +3023,7 @@ async fn session_open(
             jump_host,
             terminal_type,
         } => {
-            let log = Some(shell.logs.quick_log(&host));
+            let log = Some(quick_log(&shell, &host, ticket.as_deref()));
             let quick = QuickTelnet {
                 host,
                 port,
@@ -2968,7 +3044,7 @@ async fn session_open(
             )
         }
         ConnectTarget::QuickSerial { port, parameters } => {
-            let log = Some(shell.logs.quick_log(&port));
+            let log = Some(quick_log(&shell, &port, ticket.as_deref()));
             let target = SessionTarget::Serial(SerialTarget { port, parameters });
             (
                 Made::Quick(target),
@@ -3007,20 +3083,51 @@ async fn session_open(
             let record = SessionRecord::for_host(workspace, &id, Transport::Local, &name, &title)
                 .unwrap_or_else(|| SessionRecord::new(&name, &title))
                 .insecure(SYSTEM_SSH_WARNING);
-            // Not logged: it is not an enodix session to a device.
-            (Made::Quick(target), OpenOptions::default(), record)
+            // Logged like any session (#129, #151): what the terminal shows.
+            // Its address and protocol are the host's, not the program's.
+            let options = OpenOptions {
+                log: shell
+                    .log_folder(Some(workspace))
+                    .host_log(workspace, &id)
+                    .map(|log| {
+                        log.describing("system ssh", &host.host)
+                            .with_ticket(ticket.as_deref())
+                    }),
+                ..OpenOptions::default()
+            };
+            (Made::Quick(target), options, record)
         }
         ConnectTarget::Host { id, credentials } => {
             let typed = credentials
                 .map(|Prompted { username, password }| TypedLogin { username, password });
-            host_made(&shell, &configs, id, HostWay::Ssh { typed }, &name, &title)?
+            host_made(
+                &shell,
+                &configs,
+                id,
+                HostWay::Ssh { typed },
+                &name,
+                &title,
+                ticket.as_deref(),
+            )?
         }
-        ConnectTarget::Telnet { id } => {
-            host_made(&shell, &configs, id, HostWay::Telnet, &name, &title)?
-        }
-        ConnectTarget::Serial { id } => {
-            host_made(&shell, &configs, id, HostWay::Serial, &name, &title)?
-        }
+        ConnectTarget::Telnet { id } => host_made(
+            &shell,
+            &configs,
+            id,
+            HostWay::Telnet,
+            &name,
+            &title,
+            ticket.as_deref(),
+        )?,
+        ConnectTarget::Serial { id } => host_made(
+            &shell,
+            &configs,
+            id,
+            HostWay::Serial,
+            &name,
+            &title,
+            ticket.as_deref(),
+        )?,
     };
     let (encrypted, transport) = match &made {
         Made::Quick(target) | Made::Host(HostSession { target, .. }) => {
@@ -3074,6 +3181,16 @@ enum Made {
     Host(HostSession),
 }
 
+/// Where a quick connection to `name` is logged: the log folder and file
+/// names of the preferences, `ticket` being what the user was asked.
+fn quick_log(shell: &Shell, name: &str, ticket: Option<&str>) -> SessionLog {
+    let workspace = shell.workspace();
+    shell
+        .log_folder(workspace.as_ref())
+        .quick_log(name)
+        .with_ticket(ticket)
+}
+
 /// A quick connection is always logged, and backs nothing up. Its
 /// terminal shows the login banner (#134).
 fn quick_options(log: Option<SessionLog>) -> OpenOptions {
@@ -3117,6 +3234,7 @@ fn host_made(
     way: HostWay,
     name: &str,
     title: &str,
+    ticket: Option<&str>,
 ) -> Result<(Made, OpenOptions, SessionRecord), String> {
     let guard = shell.workspace();
     let workspace = guard.as_ref().ok_or("no workspace is open")?;
@@ -3124,7 +3242,7 @@ fn host_made(
     let session = profiles
         .host_session(&id, way)
         .map_err(|error| error.to_string())?;
-    let options = host_options(shell, configs, &profiles, &session);
+    let options = host_options(shell, configs, &profiles, &session, ticket);
     let transport = session.target.transport();
     let record = SessionRecord::for_host(workspace, &id, transport, name, title)
         .unwrap_or_else(|| SessionRecord::new(name, title));
@@ -3140,6 +3258,7 @@ fn host_options(
     configs: &Configs,
     profiles: &Profiles<'_>,
     session: &HostSession,
+    ticket: Option<&str>,
 ) -> OpenOptions {
     let workspace = profiles.workspace();
     let host = session.origin.host();
@@ -3164,7 +3283,10 @@ fn host_options(
         Transport::Telnet | Transport::Serial | Transport::Local => Vec::new(),
     };
     OpenOptions {
-        log: shell.logs.host_log(workspace, host),
+        log: shell
+            .log_folder(Some(workspace))
+            .host_log(workspace, host)
+            .map(|log| log.with_ticket(ticket)),
         when_connected,
         // A terminal shows the login banner (#134); the backup's channel
         // or connection does not.
@@ -3184,7 +3306,9 @@ fn host_options(
 #[tauri::command]
 fn logs_open_folder(app: AppHandle, shell: State<'_, Shell>, id: HostId) -> Result<(), String> {
     let folder = read(&shell, |workspace| {
-        shell.logs.create_host_folder(workspace, &id)
+        shell
+            .log_folder(Some(workspace))
+            .create_host_folder(workspace, &id)
     })?
     .map_err(|error| format!("cannot create the log folder: {error}"))?;
     let opened = if enodix_core::opener::in_a_bundle() {
@@ -3196,6 +3320,99 @@ fn logs_open_folder(app: AppHandle, shell: State<'_, Shell>, id: HostId) -> Resu
             .map_err(|error| error.to_string())
     };
     opened.map_err(|error| format!("cannot open the log folder {}: {error}", folder.display()))
+}
+
+/// What the Settings panel shows of where logs go (#151).
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LogSettings {
+    /// The app's own folder, where logs go with nothing chosen.
+    default_folder: String,
+    /// The folder logs go to now, and whose choice it is.
+    root: LogRoot,
+    /// The fields a file name may use, with what each is.
+    fields: Vec<(String, String)>,
+    /// The default file name template.
+    default_template: String,
+}
+
+/// Where logs go now: the user's folder, a workspace's approved
+/// suggestion, or the app's own, and what the open workspace suggests.
+#[tauri::command]
+fn log_settings(shell: State<'_, Shell>) -> LogSettings {
+    let folder = shell
+        .log_preferences
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .0
+        .clone();
+    let guard = shell.workspace();
+    let root = choose_root(shell.logs.root(), &folder, guard.as_ref(), &shell.approvals);
+    LogSettings {
+        default_folder: shell.logs.root().display().to_string(),
+        root,
+        fields: FIELDS
+            .iter()
+            .map(|(name, what)| ((*name).to_owned(), (*what).to_owned()))
+            .collect(),
+        default_template: DEFAULT_TEMPLATE.to_owned(),
+    }
+}
+
+/// Approves the log folder the open workspace suggests, as the user was
+/// shown it (`path`): from then on, with no folder of the user's own, logs
+/// go there.
+#[tauri::command]
+fn log_folder_approve(shell: State<'_, Shell>, path: String) -> Result<(), String> {
+    let guard = shell.workspace();
+    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    approve_suggestion(workspace, &path, &shell.approvals)
+}
+
+/// A file name template read: an example file name for it, or why it is
+/// not one.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LogNamePreview {
+    example: Option<String>,
+    error: Option<String>,
+}
+
+#[tauri::command]
+fn log_file_name_preview(template: String) -> LogNamePreview {
+    match LogNameTemplate::parse(&template) {
+        Ok(template) => LogNamePreview {
+            example: Some(template.example()),
+            error: None,
+        },
+        Err(error) => LogNamePreview {
+            example: None,
+            error: Some(error),
+        },
+    }
+}
+
+/// Whether a session to `target` is logged to a file named with a
+/// `{ticket}`: the window then asks for one before it opens the session.
+#[tauri::command]
+fn log_ticket_needed(shell: State<'_, Shell>, target: ConnectTarget) -> bool {
+    let guard = shell.workspace();
+    let logs = shell.log_folder(guard.as_ref());
+    if !logs.uses_ticket() {
+        return false;
+    }
+    match target {
+        ConnectTarget::Quick { .. }
+        | ConnectTarget::QuickTelnet { .. }
+        | ConnectTarget::QuickSerial { .. } => true,
+        ConnectTarget::Local { .. } => false,
+        ConnectTarget::Host { id, .. }
+        | ConnectTarget::Telnet { id }
+        | ConnectTarget::Serial { id }
+        | ConnectTarget::SystemSsh { id } => guard
+            .as_ref()
+            .is_some_and(|workspace| logs.host_log(workspace, &id).is_some()),
+    }
 }
 
 /// The web links of the host `id`, each with the URL it opens or why it
@@ -3451,7 +3668,7 @@ async fn session_reconnect(
                     }
                     let options = open
                         .as_ref()
-                        .map(|profiles| host_options(&shell, &configs, profiles, &host))
+                        .map(|profiles| host_options(&shell, &configs, profiles, &host, None))
                         .unwrap_or_default();
                     let note = host.note.clone();
                     Some((Some((host, options)), note.unwrap_or_default()))
@@ -4491,6 +4708,9 @@ fn adopt_preferences(
     current: &mut Preferences,
     next: Preferences,
 ) -> Result<Preferences, String> {
+    if let Err(error) = LogNameTemplate::parse(&next.log_file_name) {
+        return Err(format!("the log file name is not valid: {error}"));
+    }
     let next = next.normalized();
     next.save(&shell.data_folder)
         .map_err(|error| format!("the preferences could not be saved: {error}"))?;
@@ -4502,6 +4722,11 @@ fn adopt_preferences(
         .0
         .set_git_masking(next.config_git_mask_secrets);
     // Saved: from here on these are the preferences, whatever the frame does.
+    *shell
+        .log_preferences
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) =
+        (next.log_folder.clone(), next.log_file_name.clone());
     *current = next.clone();
     if theme_changed {
         for window in app.webview_windows().values() {
@@ -5299,6 +5524,10 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 .0
                 .set_git_masking(preferences.config_git_mask_secrets);
             let theme = window_theme(preferences.theme);
+            let log_preferences = (
+                preferences.log_folder.clone(),
+                preferences.log_file_name.clone(),
+            );
             app.manage(UserPreferences(Mutex::new(preferences)));
             let program_folder = std::env::current_exe()?
                 .parent()
@@ -5335,6 +5564,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 layouts: LayoutStore::new(data_folder.clone()),
                 data_folder,
                 app_state: Mutex::new(()),
+                log_preferences: Mutex::new(log_preferences),
                 logs: LogFolder::new(log_folder).with_app(
                     &product_name(app.handle()),
                     &app.package_info().version.to_string(),
@@ -5531,6 +5761,10 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             secret_save,
             secret_delete,
             host_login,
+            log_settings,
+            log_folder_approve,
+            log_file_name_preview,
+            log_ticket_needed,
             session_open,
             session_write,
             session_paste_stop,

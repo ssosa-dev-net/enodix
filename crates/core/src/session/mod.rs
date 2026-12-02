@@ -1450,7 +1450,21 @@ impl SessionManager {
         let parent = parent_commands(&sessions, entry.channel_of);
         let entry = sessions.get_mut(&id).expect("just found");
         entry.target = session.target;
+        // The ticket the user gave when the session opened (#151) names the
+        // files of its later connections too.
+        let ticket = entry
+            .options
+            .log
+            .as_ref()
+            .and_then(|log| log.ticket().map(str::to_owned));
         entry.options = options;
+        if ticket.is_some() {
+            entry.options.log = entry
+                .options
+                .log
+                .take()
+                .map(|log| log.with_ticket(ticket.as_deref()));
+        }
         entry.origin = Some(session.origin);
         Ok(self.start(id, entry, size, parent))
     }

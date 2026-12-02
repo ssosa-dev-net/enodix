@@ -1,0 +1,162 @@
+//! Where session logs go (#151): the user's own folder, or the one an open
+//! workspace suggests once the user has said yes to it, or the default.
+//!
+//! A workspace is files anyone may have written, so what it suggests is only
+//! a suggestion: logs can hold what a device shows, secrets included, and
+//! are never written to a path a workspace chose without this user's yes
+//! ([`crate::approvals::LogFolderKey`], kept on this computer). The user's
+//! own choice (a preference, per computer) always wins over a suggestion.
+
+use std::path::{Path, PathBuf};
+
+use crate::approvals::{Approvals, LogFolderKey};
+use crate::workspace::Workspace;
+
+/// Whose choice the log folder is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogRootSource {
+    /// The app's own folder.
+    Default,
+    /// The folder the user set in the preferences.
+    Preference,
+    /// The folder the open workspace suggests, which the user approved.
+    Workspace,
+}
+
+/// A log folder an open workspace suggests.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LogFolderSuggestion {
+    /// The path as the workspace wrote it.
+    pub path: String,
+    /// The user said yes to this very path for this workspace.
+    pub approved: bool,
+    /// Why it cannot be used, if it cannot: a relative path, or a workspace
+    /// that has no id yet.
+    pub problem: Option<String>,
+}
+
+/// The folder logs go to now, and why.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LogRoot {
+    pub folder: PathBuf,
+    pub source: LogRootSource,
+    /// Why the user's own folder was not used, if it was not.
+    pub problem: Option<String>,
+    /// What the open workspace suggests, unless the user's own folder makes
+    /// it moot. A suggestion not yet approved is not used.
+    pub suggestion: Option<LogFolderSuggestion>,
+}
+
+/// Works out the folder logs go to: the user's `preference` (empty: none),
+/// else the folder `workspace` suggests if the user approved it, else
+/// `default`. Only absolute paths are used, so a log never lands relative
+/// to the process's folder or inside a workspace by accident.
+pub fn choose_root(
+    default: &Path,
+    preference: &str,
+    workspace: Option<&Workspace>,
+    approvals: &Approvals,
+) -> LogRoot {
+    let preference = preference.trim();
+    let mut problem = None;
+    if !preference.is_empty() {
+        if Path::new(preference).is_absolute() {
+            return LogRoot {
+                folder: PathBuf::from(preference),
+                source: LogRootSource::Preference,
+                problem: None,
+                suggestion: None,
+            };
+        }
+        problem = Some(format!(
+            "the log folder {preference} is not a full path (such as C:\\logs or /var/log/enodix), so the default folder is used"
+        ));
+    }
+    let suggestion = workspace.and_then(|workspace| {
+        let path = workspace.suggested_log_folder()?;
+        let id = workspace.id();
+        let problem = if let Some(hidden) = hidden_characters(&path) {
+            Some(format!(
+                "it holds characters that cannot be seen ({hidden})"
+            ))
+        } else if !Path::new(&path).is_absolute() {
+            Some("it is not a full path".to_owned())
+        } else if id.is_none() {
+            Some("the workspace has no id yet".to_owned())
+        } else {
+            None
+        };
+        let approved = problem.is_none()
+            && id.is_some_and(|id| {
+                approvals.log_folder_approved(&LogFolderKey {
+                    workspace: id.to_owned(),
+                    path: path.clone(),
+                })
+            });
+        Some(LogFolderSuggestion {
+            path,
+            approved,
+            problem,
+        })
+    });
+    if let Some(suggestion) = suggestion.as_ref().filter(|s| s.approved) {
+        return LogRoot {
+            folder: PathBuf::from(&suggestion.path),
+            source: LogRootSource::Workspace,
+            problem,
+            suggestion: Some(suggestion.clone()),
+        };
+    }
+    LogRoot {
+        folder: default.to_path_buf(),
+        source: LogRootSource::Default,
+        problem,
+        suggestion,
+    }
+}
+
+/// The code points of the characters in `path` that show as nothing or turn
+/// the text around (control and format characters), as `U+202E`, or `None`.
+fn hidden_characters(path: &str) -> Option<String> {
+    let mut found: Vec<String> = path
+        .chars()
+        .filter(|c| c.is_control() || super::template::is_format_character(*c))
+        .map(|c| format!("U+{:04X}", c as u32))
+        .collect();
+    found.dedup();
+    (!found.is_empty()).then(|| found.join(", "))
+}
+
+/// Approves the folder `workspace` suggests, as the user was shown it
+/// (`shown`): refused if the suggestion is another one now (the workspace
+/// changed meanwhile), has a problem, or the workspace has no id.
+pub fn approve_suggestion(
+    workspace: &Workspace,
+    shown: &str,
+    approvals: &Approvals,
+) -> Result<(), String> {
+    let path = workspace
+        .suggested_log_folder()
+        .ok_or("the workspace does not suggest a log folder")?;
+    if path != shown.trim() {
+        return Err(format!(
+            "the workspace now suggests {path}, not the folder that was shown: read it again"
+        ));
+    }
+    if let Some(hidden) = hidden_characters(&path) {
+        return Err(format!(
+            "the suggested log folder holds characters that cannot be seen ({hidden})"
+        ));
+    }
+    if !Path::new(&path).is_absolute() {
+        return Err("the suggested log folder is not a full path".into());
+    }
+    let id = workspace.id().ok_or("the workspace has no id yet")?;
+    approvals
+        .approve_log_folder(LogFolderKey {
+            workspace: id.to_owned(),
+            path,
+        })
+        .map_err(|error| format!("the approval could not be kept: {error}"))
+}

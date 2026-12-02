@@ -256,7 +256,7 @@ readable by anyone who can read your files:
 | ----------------------------------------- | ----------------------------------------------------- | --------------------------------------- |
 | Profiles and secrets, with the vault      | `<data folder>\credentials.vault`                     | Yes (see above)                         |
 | Profiles and secrets, without the vault   | Windows Credential Manager                            | By Windows, for your account            |
-| Session logs (on for every host by default) | `<local folder>\logs`                               | No                                      |
+| Session logs (on for every host by default) | `<local folder>\logs`, or the folder you chose in Preferences | No                          |
 | Kept job results (every host's output)    | `<local folder>\jobs`                                 | No                                      |
 | Config backups and their history          | `<local folder>\configs`                              | No                                      |
 | The workspace (hosts, folders, snippets, web links, jobs) | the folder you chose                  | No                                      |
@@ -781,7 +781,11 @@ check imports nothing before it has taken that folder off Python's path.
   command or file folder holding a character that shows as nothing or
   turns the text around is refused, and what is shown for approval
   writes such characters out. The app has no list of approvals yet: to
-  take them back, delete `approvals.json` or an entry in it. What a
+  take them back, delete `approvals.json` or an entry in it. A log folder
+  the workspace suggests (`log_folder` in `_workspace.yaml`) is approved the
+  same way, for that workspace and that exact path: session logs can hold
+  secrets, so they are never written where a workspace says without your yes,
+  and your own folder in Preferences always wins. What a
   workspace can still cause: the snippets you choose to run send what
   they say, and a built-in definition's commands are sent to a host whose
   backup on login you approved. Its platforms' file folders, approved or

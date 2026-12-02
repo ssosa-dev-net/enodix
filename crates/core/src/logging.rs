@@ -1,12 +1,15 @@
 //! The session logger: writes what sessions show to plain text files.
 //!
 //! Logs live under a per-user log folder ([`LogFolder`]), never in a
-//! workspace, so they cannot end up in a shared repository. A workspace
-//! host's logs go to `workspaces/<workspace>/<tree path>/<host>/`, a quick
-//! connection's to `quick connect/<address or port>/`; each connection of a
-//! session writes one file named after its local start time,
-//! `YYYY-MM-DD_HH-MM-SS.log`. Whether a host is logged follows its resolved
-//! `logging` setting (on by default).
+//! workspace, so they cannot end up in a shared repository. The folder is
+//! the user's choice ([`choose_root`]; a workspace may only suggest one,
+//! which counts after the user's yes). A workspace host's logs go to
+//! `workspaces/<workspace folder name>-<short id>/<tree path>/<host>/`, a
+//! quick connection's to `quick connect/<address or port>/`; each
+//! connection of a session writes one file, named by a template
+//! ([`LogNameTemplate`]) that is its local start time,
+//! `YYYY-MM-DD_HH-MM-SS.log`, unless the user chose another. Whether a host
+//! is logged follows its resolved `logging` setting (on by default).
 //!
 //! A log begins with a header (who was at this computer, as which user on
 //! which device, through which jump hosts, with which version of the app,
@@ -28,6 +31,16 @@ use std::thread;
 use std::time::Duration;
 
 use tokio::sync::oneshot;
+
+mod migrate;
+mod root;
+mod template;
+
+pub use migrate::Migrated;
+pub use root::{approve_suggestion, choose_root, LogFolderSuggestion, LogRoot, LogRootSource};
+pub use template::{LogNameTemplate, NameValues, DEFAULT_TEMPLATE, FIELDS};
+
+use template::numbered;
 
 use crate::session::{CloseReason, JumpHost, SessionTarget};
 use crate::workspace::{forbidden_in_file_names, is_device_name, HostId, LogTimeZone, Workspace};
@@ -51,6 +64,7 @@ const MAX_PARAMETERS: usize = 256;
 pub struct LogFolder {
     root: PathBuf,
     app: Option<String>,
+    template: LogNameTemplate,
 }
 
 impl LogFolder {
@@ -58,7 +72,29 @@ impl LogFolder {
         Self {
             root: root.into(),
             app: None,
+            template: LogNameTemplate::default(),
         }
+    }
+
+    /// The same folder's settings, logging below `root` instead (the user's
+    /// choice of folder, #151).
+    #[must_use]
+    pub fn with_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.root = root.into();
+        self
+    }
+
+    /// The same folder, naming each log file by `template` (#151).
+    #[must_use]
+    pub fn with_name_template(mut self, template: LogNameTemplate) -> Self {
+        self.template = template;
+        self
+    }
+
+    /// Whether the files this folder writes are named with a `{ticket}`:
+    /// a session asks for one when it opens.
+    pub fn uses_ticket(&self) -> bool {
+        self.template.uses_ticket()
     }
 
     /// The same folder, its logs saying in their header that they were
@@ -86,7 +122,7 @@ impl LogFolder {
     /// The folder the logs of the host `id` of `workspace` go to, whether
     /// or not the workspace has it (any more).
     pub(crate) fn folder_of(&self, workspace: &Workspace, id: &HostId) -> PathBuf {
-        let mut folder = self.root.join(WORKSPACES).join(workspace_name(workspace));
+        let mut folder = self.workspace_folder(workspace);
         let (parents, file) = id.as_str().rsplit_once('/').unwrap_or(("", id.as_str()));
         for part in parents.split('/').filter(|part| !part.is_empty()) {
             folder.push(portable(part));
@@ -96,6 +132,18 @@ impl LogFolder {
             .map_or_else(|| file.into(), |stem| stem.to_string_lossy());
         folder.push(portable(&host));
         folder
+    }
+
+    /// The folder of everything the workspace logs: its folder's name and a
+    /// short form of its id (#151), so two workspaces whose folders share a
+    /// name stay apart. A workspace with no id yet has the name only.
+    pub fn workspace_folder(&self, workspace: &Workspace) -> PathBuf {
+        let name = workspace_name(workspace);
+        let name = match workspace.id() {
+            Some(id) => format!("{name}-{}", short_id(id)),
+            None => name,
+        };
+        self.root.join(WORKSPACES).join(name)
     }
 
     /// Creates the host's log folder if it is not there yet (to show it
@@ -121,6 +169,7 @@ impl LogFolder {
         Some(
             self.log(self.host_folder(workspace, id)?)
                 .with_host(&resolved.host.name, id.as_str())
+                .with_template(&self.template, &resolved.host.name)
                 .with_timestamps(resolved.settings.log_timestamps.value)
                 .with_time_zone(resolved.settings.log_time_zone.value)
                 .with_header(resolved.settings.log_header.value),
@@ -132,6 +181,7 @@ impl LogFolder {
     /// address or serial port, made a portable folder name.
     pub fn quick_log(&self, name: &str) -> SessionLog {
         self.log(self.root.join(QUICK_CONNECT).join(portable(name)))
+            .with_template(&self.template, name)
     }
 
     fn log(&self, folder: PathBuf) -> SessionLog {
@@ -164,6 +214,14 @@ pub struct SessionLog {
     host: Option<(String, String)>,
     /// What the header says wrote the log, if the app named itself.
     app: Option<String>,
+    /// How the files are named, and the host's name for `{host}`.
+    template: LogNameTemplate,
+    label: String,
+    /// What the user answered when asked for the `{ticket}`, if asked.
+    ticket: Option<String>,
+    /// The protocol and address to write instead of the target's own (a
+    /// session through the system's `ssh` is a local program to the core).
+    describe: Option<(String, String)>,
     /// The operating system user and computer name the header gives
     /// instead of this computer's own (tests).
     machine: Option<(String, String)>,
@@ -210,8 +268,50 @@ impl SessionLog {
             header: true,
             host: None,
             app: None,
+            template: LogNameTemplate::default(),
+            label: String::new(),
+            ticket: None,
+            describe: None,
             machine: None,
         }
+    }
+
+    #[must_use]
+    fn with_template(mut self, template: &LogNameTemplate, label: &str) -> Self {
+        self.template = template.clone();
+        self.label = label.to_owned();
+        self
+    }
+
+    /// The same log, its file names holding `ticket` for `{ticket}` (what
+    /// the user typed when the session opened; made a safe name part when
+    /// used). `None`: no ticket was given, as for a session nobody opened
+    /// by hand; the field is then empty.
+    #[must_use]
+    pub fn with_ticket(mut self, ticket: Option<&str>) -> Self {
+        self.ticket = ticket.map(|ticket| one_line(ticket.trim()));
+        self
+    }
+
+    /// The ticket given, if any.
+    pub fn ticket(&self) -> Option<&str> {
+        self.ticket.as_deref()
+    }
+
+    /// Whether this log's file name has a `{ticket}`, to be asked for
+    /// before the session opens.
+    pub fn uses_ticket(&self) -> bool {
+        self.template.uses_ticket()
+    }
+
+    /// The same log, saying in its header (and giving the file name's
+    /// `{protocol}` and `{address}`) `protocol` and `address` instead of
+    /// the target's own: for a session whose target is a local program
+    /// that is really a connection (the system's `ssh`).
+    #[must_use]
+    pub fn describing(mut self, protocol: &str, address: &str) -> Self {
+        self.describe = Some((one_line(protocol), one_line(address)));
+        self
     }
 
     #[must_use]
@@ -463,13 +563,17 @@ impl Logger {
         let folder = log.folder();
         fs::create_dir_all(&folder).map_err(|error| LogFailure::new(&folder, &error))?;
         let started = chrono::Local::now();
-        let stamp = started.format("%Y-%m-%d_%H-%M-%S").to_string();
+        let wanted = log.template.render(&NameValues {
+            host: &log.label,
+            address: &details.bare_address,
+            protocol: &details.protocol,
+            user: details.username.as_deref().unwrap_or(""),
+            ticket: log.ticket.as_deref().unwrap_or(""),
+            started,
+        });
         let mut attempt = 1;
         let (file, name) = loop {
-            let name = match attempt {
-                1 => format!("{stamp}.log"),
-                n => format!("{stamp}_{n}.log"),
-            };
+            let name = numbered(&wanted, attempt);
             let path = folder.join(&name);
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(file) => break (file, name),
@@ -742,9 +846,11 @@ fn one_line(text: &str) -> String {
 pub(crate) struct LogDetails {
     /// The workspace host's name and id; none for a quick connection.
     host: Option<(String, String)>,
-    protocol: &'static str,
+    protocol: String,
     /// `address:port`, a serial port, or the shell's program.
     address: String,
+    /// The address alone, for a file name.
+    bare_address: String,
     /// Each jump host as `name (user@address:port)`, in connect order.
     jump_hosts: Vec<String>,
     /// The user name the device login uses (SSH); telnet and serial log in
@@ -765,31 +871,45 @@ impl LogDetails {
                 })
                 .collect()
         };
-        let (protocol, address, jump_hosts, username) = match target {
+        let (protocol, address, bare, jump_hosts, username) = match target {
             SessionTarget::Ssh(ssh) => (
                 "SSH",
                 format!("{}:{}", ssh.host, ssh.port),
+                ssh.host.clone(),
                 jumps(&ssh.jump_hosts),
                 Some(ssh.username.clone()),
             ),
             SessionTarget::Telnet(telnet) => (
                 "telnet",
                 format!("{}:{}", telnet.host, telnet.port),
+                telnet.host.clone(),
                 jumps(&telnet.jump_hosts),
                 None,
             ),
             SessionTarget::Serial(serial) => (
                 "serial",
                 format!("{} ({} baud)", serial.port, serial.parameters.baud_rate),
+                serial.port.clone(),
                 Vec::new(),
                 None,
             ),
-            SessionTarget::Local(local) => ("local shell", local.program.clone(), Vec::new(), None),
+            SessionTarget::Local(local) => (
+                "local shell",
+                local.program.clone(),
+                local.program.clone(),
+                Vec::new(),
+                None,
+            ),
+        };
+        let (protocol, address, bare) = match &log.describe {
+            Some((protocol, address)) => (protocol.clone(), address.clone(), address.clone()),
+            None => (protocol.to_owned(), address, bare),
         };
         Self {
             host: log.host.clone(),
             protocol,
             address: one_line(&address),
+            bare_address: bare,
             jump_hosts,
             username: username.map(|name| one_line(&name)),
         }
@@ -1193,6 +1313,26 @@ fn portable(name: &str) -> String {
         name.insert(0, '_');
     }
     name
+}
+
+/// A short form of a workspace's id for a folder name: a UUID's first eight
+/// characters, an id of up to 12 characters as it is, any longer one the
+/// first eight hex digits of its SHA-256. Safe as a file name (ids hold
+/// letters, digits and `-_.` only).
+fn short_id(id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    if uuid::Uuid::parse_str(id).is_ok() {
+        return id.chars().take(8).collect();
+    }
+    if id.chars().count() <= 12 {
+        return portable(id);
+    }
+    let digest = Sha256::digest(id.as_bytes());
+    digest
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// The workspace's name in log paths: its folder's name.
