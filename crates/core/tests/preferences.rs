@@ -438,6 +438,8 @@ right_panel_hidden: true
             side_view: SideView::Hosts,
             local_shell: String::new(),
             config_git_repository: String::new(),
+            log_folder: String::new(),
+            log_file_name: String::new(),
             config_git_mask_secrets: true,
             config_export_mask_secrets: false,
             color_scheme: ColorScheme::Default,
@@ -734,6 +736,32 @@ fn the_git_store_repository_is_off_by_default_and_remembered() {
         Preferences::load(data.path()).config_git_repository,
         "/srv/configs"
     );
+}
+
+#[test]
+fn the_log_folder_and_file_name_are_the_apps_own_by_default_and_remembered() {
+    let data = TempDir::new().unwrap();
+    let defaults = Preferences::load(data.path());
+    assert_eq!(defaults.log_folder, "");
+    assert_eq!(defaults.log_file_name, "");
+
+    let chosen = Preferences {
+        log_folder: "  /srv/logs  ".into(),
+        log_file_name: " {ticket}_{host}_{date} ".into(),
+        ..Preferences::default()
+    };
+    chosen.save(data.path()).unwrap();
+    let loaded = Preferences::load(data.path());
+    assert_eq!(loaded.log_folder, "/srv/logs");
+    assert_eq!(loaded.log_file_name, "{ticket}_{host}_{date}");
+
+    // A template that does not parse is not kept.
+    let broken = Preferences {
+        log_file_name: "{nothing}".into(),
+        ..Preferences::default()
+    }
+    .normalized();
+    assert_eq!(broken.log_file_name, "");
 }
 
 #[test]

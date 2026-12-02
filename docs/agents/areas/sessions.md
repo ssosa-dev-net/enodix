@@ -1069,8 +1069,7 @@ path>/<host file stem>`, `host_log(&ws, id)` → `Option<SessionLog>`
   rows are not in the smoke test.
   Interface: `[data-open-logs]` in HostDetails, `[data-setting-note=
 logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
-  TerminalSession. Known limits: two workspaces with the same folder
-  name share a log folder; closing a session waits up to 3 s for the
+  TerminalSession. Known limits: closing a session waits up to 3 s for the
   log thread to finish its queue (a hung disk delays `Closed` that long,
   then the log is reported unfinished; a slow but working share with
   much queued loses the end of the log the same way); on app exit, output queued but
@@ -1091,6 +1090,70 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   connection logs to `to`. When the new place holds an earlier host's
   logs nothing moves and the sessions keep the old folder. Tested in
   `tests/host_moves.rs` on Windows (and the Linux checks).
+- Log folder, file names and workspace folders (#151, `src/logging/`:
+  `template.rs`, `root.rs`, `migrate.rs`; tests `tests/log_names.rs`,
+  `tests/preferences.rs`, vitest `LogSettings.test.ts`,
+  `LogTicketQuestion.test.ts`; smoke "the log file name template was set").
+  - Folder: `Preferences.log_folder` (per computer, a full path, empty =
+    the shell's app log folder) and `log_file_name` (empty = default).
+    `logging::choose_root(default, preference, Option<&Workspace>,
+    &Approvals) -> LogRoot { folder, source: Default|Preference|Workspace,
+    problem, suggestion }`: the user's folder (absolute only) wins; else the
+    workspace's `log_folder` from `_workspace.yaml` only if approved
+    (`Approvals::log_folder_approved(LogFolderKey { workspace id, path })`,
+    `approve_suggestion(ws, shown, approvals)` refuses a path other than
+    the one shown, a relative one or a workspace with no id); else the
+    default. Never a silent write to a workspace-chosen path. The shell's
+    `Shell::log_folder(Option<&Workspace>)` builds the `LogFolder` for each
+    open (`LogFolder::with_root` + `with_name_template`; no workspace lock
+    taken, so it may run under `shell.workspace()`); `Shell.log_preferences`
+    follows `adopt_preferences`. Commands `log_settings`,
+    `log_folder_approve(path)`, `log_file_name_preview(template)`,
+    `log_ticket_needed(target)`; `preferences_save` refuses a template that
+    does not parse. A changed preference applies to the next session.
+  - Names: `LogNameTemplate::parse(text)` (empty = `{date}_{time}`;
+    fields host, address (no port; a serial port; the program), protocol,
+    user, ticket, date, time, year, month, day, hour, minute, second, all
+    local start time; a `/ \ : * ? " < > |` or control character in the
+    literal text, an unknown field or an unbalanced brace is an error with
+    words). `render(&NameValues)` is the only way a name is made: each
+    value goes through `part` (forbidden and control characters, bidi and
+    zero width characters -> `_`, 64 chars), the assembled stem is trimmed
+    of `. _-` and spaces at both ends (an empty `{ticket}` leaves `r1`, not
+    `_r1`), cut at 120, given a leading `_` if `stem.log` is a Windows
+    device, and falls back to the default if empty: always one plain name,
+    never a path or a hidden file (test `nothing_a_host_or_a_person_types_
+    can_leave_the_folder_or_name_a_device`). A taken name gets `_2`, `_3`
+    before `.log` (`create_new`, as before).
+  - Ticket: `SessionLog::with_ticket(Option<&str>)`; `uses_ticket()`.
+    Asked by the interface, not the core: `TerminalSession` calls
+    `log_ticket_needed(target)` before `session_open` for a target
+    (host, telnet, serial, system ssh, quick) and shows
+    `LogTicketQuestion` (`[data-log-ticket]`, `-input`, `-open`, `-skip`;
+    pane-scoped, Escape = no ticket, a pane closed meanwhile opens
+    nothing); the answer is `session_open`'s `ticket`. `reconnect_host`
+    keeps the old log's ticket; `duplicate` clones the log. Sessions with
+    no person to ask (none write session logs: jobs, backups on login and
+    file connections are not logged) would get an empty ticket, and the name
+    is tidied. A local shell is not logged and never asks.
+  - Workspace folders: `LogFolder::workspace_folder(ws)` = `workspaces/
+    <portable(folder name)>-<short_id(id)>` (UUID: first 8 chars; ids up to
+    12 chars as they are; longer: 8 hex of SHA-256); a workspace with no
+    id (tests) keeps the name alone. `history::carry` still moves a renamed
+    host's logs (it goes through `folder_of`).
+  - Migration: `LogFolder::migrate_workspace_logs(ws, other_roots) ->
+    Migrated`, run by `Shell::open` after `prepare_workspace` for the
+    folder in use and the app's own: `Nothing`, `Moved`, `Shared` (another
+    known workspace has a folder of the same name: left alone, said on
+    stderr, the user moves it), `Left { files }` (a file's place was taken:
+    nothing is overwritten). Idempotent. Known limit: the first workspace
+    with that name to open takes the tree when the others are not in the
+    known-workspaces list yet; a clone opened later gets none of it.
+  - System ssh (#129, small enough to do here): `ConnectTarget::SystemSsh`
+    gets `host_log(..).describing("system ssh", address)` (header protocol
+    and address, file name `{protocol}`/`{address}`); the warning text and
+    the legacy-crypto message no longer say "not logged". Tested on Unix in
+    `log_names.rs`; not verified on Windows ConPTY (the output is the pty's).
 - Handing a session to another consumer (#82, `src/session/relay.rs`):
   `Relay::start(events, consumer)` owns a session's `SessionEvents` and
   delivers them to one `Consumer` (`deliver(event) -> Result<(),

@@ -1,0 +1,300 @@
+//! The name of a log file (#151): a template of text and `{fields}`, worked
+//! out when a connection starts logging.
+//!
+//! ```text
+//! {ticket}_{host}_{date}        ->  CHG12345_r1_2026-11-28.log
+//! ```
+//!
+//! The fields are `{host}` (the host's name), `{address}` (the address
+//! without its port, or the serial port), `{protocol}`, `{user}` (the user
+//! name of the device login, empty where the terminal does the login),
+//! `{ticket}` (a free value the user is asked when the session opens),
+//! `{date}` (`YYYY-MM-DD`), `{time}` (`HH-MM-SS`) and its parts `{year}`,
+//! `{month}`, `{day}`, `{hour}`, `{minute}` and `{second}`, all in the local
+//! time the connection started. The default is `{date}_{time}`, the name
+//! logs always had.
+//!
+//! What a field holds can be anything a host or a person typed, so every
+//! value is made a file name part before it is put in (see [`part`]):
+//! separators, characters Windows refuses, control characters and a leading
+//! dot all become `_`, so a value can never leave the folder or name a
+//! hidden file or a device. The whole name is checked again at the end.
+
+use crate::workspace::{forbidden_in_file_names, is_device_name};
+
+/// The template used when none is chosen.
+pub const DEFAULT_TEMPLATE: &str = "{date}_{time}";
+
+/// The fields a template may use, with what each is.
+pub const FIELDS: &[(&str, &str)] = &[
+    ("host", "the host's name"),
+    ("address", "the address, without the port"),
+    ("protocol", "SSH, telnet or serial"),
+    ("user", "the device user name (SSH only)"),
+    ("ticket", "asked when the session opens"),
+    ("date", "YYYY-MM-DD"),
+    ("time", "HH-MM-SS"),
+    ("year", "YYYY"),
+    ("month", "MM"),
+    ("day", "DD"),
+    ("hour", "HH"),
+    ("minute", "MM"),
+    ("second", "SS"),
+];
+
+/// The longest template accepted, in characters.
+const MAX_TEMPLATE: usize = 200;
+
+/// The longest value a field puts into a name, in characters.
+const MAX_VALUE: usize = 64;
+
+/// The longest file name (before `.log`), in characters.
+const MAX_STEM: usize = 120;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Host,
+    Address,
+    Protocol,
+    User,
+    Ticket,
+    Date,
+    Time,
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
+}
+
+impl Field {
+    fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "host" => Self::Host,
+            "address" => Self::Address,
+            "protocol" => Self::Protocol,
+            "user" => Self::User,
+            "ticket" => Self::Ticket,
+            "date" => Self::Date,
+            "time" => Self::Time,
+            "year" => Self::Year,
+            "month" => Self::Month,
+            "day" => Self::Day,
+            "hour" => Self::Hour,
+            "minute" => Self::Minute,
+            "second" => Self::Second,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Piece {
+    Text(String),
+    Field(Field),
+}
+
+/// A parsed file name template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogNameTemplate {
+    text: String,
+    pieces: Vec<Piece>,
+}
+
+/// What a template's fields are filled with: facts about the connection.
+#[derive(Debug, Clone)]
+pub struct NameValues<'a> {
+    pub host: &'a str,
+    pub address: &'a str,
+    pub protocol: &'a str,
+    pub user: &'a str,
+    pub ticket: &'a str,
+    pub started: chrono::DateTime<chrono::Local>,
+}
+
+impl Default for LogNameTemplate {
+    fn default() -> Self {
+        Self::parse(DEFAULT_TEMPLATE).expect("the default template is valid")
+    }
+}
+
+impl LogNameTemplate {
+    /// Reads `text`; an empty (or blank) one is the default. An error says
+    /// what is wrong, in words for the person who typed it.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(Self::default());
+        }
+        if text.chars().count() > MAX_TEMPLATE {
+            return Err(format!("it is longer than {MAX_TEMPLATE} characters"));
+        }
+        let mut pieces = Vec::new();
+        let mut literal = String::new();
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '{' => {
+                    let mut name = String::new();
+                    loop {
+                        match chars.next() {
+                            Some('}') => break,
+                            Some(c) if c != '{' => name.push(c),
+                            _ => return Err("a { has no closing }".into()),
+                        }
+                    }
+                    let field = Field::named(&name).ok_or_else(|| {
+                        let known: Vec<_> = FIELDS.iter().map(|(name, _)| *name).collect();
+                        format!("there is no field {{{name}}}; use {}", known.join(", "))
+                    })?;
+                    if !literal.is_empty() {
+                        pieces.push(Piece::Text(std::mem::take(&mut literal)));
+                    }
+                    pieces.push(Piece::Field(field));
+                }
+                '}' => return Err("a } has no opening {".into()),
+                c if forbidden_in_file_names(c) => {
+                    return Err(format!(
+                        "a file name cannot hold {}; the name is made in one folder",
+                        if c.is_control() {
+                            "control characters".to_string()
+                        } else {
+                            format!("`{c}`")
+                        }
+                    ));
+                }
+                c => literal.push(c),
+            }
+        }
+        if !literal.is_empty() {
+            pieces.push(Piece::Text(literal));
+        }
+        Ok(Self {
+            text: text.to_owned(),
+            pieces,
+        })
+    }
+
+    /// The template as written.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Whether it has a `{ticket}` field: the session asks for one when it
+    /// opens.
+    pub fn uses_ticket(&self) -> bool {
+        self.pieces
+            .iter()
+            .any(|piece| matches!(piece, Piece::Field(Field::Ticket)))
+    }
+
+    /// An example of a file name for this template, for the person writing
+    /// it: a made-up host, address and ticket, the time now.
+    pub fn example(&self) -> String {
+        self.render(&NameValues {
+            host: "r1",
+            address: "10.0.0.1",
+            protocol: "SSH",
+            user: "admin",
+            ticket: "CHG12345",
+            started: chrono::Local::now(),
+        })
+    }
+
+    /// The file name for a connection, `.log` included. Always one plain
+    /// name: never a path, never empty, never a Windows device.
+    pub fn render(&self, values: &NameValues<'_>) -> String {
+        let stem = self.stem(values);
+        let stem = if stem.is_empty() {
+            Self::default().stem(values)
+        } else {
+            stem
+        };
+        format!("{stem}.log")
+    }
+
+    fn stem(&self, values: &NameValues<'_>) -> String {
+        let started = values.started;
+        let mut stem = String::new();
+        for piece in &self.pieces {
+            match piece {
+                Piece::Text(text) => stem.push_str(text),
+                Piece::Field(field) => {
+                    let value = match field {
+                        Field::Host => part(values.host),
+                        Field::Address => part(values.address),
+                        Field::Protocol => part(values.protocol),
+                        Field::User => part(values.user),
+                        Field::Ticket => part(values.ticket),
+                        Field::Date => started.format("%Y-%m-%d").to_string(),
+                        Field::Time => started.format("%H-%M-%S").to_string(),
+                        Field::Year => started.format("%Y").to_string(),
+                        Field::Month => started.format("%m").to_string(),
+                        Field::Day => started.format("%d").to_string(),
+                        Field::Hour => started.format("%H").to_string(),
+                        Field::Minute => started.format("%M").to_string(),
+                        Field::Second => started.format("%S").to_string(),
+                    };
+                    stem.push_str(&value);
+                }
+            }
+        }
+        finish(&stem)
+    }
+}
+
+/// A value as a part of a file name: whatever is not allowed becomes `_`,
+/// and it is cut short. Empty stays empty.
+fn part(value: &str) -> String {
+    value
+        .trim()
+        .chars()
+        .map(|c| {
+            if forbidden_in_file_names(c) || is_format_character(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(MAX_VALUE)
+        .collect()
+}
+
+/// Invisible characters that reorder or hide text (direction changes, zero
+/// width): a name must show what it is.
+fn is_format_character(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+    )
+}
+
+/// The assembled name made safe as a whole: no leading dot (hidden files,
+/// `..`), separators left over from an empty field trimmed, no trailing dot
+/// or space, not a Windows device name, not too long.
+fn finish(stem: &str) -> String {
+    let trimmed = stem.trim_matches(|c: char| c == '.' || c == ' ' || c == '_' || c == '-');
+    let mut stem: String = trimmed.chars().take(MAX_STEM).collect();
+    while stem.ends_with(['.', ' ']) {
+        stem.pop();
+    }
+    // `CON` and `CON.log` are the console on Windows, so a name that is
+    // only a device's gets a leading `_`.
+    if !stem.is_empty() && is_device_name(&format!("{stem}.log")) {
+        stem.insert(0, '_');
+    }
+    stem
+}
+
+/// The name for the `attempt`th try at a name that is already taken: the
+/// number goes before `.log`.
+pub(crate) fn numbered(name: &str, attempt: u32) -> String {
+    match attempt {
+        0 | 1 => name.to_owned(),
+        n => {
+            let stem = name.strip_suffix(".log").unwrap_or(name);
+            format!("{stem}_{n}.log")
+        }
+    }
+}

@@ -440,11 +440,56 @@ yes, and a paste typed into it a line at a time looks like typing.
 
 Every session is saved as a plain text file on your computer, outside the
 workspace so it can never end up in a shared repository. A host's logs go
-under the app's local data folder in
-`logs/workspaces/<workspace>/<folders>/<host>/`, one file per connection,
-named after its start time (`2026-11-23_09-15-02.log`). Quick connections go
-to `logs/quick connect/<address or port>/`. **Open log folder**, on a host's
-details sheet or its context menu, opens its folder.
+under the log folder in
+`workspaces/<workspace folder>-<short id>/<folders>/<host>/`, one file per
+connection, named after its start time (`2026-11-23_09-15-02.log`) unless you
+chose another name (below). Quick connections go to
+`quick connect/<address or port>/`. **Open log folder**, on a host's details
+sheet or its context menu, opens its folder. The system's own `ssh` tab
+(**Insecure**, see [Legacy crypto](legacy-crypto.md)) is logged the same way,
+as a connection to its host: what its terminal shows, never what you type
+while the device does not echo it.
+
+### Where the logs go and what the files are called
+
+Both are in **Preferences → Session logs**, and are per computer.
+
+- **Log folder.** A full path, such as `D:\logs` or `/srv/logs`. Empty: the
+  app's own folder (`logs` in its local data folder). Logs are kept below it,
+  in a folder per workspace.
+- A workspace can **suggest** a log folder with a `log_folder` line in its
+  `_workspace.yaml` (a full path). Logs can hold secrets, so a folder a
+  workspace chose is not used until you say yes: Preferences shows the
+  suggestion with **Use this folder**, and your yes is for that workspace and
+  that exact path (a changed path asks again). Your own folder always wins.
+- **File name.** A template of text and fields in braces, with `.log` added.
+  The fields are `{host}`, `{address}` (without the port), `{protocol}`,
+  `{user}` (the device login), `{ticket}`, `{date}` (`2026-11-28`), `{time}`
+  (`09-15-02`), and `{year}`, `{month}`, `{day}`, `{hour}`, `{minute}`,
+  `{second}`, in the local time the connection started. The default is
+  `{date}_{time}`; `{ticket}_{host}_{date}` gives `CHG12345_r1_2026-11-28.log`.
+  A template that does not make sense is refused with the reason.
+- **The ticket.** If the name has `{ticket}`, the pane asks for it as the
+  session opens (a change or incident number, say); **No ticket** or Escape goes
+  on with it empty, and the name is tidied (`_r1` becomes `r1`). A
+  reconnection keeps the ticket; a duplicate tab does too. Jobs, backups and
+  file connections do not write session logs, so they never ask.
+- Whatever a field holds is made safe as a file name: `/`, `\`, `:`, control
+  characters and the other characters Windows refuses become `_`, a name cannot
+  start with a dot or be a Windows device name (`CON`, `NUL`), and long values
+  are cut. A host called `..\..\x` or a ticket `../../x` names a file in the
+  host's folder and nothing else. Two connections that would get the same name
+  get `_2`, `_3`, never overwrite one another.
+
+Two workspaces whose folders have the same name (two folders called
+`network`) are kept apart by the workspace's id, the one in its
+`_workspace.yaml`: `network-3f2b8c4e` and `network-9a1e7c20`. The first time a
+workspace is opened after this change, the logs it wrote before, in
+`workspaces/<workspace folder name>/`, move to its new folder. If another
+workspace this computer knows has a folder with the same name, whose they are
+cannot be told from the files, so they stay where they are and are not
+moved to the wrong one: move them by hand into the folder of the workspace they
+belong to. Renaming a host still takes its logs along.
 
 The log has the text the terminal showed, line by line, without control
 sequences. A password you type is not echoed by the device, so it is not in

@@ -117,6 +117,22 @@ const PYTHON_SETUP_TAB = ".slot.view:not([hidden]) [data-view=python-setup]";
 /** The Jobs side view (#69): running jobs, saved jobs, past runs. */
 const JOBS_SIDE = "[data-side-view=jobs]";
 
+/**
+ * The folder the logs of the workspace whose folder is called `name` go
+ * to, below the log folder `logs` (#151): its name and a short form of its
+ * id. Fails when there is none, or more than one.
+ */
+function workspaceLogs(logs, name) {
+  const base = join(logs, "workspaces");
+  const found = existsSync(base)
+    ? readdirSync(base).filter((entry) => entry.startsWith(`${name}-`))
+    : [];
+  if (found.length !== 1) {
+    fail(`logs of ${name} in ${base}: ${JSON.stringify(found)}`);
+  }
+  return join(base, found[0]);
+}
+
 /** Opens Preferences from the rail (a tab; its own if open) and waits for
  * it to be on screen. */
 async function openPreferences(evaluate) {
@@ -3594,10 +3610,9 @@ async function main() {
     (await screen()).includes("down up"),
   );
   const logFolder = join(appData, "logs");
+  // Kept apart by the workspace's id (#151): `<folder name>-<short id>`.
   const hostLogs = join(
-    logFolder,
-    "workspaces",
-    "smoke-workspace",
+    workspaceLogs(logFolder, "smoke-workspace"),
     "Lab",
     "smoke-r1",
   );
@@ -3643,6 +3658,82 @@ async function main() {
     fail("the side panel has no action to open the host's log folder");
   }
   step("sessions were logged as plain text by workspace, path, host and time");
+
+  // Where logs go and what the files are called (#151): per computer, in
+  // Preferences. A template the core refuses says why and is not saved; a
+  // ticket in the name is asked over the pane as the session opens.
+  const preferencesFile = join(appData, "preferences.yaml");
+  const setPreference = (name, value) =>
+    evaluate(`(() => {
+      const field = document.querySelector(${JSON.stringify(`${PREFERENCES} [name=${name}]`)});
+      field.value = ${JSON.stringify(value)};
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+  const slashes = (path) => path.replace(/[\\/]+/g, "/").toLowerCase();
+  await openPreferences(evaluate);
+  await until("the session log section", () =>
+    evaluate(
+      `!!document.querySelector("${PREFERENCES} [data-log-folder-now]")`,
+    ),
+  );
+  if (
+    !slashes(await text(`${PREFERENCES} [data-log-folder-now]`)).includes(
+      slashes(logFolder),
+    )
+  ) {
+    fail(
+      `the preferences say logs go to: ${await text(`${PREFERENCES} [data-log-folder-now]`)}`,
+    );
+  }
+  await setPreference("preference-log-file-name", "{nothing}");
+  await until("the refused template's reason", async () =>
+    (await text(`${PREFERENCES} [data-log-name-error]`)).includes("{nothing}"),
+  );
+  if (readFileSync(preferencesFile, "utf8").includes("{nothing}")) {
+    fail("a file name template the core refuses was saved");
+  }
+  await setPreference("preference-log-file-name", "{ticket}_{host}");
+  await until("the file name template saved", () =>
+    readFileSync(preferencesFile, "utf8").includes("{ticket}_{host}"),
+  );
+  await closePreferences(evaluate);
+
+  await doubleClick(hostButton);
+  await until("the credentials prompt", async () =>
+    (await text("main h2")).includes("smoke-r1"),
+  );
+  await fillForm({ username: USERNAME, password: PASSWORD });
+  await until("the ticket question over the pane", () =>
+    evaluate(`!!document.querySelector("${SHOWN_SESSION} [data-log-ticket]")`),
+  );
+  if (existsSync(join(hostLogs, "CHG77_smoke-r1.log"))) {
+    fail("the log file was made before the ticket was answered");
+  }
+  await screenshot("log-ticket");
+  await fillForm({ "log-ticket": "CHG77" }, "[data-log-ticket] form");
+  await until(
+    "the Connected status",
+    async () => (await status()) === "Connected",
+  );
+  await until("the log file named with the ticket and the host", () =>
+    existsSync(join(hostLogs, "CHG77_smoke-r1.log")),
+  );
+  await sessionAction(evaluate, "disconnect");
+  await until("the closed status", async () =>
+    (await status()).startsWith("Closed"),
+  );
+  await closeTabOf(evaluate, SHOWN_SESSION);
+  await openPreferences(evaluate);
+  await setPreference("preference-log-file-name", "");
+  await until(
+    "the file name template back to the default",
+    () => !readFileSync(preferencesFile, "utf8").includes("{ticket}_{host}"),
+  );
+  await closePreferences(evaluate);
+  step(
+    "the log file name template was set in the preferences, a bad one refused, and the ticket was asked over the pane before the session opened",
+  );
 
   // Each host shows its role's icon and colour in the tree, and so does its
   // session's header; a role the workspace does not define shows neutrally.
@@ -10142,7 +10233,11 @@ async function jobs({
     // Renamed (#99): its session logs and its config versions follow it
     // to the new path, and its open history tab shows them under it.
     const logsOf = (name) =>
-      join(appData, "logs", "workspaces", basename(workspace), "Jobs", name);
+      join(
+        workspaceLogs(join(appData, "logs"), basename(workspace)),
+        "Jobs",
+        name,
+      );
     const logsBefore = existsSync(logsOf("jobs-b1"))
       ? readdirSync(logsOf("jobs-b1"))
       : [];

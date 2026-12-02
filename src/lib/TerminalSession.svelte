@@ -37,6 +37,7 @@
   import AgentForwardingCheck from "./AgentForwardingCheck.svelte";
   import LoginBackupCheck from "./LoginBackupCheck.svelte";
   import HostKeyCheck from "./HostKeyCheck.svelte";
+  import LogTicketQuestion from "./LogTicketQuestion.svelte";
   import LoginQuestions from "./LoginQuestions.svelte";
   import RoleIcon from "./RoleIcon.svelte";
   import SessionMenu, {
@@ -91,6 +92,7 @@
     stopAutoReconnect,
     type AgentForwardingDecision,
     type AgentForwardingQuestion,
+    logTicketNeeded,
     type HostKeyDecision,
     type HostKeyQuestion,
     type LoginPrompt,
@@ -260,7 +262,14 @@
     if (!session) return "Not until the session has opened";
     if (status.state === "connecting")
       return "Not while the session is connecting";
-    if (prompt || hostKey || agentQuestion || pasteQuestion || stepsQuestion)
+    if (
+      prompt ||
+      hostKey ||
+      agentQuestion ||
+      pasteQuestion ||
+      stepsQuestion ||
+      ticketQuestion
+    )
       return "Not while a question about the session is open";
     // Its events come to this window only.
     if (stepsRun) return "Not while a snippet's steps run on it";
@@ -320,6 +329,12 @@
   let hostKey = $state<{ question: HostKeyQuestion; key: number } | null>(null);
   /** Whether to forward the SSH agent, waiting for an answer, with a new
    * key each. */
+  /** The question for the log file name's ticket (#151), asked before the
+   * session opens: `answer` gets the ticket, `null` to go on without one
+   * (and `undefined` when the pane is closed meanwhile). */
+  let ticketQuestion = $state<{
+    answer: (ticket: string | null | undefined) => void;
+  } | null>(null);
   let agentQuestion = $state<{
     question: AgentForwardingQuestion;
     key: number;
@@ -1876,113 +1891,142 @@
       }
     };
     const requestedSize = size();
-    openSession(
-      source,
-      untrack(() => tab),
-      requestedSize,
-      {
-        // Acknowledged once xterm.js has parsed it, so a flood of output
-        // never queues up faster than the terminal can show it.
-        onOutput: (bytes, consumed) => {
-          onactivity?.();
-          // Read from the bytes as they arrive, shown or not.
-          if (preferences.current.bell !== "off" && bells.feed(bytes))
-            onbell?.();
-          if (status.state === "connecting") bannerShown = true;
-          if (hexCapture && !hexPaused) {
-            hexCapture.push(bytes);
-            hexChanged();
-          }
-          deliver(bytes, consumed);
-        },
-        onState: (state) => {
-          stateSeen = true;
-          status = state;
-          if (state.state === "closed") onMoveClosed?.();
-          if (state.state !== "connecting") {
-            prompt = null;
-            hostKey = null;
-            agentQuestion = null;
-          }
-          // Nothing is pasted into a session that ended.
-          if (state.state === "closed" && pasteQuestion) {
-            pasteQuestion.answer(false);
-            pasteQuestion = null;
-            dropped("the session closed while it was asked about.");
-          }
-          // Nor are a snippet's steps run on it.
-          if (state.state === "closed" && stepsQuestion) {
-            stepsQuestion.answer(false);
-            stepsQuestion = null;
-          }
-        },
-        onPrompt: (asked) => (prompt = { prompt: asked, key: ++prompts }),
-        onHostKey: (question) => (hostKey = { question, key: ++prompts }),
-        onAgentForwarding: (question) =>
-          (agentQuestion = { question, key: ++prompts }),
-        onAlgorithms: (agreed) => (algorithms = agreed),
-        onLogFailure: (reason) => (logFailure = reason),
-        onBackup: (outcome) => {
-          // Said in a bar of its own; the marker waits for the start.
-          if (outcome.kind === "notKept") {
-            backupNotKept = outcome.reason;
-            return;
-          }
-          if (outcome.kind === "gitStore") {
-            gitStoreFailed =
-              outcome.outcome.kind === "failed" ? outcome.outcome.reason : null;
-            return;
-          }
-          backup = outcome;
-          // Every window refreshes its config views on the shell's
-          // config-saved (#78), this one included.
-          backupNoticeDismissed = false;
-        },
-      },
-    ).then(
-      (opened) => {
-        if (disposed) {
-          opened.discard();
-          return;
-        }
-        session = opened;
-        for (const send of unsent.splice(0)) send();
-        // What it reported to the window before, unless newer events
-        // (those that waited for this window) said otherwise (#86).
-        const taken = opened.taken;
-        if (taken) {
-          if (taken.state && !stateSeen) status = taken.state;
-          if (taken.algorithms && algorithms.length === 0)
-            algorithms = taken.algorithms;
-          logFailure ??= taken.logFailure;
-          if (taken.backup?.kind !== "gitStore") backup ??= taken.backup;
-        }
-        // The window may have been resized while the session was opening;
-        // a session moved here learns this terminal's size whatever it is.
-        const current = size();
-        if (
-          adopted.kind === "adopt" ||
-          current.cols !== requestedSize.cols ||
-          current.rows !== requestedSize.rows
-        ) {
-          opened.resize(current);
-        }
-        // Opened a while after it was asked for: not over a move since.
-        if (untrack(() => focused)) giveKeys(terminal);
-      },
-      (error) => {
-        unsent = [];
-        status = {
-          state: "closed",
-          reason: String(error),
-          offersPasswordLogin: false,
-          negotiation: null,
+    /** The ticket for the log file's name when it has a `{ticket}`: asked
+     * before the session opens. `undefined`: this pane was closed while
+     * the question was open. */
+    const ticketAsked = async (): Promise<string | null | undefined> => {
+      if (source.kind !== "target") return null;
+      const needed = await logTicketNeeded(source.target).catch(() => false);
+      if (!needed || disposed) return null;
+      return new Promise((resolve) => {
+        ticketQuestion = {
+          answer: (ticket) => {
+            ticketQuestion = null;
+            resolve(ticket);
+          },
         };
-      },
-    );
+      });
+    };
+    ticketAsked()
+      .then((ticket) =>
+        ticket === undefined
+          ? null
+          : openSession(
+              source,
+              untrack(() => tab),
+              requestedSize,
+              {
+                // Acknowledged once xterm.js has parsed it, so a flood of output
+                // never queues up faster than the terminal can show it.
+                onOutput: (bytes, consumed) => {
+                  onactivity?.();
+                  // Read from the bytes as they arrive, shown or not.
+                  if (preferences.current.bell !== "off" && bells.feed(bytes))
+                    onbell?.();
+                  if (status.state === "connecting") bannerShown = true;
+                  if (hexCapture && !hexPaused) {
+                    hexCapture.push(bytes);
+                    hexChanged();
+                  }
+                  deliver(bytes, consumed);
+                },
+                onState: (state) => {
+                  stateSeen = true;
+                  status = state;
+                  if (state.state === "closed") onMoveClosed?.();
+                  if (state.state !== "connecting") {
+                    prompt = null;
+                    hostKey = null;
+                    agentQuestion = null;
+                  }
+                  // Nothing is pasted into a session that ended.
+                  if (state.state === "closed" && pasteQuestion) {
+                    pasteQuestion.answer(false);
+                    pasteQuestion = null;
+                    dropped("the session closed while it was asked about.");
+                  }
+                  // Nor are a snippet's steps run on it.
+                  if (state.state === "closed" && stepsQuestion) {
+                    stepsQuestion.answer(false);
+                    stepsQuestion = null;
+                  }
+                },
+                onPrompt: (asked) =>
+                  (prompt = { prompt: asked, key: ++prompts }),
+                onHostKey: (question) =>
+                  (hostKey = { question, key: ++prompts }),
+                onAgentForwarding: (question) =>
+                  (agentQuestion = { question, key: ++prompts }),
+                onAlgorithms: (agreed) => (algorithms = agreed),
+                onLogFailure: (reason) => (logFailure = reason),
+                onBackup: (outcome) => {
+                  // Said in a bar of its own; the marker waits for the start.
+                  if (outcome.kind === "notKept") {
+                    backupNotKept = outcome.reason;
+                    return;
+                  }
+                  if (outcome.kind === "gitStore") {
+                    gitStoreFailed =
+                      outcome.outcome.kind === "failed"
+                        ? outcome.outcome.reason
+                        : null;
+                    return;
+                  }
+                  backup = outcome;
+                  // Every window refreshes its config views on the shell's
+                  // config-saved (#78), this one included.
+                  backupNoticeDismissed = false;
+                },
+              },
+              ticket,
+            ),
+      )
+      .then(
+        (opened) => {
+          if (!opened) return;
+          if (disposed) {
+            opened.discard();
+            return;
+          }
+          session = opened;
+          for (const send of unsent.splice(0)) send();
+          // What it reported to the window before, unless newer events
+          // (those that waited for this window) said otherwise (#86).
+          const taken = opened.taken;
+          if (taken) {
+            if (taken.state && !stateSeen) status = taken.state;
+            if (taken.algorithms && algorithms.length === 0)
+              algorithms = taken.algorithms;
+            logFailure ??= taken.logFailure;
+            if (taken.backup?.kind !== "gitStore") backup ??= taken.backup;
+          }
+          // The window may have been resized while the session was opening;
+          // a session moved here learns this terminal's size whatever it is.
+          const current = size();
+          if (
+            adopted.kind === "adopt" ||
+            current.cols !== requestedSize.cols ||
+            current.rows !== requestedSize.rows
+          ) {
+            opened.resize(current);
+          }
+          // Opened a while after it was asked for: not over a move since.
+          if (untrack(() => focused)) giveKeys(terminal);
+        },
+        (error) => {
+          unsent = [];
+          status = {
+            state: "closed",
+            reason: String(error),
+            offersPasswordLogin: false,
+            negotiation: null,
+          };
+        },
+      );
 
     return () => {
       disposed = true;
+      ticketQuestion?.answer(undefined);
       pasteQuestion?.answer(false);
       container.removeEventListener("paste", onpaste, { capture: true });
       container.removeEventListener("input", oninput, { capture: true });
@@ -2523,6 +2567,11 @@
           >New connection</button
         >
       </div>
+    {/if}
+    {#if ticketQuestion}
+      <LogTicketQuestion
+        onanswer={(ticket) => ticketQuestion?.answer(ticket)}
+      />
     {/if}
     {#if agentQuestion}
       {#key agentQuestion.key}

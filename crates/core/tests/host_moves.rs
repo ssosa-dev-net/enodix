@@ -514,7 +514,10 @@ fn history_is_never_mixed_with_an_earlier_hosts_of_the_new_name() {
     let kept = kept();
     kept.give_history(&workspace, "Sites/Madrid/r1.yaml", "hostname r1\n");
     // An earlier host called r9 left its history behind.
-    let r9 = kept.logs.root().join("workspaces/lab/Sites/Madrid/r9");
+    let r9 = kept
+        .logs
+        .workspace_folder(&workspace)
+        .join("Sites/Madrid/r9");
     fs::create_dir_all(&r9).unwrap();
     fs::write(r9.join("2026-01-01_00-00-00.log"), "the old r9\n").unwrap();
     let r9_configs = kept

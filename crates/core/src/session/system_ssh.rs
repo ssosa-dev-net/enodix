@@ -18,7 +18,7 @@ pub const SYSTEM_SSH_PROGRAM: &str = "ssh";
 
 /// What the interface says next to a session started this way.
 pub const SYSTEM_SSH_WARNING: &str =
-    "Insecure: the system's ssh client with outdated algorithms. Not checked or logged by the app.";
+    "Insecure: the system's ssh client with outdated algorithms. The app does not check it; what its terminal shows is logged.";
 
 /// The outdated algorithms the client is told it may use: the option, the
 /// `ssh -Q` query that lists what the client knows for it, and the wanted

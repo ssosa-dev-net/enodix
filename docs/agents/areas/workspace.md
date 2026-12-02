@@ -385,8 +385,9 @@ available }`; `load` adds an old file's `last_workspace` to the list and moves a
   its host id only while its workspace is open, and role/safety/snippet
   values/password fallback use it (a kept session of another workspace
   shows what it opened with and gets no host values). Smoke: `workspaces`.
-  Not in scope: two workspaces whose folders share a name still share a
-  log folder (see #20).
+  Two workspaces whose folders share a name no longer share a log folder
+  (#151, `sessions.md` "Session logging"): their logs are in
+  `<folder name>-<short id>`.
 - What kind of folder (#131, `src/workspace/kind.rs`). Opening any folder
   used to make it a workspace without a word (`prepare_workspace` writes
   `_workspace.yaml`; its subfolders show as host folders). `workspace::
@@ -526,7 +527,12 @@ checksum_command, checksum_algorithm }`
   pair each); an unset field adds nothing, so a new optional field leaves
   old digests alone. What approvals key on (`src/approvals.rs`, notes in
   `jobs.md` and `config-backups.md`): `approvals.json` in the data folder
-  `{ platforms: [{ digest, name }], loginBackups: [{ workspace, host }] }`,
+  `{ platforms: [{ digest, name }], loginBackups: [{ workspace, host }],
+  logFolders: [{ workspace, path }] }` (#151: a log folder the workspace
+  suggests in `_workspace.yaml` `log_folder`, approved for that workspace id
+  and that exact path: `Approvals::approve_log_folder`, keyed like a login
+  backup, not by digest, as it is one string; `Workspace::suggested_log_folder`
+  reads the file each time),
   read on every check, unreadable = nothing approved and never
   overwritten; written through `known_hosts::write_atomically`.
   `file_folder` (#102): where files belong on the device, as it writes
