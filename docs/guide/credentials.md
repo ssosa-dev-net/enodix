@@ -21,7 +21,9 @@ A profile has a name, a username and one way to log in:
   `ssh-keygen -s` names it (`id_ed25519-cert.pub` for `id_ed25519`), is
   offered first, as `ssh` does: a server that trusts the authority that
   signed it lets you in without knowing the key. If the server refuses the
-  certificate, the key is tried on its own.
+  certificate, the key is tried on its own. If the key is encrypted and
+  you leave the passphrase out, the app asks for it when you connect (see
+  below).
 - **SSH agent**: use the keys of the SSH agent running on this computer
   (the one `SSH_AUTH_SOCK` names, or on Windows the OpenSSH agent or
   Pageant), and the certificates it holds. Nothing is stored and the
@@ -66,6 +68,27 @@ what is stored (the field says **Unchanged**), so you can fix a username
 without retyping the password. Tick **The key has no passphrase any more** or
 **Remove the enable secret** to take those away. The trash can deletes a
 profile, after asking; hosts that used it will ask for a login again.
+
+## A key with no stored passphrase
+
+If a **Private key** profile has no passphrase and the key file is
+encrypted, connecting asks for it over the terminal (or the Files tab). The
+field is hidden as you type, and the card says which try this is: three
+tries, then the login stops; **Cancel** stops it at once. Two boxes say
+what to do with a passphrase that opens the key:
+
+- **Remember until the app closes** keeps it in memory, by key file, so the
+  next connection with that key asks nothing. Closing the app forgets it.
+- **Save in the profile** stores it with the profile's other secrets (the
+  keychain or the vault), as if you had typed it in the profile form.
+
+With neither box ticked the passphrase is used once. A remembered passphrase
+that stops opening the key (you changed it) is asked for again.
+
+Jobs cannot ask. A host whose key is encrypted with no stored passphrase is
+**skipped** in the pre-flight list with that reason, unless you gave the
+passphrase in this run of the app (connect to the host once in a terminal
+and tick **Remember until the app closes**).
 
 ## Use a profile on a host
 

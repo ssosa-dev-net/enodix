@@ -23,7 +23,7 @@
 use crate::names;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
@@ -673,6 +673,43 @@ impl<'a> Profiles<'a> {
                 })?;
         }
         Ok(ProfileSummary::from(&profile))
+    }
+
+    /// Saves `passphrase` in every profile that logs in with the key file
+    /// `key_file` and has no passphrase stored (#121): the user chose "save
+    /// in the profile" when asked for it. Returns how many profiles took
+    /// it. A profile with a passphrase already is left as it is.
+    pub fn save_key_passphrase(
+        &self,
+        key_file: &Path,
+        passphrase: &str,
+    ) -> Result<usize, ProfileError> {
+        let same = |a: &Path, b: &Path| {
+            a == b
+                || matches!(
+                    (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+                    (Ok(a), Ok(b)) if a == b
+                )
+        };
+        let mut saved = 0;
+        for mut profile in self.store.list(&self.scope)? {
+            let ProfileAuth::PrivateKey {
+                key_file: file,
+                passphrase: stored,
+            } = &mut profile.auth
+            else {
+                continue;
+            };
+            if stored.as_deref().is_some_and(|stored| !stored.is_empty()) || !same(file, key_file) {
+                continue;
+            }
+            *stored = Some(passphrase.to_owned());
+            let put = self.store.put(&self.scope, &profile);
+            profile.wipe();
+            put?;
+            saved += 1;
+        }
+        Ok(saved)
     }
 
     /// Deletes the profile called `name` (ignoring case).

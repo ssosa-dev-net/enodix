@@ -408,6 +408,9 @@ const openedLinks = join(userData, "opened-links.txt");
 const sftpFolder = join(userData, "sftp");
 /** The folder the SCP-only server serves, as `/` (#106). */
 const scpFolder = join(userData, "scp");
+/** The test server's client key, encrypted, and its passphrase (#121). */
+const encryptedKey = join(userData, "encrypted_key");
+const KEY_PASSPHRASE = "key phrase";
 // Beside the built program, the first makes the app an installed copy (the
 // installer writes its uninstaller there; the smoke's is an empty file,
 // never run), the second a portable one (the release script puts it in the
@@ -1794,6 +1797,8 @@ function startServer() {
       String(UNSUPPORTED_PORT),
       "--small-group-device",
       String(SMALL_GROUP_PORT),
+      "--encrypted-key",
+      encryptedKey,
     ],
     { stdio: ["ignore", "pipe", "inherit"] },
   );
@@ -14951,6 +14956,71 @@ async function agentAndKeyboardInteractive({
     fail("the agent session is not titled with the profile's username");
   }
   step("a profile using the SSH agent logged in with the agent's key");
+  await sessionAction(evaluate, "disconnect");
+
+  // An encrypted key with no passphrase stored asks for it over the tab
+  // (#121): hidden, with the tries said, asked again when wrong, and the
+  // right one logs in.
+  await newProfile(evaluate);
+  await until("the profile form", () =>
+    exists(`${profilesDialog} [name=profile-auth]`),
+  );
+  await evaluate(`(() => {
+    const select = document.querySelector("${profilesDialog} [name=profile-auth]");
+    select.value = "private_key";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await until("the key file field", () =>
+    exists(`${profilesDialog} [name=profile-key-file]`),
+  );
+  await fillForm(
+    {
+      "profile-name": "key-asks",
+      "profile-username": USERNAME,
+      "profile-key-file": encryptedKey,
+    },
+    `${profilesDialog} form`,
+  );
+  await until("the key profile listed", () =>
+    exists(`${profilesDialog} [data-profile="key-asks"]`),
+  );
+  await showSideView(evaluate, "hosts");
+  await showDetails(evaluate);
+  await useProfile("key-asks");
+  await doubleClick(hostRow);
+  const passphraseCard = `${loginPrompt}[data-passphrase-prompt]`;
+  await until("the passphrase asked over the tab", () =>
+    exists(passphraseCard),
+  );
+  if (
+    !(await evaluate(
+      `document.querySelector(${JSON.stringify(`${passphraseCard} input[name=answer-0]`)}).type === "password"`,
+    ))
+  ) {
+    fail("the passphrase is not hidden as it is typed");
+  }
+  if (!(await text(passphraseCard)).includes("Try 1 of 3; Cancel stops.")) {
+    fail(`the tries are not said: ${await text(passphraseCard)}`);
+  }
+  if (
+    !(await exists(`${passphraseCard} [data-passphrase-remember]`)) ||
+    !(await exists(`${passphraseCard} [data-passphrase-save]`))
+  ) {
+    fail("the passphrase question has no remember or save box");
+  }
+  await screenshot("key-passphrase");
+  await fillForm({ "answer-0": "not the passphrase" }, passphraseCard);
+  await until("the passphrase asked again", async () =>
+    (await text(passphraseCard)).includes("Wrong passphrase."),
+  );
+  if (!(await text(passphraseCard)).includes("Try 2 of 3; Cancel stops.")) {
+    fail(`the second try is not said: ${await text(passphraseCard)}`);
+  }
+  await fillForm({ "answer-0": KEY_PASSPHRASE }, passphraseCard);
+  await connected();
+  step(
+    "an encrypted key with no stored passphrase asked for it, twice, and logged in",
+  );
   await sessionAction(evaluate, "disconnect");
 
   // The profile names its key, picked from the agent's list (#122): the

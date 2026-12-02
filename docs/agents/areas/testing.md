@@ -588,6 +588,9 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   `legacy_crypto.rs`: it sends its KEXINIT and nothing more, so the app's
   failure card is `unsupported` and offers the system's ssh client, which
   hangs in its key exchange (the smoke's 22728, in `screensOf080`).
+  `--encrypted-key <file>` writes the first server's client key there,
+  encrypted with `key phrase` (#121: the smoke's key profile with no stored
+  passphrase).
   `--small-group-device <port>` runs a server with the same logins that
   does only the group exchange (`diffie-hellman-group-exchange-sha256`
   and `-sha1`) and sends a 1024-bit group (`ServerQuirks::send_group`,

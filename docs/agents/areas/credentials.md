@@ -2,6 +2,14 @@
 
 Credential profiles, named secrets, the vault, the credential agent and the Credentials view.
 
+- Key passphrase not stored (#121): a key profile may have no passphrase;
+  the session asks (`sessions.md`). `Profiles::save_key_passphrase(key_file,
+  passphrase)` is what "Save in the profile" ends in (every profile with
+  that key file and no passphrase stored, through `CredentialStore::put`;
+  returns how many). Remembered-until-close passphrases live in memory in
+  `session/passphrase.rs`, not in the store; the vault has no re-lock, so
+  nothing clears them but closing the app. The Credentials view is not
+  refreshed by a save made from a terminal until it is reopened.
 - `src/credentials.rs` — credential profiles (`CredentialProfile`:
   username, `ProfileAuth::Password | PrivateKey { key_file, passphrase }`,
   optional `enable_secret`, which jobs (#43) and enrichment (#55) send). Stored in a

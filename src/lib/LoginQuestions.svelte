@@ -16,8 +16,15 @@
 
   let { prompt, ready, banner = false, onanswer, oncancel }: Props = $props();
 
-  const questions = untrack(() => prompt.questions);
-  let answers = $state(questions.map(() => ""));
+  const ask = untrack(() => prompt.passphrase ?? null);
+  // A passphrase question has one field; its second answer is what to keep
+  // of it, chosen with the two boxes below it (#121).
+  const questions = untrack(() =>
+    prompt.passphrase ? prompt.questions.slice(0, 1) : prompt.questions,
+  );
+  let answers = $state(untrack(() => prompt.questions).map(() => ""));
+  let remember = $state(false);
+  let save = $state(false);
   let form: HTMLFormElement;
 
   // The terminal has focus; take it, so the user can type at once.
@@ -25,6 +32,9 @@
 
   function submit(event: SubmitEvent) {
     event.preventDefault();
+    if (ask) {
+      answers[1] = save ? "profile" : remember ? "session" : "";
+    }
     onanswer(answers);
   }
 </script>
@@ -33,6 +43,7 @@
   <form
     class="questions"
     data-login-prompt
+    data-passphrase-prompt={ask ? "" : undefined}
     bind:this={form}
     onsubmit={submit}
     aria-label="Login questions"
@@ -58,6 +69,22 @@
         />
       </label>
     {/each}
+    {#if ask}
+      <label class="check">
+        <input
+          type="checkbox"
+          data-passphrase-remember
+          checked={remember || save}
+          disabled={save}
+          onchange={(event) => (remember = event.currentTarget.checked)}
+        />
+        Remember until the app closes
+      </label>
+      <label class="check">
+        <input type="checkbox" data-passphrase-save bind:checked={save} />
+        Save in the profile
+      </label>
+    {/if}
     <div class="actions">
       <button type="button" onclick={oncancel}>Cancel</button>
       <button type="submit" disabled={!ready}>Send</button>
@@ -122,6 +149,14 @@
     gap: var(--space-1);
     font-size: var(--text-xs);
     color: var(--muted);
+  }
+
+  label.check {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    font-size: var(--text-sm);
+    color: var(--text);
   }
 
   .actions {

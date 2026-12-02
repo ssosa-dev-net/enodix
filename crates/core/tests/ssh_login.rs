@@ -276,6 +276,7 @@ async fn an_expired_password_is_shown_as_that_and_a_new_one_answers() {
                 text: NEW_PASSWORD_QUESTION.into(),
                 echo: false,
             }],
+            passphrase: None,
         }
     );
     manager.answer(id, vec![NEW_PASSWORD.into()]).unwrap();
@@ -318,6 +319,7 @@ fn code_prompt() -> LoginPrompt {
             text: CODE_QUESTION.into(),
             echo: true,
         }],
+        passphrase: None,
     }
 }
 
@@ -453,6 +455,7 @@ fn password_prompt() -> LoginPrompt {
             text: PASSWORD_QUESTION.into(),
             echo: false,
         }],
+        passphrase: None,
     }
 }
 

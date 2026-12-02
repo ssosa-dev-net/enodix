@@ -4885,6 +4885,21 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 ),
             };
             app.manage(manager.with_agent_approvals(AgentApprovals::in_data_folder(&data_folder)));
+            // A key's passphrase the user chose to save in the profile (#121)
+            // goes where the profile's secrets go.
+            let saving = app.handle().clone();
+            enodix_core::session::on_save_key_passphrase(move |key_file, passphrase| {
+                let Some(shell) = saving.try_state::<Shell>() else {
+                    return false;
+                };
+                let guard = shell.workspace();
+                let Some(workspace) = guard.as_ref() else {
+                    return false;
+                };
+                Profiles::new(&*shell.credentials, workspace)
+                    .save_key_passphrase(key_file, passphrase)
+                    .is_ok_and(|saved| saved > 0)
+            });
             // The Files tab's connections (#103) check the same keys.
             app.manage(files::FileTabs {
                 browsers: enodix_core::files::FileBrowsers::new(),

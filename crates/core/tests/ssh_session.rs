@@ -291,13 +291,14 @@ async fn an_encrypted_private_key_logs_in_with_its_passphrase() {
 }
 
 #[tokio::test]
-async fn an_encrypted_private_key_without_the_right_passphrase_is_reported() {
+async fn an_encrypted_private_key_with_a_wrong_stored_passphrase_is_reported() {
     let server = TestSshServer::start().await;
     let temp = tempfile::TempDir::new().unwrap();
     let key = temp.path().join("id_ed25519");
     server.write_client_key(&key, Some("open sesame"));
 
-    for passphrase in [None, Some("wrong")] {
+    // With none stored the session asks instead (key_passphrase.rs).
+    for passphrase in [Some("wrong")] {
         let state = state_after_connecting(&server, key_login(&key, passphrase)).await;
         assert!(
             matches!(

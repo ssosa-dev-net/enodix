@@ -26,13 +26,15 @@ use super::connection::Lost;
 use super::forward;
 use super::recording::{FirstBytes, Recording};
 use super::tcp;
+use super::PASSPHRASE_ATTEMPTS;
 use super::{
-    agent, AgentError, CloseReason, Command, ConnectStage, HostKeyAsker, HostKeyDecision,
-    HostKeyQuestion, JumpHost, Link, LoginPrompt, LoginQuestion, NegotiatedAlgorithms, OpenError,
-    Prompter, QuestionId, SessionEvent, SessionState, SshAgent, SshAuth, SshTarget, TerminalSize,
-    TerminalType,
+    agent, passphrase, AgentError, CloseReason, Command, ConnectStage, HostKeyAsker,
+    HostKeyDecision, HostKeyQuestion, JumpHost, Link, LoginPrompt, LoginQuestion,
+    NegotiatedAlgorithms, OpenError, PassphraseAsk, Prompter, QuestionId, SessionEvent,
+    SessionState, SshAgent, SshAuth, SshTarget, TerminalSize, TerminalType,
 };
 use crate::known_hosts::{HostKey, HostKeyStatus, KnownHosts, KnownHostsError};
+use zeroize::Zeroize;
 
 /// How many keepalives (one per keepalive interval, by default the connect
 /// timeout: see [`SshTarget::keepalive_interval`]) may go unanswered before
@@ -850,6 +852,9 @@ enum Login<'a> {
     Agent(Vec<agent::Agent>, Option<String>),
     /// Ask the user, once connected.
     Ask,
+    /// An encrypted key file that has no passphrase to open it: ask the
+    /// user for one, once connected (#121).
+    Passphrase(&'a std::path::Path),
 }
 
 /// Reads the private key, or reaches the agent, if the target logs in with
@@ -876,23 +881,115 @@ async fn login(auth: &SshAuth) -> Result<Login<'_>, OpenError> {
                 file: key_file.display().to_string(),
                 reason,
             };
-            let passphrase = passphrase.as_deref().filter(|p| !p.is_empty());
-            match load_secret_key(key_file, passphrase) {
+            let stored = passphrase.as_deref().filter(|p| !p.is_empty());
+            // A passphrase given in this run of the app opens the key when
+            // none is stored; if it no longer does, it is asked for again.
+            let mut given = if stored.is_none() {
+                passphrase::remembered(key_file)
+            } else {
+                None
+            };
+            let passphrase = stored.or(given.as_deref());
+            let outcome = load_secret_key(key_file, passphrase);
+            let result = match outcome {
                 Ok(key) => {
                     let certificate = certificate_beside(key_file, &key).map(Box::new);
                     Ok(Login::Key(Arc::new(key), certificate))
+                }
+                Err(russh::keys::Error::KeyIsEncrypted) if passphrase.is_none() => {
+                    Ok(Login::Passphrase(key_file))
                 }
                 Err(russh::keys::Error::KeyIsEncrypted) => {
                     Err(unusable("it is encrypted and no passphrase is set".into()))
                 }
                 Err(russh::keys::Error::IO(error)) => Err(unusable(error.to_string())),
+                Err(_) if stored.is_none() && passphrase.is_some() => {
+                    // The remembered one is stale.
+                    passphrase::forget(key_file);
+                    Ok(Login::Passphrase(key_file))
+                }
                 Err(error) if passphrase.is_some() => Err(unusable(format!(
                     "wrong passphrase, or not a private key ({error})"
                 ))),
                 Err(error) => Err(unusable(error.to_string())),
-            }
+            };
+            given.zeroize();
+            result
         }
     }
+}
+
+/// Asks for the passphrase of the key file `key_file` until one opens it,
+/// up to [`PASSPHRASE_ATTEMPTS`] times, and does with the right one what the
+/// user chose (#121).
+async fn ask_passphrase(
+    key_file: &std::path::Path,
+    prompter: &mut Prompter,
+) -> Result<(Arc<PrivateKey>, Option<Box<Certificate>>), OpenError> {
+    let file = key_file.display().to_string();
+    let unusable = |reason: String| OpenError::PrivateKey {
+        file: file.clone(),
+        reason,
+    };
+    let mut wrong = false;
+    for attempt in 1..=PASSPHRASE_ATTEMPTS {
+        let lead = if wrong { "Wrong passphrase. " } else { "" };
+        let mut answers = prompter
+            .ask(LoginPrompt {
+                id: QuestionId::default(),
+                name: "Key passphrase".into(),
+                instructions: format!(
+                    "{lead}The private key {file} is encrypted. Try {attempt} of {PASSPHRASE_ATTEMPTS}; Cancel stops."
+                ),
+                questions: vec![
+                    LoginQuestion {
+                        text: "Passphrase: ".into(),
+                        echo: false,
+                    },
+                    // What to do with it: not shown as a question.
+                    LoginQuestion {
+                        text: "Keep: ".into(),
+                        echo: true,
+                    },
+                ],
+                passphrase: Some(PassphraseAsk {
+                    key_file: file.clone(),
+                    attempt,
+                    attempts: PASSPHRASE_ATTEMPTS,
+                    wrong,
+                }),
+            })
+            .await
+            .ok_or_else(|| unusable("no passphrase was given".into()))?;
+        let keep = passphrase::Keep::from_answer(&answers.pop().unwrap_or_default());
+        let mut given = answers.pop().unwrap_or_default();
+        let opened = load_secret_key(key_file, Some(given.as_str()));
+        let result = match opened {
+            Ok(key) => {
+                if keep != passphrase::Keep::Once {
+                    passphrase::remember(key_file, &given);
+                }
+                if keep == passphrase::Keep::Profile {
+                    passphrase::save(key_file, &given);
+                }
+                let certificate = certificate_beside(key_file, &key).map(Box::new);
+                Some((Arc::new(key), certificate))
+            }
+            Err(russh::keys::Error::IO(error)) => {
+                given.zeroize();
+                return Err(unusable(error.to_string()));
+            }
+            Err(_) => None,
+        };
+        given.zeroize();
+        if let Some(opened) = result {
+            return Ok(opened);
+        }
+        wrong = true;
+    }
+    Err(unusable(format!(
+        "wrong passphrase {PASSPHRASE_ATTEMPTS} times"
+    )))
 }
 
 /// The OpenSSH certificate of the key file `key_file`: the file beside it
@@ -943,6 +1040,10 @@ async fn authenticate(
             asked = ask_login(username, prompter).await?;
             Login::Password(asked.1.as_str())
         }
+        Login::Passphrase(key_file) => {
+            let (key, certificate) = ask_passphrase(key_file, prompter).await?;
+            Login::Key(key, certificate)
+        }
         login => login,
     };
 
@@ -982,6 +1083,7 @@ async fn authenticate(
                 partial_success: false,
             }
         }
+        Login::Passphrase(_) => unreachable!("asked for before the login method is chosen"),
         Login::Key(key, certificate) => {
             ask_after_refusal = true;
             let mut result = None;
@@ -1088,6 +1190,7 @@ async fn ask_password(prompter: &mut Prompter) -> Result<String, OpenError> {
                 text: "Password: ".into(),
                 echo: false,
             }],
+            passphrase: None,
         })
         .await
         .ok_or(OpenError::AuthenticationFailed)?;
@@ -1250,6 +1353,7 @@ async fn keyboard_interactive(
                             echo: prompt.echo,
                         })
                         .collect(),
+                    passphrase: None,
                 };
                 prompter
                     .ask(prompt)
@@ -2037,6 +2141,7 @@ async fn ask_login(username: &str, prompter: &mut Prompter) -> Result<(String, S
             name: String::new(),
             instructions: String::new(),
             questions,
+            passphrase: None,
         })
         .await
         .ok_or(OpenError::AuthenticationFailed)?;

@@ -19,6 +19,7 @@ mod modem;
 mod origin;
 mod output;
 mod output_watch;
+mod passphrase;
 mod record;
 mod recording;
 mod relay;
@@ -69,6 +70,9 @@ use output::Flow;
 pub use output::{OutputOptions, SessionEvents};
 use output_watch::Watchers;
 pub use output_watch::{OutputWatch, WATCH_LIMIT};
+pub use passphrase::{
+    forget_key_passphrases, key_needing_passphrase, on_save_key_passphrase, PASSPHRASE_ATTEMPTS,
+};
 pub use record::{SessionRecord, SessionRecords};
 pub use relay::{Attached, Consumer, ConsumerGone, ConsumerKey, HandoverError, Relay, Reported};
 pub use relays::SessionRelays;
@@ -494,6 +498,25 @@ pub struct LoginPrompt {
     pub instructions: String,
     /// The questions, in order; the answers go back in the same order.
     pub questions: Vec<LoginQuestion>,
+    /// Set when the question is a private key's passphrase (#121): the
+    /// answers are then the passphrase and what to do with it (`""` use it
+    /// once, `"session"` remember it until the app closes, `"profile"`
+    /// save it in the profile).
+    pub passphrase: Option<PassphraseAsk>,
+}
+
+/// The passphrase of an encrypted private key being asked for (#121).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PassphraseAsk {
+    /// The key file, as the target names it.
+    pub key_file: String,
+    /// Which try this is, from 1.
+    pub attempt: u32,
+    /// How many tries there are before the login is given up.
+    pub attempts: u32,
+    /// Whether the last passphrase given did not open the key.
+    pub wrong: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]

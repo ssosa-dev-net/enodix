@@ -171,6 +171,20 @@ export interface LoginPrompt {
   /** What to tell the user first; often empty. */
   instructions: string;
   questions: { text: string; echo: boolean }[];
+  /** Set when this asks for a private key's passphrase (#121): the answers
+   * are then the passphrase and what to keep of it (`""`, `"session"` or
+   * `"profile"`). */
+  passphrase?: PassphraseAsk | null;
+}
+
+/** An encrypted private key's passphrase being asked for. */
+export interface PassphraseAsk {
+  keyFile: string;
+  /** Which try this is, from 1, of `attempts`. */
+  attempt: number;
+  attempts: number;
+  /** The last passphrase given did not open the key. */
+  wrong: boolean;
 }
 
 /** A host key as the user sees it. */

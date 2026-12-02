@@ -1425,6 +1425,94 @@ describe("the login's questions are answered by their id (#98)", () => {
     ]);
   });
 
+  test("a key's passphrase is asked hidden, with the tries and what to keep (#121)", async () => {
+    const tab = await openTab();
+    await tab.answerOpen();
+
+    tab.events.prompt({
+      id: 21,
+      name: "Key passphrase",
+      instructions:
+        "Wrong passphrase. The private key id_ed25519 is encrypted. Try 2 of 3; Cancel stops.",
+      questions: [
+        { text: "Passphrase: ", echo: false },
+        { text: "Keep: ", echo: true },
+      ],
+      passphrase: {
+        keyFile: "id_ed25519",
+        attempt: 2,
+        attempts: 3,
+        wrong: true,
+      },
+    });
+    await settle();
+    const form = document.querySelector<HTMLFormElement>(
+      "[data-passphrase-prompt]",
+    )!;
+    expect(form.textContent).toContain("Try 2 of 3; Cancel stops.");
+    // One field, hidden as typed; the second question is not shown.
+    const fields = form.querySelectorAll<HTMLInputElement>(
+      "input:not([type=checkbox])",
+    );
+    expect(fields).toHaveLength(1);
+    expect(fields[0].type).toBe("password");
+    fields[0].value = "open sesame";
+    fields[0].dispatchEvent(new Event("input", { bubbles: true }));
+    form.querySelector<HTMLInputElement>("[data-passphrase-save]")!.click();
+    await settle();
+    form.requestSubmit();
+    await settle();
+
+    expect(shell.called("session_answer").map((call) => call.args)).toEqual([
+      { id: ID, question: 21, answers: ["open sesame", "profile"] },
+    ]);
+  });
+
+  test("a passphrase is used once unless a box is ticked (#121)", async () => {
+    const tab = await openTab();
+    await tab.answerOpen();
+    const ask = (id: number) =>
+      tab.events.prompt({
+        id,
+        name: "Key passphrase",
+        instructions: "",
+        questions: [
+          { text: "Passphrase: ", echo: false },
+          { text: "Keep: ", echo: true },
+        ],
+        passphrase: { keyFile: "k", attempt: 1, attempts: 3, wrong: false },
+      });
+    const send = async (remember: boolean) => {
+      const form = document.querySelector<HTMLFormElement>(
+        "[data-login-prompt]",
+      )!;
+      const input = form.querySelector<HTMLInputElement>(
+        "input:not([type=checkbox])",
+      )!;
+      input.value = "pw";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      if (remember) {
+        form
+          .querySelector<HTMLInputElement>("[data-passphrase-remember]")!
+          .click();
+      }
+      await settle();
+      form.requestSubmit();
+      await settle();
+    };
+    ask(31);
+    await settle();
+    await send(false);
+    ask(32);
+    await settle();
+    await send(true);
+
+    expect(shell.called("session_answer").map((call) => call.args)).toEqual([
+      { id: ID, question: 31, answers: ["pw", ""] },
+      { id: ID, question: 32, answers: ["pw", "session"] },
+    ]);
+  });
+
   test("after a reconnect, the card sends the new connection's question id", async () => {
     let channels: SessionChannels | null = null;
     shell.answer("session_reconnect", (args) => {
