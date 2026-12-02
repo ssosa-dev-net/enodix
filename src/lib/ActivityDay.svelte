@@ -17,11 +17,17 @@
   let entries = $state<ActivityEntry[] | null>(null);
   let error = $state<string | null>(null);
 
+  // Each request is numbered: an answer that is not of the latest is dropped.
+  let latest = 0;
   async function refresh() {
+    const mine = ++latest;
     try {
-      entries = await activityDay();
+      const got = await activityDay();
+      if (mine !== latest) return;
+      entries = got;
       error = null;
     } catch (reason) {
+      if (mine !== latest) return;
       error = String(reason);
     }
   }
@@ -74,14 +80,14 @@
       onclick={() => void refresh()}
     />
   </h3>
-  {#if entries === null}
+  {#if entries === null && !error}
     <p class="hint">Loading…</p>
-  {:else if entries.length === 0}
+  {:else if entries && entries.length === 0}
     <p class="hint" data-activity-empty>
       Nothing was sent to a device from this computer today. Job runs, snippet
       steps and confirmed pastes are listed here with who did them.
     </p>
-  {:else}
+  {:else if entries}
     <ul aria-label="Today's activity, newest first">
       {#each entries as entry, index (index)}
         <li

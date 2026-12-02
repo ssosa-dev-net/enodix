@@ -149,9 +149,10 @@ it, and the terminals in tabs and split panes.
   the operating system user and computer that did it, and the hosts or
   sessions it went to. Runs also show how they came out. It lists only
   what the app did, never the text sent: a paste shows its line count. The
-  refresh button looks again (steps and pastes are not announced). The
-  same facts go into each session's log (see Session logs in
-  [Sessions](sessions.md)).
+  refresh button looks again (steps and pastes are not announced). Job
+  runs write nothing to a session log; steps and pastes write a note there
+  only when the session is logged and **Log what the app did**
+  (`log_actions`) is on (see Session logs in [Sessions](sessions.md)).
 - **Send a file to many hosts**: **Send file…** sits beside Run snippet
   and Run script (a folder's or host's details sheet, the tree's context
   menu, a saved filter's actions) and opens a job tab with a pre-flight

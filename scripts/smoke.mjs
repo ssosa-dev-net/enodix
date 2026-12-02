@@ -9455,18 +9455,45 @@ async function jobs({
       fail(`the runs listed: ${json(runs)}`);
     }
     // Today's activity (#153) lists the same runs, each with its operator.
-    // (It lists every workspace's runs: match ours by id.)
-    await until("today's activity lists the three runs", async () => {
-      const who = await evaluate(
-        `${json(runs.map((r) => r.id))}.map((id) => document.querySelector('${JOBS_SIDE} [data-activity-run="' + id + '"] [data-activity-who]')?.textContent ?? "")`,
-      );
-      return who.every((text) => text.includes("@"));
-    });
-    await clickOn(`${JOBS_SIDE} [data-activity-refresh]`);
-    await until("today's activity after Refresh", () =>
-      exists(`${JOBS_SIDE} [data-activity-entry]`),
+    // (It lists every workspace's runs: match ours by id.) Near midnight the
+    // runs may belong to yesterday's list: then the step is skipped.
+    const todayStamp = await evaluate(
+      `(() => { const d = new Date(), p = (n) => String(n).padStart(2, "0"); return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()); })()`,
     );
-    step("the Jobs view's Today lists the runs with who ran them");
+    if (runs.some((r) => !r.id.startsWith(todayStamp))) {
+      step(
+        "the Jobs view's Today check skipped: the runs are not of today's date (midnight)",
+      );
+    } else {
+      await until("today's activity lists the three runs", async () => {
+        const who = await evaluate(
+          `${json(runs.map((r) => r.id))}.map((id) => document.querySelector('${JOBS_SIDE} [data-activity-run="' + id + '"] [data-activity-who]')?.textContent ?? "")`,
+        );
+        return who.every((text) => text.includes("@"));
+      });
+      // Refresh must ask the shell again: count its activity_day calls.
+      await evaluate(`(() => {
+        const internals = window.__TAURI_INTERNALS__;
+        window.__activityCalls = 0;
+        if (!internals.__activityWrapped) {
+          const original = internals.invoke.bind(internals);
+          internals.invoke = (command, ...rest) => {
+            if (command === "activity_day") window.__activityCalls += 1;
+            return original(command, ...rest);
+          };
+          internals.__activityWrapped = true;
+        }
+      })()`);
+      await clickOn(`${JOBS_SIDE} [data-activity-refresh]`);
+      await until(
+        "Refresh asked for today's activity again",
+        async () => (await evaluate("window.__activityCalls")) >= 1,
+      );
+      await until("today's activity still lists the runs after Refresh", () =>
+        exists(`${JOBS_SIDE} [data-activity-run="${runs[0].id}"]`),
+      );
+      step("the Jobs view's Today lists the runs with who ran them");
+    }
     const [hangRun, doneRun, refusedRun] = runs.map((r) => r.id);
     const view = RUN_TAB;
     const runRow = (id) => `${JOBS_SIDE} [data-run="${id}"]`;

@@ -2,11 +2,11 @@
 // it is, with who did it; asking again on Refresh; an error said.
 
 import { mount, unmount } from "svelte";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import ActivityDay from "./ActivityDay.svelte";
 import { liveJobs } from "./jobs.svelte";
 import type { ActivityEntry } from "./activity";
-import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { fakeShell, pending, settle, type FakeShell } from "../test/shell";
 
 const operator = { user: "ana", computer: "NOC-7", app_version: "1.0.0" };
 
@@ -48,6 +48,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
   if (shown) void unmount(shown);
   shown = null;
   target.remove();
@@ -122,6 +124,7 @@ test("a refusal is shown", async () => {
   expect(target.querySelector("[data-activity-error]")?.textContent).toContain(
     "cannot be read",
   );
+  expect(target.textContent).not.toContain("Loading");
 });
 
 test("it asks again when a job starts or ends", async () => {
@@ -142,5 +145,55 @@ test("it asks again when the window is focused again", async () => {
   await open();
   window.dispatchEvent(new Event("focus"));
   await settle();
+  expect(shell.called("activity_day")).toHaveLength(2);
+});
+
+test("a slow older answer landing after a newer one is dropped", async () => {
+  const slow = pending<ActivityEntry[]>();
+  let calls = 0;
+  shell.answer("activity_day", () => (++calls === 1 ? slow.promise : ENTRIES));
+  await open();
+  // The second request answers at once; the first is still out.
+  (
+    target.querySelector("[data-activity-refresh]") as HTMLButtonElement
+  ).click();
+  await settle();
+  expect(rows()).toHaveLength(3);
+  slow.resolve([]);
+  await settle();
+  expect(rows()).toHaveLength(3);
+});
+
+test("it asks again when the window becomes visible, not when it hides", async () => {
+  shell.answer("activity_day", () => []);
+  await open();
+  let state = "hidden";
+  vi.spyOn(document, "visibilityState", "get").mockImplementation(
+    () => state as DocumentVisibilityState,
+  );
+  document.dispatchEvent(new Event("visibilitychange"));
+  await settle();
+  expect(shell.called("activity_day")).toHaveLength(1);
+  state = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await settle();
+  expect(shell.called("activity_day")).toHaveLength(2);
+  vi.restoreAllMocks();
+});
+
+test("it asks again when the date rolls over while open, and only then", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+  vi.setSystemTime(new Date(2026, 11, 2, 23, 58));
+  shell.answer("activity_day", () => []);
+  await open();
+  expect(shell.called("activity_day")).toHaveLength(1);
+  // A minute later it is still the same day.
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(shell.called("activity_day")).toHaveLength(1);
+  // Past midnight the next check fetches again.
+  await vi.advanceTimersByTimeAsync(120_000);
+  expect(shell.called("activity_day")).toHaveLength(2);
+  // And not again on the same new day.
+  await vi.advanceTimersByTimeAsync(120_000);
   expect(shell.called("activity_day")).toHaveLength(2);
 });
