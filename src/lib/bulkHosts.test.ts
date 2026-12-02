@@ -272,6 +272,42 @@ describe("connecting to a selection", () => {
     expect(opened).toEqual([]);
   });
 
+  test("a host that must be asked for credentials is named, not dropped, and the selection stays", async () => {
+    shell.answer("hosts_connect_plan", () => ({
+      ...PLAN,
+      missing: ["gone.yaml"],
+    }));
+    show();
+    components.length = 0;
+    document.body.innerHTML = "";
+    components.push(
+      mount(HostsView, {
+        target: document.body,
+        props: {
+          onopen: () => {},
+          onconnect: async (chosen: Host, _p?: unknown, quiet?: boolean) => {
+            expect(quiet).toBe(true);
+            if (chosen.id === "Madrid/r1.yaml") return false;
+            opened.push(chosen.id);
+            return true;
+          },
+          ondetails: () => {},
+        },
+      }),
+    );
+    flushSync();
+    selectSeveral(["Madrid/r1.yaml", "Madrid/r2.yaml"]);
+    rightClick('[data-item="host"][data-path="Madrid/r1.yaml"]');
+    choose("connect-all");
+    await settle();
+    expect(opened).toEqual(["Madrid/r2.yaml"]);
+    expect(inventory.editError).toContain("r1 (Madrid/r1.yaml)");
+    expect(inventory.editError).toContain(
+      "1 host is no longer in the workspace",
+    );
+    expect(inventory.several).toEqual(["Madrid/r1.yaml", "Madrid/r2.yaml"]);
+  });
+
   test("a folder without hosts says so and opens nothing", async () => {
     shell.answer("hosts_connect_plan", () => ({ ...PLAN, hosts: [] }));
     show();
@@ -446,7 +482,11 @@ describe("deleting several hosts", () => {
     const request = dialog()!;
     expect(request.title).toBe("Delete 3 hosts");
     expect(request.message).toContain("Delete 3 hosts?");
-    expect(request.list).toEqual(ids);
+    expect(request.list).toEqual([
+      "r1 (Madrid/r1.yaml)",
+      "r2 (Madrid/r2.yaml)",
+      "p1 (Paris/p1.yaml)",
+    ]);
     expect(request.danger).toBe(true);
     expect(request.confirm).toBe("Delete 3 hosts");
     expect(shell.called("hosts_delete")).toEqual([]);

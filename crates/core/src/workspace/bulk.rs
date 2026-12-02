@@ -78,7 +78,8 @@ pub struct SettingPlan {
     /// The hosts whose files would be written (the file is the host's id),
     /// in tree order.
     pub will_change: Vec<HostId>,
-    /// The hosts that already have the value, which are not touched.
+    /// The hosts that already have the value, or cannot take it (a host
+    /// is never its own jump host), which are not touched.
     pub unchanged: Vec<HostId>,
 }
 
@@ -222,6 +223,15 @@ impl Workspace {
         };
         for id in hosts {
             let host = self.existing_host(&id)?;
+            // A host is never its own jump host: that would be a loop.
+            if let Wanted::Set(set) = &wanted {
+                if edit.setting == ImportSetting::JumpHost
+                    && set.jump_host.as_deref() == Some(id.as_str())
+                {
+                    prepared.unchanged.push(id);
+                    continue;
+                }
+            }
             let mut settings = host.settings.clone();
             match &wanted {
                 Wanted::Remove => clear(&mut settings, edit.setting),
@@ -283,7 +293,9 @@ impl Workspace {
             }
         }
         if !written.is_empty() {
-            self.reload()?;
+            // The files are written: if reading them back fails, the result
+            // is still given and the watcher reads the workspace again.
+            let _ = self.reload();
         }
         Ok(SettingWritten {
             written,
@@ -370,7 +382,7 @@ impl Workspace {
             }
         }
         if !deleted.is_empty() {
-            self.reload()?;
+            let _ = self.reload();
         }
         Ok(HostsDeleted { deleted, failed })
     }

@@ -1989,9 +1989,17 @@
    * setting): by telnet at once (the device asks for the login in the
    * terminal); otherwise at once with its credential profile, else after
    * asking for credentials (or for the profile to set up).
+   *
+   * `quiet` (several hosts at once, #147): the selection stays, and a host
+   * whose credentials would have to be asked is not opened and not asked
+   * about (one connect view cannot hold several); the answer is false then.
    */
-  async function prompt(host: Host, protocol: Protocol | null = null) {
-    select({ kind: "host", id: host.id });
+  async function prompt(
+    host: Host,
+    protocol: Protocol | null = null,
+    quiet = false,
+  ): Promise<boolean> {
+    if (!quiet) select({ kind: "host", id: host.id });
     const mark = keyMark();
     let login;
     try {
@@ -2012,10 +2020,12 @@
         username === null ? undefined : { host, username },
         mark,
       );
-    } else {
-      const missingProfile = login.kind === "notSetUp" ? login.profile : null;
-      void showConnectView({ kind: "prompt", host, protocol, missingProfile });
+      return true;
     }
+    if (quiet) return false;
+    const missingProfile = login.kind === "notSetUp" ? login.profile : null;
+    void showConnectView({ kind: "prompt", host, protocol, missingProfile });
+    return true;
   }
 
   /** Opens the session's host's Files tab: an SSH session to a host of

@@ -1163,7 +1163,7 @@ function reportFailures(what: string, failed: api.HostFailure[]) {
  */
 export async function connectHosts(
   selection: api.HostSelection,
-  open: (id: string) => Promise<void> | void,
+  open: (id: string) => Promise<"opened" | "needs-login" | "gone">,
 ) {
   let plan: api.ConnectPlan;
   try {
@@ -1180,7 +1180,25 @@ export async function connectHosts(
     return;
   }
   const go = async () => {
-    for (const id of plan.hosts) await open(id);
+    const needLogin: string[] = [];
+    let gone = plan.missing.length;
+    for (const id of plan.hosts) {
+      const outcome = await open(id);
+      if (outcome === "needs-login") needLogin.push(id);
+      else if (outcome === "gone") gone++;
+    }
+    const said: string[] = [];
+    if (gone > 0) {
+      said.push(
+        `${countOf(gone)} ${gone === 1 ? "is" : "are"} no longer in the workspace and ${gone === 1 ? "was" : "were"} not opened.`,
+      );
+    }
+    if (needLogin.length > 0) {
+      said.push(
+        `Not opened, because their credentials must be asked: ${needLogin.map(hostLabel).join(", ")}. Connect to each on its own.`,
+      );
+    }
+    if (said.length > 0) inventory.editError = said.join(" ");
   };
   const askProduction = () => {
     if (plan.production.length === 0) {
@@ -1288,7 +1306,7 @@ export function editSettingOf(ids: string[]) {
               ? `${label} is removed from these files`
               : `${label} is set to ${edit.value} in these files`) +
             (untouched > 0
-              ? ` (${countOf(untouched)} already ${untouched === 1 ? "has" : "have"} it, and ${untouched === 1 ? "is" : "are"} left alone):`
+              ? ` (${countOf(untouched)} already ${untouched === 1 ? "has" : "have"} it or cannot take it, and ${untouched === 1 ? "is" : "are"} left alone):`
               : ":"),
           list: plan.willChange,
           fields: [],
@@ -1356,7 +1374,7 @@ export function removeHostsOf(ids: string[]) {
   inventory.dialog = {
     title: `Delete ${count}`,
     message: `Delete ${count}? Their files are deleted:`,
-    list: ids,
+    list: ids.map(hostLabel),
     fields: [],
     confirm: `Delete ${count}`,
     danger: true,

@@ -67,7 +67,11 @@
   interface Props {
     /** Opens the workspace switcher. */
     onopen: () => void;
-    onconnect: (host: Host, protocol?: Protocol) => Promise<void> | void;
+    onconnect: (
+      host: Host,
+      protocol?: Protocol,
+      quiet?: boolean,
+    ) => Promise<boolean | void> | boolean | void;
     /** Opens the details sheet on an item. */
     ondetails: (item: Item) => void;
   }
@@ -271,7 +275,10 @@
   function connectAll(selection: HostSelection) {
     return connectHosts(selection, async (id) => {
       const host = workspace ? findHost(workspace.tree, id) : null;
-      if (host) await onconnect(host);
+      if (!host) return "gone";
+      return (await onconnect(host, undefined, true)) === false
+        ? "needs-login"
+        : "opened";
     });
   }
 

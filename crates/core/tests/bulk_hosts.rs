@@ -397,3 +397,30 @@ fn hosts_are_deleted_together() {
     assert!(root.join("Paris/p2.yaml").is_file());
     assert!(workspace.host(&id("Paris/p1.yaml")).is_none());
 }
+
+#[test]
+fn a_host_is_never_made_its_own_jump_host() {
+    let temp = workspace();
+    let root = temp.path();
+    let mut workspace = open(root);
+    let edit = SettingEdit {
+        setting: ImportSetting::JumpHost,
+        value: Some("Lab/bastion.yaml".into()),
+    };
+    let selected = ids(&["Lab/bastion.yaml", "Paris/p1.yaml"]);
+    let plan = workspace.plan_setting(&selected, &edit).unwrap();
+    assert_eq!(plan.will_change, ids(&["Paris/p1.yaml"]));
+    assert_eq!(plan.unchanged, ids(&["Lab/bastion.yaml"]));
+    workspace.write_setting(&selected, &edit).unwrap();
+    assert_eq!(
+        read(root, "Lab/bastion.yaml"),
+        "address: 10.2.0.1
+"
+    );
+    assert_eq!(
+        read(root, "Paris/p1.yaml"),
+        "address: 10.1.0.1
+jump_host: Lab/bastion.yaml
+"
+    );
+}
