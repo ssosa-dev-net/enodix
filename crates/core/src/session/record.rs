@@ -235,8 +235,6 @@ impl SessionRecords {
                 None => routes.push((vec![target], sends)),
             }
         }
-        // A key the target's terminal type does not have sends nothing.
-        routes.retain(|(_, bytes)| !bytes.is_empty());
         routes
     }
 

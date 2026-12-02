@@ -348,8 +348,18 @@ fn xterm_types_keep_what_the_terminal_sends() {
 fn vt100_sends_what_its_terminfo_has() {
     let t = TerminalType::Vt100;
     let expect: [&[u8]; 12] = [
-        b"\x1bOP", b"\x1bOQ", b"\x1bOR", b"\x1bOS", b"\x1bOt", b"\x1bOu", b"\x1bOv", b"\x1bOl",
-        b"\x1bOw", b"\x1bOx", b"", b"",
+        b"\x1bOP",
+        b"\x1bOQ",
+        b"\x1bOR",
+        b"\x1bOS",
+        b"\x1bOt",
+        b"\x1bOu",
+        b"\x1bOv",
+        b"\x1bOl",
+        b"\x1bOw",
+        b"\x1bOx",
+        b"\x1b[23~",
+        b"\x1b[24~",
     ];
     for (key, expect) in XTERM_FUNCTION.iter().zip(expect) {
         assert_eq!(sent(t, key), expect, "{key:?}");
@@ -357,7 +367,7 @@ fn vt100_sends_what_its_terminfo_has() {
     // A modifier is dropped: the VT100 has none.
     assert_eq!(sent(t, b"\x1b[1;2P"), b"\x1bOP");
     assert_eq!(sent(t, b"\x1b[15;5~"), b"\x1bOt");
-    // Keys it does not have send nothing.
+    // Keys it has no entry for send what the terminal does.
     for key in [
         &b"\x1b[H"[..],
         b"\x1bOH",
@@ -368,7 +378,7 @@ fn vt100_sends_what_its_terminfo_has() {
         b"\x1b[5~",
         b"\x1b[6~",
     ] {
-        assert_eq!(sent(t, key), b"", "{key:?}");
+        assert_eq!(sent(t, key), key, "{key:?}");
     }
     // Delete is still a key of the `delete_key` setting; the cursor keys
     // follow DECCKM as the terminal does.
@@ -471,18 +481,19 @@ fn linux_sends_what_its_terminfo_has() {
 #[test]
 fn ansi_sends_what_its_terminfo_has() {
     let t = TerminalType::Ansi;
+    // No function keys in the terminfo: what the terminal does.
     for key in XTERM_FUNCTION {
-        assert_eq!(sent(t, key), b"", "{key:?}");
+        assert_eq!(sent(t, key), key, "{key:?}");
     }
     for (typed, expect) in [
         (&b"\x1b[H"[..], &b"\x1b[H"[..]),
         (b"\x1bOH", b"\x1b[H"),
         (b"\x1b[1;5H", b"\x1b[H"),
         (b"\x1b[2~", b"\x1b[L"),
-        (b"\x1b[F", b""),
-        (b"\x1bOF", b""),
-        (b"\x1b[5~", b""),
-        (b"\x1b[6~", b""),
+        (b"\x1b[F", b"\x1b[F"),
+        (b"\x1bOF", b"\x1bOF"),
+        (b"\x1b[5~", b"\x1b[5~"),
+        (b"\x1b[6~", b"\x1b[6~"),
         (b"\x1b[3~", b"\x1b[3~"),
         // No application cursor mode.
         (b"\x1bOA", b"\x1b[A"),
@@ -530,11 +541,26 @@ fn only_a_typed_lone_special_key_is_translated() {
 #[test]
 fn a_session_that_announces_no_type_sends_what_the_terminal_does() {
     let none = keys_for(TerminalType::Vt100).without_terminal();
-    for key in [&b"\x1bOP"[..], b"\x1b[H", b"\x1b[5~", b"\x1bOp"] {
+    for key in [&b"\x1bOP"[..], b"\x1b[H", b"\x1b[5~"] {
         assert_eq!(
             none.translate(InputOrigin::Typed, key).as_ref(),
             key,
             "{key:?}"
+        );
+    }
+    // The keypad's application sequences (sent while the device wants
+    // them) are the plain characters: a local shell or a serial console
+    // has no application keypad here.
+    for (typed, expect) in [
+        (&b"\x1bOp"[..], &b"0"[..]),
+        (b"\x1bOq", b"1"),
+        (b"\x1bOM", b"\r"),
+        (b"\x1bOk", b"+"),
+    ] {
+        assert_eq!(
+            none.translate(InputOrigin::Typed, typed).as_ref(),
+            expect,
+            "{typed:?}"
         );
     }
 }
@@ -556,8 +582,8 @@ fn the_delete_key_setting_applies_after_the_terminal_type() {
 }
 
 /// Typed in a tab of the multi-send group, a key goes to every member: each
-/// one gets what its own terminal type has, and nothing when its type lacks
-/// the key.
+/// one gets what its own terminal type has, and what the terminal sends
+/// when its type has no entry for the key.
 #[test]
 fn each_target_of_a_key_gets_what_its_own_terminal_type_has() {
     let records = SessionRecords::new();
@@ -578,20 +604,19 @@ fn each_target_of_a_key_gets_what_its_own_terminal_type_has() {
     }
     let all = [xterm, vt100, linux, ansi];
 
-    // Home: the VT100 member has no such key and gets nothing.
+    // Home: the VT100 member has no entry and gets the terminal's.
     assert_eq!(
         records.route_input(&all, InputOrigin::Typed, b"\x1b[H"),
         vec![
-            (vec![xterm, ansi], b"\x1b[H".to_vec()),
+            (vec![xterm, vt100, ansi], b"\x1b[H".to_vec()),
             (vec![linux], b"\x1b[1~".to_vec()),
         ]
     );
-    // F1: the xterm and VT100 members get the same bytes together; the
-    // ANSI one has no F1.
+    // F1: the xterm, VT100 and ANSI members get the same bytes together.
     assert_eq!(
         records.route_input(&all, InputOrigin::Typed, b"\x1bOP"),
         vec![
-            (vec![xterm, vt100], b"\x1bOP".to_vec()),
+            (vec![xterm, vt100, ansi], b"\x1bOP".to_vec()),
             (vec![linux], b"\x1b[[A".to_vec()),
         ]
     );
@@ -645,8 +670,12 @@ fn a_host_sends_the_keys_of_its_terminal_type_over_ssh_and_telnet_only() {
     records.reconnected(SessionId(1), &workspace);
     records.reconnected(SessionId(3), &workspace);
     assert_eq!(
-        records.route_input(&[SessionId(1)], InputOrigin::Typed, b"\x1bOP"),
-        vec![]
+        records.route_input(&[SessionId(1)], InputOrigin::Typed, b"\x1b[H"),
+        vec![(vec![SessionId(1)], b"\x1b[H".to_vec())]
+    );
+    assert_eq!(
+        records.route_input(&[SessionId(1)], InputOrigin::Typed, b"\x1bOA"),
+        vec![(vec![SessionId(1)], b"\x1b[A".to_vec())]
     );
     assert_eq!(
         records.route_input(&[SessionId(3)], InputOrigin::Typed, b"\x1bOP"),

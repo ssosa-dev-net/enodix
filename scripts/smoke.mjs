@@ -6098,9 +6098,9 @@ async function terminalKeys({
       expect: [
         ["F1", "1b4f50"],
         ["F5", "1b4f74"],
-        ["F12", null],
-        ["Home", null],
-        ["End", null],
+        ["F12", "1b5b32347e"],
+        ["Home", "1b5b48"],
+        ["End", "1b5b46"],
         ["Delete", "1b5b337e"],
         ["Numpad5", "1b4f75"],
         ["NumpadEnter", "1b4f4d"],

@@ -592,8 +592,7 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   announce none), and `SessionRecords::route_input` already looks each
   target's `KeyMap` up, so a key typed in the multi-send group reaches each
   member as its own type has it (targets with the same bytes are written
-  together; a route whose bytes are empty is dropped: the type has no such
-  key). Why the core and not the interface: the interface knows the key
+  together). Why the core and not the interface: the interface knows the key
   but not the targets' types (a group mixes them); the core knows each
   record. The interface keeps sending xterm.js's own bytes, and
   `Key::parse` recognises them: `ESC O P..S` and `ESC [ 1 ; m P..S`
@@ -608,13 +607,13 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   `khome`, `kend`, `kich1`, `kdch1`, `knp`, `kpp`, `ka1..kc3`, `kent`):
   vt100 F1-F4 `ESC O P Q R S`, F5-F10 `ESC O t u v l w x` (terminfo kf5-kf10;
   the real VT100 has no such keys, terminfo maps them onto the keypad's),
-  F11 F12 nothing, Home End Insert PgUp PgDn nothing (no capability), Delete
+  F11 F12 Home End Insert PgUp PgDn as xterm.js sends (no capability, `Same`), Delete
   `ESC [ 3 ~` (so `delete_key` still decides), arrows unchanged (DECCKM, as
   xterm.js tracks it). linux: F1-F5 `ESC [ [ A..E`, F6-F10 `ESC [ 17~ 18~
   19~ 20~ 21~`, F11 F12 `ESC [ 23~ 24~`, Home `ESC [ 1~`, End `ESC [ 4~`,
   Insert `2~`, Delete `3~`, PgUp `5~`, PgDn `6~`, arrows unchanged. ansi
   (terminfo has only `khome=ESC [ H`, `kich1=ESC [ L`, `kcbt`, the arrows
-  `ESC [ A..D`): F-keys End PgUp PgDn nothing, Home `ESC [ H`, Insert
+  `ESC [ A..D`): F-keys End PgUp PgDn as xterm.js sends, Home `ESC [ H`, Insert
   `ESC [ L`, Delete `ESC [ 3 ~`, arrows always `ESC [ A..D` (no DECCKM).
   Backspace and Delete rewriting (#100) runs on the result, so
   `delete_key` applies on every type. Applied only for SSH and telnet
@@ -635,8 +634,10 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   terminal's (a group member's own mode is unknown); no PF1-PF4 on
   NumLock `/` `*` `-` (they would clash with F1-F4's bytes); no other
   emulations (no vt220, no SCO `ansi` F-keys, no shifted F-keys of linux);
-  Home End and the others send nothing on vt100/ansi rather than xterm's
-  sequence, a choice (the device cannot know them). Tests: `tests/key_map.rs`
+  a key a type has no terminfo entry for sends xterm.js's own sequence
+  (review decision: it has no expectation, and PuTTY or SecureCRT in VT100
+  mode send something too); a session announcing no type (local, serial) gets
+  the keypad's plain characters back. Tests: `tests/key_map.rs`
   (every key per type, modifiers, keypad, origins, the group routes, the
   transports, reconnect), `keypad.test.ts`, `TerminalSession.test.ts`
   ("the keypad in application keypad mode"). Smoke `terminalKeys` (written,

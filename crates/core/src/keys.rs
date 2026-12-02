@@ -72,8 +72,6 @@ enum Sends {
     /// What the terminal sent.
     Same,
     Bytes(&'static [u8]),
-    /// The type has no such key: nothing goes out.
-    Nothing,
 }
 
 impl Key {
@@ -130,7 +128,7 @@ impl Key {
 
     /// What a session announcing `terminal` sends for the key.
     fn sends(self, terminal: TerminalType) -> Sends {
-        use Sends::{Bytes, Nothing, Same};
+        use Sends::{Bytes, Same};
         match terminal {
             // Keeps xterm.js's own behaviour; only the keypad, which it
             // sends as characters, goes back to them.
@@ -149,15 +147,20 @@ impl Key {
                 Self::Function(8) => Bytes(b"\x1bOl"),
                 Self::Function(9) => Bytes(b"\x1bOw"),
                 Self::Function(10) => Bytes(b"\x1bOx"),
-                Self::Function(_) => Nothing,
-                Self::Home | Self::End | Self::Insert | Self::PageUp | Self::PageDown => Nothing,
+                // The terminfo has no other key: what the terminal sends.
+                Self::Function(_)
+                | Self::Home
+                | Self::End
+                | Self::Insert
+                | Self::PageUp
+                | Self::PageDown => Same,
                 Self::Delete => Bytes(TERMINAL_DELETE),
                 // The cursor keys follow DECCKM, as the terminal does.
                 Self::Arrow(_) => Same,
                 // `+` is the VT100's comma key; `*`, `/` and `=` have none.
                 Self::Keypad(b'k') => Bytes(b"\x1bOl"),
                 Self::Keypad(last @ (b'j' | b'o' | b'X')) => {
-                    keypad_character(last).map_or(Nothing, Bytes)
+                    keypad_character(last).map_or(Same, Bytes)
                 }
                 Self::Keypad(_) => Same,
             },
@@ -184,7 +187,7 @@ impl Key {
                 Self::Keypad(last) => keypad_character(last).map_or(Same, Bytes),
             },
             TerminalType::Ansi => match self {
-                Self::Function(_) | Self::End | Self::PageUp | Self::PageDown => Nothing,
+                Self::Function(_) | Self::End | Self::PageUp | Self::PageDown => Same,
                 Self::Home => Bytes(b"\x1b[H"),
                 Self::Insert => Bytes(b"\x1b[L"),
                 Self::Delete => Bytes(TERMINAL_DELETE),
@@ -255,16 +258,20 @@ impl KeyMap {
     /// `input` typed in the terminal, as it goes to the device: a lone key
     /// changed to what the host wants (its terminal type's sequence first,
     /// then its Backspace and Delete choices), anything else (and anything
-    /// not typed) as it is. Empty when the terminal type has no such key.
+    /// not typed) as it is.
     pub fn translate<'a>(&self, origin: InputOrigin, input: &'a [u8]) -> Cow<'a, [u8]> {
         if !Self::is_key(origin, input) {
             return Cow::Borrowed(input);
         }
         let key: Cow<'a, [u8]> = match (self.terminal, Key::parse(input)) {
+            // A session that announces no type has the keypad's characters
+            // (xterm.js sends the application keypad's bytes for it too).
+            (None, Some(Key::Keypad(last))) => {
+                keypad_character(last).map_or(Cow::Borrowed(input), Cow::Borrowed)
+            }
             (Some(terminal), Some(key)) => match key.sends(terminal) {
                 Sends::Same => Cow::Borrowed(input),
                 Sends::Bytes(bytes) => Cow::Borrowed(bytes),
-                Sends::Nothing => Cow::Borrowed(&[]),
             },
             _ => Cow::Borrowed(input),
         };
