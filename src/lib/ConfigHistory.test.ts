@@ -103,7 +103,7 @@ test("the regex and match-case options are sent, and a cap is said", async () =>
 
 test("a bad pattern is shown as an error and no results", async () => {
   shell.answer("config_search", () => {
-    throw "the ignored-lines pattern cannot be used: unclosed group";
+    throw "the search cannot be used: unclosed group";
   });
   component = mount(ConfigSearchPanel, { target: document.body });
   type("config-search-query", "(");
@@ -175,6 +175,47 @@ test("a host's latest version is compared with another host's", async () => {
   expect(document.querySelector("[data-diff-caption]")!.textContent).toContain(
     "r2.yaml",
   );
+});
+
+test("a plain compare after comparing hosts shows no host caption", async () => {
+  shell.answer("config_versions", () => [
+    { id: "2026-05-02_10-00-00Z", lines: 2, bytes: 20 },
+    { id: "2026-05-01_10-00-00Z", lines: 2, bytes: 20 },
+  ]);
+  shell.answer("config_version", () => "hostname r1\n");
+  shell.answer("config_backed_up", () => [
+    {
+      host: "r2.yaml",
+      versions: 1,
+      newest: "2026-05-02_10-00-00Z",
+      lastBackup: "2026-05-02_10-00-00Z",
+      last: "first",
+    },
+  ]);
+  shell.answer("config_compare_hosts", () => ({
+    oldVersion: "2026-05-02_10-00-00Z",
+    newVersion: "2026-05-02_10-00-00Z",
+    lines: [{ kind: "added", new: 1, text: "hostname r2" }],
+  }));
+  shell.answer("config_diff", () => [
+    { kind: "added", new: 1, text: "hostname r1" },
+  ]);
+  component = mount(ConfigHistory, {
+    target: document.body,
+    props: { host: "r1.yaml" },
+  });
+  await settle();
+  const click = (action: string) =>
+    document
+      .querySelector<HTMLButtonElement>(`[data-config-action=${action}]`)!
+      .click();
+  click("compare-host");
+  await settle();
+  expect(document.querySelector("[data-diff-caption]")).not.toBeNull();
+  click("diff");
+  await settle();
+  expect(document.querySelector("[data-diff]")).not.toBeNull();
+  expect(document.querySelector("[data-diff-caption]")).toBeNull();
 });
 
 test("the search opens from the history and needs a click", async () => {

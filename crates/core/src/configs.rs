@@ -235,6 +235,12 @@ pub enum ConfigError {
     /// The ignored-lines pattern cannot be used.
     #[error("the ignored-lines pattern cannot be used: {0}")]
     Pattern(String),
+    /// The search text or expression cannot be used.
+    #[error("the search cannot be used: {0}")]
+    SearchPattern(String),
+    /// An empty search.
+    #[error("there is nothing to search for")]
+    EmptySearch,
     #[error("{} is not a folder", .0.display())]
     NotAFolder(PathBuf),
     #[error("{}: {error}", .path.display())]
@@ -662,9 +668,7 @@ impl ConfigStore {
         search: &ConfigSearch,
     ) -> Result<ConfigSearchResults, ConfigError> {
         if search.query.is_empty() {
-            return Err(ConfigError::Pattern(
-                "there is nothing to search for".into(),
-            ));
+            return Err(ConfigError::EmptySearch);
         }
         let source = if search.regex {
             search.query.clone()
@@ -675,7 +679,7 @@ impl ConfigStore {
             .case_insensitive(!search.case_sensitive)
             .size_limit(1 << 20)
             .build()
-            .map_err(|error| ConfigError::Pattern(error.to_string()))?;
+            .map_err(|error| ConfigError::SearchPattern(error.to_string()))?;
         let limit = match search.limit {
             0 => SEARCH_LIMIT,
             n => n.min(SEARCH_LIMIT),
@@ -693,7 +697,7 @@ impl ConfigStore {
                     continue;
                 }
             };
-            let Some(version) = ids.into_iter().next() else {
+            let Some(version) = newest_version(ids) else {
                 continue;
             };
             let path = version_path(&folder, &version);
@@ -739,9 +743,7 @@ impl ConfigStore {
         second: &HostId,
     ) -> Result<HostComparison, ConfigError> {
         let newest = |host: &HostId| {
-            version_ids(&self.host_folder(workspace, host)?)?
-                .into_iter()
-                .next()
+            newest_version(version_ids(&self.host_folder(workspace, host)?)?)
                 .ok_or_else(|| ConfigError::NoVersions(host.clone()))
         };
         let (old_version, new_version) = (newest(first)?, newest(second)?);
@@ -955,6 +957,12 @@ const STAMP_FORMAT: &str = "%Y-%m-%d_%H-%M-%S";
 
 fn version_path(folder: &Path, version: &str) -> PathBuf {
     folder.join(format!("{version}.{VERSION_EXTENSION}"))
+}
+
+/// The newest of `ids` (newest first) that is a version name; a stray
+/// `notes.txt` in a host's folder is none.
+fn newest_version(ids: Vec<String>) -> Option<String> {
+    ids.into_iter().find(|id| split_id(id).is_some())
 }
 
 /// The versions kept in `folder`, newest first.

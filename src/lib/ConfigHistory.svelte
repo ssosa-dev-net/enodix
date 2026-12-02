@@ -131,6 +131,15 @@
     });
   });
 
+  // A host comparison shown belongs to the host it was made with.
+  $effect(() => {
+    void otherHost;
+    untrack(() => {
+      diff = null;
+      diffCaption = null;
+    });
+  });
+
   // The hosts this one can be compared with: the others that have a
   // backup (refetched with the versions).
   $effect(() => {
@@ -170,6 +179,7 @@
   function compare() {
     const id = host;
     if (!older || !newer) return;
+    diffCaption = null;
     return attempt(async () => {
       diff = await diffConfigs(id, older, newer);
     });

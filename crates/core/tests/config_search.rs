@@ -184,18 +184,50 @@ async fn a_search_is_literal_unless_it_is_a_regular_expression() {
     assert_eq!(exact.matches[0].host, both[1]);
 
     // A pattern that cannot be used, and nothing to search for, are errors.
-    for bad in [
-        ConfigSearch {
-            regex: true,
-            ..search("(")
-        },
-        search(""),
-    ] {
-        assert!(matches!(
-            configs.search("ws", &both, bad).await,
-            Err(ConfigError::Pattern(_))
-        ));
-    }
+    let bad = configs
+        .search(
+            "ws",
+            &both,
+            ConfigSearch {
+                regex: true,
+                ..search("(")
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(bad, ConfigError::SearchPattern(_)));
+    assert!(bad.to_string().starts_with("the search cannot be used: "));
+    let empty = configs.search("ws", &both, search("")).await.unwrap_err();
+    assert_eq!(empty.to_string(), "there is nothing to search for");
+}
+
+#[tokio::test]
+async fn a_file_that_is_no_version_is_never_the_newest() {
+    let temp = TempDir::new().unwrap();
+    let configs = ConfigStore::new(temp.path());
+    let (r1, r2, _) = hosts();
+    configs.save("ws", &r2, "hostname r2\n", None).unwrap();
+    // Only a stray note in r1's folder.
+    let folder = configs.host_folder("ws", &r1).unwrap();
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join(format!("notes.{VERSION_EXTENSION}")),
+        "hostname notes\n",
+    )
+    .unwrap();
+
+    let both = [r1.clone(), r2.clone()];
+    let found = configs
+        .search("ws", &both, search("hostname"))
+        .await
+        .unwrap();
+    assert_eq!(found.hosts_searched, 1);
+    assert_eq!(found.matches.len(), 1);
+    assert_eq!(found.matches[0].host, r2);
+    assert!(matches!(
+        configs.compare_hosts("ws", &r1, &r2),
+        Err(ConfigError::NoVersions(_))
+    ));
 }
 
 #[tokio::test]
