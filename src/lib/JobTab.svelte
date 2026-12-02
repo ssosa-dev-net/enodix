@@ -143,8 +143,12 @@
    * planned again from here). */
   let refused = $state(false);
   /** How many hosts run at once. */
+  // Before a plan, the default for this kind of job: a file job's differs,
+  // and any other number would be sent as the job's own setting.
   let parallel = $state<number | null>(
-    initial?.settings?.parallel ?? initial?.defaultParallel ?? DEFAULT_PARALLEL,
+    initial?.settings?.parallel ??
+      initial?.defaultParallel ??
+      (sending ? DEFAULT_FILE_PARALLEL : DEFAULT_PARALLEL),
   );
   /** What a saved job set for itself: kept even when it equals the default. */
   const savedParallel = initial?.settings?.parallel ?? null;
