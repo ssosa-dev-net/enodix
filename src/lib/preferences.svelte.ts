@@ -51,6 +51,9 @@ export interface Preferences {
   /** The local shell a new local session opens (`LocalShell.id`); empty:
    * the first one the computer lists. */
   localShell: string;
+  /** A local git repository each config backup run is committed to (#163);
+   * empty: none. */
+  configGitRepository: string;
   /** The terminal's colour scheme (#24). */
   colorScheme: ColorScheme;
   /** What a terminal's bell does: nothing, mark a tab that is not shown, or
@@ -107,6 +110,7 @@ export const preferences = $state({
     leftPanelHidden: false,
     buttonBarHidden: false,
     localShell: "",
+    configGitRepository: "",
     colorScheme: "default",
     bell: "mark",
     customColors: {},

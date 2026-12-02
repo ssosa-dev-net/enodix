@@ -6,6 +6,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { webglRenderer } from "./renderer";
   import { BellScanner } from "./bell";
+  import { gitOutcomeText } from "./jobs";
   import ForwardsMarker from "./ForwardsMarker.svelte";
   import MultiSendWaiting from "./MultiSendWaiting.svelte";
   import { isTyping, terminalInput, type TerminalInput } from "./terminalInput";
@@ -312,6 +313,9 @@
   let logFailure = $state<string | null>(null);
   /** How this connection's backup on login ended; null: none (yet). */
   let backup = $state<LoginBackupOutcome | null>(null);
+  /** Why the backup on login could not be written to the git store (#163);
+   * null: it was, or none is named. */
+  let gitStoreFailed = $state<string | null>(null);
   /** Whether the failed backup's notice was dismissed. */
   let backupNoticeDismissed = $state(false);
   /** Why the user's "always" could not be kept on this computer (#89);
@@ -572,6 +576,8 @@
         return `Backed up on login: the configuration is unchanged since ${outcome.version}`;
       case "failed":
         return `The backup on login failed: ${outcome.reason}`;
+      case "gitStore":
+        return gitOutcomeText(outcome.outcome);
     }
   }
 
@@ -689,6 +695,7 @@
     bannerShown = false;
     logFailure = null;
     backup = null;
+    gitStoreFailed = null;
     backupNoticeDismissed = false;
     backupNotKept = null;
     markReconnect();
@@ -1744,6 +1751,11 @@
             backupNotKept = outcome.reason;
             return;
           }
+          if (outcome.kind === "gitStore") {
+            gitStoreFailed =
+              outcome.outcome.kind === "failed" ? outcome.outcome.reason : null;
+            return;
+          }
           backup = outcome;
           // Every window refreshes its config views on the shell's
           // config-saved (#78), this one included.
@@ -1766,7 +1778,7 @@
           if (taken.algorithms && algorithms.length === 0)
             algorithms = taken.algorithms;
           logFailure ??= taken.logFailure;
-          backup ??= taken.backup;
+          if (taken.backup?.kind !== "gitStore") backup ??= taken.backup;
         }
         // The window may have been resized while the session was opening;
         // a session moved here learns this terminal's size whatever it is.
@@ -2225,6 +2237,22 @@
           data-login-backup-not-kept-dismiss
           onclick={() => {
             backupNotKept = null;
+            xterm?.focus();
+          }}
+        >
+          Dismiss
+        </button>
+      </div>
+    {/if}
+    {#if gitStoreFailed}
+      <div class="backup-failed" role="status" data-login-backup-git-failed>
+        <span class="reason"
+          >The git store was not updated: {gitStoreFailed}</span
+        >
+        <button
+          data-login-backup-git-dismiss
+          onclick={() => {
+            gitStoreFailed = null;
             xterm?.focus();
           }}
         >

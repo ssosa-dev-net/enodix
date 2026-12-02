@@ -26,11 +26,19 @@
   import { inventory } from "./inventory.svelte";
   import { localShells, type LocalShell } from "./session";
   import { openView } from "./views";
+  import { pickWorkspaceFolder } from "./workspace";
   import { checkNow, describeStatus, updates } from "./updates.svelte";
   import VaultSection from "./VaultSection.svelte";
   import PythonSection from "./PythonSection.svelte";
 
   const current = $derived(preferences.current);
+
+  async function browseGitStore() {
+    const folder = await pickWorkspaceFolder(
+      "Choose the git repository for config backups",
+    );
+    if (folder) await changePreferences({ configGitRepository: folder });
+  }
 
   /** The shells this computer has, for the local shell choice (#22). */
   let shells = $state<LocalShell[]>([]);
@@ -380,6 +388,25 @@
           <option value={shell.id}>{shell.name}</option>
         {/each}
       </select>
+
+      <label for="preference-config-git-repository">Config git store</label>
+      <span>
+        <input
+          id="preference-config-git-repository"
+          type="text"
+          name="preference-config-git-repository"
+          placeholder="Off: no repository"
+          value={current.configGitRepository}
+          title="A local git repository folder: each config backup run writes the newest configuration of its hosts there and makes one commit. Never pushed. Holds what the history holds, passwords included."
+          onchange={(event) =>
+            changePreferences({
+              configGitRepository: event.currentTarget.value.trim(),
+            })}
+        />
+        <button type="button" data-config-git-browse onclick={browseGitStore}
+          >Browse…</button
+        >
+      </span>
 
       <span></span>
       <label class="check">

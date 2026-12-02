@@ -15,6 +15,7 @@
     listScripts,
     MAX_PARALLEL,
     MAX_TIMEOUT_SECONDS,
+    gitOutcomeText,
     outcomeText,
     planJob,
     SCRIPT_OUTPUT,
@@ -201,6 +202,7 @@
   const states = $derived<Record<string, HostState>>(live?.states ?? {});
   const outputs = $derived<Record<string, string>>(live?.outputs ?? {});
   const backups = $derived<Record<string, SaveOutcome>>(live?.backups ?? {});
+  const gitStore = $derived(live?.gitStore ?? null);
   const progress = $derived<Record<string, [number, number | null]>>(
     live?.progress ?? {},
   );
@@ -1065,6 +1067,14 @@
       failed{counts.cancelled ? `, ${counts.cancelled} cancelled` : ""} of
       {plan.hosts.length}.
     </p>
+    {#if gitStore}
+      <p
+        class={gitStore.kind === "failed" ? "note error" : "note"}
+        data-job-git-store={gitStore.kind}
+      >
+        {gitOutcomeText(gitStore)}
+      </p>
+    {/if}
     <div class="scroll results">
       {#each plan.hosts as host (host.id)}
         {@const state = states[host.id] ?? { kind: "waiting" }}

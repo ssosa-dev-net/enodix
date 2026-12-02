@@ -19,6 +19,7 @@ import {
   type JobEvent,
   type JobPlan,
   type JobTarget,
+  type GitOutcome,
   type SaveOutcome,
   type SentFile,
   type ShownPlan,
@@ -39,6 +40,8 @@ export interface LiveJob {
   outputs: Record<string, string>;
   /** What a config backup kept, per host. */
   backups: Record<string, SaveOutcome>;
+  /** What writing a backup run to the git store did, when one is named. */
+  gitStore: GitOutcome | null;
   /** A script's exit status, once it ended with one. */
   exits: Record<string, number>;
   /** A file job's latest progress per host: `[done, total]`. */
@@ -105,6 +108,8 @@ function apply(job: LiveJob, event: JobEvent) {
   } else if (event.kind === "backup") {
     job.backups[event.host] = event.outcome;
     noteBackup();
+  } else if (event.kind === "gitStore") {
+    job.gitStore = event.outcome;
   } else if (event.kind === "progress") {
     job.progress[event.host] = [event.done, event.total];
   } else {
@@ -213,6 +218,7 @@ export async function launchJob(
       states: {},
       outputs: {},
       backups: {},
+      gitStore: null,
       exits: {},
       progress: {},
       bytes: {},

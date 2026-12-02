@@ -350,6 +350,41 @@ left: [(HostId, String)] }`, under the save lock, gives each host whose
   Not verified: an old local name from a repeated hour (resolved by the
   file's modification time, `stamp_instant`); `chrono::Local` follows the
   machine's zone and a test cannot pin one portably (Windows ignores `TZ`).
+- Git store (#163, part 3, `configs/git.rs`). `ConfigStore::set_git_repository(Option<PathBuf>)`
+  / `git_repository()` (shared by clones, off by default; the shell sets it
+  from the preference `Preferences::config_git_repository` at start and in
+  `adopt_preferences`: a per-computer folder is a preference, never a
+  workspace setting). `commit_run(ws, &[HostId], label) -> Option<GitOutcome>`
+  (`None` when off; blocking, callers use `spawn_blocking`): checks the folder
+  (`rev-parse --is-inside-work-tree`), writes the newest version of each host
+  that has one to `<tree path>/<host folder>.cfg` (`/`-joined, only when the
+  bytes differ), `git add -- paths`, `git diff --cached --name-only -- paths`
+  (none: `Unchanged { hosts }`), then ONE `git commit -m <label stamp: N
+  host(s), M changed> -m <paths> -- paths` (`--only`: other staged or dirty
+  files stay out), `rev-parse --short HEAD`. System `git` through
+  `std::process::Command` (`-C repo`, `core.quotepath=off`,
+  `GIT_TERMINAL_PROMPT=0`, no stdin, `NO_WINDOW`), the user's own config,
+  hooks and signing; never pushes. `GitOutcome::Committed { commit, hosts,
+  files } | Unchanged { hosts } | Failed { reason }` (`summary()`); git
+  missing, not a repository, not a folder and a refusing hook are `Failed`
+  and never fail the backup. The job engine calls it once after every host
+  ended (hosts with `backup` set; label "Config backup") and sends
+  `JobEvent::GitStore { outcome }` before `Finished` (live only: `LiveJob.git_store`,
+  not kept in run.yaml); back up on login calls it after reporting
+  `Saved`/`Unchanged` ("Back up on login") and then reports
+  `LoginBackupOutcome::GitStore { outcome }` (the terminal ignores it for its
+  marker; a failure shows `[data-login-backup-git-failed]` with
+  `[data-login-backup-git-dismiss]`). Interface: PreferencesView row
+  `preference-config-git-repository` + `[data-config-git-browse]`; JobTab
+  `[data-job-git-store=committed|unchanged|failed]`. Tests:
+  `tests/config_git_store.rs` (skipped with a message without git: off, one
+  commit per run and none unchanged, dirty tree, not a repository, job engine
+  incl. a failing store keeps the backup), `tests/preferences.rs`,
+  `jobs.test.ts`. Not in the smoke (no new screen beyond one preference row).
+  Known limits: secrets are in the repository as in the history (masking on
+  export is part 4); a signing prompt or slow hook holds the run's end; one
+  repository per workspace (paths carry no workspace id); a host removed from
+  the workspace keeps its file.
 - Search and compare two hosts (#163, part 2). `ConfigStore::search(ws,
   &[HostId], ConfigSearch { query, regex, case_sensitive, limit, context })
   -> ConfigSearchResults { matches: [ConfigMatch { host, version, line (from

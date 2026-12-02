@@ -4301,6 +4301,12 @@ fn window_theme(theme: Theme) -> Option<tauri::Theme> {
 
 /// Makes `next` the preferences: saved (normalised) to the data folder, and
 /// the window frame given its theme. Returns what was saved.
+/// The git repository config backups are committed to (#163), if named.
+fn git_repository_of(preferences: &Preferences) -> Option<PathBuf> {
+    let folder = preferences.config_git_repository.trim();
+    (!folder.is_empty()).then(|| PathBuf::from(folder))
+}
+
 fn adopt_preferences(
     app: &AppHandle,
     shell: &Shell,
@@ -4311,6 +4317,9 @@ fn adopt_preferences(
     next.save(&shell.data_folder)
         .map_err(|error| format!("the preferences could not be saved: {error}"))?;
     let theme_changed = next.theme != current.theme;
+    app.state::<Configs>()
+        .0
+        .set_git_repository(git_repository_of(&next));
     // Saved: from here on these are the preferences, whatever the frame does.
     *current = next.clone();
     if theme_changed {
@@ -5071,6 +5080,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(RunningJobs::new());
             app.manage(Arc::new(Live::default()));
             let preferences = Preferences::load(&data_folder);
+            app.state::<Configs>()
+                .0
+                .set_git_repository(git_repository_of(&preferences));
             let theme = window_theme(preferences.theme);
             app.manage(UserPreferences(Mutex::new(preferences)));
             let program_folder = std::env::current_exe()?

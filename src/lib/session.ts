@@ -3,6 +3,7 @@
 // shell, which forwards to the core.
 
 import { Channel, invoke } from "@tauri-apps/api/core";
+import type { GitOutcome } from "./jobs";
 import type { TabId } from "./layout";
 import type { InputOrigin } from "./terminalInput";
 import type {
@@ -427,7 +428,9 @@ export type LoginBackupOutcome =
   | { kind: "started" }
   | { kind: "saved"; version: string }
   | { kind: "unchanged"; version: string }
-  | { kind: "failed"; reason: string };
+  | { kind: "failed"; reason: string }
+  /** After saved or unchanged: what writing it to the git store did (#163). */
+  | { kind: "gitStore"; outcome: GitOutcome };
 
 /** What a backup on login asks before it first runs for a host (#89). */
 export interface LoginBackupQuestion {

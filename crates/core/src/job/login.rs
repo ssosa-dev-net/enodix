@@ -36,7 +36,7 @@ use tokio::sync::oneshot;
 
 use super::{given, BackupWork, EnableSecret, HostWork, PlannedHost, DEFAULT_COMMAND_TIMEOUT};
 use crate::approvals::{Approvals, LoginBackupKey};
-use crate::configs::{ConfigStore, SaveOutcome};
+use crate::configs::{ConfigStore, GitOutcome, SaveOutcome};
 use crate::credentials::{HostLogin, Profiles};
 use crate::platform::PlatformInUse;
 use crate::session::{ConnectedSession, SessionId, SshAuth, WhenConnected};
@@ -86,6 +86,9 @@ pub enum LoginBackupOutcome {
     Unchanged { version: String },
     /// No configuration was kept, for `reason`.
     Failed { reason: String },
+    /// Sent after `Saved` or `Unchanged` when a git repository is named
+    /// (#163): what writing the configuration there did.
+    GitStore { outcome: GitOutcome },
 }
 
 impl From<SaveOutcome> for LoginBackupOutcome {
@@ -432,6 +435,8 @@ impl WhenConnected for LoginBackup {
                 }
             }
             session.report_backup(LoginBackupOutcome::Started);
+            let host_id = backup.host.id.clone();
+            let (store, workspace) = (backup.store.clone(), backup.workspace.clone());
             let result = super::run::back_up_on_login(
                 session.manager(),
                 backup.host,
@@ -449,7 +454,30 @@ impl WhenConnected for LoginBackup {
                     reason: "the backup ended without keeping the configuration".into(),
                 },
             };
+            let kept = matches!(
+                outcome,
+                LoginBackupOutcome::Saved { .. } | LoginBackupOutcome::Unchanged { .. }
+            );
             session.report_backup(outcome);
+            if kept {
+                let (store, workspace) = (store, workspace);
+                let host = [host_id];
+                let git = tokio::task::spawn_blocking(move || {
+                    store.commit_run(&workspace, &host, "Back up on login")
+                })
+                .await;
+                match git {
+                    Ok(Some(outcome)) => {
+                        session.report_backup(LoginBackupOutcome::GitStore { outcome });
+                    }
+                    Ok(None) => {}
+                    Err(error) => session.report_backup(LoginBackupOutcome::GitStore {
+                        outcome: GitOutcome::Failed {
+                            reason: error.to_string(),
+                        },
+                    }),
+                }
+            }
         });
     }
 }

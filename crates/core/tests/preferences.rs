@@ -437,6 +437,7 @@ right_panel_hidden: true
             button_bar_hidden: true,
             side_view: SideView::Hosts,
             local_shell: String::new(),
+            config_git_repository: String::new(),
             color_scheme: ColorScheme::Default,
             custom_colors: BTreeMap::new(),
             shortcuts: BTreeMap::new(),
@@ -662,4 +663,21 @@ fn the_bell_marks_the_tab_unless_the_user_chose_otherwise() {
     // A value this version does not know is the default.
     fs::write(data.path().join("preferences.yaml"), "bell: whistle\n").unwrap();
     assert_eq!(Preferences::load(data.path()).bell, Bell::Mark);
+}
+
+#[test]
+fn the_git_store_repository_is_off_by_default_and_remembered() {
+    let data = TempDir::new().unwrap();
+    assert_eq!(Preferences::load(data.path()).config_git_repository, "");
+
+    let chosen = Preferences {
+        config_git_repository: "  /srv/configs  ".into(),
+        ..Preferences::default()
+    };
+    chosen.save(data.path()).unwrap();
+
+    assert_eq!(
+        Preferences::load(data.path()).config_git_repository,
+        "/srv/configs"
+    );
 }

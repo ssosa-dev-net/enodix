@@ -66,6 +66,37 @@ in its backups too, so protect them as you would the devices.
 
 When you rename or move a host, or a folder above it, its history follows it.
 
+## Keep a copy in a git repository
+
+If your team keeps device configurations in git, name a repository and every
+backup run is committed there. Open **Preferences**, type the folder of a git
+repository on this computer in **Config git store** (or press **Browse…**) and
+leave it empty to turn it off, which is how it starts. The choice is yours on
+this computer: a shared workspace never picks a folder on someone's disk.
+
+After each config backup job, and after each back up on login, the newest
+version of every host backed up is written to the repository as one file per
+host, named after its folder and name (`Site/r1.cfg` for `Site/r1.yaml`), and
+the run is **one commit**: "Config backup 2026-11-23 09:30:00Z: 12 host(s),
+3 changed", with the changed files listed. When no file changed there is no
+commit.
+
+- Only those files are committed. Other changes in the repository, staged or
+  not, stay as they are. Your own git configuration applies: your name and
+  email for the commit, your hooks and signing.
+- The app never pushes, pulls or changes branches; pushing is your own git
+  business. The folder must already be a repository (`git init`), and `git`
+  must be installed.
+- If the repository cannot be used (no git, not a repository, a hook that
+  refuses), the backup itself still succeeds and keeps its version; the job
+  tab, or a bar under the terminal for a backup on login, says why the
+  repository was not updated.
+- One repository per workspace: file names do not carry the workspace.
+- The repository holds exactly what the history holds, unencrypted: passwords
+  and keys in a configuration are in every commit, and stay in git's history
+  even after a later commit removes them. Keep the repository as private as
+  the devices.
+
 ## Keep fewer versions
 
 By default every version is kept for ever. Two settings, set on a host, a
@@ -176,6 +207,9 @@ that name is taken.
 
 ## Limits
 
+- The git store is written after a run, not as each host finishes, and a
+  commit that waits for a signing passphrase or a slow hook delays the end of
+  the run's report.
 - Backups run over SSH only. Hosts reached over telnet or serial are skipped.
 - A backup cannot be saved as a job (see [Jobs](jobs.md#saved-jobs)).
 - Versions are deleted only by the retention settings above, and are not
