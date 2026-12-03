@@ -156,6 +156,19 @@ host's profile last logged in at:
   you reconnect by hand after the host's address changed.
 - **A job** skips such a host, with the reason: connect to it once from the
   Hosts view to confirm the address.
+- **A telnet or serial login answered from the profile** (the host's
+  **Answer the login** setting) is checked the same way, by its own place:
+  the telnet address and port, or the serial port ("sw1 was the serial port
+  COM3 and is now the serial port COM4"). Its place is kept apart from the
+  host's SSH one, so reaching a host both ways is no move. The checked
+  place is where the session connects: through a console server with a
+  login of its own, the stored username and password go to the console
+  server, and the device behind it asks its own questions, which are left
+  to you. A password question that does not follow the username the
+  session answered (a console left at `enable`) is never answered. A
+  banner line that is only `Password:`, followed by a pause of more than
+  a quarter of a second, looks like a question (see
+  [sessions.md](sessions.md)).
 
 A host whose profile has never logged in on this computer has nothing to
 compare with: its first login is remembered without a question.

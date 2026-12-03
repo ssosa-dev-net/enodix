@@ -31,6 +31,8 @@
     ["File folder", "fileFolder"],
     // Only adds to what the app always guards (#120).
     ["Guarded commands (added)", "guardedCommands"],
+    ["Username question", "usernamePrompt"],
+    ["Password question", "passwordPrompt"],
   ];
 
   const definition = $derived(platform.definition);

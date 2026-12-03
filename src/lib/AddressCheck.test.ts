@@ -83,6 +83,20 @@ test("a jump host's move and a port are said", () => {
   );
 });
 
+test("a serial console answered from the profile says its port (#131)", () => {
+  show([
+    {
+      ...moved,
+      was: { address: "COM3", port: 0 },
+      now: { address: "COM4", port: 0 },
+      way: "serial",
+    },
+  ]);
+  expect(target.querySelector("[data-address-change]")?.textContent).toBe(
+    "r1 was the serial port COM3 and is now the serial port COM4",
+  );
+});
+
 test("the host-key card says the host moved", () => {
   shown = mount(HostKeyCheck, {
     target,

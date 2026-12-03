@@ -102,7 +102,7 @@ it, and the terminals in tabs and split panes.
   terminal with the last 64 KiB the session received, from then on, as
   offset, hex and ASCII (see [Sessions](sessions.md)). While an SSH session forwards ports, its header
   shows **Forwarding n**; clicking it lists every open forward of every
-  session, each with **Stop** (see [Port forwards](sessions.md#port-forwards)). With back up on login, the header says **Back up?** while the backup asks its first question (a bar under the terminal names the lines it would send), **Backing up** while it runs out of sight, then **Backed up** or **Not backed up** (see [Back up on login](config-backups.md#back-up-on-login)). An empty pane offers the palette and quick
+  session, each with **Stop** (see [Port forwards](sessions.md#port-forwards)). With back up on login, the header says **Back up?** while the backup asks its first question (a bar under the terminal names the lines it would send), **Backing up** while it runs out of sight, then **Backed up** or **Not backed up** (see [Back up on login](config-backups.md#back-up-on-login)). A telnet or serial session that answered the device's login questions from the credential profile says **Login answered** (see [Sessions](sessions.md)). An empty pane offers the palette and quick
   connect (SSH with a password, a key file or the agent, Telnet, serial or a local shell on your own computer; so the **+**
   button of a pane reaches a local shell too). In a narrow pane at the window's top-right, the pane's
   buttons (new connection, multi-send, split right and down, close pane)

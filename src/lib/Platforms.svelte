@@ -28,7 +28,9 @@
     | "checksumCommand"
     | "checksumAlgorithm"
     | "fileFolder"
-    | "guardedCommands";
+    | "guardedCommands"
+    | "usernamePrompt"
+    | "passwordPrompt";
   const FIELDS: readonly {
     key: Field;
     id: string;
@@ -133,6 +135,22 @@
       placeholder: "optional, e.g. sys[tem] res[et], clear all",
       note: "Commands that ask before a paste, a snippet or the command window sends them, on top of those the app always guards (reload, write erase and the like), which cannot be removed. Separate them with commas; the part in brackets may be left out.",
     },
+    {
+      key: "usernamePrompt",
+      id: "username-prompt",
+      label: "Username question",
+      mono: true,
+      placeholder: "optional, default (user ?name|login|user)\\s*:",
+      note: "The whole last line of a telnet or serial login asking for the username, answered from the credential profile when the host's settings say so.",
+    },
+    {
+      key: "passwordPrompt",
+      id: "password-prompt",
+      label: "Password question",
+      mono: true,
+      placeholder: "optional, default password\\s*:",
+      note: "The same for the password question. A line with more after it is never taken for it.",
+    },
   ];
 
   /** A definition as the form edits it: every value as text. */
@@ -179,6 +197,8 @@
           .split(/\r?\n/)
           .filter((line) => line.trim() !== "")
           .join(", "),
+        usernamePrompt: definition.usernamePrompt ?? "",
+        passwordPrompt: definition.passwordPrompt ?? "",
       },
     };
   }
@@ -205,6 +225,8 @@
       checksumAlgorithm: value(form.values.checksumAlgorithm),
       fileFolder: value(form.values.fileFolder),
       guardedCommands: value(form.values.guardedCommands),
+      usernamePrompt: value(form.values.usernamePrompt),
+      passwordPrompt: value(form.values.passwordPrompt),
     };
   }
 

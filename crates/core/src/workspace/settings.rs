@@ -28,6 +28,7 @@ pub(super) const CREDENTIAL_PROFILE: &str = "credential_profile";
 pub(super) const JUMP_HOST: &str = "jump_host";
 pub(super) const LEGACY_CRYPTO: &str = "legacy_crypto";
 pub(super) const AGENT_FORWARDING: &str = "agent_forwarding";
+pub(super) const ANSWER_LOGIN: &str = "answer_login";
 pub(super) const CONNECT_TIMEOUT: &str = "connect_timeout";
 pub(super) const KEEPALIVE: &str = "keepalive";
 pub(super) const KEEPALIVE_MAX: &str = "keepalive_max";
@@ -166,6 +167,10 @@ pub struct Settings {
     /// Forward the SSH agent to the host (off unless set): see
     /// [`crate::session::SshTarget::agent_forwarding`].
     pub agent_forwarding: Option<bool>,
+    /// Whether a telnet or serial session answers the device's own login
+    /// questions from the credential profile (off unless set, #131): see
+    /// `crate::session::LoginAnswers`.
+    pub answer_login: Option<bool>,
     /// How long, in seconds, opening a session may wait on the device (1
     /// to [`MAX_CONNECT_TIMEOUT_SECONDS`]).
     pub connect_timeout: Option<u32>,
@@ -552,6 +557,8 @@ pub struct EffectiveSettings {
     pub jump_host: Option<Effective<String>>,
     pub legacy_crypto: Effective<bool>,
     pub agent_forwarding: Effective<bool>,
+    /// Off by default (#131).
+    pub answer_login: Effective<bool>,
     /// In seconds.
     pub connect_timeout: Effective<u32>,
     /// `None`: one per connect timeout.
@@ -709,6 +716,7 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         jump_host: nearest(levels, |s| s.jump_host.clone()),
         legacy_crypto: or_default(nearest(levels, |s| s.legacy_crypto), false),
         agent_forwarding: or_default(nearest(levels, |s| s.agent_forwarding), false),
+        answer_login: or_default(nearest(levels, |s| s.answer_login), false),
         connect_timeout: or_default(
             nearest(levels, |s| s.connect_timeout),
             DEFAULT_CONNECT_TIMEOUT_SECONDS,
@@ -782,6 +790,7 @@ pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, Str
         jump_host: optional_text(document, JUMP_HOST)?,
         legacy_crypto: read_flag(document, LEGACY_CRYPTO)?,
         agent_forwarding: read_flag(document, AGENT_FORWARDING)?,
+        answer_login: read_flag(document, ANSWER_LOGIN)?,
         connect_timeout: read_connect_timeout(document)?,
         keepalive: read_interval(document, KEEPALIVE)?,
         keepalive_max: read_keepalive_max(document)?,
@@ -1403,6 +1412,7 @@ pub(super) fn apply_settings(
             current.agent_forwarding,
             edit.agent_forwarding,
         ),
+        (ANSWER_LOGIN, current.answer_login, edit.answer_login),
         (LOGGING, current.logging, edit.logging),
         (VERIFY_UPLOADS, current.verify_uploads, edit.verify_uploads),
         (AUTO_RECONNECT, current.auto_reconnect, edit.auto_reconnect),

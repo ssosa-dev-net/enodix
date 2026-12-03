@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use enodix_core::configs::{ConfigStore, SaveOutcome};
 use enodix_core::credentials::{
-    CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
+    CredentialProfile, CredentialStore, LoginPlaces, MemoryStore, ProfileAuth, Profiles,
 };
 use enodix_core::diff::DiffLine;
 use enodix_core::job::{
@@ -42,9 +42,10 @@ use enodix_core::job::{
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::logging::{LogFolder, SessionLog};
 use enodix_core::session::{
-    CloseReason, HostKeyDecision, NegotiatedAlgorithms, OpenError, OpenOptions, OutputOptions,
-    SessionEvent, SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshAuth,
-    SshTarget, TelnetTarget, TerminalSize, DEFAULT_TELNET_PORT,
+    CloseReason, HostKeyDecision, HostWay, LoginAnswered, NegotiatedAlgorithms, OpenError,
+    OpenOptions, OutputOptions, SessionEvent, SessionEvents, SessionId, SessionManager,
+    SessionState, SessionTarget, SshAuth, SshTarget, TelnetTarget, TerminalSize,
+    DEFAULT_TELNET_PORT,
 };
 use enodix_core::workspace::{HostId, Workspace};
 use regex::Regex;
@@ -1249,6 +1250,12 @@ pub enum Check {
     LoginBanner,
     /// Telnet login (typed in the terminal) and the command.
     Telnet,
+    /// A telnet login answered from the credential profile (#131), with
+    /// nothing typed: a host with `answer_login: true` reaches the
+    /// device's prompt, the username and the password answered once each
+    /// and in that order (a `password:` in the banner is not answered),
+    /// and the session log holds no password.
+    TelnetLoginAnswered,
     /// A job with the device's built-in platform definition turns paging
     /// off: a command printing more lines than the job's terminal has rows
     /// shows no pager and ends at the prompt.
@@ -1289,6 +1296,7 @@ pub const ALL_CHECKS: &[Check] = &[
     Check::SessionLog,
     Check::LoginBanner,
     Check::Telnet,
+    Check::TelnetLoginAnswered,
     Check::Paging,
     Check::Pager,
     Check::ErrorStop,
@@ -1310,6 +1318,7 @@ impl Check {
             Check::SessionLog => "session log",
             Check::LoginBanner => "login banner",
             Check::Telnet => "telnet",
+            Check::TelnetLoginAnswered => "telnet login answered",
             Check::Paging => "paging off",
             Check::Pager => "pager answered",
             Check::ErrorStop => "stops at the first error",
@@ -1350,7 +1359,7 @@ impl Check {
             },
             Check::Files => files::check(run, device).await,
             Check::UploadChecksum => files::check_checksum(run, device).await,
-            Check::Telnet => match device.telnet_port {
+            Check::Telnet | Check::TelnetLoginAnswered => match device.telnet_port {
                 None => Outcome::NotApplicable("telnet is not enabled for this device".into()),
                 Some(_) if run.lab.jump_host.is_some() && device.telnet_address.is_none() => {
                     Outcome::NotApplicable(
@@ -1361,7 +1370,12 @@ impl Check {
                     None => Outcome::NotApplicable(
                         "the device logs in with the agent; telnet needs a password".into(),
                     ),
-                    Some(password) => telnet(run, device, port, password).await.into(),
+                    Some(password) if self == Check::Telnet => {
+                        telnet(run, device, port, password).await.into()
+                    }
+                    Some(password) => telnet_login_answered(run, device, port, password)
+                        .await
+                        .into(),
                 },
             },
             Check::Paging
@@ -2271,6 +2285,275 @@ async fn telnet(
     ))
 }
 
+/// A telnet login answered from the credential profile (#131): a
+/// workspace of its own (no jump host: telnet is reached directly) with
+/// one host, `answer_login: true`, and the device's profile; the session
+/// is opened as the app opens it and nothing is typed until the prompt.
+/// Never puts the password in what it reports.
+async fn telnet_login_answered(
+    run: &LabRun,
+    device: &Device,
+    port: u16,
+    password: &str,
+) -> Result<String, String> {
+    let temp = TempDir::new().map_err(|error| error.to_string())?;
+    let root = temp.path().join("answered");
+    fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    let address = device
+        .telnet_address
+        .clone()
+        .unwrap_or_else(|| device.address.clone());
+    let id = device.host_id();
+    fs::write(
+        root.join(id.as_str()),
+        format!(
+            "address: {}\nport: {port}\nprotocol: telnet\ncredential_profile: {}\n\
+             answer_login: true\n",
+            yaml_text(&address),
+            yaml_text(&device.name)
+        ),
+    )
+    .map_err(|error| error.to_string())?;
+    let mut workspace = Workspace::open(&root).map_err(|error| error.to_string())?;
+    workspace.ensure_id().map_err(|error| error.to_string())?;
+    let store = MemoryStore::new();
+    store
+        .put(
+            &workspace.credential_scope(),
+            &CredentialProfile {
+                name: device.name.clone(),
+                username: device.username.clone(),
+                auth: ProfileAuth::Password {
+                    password: password.into(),
+                },
+                enable_secret: None,
+            },
+        )
+        .map_err(|error| error.0)?;
+    let session = Profiles::new(&store, &workspace)
+        .with_places(LoginPlaces::in_memory())
+        .host_session(&id, HostWay::Telnet)
+        .map_err(|error| format!("no telnet session: {error}"))?;
+    let logs = temp.path().join("logs");
+    let options = OpenOptions {
+        log: LogFolder::new(logs.clone()).host_log(&workspace, &id),
+        ..OpenOptions::default()
+    };
+    if options.log.is_none() {
+        return Err("logging is off for the host".into());
+    }
+    let manager = run.manager();
+    let (session, events) = manager.open_host(session, SIZE, options);
+    let mut session = Conversation::attach(&manager, session, events, run.timeout())
+        .connected(password)
+        .await
+        .map_err(|failure| failure.to_string())?;
+
+    // Nothing is typed: the session answers, and the prompt comes.
+    let mut answers: Vec<(String, LoginAnswered)> = Vec::new();
+    let until = tokio::time::Instant::now() + run.timeout();
+    loop {
+        let from = session.received.len().saturating_sub(4096);
+        let at_prompt = device.prompt.is_match(&plain(&session.received[from..]));
+        let wait = if at_prompt {
+            SETTLE
+        } else {
+            until.saturating_duration_since(tokio::time::Instant::now())
+        };
+        let event = if wait.is_zero() {
+            None
+        } else {
+            session.event_within(wait).await?
+        };
+        match event {
+            None if at_prompt => break,
+            None => {
+                return Err(format!(
+                    "no prompt within {} s with nothing typed; answered {:?}; last output: {:?}",
+                    run.timeout().as_secs(),
+                    answers.iter().map(|(_, said)| said).collect::<Vec<_>>(),
+                    tail(&plain(&session.received), 400)
+                ))
+            }
+            Some(SessionEvent::Output(bytes)) => session.received.extend_from_slice(&bytes),
+            Some(SessionEvent::LoginAnswered(said)) => {
+                answers.push((plain(&session.received), said));
+            }
+            Some(SessionEvent::State(SessionState::Closed(reason))) => {
+                return Err(format!(
+                    "the session closed ({reason}) before the prompt; last output: {:?}",
+                    tail(&plain(&session.received), 400)
+                ))
+            }
+            Some(other) => return Err(format!("before the prompt: unexpected {other:?}")),
+        }
+    }
+    let said = |username, password| LoginAnswered {
+        profile: device.name.clone(),
+        username,
+        password,
+    };
+    let order: Vec<&LoginAnswered> = answers.iter().map(|(_, said)| said).collect();
+    if order != [&said(true, false), &said(true, true)] {
+        return Err(format!(
+            "expected the username, then the password, each answered once; got {order:?}"
+        ));
+    }
+    // What the device showed before the username went: the banner and the
+    // username question. A `password:` there was not answered (the first
+    // answer is the username's, and only one password went).
+    let before = answers[0].0.to_lowercase();
+    let banner_password = before.contains("password:");
+    let shown = plain(&session.received);
+    // A device whose password is its username (cEOS's admin/admin) shows
+    // the password's text as the username's echo: then only the line of
+    // the password question tells, which must end where it was asked.
+    let distinct = !device.username.contains(password);
+    let question = answers[1]
+        .0
+        .rsplit(['\r', '\n'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if question.is_empty() {
+        return Err("the password was answered with no question on the last line".into());
+    }
+    let echoed = |text: &str| {
+        // A log line may begin with a timestamp.
+        text.lines().any(|line| {
+            line.find(&question)
+                .is_some_and(|at| line[at + question.len()..].contains(password))
+        })
+    };
+    let after_question = shown
+        .get(answers[1].0.len()..)
+        .unwrap_or_default()
+        .split(['\r', '\n'])
+        .next()
+        .unwrap_or_default();
+    if !after_question.trim().is_empty() || echoed(&shown) || (distinct && shown.contains(password))
+    {
+        return Err("the password was shown in the terminal".into());
+    }
+    session.exit(&device.exit).await?;
+
+    let mut logged = String::new();
+    let mut folders = vec![logs];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder).map_err(|error| error.to_string())? {
+            let path = entry.map_err(|error| error.to_string())?.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let bytes = fs::read(&path).map_err(|error| error.to_string())?;
+                logged.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+    }
+    let username_question = answers[0]
+        .0
+        .rsplit(['\r', '\n'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let checked = check_answered_log(
+        device,
+        password,
+        &username_question,
+        &question,
+        distinct,
+        &logged,
+    );
+    if let (Err(_), Ok(folder)) = (&checked, std::env::var("ENODIX_LAB_DUMP")) {
+        // For finding out why: the log with the password taken out.
+        let file = Path::new(&folder).join(format!("{}-answered.log", device.name));
+        let _ = fs::write(&file, logged.replace(password, "<PW>"));
+        eprintln!("[lab] the redacted session log is in {}", file.display());
+    }
+    checked?;
+    Ok(format!(
+        "answered username then password with nothing typed, prompt reached; {}; \
+         the password question's line ends there on screen and in the log{}",
+        if banner_password {
+            "a `password:` before the username question was not answered"
+        } else {
+            "no `password:` shown before the username question"
+        },
+        if distinct {
+            ", and the password is nowhere in either"
+        } else {
+            " (the password is the username here: its text is the username's echo)"
+        }
+    ))
+}
+
+/// The session log of a login answered from the profile: exactly one
+/// password question before the prompt, its line ending there, the line
+/// after it holding nothing typed, and (when the password is not the
+/// username) no password anywhere.
+fn check_answered_log(
+    device: &Device,
+    password: &str,
+    username_question: &str,
+    question: &str,
+    distinct: bool,
+    logged: &str,
+) -> Result<(), String> {
+    let echoed = |text: &str| {
+        text.lines().any(|line| {
+            line.find(question)
+                .is_some_and(|at| line[at + question.len()..].contains(password))
+        })
+    };
+    if !logged.contains(&device.username) {
+        return Err("the session log does not hold the username: no log to check".into());
+    }
+    let lines: Vec<&str> = logged.lines().collect();
+    // Counted from the line where the username was answered: a banner
+    // line can look like a prompt (cEOS's ends in "#").
+    let answered = lines
+        .iter()
+        .position(|line| {
+            let line = line.trim();
+            line.starts_with(username_question) && line.contains(&device.username)
+        })
+        .ok_or(format!(
+            "the session log has no line where {username_question:?} was answered"
+        ))?;
+    let first_prompt = answered
+        + lines[answered..]
+            .iter()
+            .position(|line| {
+                // The prompt the exit line was typed at, or one alone.
+                let line = line.trim_end();
+                device.prompt.is_match(line)
+                    || line
+                        .strip_suffix(device.exit.as_str())
+                        .is_some_and(|before| device.prompt.is_match(before))
+            })
+            .ok_or("the session log shows no prompt after the login")?;
+    let asked: Vec<usize> = (answered..first_prompt)
+        .filter(|&at| lines[at].trim().ends_with(question))
+        .collect();
+    if asked.len() != 1 {
+        return Err(format!(
+            "the session log has {} lines ending in the password question {question:?} \
+             between the username answered and the prompt, not one",
+            asked.len()
+        ));
+    }
+    let next = lines.get(asked[0] + 1).map_or("", |line| line.trim());
+    if next.ends_with(password) || (distinct && next.contains(password)) {
+        return Err("the session log holds the password after its question".into());
+    }
+    if echoed(logged) || (distinct && logged.contains(password)) {
+        return Err("the session log holds the password".into());
+    }
+    Ok(())
+}
+
 /// Why a session did not connect.
 #[derive(Debug)]
 pub enum Failure {
@@ -2423,6 +2706,7 @@ impl<'a> Conversation<'a> {
                 // agent forwarding (they are not opened from a workspace).
                 SessionEvent::Forwards(_)
                 | SessionEvent::Transfer(_)
+                | SessionEvent::LoginAnswered(_)
                 | SessionEvent::AgentForwarding(_) => {}
                 SessionEvent::Output(bytes) => session.received.extend_from_slice(&bytes),
                 SessionEvent::LogFailed(failure) => {

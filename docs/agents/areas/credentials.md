@@ -731,15 +731,27 @@ profile|secret]` (`[data-profile-action=delete]` /
   `login` is `NotSetUp`, jump hosts ask, `host_profile`/`profile_target`
   `NotSetUp`), `save`/`delete` → `ProfileError::FolderNotApproved`
   (`list`/`missing` unchanged); `folder_approved()`. Legs: the host's own
-  profile login (over SSH) and each jump host's with a usable profile;
+  profile login (over SSH, or over telnet or serial when `answer_login`
+  answers it, #131) and each jump host's with a usable profile; each leg
+  has a `LoginWay` (`Ssh` default, `Telnet` at the address and the port or
+  23, `Serial` at the serial port's name with port 0), kept apart in
+  `login-places.json` (`KeptHost.way`, left out for SSH, so older files
+  read as SSH; `last_by` / `remember_by`; `last` / `remember` are SSH) and
+  said in `AddressChange.way` ("sw1 was the serial port COM3 and is now
+  the serial port COM4"; `addressChangeText` in `credentials.ts` the
+  same). `accept_address` takes the way of the shown change of the host
+  itself (SSH if none was shown). A telnet or serial leg's secret is the
+  password only (no enable secret is typed there yet);
   `sends_secret` = password auth, or (the host only) a non-empty enable
   secret. `address_changes(id)` → every `AddressChange { host, name,
   profile, was, now, sends_secret, jump_host }` (Display "r1 was 10.0.0.1
   and is now 203.0.113.9", ports said when they differ or are not 22, "the
   jump host bastion was …"). `login_with` (not serial) →
   `HostLogin::Moved(AddressChanges { host, changes })` when a leg that
-  sends a secret moved (the host's own leg only over SSH; telnet checks
-  the jump hosts). `profile_target`, `jump_hosts` (so `prompted_target`,
+  sends a secret moved (the host's own leg over SSH, and over telnet or
+  serial with `answer_login`; telnet checks the jump hosts, serial none).
+  `Profiles::with_approvals(approvals)`: a workspace platform definition's
+  login patterns are used only once approved (#131). `profile_target`, `jump_hosts` (so `prompted_target`,
   `telnet_target`, `jump_hosts_through`) `settle`: refused with
   `ProfileError::AddressChanged` while one waits, else every leg's place is
   kept (first login, or a key/agent login's new address: said, not waited

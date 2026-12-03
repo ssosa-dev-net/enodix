@@ -2783,3 +2783,39 @@ describe("a mapped Break (#101)", () => {
     expect(shell.called("session_break")).toEqual([]);
   });
 });
+
+describe("a login answered from the credential profile (#131)", () => {
+  const marker = () =>
+    document.querySelector<HTMLElement>("[data-login-answered]");
+
+  test("the header says so, for this session only, and never the secret", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await shell.emit("session-login-answered", {
+      id: ID + 1,
+      answered: { profile: "lab", username: true, password: true },
+    });
+    await settle();
+    expect(marker()).toBeNull();
+
+    await shell.emit("session-login-answered", {
+      id: ID,
+      answered: { profile: "lab", username: true, password: false },
+    });
+    await settle();
+    expect(marker()?.dataset.loginAnswered).toBe("username");
+    await shell.emit("session-login-answered", {
+      id: ID,
+      answered: { profile: "lab", username: true, password: true },
+    });
+    await settle();
+    expect(marker()?.dataset.loginAnswered).toBe("password");
+    expect(marker()?.textContent?.trim()).toBe("Login answered");
+    expect(marker()?.title).toContain("credential profile lab");
+
+    // Gone once the connection is.
+    tab.events.closed();
+    await settle();
+    expect(marker()).toBeNull();
+  });
+});

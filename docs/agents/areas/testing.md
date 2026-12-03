@@ -437,7 +437,10 @@ The core's integration tests and their support, the interface tests, the contain
   The proxy also stands in front of the telnet test device
   (`LinkProxy::start(port)`, #133). `support/telnet.rs` answers `DO
   TIMING-MARK` with `WILL TIMING-MARK` in order (as IOS and BSD telnetd
-  do) and counts them (`TestTelnetServer::probes()`); a `RawDevice` never
+  do) and counts them (`TestTelnetServer::probes()`), keeps every login
+  attempt (`logins()`, #131) and can show a banner given in pieces
+  `BANNER_PAUSE` (60 ms) apart, the username question sent with the last
+  (`start_with_banner(mode, pieces)`); a `RawDevice` never
   answers one. What the proxy cannot play: a link that drops packets (it
   keeps acknowledging at the TCP level), so TCP keepalive is checked only
   by reading the socket's options back (`session::tcp::tests`, the one

@@ -1,0 +1,606 @@
+//! Telnet and serial logins answered from the credential profile (#131):
+//! with a host's `answer_login` on, the session answers the device's own
+//! username and password questions once each, from its first output only.
+//! A banner sentence holding `Password:` is no question, a question asked
+//! again is the user's, a stored password never goes to a moved host or
+//! serial port before the user's yes (#93), and the password reaches
+//! neither the terminal nor the session log.
+
+mod support;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use enodix_core::credentials::{
+    CredentialProfile, CredentialStore, HostLogin, LoginPlaces, LoginWay, MemoryStore, ProfileAuth,
+    ProfileError, Profiles,
+};
+use enodix_core::logging::LogFolder;
+use enodix_core::session::{
+    CloseReason, HostWay, LoginAnswered, OpenOptions, OutputOptions, SessionEvent, SessionEvents,
+    SessionId, SessionManager, SessionState, TerminalSize, LOGIN_ANSWER_SETTLE,
+};
+use enodix_core::workspace::{HostId, Workspace};
+use support::serial::{VirtualDevice, VirtualSerialPorts};
+use support::telnet::{
+    EchoMode, TestTelnetServer, LOGIN_INCORRECT, TELNET_PROMPT, USERNAME_PROMPT,
+};
+use support::{known_hosts, next_state, PASSWORD, USERNAME, WAIT};
+use tempfile::TempDir;
+
+const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
+
+/// Long enough for a question to have been answered, had it been.
+const UNANSWERED: Duration = Duration::from_millis(800);
+
+/// A workspace made of `files`, a store for its profiles and the places
+/// logins went to, both in memory, and a folder for session logs.
+struct Lab {
+    temp: TempDir,
+    workspace: Workspace,
+    store: MemoryStore,
+    places: LoginPlaces,
+}
+
+impl Lab {
+    fn new(files: &[(&str, String)]) -> Self {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("lab");
+        for (path, text) in files {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+        let mut workspace = Workspace::open(&root).unwrap();
+        workspace.ensure_id().unwrap();
+        let lab = Self {
+            temp,
+            workspace,
+            store: MemoryStore::new(),
+            places: LoginPlaces::in_memory(),
+        };
+        lab.profile("lab", PASSWORD);
+        lab
+    }
+
+    fn profiles(&self) -> Profiles<'_> {
+        Profiles::new(&self.store, &self.workspace).with_places(self.places.clone())
+    }
+
+    fn profile(&self, name: &str, password: &str) {
+        self.store
+            .put(
+                &self.workspace.credential_scope(),
+                &CredentialProfile {
+                    name: name.into(),
+                    username: USERNAME.into(),
+                    auth: ProfileAuth::Password {
+                        password: password.into(),
+                    },
+                    enable_secret: None,
+                },
+            )
+            .unwrap();
+    }
+
+    /// Changes a file outside the app, and reloads (as live reload does).
+    fn rewrite(&mut self, path: &str, text: &str) {
+        fs::write(self.workspace.root().join(path), text).unwrap();
+        assert!(self.workspace.refresh().unwrap());
+    }
+
+    fn logs(&self) -> LogFolder {
+        LogFolder::new(self.temp.path().join("logs"))
+    }
+
+    /// Opens the host `id` reached `way`, logged.
+    fn open(&self, manager: &SessionManager, id: &str, way: HostWay) -> (SessionId, SessionEvents) {
+        let id = HostId::new(id);
+        let session = self.profiles().host_session(&id, way).unwrap();
+        let options = OpenOptions {
+            log: self.logs().host_log(&self.workspace, &id),
+            ..OpenOptions::default()
+        };
+        manager.open_host(session, SIZE, options)
+    }
+
+    /// Every log written, as text.
+    fn logged(&self) -> String {
+        files_below(&self.temp.path().join("logs"))
+            .iter()
+            .map(|file| String::from_utf8_lossy(&fs::read(file).unwrap()).into_owned())
+            .collect()
+    }
+
+    /// The raw logs written (#152).
+    fn raw_logs(&self) -> Vec<PathBuf> {
+        files_below(&self.temp.path().join("logs"))
+            .into_iter()
+            .filter(|file| file.extension().is_some_and(|extension| extension == "raw"))
+            .collect()
+    }
+}
+
+fn files_below(folder: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(folder) else {
+        return found;
+    };
+    for entry in entries {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files_below(&path));
+        } else {
+            found.push(path);
+        }
+    }
+    found
+}
+
+fn telnet_host(port: u16, extra: &str) -> String {
+    format!("address: 127.0.0.1\nport: {port}\nprotocol: telnet\ncredential_profile: lab\n{extra}")
+}
+
+fn serial_host(port: &str, extra: &str) -> String {
+    format!(
+        "address: 192.0.2.10\nprotocol: serial\nserial:\n  port: {port}\ncredential_profile: lab\n{extra}"
+    )
+}
+
+const ANSWER: &str = "answer_login: true\n";
+
+/// What a session showed until its output ended with `expected`, and the
+/// login answers it reported meanwhile. Output is acknowledged.
+async fn shown_until(events: &mut SessionEvents, expected: &[u8]) -> (Vec<u8>, Vec<LoginAnswered>) {
+    let mut shown = Vec::new();
+    let mut answered = Vec::new();
+    let waited = tokio::time::timeout(WAIT, async {
+        while !shown.ends_with(expected) {
+            match events.next().await {
+                Some(SessionEvent::Output(bytes)) => {
+                    events.acknowledge(bytes.len());
+                    shown.extend_from_slice(&bytes);
+                }
+                Some(SessionEvent::LoginAnswered(login)) => answered.push(login),
+                other => panic!("expected output, got {other:?}"),
+            }
+        }
+    })
+    .await;
+    assert!(
+        waited.is_ok(),
+        "timed out waiting for {:?}; shown {:?}",
+        String::from_utf8_lossy(expected),
+        String::from_utf8_lossy(&shown)
+    );
+    (shown, answered)
+}
+
+/// What a session shows over `wait`, which must hold no login answer.
+async fn shown_for(events: &mut SessionEvents, wait: Duration) -> Vec<u8> {
+    let mut shown = Vec::new();
+    let _ = tokio::time::timeout(wait, async {
+        loop {
+            match events.next().await {
+                Some(SessionEvent::Output(bytes)) => {
+                    events.acknowledge(bytes.len());
+                    shown.extend_from_slice(&bytes);
+                }
+                other => panic!("expected nothing but output, got {other:?}"),
+            }
+        }
+    })
+    .await;
+    shown
+}
+
+async fn connected(events: &mut SessionEvents) {
+    assert_eq!(next_state(events).await, SessionState::Connecting);
+    assert_eq!(next_state(events).await, SessionState::Connected);
+}
+
+async fn close(manager: &SessionManager, id: SessionId, events: &mut SessionEvents) {
+    manager.close(id).unwrap();
+    loop {
+        match events.next().await {
+            Some(SessionEvent::State(SessionState::Closed(reason))) => {
+                assert_eq!(reason, CloseReason::ClosedLocally);
+                return;
+            }
+            Some(SessionEvent::Output(bytes)) => events.acknowledge(bytes.len()),
+            Some(_) => {}
+            None => panic!("the session went away"),
+        }
+    }
+}
+
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle.as_bytes())
+}
+
+fn login() -> (String, String) {
+    (USERNAME.to_owned(), PASSWORD.to_owned())
+}
+
+#[tokio::test]
+async fn a_telnet_login_is_answered_once_from_the_profile_and_the_password_is_never_shown() {
+    for mode in [EchoMode::Remote, EchoMode::Line] {
+        let server = TestTelnetServer::start_with(mode).await;
+        let raw = format!("{ANSWER}log_raw: true\n");
+        let lab = Lab::new(&[("r1.yaml", telnet_host(server.port(), &raw))]);
+        let manager = support::manager();
+        let (id, mut events) = lab.open(&manager, "r1.yaml", HostWay::Telnet);
+        connected(&mut events).await;
+
+        let (shown, answered) = shown_until(&mut events, TELNET_PROMPT).await;
+        assert_eq!(server.logins(), vec![login()], "{mode:?}");
+        // The username shows as if typed (the device's echo, or the
+        // session's own in line mode); the password never.
+        assert!(contains(&shown, USERNAME), "{mode:?}");
+        assert!(!contains(&shown, PASSWORD), "{mode:?}");
+        let said = |username, password| LoginAnswered {
+            profile: "lab".into(),
+            username,
+            password,
+        };
+        assert_eq!(
+            answered,
+            vec![said(true, false), said(true, true)],
+            "{mode:?}"
+        );
+
+        // The device's prompt was seen: what follows is the user's.
+        manager.write(id, b"term\r".to_vec()).unwrap();
+        shown_until(&mut events, TELNET_PROMPT).await;
+        close(&manager, id, &mut events).await;
+        // Neither the log nor the raw log beside it holds the password.
+        assert_eq!(lab.raw_logs().len(), 1, "{mode:?}");
+        let logged = lab.logged();
+        assert!(logged.contains(USERNAME), "{logged}");
+        assert!(!logged.contains(PASSWORD), "{logged}");
+    }
+}
+
+#[tokio::test]
+async fn without_the_setting_the_questions_are_the_user_s() {
+    let server = TestTelnetServer::start().await;
+    let lab = Lab::new(&[("r1.yaml", telnet_host(server.port(), ""))]);
+    let manager = support::manager();
+    let (_id, mut events) = lab.open(&manager, "r1.yaml", HostWay::Telnet);
+    connected(&mut events).await;
+    shown_until(&mut events, USERNAME_PROMPT).await;
+    shown_for(&mut events, UNANSWERED).await;
+    assert!(server.logins().is_empty());
+}
+
+#[tokio::test]
+async fn a_banner_with_password_in_a_sentence_sets_nothing_off() {
+    // The lab's cEOS and CSR 1000v banners, awkward on purpose: lines
+    // ending in "#" and ">", the word "Password:" inside sentences; and
+    // lines cut right after "Password:" as a slow device writes them.
+    let banner: &[&[u8]] = &[
+        b"=================================================================\r\n\
+          \x20 ENODIX LAB - ceos1 (Arista EOS) - authorised users only\r\n\
+          \x20 Report problems in the lab channel #\r\n\
+          \x20 Contact: Network Operations <noc@example.net>\r\n\
+          \x20 The word Password:",
+        b" in this banner is not a question.\r\n\
+          =================================================================\r\n\
+          ******************************************************************\r\n\
+          \x20 Never type your Password:",
+        b" into a chat window or a ticket.\r\nPassword:",
+        b" changes are made in the portal.\r\nYour Password: does not expire in this lab.\r\n\
+          Password:\r\n\
+          ******************************************************************\r\n\r\n",
+    ];
+    for mode in [EchoMode::Remote, EchoMode::Line] {
+        let server = TestTelnetServer::start_with_banner(mode, banner).await;
+        let lab = Lab::new(&[("r1.yaml", telnet_host(server.port(), ANSWER))]);
+        let manager = support::manager();
+        let (_id, mut events) = lab.open(&manager, "r1.yaml", HostWay::Telnet);
+        connected(&mut events).await;
+        let (shown, _) = shown_until(&mut events, TELNET_PROMPT).await;
+        // Answered only the device's own questions, each once.
+        assert_eq!(server.logins(), vec![login()], "{mode:?}");
+        assert!(!contains(&shown, PASSWORD), "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_password_is_not_sent_again_and_the_user_takes_over() {
+    let server = TestTelnetServer::start().await;
+    let lab = Lab::new(&[("r1.yaml", telnet_host(server.port(), ANSWER))]);
+    lab.profile("lab", "not the password");
+    let manager = support::manager();
+    let (id, mut events) = lab.open(&manager, "r1.yaml", HostWay::Telnet);
+    connected(&mut events).await;
+
+    let refused = [LOGIN_INCORRECT, USERNAME_PROMPT].concat();
+    let (_, answered) = shown_until(&mut events, &refused).await;
+    assert_eq!(answered.len(), 2);
+    // Asked again: nothing more is answered.
+    let shown = shown_for(&mut events, UNANSWERED).await;
+    assert!(
+        !contains(&shown, USERNAME),
+        "{:?}",
+        String::from_utf8_lossy(&shown)
+    );
+    assert_eq!(
+        server.logins(),
+        vec![(USERNAME.to_owned(), "not the password".to_owned())]
+    );
+
+    // The user logs in by hand, undisturbed.
+    manager
+        .write(id, format!("{USERNAME}\r").into_bytes())
+        .unwrap();
+    manager
+        .write(id, format!("{PASSWORD}\r").into_bytes())
+        .unwrap();
+    shown_until(&mut events, TELNET_PROMPT).await;
+    assert_eq!(server.logins().len(), 2);
+    assert_eq!(server.logins()[1], login());
+}
+
+#[tokio::test]
+async fn a_stored_password_does_not_follow_a_moved_telnet_host() {
+    let old = TestTelnetServer::start().await;
+    let new = TestTelnetServer::start().await;
+    let mut lab = Lab::new(&[("r1.yaml", telnet_host(old.port(), ANSWER))]);
+    let manager = support::manager();
+    let r1 = HostId::new("r1.yaml");
+
+    // The first login is kept, as a telnet login: SSH's place is its own.
+    let (id, mut events) = lab.open(&manager, "r1.yaml", HostWay::Telnet);
+    connected(&mut events).await;
+    shown_until(&mut events, TELNET_PROMPT).await;
+    close(&manager, id, &mut events).await;
+    let scope = lab.workspace.credential_scope();
+    assert!(lab.places.last(&scope, &r1).is_none());
+    assert_eq!(
+        lab.places
+            .last_by(&scope, &r1, LoginWay::Telnet)
+            .map(|place| place.port),
+        Some(old.port())
+    );
+
+    // A pulled change points r1 at another device.
+    lab.rewrite("r1.yaml", &telnet_host(new.port(), ANSWER));
+    let expected = format!(
+        "r1 was 127.0.0.1 port {} and is now 127.0.0.1 port {}",
+        old.port(),
+        new.port()
+    );
+    let changes = match lab.profiles().login(&r1).unwrap() {
+        HostLogin::Moved(changes) => changes,
+        other => panic!("expected the move to be said, got {other:?}"),
+    };
+    assert_eq!(changes.changes.len(), 1);
+    assert_eq!(changes.changes[0].to_string(), expected);
+    assert_eq!(changes.changes[0].way, LoginWay::Telnet);
+    match lab.profiles().host_session(&r1, HostWay::Telnet) {
+        Err(ProfileError::AddressChanged(refused)) => {
+            assert!(refused.to_string().starts_with(&expected), "{refused}");
+        }
+        other => panic!("expected the move to be refused, got {other:?}"),
+    }
+    assert!(new.logins().is_empty());
+
+    // Without answering, telnet sends no stored secret: nothing waits.
+    lab.rewrite("r1.yaml", &telnet_host(new.port(), ""));
+    assert_eq!(lab.profiles().login(&r1).unwrap(), HostLogin::Telnet);
+
+    // With it again, the user's yes sends it there.
+    lab.rewrite("r1.yaml", &telnet_host(new.port(), ANSWER));
+    lab.profiles()
+        .accept_address(&r1, &changes.changes)
+        .unwrap();
+    assert_eq!(lab.profiles().login(&r1).unwrap(), HostLogin::Telnet);
+    let (_id, mut events) = lab.open(&manager, "r1.yaml", HostWay::Telnet);
+    connected(&mut events).await;
+    shown_until(&mut events, TELNET_PROMPT).await;
+    assert_eq!(new.logins(), vec![login()]);
+}
+
+fn serial_manager(ports: &VirtualSerialPorts) -> SessionManager {
+    SessionManager::with_serial_ports(
+        known_hosts(),
+        OutputOptions::default(),
+        Arc::new(ports.clone()),
+    )
+}
+
+/// The console's text as the device sends it after an answer.
+async fn answered(device: &VirtualDevice, answer: &str) {
+    let received = device
+        .received_ending_with(format!("{answer}\r").as_bytes())
+        .await;
+    assert_eq!(received, format!("{answer}\r").into_bytes());
+}
+
+#[tokio::test]
+async fn a_serial_console_login_is_answered_and_a_moved_port_waits() {
+    let ports = VirtualSerialPorts::new();
+    let device = ports.add("COM3", "USB Serial Port");
+    let moved = ports.add("COM4", "USB Serial Port");
+    let mut lab = Lab::new(&[("sw1.yaml", serial_host("COM3", ANSWER))]);
+    let manager = serial_manager(&ports);
+    let (id, mut events) = lab.open(&manager, "sw1.yaml", HostWay::Serial);
+    connected(&mut events).await;
+
+    // The user wakes the console with Enter: that is no answer of theirs.
+    manager.write(id, b"\r".to_vec()).unwrap();
+    device.received_ending_with(b"\r").await;
+    device
+        .send(b"\r\n\r\nUser Access Verification\r\n\r\nUsername: ")
+        .unwrap();
+    answered(&device, USERNAME).await;
+    device
+        .send(format!("{USERNAME}\r\nPassword: ").as_bytes())
+        .unwrap();
+    answered(&device, PASSWORD).await;
+    device.send(b"\r\nSwitch>").unwrap();
+    let (shown, said) = shown_until(&mut events, b"Switch>").await;
+    assert!(!contains(&shown, PASSWORD));
+    assert_eq!(said.last().map(|login| login.password), Some(true));
+    // After the prompt, a password question is the user's.
+    device.send(b"\r\nPassword: ").unwrap();
+    shown_until(&mut events, b"Password: ").await;
+    shown_for(&mut events, UNANSWERED).await;
+    close(&manager, id, &mut events).await;
+    device.wait_until_closed().await;
+    assert!(!lab.logged().contains(PASSWORD));
+
+    // The host file now names another port: the stored password waits.
+    lab.rewrite("sw1.yaml", &serial_host("COM4", ANSWER));
+    let sw1 = HostId::new("sw1.yaml");
+    match lab.profiles().host_session(&sw1, HostWay::Serial) {
+        Err(ProfileError::AddressChanged(refused)) => assert!(
+            refused
+                .to_string()
+                .starts_with("sw1 was the serial port COM3 and is now the serial port COM4"),
+            "{refused}"
+        ),
+        other => panic!("expected the move to be refused, got {other:?}"),
+    }
+    assert!(matches!(
+        lab.profiles().login(&sw1).unwrap(),
+        HostLogin::Moved(_)
+    ));
+    assert!(!moved.is_open());
+}
+
+#[tokio::test]
+async fn typing_before_the_question_leaves_the_login_to_the_user() {
+    let ports = VirtualSerialPorts::new();
+    let device = ports.add("COM3", "USB Serial Port");
+    let lab = Lab::new(&[("sw1.yaml", serial_host("COM3", ANSWER))]);
+    let manager = serial_manager(&ports);
+    let (id, mut events) = lab.open(&manager, "sw1.yaml", HostWay::Serial);
+    connected(&mut events).await;
+
+    // A paste, a snippet or the multi-send group's line is typing too.
+    manager.write(id, b"admin\r".to_vec()).unwrap();
+    device.received_ending_with(b"admin\r").await;
+    device.send(b"admin\r\nPassword: ").unwrap();
+    shown_until(&mut events, b"Password: ").await;
+    shown_for(&mut events, unanswered()).await;
+    // Nothing more reached the device.
+    nothing_sent(&manager, id, &device).await;
+}
+
+/// Opens `sw1.yaml` on its console and wakes it with Enter.
+async fn console(
+    lab: &Lab,
+    manager: &SessionManager,
+    device: &VirtualDevice,
+) -> (SessionId, SessionEvents) {
+    let (id, mut events) = lab.open(manager, "sw1.yaml", HostWay::Serial);
+    connected(&mut events).await;
+    manager.write(id, b"\r".to_vec()).unwrap();
+    device.received_ending_with(b"\r").await;
+    (id, events)
+}
+
+/// Asserts that nothing reached `device` since it last read.
+async fn nothing_sent(manager: &SessionManager, id: SessionId, device: &VirtualDevice) {
+    manager.write(id, b"!".to_vec()).unwrap();
+    let received = device.received_ending_with(b"!").await;
+    assert_eq!(String::from_utf8_lossy(&received), "!");
+}
+
+/// Long enough for a settled question to have been answered, had it been.
+fn unanswered() -> Duration {
+    UNANSWERED.max(LOGIN_ANSWER_SETTLE * 3)
+}
+
+#[tokio::test]
+async fn a_console_left_at_a_password_question_gets_nothing() {
+    // A console keeps its state: someone left it at `enable`, or at an
+    // `ssh` to a third host. The Enter that wakes it shows that question.
+    let ports = VirtualSerialPorts::new();
+    let device = ports.add("COM3", "USB Serial Port");
+    let lab = Lab::new(&[("sw1.yaml", serial_host("COM3", ANSWER))]);
+    let manager = serial_manager(&ports);
+    let (id, mut events) = console(&lab, &manager, &device).await;
+    device.send(b"\r\nPassword: ").unwrap();
+    shown_until(&mut events, b"Password: ").await;
+    shown_for(&mut events, unanswered()).await;
+    nothing_sent(&manager, id, &device).await;
+    // Nor is a username question after it answered: the watch is over.
+    device.send(b"\r\n% Bad secrets\r\n\r\nUsername: ").unwrap();
+    shown_until(&mut events, b"Username: ").await;
+    shown_for(&mut events, unanswered()).await;
+    nothing_sent(&manager, id, &device).await;
+}
+
+#[tokio::test]
+async fn a_slow_banner_line_with_password_in_it_is_no_question() {
+    // The device stops longer than the settle right after "Password:" in
+    // a sentence: that line is no question, however long the wait.
+    let ports = VirtualSerialPorts::new();
+    let device = ports.add("COM3", "USB Serial Port");
+    let lab = Lab::new(&[("sw1.yaml", serial_host("COM3", ANSWER))]);
+    let manager = serial_manager(&ports);
+    let (id, mut events) = console(&lab, &manager, &device).await;
+    device.send(b"\r\nNever type your Password:").unwrap();
+    shown_until(&mut events, b"Password:").await;
+    shown_for(&mut events, LOGIN_ANSWER_SETTLE * 2).await;
+    device
+        .send(b" into a chat window.\r\n\r\nUsername: ")
+        .unwrap();
+    answered(&device, USERNAME).await;
+    device
+        .send(format!("{USERNAME}\r\nPassword: ").as_bytes())
+        .unwrap();
+    answered(&device, PASSWORD).await;
+    device.send(b"\r\nSwitch>").unwrap();
+    shown_until(&mut events, b"Switch>").await;
+    nothing_sent(&manager, id, &device).await;
+}
+
+#[tokio::test]
+async fn a_multi_send_line_or_a_paste_leaves_the_login_to_the_user() {
+    let ports = VirtualSerialPorts::new();
+    let devices = [
+        ports.add("COM3", "USB Serial Port"),
+        ports.add("COM4", "USB Serial Port"),
+        ports.add("COM5", "USB Serial Port"),
+    ];
+    let lab = Lab::new(&[
+        ("sw1.yaml", serial_host("COM3", ANSWER)),
+        ("sw2.yaml", serial_host("COM4", ANSWER)),
+        ("sw3.yaml", serial_host("COM5", ANSWER)),
+    ]);
+    let manager = serial_manager(&ports);
+    let mut opened = Vec::new();
+    for host in ["sw1.yaml", "sw2.yaml", "sw3.yaml"] {
+        let (id, mut events) = lab.open(&manager, host, HostWay::Serial);
+        connected(&mut events).await;
+        opened.push((id, events));
+    }
+    let ids: Vec<SessionId> = opened.iter().map(|(id, _)| *id).collect();
+
+    // The multi-send group types a line into the first two.
+    let fanout = manager.write_to_each(&ids[..2], b"admin\r");
+    assert_eq!(fanout.written, ids[..2].to_vec());
+    // A paste goes to the third, line by line.
+    for line in enodix_core::paste::paste_lines("admin\rshow clock\r") {
+        manager.input_room(ids[2]).await.unwrap();
+        manager.write_to_sessions(&ids[2..], line.as_bytes());
+    }
+    devices[0].received_ending_with(b"admin\r").await;
+    devices[1].received_ending_with(b"admin\r").await;
+    devices[2].received_ending_with(b"show clock\r").await;
+
+    for ((id, events), device) in opened.iter_mut().zip(&devices) {
+        device.send(b"\r\nUsername: ").unwrap();
+        shown_until(events, b"Username: ").await;
+        shown_for(events, unanswered()).await;
+        nothing_sent(&manager, *id, device).await;
+    }
+}

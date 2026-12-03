@@ -29,11 +29,15 @@
 //! reading stops a flood once the TCP buffers fill, as on a real device.
 //!
 //! Login takes [`USERNAME`] and [`PASSWORD`]; anything else prints
-//! [`LOGIN_INCORRECT`] and asks again. The password is never echoed.
+//! [`LOGIN_INCORRECT`] and asks again. The password is never echoed. Each
+//! attempt is kept ([`TestTelnetServer::logins`]), and the banner before
+//! the first question can be given ([`TestTelnetServer::start_with_banner`]),
+//! in pieces sent a moment apart, as a slow device writes it (#131).
 
 use enodix_core::session::{TelnetTarget, TerminalType, DEFAULT_CONNECT_TIMEOUT};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::OwnedWriteHalf;
@@ -80,11 +84,18 @@ pub enum EchoMode {
     Line,
 }
 
+/// The pause between the pieces of a banner given in pieces.
+pub const BANNER_PAUSE: Duration = Duration::from_millis(60);
+
+/// A login attempt: the username and password the device received.
+pub type Login = (String, String);
+
 pub struct TestTelnetServer {
     port: u16,
     task: tokio::task::JoinHandle<()>,
     probes: Arc<AtomicUsize>,
     nops: Arc<AtomicUsize>,
+    logins: Arc<Mutex<Vec<Login>>>,
 }
 
 impl TestTelnetServer {
@@ -110,18 +121,42 @@ impl TestTelnetServer {
         Self::start_listening(port, mode, true).await
     }
 
+    /// A server whose device shows `banner` before its first question, in
+    /// the pieces given, [`BANNER_PAUSE`] apart.
+    pub async fn start_with_banner(mode: EchoMode, banner: &[&[u8]]) -> Self {
+        let banner = banner.iter().map(|piece| piece.to_vec()).collect();
+        Self::start_with_script(0, mode, true, banner).await
+    }
+
     /// `asks`: the device asks for the window size and terminal type.
     async fn start_listening(port: u16, mode: EchoMode, asks: bool) -> Self {
+        Self::start_with_script(port, mode, asks, vec![BANNER.to_vec()]).await
+    }
+
+    async fn start_with_script(
+        port: u16,
+        mode: EchoMode,
+        asks: bool,
+        banner: Vec<Vec<u8>>,
+    ) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let probes = Arc::<AtomicUsize>::default();
         let counted = probes.clone();
         let nops = Arc::<AtomicUsize>::default();
         let nopped = nops.clone();
+        let logins = Arc::<Mutex<Vec<Login>>>::default();
+        let tried = logins.clone();
+        let banner = Arc::new(banner);
         let task = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 let _ = socket.set_nodelay(true);
-                tokio::spawn(serve(socket, mode, asks, counted.clone(), nopped.clone()));
+                let counters = Counters {
+                    probes: counted.clone(),
+                    nops: nopped.clone(),
+                    logins: tried.clone(),
+                };
+                tokio::spawn(serve(socket, mode, asks, banner.clone(), counters));
             }
         });
         Self {
@@ -129,7 +164,13 @@ impl TestTelnetServer {
             task,
             probes,
             nops,
+            logins,
         }
+    }
+
+    /// Every login attempt, on every connection, in order.
+    pub fn logins(&self) -> Vec<Login> {
+        self.logins.lock().unwrap().clone()
     }
 
     /// How many timing marks (`DO TIMING-MARK`) it has answered, on every
@@ -210,15 +251,29 @@ struct Device {
     probes: Arc<AtomicUsize>,
     /// `IAC NOP` received.
     nops: Arc<AtomicUsize>,
+    /// Login attempts.
+    logins: Arc<Mutex<Vec<Login>>>,
+}
+
+/// What the server counts over its connections.
+struct Counters {
+    probes: Arc<AtomicUsize>,
+    nops: Arc<AtomicUsize>,
+    logins: Arc<Mutex<Vec<Login>>>,
 }
 
 async fn serve(
     socket: TcpStream,
     mode: EchoMode,
     asks: bool,
-    probes: Arc<AtomicUsize>,
-    nops: Arc<AtomicUsize>,
+    banner: Arc<Vec<Vec<u8>>>,
+    counters: Counters,
 ) {
+    let Counters {
+        probes,
+        nops,
+        logins,
+    } = counters;
     let (mut reader, writer) = socket.into_split();
     // Bounded, so that a flood waits for the client like a real device.
     let (output, queued) = mpsc::channel(4);
@@ -240,6 +295,7 @@ async fn serve(
         asks,
         probes,
         nops,
+        logins,
     };
     let mut greeting = if asks {
         vec![IAC, DO, TTYPE, IAC, DO, NAWS]
@@ -250,10 +306,23 @@ async fn serve(
     if mode == EchoMode::Remote {
         greeting.extend_from_slice(&[IAC, WILL, ECHO]);
     }
-    greeting.extend_from_slice(BANNER);
-    greeting.extend_from_slice(USERNAME_PROMPT);
-    if device.send(greeting).await.is_err() {
-        return;
+    // The first piece goes with the negotiation, the question with the
+    // last piece.
+    let mut pieces: Vec<Vec<u8>> = banner.iter().cloned().collect();
+    if pieces.is_empty() {
+        pieces.push(Vec::new());
+    }
+    pieces[0].splice(0..0, greeting);
+    if let Some(last) = pieces.last_mut() {
+        last.extend_from_slice(USERNAME_PROMPT);
+    }
+    for (at, piece) in pieces.into_iter().enumerate() {
+        if at > 0 {
+            tokio::time::sleep(BANNER_PAUSE).await;
+        }
+        if device.send(piece).await.is_err() {
+            return;
+        }
     }
     let mut buffer = vec![0; 4096];
     loop {
@@ -458,6 +527,10 @@ impl Device {
                     reply.extend_from_slice(&[IAC, WONT, ECHO]);
                     self.echoing = false;
                 }
+                self.logins.lock().unwrap().push((
+                    String::from_utf8_lossy(&self.username).into_owned(),
+                    String::from_utf8_lossy(&line).into_owned(),
+                ));
                 let accepted = self.username == USERNAME.as_bytes() && line == PASSWORD.as_bytes();
                 if accepted {
                     reply.extend_from_slice(b"\r\n");

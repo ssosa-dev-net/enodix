@@ -788,8 +788,9 @@ SessionLogin, note }` (through `profile_target` / `prompted_target` /
   after it, `a_telnet_session_whose_jump_host_goes_away_closes_as_a_lost_
   connection` and the device's own close after it; `telnet_session.rs`
   `a_telnet_host_behind_a_jump_host_goes_through_it`.
-  Credential profiles are not used for telnet logins (nothing types
-  them). Tests: `tests/telnet_session.rs` against `support/telnet.rs`
+  Credential profiles are not used for telnet logins unless the host's
+  `answer_login` is on: "Telnet and serial logins answered from the
+  profile (#131)" below. Tests: `tests/telnet_session.rs` against `support/telnet.rs`
   (`TestTelnetServer::start()` / `start_with(EchoMode::Remote|Line)` /
   `start_waiting_for_offers()` (never sends `DO NAWS`/`DO TTYPE`),
   scripted device: `Username: `/`Password: `, then `size`, `term`,
@@ -1959,3 +1960,100 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   Tests in `tests/login_address.rs`.
 
 - Session log notes (#153): `SessionManager::log_note` and the `log_actions` setting are described in `terminal.md`, "Who ran what".
+
+## Telnet and serial logins answered from the profile (#131)
+
+- Setting `answer_login` (bool, inherited, off unless set;
+  `EffectiveSettings.answer_login`). `Profiles::host_session(id,
+  HostWay::Telnet | Serial)` calls `Profiles::login_answers(&host,
+  LoginWay)` (`credentials.rs`, crate-only): `None` unless the setting is
+  on and the host's profile is usable here (folder approved, stored); else
+  it settles the host's own leg for that way (#93, refused with
+  `ProfileError::AddressChanged` while a stored password would go to a
+  new place) and gives `LoginAnswers { profile, username, password
+  (None for key/agent profiles: only the username is answered), patterns:
+  LoginPatterns { username, password, prompt } }` (`Debug` hides the
+  password; wiped on drop). Patterns: the host's platform's
+  `username_prompt` / `password_prompt` / `prompt` when the definition is
+  built in, or approved (`Profiles::with_approvals`, the shell's
+  `shell.profiles()` passes `shell.approvals`); else the defaults
+  `DEFAULT_USERNAME_PROMPT` (`([\w.\-]+ )?(user ?name|login|user)\s*:`,
+  case-insensitive), `DEFAULT_PASSWORD_PROMPT` (`password\s*:`) and
+  `DEFAULT_PROMPT` (`[\w.\-@/:~]+(\(\S+\))?[>#$%]`). The answers live in
+  `HostOrigin.login_answers` (`origin.login_answers()`), so a duplicate
+  and a reconnect (worked out again by `Reconnection::work_out`) carry
+  them; a quick connection (no origin) never answers. `start` hands them
+  to the `Link` for telnet and serial targets only.
+- `session/login_answer.rs`: `LoginWatch`, one per connection
+  (`Link::login_watch`), fed in `telnet::run` (the decoded data) and
+  `serial::run` (not during a transfer) before the output is passed on.
+  Rules: only the unfinished last line counts (`PlainText::current_line`),
+  matched whole (`WholeLine`: the pattern must compile alone, so
+  `Password:)|(.*` cannot close the anchors' group; then `\A(?:p)\z` on
+  the line trimmed of blanks, the match spanning all of it); the
+  password is answered only right after the username this watch
+  answered (a password question first stops the watch unanswered: a
+  console left at `enable` or an `ssh` to a third host; no opt-in for
+  password-only logins); the prompt first (stops the
+  watch), then password, then username; a match is answered only after
+  `SETTLE` (250 ms) with no more output (any output re-evaluates); a
+  username asked again stops; the password stops the watch whether
+  answered or not (a profile with no password); typed input other than
+  CR/LF stops it (`typed`, in `Command::Write`: pastes, snippets, steps and
+  the multi-send group are all writes); `MAX_TIME` (30 s from the first
+  output) and `MAX_OUTPUT` (32 KiB) stop it. The answer is the text and a
+  bare CR, in the device's encoding (`Link::login_input`): telnet sends it
+  through `Telnet::input` (CR LF, IAC doubled) and passes on the local echo
+  of the username, and of the password only its CR/LF (it never reaches
+  the terminal, the log or the raw log, even in line mode, and what
+  follows starts on a new line); serial writes it as
+  `Input::free`. The answer's bytes are wiped: `Link::login_input`
+  returns `Zeroizing`, serial moves them into the `Input`, and both
+  writers (`telnet::write_out`, `serial::write_port`) wipe every write
+  once written; the password's dropped local echo is wiped. Accepted
+  copies left unwiped: `Encoding::encode`'s work for a non-UTF-8 device,
+  a buffer that grows while `Telnet::input` doubles IAC bytes, writes
+  still queued when a connection fails or closes, and the operating
+  system's own socket and port buffers. After each answer `SessionEvent::LoginAnswered(
+  LoginAnswered { profile, username, password })`, never the secret; the
+  relay keeps the last one in `Reported.login_answered`. Shell: emitted
+  to every window as `session-login-answered` `{ id, answered }`;
+  `session_attach`'s `Attached.login_answered`. Interface: `session.ts`
+  `followLoginAnswers(id, handler)`, `Reported.loginAnswered`;
+  `TerminalSession` keeps it per connection (reset on reconnect) and
+  shows `[data-login-answered=username|password]` "Login answered" while
+  connected (title names the profile).
+- Known limits: the enable secret is not typed for telnet/serial (the
+  second part of #131); a whole-line `Password:` in a banner that stays
+  the last line for 250 ms (a device pausing there) stops the watch
+  unanswered, and a whole-line username question there would be
+  answered; through a console server with its own login the answers go
+  to the console server, the device's own questions then stop the watch;
+  logins that ask only a password are never answered; a console left at
+  a third device's username question (a `telnet` from it) sends that
+  device the stored login, so the guide says to log consoles out; a
+  device already logged in whose shell prompt matches no pattern is watched until the user types, the 30 s or the 32 KiB; jobs
+  over telnet do not answer (they open by target). Tests:
+  `tests/login_answers.rs` (both echo modes: answered once each, password
+  never shown nor logged; off: nothing answered; the cEOS/CSR-shaped
+  banner with `Password:` in sentences and lines cut right after
+  `Password:`; a wrong password not sent twice, the user logs in by hand;
+  a moved telnet host refused, its place kept apart from SSH's, accepted
+  by the user; a serial console answered after Enter, a question after the
+  prompt left alone, a moved serial port refused; typing first leaves the
+  login to the user; a console left at `Password:` gets nothing; a slow
+  banner pausing past the settle after `Password:` in a sentence; a
+  multi-send line and a paste stop the watch; the raw log written, without
+  the password); unit tests in `login_answer.rs`;
+  `TerminalSession.test.ts` ("a login answered from the credential
+  profile"); `AddressCheck.test.ts` (the serial port's wording). Smoke:
+  the end of `telnet` (console-sw with `credential_profile: lab-login` and
+  `answer_login: true`: the marker, the password never on screen, and,
+  when lab-login's username no longer fits the device, the question asked
+  again left unanswered). Not verified: the smoke steps (written, not run
+  in this lane); a real console. Verified on the lab (2026-12-02): the
+  containerlab check "telnet login answered" (`lab_telnet_login_answered`,
+  `Check::TelnetLoginAnswered`) passed on cEOS ceos1 over telnet, its
+  banner holding a whole sentence with `Password:`; ceos1's password is
+  its username, so only the log's line shape was checked there, not the
+  password's absence (`docs/dev/containerlab.md`).

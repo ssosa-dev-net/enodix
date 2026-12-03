@@ -96,6 +96,7 @@
     newPasteId,
     reconnectFailure,
     enableAutoReconnect,
+    followLoginAnswers,
     restartAutoReconnect,
     stopAutoReconnect,
     type AgentForwardingDecision,
@@ -103,6 +104,7 @@
     logTicketNeeded,
     type HostKeyDecision,
     type HostKeyQuestion,
+    type LoginAnswered,
     type LoginPrompt,
     type LoginBackupOutcome,
     type NegotiatedAlgorithms,
@@ -365,6 +367,9 @@
   let bannerShown = $state(false);
   /** Why the session's log could not be written; null: logging works. */
   let logFailure = $state<string | null>(null);
+  /** The device's login questions this connection answered from the
+   * credential profile (#131). */
+  let loginAnswered = $state<LoginAnswered | null>(null);
   /** How this connection's backup on login ended; null: none (yet). */
   let backup = $state<LoginBackupOutcome | null>(null);
   /** Why the backup on login could not be written to the git store (#163);
@@ -536,12 +541,20 @@
     transfer !== null && !transferEnded(transfer),
   );
 
-  // Its progress comes to every window: this one keeps this session's.
+  // Its progress, and its login answered from the credential profile
+  // (#131), come to every window: this one keeps this session's.
   $effect(() => {
     const id = session?.id;
     if (id === undefined) return;
     let gone = false;
     let unlisten: (() => void) | null = null;
+    let answersUnlisten: (() => void) | null = null;
+    void followLoginAnswers(id, (answered) => (loginAnswered = answered)).then(
+      (stop) => {
+        if (gone) stop();
+        else answersUnlisten = stop;
+      },
+    );
     void followTransfers(id, (status) => (transfer = status)).then((stop) => {
       if (gone) stop();
       else unlisten = stop;
@@ -549,6 +562,7 @@
     return () => {
       gone = true;
       unlisten?.();
+      answersUnlisten?.();
     };
   });
 
@@ -783,6 +797,7 @@
     algorithms = [];
     bannerShown = false;
     logFailure = null;
+    loginAnswered = null;
     backup = null;
     gitStoreFailed = null;
     backupNoticeDismissed = false;
@@ -2104,6 +2119,7 @@
             if (taken.algorithms && algorithms.length === 0)
               algorithms = taken.algorithms;
             logFailure ??= taken.logFailure;
+            loginAnswered ??= taken.loginAnswered;
             if (taken.backup?.kind !== "gitStore") backup ??= taken.backup;
           }
           // The window may have been resized while the session was opening;
@@ -2254,6 +2270,17 @@
         title="Your SSH agent is forwarded to this device now, as you approved: anyone with administrator rights on it can use the keys in your agent while this session is open"
       >
         Agent forwarded
+      </span>
+    {/if}
+    {#if loginAnswered && status.state === "connected"}
+      <span
+        class="marker answered"
+        data-login-answered={loginAnswered.password ? "password" : "username"}
+        title={loginAnswered.password
+          ? `The device's username and password questions were answered from the credential profile ${loginAnswered.profile}`
+          : `The device's username question was answered from the credential profile ${loginAnswered.profile}`}
+      >
+        Login answered
       </span>
     {/if}
     {#if session && !session.encrypted}
@@ -2995,6 +3022,11 @@
   }
 
   .backup {
+    color: var(--muted);
+    border-color: var(--border-strong);
+  }
+
+  .answered {
     color: var(--muted);
     border-color: var(--border-strong);
   }

@@ -36,8 +36,9 @@ use enodix_core::layout::{
     PAGE_ASK_EVERY, SESSION_WINDOW_MIN_SIZE,
 };
 use enodix_core::session::{
-    AgentForwardingQuestion, HostKeyQuestion, LoginPrompt, NegotiatedAlgorithms, SessionId,
-    SessionManager, SessionRecord, SessionRecords, SessionRelays, SessionState, Transport,
+    AgentForwardingQuestion, HostKeyQuestion, LoginAnswered, LoginPrompt, NegotiatedAlgorithms,
+    SessionId, SessionManager, SessionRecord, SessionRecords, SessionRelays, SessionState,
+    Transport,
 };
 use enodix_core::workspace::{HostId, Workspace};
 use serde::{Deserialize, Serialize};
@@ -690,6 +691,8 @@ pub(super) struct Attached {
     algorithms: Option<Vec<NegotiatedAlgorithms>>,
     log_failure: Option<String>,
     backup: Option<LoginBackupOutcome>,
+    /// The login questions it answered from the credential profile (#131).
+    login_answered: Option<LoginAnswered>,
 }
 
 /// The calling window is shown the session `id` from now on: it must show
@@ -761,6 +764,7 @@ pub(super) async fn session_attach(
         algorithms: reported.algorithms,
         log_failure: reported.log_failure.map(|failure| failure.to_string()),
         backup: reported.backup,
+        login_answered: reported.login_answered,
     })
 }
 

@@ -95,6 +95,8 @@ pub struct Reported {
     pub log_failure: Option<LogFailure>,
     /// How its backup on login ended.
     pub backup: Option<LoginBackupOutcome>,
+    /// The login questions answered from the credential profile (#131).
+    pub login_answered: Option<super::LoginAnswered>,
 }
 
 impl Reported {
@@ -105,6 +107,9 @@ impl Reported {
             SessionEvent::Algorithms(algorithms) => self.algorithms = Some(algorithms.clone()),
             SessionEvent::LogFailed(failure) => self.log_failure = Some(failure.clone()),
             SessionEvent::Backup(outcome) => self.backup = Some(outcome.clone()),
+            SessionEvent::LoginAnswered(answered) => {
+                self.login_answered = Some(answered.clone());
+            }
             SessionEvent::Output(_)
             | SessionEvent::Prompt(_)
             | SessionEvent::HostKey(_)
