@@ -3366,6 +3366,9 @@ async function main() {
       "hex-view",
       "disconnect",
       "multi-send",
+      // ZMODEM to and from the device's rz and sz (#135).
+      "send-file",
+      "receive-file",
     ])
   ) {
     fail(`the header's menu offers ${JSON.stringify(headerEntries)}`);
