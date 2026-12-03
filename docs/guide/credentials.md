@@ -239,9 +239,10 @@ it lock itself, set **Lock the vault after … minutes without input** under
 Preferences, Security (0, as it starts, is never; time the computer spends
 asleep counts). **Lock when the computer locks or sleeps**, beside it and on as
 it starts, locks the vault when you lock the computer (Windows+L) or it goes
-to sleep or hibernates, on Windows and on Linux (through logind, which most
-desktops use; on a system without it the app cannot tell). On macOS it does
-not lock with the computer yet. Locking wipes the master key and the profiles and secrets read
+to sleep or hibernates, on Windows and on Linux (through logind, which GNOME,
+KDE and most desktops tell when they lock; on a system without it the app
+cannot tell). It locks when the computer locks, not when a screen saver
+starts. On macOS it does not lock with the computer yet. Locking wipes the master key and the profiles and secrets read
 from the vault from the app's memory, and drops the passwords it keeps to log
 in again later: for session reconnects (telnet and serial login answers and
 the backup on login too; a reconnect made after the lock backs up nothing), for

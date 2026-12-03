@@ -183,3 +183,23 @@ fn with_the_vault_off_the_computer_locking_does_nothing() {
     assert!(!app.computer_event(ComputerEvent::Sleeping));
     assert_eq!(app.call("vault_status", json!({})), "off");
 }
+
+/// GNOME and KDE lock the screen themselves and only set logind's
+/// `LockedHint`: that change, read as the Linux watcher reads it, locks.
+#[test]
+fn the_session_s_locked_hint_becoming_true_locks_the_vault() {
+    let (app, _saver) = app_with_the_vault_on();
+    let session = "org.freedesktop.login1.Session";
+
+    // Unlocking the screen, or another property, is nothing.
+    assert_eq!(
+        crate::computer_lock::session_properties_event(session, Some(false)),
+        None
+    );
+    assert_eq!(app.call("vault_status", json!({})), "unlocked");
+
+    let event =
+        crate::computer_lock::session_properties_event(session, Some(true)).expect("a lock");
+    assert!(app.computer_event(event));
+    assert_eq!(app.call("vault_status", json!({})), "locked");
+}

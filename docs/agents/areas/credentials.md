@@ -456,16 +456,31 @@ vault-new-repeat`, `[data-vault=change-confirm]`),
   `watch(app)`, started from the setup when `Start.watch_computer` (true in
   `run`, false in the tests). Windows: a hidden top-level window on its
   own thread (`computer-lock`; a message-only window gets no power
-  broadcasts), `WTSRegisterSessionNotification(NOTIFY_FOR_THIS_SESSION)`
-  → `WM_WTSSESSION_CHANGE`/`WTS_SESSION_LOCK`, and `WM_POWERBROADCAST`/
-  `PBT_APMSUSPEND` (also `RegisterSuspendResumeNotification` for modern
-  standby). Linux: `zbus` 5 blocking (the version `tauri-plugin-opener`
+  broadcasts), `GetMessageW` with NULL (the thread's messages too),
+  `os::event_of`: `WM_WTSSESSION_CHANGE` with `WTS_SESSION_LOCK`,
+  `WTS_CONSOLE_DISCONNECT` or `WTS_REMOTE_DISCONNECT` → `Locked`,
+  `WM_POWERBROADCAST`/`PBT_APMSUSPEND` → `Sleeping`; the procedure's
+  work is under `catch_unwind`. `RegisterSuspendResumeNotification` (modern
+  standby) refused is logged. `WTSRegisterSessionNotification` refused (at
+  login, before Terminal Services, `RPC_S_INVALID_BINDING`) is asked again
+  on a `WM_TIMER` every 2 s, 60 times, then logged; the window stays for
+  suspend. Linux: `zbus` 5 blocking (the version `tauri-plugin-opener`
   already brings, default features, so `cargo deny` sees nothing new;
   `deny.toml`'s zbus 5 advisories cover it): the system bus, logind's
-  `Manager.PrepareForSleep(true)` and the `Session.Lock` signal of
-  `GetSessionByPID(own pid)`, else `GetSession("auto")`; each on its own
-  thread. A failure to watch is written to stderr ("the computer locking
-  or sleeping is not watched: ..."), and without a session only sleep is
+  `Manager.PrepareForSleep(true)`, and for the session of
+  `GetSessionByPID(own pid)`, else `GetSession("auto")`: its `Lock`
+  signal and its `PropertiesChanged` (arg0 = the session interface)
+  carrying `LockedHint` true (or listed as invalidated, then read back);
+  GNOME and KDE lock by themselves and only set `LockedHint`
+  (`SetLockedHint`), so that is the common path. The decision is
+  `session_properties_event(interface, hint)` (tested on every system).
+  Each stream on its own thread; when one ends (the bus went away) a
+  `computer-watch` thread logs it and subscribes again every 5 s until it
+  works (old threads end with their connection; a duplicate event is
+  harmless, `computer_locked` does nothing when locked). No delay
+  inhibitor is taken, so the lock may run on resume (`docs/trust.md`). A
+  failure to watch is written to stderr ("the computer locking or
+  sleeping is not watched: ..."), and without a session only sleep is
   watched. macOS: not watched (`os::watch` refuses). `adopt_preferences`
   sets the locker's flag on every save; setup sets it at start. Interface:
   `VaultSection`'s `[name=vault-lock-with-computer]` checkbox "Lock when
@@ -503,7 +518,9 @@ vault-new-repeat`, `[data-vault=change-confirm]`),
   `src-tauri/src/tests/vault_lock.rs` (events injected with
   `TestApp::computer_event`: on by default locks and tells the windows,
   off does nothing, turned on again takes effect at once, vault off
-  nothing); `computer_lock.rs`'s Windows-only
+  nothing, a `LockedHint` change read by `session_properties_event`
+  locks); `computer_lock.rs`'s `the_session_s_locked_hint_becoming_true_is_a_lock`,
+  and Windows-only `the_window_s_messages_mean_a_lock_or_sleep` and
   `the_system_takes_the_hidden_windows_registration` (registers the real
   window, gives no event); `VaultLock.test.ts` (the checkbox on, turned
   off and saved). Smoke: `lockWhileRunning` (inside `vault`,
