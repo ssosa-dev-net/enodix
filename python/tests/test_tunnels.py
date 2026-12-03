@@ -16,7 +16,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from typing import List
+from typing import Any, List
 
 import paramiko
 from nornir import InitNornir
@@ -645,14 +645,47 @@ class ProxyTunnels(JumpHostsTest):
         inventory = loader.load()
         if loader.opened is not None:
             self.addCleanup(loader.opened.close)
-        data = inventory.hosts["proxied/t9.yaml"]["enodix"]
-        self.assertTrue(data["behind_jump_host"])
-        self.assertIsNone(data["tunnel"])
-        self.assertIn("through a proxy, and only SSH is tunnelled", data["tunnel_error"])
+        error = self.cut_off(inventory.hosts["proxied/t9.yaml"])
+        self.assertIn("through a proxy, and only SSH is tunnelled", error)
         exported = {host["id"]: host for host in enodix.inventory(self.workspace.root)["hosts"]}
         with self.assertRaises(enodix.Unreachable) as refused:
             enodix.endpoint(exported["proxied/t9.yaml"], 23)
         self.assertIn("through a proxy, and only SSH is tunnelled", str(refused.exception))
+
+    def cut_off(self, host: Any) -> str:
+        """Checks that the proxied ``host`` is never connected to directly
+        (no address, no port, no login) and returns why it has no tunnel."""
+        data = host["enodix"]
+        self.assertTrue(data["behind_jump_host"])
+        self.assertIsNone(data["tunnel"])
+        self.assertIsNone(host.hostname)
+        self.assertIsNone(host.port)
+        self.assertIsNone(host.username)
+        self.assertIsNone(host.password)
+        self.assertEqual(dict(host.connection_options), {})
+        self.assertIsNotNone(data["tunnel_error"])
+        return data["tunnel_error"]
+
+    def test_a_proxied_host_whose_tunnel_failed_is_never_reached_directly(self) -> None:
+        # The app no longer trusts the device's key: the tunnel is refused.
+        known = self.workspace.data / "known_hosts"
+        lines = known.read_text(encoding="utf-8").splitlines()
+        known.write_text("".join(f"{line}\n" for line in lines if self.NAME not in line), encoding="utf-8")
+        nr = self.nornir(["proxied/r9.yaml"])
+        host = nr.inventory.hosts["proxied/r9.yaml"]
+        self.assertIn("connect to it once in the app", self.cut_off(host))
+        result = nr.run(task=netmiko_send_command, command_string="show hostname")["proxied/r9.yaml"]
+        self.assertTrue(result.failed)
+        self.assertEqual(self.proxy.asked, [])
+        warning = self.records.wait_for("could not be tunnelled")
+        self.assertIn("proxied/r9.yaml", warning)
+        self.assertNotIn("proxied/r9.yaml", "\n".join(line for line in self.records.lines if "were given NO login" in line))
+
+    def test_with_tunnels_off_a_proxied_host_is_never_reached_directly(self) -> None:
+        inventory = EnodixInventory(str(self.workspace.root), hosts=["proxied/r9.yaml"], tunnels=False).load()
+        host = inventory.hosts["proxied/r9.yaml"]
+        self.assertIn("tunnels off", self.cut_off(host))
+        self.assertIn("through a proxy and not tunnelled", host["enodix"]["login_withheld"])
 
 
 if __name__ == "__main__":
