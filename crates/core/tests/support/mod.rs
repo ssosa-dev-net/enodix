@@ -445,6 +445,8 @@ pub enum EchoStyle {
     Normal,
     /// Nothing at all: a device that does not echo.
     Off,
+    /// A `*` for every byte, as a device masking a password does.
+    Stars,
     /// A line break after every `n` bytes typed: a terminal width.
     WrapAt(usize),
     /// Blanks are echoed only when something else follows them: a line
@@ -3124,6 +3126,7 @@ impl Handler for ScriptedShell {
                 match style {
                     EchoStyle::Normal => session.data(channel, vec![byte])?,
                     EchoStyle::Off => {}
+                    EchoStyle::Stars => session.data(channel, b"*".to_vec())?,
                     EchoStyle::WrapAt(width) => {
                         session.data(channel, vec![byte])?;
                         if width > 0 && (typed + 1).is_multiple_of(width) {

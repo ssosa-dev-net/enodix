@@ -10,12 +10,14 @@
 //! snippet's line; never the terminal's replies or mouse reports):
 //!
 //! - The line shown on the device's current line when its first key came
-//!   (`before`) says what it answers. The first line, a line typed at a
-//!   prompt (the host's platform's `prompt` pattern, or
-//!   [`super::DEFAULT_PROMPT`], at the end of the line) and a line typed
-//!   on an empty line are a **step**'s line. Any other line answers a
-//!   question asked during the step before it (`[confirm]`, `Password:`):
-//!   an **answer** whose pattern is that question, as plain text.
+//!   (`before`) says what it answers. A line typed at a question (a line
+//!   that is no prompt and ends in `?` or `:`, or holds `[confirm]`,
+//!   `(y/n)` or `[yes/no]`) answers a question asked during the step
+//!   before it: an **answer** whose pattern is that question, as plain
+//!   text (the first answer to a question is kept; a second, different
+//!   one is dropped and the draft's notes say so). Every other line (the
+//!   first, a line at a prompt, the host's platform's `prompt` pattern or
+//!   [`super::DEFAULT_PROMPT`], at any other line) is a **step**'s line.
 //! - A step **waits** for the prompt seen after it: the `before` of the
 //!   next step's line, or the device's current line when the recording
 //!   stops. When the host has a platform and its prompt pattern matches
@@ -28,11 +30,24 @@
 //!   password question ([`crate::session::DEFAULT_PASSWORD_PROMPT`]) or a
 //!   wider net of words (passphrase, secret, PIN, token, code ...), or when
 //!   the device did not echo it: the line it was typed on, once complete,
-//!   does not show what was typed. When it cannot be told (the echo did not
-//!   come, the line was edited in ways the recording cannot follow and the
-//!   echo is empty, the text it was typed on was dropped), the line is
+//!   does not show exactly what was typed after `before` (asterisks, or
+//!   nothing). A line typed ahead, before the device showed anything after
+//!   the line before it (so both share their start), is secret: its echo
+//!   cannot be told from the other's. When it cannot be told (the echo did
+//!   not come, the line was edited in ways the recording cannot follow and
+//!   the echo is empty, the text it was typed on was dropped), the line is
 //!   taken as secret. A secret is recorded as a placeholder, `{{password}}`
 //!   or `{{secret}}` (`_2`, `_3` for another question), never its text.
+//!   The session's own local echo (telnet's, forced on) is not output the
+//!   recording sees ([`crate::session::OutputWatch`] leaves it out), so a
+//!   line only the session echoed is no echo.
+//! - A secret **inside** a line (`username x secret y`, `enable secret
+//!   ...`, `snmp-server community ...`, `pre-shared-key ...`, a pasted
+//!   configuration, a line recalled from history) is masked as the
+//!   configuration backups mask secrets ([`crate::configs::mask_secrets`]),
+//!   and a wider net: the value after `key`, `community`, `md5` or `sha`.
+//!   Each value is replaced by `{{secret}}` (`_2` ...), and the draft's
+//!   notes name the step.
 //! - A line edited with keys the recording cannot follow (Tab completion,
 //!   the arrows and history, other control keys) is taken from the device's
 //!   echo of it instead of from the keys.
@@ -51,11 +66,15 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use regex::Regex;
+use std::sync::OnceLock;
+
+use regex::{Captures, Regex};
+use serde::Serialize;
 use tokio::sync::Notify;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{prompt_end, Answer, Step, Steps, Wait, MAX_PATTERN_CHARS};
+use crate::configs::{mask_secrets, MASK};
 use crate::layout::InputOrigin;
 use crate::logging::PlainText;
 use crate::platform::PlatformDefinition;
@@ -69,6 +88,46 @@ const SECRET_QUESTION: &str =
     r"(?i)(pass ?(word|phrase|code)|secret|\bpin\b|token|\botp\b|one-time|verification code)";
 /// A question about a password, for naming its placeholder.
 const PASSWORD_QUESTION: &str = r"(?i)pass ?(word|phrase|code)";
+/// The value after a word that often holds a secret, beyond what the
+/// configuration masking knows: `key [n] x`, `community x`, `md5 x`,
+/// `sha x` (the type digit kept). A whole word only: the `key` of
+/// `authentication-key` is the configuration masking's.
+const SECRET_AFTER: &str = r"(?i)((?:^|\s)(?:key|community|md5|sha\d*)\s+(?:\d\s+)?)([^\s;{]+)";
+/// Words that follow [`SECRET_AFTER`]'s keywords without being a secret:
+/// `crypto key generate rsa`, `key chain X`, `set community no-export`.
+const NOT_SECRET_AFTER: &[&str] = &[
+    "generate",
+    "zeroize",
+    "chain",
+    "config-key",
+    "pubkey-chain",
+    "mypubkey",
+    "import",
+    "export",
+    "storage",
+    "decrypt",
+    "encrypt",
+    "rsa",
+    "ec",
+    "ed25519",
+    "string",
+    "list",
+    "address",
+    "encryption",
+    "format",
+    "version",
+    "no-export",
+    "no-advertise",
+    "internet",
+    "local-as",
+    "additive",
+    "none",
+    "gshut",
+    "ro",
+    "rw",
+];
+/// What a question looks like, beside its last character.
+const QUESTION_MARKS: &[&str] = &["[confirm]", "(y/n)", "[y/n]", "[yes/no]", "(yes/no)"];
 /// The most device text a recording keeps to decide its lines.
 const KEPT_TEXT: usize = 1024 * 1024;
 /// How much output is read at a time: lines whose echo came are decided
@@ -166,6 +225,17 @@ struct Typing {
     /// Where that line starts in the device's text (counted from the
     /// recording's start).
     start: usize,
+    /// Sent before the device showed anything after the line before it:
+    /// typed ahead, so its echo cannot be told apart.
+    ahead: bool,
+}
+
+/// What a recording made: the steps, and what the user should know about
+/// them (values masked, answers dropped).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Recorded {
+    pub steps: Steps,
+    pub notes: Vec<String>,
 }
 
 /// What a recording keeps of a session.
@@ -190,6 +260,11 @@ struct Recorder {
     answers: Vec<Answer>,
     /// The placeholder given to each secret question, as asked.
     secrets: Vec<(String, String)>,
+    /// How many placeholders were made for values inside lines.
+    inline: usize,
+    /// Where the last line sent started.
+    last_sent: Option<usize>,
+    notes: Vec<String>,
 }
 
 impl Drop for Recorder {
@@ -213,6 +288,9 @@ impl Recorder {
             steps: Vec::new(),
             answers: Vec::new(),
             secrets: Vec::new(),
+            inline: 0,
+            last_sent: None,
+            notes: Vec::new(),
         }
     }
 
@@ -311,39 +389,52 @@ impl Recorder {
         let before = line.before.trim_end().to_string();
         let at_prompt = before.trim().is_empty() || self.patterns.is_prompt(&before);
         let asked_secret = !at_prompt && self.patterns.asks_secret(&before);
-        let echoed = shown.as_deref().and_then(|shown| {
-            let shown = shown.trim_end();
+        // What the device showed after `before`, on the line typed at.
+        let echoed: Option<Zeroizing<String>> = shown.as_deref().and_then(|shown| {
             shown
+                .trim_end()
                 .strip_prefix(before.as_str())
-                .or_else(|| (!line.unsure).then_some(shown))
-                .map(str::to_string)
+                .map(|rest| Zeroizing::new(rest.trim().to_string()))
         });
-        let typed = line.typed.trim().to_string();
+        let typed = Zeroizing::new(line.typed.trim().to_string());
+        line.typed.zeroize();
         // What goes in the draft: the text, or `None` for a secret.
-        let text: Option<String> = if asked_secret {
+        let text: Option<Zeroizing<String>> = if asked_secret || (line.ahead && !typed.is_empty()) {
             None
         } else if line.unsure {
-            echoed
-                .map(|echoed| echoed.trim().to_string())
-                .filter(|echoed| !echoed.is_empty() || typed.is_empty())
+            echoed.filter(|echoed| !echoed.is_empty() || typed.is_empty())
         } else if typed.is_empty() {
-            Some(String::new())
-        } else if echoed
-            .as_deref()
-            .is_some_and(|echoed| echoed.contains(&typed))
-        {
-            Some(typed.clone())
+            Some(Zeroizing::new(String::new()))
+        } else if echoed.as_deref().map(String::as_str) == Some(typed.as_str()) {
+            Some(typed)
         } else {
             None
         };
-        let mut typed = Zeroizing::new(typed);
-        typed.zeroize();
-        line.typed.zeroize();
+        let question = !at_prompt && is_question(&before);
+        let is_step = self.steps.is_empty() || !question;
+        let place = if is_step {
+            format!("Step {}", self.steps.len() + 1)
+        } else {
+            format!("The answer to “{}”", before.trim())
+        };
         let send = match text {
-            Some(text) => text,
+            Some(text) => {
+                let (send, masked) = self.mask(&text);
+                if masked > 0 {
+                    self.notes.push(format!(
+                        "{place}: {} after a word such as secret, password, key or community was \
+                         recorded as {{{{secret}}}}, not as typed. Check the line.",
+                        if masked == 1 {
+                            "a value".to_string()
+                        } else {
+                            format!("{masked} values")
+                        }
+                    ));
+                }
+                send
+            }
             None => format!("{{{{{}}}}}", self.secret_name(&before)),
         };
-        let is_step = self.steps.is_empty() || at_prompt;
         if is_step {
             if let Some(last) = self.steps.last_mut() {
                 last.wait = self.patterns.wait_for(&before);
@@ -351,10 +442,51 @@ impl Recorder {
             self.steps.push(Step::send(send));
         } else {
             let when = question_pattern(&before);
-            if !self.answers.iter().any(|answer| answer.when == when) {
-                self.answers.push(Answer { when, send });
+            match self.answers.iter().find(|answer| answer.when == when) {
+                None => self.answers.push(Answer { when, send }),
+                Some(kept) if kept.send != send => self.notes.push(format!(
+                    "{place} was given again, differently: only the first answer is kept, as \
+                     answers are given whenever their question shows."
+                )),
+                Some(_) => {}
             }
         }
+    }
+
+    /// `text` with the secrets inside it replaced by new placeholders, and
+    /// how many there were.
+    fn mask(&mut self, text: &str) -> (String, usize) {
+        let masked = Zeroizing::new(mask_secrets(text));
+        let masked = Zeroizing::new(
+            secret_after()
+                .replace_all(&masked, |found: &Captures| {
+                    let value = found[2].to_ascii_lowercase();
+                    let kept = value == MASK.to_ascii_lowercase()
+                        || NOT_SECRET_AFTER.contains(&value.as_str())
+                        || value.split(':').all(|part| {
+                            !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+                        });
+                    if kept {
+                        found[0].to_string()
+                    } else {
+                        format!("{}{MASK}", &found[1])
+                    }
+                })
+                .into_owned(),
+        );
+        let mut out = String::new();
+        let mut count = 0;
+        let mut rest = masked.as_str();
+        while let Some(at) = rest.find(MASK) {
+            out.push_str(&rest[..at]);
+            self.inline += 1;
+            let name = self.new_name(format!("\0inline {}", self.inline), "secret");
+            out.push_str(&format!("{{{{{name}}}}}"));
+            count += 1;
+            rest = &rest[at + MASK.len()..];
+        }
+        out.push_str(rest);
+        (out, count)
     }
 
     /// The placeholder for what is typed at the question `question`: the
@@ -369,6 +501,12 @@ impl Recorder {
         } else {
             "secret"
         };
+        self.new_name(question, word)
+    }
+
+    /// A placeholder name not given yet, `word` or `word_<n>`, kept for
+    /// `key`.
+    fn new_name(&mut self, key: String, word: &str) -> String {
         let taken = self
             .secrets
             .iter()
@@ -379,7 +517,7 @@ impl Recorder {
         } else {
             format!("{word}_{}", taken + 1)
         };
-        self.secrets.push((question, name.clone()));
+        self.secrets.push((key, name.clone()));
         name
     }
 
@@ -391,6 +529,7 @@ impl Recorder {
             unsure: false,
             before,
             start,
+            ahead: false,
         })
     }
 
@@ -423,7 +562,11 @@ impl Recorder {
                 b'\n' if after_cr => {}
                 b'\r' | b'\n' => {
                     self.start_line();
-                    if let Some(line) = self.typing.take() {
+                    if let Some(mut line) = self.typing.take() {
+                        // Nothing came from the device since the last line
+                        // was sent: typed ahead.
+                        line.ahead = self.last_sent == Some(line.start);
+                        self.last_sent = Some(line.start);
                         self.pending.push(line);
                     }
                 }
@@ -476,22 +619,41 @@ impl Recorder {
 
     /// The steps recorded: every line sent decided, the last step waiting
     /// for what the device shows now.
-    fn finish(&mut self) -> Steps {
+    fn finish(&mut self) -> Recorded {
         self.pull();
         self.decide(true);
-        if let Some(mut typing) = self.typing.take() {
-            // Typed, never sent: not part of the recording.
-            typing.typed.zeroize();
-        }
-        let now = self.text.current_line();
+        // The device's line as it was before a line typed but never sent
+        // (its echo is no part of the prompt).
+        let now = match self.typing.take() {
+            Some(mut typing) => {
+                typing.typed.zeroize();
+                typing.before
+            }
+            None => self.text.current_line(),
+        };
         if let Some(last) = self.steps.last_mut() {
             last.wait = self.patterns.wait_for(&now);
         }
         let mut steps = Steps::new(std::mem::take(&mut self.steps));
         steps.answers = std::mem::take(&mut self.answers);
+        let notes = std::mem::take(&mut self.notes);
         self.forget();
-        steps
+        Recorded { steps, notes }
     }
+}
+
+/// Whether the device's line `line` (no prompt) asks a question.
+fn is_question(line: &str) -> bool {
+    let line = line.trim();
+    let lower = line.to_lowercase();
+    line.ends_with('?')
+        || line.ends_with(':')
+        || QUESTION_MARKS.iter().any(|mark| lower.contains(mark))
+}
+
+fn secret_after() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| Regex::new(SECRET_AFTER).expect("a valid pattern"))
 }
 
 /// The pattern of an answer's question: the question as plain text (which
@@ -621,14 +783,14 @@ impl Recordings {
         recorder.input(bytes);
     }
 
-    /// Stops recording `session`: the steps recorded, for the user to
-    /// review and save (`None`: it was not being recorded). Nothing is
+    /// Stops recording `session`: the steps recorded and the notes about
+    /// them, for the user to review and save (`None`: it was not being recorded). Nothing is
     /// kept here.
-    pub fn stop(&self, session: SessionId) -> Option<Steps> {
+    pub fn stop(&self, session: SessionId) -> Option<Recorded> {
         let entry = self.lock().remove(&session)?;
         entry.ended.notify_one();
-        let steps = entry.lock().finish();
-        Some(steps)
+        let recorded = entry.lock().finish();
+        Some(recorded)
     }
 
     /// Drops the recording of `session`, wiping what it held. Whether

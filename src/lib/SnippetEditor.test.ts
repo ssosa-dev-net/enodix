@@ -6,7 +6,7 @@ import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import SnippetEditor from "./SnippetEditor.svelte";
 import { inventory } from "./inventory.svelte";
-import { addRecorded, recordedSteps } from "./recordedSnippets";
+import { addRecorded, recordedOf } from "./recordedSnippets";
 import { snippetsWithUnsaved } from "./snippetDrafts.svelte";
 import type { StepProblem } from "./steps";
 import type { WorkspaceView } from "./workspace";
@@ -292,9 +292,10 @@ describe("a recording's steps", () => {
   };
 
   test("show as a new snippet, unsaved, saved only on Save", async () => {
-    const key = addRecorded(RECORDED);
+    const key = addRecorded({ steps: RECORDED, notes: [] });
     show(key, 21);
     expect(document.querySelector("[data-snippet-recorded]")).not.toBeNull();
+    expect(document.querySelector("[data-snippet-recorded-notes]")).toBeNull();
     expect((sendField(0) as HTMLInputElement).value).toBe("show version");
     expect((sendField(1) as HTMLInputElement).value).toBe("enable");
     expect(
@@ -325,20 +326,36 @@ describe("a recording's steps", () => {
     expect(sent.snippet.text).toBe("");
     expect(sent.snippet.steps).toEqual(RECORDED);
     // Saved: no copy is kept beside the workspace.
-    expect(recordedSteps(key)).toBeNull();
+    expect(recordedOf(key)).toBeNull();
+  });
+
+  test("say what was masked or dropped", () => {
+    const masked =
+      "Step 1: a value after a word such as secret, password, key or community was recorded as {{secret}}, not as typed. Check the line.";
+    const key = addRecorded({ steps: RECORDED, notes: [masked] });
+    show(key, 24);
+    const notes = document.querySelector("[data-snippet-recorded-notes]");
+    expect(notes?.textContent).toContain(masked);
   });
 
   test("closed unsaved are let go", () => {
-    const key = addRecorded(RECORDED);
+    const key = addRecorded({ steps: RECORDED, notes: [] });
     show(key, 22);
     if (component) unmount(component);
     component = null;
-    expect(recordedSteps(key)).toBeNull();
+    expect(recordedOf(key)).toBeNull();
   });
 
   test("that are gone say so", () => {
     show("recorded:999", 23);
     expect(document.querySelector("[data-snippet-form]")).toBeNull();
     expect(document.body.textContent).toContain("closed without being saved");
+  });
+
+  test("never stand for a saved snippet of the same name", () => {
+    const key = addRecorded({ steps: RECORDED, notes: [] });
+    expect(key).not.toBe("recorded:999");
+    show("recorded:999", 25);
+    expect(recordedOf(key)).not.toBeNull();
   });
 });

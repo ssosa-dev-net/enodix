@@ -3261,10 +3261,24 @@ impl Link {
         self.forward_counted(bytes)
     }
 
+    /// The session's own echo of what was typed (telnet's local echo): to
+    /// the terminal and the log like output, but not to the output
+    /// watches, which see only what the device sent (#162: a recording
+    /// tells what the device echoed from what it did not).
+    fn local_echo(&mut self, bytes: Vec<u8>) -> bool {
+        self.flow.read(bytes.len());
+        self.forward(bytes, false)
+    }
+
     /// Passes on output that another thread read from the device and
     /// already counted in [`Link::flow`]. Returns `false` if nobody is
     /// listening any more.
     fn forward_counted(&mut self, bytes: Vec<u8>) -> bool {
+        self.forward(bytes, true)
+    }
+
+    /// [`Self::forward_counted`], to the output watches too when `watched`.
+    fn forward(&mut self, bytes: Vec<u8>, watched: bool) -> bool {
         // In UTF-8 for the terminal and the log; the extra bytes count as
         // read, so that acknowledging what was delivered balances.
         let (bytes, received) = if self.encoding == Encoding::Utf8 {
@@ -3282,7 +3296,9 @@ impl Link {
                 self.logger = None;
             }
         }
-        self.watchers.output(&bytes);
+        if watched {
+            self.watchers.output(&bytes);
+        }
         self.events.send(SessionEvent::Output(bytes)).is_ok()
     }
 

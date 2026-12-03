@@ -5,7 +5,7 @@
 //! here changes what is sent.
 
 use enodix_core::session::{SessionId, SessionManager, SessionRecords};
-use enodix_core::steps::{Recordings, Steps};
+use enodix_core::steps::{Recorded, Recordings};
 use tauri::State;
 
 use crate::{read, session_windows, Shell};
@@ -35,7 +35,7 @@ pub(super) async fn session_record_start(
 /// Stops recording the session `id`: the steps recorded, for the window to
 /// show as an unsaved draft (`None`: it was not being recorded).
 #[tauri::command]
-pub(super) fn session_record_stop(recordings: State<'_, Recordings>, id: u64) -> Option<Steps> {
+pub(super) fn session_record_stop(recordings: State<'_, Recordings>, id: u64) -> Option<Recorded> {
     recordings.stop(SessionId(id))
 }
 

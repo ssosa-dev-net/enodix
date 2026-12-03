@@ -230,14 +230,26 @@ How the steps are made:
   editor (to **prompt**, say) before you run the snippet on other hosts.
 - A line you type at a question in the middle of a command (`[confirm]`,
   `Destination filename [startup-config]?`, `Password:`) is an answer to
-  that question, not a step. Answers belong to the whole snippet: they are
-  given whenever their question shows.
+  that question, not a step. A question is a line that ends with `?` or
+  `:`, or holds `[confirm]`, `(y/n)` or `[yes/no]`. Answers belong to the
+  whole snippet: they are given whenever their question shows, so only
+  the first answer to a question is kept; the draft says when a second,
+  different one was dropped.
 - **Passwords are never recorded.** What you type at a password or secret
   question (the platform's password patterns, and questions that mention a
   password, passphrase, secret, PIN, token or code), and anything the
   device does not echo back, is recorded as a variable such as
   `{{password}}` or `{{secret}}`, never the text. When the app cannot tell,
-  it takes the line as secret. You are asked for those variables, hidden,
+  it takes the line as secret. A line the device echoes as asterisks, a
+  line typed before the device showed its prompt, and a password the app
+  echoes for a telnet device (local echo) count as not echoed.
+- **Secrets inside a line are masked too.** In a command such as
+  `username admin secret …`, `enable secret …`, `snmp-server community …`,
+  `pre-shared-key …`, `key-string …`, `authentication-key …` or
+  `… md5 …`, the value after the keyword becomes `{{secret}}`
+  (`{{secret_2}}` and so on), whether typed, pasted, recalled from history
+  or sent by a snippet. The draft lists each step masked this way: check
+  it, since a value after a word the app does not know is kept as typed. You are asked for those variables, hidden,
   when the snippet runs. What you typed is kept only in memory while it
   records, and wiped when the recording stops or is discarded.
 - A line edited with Tab completion or the arrow keys is recorded as the

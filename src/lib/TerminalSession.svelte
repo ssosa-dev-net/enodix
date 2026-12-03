@@ -128,12 +128,8 @@
   } from "./session";
   import { groupView } from "./groupState.svelte";
   import type { TabId } from "./layout";
-  import type {
-    Environment,
-    PasteSafety,
-    Role,
-    SnippetSteps,
-  } from "./workspace";
+  import type { Environment, PasteSafety, Role } from "./workspace";
+  import type { Recorded } from "./recordedSnippets";
 
   interface Props {
     source: SessionSource;
@@ -241,7 +237,7 @@
      * Shows the steps a recording of this session made (#162), as a new
      * unsaved snippet. Without it "Record…" is not offered.
      */
-    onrecorded?: (steps: SnippetSteps) => void;
+    onrecorded?: (recorded: Recorded) => void;
   }
 
   let {
@@ -1011,9 +1007,9 @@
     if (!session || !recording || recordBusy) return;
     recordBusy = true;
     try {
-      const steps = await recordStop(session.id);
+      const made = await recordStop(session.id);
       recording = false;
-      if (steps && steps.steps.length > 0) onrecorded?.(steps);
+      if (made && made.steps.steps.length > 0) onrecorded?.(made);
       else noteReconnect("--- the recording stopped: nothing was typed ---");
     } catch (error) {
       noteReconnect(`--- the recording could not be stopped: ${error} ---`);

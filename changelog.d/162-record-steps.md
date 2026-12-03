@@ -5,4 +5,6 @@ New
   in the steps editor. Each line is a step that waits for the prompt seen
   after it; answers to questions such as `[confirm]` are kept as answers.
   Passwords are never recorded: what you type at a password question, or
-  without echo, becomes a variable such as `{{password}}` [162].
+  without echo, becomes a variable such as `{{password}}`, and a value
+  after `secret`, `password`, `community`, `key` and the like inside a
+  line becomes `{{secret}}`, listed in the draft [162].

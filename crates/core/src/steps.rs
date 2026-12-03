@@ -57,7 +57,7 @@
 
 mod record;
 
-pub use record::{RecordError, Recordings};
+pub use record::{RecordError, Recorded, Recordings};
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

@@ -136,8 +136,11 @@ async fn typed_lines_become_steps_waiting_for_the_prompt_seen_after_them() {
     shown.wait_for("r1# ", 2).await;
     // The terminal's reply to a query is not the user's.
     recordings.input(id, InputOrigin::Reply, b"\x1b[1;1R");
+    // Typed and echoed, never sent: no step, and no part of the last wait.
+    typed(&manager, &recordings, id, "show hostn");
+    shown.wait_for("r1# show hostn", 1).await;
 
-    let steps = recordings.stop(id).unwrap();
+    let steps = recordings.stop(id).unwrap().steps;
     assert!(!recordings.recording(id));
     // No platform: each waits for the very line the device showed.
     assert_eq!(
@@ -193,7 +196,7 @@ async fn with_the_hosts_platform_a_step_waits_for_its_prompt() {
     send(&manager, &recordings, id, InputOrigin::Pasted, "prompt\r");
     shown.wait_for("r1# ", 2).await;
 
-    let steps = recordings.stop(id).unwrap();
+    let steps = recordings.stop(id).unwrap().steps;
     assert_eq!(
         steps.steps,
         vec![
@@ -222,7 +225,7 @@ async fn a_password_typed_without_echo_is_a_placeholder_and_never_recorded() {
     typed(&manager, &recordings, id, "show hostname\r");
     shown.wait_for("r1# ", 2).await;
 
-    let steps = recordings.stop(id).unwrap();
+    let steps = recordings.stop(id).unwrap().steps;
     assert_eq!(
         steps.steps,
         vec![
@@ -262,7 +265,7 @@ async fn a_line_the_device_does_not_echo_is_taken_as_secret() {
     shown.wait_for("topsecret\r\n", 1).await;
     shown.wait_for("r1# ", 2).await;
 
-    let steps = recordings.stop(id).unwrap();
+    let steps = recordings.stop(id).unwrap().steps;
     assert_eq!(
         steps
             .steps
@@ -288,7 +291,7 @@ async fn a_question_answered_mid_command_is_an_answer() {
     typed(&manager, &recordings, id, "show nothing\x03");
     shown.wait_for("r1# ", 2).await;
 
-    let steps = recordings.stop(id).unwrap();
+    let steps = recordings.stop(id).unwrap().steps;
     assert_eq!(steps.steps, vec![Step::send("ask Proceed with reload?")]);
     assert_eq!(
         steps.answers,
@@ -319,7 +322,7 @@ async fn a_discarded_recording_keeps_nothing() {
 
     // A new recording starts empty.
     recordings.start(&manager, id, None).unwrap();
-    let steps = recordings.stop(id).unwrap();
+    let steps = recordings.stop(id).unwrap().steps;
     assert!(steps.steps.is_empty());
 }
 
@@ -331,4 +334,207 @@ async fn a_session_that_is_not_connected_is_not_recorded() {
         recordings.start(&manager, SessionId(9999), None),
         Err(RecordError::NotConnected)
     );
+}
+
+/// Each secret, written inside a line, as the user would: typed, pasted
+/// (a configuration, a filled snippet) and recalled (a line edited with a
+/// key the recording does not follow, so the echo says what it is).
+const INLINE: &[(InputOrigin, &str, &str)] = &[
+    (InputOrigin::Typed, "username admin secret ", "s3cr3tA"),
+    (InputOrigin::Typed, "enable secret 5 ", "s3cr3tB"),
+    (InputOrigin::Typed, "snmp-server community ", "s3cr3tC"),
+    (InputOrigin::Pasted, "pre-shared-key ", "s3cr3tD"),
+    (
+        InputOrigin::Pasted,
+        "ntp authentication-key 1 md5 ",
+        "s3cr3tE",
+    ),
+    (InputOrigin::Pasted, "key-string 7 ", "s3cr3tF"),
+    (InputOrigin::Typed, "\x01key ", "s3cr3tG"),
+    (InputOrigin::Typed, "auth sha ", "s3cr3tH"),
+];
+
+#[tokio::test]
+async fn a_secret_inside_a_line_is_a_placeholder_and_never_recorded() {
+    let (_server, manager, id, shown) = device(false).await;
+    let recordings = Recordings::new();
+    recordings.start(&manager, id, None).unwrap();
+    for (at, (origin, line, secret)) in INLINE.iter().enumerate() {
+        send(
+            &manager,
+            &recordings,
+            id,
+            *origin,
+            &format!("{line}{secret}\r"),
+        );
+        shown.wait_for("r1# ", at + 1).await;
+    }
+    // Lines with the same words and nothing secret stay as typed.
+    typed(&manager, &recordings, id, "crypto key generate rsa\r");
+    shown.wait_for("r1# ", INLINE.len() + 1).await;
+
+    let recorded = recordings.stop(id).unwrap();
+    let sends: Vec<String> = recorded
+        .steps
+        .steps
+        .iter()
+        .map(|step| step.send.clone().unwrap())
+        .collect();
+    assert_eq!(
+        sends,
+        vec![
+            "username admin secret {{secret}}",
+            "enable secret 5 {{secret_2}}",
+            "snmp-server community {{secret_3}}",
+            "pre-shared-key {{secret_4}}",
+            "ntp authentication-key 1 md5 {{secret_5}}",
+            "key-string 7 {{secret_6}}",
+            "key {{secret_7}}",
+            "auth sha {{secret_8}}",
+            "crypto key generate rsa",
+        ]
+    );
+    // Each masked step is named in the draft's notes.
+    assert_eq!(recorded.notes.len(), INLINE.len(), "{:?}", recorded.notes);
+    assert!(
+        recorded.notes[0].starts_with("Step 1:"),
+        "{:?}",
+        recorded.notes
+    );
+    for text in [
+        format!("{recorded:?}"),
+        serde_json::to_string(&recorded).unwrap(),
+    ] {
+        for (_, _, secret) in INLINE {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_password_typed_ahead_is_not_judged_by_the_line_before() {
+    let (_server, manager, id, shown) = device(false).await;
+    let recordings = Recordings::new();
+    recordings.start(&manager, id, None).unwrap();
+    // Both lines at once: the second goes before the device showed
+    // anything of the first, whose echo holds the same word.
+    typed(
+        &manager,
+        &recordings,
+        id,
+        "echo ssh -l admin 10.0.0.1\radmin\r",
+    );
+    shown.wait_for("r1# ", 2).await;
+
+    let steps = recordings.stop(id).unwrap().steps;
+    assert_eq!(
+        steps
+            .steps
+            .iter()
+            .map(|s| s.send.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            Some("echo ssh -l admin 10.0.0.1".into()),
+            Some("{{secret}}".into())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_line_echoed_as_asterisks_is_taken_as_secret() {
+    let (server, manager, id, shown) = device(false).await;
+    let recordings = Recordings::new();
+    recordings.start(&manager, id, None).unwrap();
+    server.quirks().echo(EchoStyle::Stars);
+    typed(&manager, &recordings, id, "echo hidden\r");
+    shown.wait_for("r1# ", 1).await;
+
+    let steps = recordings.stop(id).unwrap().steps;
+    assert_eq!(steps.steps[0].send.as_deref(), Some("{{secret}}"));
+    assert!(!format!("{steps:?}").contains("hidden"));
+}
+
+#[tokio::test]
+async fn a_prompt_that_comes_in_pieces_is_waited_for_whole() {
+    let server = TestSshServer::start_device("r1").await;
+    server.set_shell_start(vec![
+        (Duration::from_millis(50), b"r".to_vec()),
+        (Duration::from_millis(150), b"1# ".to_vec()),
+    ]);
+    let manager = SessionManager::new(known_hosts());
+    let (id, mut events) = manager.open(SessionTarget::Ssh(server.target()), SIZE);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    let recordings = Recordings::new();
+    // From before the prompt's first piece.
+    recordings.start(&manager, id, None).unwrap();
+    let shown = consume(events);
+    shown.wait_for("r1# ", 1).await;
+    typed(&manager, &recordings, id, "show hostname\r");
+    shown.wait_for("r1# ", 2).await;
+    typed(&manager, &recordings, id, "echo hi\r");
+    shown.wait_for("r1# ", 3).await;
+
+    let steps = recordings.stop(id).unwrap().steps;
+    assert_eq!(
+        steps.steps,
+        vec![
+            Step::send("show hostname").waiting(whole_line("r1#")),
+            Step::send("echo hi").waiting(whole_line("r1#")),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_second_different_answer_to_a_question_is_dropped_and_said() {
+    let (_server, manager, id, shown) = device(false).await;
+    let recordings = Recordings::new();
+    recordings.start(&manager, id, None).unwrap();
+    for (at, answer) in ["y", "n"].iter().enumerate() {
+        typed(&manager, &recordings, id, "ask Proceed?\r");
+        shown.wait_for(CONFIRM, at + 1).await;
+        typed(&manager, &recordings, id, &format!("{answer}\r"));
+        shown.wait_for("r1# ", at + 1).await;
+    }
+    let recorded = recordings.stop(id).unwrap();
+    assert_eq!(recorded.steps.steps.len(), 2);
+    assert_eq!(
+        recorded.steps.answers,
+        vec![Answer {
+            when: format!("Proceed? {CONFIRM}"),
+            send: "y".into(),
+        }]
+    );
+    assert_eq!(recorded.notes.len(), 1, "{:?}", recorded.notes);
+    assert!(recorded.notes[0].contains("only the first answer is kept"));
+}
+
+#[tokio::test]
+async fn what_only_the_session_echoed_locally_is_no_echo() {
+    use enodix_core::session::{EnterSends, LineOptions, LocalEcho};
+    use support::raw::RawDevice;
+    // A console that asks for a password the patterns do not know, and
+    // echoes nothing: the session echoes what is typed (local echo on).
+    let device =
+        RawDevice::sending(vec![(Duration::from_millis(300), b"Kennwort: ".to_vec())]).await;
+    let mut target = device.telnet_target();
+    target.line = LineOptions {
+        enter_sends: EnterSends::Cr,
+        local_echo: LocalEcho::On,
+    };
+    let manager = SessionManager::new(known_hosts());
+    let (id, mut events) = manager.open(SessionTarget::Raw(target), SIZE);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    let recordings = Recordings::new();
+    recordings.start(&manager, id, None).unwrap();
+    let shown = consume(events);
+    shown.wait_for("Kennwort: ", 1).await;
+    typed(&manager, &recordings, id, "geheim\r");
+    // The terminal shows it: the session echoed it.
+    shown.wait_for("geheim", 1).await;
+
+    let recorded = recordings.stop(id).unwrap();
+    assert_eq!(recorded.steps.steps[0].send.as_deref(), Some("{{secret}}"));
+    assert!(!format!("{recorded:?}").contains("geheim"));
 }

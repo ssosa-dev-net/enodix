@@ -680,7 +680,8 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   `recordedSnippets.ts`, `SnippetEditor.svelte`). Core: `Recordings`
   (managed by the shell; `start(manager, session, platform)` →
   `RecordError::AlreadyRecording|NotConnected|Pattern`, `recording`,
-  `input(session, origin, bytes)`, `stop` → `Option<Steps>`, `discard`;
+  `input(session, origin, bytes)`, `stop` → `Option<Recorded>` (`steps`
+  and `notes`, shown in the draft), `discard`;
   `Debug` shows only a count). It only watches: an `OutputWatch` drained
   by a Tokio task (`OutputWatch::signal()` / `OutputSignal::changed`, new,
   so the task and the input both take output under the recording's lock)
@@ -691,28 +692,42 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   and only when `id` was among the targets written (not input a step run
   swallowed); `Reply` and `Mouse` origins are ignored. Rule per line sent
   (Enter; `\r\n` is one): `before` = the device's current line at its
-  first key. Step if it is the first line, `before` is empty, or `before`
-  matches the platform prompt or `DEFAULT_PROMPT` at the end; otherwise an
-  answer (`when` = `before` trimmed, plain text, `/escaped/` if it would
-  read as a regex; first answer per question wins; snippet-level answers,
-  the format has no per-step answer). A step's wait comes from the `before`
-  of the next step (or the current line at Stop): `Wait::Prompt` when the
+  first key. An answer only when `before` does not match the platform
+  prompt or `DEFAULT_PROMPT` at the end and reads as a question (ends with
+  `?` or `:`, or holds `[confirm]`, `(y/n)`, `[y/n]`, `[yes/no]`,
+  `(yes/no)`), and never the first line; otherwise a step. An answer's
+  `when` = `before` trimmed, plain text, `/escaped/` if it would read as a
+  regex; the first answer per question wins, and a second, different one
+  adds a note; snippet-level answers, the format has no per-step answer.
+  A step's wait comes from the `before` of the next step (or, at Stop, the
+  `before` of a line being typed, else the current line): `Wait::Prompt` when the
   host's platform prompt matches it, else `/(?m)^<regex::escape(line)>[
   \t]*$/`, `Wait::Nothing` for an empty line, `Prompt` past
   `MAX_PATTERN_CHARS`. Secret (send or answer `{{password}}`, else
   `{{secret}}`, `_2`... per distinct question): `before` (when no prompt)
   matches the platform's `password_prompt`/`privilege_prompt`,
   `DEFAULT_PASSWORD_PROMPT` or `SECRET_QUESTION`; or the echo test fails
-  (the device's line from the line's start, `before` stripped, must
-  contain the typed text; with Tab, arrows or other control keys the
-  echoed text is the line, and an empty echo is secret; an echo cut off or
-  dropped is secret). Typed text and the kept device text are
+  (the device's line from the line's start, `before` stripped and
+  trimmed, must equal the typed text; with Tab, arrows or other control
+  keys the echoed text is the line, and an empty echo is secret; an echo
+  cut off or dropped, or asterisks, is secret); or the line was typed
+  ahead (its start is the previous sent line's start, so its `before` is
+  not its own question). Telnet local echo (`Link::local_echo`) reaches
+  the terminal and the log but not the watchers, so a password echoed only
+  by the app is no echo. Inline values (any non-secret send or answer):
+  `configs::mask_secrets` (the config backup's rules: `secret`,
+  `password`, `key-string`, `authentication-key`, `pre-shared-key`, SNMP
+  community...) then `SECRET_AFTER` (`key`, `community`, `md5`, `sha*`,
+  optional `0-9` type, then a value; `NOT_SECRET_AFTER` exempts keywords
+  like `generate`, `chain`, `rsa`, `ro`) replace the value with a fresh
+  `{{secret}}`/`{{secret_n}}`, and a note names the step. Platforms have no
+  `secret` pattern, so these rules are the net for all. Typed text and the kept device text are
   `Zeroizing`, wiped when decided, on discard and on drop; the kept text is
   trimmed to what pending lines need (max 1 MiB). Shell:
   `session_record_start {id}` (async; platform via `snippet_host` +
-  `host_platform`), `session_record_stop {id}` → steps or null,
+  `host_platform`), `session_record_stop {id}` → `{steps, notes}` or null,
   `session_record_discard {id}`; `session_discard` discards too.
-  Interface: `TerminalSession` prop `onrecorded(steps)` (App passes it in
+  Interface: `TerminalSession` prop `onrecorded(recorded)` (App passes it in
   the main window while a workspace is open; session windows do not), the
   menu's `[data-session-action=record]` (`data-record-start`) while
   connected, then `record-stop` / `record-discard`; the header's
@@ -721,20 +736,28 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   terminal), so does closing the tab (the shell); `moveRefusal` while
   recording; Stop with no step writes a dim line and opens nothing. App's
   `showRecorded` keeps the steps under a key (`addRecorded` →
-  `recorded:<n>`) and opens the snippet view with that subject; the
-  editor starts as a new snippet with those steps, unsaved
-  (`[data-snippet-recorded]` note), forgets them on save or when the tab
-  goes; a key with nothing kept (after a restart) shows "closed without
-  being saved". The tab's title is "Recorded snippet". A snippet really
-  named `recorded:<n>` would be taken for one (not guarded). Tests:
+  `recorded:<n>`, never one in use) and opens the snippet view with that
+  subject; the editor starts as a new snippet with those steps, unsaved
+  (`[data-snippet-recorded]` note, the notes in
+  `[data-snippet-recorded-notes]` / `[data-snippet-recorded-note=<i>]`),
+  forgets them on save or when the tab goes. A subject is a recording only
+  while the map holds it (`isRecorded`), so a snippet named `recorded:<n>`
+  opens as itself; a missing subject of that form (after a restart) shows
+  "closed without being saved" (`looksRecorded`). The tab's title is
+  "Recorded snippet". Tests:
   `tests/step_recording.rs` (typed lines become steps with whole-line
   waits and replay to the end; platform prompt waits, an unknown prompt's
   line, a pasted line; a no-echo password at `Password:` is
   `{{password}}` and not in the steps' `Debug`, JSON or the recordings'
   `Debug`; a no-echo line at a prompt is `{{secret}}`; `ask` ...
   `[confirm]` answered `y` is an answer, Ctrl+C drops a line; discard;
-  not connected), the test server's new device-mode `ask <text>`
-  (`CONFIRM`, `CONFIRMED`); vitest "recording a session" in
+  not connected; inline secrets (`username x secret`, `enable secret`,
+  `snmp-server community`, `pre-shared-key`, `key-string`,
+  `authentication-key`, `md5`, pasted and recalled lines) are
+  placeholders, never in `Debug`; a type-ahead password; asterisk echo; a
+  prompt in pieces; a second answer dropped with a note; a telnet local
+  echo password at `Kennwort:`), the test server's new device-mode
+  `ask <text>` (`CONFIRM`, `CONFIRMED`) and `EchoStyle::Stars`; vitest "recording a session" in
   `TerminalSession.test.ts` and "a recording's steps" in
   `SnippetEditor.test.ts`; smoke `recordSteps` (after `snippetSteps`, on
   `snip-r1`: menu, header mark with Stop and Discard, `size` and `term`
@@ -744,7 +767,10 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   untested; the test server does not edit lines), the smoke steps (not run
   here). Known limits: the recording starts blind to the prompt already
   shown (the first line is always a step); lines sent by a snippet's steps
-  are not recorded; a reconnect ends it; not offered in session windows.
+  are not recorded; a reconnect ends it; not offered in session windows;
+  lines typed ahead (a fast multi-line paste) are all `{{secret}}`; an
+  inline secret after a keyword the rules do not know is recorded as
+  typed.
 - Kept values and conditions (#162 part 1; jobs are part 2, in `jobs.md`;
   the editor and Record are later parts). Format: a step mapping takes `capture: {name: pattern}`
   (one or more) and `if: pattern` or `unless: pattern` (not both; a step

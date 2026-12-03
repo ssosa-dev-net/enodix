@@ -251,10 +251,9 @@
     type PasteSafety,
     type Protocol,
     type Role,
-    type SnippetSteps,
     type WorkspaceView,
   } from "./lib/workspace";
-  import { addRecorded } from "./lib/recordedSnippets";
+  import { addRecorded, type Recorded } from "./lib/recordedSnippets";
 
   /** What the active pane shows when it shows no session. */
   type View =
@@ -555,8 +554,8 @@
 
   /** A session's recording stopped (#162): its steps open in a snippet
    * tab as a new snippet, unsaved until the user saves it. */
-  function showRecorded(steps: SnippetSteps) {
-    openViewTab({ view: "snippet", subject: addRecorded(steps) });
+  function showRecorded(recorded: Recorded) {
+    openViewTab({ view: "snippet", subject: addRecorded(recorded) });
   }
 
   // A host renamed or moved (#99): the sessions to it and its config

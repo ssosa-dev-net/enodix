@@ -3029,6 +3029,7 @@ describe("recording a session", () => {
     stops: [],
     timeoutSecs: 30,
   };
+  const MADE = { steps: STEPS, notes: [] };
   const action = (tab: Awaited<ReturnType<typeof openTab>>, id: string) =>
     tab.terminal.actions().find((each) => each.id === id);
   const marker = () => document.querySelector("[data-recording]");
@@ -3041,7 +3042,7 @@ describe("recording a session", () => {
 
   test("shows in the header while it records, and Stop hands over its steps", async () => {
     const recorded = vi.fn();
-    shell.answer("session_record_stop", () => STEPS);
+    shell.answer("session_record_stop", () => MADE);
     const tab = await openTab({ onrecorded: recorded });
     // Not before the session is connected.
     expect(action(tab, "record")).toBeUndefined();
@@ -3065,7 +3066,7 @@ describe("recording a session", () => {
     await settle();
     expect(sent()).toHaveLength(before);
     expect(shell.called("session_record_stop")).toHaveLength(1);
-    expect(recorded).toHaveBeenCalledWith(STEPS);
+    expect(recorded).toHaveBeenCalledWith(MADE);
     expect(marker()).toBeNull();
     expect(action(tab, "record")).toBeDefined();
   });
@@ -3091,7 +3092,10 @@ describe("recording a session", () => {
 
   test("a recording with no line opens nothing", async () => {
     const recorded = vi.fn();
-    shell.answer("session_record_stop", () => ({ ...STEPS, steps: [] }));
+    shell.answer("session_record_stop", () => ({
+      steps: { ...STEPS, steps: [] },
+      notes: [],
+    }));
     const tab = await openTab({ onrecorded: recorded });
     await tab.connect();
     action(tab, "record")!.run();

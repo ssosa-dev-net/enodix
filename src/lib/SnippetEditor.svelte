@@ -18,7 +18,8 @@
   import {
     forgetRecorded,
     isRecorded,
-    recordedSteps,
+    looksRecorded,
+    recordedOf,
   } from "./recordedSnippets";
   import { checkSteps, type StepProblem } from "./steps";
   import StepsEditor from "./StepsEditor.svelte";
@@ -35,12 +36,12 @@
 
   let { tab, subject, onclose }: Props = $props();
 
-  /** The steps a recording made, for a new snippet (#162). */
-  const recorded = untrack(() =>
-    isRecorded(subject) ? recordedSteps(subject) : null,
-  );
+  /** The key of the recording this tab shows (#162), if it does. */
+  const recordKey = untrack(() => (isRecorded(subject) ? subject : null));
+  /** What a recording made, for a new snippet. */
+  const recorded = recordKey === null ? null : recordedOf(recordKey);
   const original = untrack(() =>
-    subject === null || isRecorded(subject)
+    subject === null || recorded !== null
       ? null
       : ((inventory.workspace?.snippets ?? []).find(
           (s) => s.name === subject,
@@ -56,7 +57,7 @@
   /** A snippet's steps (#23, written here: #162); null: it has a text. */
   let stepsDraft = $state<DraftSteps | null>(
     untrack(() => {
-      const steps = recorded ?? original?.steps;
+      const steps = recorded?.steps ?? original?.steps;
       return steps ? toDraft(steps) : null;
     }),
   );
@@ -191,7 +192,7 @@
       error = null;
       savedSteps = sentJson;
       // Saved: the workspace has the steps now.
-      if (isRecorded(subject)) forgetRecorded(subject);
+      if (recordKey !== null) forgetRecorded(recordKey);
       const renamed = sent.name !== previous;
       previous = sent.name;
       savedAs = sent;
@@ -222,7 +223,7 @@
   onDestroy(() => {
     unregisterSnippet(tab);
     // The tab is gone: so are the recorded steps it was not saved with.
-    if (isRecorded(subject)) forgetRecorded(subject);
+    if (recordKey !== null) forgetRecorded(recordKey);
   });
 
   function onkeydown(event: KeyboardEvent) {
@@ -249,7 +250,7 @@
 >
   {#if missing}
     <p class="empty">
-      {isRecorded(subject)
+      {looksRecorded(subject)
         ? "This recording was closed without being saved, so its steps are gone."
         : "This snippet is no longer in the workspace."}
       <Button size="compact" onclick={onclose}>Close tab</Button>
@@ -326,6 +327,13 @@
                   typed without echo was never recorded. Nothing is saved until
                   you save.
                 </p>
+                {#if recorded.notes.length > 0}
+                  <ul class="note recorded-notes" data-snippet-recorded-notes>
+                    {#each recorded.notes as note, index (index)}
+                      <li data-snippet-recorded-note={index}>{note}</li>
+                    {/each}
+                  </ul>
+                {/if}
               {/if}
               <p class="note">
                 This snippet runs step by step on the open session, waiting for

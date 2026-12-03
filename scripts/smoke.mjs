@@ -7100,9 +7100,14 @@ async function recordSteps({ evaluate, screen, type, screenshot, step }) {
       waits: [...view.querySelectorAll("[data-step-field=waitPattern]")].map(
         (input) => input.value,
       ),
+      notes: view.querySelectorAll("[data-snippet-recorded-note]").length,
     };
   })()`);
-  if (!draft.unsaved || json(draft.sends) !== json(["size", "term"]))
+  if (
+    !draft.unsaved ||
+    draft.notes !== 0 ||
+    json(draft.sends) !== json(["size", "term"])
+  )
     fail(`the recorded draft is ${json(draft)}`);
   if (draft.waits.some((wait) => !wait.includes("test-ssh")))
     fail(`the recorded waits are not the prompt seen: ${json(draft.waits)}`);

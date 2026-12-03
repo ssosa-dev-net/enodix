@@ -236,7 +236,7 @@ pub(super) async fn run(
                     } else {
                         echo
                     };
-                    if !echo.is_empty() && !link.output(echo) {
+                    if !echo.is_empty() && !link.local_echo(echo) {
                         break CloseReason::ClosedLocally;
                     }
                     link.report(SessionEvent::LoginAnswered(answered));
@@ -256,7 +256,7 @@ pub(super) async fn run(
                         reply: 0,
                         held,
                     });
-                    if !echo.is_empty() && !link.output(echo) {
+                    if !echo.is_empty() && !link.local_echo(echo) {
                         break CloseReason::ClosedLocally;
                     }
                 }
