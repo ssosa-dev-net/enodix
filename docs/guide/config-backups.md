@@ -253,7 +253,10 @@ secrets masked (see [Mask secrets](#mask-secrets)).
 - The git store is written after a run, not as each host finishes, and a
   commit that waits for a signing passphrase or a slow hook delays the end of
   the run's report.
-- Backups run over SSH only. Hosts reached over telnet or serial are skipped.
+- Backups run over SSH, and over telnet for a host that answers its login
+  from its credential profile (see [Jobs](jobs.md#telnet-hosts)); a backup
+  over telnet fetches the configuration in the clear. The history does not
+  record how a version was fetched. Serial consoles are skipped.
 - A backup cannot be saved as a job (see [Jobs](jobs.md#saved-jobs)).
 - Masking stops at a `{` in an unquoted secret (the rest of it stays), and an
   all-digit `key 123456` alone on a line in a TACACS+ block is not masked: a

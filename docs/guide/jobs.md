@@ -49,7 +49,12 @@ reason. You can read it, go back, or start. Nothing has been sent yet.
 
 A host is skipped when:
 
-- it is reached over telnet or serial: jobs only run over SSH;
+- it is reached over telnet and does not answer its login from its
+  credential profile (see [Telnet hosts](#telnet-hosts)): a job cannot type a
+  login;
+- it is reached on a serial console: jobs do not run on serial consoles yet;
+- it is reached over telnet or serial, and the job sends a file or fills in
+  from devices: those run over SSH only;
 - it has no platform, or its platform has no usable definition, so enodix
   does not know its prompt;
 - it has no credential profile, or its profile is not set up on this
@@ -372,6 +377,30 @@ for any job, and the script's output is kept like the other runs, as one
 output. It needs a Python interpreter chosen in Preferences. How to write
 such a script is in the [Python guide](../../python/README.md).
 
+## Telnet hosts
+
+A snippet job and a config backup also run on hosts reached over telnet,
+directly or through their SSH jump hosts, the same way a terminal reaches
+them. A job cannot type, so the host must answer its login from its
+credential profile: turn on **Answer the login (telnet, serial)** in its
+settings (`answer_login: true`, see
+[Sessions](sessions.md#logins)). The job's session then answers the
+device's username and password questions from the profile, with the same
+care as a terminal does, and once the device's prompt shows the job goes on
+as over SSH: privileged mode with the profile's enable secret, paging off,
+then the lines or the show-config command, each waiting for the prompt.
+
+- Pre-flight marks each such host **telnet (unencrypted)**: the login, the
+  enable secret and everything sent cross the network in the clear (behind a
+  jump host, only the leg from the jump host to the device).
+- A telnet host without the setting is skipped with that reason, rather than
+  left to wait at its username question.
+- A wrong password is sent once: the device asks again, nothing answers, and
+  the host fails after its quiet time saying where it stopped.
+- The host's **Enter enable mode** setting does not matter to a job: it
+  always enters privileged mode itself when its platform has a privilege
+  command, and never twice.
+
 ## Send a file
 
 **Send file…** copies one file from your computer to each device, over SSH,
@@ -381,7 +410,9 @@ with the Files tab, in [Files on a device](files.md).
 
 ## Limits
 
-- Jobs run over SSH only: telnet, serial and quick connections are skipped.
+- Snippet jobs and config backups run over SSH and over telnet (with
+  **Answer the login** on); scripts, file jobs and filling in from devices
+  over SSH only. Serial consoles and quick connections are skipped.
 - A job never asks you a question. A login that needs a typed password or a
   one-time code, and a host key not yet trusted, fail that host.
 - A device that stays silent for 60 seconds without showing its prompt fails;

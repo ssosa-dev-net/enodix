@@ -338,12 +338,14 @@ impl LoginBackup {
             // Asked nothing: the login has already been made.
             keys: Vec::new(),
             platform: Some(platform.clone()),
+            console: None,
         };
         Some(Self {
             host: PlannedHost {
                 id: id.clone(),
                 name: host.host.name.clone(),
                 address: host.host.address.clone(),
+                protocol: Protocol::Ssh,
                 environment: host.settings.environment.as_ref().map(|e| e.value),
                 platform: definition.name.clone(),
                 platform_in_use: Some(platform.clone()),

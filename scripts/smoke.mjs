@@ -5329,6 +5329,9 @@ async function pythonBridge({ evaluate, screenshot, step, ready }) {
         production: d.querySelector("[data-job-production-names]")?.textContent ?? "",
         startDisabled: d.querySelector("[data-job=start]").disabled,
         parallel: !!d.querySelector("[data-job-parallel]"),
+        unencrypted: [...d.querySelectorAll("[data-job-host]")]
+          .filter((r) => r.querySelector("[data-job-unencrypted]"))
+          .map((r) => r.dataset.jobHost),
       };
     })()`);
     const targets = [
@@ -5340,6 +5343,10 @@ async function pythonBridge({ evaluate, screenshot, step, ready }) {
       fail(`the script's pre-flight lists ${json(plan)}`);
     if (plan.production !== "jobs-r1" || !plan.startDisabled || plan.parallel)
       fail(`the script's production confirmation: ${json(plan)}`);
+    // The telnet host is marked unencrypted, the SSH ones are not (#134).
+    if (json(plan.unencrypted) !== json(["Jobs/jobs-telnet.yaml"]))
+      fail(`pre-flight marks ${json(plan.unencrypted)} as unencrypted`);
+    step('pre-flight marks the telnet host "telnet (unencrypted)" (#134)');
     await clickOn(`${dialog} [name=job-confirm-production]`);
     await until("the script's start enabled", () =>
       evaluate(
@@ -9468,7 +9475,8 @@ async function jobs({
     await preflight(
       {
         "Jobs/jobs-odd.yaml": "noPlatform",
-        "Jobs/jobs-telnet.yaml": "notSsh",
+        // Telnet without Answer the login: a job cannot type it (#134).
+        "Jobs/jobs-telnet.yaml": "noLoginAnswers",
       },
       true,
     );

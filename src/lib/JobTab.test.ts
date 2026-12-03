@@ -561,3 +561,27 @@ test("a job with no such line asks nothing more (#120)", async () => {
   expect(document.querySelector("[data-job-guarded]")).toBe(null);
   expect(start().disabled).toBe(false);
 });
+
+test("pre-flight marks a host reached over telnet as unencrypted (#134)", async () => {
+  const plan = planned(1, SNIPPET, true);
+  plan.hosts = [
+    { ...plan.hosts[0], protocol: "ssh" },
+    { ...plan.hosts[0], id: "old.yaml", name: "old", protocol: "telnet" },
+  ];
+  const subject = addDraft({
+    kind: "snippet",
+    target: { kind: "folder", path: "" },
+    label: "lab",
+    planned: plan,
+  });
+  component = mount(JobTab, {
+    target: document.body.appendChild(document.createElement("div")),
+    props: { subject, onclose: () => {} },
+  });
+  await settle();
+
+  const marked = (id: string) =>
+    document.querySelector(`[data-job-host="${id}"] [data-job-unencrypted]`);
+  expect(marked("r1.yaml")).toBeNull();
+  expect(marked("old.yaml")?.textContent).toContain("telnet (unencrypted)");
+});

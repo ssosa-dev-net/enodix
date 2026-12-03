@@ -827,8 +827,9 @@ SessionLogin, note }` (through `profile_target` / `prompted_target` /
   later. The jump connections drop when the session ends. Login banners
   of the jump hosts are not shown. `SessionRecord::for_host` gives telnet
   its jump host (header "via X"; the Unencrypted marker's title names the
-  leg from it). Jobs (`SkipReason::TelnetBehindJumpHost`) and script
-  tunnels still skip such hosts. Tests: `jump_hosts.rs`
+  leg from it). Snippet jobs and config backups reach such hosts the same
+  way since #134 (jobs.md, "Telnet hosts"); script tunnels still skip them
+  (`SkipReason::TelnetBehindJumpHost`). Tests: `jump_hosts.rs`
   `a_telnet_host_with_a_jump_host_connects_through_it` and the three
   after it, `a_telnet_session_whose_jump_host_goes_away_closes_as_a_lost_
   connection` and the device's own close after it; `telnet_session.rs`

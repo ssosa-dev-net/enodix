@@ -1256,6 +1256,12 @@ pub enum Check {
     /// and in that order (a `password:` in the banner is not answered),
     /// and the session log holds no password.
     TelnetLoginAnswered,
+    /// A config backup job over telnet (#134): a host with `answer_login`
+    /// on and the entry's platform logs in by the session's answers, the
+    /// job enters privileged mode with the enable secret (if the entry has
+    /// one) and keeps the configuration, which ends as expected and holds
+    /// neither secret.
+    TelnetJob,
     /// Enable mode entered over telnet after a login answered from the
     /// credential profile (#131), with nothing typed: a host with
     /// `answer_login` and `enter_enable` on and the entry's platform
@@ -1304,6 +1310,7 @@ pub const ALL_CHECKS: &[Check] = &[
     Check::Telnet,
     Check::TelnetLoginAnswered,
     Check::TelnetEnableAnswered,
+    Check::TelnetJob,
     Check::Paging,
     Check::Pager,
     Check::ErrorStop,
@@ -1327,6 +1334,7 @@ impl Check {
             Check::Telnet => "telnet",
             Check::TelnetLoginAnswered => "telnet login answered",
             Check::TelnetEnableAnswered => "telnet enable answered",
+            Check::TelnetJob => "config backup job over telnet",
             Check::Paging => "paging off",
             Check::Pager => "pager answered",
             Check::ErrorStop => "stops at the first error",
@@ -1367,40 +1375,46 @@ impl Check {
             },
             Check::Files => files::check(run, device).await,
             Check::UploadChecksum => files::check_checksum(run, device).await,
-            Check::Telnet | Check::TelnetLoginAnswered | Check::TelnetEnableAnswered => {
-                match device.telnet_port {
-                    None => Outcome::NotApplicable("telnet is not enabled for this device".into()),
-                    Some(_) if run.lab.jump_host.is_some() && device.telnet_address.is_none() => {
-                        Outcome::NotApplicable(
-                            "telnet is not tunnelled through the jump host (set telnet_address)"
-                                .into(),
-                        )
+            Check::Telnet
+            | Check::TelnetLoginAnswered
+            | Check::TelnetEnableAnswered
+            | Check::TelnetJob => match device.telnet_port {
+                None => Outcome::NotApplicable("telnet is not enabled for this device".into()),
+                Some(_) if run.lab.jump_host.is_some() && device.telnet_address.is_none() => {
+                    Outcome::NotApplicable(
+                        "telnet is not tunnelled through the jump host (set telnet_address)".into(),
+                    )
+                }
+                Some(port) => match &device.password {
+                    None => Outcome::NotApplicable(
+                        "the device logs in with the agent; telnet needs a password".into(),
+                    ),
+                    Some(password) if self == Check::Telnet => {
+                        telnet(run, device, port, password).await.into()
                     }
-                    Some(port) => match &device.password {
-                        None => Outcome::NotApplicable(
-                            "the device logs in with the agent; telnet needs a password".into(),
-                        ),
-                        Some(password) if self == Check::Telnet => {
-                            telnet(run, device, port, password).await.into()
-                        }
-                        Some(password) if self == Check::TelnetEnableAnswered => {
-                            match (&device.definition, &device.enable_secret) {
-                                (Some(definition), Some(secret)) => telnet_enable_answered(
-                                    run, device, port, password, definition, secret,
-                                )
-                                .await
-                                .into(),
-                                _ => Outcome::NotApplicable(
-                                    "needs the entry's platform and enable secret".into(),
-                                ),
-                            }
-                        }
-                        Some(password) => telnet_login_answered(run, device, port, password)
+                    Some(password) if self == Check::TelnetJob => match &device.definition {
+                        Some(definition) => telnet_job(run, device, port, password, definition)
                             .await
                             .into(),
+                        None => Outcome::NotApplicable("needs the entry's platform".into()),
                     },
-                }
-            }
+                    Some(password) if self == Check::TelnetEnableAnswered => {
+                        match (&device.definition, &device.enable_secret) {
+                            (Some(definition), Some(secret)) => telnet_enable_answered(
+                                run, device, port, password, definition, secret,
+                            )
+                            .await
+                            .into(),
+                            _ => Outcome::NotApplicable(
+                                "needs the entry's platform and enable secret".into(),
+                            ),
+                        }
+                    }
+                    Some(password) => telnet_login_answered(run, device, port, password)
+                        .await
+                        .into(),
+                },
+            },
             Check::Paging
             | Check::Pager
             | Check::ErrorStop
@@ -2519,6 +2533,140 @@ async fn telnet_login_answered(
 /// with the device's login and enable secret. Nothing is typed until the
 /// prompt, which must be a privileged one. Never puts a secret in what it
 /// reports.
+async fn telnet_job(
+    run: &LabRun,
+    device: &Device,
+    port: u16,
+    password: &str,
+    definition: &str,
+) -> Result<String, String> {
+    let temp = TempDir::new().map_err(|error| error.to_string())?;
+    let root = temp.path().join("telnet-job");
+    fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    let address = device
+        .telnet_address
+        .clone()
+        .unwrap_or_else(|| device.address.clone());
+    let id = device.host_id();
+    fs::write(
+        root.join(id.as_str()),
+        format!(
+            "address: {}
+port: {port}
+protocol: telnet
+platform: {}
+             credential_profile: {}
+answer_login: true
+",
+            yaml_text(&address),
+            yaml_text(definition),
+            yaml_text(&device.name)
+        ),
+    )
+    .map_err(|error| error.to_string())?;
+    let mut workspace = Workspace::open(&root).map_err(|error| error.to_string())?;
+    workspace.ensure_id().map_err(|error| error.to_string())?;
+    let store = MemoryStore::new();
+    store
+        .put(
+            &workspace.credential_scope(),
+            &CredentialProfile {
+                name: device.name.clone(),
+                username: device.username.clone(),
+                auth: ProfileAuth::Password {
+                    password: password.into(),
+                },
+                enable_secret: device.enable_secret.clone(),
+            },
+        )
+        .map_err(|error| error.0)?;
+    let profiles = Profiles::new(&store, &workspace).with_places(LoginPlaces::in_memory());
+    let plan = job::plan(
+        &workspace,
+        &profiles,
+        &JobTarget::Hosts {
+            ids: vec![id.clone()],
+        },
+        &JobStep::ConfigBackup,
+    )
+    .map_err(|error| format!("the job could not be planned: {error}"))?;
+    if let Some(skipped) = plan.skipped.first() {
+        return Err(format!("the job skipped the device: {skipped:?}"));
+    }
+    if plan.hosts[0].protocol != enodix_core::workspace::Protocol::Telnet {
+        return Err(format!(
+            "pre-flight does not mark it telnet: {:?}",
+            plan.hosts[0].protocol
+        ));
+    }
+    let configs = ConfigStore::new(temp.path().join("configs"));
+    let options = JobOptions {
+        parallel: 1,
+        command_timeout: run.timeout(),
+        configs: Some(configs.clone()),
+        ..JobOptions::default()
+    };
+    let manager = run.manager();
+    let mut job = job::start(&manager, plan, options)
+        .map_err(|error| format!("the job did not start: {error}"))?;
+    let report = tokio::time::timeout(run.timeout() * 6, async {
+        loop {
+            match job.next().await {
+                Some(JobEvent::Finished(report)) => return Ok(report),
+                Some(_) => {}
+                None => return Err("the job ended without a report".to_owned()),
+            }
+        }
+    })
+    .await
+    .map_err(|_| "the job did not finish".to_owned())??;
+    let result = report
+        .hosts
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the job ran no host".to_owned())?;
+    if result.state != HostState::Done {
+        return Err(format!(
+            "the job ended {:?}; its output ended: {:?}",
+            result.state,
+            tail(&result.output, 600)
+        ));
+    }
+    let version = match &result.backup {
+        Some(SaveOutcome::Saved { version }) => version.clone(),
+        other => return Err(format!("the backup did not save: {other:?}")),
+    };
+    let kept = configs
+        .read(workspace.id().unwrap_or_default(), &id, &version)
+        .map_err(|error| format!("the kept configuration: {error}"))?;
+    let last = kept
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    if let Some(end) = &device.config_end {
+        if !end.is_match(last) {
+            return Err(format!(
+                "the configuration does not end as expected ({:?}); it ends: {:?}",
+                end.as_str(),
+                tail(&kept, 400)
+            ));
+        }
+    }
+    for (what, secret) in [
+        ("password", Some(password)),
+        ("enable secret", device.enable_secret.as_deref()),
+    ] {
+        if secret.is_some_and(|secret| result.output.contains(secret)) {
+            return Err(format!("the job's output shows the {what}"));
+        }
+    }
+    Ok(format!(
+        "{} lines kept over telnet, last {last:?}",
+        kept.lines().count()
+    ))
+}
+
 async fn telnet_enable_answered(
     run: &LabRun,
     device: &Device,

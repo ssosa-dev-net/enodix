@@ -166,6 +166,16 @@ impl LoginAnswers {
         self
     }
 
+    /// These answers without entering enable mode (the secret is wiped):
+    /// for a job (#134), which enters it itself after the login, as over
+    /// SSH, so that the session and the job never both send the command.
+    pub(crate) fn without_enable(mut self) -> Self {
+        self.enable = false;
+        self.enable_secret.zeroize();
+        self.enable_secret = None;
+        self
+    }
+
     /// Whether the password question is answered too.
     pub fn has_password(&self) -> bool {
         self.password.is_some()

@@ -115,6 +115,13 @@ async fn lab_telnet_enable_answered() {
     lab_check(Check::TelnetEnableAnswered).await;
 }
 
+/// A config backup job over telnet, logged in by the stored answers (#134).
+#[tokio::test]
+#[ignore = "containerlab suite: needs a lab (npm run test:lab, docs/dev/containerlab.md)"]
+async fn lab_telnet_job() {
+    lab_check(Check::TelnetJob).await;
+}
+
 #[tokio::test]
 #[ignore = "containerlab suite: needs a lab (npm run test:lab, docs/dev/containerlab.md)"]
 async fn lab_paging() {

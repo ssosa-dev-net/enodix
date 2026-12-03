@@ -18,6 +18,8 @@
 //! | `hex <x>`   | prints the bytes of `x` as received, in hex              |
 //! | `binary`    | prints the bytes `A`, `0xFF`, `B` and a new line         |
 //! | `flood`     | prints [`FLOOD_LINE`] without end until Ctrl+C           |
+//! | `terminal length 0` | prints nothing (paging off, for jobs, #134)      |
+//! | `show running-config` | prints [`TELNET_CONFIG`] (for config backups, #134) |
 //! | `exit`      | closes the connection                                    |
 //! | other       | prints [`UNKNOWN_COMMAND`] and the line as received      |
 //!
@@ -58,6 +60,9 @@ pub const PASSWORD_PROMPT: &[u8] = b"Password: ";
 pub const BANNER: &[u8] = b"Test telnet device\r\n\r\n";
 pub const LOGIN_INCORRECT: &[u8] = b"\r\n% Login invalid\r\n\r\n";
 pub const UNKNOWN_COMMAND: &[u8] = b"% Unknown command: ";
+/// What `show running-config` prints (#134), lines ending in CR LF.
+pub const TELNET_CONFIG: &str =
+    "hostname test-telnet\r\n!\r\ninterface Ethernet1\r\n description uplink\r\n!\r\nend\r\n";
 
 const IAC: u8 = 255;
 const DONT: u8 = 254;
@@ -646,6 +651,8 @@ impl Device {
                 self.flood = Some(start_flood(self.output.clone()));
                 return Ok(true);
             }
+            b"terminal length 0" => Vec::new(),
+            b"show running-config" => TELNET_CONFIG.as_bytes().to_vec(),
             b"exit" => return Ok(false),
             b"" => Vec::new(),
             other => escape(&[UNKNOWN_COMMAND, other, b"\r\n"].concat()),

@@ -1243,3 +1243,50 @@ NewLiveJob { id, workspace (root), run, label, target, plan })`,
   `a_run_kept_before_operators_were_recorded_still_loads`,
   `the_days_list_holds_the_runs_*`). Not verified: the interface (no view
   yet, see terminal.md).
+
+## Telnet hosts (#134, part 1)
+
+- `runnable` (snippet and config backup only) takes `Protocol::Telnet`
+  when the host's `answer_login` is on; off → `SkipReason::NoLoginAnswers
+  { protocol }` (decided: the setting is the job's rule too. A job cannot
+  type, and with no stored answers it would only time out at `Username:`;
+  a separate job-time rule would be a second switch saying the same).
+  Serial → `SkipReason::SerialConsole` (part 2). `NotSsh` is now only the
+  file and enrich jobs' reason ("this job runs only over SSH"). Skip order
+  for telnet: `NoLoginAnswers`, platform, show-config, `AddressChanged`
+  (`login_with(id, Telnet)`: the telnet place of the stored password,
+  #93), `NoProfile` / `ProfileNotSetUp`, `JumpHostNeedsLogin`,
+  `KeyNeedsPassphrase` (a jump host's key).
+- The session is worked out at plan time by
+  `Profiles::job_telnet_session` (`session/origin.rs`): `host_session(id,
+  HostWay::Telnet)` (its `telnet_target`, jump hosts included) with the
+  login answers' enable part dropped (`LoginAnswers::without_enable`), so
+  `enter_enable` never makes the session send `enable` beside the job's
+  own privilege command. Kept in `HostWork.console: Option<Console {
+  target, origin }>` (anti-idle off); `HostWork.target` is `None`.
+  `keys` are the jump hosts' only (`KeyPlace::of_jumps`).
+- The run opens it with `manager.open_host(HostSession { .., login:
+  Typed }, JOB_TERMINAL_SIZE, OpenOptions::default())`: no log, origin
+  kept for its login answers (the manager reads them from the origin).
+  `HostRunner.answered_login`: while waiting for the first prompt
+  (`Expect::First`) the privilege password question is not looked for
+  (the login's `Password:` is the session's to answer); a quiet timeout
+  there names the last line shown. A refused password is sent once (the
+  watch stops at a second question) and the host fails after its quiet
+  time. Everything after the first prompt is the SSH path unchanged.
+- `PlannedHost.protocol` (the host's setting, every job kind): the
+  interface marks a telnet host `[data-job-unencrypted]` "telnet
+  (unencrypted)" in its pre-flight row (`JobTab.svelte`); smoke checks it
+  on `jobs-telnet` in the script job's pre-flight, and the snippet job's
+  skip reason for it is `noLoginAnswers`.
+- The config history records no transport, so a version fetched over
+  telnet does not say so (nothing to add it to).
+- Tests: `tests/telnet_jobs.rs` (the telnet test server now answers
+  `terminal length 0` and `show running-config` → `TELNET_CONFIG`):
+  snippet with enable (enable answered once with `enter_enable` on too),
+  config backup, through an SSH jump host, a wrong password, pre-flight
+  reasons. Lab: `lab_telnet_job` (`Check::TelnetJob`, a config backup over
+  telnet on the entry's platform), written, not run.
+- Part 2 (not done): serial consoles (one job at a time per port, a port
+  open in a terminal refused; and what a job leaves on a console it logged
+  in to, since closing the port does not log out).
