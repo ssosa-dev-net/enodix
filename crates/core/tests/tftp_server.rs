@@ -667,6 +667,46 @@ async fn transfers_at_once_from_one_address_are_capped() {
 }
 
 #[tokio::test]
+async fn transfers_over_for_the_device_never_make_its_next_requests_busy() {
+    let folder = folder();
+    let mut options = options(&folder, Peers::Any);
+    options.allow_write = true;
+    let server = start(options).await;
+
+    // Each request goes out as soon as the last acknowledgement of the
+    // one before is sent, with no pause between: more than the cap, from
+    // one address, none of them refused busy.
+    let rounds = MAX_TRANSFERS_PER_ADDRESS * 3;
+    for round in 0..rounds {
+        let name = format!("r{round}.cfg");
+        fs::write(folder.served.join(&name), format!("hostname r{round}\n")).unwrap();
+        assert_eq!(
+            tftp::get(server.address(), &name).await,
+            Ok(format!("hostname r{round}\n").into_bytes()),
+            "fetch {round}"
+        );
+    }
+    // An upload waits a moment after its last acknowledgement, in case
+    // that was lost: the device is done with it, and its next requests
+    // are not refused for it.
+    for round in 0..MAX_TRANSFERS_PER_ADDRESS + 1 {
+        assert_eq!(
+            tftp::put(server.address(), &format!("up{round}.cfg"), b"backup\n").await,
+            Ok(()),
+            "upload {round}"
+        );
+    }
+    assert_eq!(
+        tftp::get(server.address(), "up0.cfg").await,
+        Ok(b"backup\n".to_vec())
+    );
+    assert!(!server.status().log.iter().any(
+        |entry| matches!(&entry.outcome, TftpOutcome::Refused { reason } if reason.contains("busy"))
+    ));
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn many_requests_from_one_address_are_dropped_past_the_rate() {
     let folder = folder();
     fs::write(folder.served.join("small.cfg"), b"small").unwrap();

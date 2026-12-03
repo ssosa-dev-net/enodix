@@ -777,16 +777,29 @@ async fn take_request(
         let _ = socket.send_to(&packet, peer).await;
         return;
     }
-    let per_address_full = shared
-        .lock()
-        .per_address
-        .get(&address)
-        .is_some_and(|count| *count >= MAX_TRANSFERS_PER_ADDRESS);
-    let permit = if per_address_full {
-        None
-    } else {
-        slots.clone().try_acquire_owned().ok()
+    let per_address_full = || {
+        shared
+            .lock()
+            .per_address
+            .get(&address)
+            .is_some_and(|count| *count >= MAX_TRANSFERS_PER_ADDRESS)
     };
+    // A device that fetches files back to back sends its last
+    // acknowledgement and then its next request: both may be waiting at
+    // once, and the request read first. Before it is refused busy, the
+    // transfers already woken take their last acknowledgements and end.
+    let mut permit = None;
+    for attempt in 0..4 {
+        if attempt > 0 {
+            tokio::task::yield_now().await;
+        }
+        if !per_address_full() {
+            permit = slots.clone().try_acquire_owned().ok();
+            if permit.is_some() {
+                break;
+            }
+        }
+    }
     let Some(permit) = permit else {
         let (_, packet) = refuse(
             ERR_UNDEFINED,
@@ -809,22 +822,37 @@ async fn take_request(
     let shared = shared.clone();
     let stop = stop.clone();
     let local = SocketAddr::new(shared.address.ip(), 0);
+    let slot = AddressSlot {
+        shared: shared.clone(),
+        address,
+    };
     transfers.spawn(async move {
-        let outcome = transfer(&shared, local, peer, &request, id, stop).await;
+        let outcome = transfer(&shared, local, peer, &request, id, stop, slot).await;
         shared.update(id, outcome);
-        {
-            let mut state = shared.lock();
-            state.transfers -= 1;
-            if let Some(count) = state.per_address.get_mut(&address) {
-                *count -= 1;
-                if *count == 0 {
-                    state.per_address.remove(&address);
-                }
-            }
-        }
+        shared.lock().transfers -= 1;
         drop(permit);
         shared.changed();
     });
+}
+
+/// A transfer's place in [`MAX_TRANSFERS_PER_ADDRESS`], given back when
+/// dropped: as the transfer ends, or as soon as the device is done with it
+/// (an upload's last acknowledgement sent, see [`receive_file`]).
+struct AddressSlot {
+    shared: Arc<Shared>,
+    address: IpAddr,
+}
+
+impl Drop for AddressSlot {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        if let Some(count) = state.per_address.get_mut(&self.address) {
+            *count -= 1;
+            if *count == 0 {
+                state.per_address.remove(&self.address);
+            }
+        }
+    }
 }
 
 /// A read or write request, its options parsed.
@@ -916,6 +944,7 @@ async fn transfer(
     request: &Request,
     id: u64,
     stop: watch::Receiver<Option<TftpEnd>>,
+    slot: AddressSlot,
 ) -> TftpOutcome {
     let socket = match UdpSocket::bind(local).await {
         Ok(socket) => socket,
@@ -942,6 +971,7 @@ async fn transfer(
         stop,
         ended: shared.clone(),
         deadline: Instant::now() + MAX_TRANSFER_TIME,
+        slot: Some(slot),
     };
     match request.operation {
         TftpOperation::Read => send_file(shared, &mut link, request, id).await,
@@ -961,6 +991,8 @@ struct Link {
     ended: Arc<Shared>,
     /// [`MAX_TRANSFER_TIME`] after it started.
     deadline: Instant,
+    /// Its place among its address's transfers, while the device has one.
+    slot: Option<AddressSlot>,
 }
 
 /// What came back while waiting.
@@ -991,8 +1023,14 @@ impl Link {
         if self.server_ended() {
             return Heard::Stopped;
         }
-        let mut poll = tokio::time::interval(Duration::from_millis(200));
-        poll.tick().await;
+        // Listening from the start. The first tick of a plain interval is
+        // not immediate: the timer rounds it up to its next millisecond.
+        // Awaiting it left the transfer deaf meanwhile, so a device's last
+        // acknowledgement waited unread while its next request was taken,
+        // and a device fetching files back to back was refused busy by
+        // transfers already over (on Linux, where loopback is that fast).
+        let period = Duration::from_millis(200);
+        let mut poll = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         let until = tokio::time::Instant::now() + wait;
         loop {
             tokio::select! {
@@ -1415,6 +1453,9 @@ async fn receive_file(
             };
             share.kept = true;
             let _ = link.send(&reply).await;
+            // The upload is over for the device, which may send its next
+            // request now: this no longer counts among its transfers.
+            link.slot = None;
             // The last acknowledgement may be lost: answer a repeat of the
             // last block once more, for a moment.
             let wait = link.timeout;
