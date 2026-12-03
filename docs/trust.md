@@ -313,6 +313,7 @@ readable by anyone who can read your files:
 | The workspace (hosts, folders, snippets, web links, jobs) | the folder you chose                  | No                                      |
 | Trusted host keys                         | `<data folder>\known_hosts`                           | No (public keys)                        |
 | The lock that saves of trusted keys take  | `<data folder>\known_hosts.lock`                      | No (it holds nothing)                   |
+| A system ssh tab's copy of the keys for its host | a new `enodix-ssh-*` folder in your temporary folder, removed when the tab's session ends | No (public keys)          |
 | Where each host's login last went, approved folders | `<data folder>\login-places.json`          | No (addresses and folders)              |
 | Preferences, the list of workspaces       | `<data folder>\preferences.yaml`, `state.yaml`        | No                                      |
 | The Python environment and its choice     | `<local folder>\python`, `<data folder>\python.yaml`  | No                                      |
@@ -901,6 +902,10 @@ check imports nothing before it has taken that folder off Python's path.
   (`|1|…`, as `HashKnownHosts yes` writes them). When a device has keys of
   several types, the app asks for the type it already trusts first, as
   OpenSSH does, so a key type added in an upgrade is not shown as a change.
+  A system ssh tab (the computer's own `ssh`, for devices that need
+  outdated algorithms) is held to the same list: its client is given only
+  the keys the app trusts for the host and its `@revoked` lines, and a key
+  it has not seen before is shown and asked about first.
 - **TLS through a tunnel.** The app checks no TLS certificate of a device;
   a script that calls an HTTPS API through a tunnel must check it itself.
 - **A forgotten master password.** There is no recovery.

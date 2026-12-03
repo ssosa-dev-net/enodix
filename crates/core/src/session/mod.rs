@@ -90,8 +90,9 @@ pub use serial::{
 };
 pub(crate) use ssh::JumpConnections;
 pub use system_ssh::{
-    ask_client_algorithms, filter_known_algorithms, legacy_options, system_ssh_target,
-    ClientAlgorithms, SystemSshHost, SYSTEM_SSH_PROGRAM, SYSTEM_SSH_WARNING,
+    ask_client_algorithms, filter_known_algorithms, host_key_alias, legacy_options,
+    system_ssh_target, ClientAlgorithms, SystemSshHost, SystemSshTarget, PRIVATE_FOLDER_PREFIX,
+    SCANNED_FILE, SYSTEM_SSH_PROGRAM, SYSTEM_SSH_WARNING,
 };
 
 /// Identifies one session within its [`SessionManager`].
@@ -112,6 +113,9 @@ pub enum SessionTarget {
     Telnet(TelnetTarget),
     Serial(SerialTarget),
     Local(LocalTarget),
+    /// The system's ssh client in a local pseudo terminal (#27), its host
+    /// key checked against the known hosts (#129).
+    SystemSsh(SystemSshTarget),
 }
 
 impl SessionTarget {
@@ -121,7 +125,7 @@ impl SessionTarget {
     /// it counts as safe, and so does a local shell.
     pub fn encrypted(&self) -> bool {
         match self {
-            Self::Ssh(_) | Self::Serial(_) | Self::Local(_) => true,
+            Self::Ssh(_) | Self::Serial(_) | Self::Local(_) | Self::SystemSsh(_) => true,
             Self::Telnet(_) => false,
         }
     }
@@ -133,7 +137,7 @@ impl SessionTarget {
     pub fn agent_forwarding(&self) -> bool {
         match self {
             Self::Ssh(target) => target.agent_forwarding,
-            Self::Telnet(_) | Self::Serial(_) | Self::Local(_) => false,
+            Self::Telnet(_) | Self::Serial(_) | Self::Local(_) | Self::SystemSsh(_) => false,
         }
     }
 
@@ -143,7 +147,8 @@ impl SessionTarget {
             Self::Ssh(_) => Transport::Ssh,
             Self::Telnet(_) => Transport::Telnet,
             Self::Serial(_) => Transport::Serial,
-            Self::Local(_) => Transport::Local,
+            // A program on this computer, as a local shell is.
+            Self::Local(_) | Self::SystemSsh(_) => Transport::Local,
         }
     }
 
@@ -1970,6 +1975,9 @@ impl SessionManager {
                 SessionTarget::Telnet(target) => telnet::run(target, known_hosts, &mut link).await,
                 SessionTarget::Serial(target) => serial::run(target, serial_ports, &mut link).await,
                 SessionTarget::Local(target) => local::run(target, &mut link).await,
+                SessionTarget::SystemSsh(target) => {
+                    system_ssh::run(target, known_hosts, &mut link).await
+                }
             };
             // Mark the session closed before announcing it, so that nobody
             // who has seen `Closed` can still reach it, and anybody can

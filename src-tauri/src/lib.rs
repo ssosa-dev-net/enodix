@@ -3227,8 +3227,15 @@ async fn session_open(
             let host = profiles
                 .system_ssh_host(&id)
                 .map_err(|error| error.to_string())?;
-            let target =
-                SessionTarget::Local(system_ssh_target(None, &host, folder, environment, &client));
+            // Its host key is checked against the app's (#129), asked over
+            // the pane as for an SSH session when there is none yet.
+            let target = SessionTarget::SystemSsh(system_ssh_target(
+                None,
+                &host,
+                folder,
+                environment,
+                &client,
+            ));
             let record = SessionRecord::for_host(workspace, &id, Transport::Local, &name, &title)
                 .unwrap_or_else(|| SessionRecord::new(&name, &title))
                 .insecure(SYSTEM_SSH_WARNING);

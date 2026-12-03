@@ -8,8 +8,9 @@
 mod support;
 
 use enodix_core::session::{
-    ask_client_algorithms, filter_known_algorithms, legacy_options, system_ssh_target,
-    ClientAlgorithms, SystemSshHost, SYSTEM_SSH_PROGRAM,
+    ask_client_algorithms, filter_known_algorithms, host_key_alias, legacy_options,
+    system_ssh_target, ClientAlgorithms, LocalTarget, SystemSshHost, SystemSshTarget, SCANNED_FILE,
+    SYSTEM_SSH_PROGRAM,
 };
 
 const OLD_CIPHERS: &str = "3des-cbc\nblowfish-cbc\ncast128-cbc\narcfour\narcfour128\narcfour256\naes128-cbc\naes192-cbc\naes256-cbc\nrijndael-cbc@lysator.liu.se\naes128-ctr\naes192-ctr\naes256-ctr\naes128-gcm@openssh.com\naes256-gcm@openssh.com\nchacha20-poly1305@openssh.com\n";
@@ -53,6 +54,14 @@ fn host(username: Option<&str>) -> SystemSshHost {
         port: 2222,
         username: username.map(Into::into),
     }
+}
+
+/// The session's command, given a known-hosts file in a folder with a
+/// space in its name.
+fn command(target: &SystemSshTarget) -> LocalTarget {
+    target
+        .command(std::path::Path::new("/private folder/known_hosts"))
+        .expect("a plain host name")
 }
 
 fn value<'a>(options: &'a [(&str, String)], name: &str) -> Option<&'a str> {
@@ -106,14 +115,16 @@ fn an_option_with_nothing_left_is_left_out() {
 #[test]
 fn a_client_that_could_not_be_asked_gets_no_legacy_option() {
     assert!(legacy_options(&ClientAlgorithms::default()).is_empty());
-    let target = system_ssh_target(
+    let target = command(&system_ssh_target(
         None,
         &host(Some("admin")),
         None,
         Vec::new(),
         &ClientAlgorithms::default(),
-    );
-    assert!(!target.args.iter().any(|arg| arg == "-o"));
+    ));
+    assert!(!target.args.iter().any(|arg| arg.contains("Algorithms=")
+        || arg.starts_with("Ciphers=")
+        || arg.starts_with("MACs=")));
     assert_eq!(&target.args[target.args.len() - 2..], ["--", "10.0.0.7"]);
 }
 
@@ -125,25 +136,25 @@ async fn a_program_that_is_not_there_gives_no_answers() {
 
 #[test]
 fn it_runs_the_systems_ssh_by_default() {
-    let target = system_ssh_target(
+    let target = command(&system_ssh_target(
         None,
         &host(Some("admin")),
         None,
         Vec::new(),
         &current_client(),
-    );
+    ));
     assert_eq!(target.program, SYSTEM_SSH_PROGRAM);
 }
 
 #[test]
 fn it_allows_the_outdated_algorithms_and_names_the_device_last() {
-    let target = system_ssh_target(
+    let target = command(&system_ssh_target(
         None,
         &host(Some("admin")),
         None,
         Vec::new(),
         &current_client(),
-    );
+    ));
     let line = target.args.join(" ");
     for expected in [
         "KexAlgorithms=+diffie-hellman-group1-sha1",
@@ -160,9 +171,114 @@ fn it_allows_the_outdated_algorithms_and_names_the_device_last() {
     assert_eq!(&target.args[target.args.len() - 2..], ["--", "10.0.0.7"]);
 }
 
+/// #129: the client checks the host key against the file it is given, and
+/// nothing else: no configuration file of its own (where a
+/// `KnownHostsCommand`, a shared connection or a `HostKeyAlias` could
+/// stand in for the check), no global known hosts, no DNS.
+#[test]
+fn the_session_checks_the_host_key_strictly_against_the_file_alone() {
+    let target = command(&system_ssh_target(
+        None,
+        &host(Some("admin")),
+        None,
+        Vec::new(),
+        &current_client(),
+    ));
+    assert_eq!(&target.args[..2], ["-F", "none"]);
+    let line = target.args.join(" ");
+    for expected in [
+        "-o StrictHostKeyChecking=yes",
+        "-o UserKnownHostsFile=\"/private folder/known_hosts\"",
+        "-o GlobalKnownHostsFile=\"/private folder/known_hosts\"",
+        "-o HostKeyAlias=10.0.0.7",
+        "-o CheckHostIP=no",
+        "-o UpdateHostKeys=no",
+    ] {
+        assert!(line.contains(expected), "{expected}: {line}");
+    }
+    // Neither a weaker check nor a login of the key fetch.
+    for unexpected in ["StrictHostKeyChecking=no", "BatchMode", "-N"] {
+        assert!(!line.contains(unexpected), "{unexpected}: {line}");
+    }
+}
+
+/// What fetches the device's key tries no login and uses no agent or
+/// identity: it can only write the key it was shown into its own file.
+#[test]
+fn the_key_fetch_logs_in_with_nothing() {
+    let target = system_ssh_target(
+        None,
+        &host(Some("admin")),
+        None,
+        Vec::new(),
+        &current_client(),
+    )
+    .scan_command(std::path::Path::new("/private folder"))
+    .expect("a plain host name");
+    assert_eq!(&target.args[..2], ["-F", "none"]);
+    let line = target.args.join(" ");
+    for expected in [
+        &format!("-o UserKnownHostsFile=\"/private folder/{SCANNED_FILE}\""),
+        "-o StrictHostKeyChecking=no",
+        "-o BatchMode=yes",
+        "-o PasswordAuthentication=no",
+        "-o KbdInteractiveAuthentication=no",
+        "-o PubkeyAuthentication=no",
+        "-o IdentitiesOnly=yes",
+        "-o IdentityFile=\"/private folder/no_identity\"",
+        "-o IgnoreUnknown=IdentityAgent -o",
+        "-o IdentityAgent=none",
+        "-T -N -p 2222 -l admin -- 10.0.0.7",
+    ] {
+        assert!(line.contains(expected), "{expected}: {line}");
+    }
+    // `IgnoreUnknown` must come first to cover `IdentityAgent`.
+    assert!(line.find("IgnoreUnknown") < line.find("IdentityAgent=none"));
+}
+
+#[test]
+fn a_host_name_the_client_would_misread_is_not_given_to_it() {
+    assert_eq!(
+        host_key_alias("R1.Example.net").as_deref(),
+        Some("r1.example.net")
+    );
+    assert_eq!(host_key_alias("fe80::1").as_deref(), Some("fe80::1"));
+    for bad in [
+        "",
+        "a,b",
+        "a b",
+        "*",
+        "-oProxyCommand=x",
+        "a\"b",
+        "a%h",
+        "[a]:22",
+    ] {
+        assert_eq!(host_key_alias(bad), None, "{bad}");
+    }
+    let target = system_ssh_target(
+        None,
+        &SystemSshHost {
+            host: "r1,core1".into(),
+            port: 22,
+            username: None,
+        },
+        None,
+        Vec::new(),
+        &current_client(),
+    );
+    assert!(target.command(std::path::Path::new("/k")).is_none());
+    assert!(target.scan_command(std::path::Path::new("/k")).is_none());
+}
+
 #[test]
 fn it_leaves_the_user_to_the_client_when_none_is_given() {
-    let target = system_ssh_target(None, &host(None), None, Vec::new(), &current_client());
+    let target = command(&system_ssh_target(
+        None,
+        &host(None),
+        None,
+        Vec::new(),
+        &current_client(),
+    ));
     assert!(!target.args.iter().any(|arg| arg == "-l"));
 }
 
@@ -178,7 +294,8 @@ fn on_path(program: &str) -> bool {
 
 /// The real client reads the core's arguments for a made-up host: `-G`
 /// prints the configuration and connects to nothing (no agent, no network).
-/// A client that refuses an option exits with 255.
+/// A client that refuses an option exits with 255. Both commands: the
+/// session's and the key fetch's.
 #[tokio::test]
 async fn the_installed_client_accepts_the_arguments() {
     let mut programs: Vec<String> = Vec::new();
@@ -198,25 +315,41 @@ async fn the_installed_client_accepts_the_arguments() {
     for program in programs {
         let client = ask_client_algorithms(Some(&program)).await;
         assert!(client.kex.is_some(), "{program} could not be asked");
-        let target = system_ssh_target(
+        let system = system_ssh_target(
             Some(&program),
             &host(Some("admin")),
             None,
             Vec::new(),
             &client,
         );
-        let output = std::process::Command::new(&target.program)
-            .arg("-G")
-            .args(&target.args)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{program} refused {:?}: {}",
-            target.args,
-            String::from_utf8_lossy(&output.stderr)
-        );
+        // A folder name with spaces is quoted; one without is not.
+        for (target, name) in ["enodix test folder", "enodix-test-folder"]
+            .into_iter()
+            .flat_map(|name| {
+                let folder = std::env::temp_dir().join(name);
+                [
+                    system.command(&folder.join("known_hosts")).unwrap(),
+                    system.scan_command(&folder).unwrap(),
+                ]
+                .map(|target| (target, name))
+            })
+        {
+            let output = std::process::Command::new(&target.program)
+                .arg("-G")
+                .args(&target.args)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{program} refused {:?}: {}",
+                target.args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            // The file name was read whole, spaces and all.
+            let shown = String::from_utf8_lossy(&output.stdout).to_lowercase();
+            assert!(shown.contains(name), "{shown}");
+        }
     }
 }
 
@@ -237,13 +370,13 @@ async fn the_client_is_started_in_a_local_session_with_those_arguments() {
     std::fs::write(&script, "#!/bin/sh\nprintf 'ARGS:%s\\n' \"$*\"\n").unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let target = system_ssh_target(
+    let target = command(&system_ssh_target(
         script.to_str(),
         &host(Some("admin")),
         Some(folder.path().into()),
         Vec::new(),
         &current_client(),
-    );
+    ));
     let manager = SessionManager::new(known_hosts());
     let (_id, mut events) = manager.open(
         SessionTarget::Local(target),
@@ -270,6 +403,6 @@ async fn the_client_is_started_in_a_local_session_with_those_arguments() {
     .await
     .expect("the client's arguments never arrived");
     let text = String::from_utf8_lossy(&received);
-    assert!(text.contains("ARGS:-o KexAlgorithms=+"), "{text}");
+    assert!(text.contains("ARGS:-F none -o KexAlgorithms=+"), "{text}");
     assert!(text.contains("-p 2222 -l admin -- 10.0.0.7"), "{text}");
 }

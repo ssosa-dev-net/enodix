@@ -114,12 +114,41 @@ In order of preference:
    (insecure)** button. It opens a tab running the computer's own `ssh`
    with the outdated algorithms allowed, and the header shows an
    **Insecure** marker. This is not an enodix SSH session: enodix does
-   not check the host key against its own list, log the session, use the
-   credential profile's password (you type it in the terminal; only the
-   profile's username is passed) or go through jump hosts (a host behind
-   one is refused). It is as insecure as the algorithms the device
-   forces on it. The button is in the main window's tabs, not in a
-   session window.
+   not use the credential profile's password (you type it in the
+   terminal; only the profile's username is passed) or go through jump
+   hosts (a host behind one is refused). It is as insecure as the
+   algorithms the device forces on it. The button is in the main
+   window's tabs, not in a session window. The tab is logged like any
+   session.
+
+   **The host key is checked against enodix's own list**, the one its SSH
+   sessions use, not against your `~/.ssh/known_hosts`:
+
+   - When enodix already trusts a key for the host, the client is given
+     that key (and any certificate authority of yours that vouches for
+     the host) and nothing else, with strict checking. A device that
+     presents another key is refused: the client says the host
+     identification has changed and the connection is not made. Its
+     advice to edit the file it names does not apply: that file is a
+     temporary copy. If the device's key really changed, remove the old
+     key from `<data folder>\known_hosts` and open the tab again.
+   - When enodix has no key for the host, it first has the client fetch
+     the device's key (no login is tried), then shows you the key's type
+     and fingerprint as for any new host. **Trust and remember** or
+     **Trust once** lets the client connect with that key alone;
+     with **Cancel** the client never connects. If the key cannot be fetched (the
+     device cannot be reached, or the client cannot agree on algorithms
+     with it) nothing is asked: the client runs with no key for the host,
+     so it stops and its own message says why.
+   - A key a `@revoked` line names for the host is refused without
+     asking, with a message that says it is revoked.
+
+   The client reads no configuration file of its own (`ssh -F none`), so
+   nothing in your `~/.ssh/config` (a `KnownHostsCommand`, a shared
+   connection, another host name or user, a `ProxyJump`) applies to the
+   tab. The keys are written for each session into a new folder in your
+   temporary folder that only your account can open, and removed when
+   the session ends.
 
    **What this reaches depends on the client.** A current OpenSSH has
    itself dropped some of these algorithms, and refuses a whole option
