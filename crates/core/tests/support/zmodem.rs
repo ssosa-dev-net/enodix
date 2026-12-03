@@ -40,6 +40,28 @@ const CANFC32: u8 = 0x20;
 /// How long the device waits for the session at any one step.
 const PATIENCE: Duration = Duration::from_secs(10);
 
+/// A hex header, as `sz` and `rz` write theirs.
+pub fn hex_header(kind: u8, data: [u8; 4]) -> Vec<u8> {
+    let mut body = vec![kind];
+    body.extend_from_slice(&data);
+    let crc = crc16(&body);
+    body.extend_from_slice(&crc.to_be_bytes());
+    let mut out = b"**\x18B".to_vec();
+    for byte in body {
+        out.extend_from_slice(format!("{byte:02x}").as_bytes());
+    }
+    out.extend_from_slice(b"\r\n\x11");
+    out
+}
+
+/// The part file a receive writes for a file the sender states as `size`
+/// bytes, changed at `modified` (seconds; this device states 0):
+/// `.<name>.<key>.part`, the key the CRC-32 of `size mtime-octal`.
+pub fn part_file(name: &str, size: u64, modified: u64) -> String {
+    let key = crc32(format!("{size} {modified:o}").as_bytes());
+    format!(".{name}.{key:08x}.part")
+}
+
 /// CRC-32 (IEEE), bit by bit.
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
@@ -96,6 +118,11 @@ pub enum ZRole {
     Send(Vec<(String, Vec<u8>)>),
     /// `rz`: receives a batch.
     Receive,
+    /// A hostile `rz`: announces itself, then sends this many pairs of
+    /// ZRPOS(0) and ZACK(8192) in one go, each asking for a window of data
+    /// again, while it counts what the session sends it
+    /// ([`ZSeen::received`]).
+    Flood(usize),
 }
 
 /// How the device's side ended.
@@ -130,6 +157,8 @@ pub struct ZSeen {
     pub positions: Vec<u64>,
     /// What came after the device's side ended, for a short while.
     pub after: Vec<u8>,
+    /// [`ZRole::Flood`]: all the session sent it.
+    pub received: usize,
 }
 
 /// One decoded unit of a frame.
@@ -175,9 +204,14 @@ impl ZmodemDevice {
                 damaged: false,
                 oversized: false,
             };
+            let mut received = 0;
             let ended = match role {
                 ZRole::Send(files) => device.send(&files),
                 ZRole::Receive => device.receive(),
+                ZRole::Flood(pairs) => {
+                    received = device.flood(pairs);
+                    ZEnded::GaveUp("nothing: it only floods".into())
+                }
             };
             let after = if ended == ZEnded::Silent {
                 Vec::new()
@@ -192,6 +226,7 @@ impl ZmodemDevice {
                 files: device.files,
                 positions: device.positions,
                 after,
+                received,
             }
         })
     }
@@ -224,6 +259,42 @@ impl ZmodemDevice {
         }
     }
 
+    /// [`ZRole::Flood`]: returns how much the session sent, read until it
+    /// stays quiet for a second after the flood went.
+    fn flood(&mut self, pairs: usize) -> usize {
+        // Announced, and the flood only once the session asks (its
+        // ZRQINIT): before, it would all be terminal output.
+        self.hex_header(ZRINIT, [0, 0, 0, 0x23]);
+        let mut asked = Vec::new();
+        let deadline = Instant::now() + PATIENCE;
+        while !asked.windows(4).any(|run| run == b"\x18B00") {
+            match self.byte(deadline.saturating_duration_since(Instant::now())) {
+                Some(byte) => asked.push(byte),
+                None => return asked.len(),
+            }
+        }
+        let line = self.line.try_clone().unwrap();
+        let reading = std::thread::spawn(move || {
+            line.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let mut total = 0usize;
+            let mut buffer = [0u8; 65536];
+            while let Ok(count) = (&line).read(&mut buffer) {
+                if count == 0 {
+                    break;
+                }
+                total += count;
+            }
+            total
+        });
+        let mut flood = hex_header(ZRINIT, [0, 0, 0, 0x23]);
+        for _ in 0..pairs {
+            flood.extend(hex_header(ZRPOS, [0; 4]));
+            flood.extend(hex_header(ZACK, 8192u32.to_le_bytes()));
+        }
+        self.write(&flood);
+        asked.len() + reading.join().unwrap()
+    }
+
     fn drain(&mut self, limit: Duration) -> Vec<u8> {
         let deadline = Instant::now() + limit;
         let mut received = Vec::new();
@@ -245,16 +316,7 @@ impl ZmodemDevice {
     }
 
     fn hex_header(&mut self, kind: u8, data: [u8; 4]) {
-        let mut body = vec![kind];
-        body.extend_from_slice(&data);
-        let crc = crc16(&body);
-        body.extend_from_slice(&crc.to_be_bytes());
-        let mut out = b"**\x18B".to_vec();
-        for byte in body {
-            out.extend_from_slice(format!("{byte:02x}").as_bytes());
-        }
-        out.extend_from_slice(b"\r\n\x11");
-        self.write(&out);
+        self.write(&hex_header(kind, data));
     }
 
     fn binary_header(&mut self, kind: u8, data: [u8; 4]) {

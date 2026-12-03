@@ -1070,10 +1070,16 @@ block 1 as a NAK, as `sx` does; `VirtualDevice::line()`), the engine's unit
   refuses rather than cleans as YMODEM's `safe_name` does (empty, `.` and
   `..`, `/` or `\`, `:`, control characters and `<>"|?*`, a leading blank
   or a trailing dot or blank, Windows device names with any extension
-  including COM¹-³, over 255 bytes, not UTF-8): a refused name gets ZSKIP.
-  The size is the first decimal number (at most 20 digits; data beyond it
-  fails the transfer). The file is written to `.<name>.part` (`create_new`;
-  `.<name>.N.part` if taken) and, on ZEOF at its position, moved to a free
+  including COM¹-³, Unicode format characters (`invisible`: category Cf,
+  such as U+202E that turns text right to left, and U+2028/9), over
+  `MAX_NAME` = 236 bytes so that its part file fits 255, not UTF-8): a
+  refused name gets ZSKIP and the batch goes on. The size is the first
+  decimal number (at most 20 digits; data beyond it fails the transfer),
+  the time the octal one after it (0 if none). The file is written to
+  `.<name>.<key>.part`, the key `part_key(size, mtime)` = 8 hex digits of
+  the CRC-32 of `size mtime-octal` (`.<name>.part` when no size is
+  stated), with `create_new` (`.<name>.<key>.N.part` if taken), and, on
+  ZEOF at its position, moved to a free
   name claimed with `create_new` (`name (2).ext` and so on) by a rename
   over the empty claim. ZRPOS asks from `written`; ZDATA elsewhere, a
   damaged subpacket or a reply timeout send ZRPOS again (retries); a ZEOF
@@ -1081,21 +1087,48 @@ block 1 as a NAK, as `sx` does; `VirtualDevice::line()`), the engine's unit
   and the "OO" swallowed (1 s); ZCOMMAND fails the transfer ("asked to run
   a command"); ZCHALLENGE and ZFREECNT get ZACK; ZABORT, ZCAN and ZFERR are
   a cancel by the device; at most 10 000 files.
-  Resume (receiving), only with `resume`: a `.<name>.part` that
-  `symlink_metadata` says is a regular file no longer than the stated size
-  is opened (checked again once open) and ZRPOS asks from its length; on a
-  cut the part file stays (`kept`) if it holds anything. Otherwise, and
-  always without `resume`, a file cut short is removed, and an existing
-  part file is never opened.
+  Resume (receiving), only with `resume` and a stated size: exactly
+  `.<name>.<key>.part` (never a `.N.part`, never one of another size or
+  time) that `symlink_metadata` says is a regular file no longer than the
+  stated size is opened (checked again once open) and ZRPOS asks from its
+  length; on a cut the part file stays (`kept`) if it holds anything.
+  Otherwise, and always without `resume`, a file cut short is removed, and
+  an existing part file is never opened. What it cannot tell: a device
+  that states the same name, size and time as the file cut short is taken
+  for it (the user ticked the box for this folder).
   Offers: `OfferWatch` (one in the serial loop, one per SSH channel
   `pump`) scans output while no transfer runs for `**` ZDLE `B` and 14 hex
   digits with a right CRC-16, of type ZRQINIT (`sz`:
   `TransferDirection::Receive`) or ZRINIT (`rz`: `Send`), and reports
-  `SessionEvent::ZmodemOffer(direction)` after the output; the same
-  direction is not offered again within `OFFER_REPEAT` (30 s).
-  `SessionManager::refuse_zmodem(id)` (`Command::RefuseZmodem`) sends the
-  cancel only if an offer is pending, and resets the repeat, as starting a
-  transfer does. SSH: `ssh::pump` holds the transfer as `serial::run` does:
+  `SessionEvent::ZmodemOffer(direction)` after the output; no offer
+  within `OFFER_REPEAT` (30 s) of the last, whichever way, nor of a
+  refusal (`refused`); `started` clears both. An offer stays open
+  (`pending`, the time of the last ZMODEM header from the device) while
+  each chunk of output with text in it also holds a header, and for
+  `OFFER_LIVE` (15 s) after the last one: text alone (the prompt back) or
+  silence closes it. `SessionManager::refuse_zmodem(id)`
+  (`Command::RefuseZmodem`) sends the cancel only while it is open, so a
+  late Refuse puts no CAN and backspaces into the shell. The bar stays in
+  the window until answered.
+  Bounded (a security review's finding): `Transfer::received` keeps what
+  it was given in `unread` and reads it only while its `output` is under
+  `OUTPUT_ROOM` (32 KiB), `read_on` going on once that output is written;
+  `wants_input` says whether it read all. The sender clears its retries
+  only on a ZACK past the furthest acknowledged (`acked`), so ZRPOS(0) and
+  ZACK(8192) for ever fail it. Serial: the loop takes the reader's chunks
+  during a transfer only when `wants_input` and the writer is idle
+  (`Writer` counts its jobs, `written` a `Notify` from the writer thread),
+  so the reader stops at flow control's window. SSH: the channel is always
+  read (russh stops delivering to, and so sending for, a channel nobody
+  reads: gating the read on our own send deadlocked against a flooding
+  device), but data goes to the transfer only when `wants_input` and
+  `unsent` is empty; the rest is `parked`, and over `PARKED_MOST`
+  (256 KiB) the transfer gives up (`Transfer::give_up`); parked data
+  reaches the terminal once the transfer ended. A transfer asked for
+  while input is still queued (`unsent`, or the serial writer busy) waits
+  in `starting` until that is out, and SSH moves `unsent` into `held`, so
+  nothing typed before lands in its stream; cancelling it then ends it at
+  once. SSH: `ssh::pump` holds the transfer as `serial::run` does:
   channel data goes to it (never `link.output`, so it is not counted in
   the flow), ExtendedData still to the terminal, typed input is held,
   anti-idle text suppressed, its output queued as `Input::free`, its
@@ -1127,9 +1160,14 @@ block 1 as a NAK, as `sx` does; `VirtualDevice::line()`), the engine's unit
   `sz [<name> [<bytes>]]` and `rz` as that device, relayed over a local
   socket; `ServerQuirks::zmodem_seen`); `tests/serial_lrzsz.rs` adds `sz`
   (with and without `-8`), `rz`, and a resume from a part file against
-  lrzsz (the CI step now expects 11 tests). The smoke test's `zmodem` part
-  types `sz` and `rz` in the test SSH server's shell and refuses each
-  offer (a native folder dialog cannot be driven). Known limits: not over
+  lrzsz (the CI step now expects 11 tests). Bounds: the unit test
+  `a_device_asking_without_end_cannot_make_the_output_grow`, and a
+  flooding device on both transports (`ZRole::Flood(pairs)`, the shell's
+  `rzflood <pairs>`; `ZSeen::received`: what the session sent it), which
+  must fail the transfer having sent under 256 KiB (without the serial
+  gate it sent 7.6 MB). The smoke test's `zmodem` part types `sz` in the
+  test SSH server's shell and refuses its offer (one offer only: none
+  follows a refusal for 30 s; a native folder dialog cannot be driven). Known limits: not over
   telnet (no binary mode); positions are 32-bit (4 GiB); the sender never
   answers ZCRC (asked only with ZMCRC, which it never sets); an offer made
   before a session window took the session over is not shown there.

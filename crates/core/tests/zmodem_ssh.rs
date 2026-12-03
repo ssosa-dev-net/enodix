@@ -148,6 +148,40 @@ async fn sends_to_rz_and_a_refused_offer_stops_the_device() {
     assert_eq!(seen[1].ended, ZEnded::CancelledBySession);
 }
 
+/// A hostile `rz` floods the channel with requests for the same window,
+/// each acknowledged: the session reads it only as fast as it sends, so it
+/// holds little, and the transfer fails as the same data is asked for
+/// again and again; what it sent in all is a few windows.
+#[tokio::test]
+async fn a_flooding_rz_cannot_make_the_session_queue_without_end() {
+    let server = TestSshServer::start().await;
+    let manager = support::manager();
+    let (id, mut events) = open_shell(&manager, &server).await;
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("image.bin");
+    fs::write(&file, vec![0x55; 70_000]).unwrap();
+
+    manager.write(id, b"rzflood 20000\r".to_vec()).unwrap();
+    assert_eq!(offered(&mut events).await, TransferDirection::Send);
+    manager
+        .start_transfer(id, request(TransferAction::Send(vec![file])))
+        .await
+        .unwrap();
+    let status = until_ended(&mut events).await;
+    assert!(
+        matches!(status.state, TransferState::Failed { .. }),
+        "{status:?}"
+    );
+    // The rest of the flood reaches the terminal; then the prompt.
+    output_ending_with(&mut events, PROMPT).await;
+    let seen = seen_once(&server).await;
+    assert!(
+        seen[0].received < 256 * 1024,
+        "the session sent {} bytes",
+        seen[0].received
+    );
+}
+
 #[tokio::test]
 async fn only_zmodem_runs_over_ssh() {
     let server = TestSshServer::start().await;

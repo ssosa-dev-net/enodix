@@ -7,5 +7,6 @@ New
   folder. A transfer the device asks to go on with resumes where it
   stopped, and a receive cut short can be kept and resumed, if you tick
   the box for it. A file name the device gives that is not a plain name in
-  the folder (a path, `..`, a drive, a Windows device name) is skipped, and
+  the folder (a path, `..`, a drive, a Windows device name, characters that
+  disguise it) is skipped, and
   no received file replaces one already there [135].

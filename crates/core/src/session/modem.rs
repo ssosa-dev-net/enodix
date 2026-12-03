@@ -346,7 +346,18 @@ pub(super) struct Transfer {
     cancels: usize,
     /// Bytes that came after the transfer ended: the terminal's again.
     leftover: Vec<u8>,
+    /// What the device sent that is not read yet: reading stops while
+    /// `output` holds [`OUTPUT_ROOM`] or more, so a device whose every
+    /// short header asks for a window of data cannot make the session queue
+    /// without end (#135). At most what one read of the line brought.
+    unread: Vec<u8>,
+    /// How much of `unread` is read.
+    unread_at: usize,
 }
+
+/// What a transfer queues for the device before it reads on: a ZMODEM
+/// window, escaped (at most twice its size), and some.
+pub(super) const OUTPUT_ROOM: usize = 32 * 1024;
 
 enum Side {
     Send(Sender),
@@ -429,6 +440,8 @@ impl Transfer {
             deadline: Instant::now(),
             cancels: 0,
             leftover: Vec::new(),
+            unread: Vec::new(),
+            unread_at: 0,
         })
     }
 
@@ -465,14 +478,37 @@ impl Transfer {
         self.deadline
     }
 
-    /// What the device sent.
+    /// What the device sent: read as far as the room for output allows,
+    /// the rest kept for [`Transfer::read_on`]. The sessions give it more
+    /// only once [`Transfer::wants_input`], so what it keeps is at most one
+    /// read of the line.
     pub(super) fn received(&mut self, bytes: &[u8], now: Instant) {
+        self.unread.drain(..self.unread_at);
+        self.unread_at = 0;
+        self.unread.extend_from_slice(bytes);
+        self.read_on(now);
+    }
+
+    /// Whether all the device sent is read: the session reads the line
+    /// again only then (and once what the transfer said is on its way).
+    pub(super) fn wants_input(&self) -> bool {
+        self.unread_at >= self.unread.len()
+    }
+
+    /// Reads on in what the device sent, until it is all read or the output
+    /// waiting for the device is [`OUTPUT_ROOM`] or more. The session calls
+    /// it once it has written that output.
+    pub(super) fn read_on(&mut self, now: Instant) {
+        if self.wants_input() {
+            return;
+        }
         let mut side = std::mem::replace(&mut self.side, Side::Send(Sender::new(Vec::new())));
-        for (at, &byte) in bytes.iter().enumerate() {
+        while self.unread_at < self.unread.len() && self.output.len() < OUTPUT_ROOM {
             if self.ended() {
-                self.leftover.extend_from_slice(&bytes[at..]);
                 break;
             }
+            let byte = self.unread[self.unread_at];
+            self.unread_at += 1;
             match &mut side {
                 Side::Send(sender) => sender.byte(self, byte, now),
                 Side::Receive(receiver) => receiver.byte(self, byte, now),
@@ -480,7 +516,7 @@ impl Transfer {
                 Side::ZmodemReceive(receiver) => receiver.byte(self, byte, now),
             }
         }
-        if !self.ended() {
+        if !self.ended() && self.wants_input() {
             if let Side::Receive(receiver) = &mut side {
                 receiver.after_input(self, now);
             }
@@ -512,6 +548,16 @@ impl Transfer {
         }
         self.output.extend(cancel_sequence());
         self.end(TransferState::Cancelled { by_device: false });
+        self.close_if_ended();
+    }
+
+    /// The session gives up on the device (it sends far more than it
+    /// takes): it is told to stop.
+    pub(super) fn give_up(&mut self, reason: impl Into<String>) {
+        if self.ended() {
+            return;
+        }
+        self.fail(reason);
         self.close_if_ended();
     }
 
@@ -604,6 +650,12 @@ impl Transfer {
         if !self.ended() {
             return;
         }
+        // What came after the end is the terminal's.
+        if let Some(rest) = self.unread.get(self.unread_at..) {
+            self.leftover.extend_from_slice(rest);
+        }
+        self.unread.clear();
+        self.unread_at = 0;
         match &mut self.side {
             Side::Receive(receiver) => receiver.discard_unfinished(),
             Side::ZmodemReceive(receiver) => {

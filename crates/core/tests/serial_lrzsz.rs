@@ -726,7 +726,21 @@ async fn zmodem_resumes_a_receive_from_lrzsz_sz() {
     fs::write(folder.join("image.bin"), &data).unwrap();
     let inbox = folder.join("inbox");
     fs::create_dir(&inbox).unwrap();
-    fs::write(inbox.join(".image.bin.part"), &data[..30_000]).unwrap();
+    // Named for the file `sz` states (its size and time), as the session
+    // names a part file it keeps.
+    let modified = fs::metadata(folder.join("image.bin"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let part = inbox.join(support::zmodem::part_file(
+        "image.bin",
+        data.len() as u64,
+        modified,
+    ));
+    fs::write(&part, &data[..30_000]).unwrap();
     let state = transfer_resuming(
         folder,
         TransferAction::Receive(inbox.clone()),
@@ -736,5 +750,5 @@ async fn zmodem_resumes_a_receive_from_lrzsz_sz() {
     .await;
     assert_eq!(state, TransferState::Done);
     assert_eq!(fs::read(inbox.join("image.bin")).unwrap(), data);
-    assert!(!inbox.join(".image.bin.part").exists());
+    assert!(!part.exists());
 }

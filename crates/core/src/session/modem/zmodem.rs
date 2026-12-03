@@ -81,8 +81,10 @@ const SUBPACKET: usize = 1024;
 const WINDOW: usize = 8 * SUBPACKET;
 /// A run of this many CAN bytes cancels, as lrzsz takes it.
 const CANCEL_RUN: usize = 5;
-/// The longest file name taken.
-const MAX_NAME: usize = 255;
+/// The longest file name taken: its part file, `.<name>.<key>.<n>.part`
+/// (19 bytes more), must fit the 255 bytes of a name on every system;
+/// a longer one is skipped, not the batch failed.
+const MAX_NAME: usize = 255 - 19;
 /// The most files one transfer takes.
 const MAX_FILES: usize = 10_000;
 /// How long a receiver waits for the sender's closing "OO".
@@ -91,9 +93,13 @@ const OVER_AND_OUT: Duration = Duration::from_secs(1);
 const FIN_TRIES: u32 = 3;
 /// How often a side that waits for the other to start asks again.
 const REQUEST_INTERVAL: Duration = Duration::from_secs(3);
-/// An offer of the same direction is not repeated within this long:
+/// No offer is made within this long of the last one or of a refusal:
 /// `rz` asks every ten seconds until it gives up.
 pub(super) const OFFER_REPEAT: Duration = Duration::from_secs(30);
+
+/// An offer is open while the device sent a ZMODEM header within this long
+/// (`sz` and `rz` say theirs again every ten seconds).
+const OFFER_LIVE: Duration = Duration::from_secs(15);
 
 /// A frame's header: its type and four bytes (a position, little endian,
 /// or flags, ZF0 last).
@@ -588,16 +594,24 @@ fn checked_header(bytes: &[u8], crc: Crc) -> Option<Header> {
 
 /// Watches a session's output, outside a transfer, for a device's `sz` or
 /// `rz` starting: a complete hex ZRQINIT (it sends) or ZRINIT (it
-/// receives) header with a right CRC, nothing less. The same offer is not
-/// made again within [`OFFER_REPEAT`].
+/// receives) header with a right CRC, nothing less. No offer is made
+/// within [`OFFER_REPEAT`] of the last one, whichever way, nor of a
+/// refusal.
+///
+/// An offer stays open (so that refusing it sends the device a cancel)
+/// only while the device still talks ZMODEM: until it sends text again (its
+/// program ended: the prompt) or [`OFFER_LIVE`] passes without a ZMODEM
+/// header from it (`sz` and `rz` say theirs again every ten seconds).
 #[derive(Debug, Default)]
 pub(in crate::session) struct OfferWatch {
     /// How much of `**` ZDLE `B` has been seen.
     prefix: usize,
     digits: Vec<u8>,
-    last: Option<(TransferDirection, Instant)>,
-    /// An offer made and not yet answered (a transfer, or a refusal).
-    pending: bool,
+    /// When the last offer was made, or refused.
+    last: Option<Instant>,
+    /// An offer made and not yet answered: when the device last sent a
+    /// ZMODEM header.
+    pending: Option<Instant>,
 }
 
 impl OfferWatch {
@@ -608,24 +622,54 @@ impl OfferWatch {
         bytes: &[u8],
         now: Instant,
     ) -> Option<TransferDirection> {
-        let mut found = None;
+        self.expire(now);
+        let (mut found, mut header, mut text) = (None, false, false);
         for &byte in bytes {
-            if let Some(direction) = self.byte(byte) {
-                found = Some(direction);
+            let outside = self.prefix == 0;
+            match self.byte(byte) {
+                Some(Seen::Offer(direction)) => {
+                    found = Some(direction);
+                    header = true;
+                }
+                Some(Seen::Header) => header = true,
+                None => text |= outside && self.prefix == 0 && (0x20..0x7f).contains(&byte),
+            }
+        }
+        if self.pending.is_some() {
+            if header {
+                // Still talking ZMODEM (`sz` starts each try with `rz`).
+                self.pending = Some(now);
+            } else if text {
+                // Text alone: its program is over.
+                self.pending = None;
             }
         }
         let direction = found?;
-        if let Some((last, at)) = self.last {
-            if last == direction && now.saturating_duration_since(at) < OFFER_REPEAT {
-                return None;
-            }
+        if self.pending.is_some() {
+            // Offered already: still open.
+            return None;
         }
-        self.last = Some((direction, now));
-        self.pending = true;
+        if self
+            .last
+            .is_some_and(|at| now.saturating_duration_since(at) < OFFER_REPEAT)
+        {
+            return None;
+        }
+        self.last = Some(now);
+        self.pending = Some(now);
         Some(direction)
     }
 
-    fn byte(&mut self, byte: u8) -> Option<TransferDirection> {
+    fn expire(&mut self, now: Instant) {
+        if self
+            .pending
+            .is_some_and(|at| now.saturating_duration_since(at) >= OFFER_LIVE)
+        {
+            self.pending = None;
+        }
+    }
+
+    fn byte(&mut self, byte: u8) -> Option<Seen> {
         if self.prefix < 4 {
             let expected = [ZPAD, ZPAD, ZDLE, ZHEX][self.prefix];
             if byte == expected {
@@ -653,13 +697,13 @@ impl OfferWatch {
             .collect();
         self.reset();
         let header = checked_header(&bytes, Crc::Sixteen)?;
-        match header.kind {
+        Some(match header.kind {
             // The device's `sz`: it sends, the app would receive.
-            ZRQINIT => Some(TransferDirection::Receive),
+            ZRQINIT => Seen::Offer(TransferDirection::Receive),
             // Its `rz`: it receives, the app would send.
-            ZRINIT => Some(TransferDirection::Send),
-            _ => None,
-        }
+            ZRINIT => Seen::Offer(TransferDirection::Send),
+            _ => Seen::Header,
+        })
     }
 
     fn reset(&mut self) {
@@ -667,12 +711,28 @@ impl OfferWatch {
         self.digits.clear();
     }
 
-    /// The user refused, or started a transfer: the next announcement is
-    /// offered again. Returns whether an offer was waiting.
-    pub(in crate::session) fn answered(&mut self) -> bool {
+    /// The user started a transfer: the next announcement is a new offer.
+    pub(in crate::session) fn started(&mut self) {
         self.last = None;
-        std::mem::take(&mut self.pending)
+        self.pending = None;
     }
+
+    /// The user refused: returns whether the offer is still open (the
+    /// device is then told to stop). Nothing is offered again for
+    /// [`OFFER_REPEAT`].
+    pub(in crate::session) fn refused(&mut self, now: Instant) -> bool {
+        self.expire(now);
+        self.last = Some(now);
+        self.pending.take().is_some()
+    }
+}
+
+/// A complete, checked hex header in a session's output.
+enum Seen {
+    /// One that starts a transfer: offered.
+    Offer(TransferDirection),
+    /// Any other: the device still talks ZMODEM.
+    Header,
 }
 
 // Sending.
@@ -708,6 +768,8 @@ pub(super) struct Sender {
     position: u64,
     /// The window in flight was sent on a ZACK, not on a ZRPOS.
     after_ack: bool,
+    /// The furthest the receiver acknowledged of this file.
+    acked: u64,
     tries: u32,
     asking_since: Instant,
 }
@@ -724,6 +786,7 @@ impl Sender {
             subpacket: SUBPACKET,
             position: 0,
             after_ack: false,
+            acked: 0,
             tries: 0,
             asking_since: Instant::now(),
         }
@@ -849,7 +912,13 @@ impl Sender {
                 if end != self.position {
                     return;
                 }
-                self.tries = 0;
+                // Only new ground clears the retries: a device that asks
+                // for the same data again and again, acknowledging it each
+                // time, runs out of them.
+                if end > self.acked {
+                    self.acked = end;
+                    self.tries = 0;
+                }
                 transfer.status.blocks += subpackets;
                 let moved = end.saturating_sub(from);
                 transfer.status.file_bytes = end;
@@ -919,6 +988,7 @@ impl Sender {
         transfer.send(&out);
         self.position = 0;
         self.after_ack = false;
+        self.acked = 0;
         self.phase = SendPhase::File;
         transfer.deadline = now + transfer.timeouts.reply;
     }
@@ -1033,9 +1103,26 @@ struct Incoming {
 impl Incoming {
     /// The part file for `name`: the one a transfer cut short left, to go
     /// on with when `resume`, else a new one. Never through a link.
-    fn open(folder: &Path, name: &str, size: Option<u64>, resume: bool) -> io::Result<Self> {
-        let part = folder.join(format!(".{name}.part"));
-        if resume {
+    ///
+    /// A part file is `.<name>.<key>.part`, the key the CRC-32 of the size
+    /// and time the sender stated (`size mtime-octal`): a transfer goes on
+    /// only with the part file of the same name, size and time, never with
+    /// one of another file that had the name (another version, another
+    /// device), nor with a `.<name>.<key>.<n>.part` (one made beside a part
+    /// file kept). A sender that states no size never resumes.
+    fn open(
+        folder: &Path,
+        name: &str,
+        stated: (Option<u64>, u64),
+        resume: bool,
+    ) -> io::Result<Self> {
+        let (size, modified) = stated;
+        let base = match size {
+            Some(size) => format!(".{name}.{}", part_key(size, modified)),
+            None => format!(".{name}"),
+        };
+        let part = folder.join(format!("{base}.part"));
+        if resume && size.is_some() {
             if let Ok(metadata) = fs::symlink_metadata(&part) {
                 let fits = size.is_none_or(|size| metadata.len() <= size);
                 if metadata.file_type().is_file() && fits {
@@ -1061,7 +1148,7 @@ impl Incoming {
             let part = if count == 1 {
                 part.clone()
             } else {
-                folder.join(format!(".{name}.{count}.part"))
+                folder.join(format!("{base}.{count}.part"))
             };
             match create_new(&part) {
                 Ok(file) => {
@@ -1140,6 +1227,11 @@ impl Incoming {
             folder.display()
         ))
     }
+}
+
+/// The key in a part file's name: what the sender stated of the file.
+fn part_key(size: u64, modified: u64) -> String {
+    format!("{:08x}", crc32(format!("{size} {modified:o}").as_bytes()))
 }
 
 /// Opens an existing file to write to, never through a link: on Unix
@@ -1353,16 +1445,22 @@ impl Receiver {
             .position(|&byte| byte == 0)
             .unwrap_or(info.len());
         let given = &info[..name_end];
-        let size = info.get(name_end + 1..).and_then(|rest| {
-            let digits: Vec<u8> = rest
+        // `size mtime-octal ...`: the first two numbers.
+        let rest = info.get(name_end + 1..).unwrap_or_default();
+        fn number(from: &[u8], radix: u32, longest: usize) -> (Option<u64>, &[u8]) {
+            let from = &from[from.iter().take_while(|byte| **byte == b' ').count()..];
+            let digits = from
                 .iter()
-                .copied()
-                .skip_while(|byte| *byte == b' ')
-                .take_while(u8::is_ascii_digit)
-                .take(20)
-                .collect();
-            std::str::from_utf8(&digits).ok()?.parse::<u64>().ok()
-        });
+                .take_while(|byte| char::from(**byte).is_digit(radix))
+                .count();
+            let value = std::str::from_utf8(&from[..digits.min(longest)])
+                .ok()
+                .and_then(|digits| u64::from_str_radix(digits, radix).ok());
+            (value, &from[digits..])
+        }
+        let (size, rest) = number(rest, 10, 20);
+        let (modified, _) = number(rest, 8, 22);
+        let modified = modified.unwrap_or(0);
         let name = match checked_name(given) {
             Ok(name) => name,
             Err(reason) => {
@@ -1376,7 +1474,7 @@ impl Receiver {
                 return;
             }
         };
-        let incoming = match Incoming::open(&self.folder, &name, size, self.resume) {
+        let incoming = match Incoming::open(&self.folder, &name, (size, modified), self.resume) {
             Ok(incoming) => incoming,
             Err(error) => {
                 return transfer.fail(format!(
@@ -1547,6 +1645,9 @@ pub(super) fn checked_name(given: &[u8]) -> Result<String, &'static str> {
     {
         return Err("characters a file name cannot have");
     }
+    if name.chars().any(invisible) {
+        return Err("invisible characters (such as one that turns text right to left)");
+    }
     if name.ends_with(['.', ' ']) || name.starts_with(' ') {
         return Err("a name that starts with a blank or ends in a dot or blank");
     }
@@ -1565,6 +1666,37 @@ pub(super) fn checked_name(given: &[u8]) -> Result<String, &'static str> {
         return Err("a device name on Windows");
     }
     Ok(name.to_string())
+}
+
+/// Unicode's format characters (category Cf: the direction overrides and
+/// isolates, zero-width ones, the byte order mark, tags) and the line and
+/// paragraph separators: a name holding one can show as another name
+/// (`exe.txt` written right to left).
+fn invisible(char: char) -> bool {
+    matches!(
+        u32::from(char),
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x2028..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
 }
 
 #[cfg(test)]
@@ -1684,10 +1816,23 @@ mod tests {
         assert_eq!(found, Some(TransferDirection::Receive));
         // Not again straight away: `sz` and `rz` repeat themselves.
         assert_eq!(watch.output(&sz, now + Duration::from_secs(5)), None);
-        assert!(watch.answered());
-        assert!(!watch.answered());
         let rz = hex_header(Header::flags(ZRINIT, CANFDX | CANOVIO | CANFC32));
-        assert_eq!(watch.output(&rz, now), Some(TransferDirection::Send));
+        // Nor the other way while the first is open.
+        assert_eq!(watch.output(&rz, now + Duration::from_secs(6)), None);
+        assert!(watch.refused(now + Duration::from_secs(7)));
+        assert!(!watch.refused(now + Duration::from_secs(7)));
+        // A refusal holds offers back too, whichever way.
+        assert_eq!(watch.output(&rz, now + Duration::from_secs(20)), None);
+        assert_eq!(
+            watch.output(&rz, now + Duration::from_secs(40)),
+            Some(TransferDirection::Send)
+        );
+        // Taken up: the next is offered at once.
+        watch.started();
+        assert_eq!(
+            watch.output(&sz, now + Duration::from_secs(41)),
+            Some(TransferDirection::Receive)
+        );
 
         let mut watch = OfferWatch::default();
         let mut cut = rz.clone();
@@ -1700,6 +1845,29 @@ mod tests {
         assert_eq!(watch.output(b"**B0100000023be50\r\n", now), None);
         // Other headers are no offer.
         assert_eq!(watch.output(&hex_header(Header::at(ZRPOS, 0)), now), None);
+    }
+
+    /// Refusing sends the device a cancel only while its `sz` or `rz` still
+    /// runs: not once it printed its prompt again, nor once it went quiet.
+    #[test]
+    fn an_offer_closes_when_the_device_is_done_with_zmodem() {
+        let now = Instant::now();
+        let sz = hex_header(Header::at(ZRQINIT, 0));
+        let mut watch = OfferWatch::default();
+        assert!(watch.output(&sz, now).is_some());
+        // Its repeats keep it open, past the time it would close alone.
+        assert_eq!(watch.output(&sz, now + Duration::from_secs(10)), None);
+        assert_eq!(watch.output(&sz, now + Duration::from_secs(20)), None);
+        assert!(watch.refused(now + Duration::from_secs(30)));
+
+        let mut watch = OfferWatch::default();
+        assert!(watch.output(&sz, now).is_some());
+        watch.output(b"\r\nuser@device:~$ ", now + Duration::from_secs(1));
+        assert!(!watch.refused(now + Duration::from_secs(2)));
+
+        let mut watch = OfferWatch::default();
+        assert!(watch.output(&sz, now).is_some());
+        assert!(!watch.refused(now + OFFER_LIVE));
     }
 
     #[test]
@@ -1751,6 +1919,21 @@ mod tests {
             );
         }
         assert!(checked_name(&[b'a'; 256]).is_err());
+        // Too long for its part file beside it: skipped, not failed.
+        assert!(checked_name(&[b'a'; MAX_NAME + 1]).is_err());
+        assert!(checked_name(&[b'a'; MAX_NAME]).is_ok());
+        // Shown as another name: `report\u{202E}fdp.exe` reads
+        // `reportexe.pdf`.
+        for name in [
+            "report\u{202E}fdp.exe",
+            "a\u{200B}b.txt",
+            "\u{FEFF}bom.txt",
+            "iso\u{2066}late.txt",
+            "line\u{2028}break.txt",
+            "tag\u{E0041}.txt",
+        ] {
+            assert!(checked_name(name.as_bytes()).is_err(), "{name:?}");
+        }
         for name in [
             &b"ios.bin"[..],
             b".hidden",
@@ -1780,6 +1963,47 @@ mod tests {
         .unwrap();
         transfer.start(Instant::now());
         transfer
+    }
+
+    /// A device that answers every window with ZRPOS(0) and ZACK of the
+    /// window, in one long burst: the transfer never queues much more than
+    /// [`OUTPUT_ROOM`] before it is written, keeps no more than the burst,
+    /// and gives up, as the same data is asked for again and again.
+    #[test]
+    fn a_device_asking_without_end_cannot_make_the_output_grow() {
+        let folder = tempfile::tempdir().unwrap();
+        let source = folder.path().join("image.bin");
+        fs::write(&source, vec![7; 70_000]).unwrap();
+        let mut transfer = transfer(TransferAction::Send(vec![source]), false);
+        let now = Instant::now();
+        let mut burst = hex_header(Header::flags(ZRINIT, CANFDX | CANOVIO | CANFC32));
+        for _ in 0..5000 {
+            burst.extend(hex_header(Header::at(ZRPOS, 0)));
+            burst.extend(hex_header(Header::at(ZACK, 8192)));
+        }
+        transfer.received(&burst, now);
+        let mut most = 0;
+        let mut rounds = 0;
+        loop {
+            let output = transfer.take_output();
+            most = most.max(output.len());
+            if transfer.ended() || transfer.wants_input() {
+                break;
+            }
+            rounds += 1;
+            assert!(rounds < 1000, "never stops");
+            // Written: it reads on.
+            transfer.read_on(now);
+        }
+        assert!(
+            most <= super::super::OUTPUT_ROOM + 3 * WINDOW,
+            "{most} bytes queued at once"
+        );
+        assert!(
+            matches!(transfer.status.state, TransferState::Failed { .. }),
+            "{:?}",
+            transfer.status.state
+        );
     }
 
     /// Random bytes, and frames with random fields, damaged at random:

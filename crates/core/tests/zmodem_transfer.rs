@@ -18,7 +18,10 @@ use enodix_core::session::{
     TransferDirection, TransferRequest, TransferState, TransferStatus, TransferTimeouts,
 };
 use support::serial::{VirtualDevice, VirtualSerialPorts};
-use support::zmodem::{ZEnded, ZFaults, ZRole, ZSeen, ZmodemDevice, ZFILE, ZRPOS, ZSKIP};
+use support::zmodem::{
+    hex_header, part_file, ZEnded, ZFaults, ZRole, ZSeen, ZmodemDevice, ZACK, ZFILE, ZRINIT, ZRPOS,
+    ZSKIP,
+};
 use support::{known_hosts, next_state, output_ending_with, WAIT};
 use tempfile::TempDir;
 
@@ -336,15 +339,48 @@ async fn a_device_never_writes_a_file_unasked() {
     assert!(listing(&inbox).is_empty());
     assert_eq!(listing(console.folder.path()), ["inbox"]);
 
-    // Turned down: the device is told to stop, and its next start is
-    // offered again.
+    // Its prompt is back, so its program is over: turning the offer down
+    // now sends it nothing (a cancel and backspaces would land in its
+    // shell).
     console.manager.refuse_zmodem(console.id).unwrap();
-    let said = console.device.received_ending_with(&[0x08; 8]).await;
-    assert!(said.windows(5).any(|run| run == [0x18; 5]), "{said:?}");
+    console.device.send(b"ls\r\n").unwrap();
+    output_ending_with(&mut console.events, b"ls\r\n").await;
+    let line = console.device.line().unwrap();
+    line.set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let said = tokio::task::spawn_blocking(move || {
+        let mut said = Vec::new();
+        let mut buffer = [0u8; 4096];
+        while let Ok(count) = std::io::Read::read(&mut &line, &mut buffer) {
+            if count == 0 {
+                break;
+            }
+            said.extend_from_slice(&buffer[..count]);
+        }
+        said
+    })
+    .await
+    .unwrap();
+    assert!(!said.contains(&0x18), "{said:?}");
+}
+
+/// An offer still open is turned down: the device is told to stop, and
+/// for a while no other start of it is offered, whichever way.
+#[tokio::test]
+async fn a_refused_offer_stops_the_device_and_holds_back_the_next() {
+    let mut console = console().await;
     let rz = console.device(ZRole::Receive, ZFaults::default());
     assert_eq!(console.offered().await, TransferDirection::Send);
     console.manager.refuse_zmodem(console.id).unwrap();
     assert_eq!(device_saw(rz).await.ended, ZEnded::CancelledBySession);
+    console.settle().await;
+    // Its `sz` straight after: shown, not offered.
+    console
+        .device
+        .send(&hex_header(support::zmodem::ZRQINIT, [0; 4]))
+        .unwrap();
+    let offered = tokio::time::timeout(Duration::from_secs(1), console.offered()).await;
+    assert!(offered.is_err(), "offered again at once");
 }
 
 #[tokio::test]
@@ -401,7 +437,7 @@ async fn no_offer_without_a_whole_announcement() {
 async fn names_that_leave_the_folder_are_skipped() {
     let mut console = console().await;
     let inbox = console.inbox();
-    let hostile = [
+    let hostile: Vec<String> = [
         "../escaped.txt",
         "/etc/cron.d/job",
         "C:\\Windows\\evil.dll",
@@ -410,10 +446,17 @@ async fn names_that_leave_the_folder_are_skipped() {
         "NUL.txt",
         "..",
         "file.txt:stream",
-    ];
+        // Shows as `reportexe.pdf`.
+        "report\u{202E}fdp.exe",
+    ]
+    .iter()
+    .map(ToString::to_string)
+    // Too long for its part file: skipped, the batch goes on.
+    .chain(["a".repeat(240)])
+    .collect();
     let mut files: Vec<(String, Vec<u8>)> = hostile
         .iter()
-        .map(|name| (name.to_string(), b"nope".to_vec()))
+        .map(|name| (name.clone(), b"nope".to_vec()))
         .collect();
     files.push(("fine.txt".into(), b"yes".to_vec()));
     let device = console.device(ZRole::Send(files), ZFaults::default());
@@ -442,7 +485,7 @@ async fn a_link_in_the_folder_is_never_written_through() {
     fs::write(&outside, b"keep").unwrap();
     std::os::unix::fs::symlink(&outside, inbox.join("target.txt")).unwrap();
     // A part file that is a link, offered for resuming.
-    std::os::unix::fs::symlink(&outside, inbox.join(".target.txt.part")).unwrap();
+    std::os::unix::fs::symlink(&outside, inbox.join(part_file("target.txt", 3, 0))).unwrap();
     let device = console.device(
         ZRole::Send(vec![("target.txt".into(), b"new".to_vec())]),
         ZFaults::default(),
@@ -624,7 +667,7 @@ async fn a_receive_cut_short_resumes_only_when_the_user_agreed() {
     let statuses = until_ended(&mut console.events).await;
     let last = statuses.last().unwrap();
     assert!(matches!(last.state, TransferState::Failed { .. }));
-    let part = inbox.join(".image.bin.part");
+    let part = inbox.join(part_file("image.bin", data.len() as u64, 0));
     assert_eq!(last.kept, vec![part.clone()]);
     device_saw(device).await;
     console.settle().await;
@@ -649,6 +692,26 @@ async fn a_receive_cut_short_resumes_only_when_the_user_agreed() {
     assert_eq!(seen.positions[0], 0);
     assert_eq!(fs::read(&part).unwrap(), had);
     assert_eq!(fs::read(inbox.join("image.bin")).unwrap(), data);
+    fs::remove_file(inbox.join("image.bin")).unwrap();
+
+    // Resuming, but another file of that name (another size): from the
+    // start, the part file left as it is.
+    let other = contents(30_000, 9);
+    let device = console.device(
+        ZRole::Send(vec![("image.bin".into(), other.clone())]),
+        ZFaults::default(),
+    );
+    console.offered().await;
+    console
+        .start(TransferAction::Receive(inbox.clone()), true, QUICK)
+        .await;
+    let statuses = until_ended(&mut console.events).await;
+    assert_eq!(statuses.last().unwrap().state, TransferState::Done);
+    let seen = device_saw(device).await;
+    console.settle().await;
+    assert_eq!(seen.positions[0], 0);
+    assert_eq!(fs::read(&part).unwrap(), had);
+    assert_eq!(fs::read(inbox.join("image.bin")).unwrap(), other);
     fs::remove_file(inbox.join("image.bin")).unwrap();
 
     // Resuming: asked from where the part file stops, then complete.
@@ -810,4 +873,62 @@ async fn a_device_that_never_starts_fails_it_in_time() {
     let said = console.device.received_ending_with(&[0x08; 8]).await;
     assert!(said.starts_with(b"**\x18B01"), "{said:?}");
     let _ = (ZFILE, ZRPOS);
+}
+
+/// A hostile `rz` that never reads and floods the session with requests
+/// for the same window, each acknowledged: every one would be a window of
+/// data to queue. The session reads the device only as fast as it writes
+/// to it, so it holds little, and the transfer fails, as the same data is
+/// asked for again and again; what it wrote in all is a few windows.
+#[tokio::test]
+async fn a_device_flooding_requests_cannot_make_the_session_queue_without_end() {
+    let mut console = console().await;
+    let source = console.write_file("image.bin", &contents(70_000, 3));
+    let line = console.device.line().unwrap();
+    let mut flood = hex_header(ZRINIT, [0, 0, 0, 0x23]);
+    for _ in 0..20_000 {
+        flood.extend(hex_header(ZRPOS, [0; 4]));
+        flood.extend(hex_header(ZACK, 8192u32.to_le_bytes()));
+    }
+    let flooding = {
+        let line = line.try_clone().unwrap();
+        std::thread::spawn(move || {
+            // Blocks while the session does not read; ends once it does
+            // (the rest reaches the terminal after the transfer).
+            let _ = std::io::Write::write_all(&mut &line, &flood);
+        })
+    };
+    console
+        .start(TransferAction::Send(vec![source]), false, QUICK)
+        .await;
+    let statuses = until_ended(&mut console.events).await;
+    let last = statuses.last().unwrap();
+    assert!(
+        matches!(last.state, TransferState::Failed { .. }),
+        "{last:?}"
+    );
+    // Only now does the device read: all the session sent.
+    line.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let reading = tokio::task::spawn_blocking(move || {
+        let mut total = 0usize;
+        let mut buffer = [0u8; 65536];
+        while let Ok(count) = std::io::Read::read(&mut &line, &mut buffer) {
+            if count == 0 {
+                break;
+            }
+            total += count;
+        }
+        total
+    });
+    while let Ok(Some(event)) =
+        tokio::time::timeout(Duration::from_millis(500), console.events.next()).await
+    {
+        if let SessionEvent::Output(bytes) = event {
+            console.events.acknowledge(bytes.len());
+        }
+    }
+    let total = reading.await.unwrap();
+    assert!(total < 256 * 1024, "the session wrote {total} bytes");
+    flooding.join().unwrap();
 }

@@ -904,25 +904,31 @@ sizes, checks each piece with a 32-bit CRC, and goes on where it stopped.
   **Refuse** tells the device's program to stop. Nothing is written before
   you press Start: a device cannot make the app save a file by itself.
   Only the program's full announcement makes the offer, not stray bytes
-  that look like a part of it, and the same offer is not repeated for
-  half a minute.
+  that look like a part of it, and no other offer follows for half a
+  minute (nor after you refuse one). Once the program is over (the
+  device prints its prompt again, or stays quiet for 15 seconds),
+  **Refuse** sends it nothing, so no stray bytes reach the shell.
 - **Or start from the menu.** **Send file…** or **Receive file…** with
   ZMODEM works too, once `rz` or `sz` runs on the device: what you type is
   held while a transfer runs, so start the device's program first.
 - **File names stay in the folder.** A name the device gives is used only
   if it is a plain file name: one with a folder in it (`/`, `\`, `..`), a
   drive (`C:`), a Windows device name (`NUL`, `COM1`), control characters
-  or `<>:"|?*`, or a trailing dot or blank is skipped, and the bar lists
-  it. A file never replaces one already there: `config.txt` becomes
+  or `<>:"|?*`, invisible characters (such as one that turns text right to
+  left, so that `exe.pdf` shows), a trailing dot or blank, or more than
+  236 bytes is skipped, and the bar lists it; the other files still
+  come. A file never replaces one already there: `config.txt` becomes
   `config (2).txt`. A device that asks to run a command on your computer
   (ZMODEM can) has the transfer cancelled.
 - **Resuming.** Sending, a device that already has the start of the file
   (`rz` with resume) is sent the rest only. Receiving, tick **Keep a file
   cut short, and go on with it the next time it is sent**: a file cut short
-  is then kept as `.<name>.part` in the folder, and the next receive of the
-  same name with the box ticked asks the device for the rest. Without the
-  box, a file cut short is removed and a part file left from before is not
-  touched.
+  is then kept as `.<name>.<key>.part` in the folder (the key stands for
+  the size and date the device gave), and the next receive with the box
+  ticked of the same name, size and date asks the device for the rest. A
+  file of that name with another size or date starts afresh, and the part
+  file is left alone. Without the box, a file cut short is removed and a
+  part file left from before is not touched.
 - **Damage and timeouts.** A damaged piece makes the app ask for the file
   again from where it stands, up to 10 times in a row; a device that
   stops for 10 seconds at a time, or does not start within a minute, ends

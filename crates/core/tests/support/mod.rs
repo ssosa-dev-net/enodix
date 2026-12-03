@@ -1894,14 +1894,17 @@ impl ScriptedShell {
             }
             Some("drop") => return Err(russh::Error::Disconnect),
             // ZMODEM (#135): `sz [<name> [<bytes>]]` sends a file of that
-            // many bytes, `rz` receives, each a device of
-            // `support::zmodem` the channel is relayed to until it ends.
-            Some(program @ ("sz" | "rz")) => {
+            // many bytes, `rz` receives, `rzflood <pairs>` is a hostile
+            // `rz` (`ZRole::Flood`), each a device of `support::zmodem`
+            // the channel is relayed to until it ends.
+            Some(program @ ("sz" | "rz" | "rzflood")) => {
                 let role = if program == "sz" {
                     let name = words.next().unwrap_or("notes.txt").to_string();
                     let length: usize = words.next().and_then(|n| n.parse().ok()).unwrap_or(3000);
                     let data = (0..length).map(|index| (index * 13 % 256) as u8).collect();
                     zmodem::ZRole::Send(vec![(name, data)])
+                } else if program == "rzflood" {
+                    zmodem::ZRole::Flood(words.next().and_then(|n| n.parse().ok()).unwrap_or(1000))
                 } else {
                     zmodem::ZRole::Receive
                 };
