@@ -1,5 +1,6 @@
-//! Locking the vault again while the app runs (#96): on demand, and once
-//! the user has given the app no input for a while.
+//! Locking the vault again while the app runs (#96): on demand, once the
+//! user has given the app no input for a while, and when the computer locks
+//! or goes to sleep.
 //!
 //! Locking wipes what an unlock gave: the vault's key and every profile and
 //! secret read from it ([`ActiveStore::lock`]), the logins sessions keep for
@@ -20,8 +21,13 @@
 //! time asleep on every system (Linux), the wall clock does, so either one
 //! past the wait locks. What counts as input (keys, clicks, the terminal's
 //! typing) is the interface's to say; nothing here looks at the system.
+//!
+//! Likewise the computer locking or going to sleep is the caller's to
+//! notice (the shell watches the system for it): it calls
+//! [`VaultLocker::computer_locked`], which locks if the user wants that
+//! ([`VaultLocker::set_lock_with_computer`]).
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -65,18 +71,23 @@ pub struct VaultLocker {
     sessions: SessionManager,
     /// Minutes without input before the vault locks; 0: never.
     idle_minutes: AtomicU32,
+    /// The vault locks when the computer locks or sleeps.
+    with_computer: AtomicBool,
     last_input: Mutex<Moment>,
     hooks: Mutex<Vec<Hook>>,
 }
 
 impl VaultLocker {
     /// The locker of `store`, dropping the logins `sessions` keep when it
-    /// locks. The idle lock is off until [`Self::set_idle_minutes`].
+    /// locks. The idle lock is off until [`Self::set_idle_minutes`], and
+    /// so is the lock with the computer until
+    /// [`Self::set_lock_with_computer`].
     pub fn new(store: Arc<ActiveStore>, sessions: SessionManager) -> Self {
         Self {
             store,
             sessions,
             idle_minutes: AtomicU32::new(0),
+            with_computer: AtomicBool::new(false),
             last_input: Mutex::new(Moment::now()),
             hooks: Mutex::new(Vec::new()),
         }
@@ -123,6 +134,27 @@ impl VaultLocker {
     /// The minutes without input before the vault locks; 0: never.
     pub fn idle_minutes(&self) -> u32 {
         self.idle_minutes.load(Ordering::Relaxed)
+    }
+
+    /// Whether the vault locks when the computer locks or goes to sleep.
+    pub fn set_lock_with_computer(&self, on: bool) {
+        self.with_computer.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether the vault locks when the computer locks or goes to sleep.
+    pub fn locks_with_computer(&self) -> bool {
+        self.with_computer.load(Ordering::Relaxed)
+    }
+
+    /// The computer's session locked or the computer is going to sleep:
+    /// locks the vault as [`Self::lock`] does, if the user wants that and
+    /// it is unlocked. Whether it locked it now. Nothing here tells the
+    /// two apart, or looks at the system: the caller noticed.
+    pub fn computer_locked(&self) -> bool {
+        if !self.locks_with_computer() || self.store.status() != VaultStatus::Unlocked {
+            return false;
+        }
+        self.lock().unwrap_or(false)
     }
 
     /// The user gave the app input now.

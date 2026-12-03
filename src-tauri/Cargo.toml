@@ -53,6 +53,12 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 # Tauri's webview uses.
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
+# The computer locking or going to sleep (#96): a hidden window's session
+# and power notifications.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = "2.0"
+# logind's Lock and PrepareForSleep signals (#96). The same zbus 5 that
+# tauri-plugin-opener brings, with its default features: nothing new.
+zbus = "5"

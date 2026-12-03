@@ -4644,8 +4644,36 @@ async function lockWhileRunning({ current, step }) {
   await until("the idle lock saved as never", () =>
     preferencesSay("vault_lock_minutes: 0"),
   );
-  await closePreferences(evaluate);
   step("the idle lock's minutes were set in Preferences and written");
+
+  // Locking when the computer locks or sleeps (#96): on as it starts,
+  // turned off and on again, each written. The run cannot lock the
+  // computer itself: the shell's tests give it those events.
+  const withComputer = `${PREFERENCES} [name=vault-lock-with-computer]`;
+  const withComputerChecked = () =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(withComputer)})?.checked ?? null`,
+    );
+  await until("the lock with the computer shown", () => shown(withComputer));
+  const label = await evaluate(
+    `document.querySelector(${JSON.stringify(withComputer)}).closest("label").textContent`,
+  );
+  if (!label.includes("Lock when the computer locks or sleeps"))
+    fail(`the lock with the computer reads "${label}"`);
+  if ((await withComputerChecked()) !== true)
+    fail("locking with the computer is not on as it starts");
+  await mouseClick(evaluate, withComputer);
+  await until("the lock with the computer saved as off", () =>
+    preferencesSay("vault_lock_with_computer: false"),
+  );
+  if ((await withComputerChecked()) !== false)
+    fail("the lock with the computer still shows on");
+  await mouseClick(evaluate, withComputer);
+  await until("the lock with the computer saved as on", () =>
+    preferencesSay("vault_lock_with_computer: true"),
+  );
+  await closePreferences(evaluate);
+  step("locking with the computer showed on, was turned off and on, written");
 }
 
 const NEW_MASTER_PASSWORD = "smoke n3w master password";

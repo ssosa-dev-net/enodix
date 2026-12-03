@@ -432,6 +432,9 @@ right_panel_hidden: true
             guard_outside_production: true,
             check_for_updates: false,
             vault_lock_minutes: 0,
+            // A file written before #96's second part locks with the
+            // computer: the default.
+            vault_lock_with_computer: true,
             reconnect_restored_tabs: false,
             bell: Bell::Mark,
             left_panel_width: 512,

@@ -391,8 +391,9 @@ vault]` and JobTab's `[data-job-python-preferences]` call
   `followUserInput()` (App, SessionWindow, Detached) reports keydown,
   pointerdown and wheel to `vault_user_input` at most every
   `INPUT_REPORT_MS` (30 s) for the idle lock (`credentials.md`).
-  Preferences' `VaultSection` has `[name=vault-lock-minutes]` while the
-  vault is on.
+  Preferences' `VaultSection` has `[name=vault-lock-minutes]` and the
+  checkbox `[name=vault-lock-with-computer]` ("Lock when the computer locks
+  or sleeps", on by default) while the vault is on.
   Actions: `TerminalSession.actions()` → `SessionAction[]` (module
   type of `SessionMenu.svelte`: `id`, `label`, `shortcut`, `title`,
   `disabled`, `attributes`, `run`), shown by `SessionMenu`

@@ -301,6 +301,12 @@ pub struct Preferences {
     /// Minutes without input after which the vault locks itself (#96),
     /// `0..=MAX_IDLE_LOCK_MINUTES`; 0 (as it starts): never.
     pub vault_lock_minutes: u32,
+    /// The vault locks when the computer's session locks or the computer
+    /// goes to sleep (#96). On as it starts: it only matters once the vault
+    /// is on, a lock keeps every session connected, and a computer locked
+    /// or asleep is one the user has walked away from. The shell watches
+    /// the system; the core only locks (`VaultLocker::computer_locked`).
+    pub vault_lock_with_computer: bool,
     /// The side view the rail shows (`left_panel_width` is its width and
     /// `left_panel_hidden` whether it is folded away).
     pub side_view: SideView,
@@ -377,6 +383,7 @@ impl Default for Preferences {
             reconnect_restored_tabs: false,
             check_for_updates: true,
             vault_lock_minutes: 0,
+            vault_lock_with_computer: true,
             side_view: SideView::Hosts,
             left_panel_width: DEFAULT_LEFT_PANEL_WIDTH,
             left_panel_hidden: false,
@@ -438,6 +445,8 @@ impl Preferences {
                 .unwrap_or(defaults.check_for_updates),
             vault_lock_minutes: read_number(&mapping, "vault_lock_minutes", u32::MAX)
                 .unwrap_or(defaults.vault_lock_minutes),
+            vault_lock_with_computer: read(&mapping, "vault_lock_with_computer")
+                .unwrap_or(defaults.vault_lock_with_computer),
             side_view: read(&mapping, "side_view").unwrap_or(defaults.side_view),
             left_panel_width: read_number(&mapping, "left_panel_width", u16::MAX)
                 .unwrap_or(defaults.left_panel_width),
@@ -508,6 +517,10 @@ impl Preferences {
         );
         put("check_for_updates", preferences.check_for_updates.into());
         put("vault_lock_minutes", preferences.vault_lock_minutes.into());
+        put(
+            "vault_lock_with_computer",
+            preferences.vault_lock_with_computer.into(),
+        );
         put(
             "side_view",
             serde_norway::to_value(preferences.side_view).map_err(io::Error::other)?,

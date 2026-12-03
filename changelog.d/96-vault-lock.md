@@ -12,5 +12,4 @@ Security
   reconnect whose login is stored asks for the master password first, one
   whose password was typed asks for it again. A job already running
   finishes its hosts, and `enodix-cli tunnel` chains keep what they read
-  until they end. Locking when the computer locks or sleeps is still to
-  come [96].
+  until they end [96].

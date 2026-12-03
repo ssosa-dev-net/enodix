@@ -12,6 +12,7 @@ use tempfile::TempDir;
 
 use super::app::TestApp;
 use super::support::{TestSshServer, PASSWORD, PROMPT, USERNAME};
+use crate::computer_lock::ComputerEvent;
 
 const MASTER: &str = "correct horse battery staple";
 
@@ -103,4 +104,102 @@ fn input_from_a_window_is_taken_and_the_vault_off_cannot_be_locked() {
     let refused = app.invoke("vault_lock", json!({})).unwrap_err();
     assert_eq!(refused["kind"], "failed", "{refused}");
     assert_eq!(app.call("vault_status", json!({})), "off");
+}
+
+/// The vault turned on in a fresh app, unlocked.
+fn app_with_the_vault_on() -> (TestApp, std::sync::RwLockWriteGuard<'static, ()>) {
+    // Locking forgets the key passphrases the process remembers: no other
+    // test's app relies on them meanwhile.
+    let (app, saver) = TestApp::owning_saver();
+    app.call(
+        "vault_turn_on",
+        json!({ "password": MASTER, "repeated": MASTER }),
+    );
+    assert_eq!(app.call("vault_status", json!({})), "unlocked");
+    (app, saver)
+}
+
+fn lock_with_the_computer(app: &TestApp, on: bool) {
+    let mut preferences = app.call("preferences_get", json!({}));
+    preferences["vaultLockWithComputer"] = json!(on);
+    let saved = app.call("preferences_save", json!({ "preferences": preferences }));
+    assert_eq!(saved["vaultLockWithComputer"], on);
+}
+
+#[test]
+fn the_computer_locking_or_sleeping_locks_the_vault_as_it_starts() {
+    let (app, _saver) = app_with_the_vault_on();
+    assert_eq!(
+        app.call("preferences_get", json!({}))["vaultLockWithComputer"],
+        true,
+        "on by default"
+    );
+    let changed = app.hears("vault-changed");
+
+    assert!(app.computer_event(ComputerEvent::Locked));
+    changed
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the windows are told");
+    assert_eq!(app.call("vault_status", json!({})), "locked");
+    // Sleep right after the lock: locked already, nothing more.
+    assert!(!app.computer_event(ComputerEvent::Sleeping));
+
+    app.call("vault_unlock", json!({ "password": MASTER }));
+    changed
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the windows are told");
+    assert!(app.computer_event(ComputerEvent::Sleeping));
+    changed
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the windows are told");
+    assert_eq!(app.call("vault_status", json!({})), "locked");
+}
+
+#[test]
+fn with_the_preference_off_the_computer_locking_or_sleeping_changes_nothing() {
+    let (app, _saver) = app_with_the_vault_on();
+    lock_with_the_computer(&app, false);
+    let changed = app.hears("vault-changed");
+
+    assert!(!app.computer_event(ComputerEvent::Locked));
+    assert!(!app.computer_event(ComputerEvent::Sleeping));
+    assert_eq!(app.call("vault_status", json!({})), "unlocked");
+    assert!(
+        changed.recv_timeout(Duration::from_millis(300)).is_err(),
+        "no window is told anything"
+    );
+
+    // Turned on again, it takes effect at once.
+    lock_with_the_computer(&app, true);
+    assert!(app.computer_event(ComputerEvent::Locked));
+    assert_eq!(app.call("vault_status", json!({})), "locked");
+    app.workspace_answers();
+}
+
+#[test]
+fn with_the_vault_off_the_computer_locking_does_nothing() {
+    let app = TestApp::start();
+    assert!(!app.computer_event(ComputerEvent::Locked));
+    assert!(!app.computer_event(ComputerEvent::Sleeping));
+    assert_eq!(app.call("vault_status", json!({})), "off");
+}
+
+/// GNOME and KDE lock the screen themselves and only set logind's
+/// `LockedHint`: that change, read as the Linux watcher reads it, locks.
+#[test]
+fn the_session_s_locked_hint_becoming_true_locks_the_vault() {
+    let (app, _saver) = app_with_the_vault_on();
+    let session = "org.freedesktop.login1.Session";
+
+    // Unlocking the screen, or another property, is nothing.
+    assert_eq!(
+        crate::computer_lock::session_properties_event(session, Some(false)),
+        None
+    );
+    assert_eq!(app.call("vault_status", json!({})), "unlocked");
+
+    let event =
+        crate::computer_lock::session_properties_event(session, Some(true)).expect("a lock");
+    assert!(app.computer_event(event));
+    assert_eq!(app.call("vault_status", json!({})), "locked");
 }

@@ -25,9 +25,6 @@ planned. What each release added is in [CHANGELOG.md](CHANGELOG.md).
   ([#138](https://github.com/ssosa-dev-net/enodix/issues/138),
   [#139](https://github.com/ssosa-dev-net/enodix/issues/139),
   [#140](https://github.com/ssosa-dev-net/enodix/issues/140)).
-- **Locking the vault when the computer locks or sleeps**
-  ([#96](https://github.com/ssosa-dev-net/enodix/issues/96)); on demand
-  and after minutes without input it already does.
 - **Scripting a live session from Python**
   ([#161](https://github.com/ssosa-dev-net/enodix/issues/161)): a script
   outside the app sends to, waits on and reads a tab you have already logged
@@ -53,6 +50,10 @@ These need hardware, devices or setups the project does not have.
   (its platform definition is a handful of values you can correct in the
   app), the flash names of physical Catalyst switches, transfer speeds on real
   hardware, a jump host that asks for a typed login.
+- **The vault locking with the computer** ([#96](https://github.com/ssosa-dev-net/enodix/issues/96)).
+  The tests give the app the lock and sleep events themselves; a real
+  Windows lock screen, suspend or hibernation, and logind's signals on a
+  real Linux desktop, are not checked by a test.
 
 ## Later, undated
 

@@ -48,6 +48,9 @@ export interface Preferences {
   /** Minutes without input after which the vault locks itself (#96);
    * 0: never. */
   vaultLockMinutes: number;
+  /** The vault locks when the computer locks or goes to sleep (#96); on
+   * by default. */
+  vaultLockWithComputer: boolean;
   /** The side view the rail selected; `leftPanelWidth` is its width and
    * `leftPanelHidden` whether it is folded away. */
   sideView: SideView;
@@ -131,6 +134,7 @@ export const preferences = $state({
     reconnectRestoredTabs: false,
     checkForUpdates: true,
     vaultLockMinutes: 0,
+    vaultLockWithComputer: true,
     sideView: "hosts",
     leftPanelWidth: PANEL_WIDTHS.left,
     leftPanelHidden: false,
