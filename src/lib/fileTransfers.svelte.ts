@@ -20,3 +20,18 @@ export function activeTransfers(host?: string): number {
 export function transfersText(count: number): string {
   return count === 1 ? "1 transfer" : `${count} transfers`;
 }
+
+// Hosts whose Files tab holds text edited and not saved (#167), so that
+// closing the tab asks first.
+const unsaved = $state<Record<string, boolean>>({});
+
+/** Sets whether `host`'s Files tab has unsaved edits. */
+export function setUnsavedEdit(host: string, dirty: boolean) {
+  if (dirty) unsaved[host] = true;
+  else delete unsaved[host];
+}
+
+/** Whether `host`'s Files tab has unsaved edits. */
+export function unsavedEdit(host: string): boolean {
+  return unsaved[host] === true;
+}

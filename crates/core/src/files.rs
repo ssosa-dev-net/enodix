@@ -19,6 +19,10 @@
 //! The Files tab's local pane lists a folder of this computer
 //! ([`list_local`]); what goes between the panes is the engine's.
 //!
+//! A text file on the device opens in the Files tab's editor and is written
+//! back through the same engine ([`FileBrowsers::edit_open`],
+//! [`FileBrowsers::edit_save`]).
+//!
 //! After an upload, the platform's checksum command can be run on the
 //! device and compared with the local file's hash ([`UploadCheck`],
 //! [`Verification`]).
@@ -38,10 +42,11 @@ pub use crate::session::connection::{
 };
 pub use browser::{
     existing_locally, follow, join_path, parent_folder, resolve_path, Added, BrowseError,
-    BrowserEvent, BrowserId, FileBrowsers, FolderFailure, FolderPlan, FolderRunId, FolderStarted,
-    FolderSummary, Listing, NotEnoughSpace, PlanId, Side, Skipped, SyncDelete, SyncItem, SyncMode,
-    SyncPlan, SyncReason, TransferState, FOLDER_MAX_FILES, FOLDER_MAX_FOLDERS, SHOWN_MAX,
-    VAULT_LOCKED_WHILE_LOGGING_IN,
+    BrowserEvent, BrowserId, EditError, EditFormat, EditOpened, FileBrowsers, FileVersion,
+    FolderFailure, FolderPlan, FolderRunId, FolderStarted, FolderSummary, LineEnding, Listing,
+    NotEnoughSpace, PlanId, SaveOptions, SaveOutcome, Side, Skipped, SyncDelete, SyncItem,
+    SyncMode, SyncPlan, SyncReason, TextEncoding, TransferState, EDIT_MAX_BYTES, FOLDER_MAX_FILES,
+    FOLDER_MAX_FOLDERS, SHOWN_MAX, VAULT_LOCKED_WHILE_LOGGING_IN,
 };
 pub use local::{
     list_local, local_roots, local_start, LocalEntry, LocalError, LocalListing, LOCAL_SHOWN_MAX,

@@ -12543,6 +12543,122 @@ async function fileTransfers({
       "the local pane lists a local folder beside the device's; its ticked files upload into the device's folder asking over a name already there; the device's selection downloads into its folder with no folder dialog",
     );
 
+    // The editor (#167): Edit opens a text file in place of the panes, Save
+    // writes it back through a temporary name, a file changed on the device
+    // asks first, a binary file is refused, and closing with unsaved text
+    // asks (the editor's own Close and the tab's).
+    const editor = `${tabOf(r1)} [data-files-editor]`;
+    const editorText = `${editor} [data-files-editor-text]`;
+    const editorState = () =>
+      evaluate(
+        `document.querySelector(${json(`${editor} [data-files-editor-state]`)})?.textContent.trim() ?? null`,
+      );
+    const setEditorText = (text) =>
+      evaluate(
+        `(() => { const a = document.querySelector(${json(editorText)}); a.value = ${json(text)}; a.dispatchEvent(new Event("input", { bubbles: true })); })()`,
+      );
+    const editorQuestion = `${editor} [data-files-editor-question]`;
+    const editEntry = (name) =>
+      `${tabOf(r1)} [data-files-entry="${name}"] [data-files-entry-action=edit]`;
+    await clickOn(editEntry("up2.cfg"));
+    await until("the editor text", () => exists(editorText));
+    if (
+      (await evaluate(`document.querySelector(${json(editorText)}).value`)) !==
+      "hostname up2\n"
+    )
+      fail("the editor did not show the device's file");
+    if (await exists(`${tabOf(r1)} [data-files-panes]`))
+      fail("the panes showed beside the editor");
+    await screenshot("files-editor");
+    await setEditorText("hostname up2\nline two\n");
+    await until("unsaved changes said", async () =>
+      (await editorState())?.includes("Unsaved"),
+    );
+    await clickOn(`${editor} [data-files-editor-action=save]`);
+    await until("saved", async () => (await editorState()) === "Saved");
+    if (
+      readFileSync(remote("xfer/up2.cfg"), "utf8") !==
+      "hostname up2\nline two\n"
+    )
+      fail("Save did not write the file on the device");
+    if (readdirSync(remote("xfer")).some((name) => name.includes(".part")))
+      fail("Save left its temporary file behind");
+
+    // Changed on the device meanwhile: nothing is written until Overwrite.
+    await setEditorText("mine\n");
+    writeFileSync(remote("xfer/up2.cfg"), "changed on the device, longer\n");
+    await clickOn(`${editor} [data-files-editor-action=save]`);
+    await until("the changed question", () => exists(editorQuestion));
+    if (
+      (await evaluate(
+        `document.querySelector(${json(editorQuestion)}).dataset.filesEditorQuestion`,
+      )) !== "changed"
+    )
+      fail("the editor's question is not the changed one");
+    await until("Cancel focused", () =>
+      focused(`${editorQuestion} [data-files-editor-confirm=cancel]`),
+    );
+    await clickOn(`${editorQuestion} [data-files-editor-confirm=cancel]`);
+    if (
+      readFileSync(remote("xfer/up2.cfg"), "utf8") !==
+      "changed on the device, longer\n"
+    )
+      fail("a cancelled Save wrote the file");
+    await clickOn(`${editor} [data-files-editor-action=save]`);
+    await until("the changed question again", () => exists(editorQuestion));
+    await clickOn(`${editorQuestion} [data-files-editor-confirm=confirm]`);
+    await until("overwritten", async () => (await editorState()) === "Saved");
+    if (readFileSync(remote("xfer/up2.cfg"), "utf8") !== "mine\n")
+      fail("Overwrite did not write the file");
+
+    // Unsaved text: the tab's close asks (Cancel keeps it), so does Close.
+    await setEditorText("not saved\n");
+    await clickOn(`[data-tab-bar] [data-tab="${r1Tab}"] [data-tab-close]`);
+    await until("the close question for unsaved text", () =>
+      exists("[data-confirm-close][data-confirm-unsaved]"),
+    );
+    await until("Cancel focused", () => focused("[data-confirm=cancel]"));
+    await clickOn("[data-confirm=cancel]");
+    await until(
+      "the close question gone",
+      async () => !(await exists("[data-confirm-close]")),
+    );
+    if (!(await exists(editorText))) fail("Cancel closed the editor");
+    await clickOn(`${editor} [data-files-editor-action=close]`);
+    await until("the discard question", () => exists(editorQuestion));
+    await clickOn(`${editorQuestion} [data-files-editor-confirm=cancel]`);
+    if (!(await exists(editorText)))
+      fail("Cancel on Discard closed the editor");
+    await clickOn(`${editor} [data-files-editor-action=close]`);
+    await clickOn(`${editorQuestion} [data-files-editor-confirm=confirm]`);
+    await until("the editor closed", async () => !(await exists(editor)));
+    if (readFileSync(remote("xfer/up2.cfg"), "utf8") !== "mine\n")
+      fail("Discard wrote the file");
+
+    // A binary file is refused, with the reason.
+    writeFileSync(
+      remote("xfer/blob.bin"),
+      Buffer.from([0x89, 0x50, 0, 0, 1, 2]),
+    );
+    await clickOn(`${tabOf(r1)} [data-files-action=refresh]`);
+    await until("blob.bin listed", async () =>
+      (await names(r1)).includes("blob.bin"),
+    );
+    await clickOn(editEntry("blob.bin"));
+    const refusal = await until("the refusal", () =>
+      evaluate(
+        `document.querySelector(${json(`${editor} [data-files-editor-refused]`)})?.textContent ?? null`,
+      ),
+    );
+    if (!/binary/.test(refusal)) fail(`the refusal says: ${refusal}`);
+    await clickOn(`${editor} [data-files-editor-action=close]`);
+    await until("the editor closed", async () => !(await exists(editor)));
+    rmSync(remote("xfer/blob.bin"));
+    await clickOn(`${tabOf(r1)} [data-files-action=refresh]`);
+    step(
+      "Edit opens a text file in an editor in place of the panes; Save writes it through a temporary name; a file changed on the device asks before Overwrite; closing with unsaved text asks (the tab's close and the editor's); a binary file is refused with the reason",
+    );
+
     // A whole folder up and down (#165): its counts and total first, then
     // every file, and a summary at the end.
     const tree = join(localFolder, "tree");

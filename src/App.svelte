@@ -33,7 +33,7 @@
     settleUnsavedSnippets,
     snippetsWithUnsaved,
   } from "./lib/snippetDrafts.svelte";
-  import { activeTransfers } from "./lib/fileTransfers.svelte";
+  import { activeTransfers, unsavedEdit } from "./lib/fileTransfers.svelte";
   import { addressBesides, hostConnection } from "./lib/hostConnect";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import CredentialsPrompt from "./lib/CredentialsPrompt.svelte";
@@ -1419,7 +1419,7 @@
       if (
         shows.view === "files" &&
         shows.subject &&
-        activeTransfers(shows.subject) > 0
+        (activeTransfers(shows.subject) > 0 || unsavedEdit(shows.subject))
       )
         closingFiles = { tab, host: shows.subject };
       else closeViewTab(tab);
@@ -3067,6 +3067,7 @@
               environment={hostSafety(question.host)?.environment ?? null}
               files
               transfers={activeTransfers(question.host)}
+              unsaved={unsavedEdit(question.host)}
               onclose={() => {
                 // Read before clearing: `question` follows `closingFiles`.
                 const tab = question.tab;

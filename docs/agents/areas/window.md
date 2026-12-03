@@ -1408,7 +1408,20 @@ split-right|split-down|close-pane` (new tab and multi-send only where
   `[data-local-root]` (a drive list, only with more than one root),
   `[data-local-entry=name][data-kind]`, `[data-local-open=name]` (folders),
   `[data-local-select=name]` (files), `[data-local-empty]`,
-  `[data-local-error]`, `[data-local-unnamed]`. Its Upload goes through
+  `[data-local-error]`, `[data-local-unnamed]`. The editor, #167 part 3:
+  `[data-files-entry-action=edit]` (files only) and
+  `[data-files-action=edit-path]` (the SCP fetch form) set `editing`, and
+  `FileEditor.svelte` replaces the panes (and, over SCP, the forms):
+  `[data-files-editor=loading|open|refused][data-files-editor-path]
+  [data-files-editor-dirty]`, `[data-files-editor-text]` (the textarea),
+  `[data-files-editor-action=save|close]`, `[data-files-editor-status]` with
+  `-format` and `-state` ("No changes", "Unsaved changes", "Saving…",
+  "Saved"), `[data-files-editor-notice]` (SCP's direct write, mixed
+  endings), `[data-files-editor-note]` (how the last save wrote),
+  `[data-files-editor-error]`, `[data-files-editor-refused]`, and one
+  inline question `[data-files-editor-question=production|changed|direct|
+  discard]` with `[data-files-editor-confirm=cancel|confirm]`, Cancel
+  focused. Ctrl+S saves. Its Upload goes through
   the tab's `upload(paths)` and its Download here through `download()`,
   which takes the pane's folder as `into` (no dialog) while the pane is
   open; a transfer's end bumps `localRefresh`, so it lists again): on mount

@@ -23,8 +23,13 @@ use std::time::Duration;
 use serde::Serialize;
 use tokio::sync::mpsc;
 
+mod edit;
 mod folder;
 mod sync;
+pub use edit::{
+    EditError, EditFormat, EditOpened, FileVersion, LineEnding, SaveOptions, SaveOutcome,
+    TextEncoding, EDIT_MAX_BYTES,
+};
 pub use folder::{
     FolderFailure, FolderPlan, FolderRunId, FolderStarted, FolderSummary, PlanId, Skipped,
     FOLDER_MAX_FILES, FOLDER_MAX_FOLDERS, SHOWN_MAX,

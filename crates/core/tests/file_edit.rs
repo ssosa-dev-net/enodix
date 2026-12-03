@@ -1,0 +1,621 @@
+//! Editing a text file on the device (#167), through
+//! `enodix_core::files::FileBrowsers` against the test SSH server: what it
+//! refuses and why, the encoding and line endings kept, the write through a
+//! temporary name (or said to be direct), the question when the file
+//! changed meanwhile, and the device's errors.
+
+mod support;
+
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+use enodix_core::files::{
+    BrowserEvent, BrowserId, EditError, EditOpened, FileBrowsers, LineEnding, SaveOptions,
+    SaveOutcome, TextEncoding, EDIT_MAX_BYTES,
+};
+use support::{known_hosts, TestSshServer, WAIT};
+use tempfile::TempDir;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+const HOST: &str = "r1";
+
+async fn next(events: &mut UnboundedReceiver<BrowserEvent>) -> BrowserEvent {
+    tokio::time::timeout(WAIT, events.recv())
+        .await
+        .expect("an event in time")
+        .expect("an event")
+}
+
+async fn connected(
+    remote: &Path,
+) -> (
+    TestSshServer,
+    FileBrowsers,
+    BrowserId,
+    UnboundedReceiver<BrowserEvent>,
+) {
+    let server = TestSshServer::start().await;
+    server.serve_sftp(remote);
+    let browsers = FileBrowsers::new();
+    let (id, mut events) =
+        browsers.open(HOST, server.target(), known_hosts(), Some("/".into()), None);
+    match next(&mut events).await {
+        BrowserEvent::Connected { .. } => {}
+        other => panic!("expected a listing, got {other:?}"),
+    }
+    (server, browsers, id, events)
+}
+
+async fn scp_only(
+    remote: &Path,
+) -> (
+    TestSshServer,
+    FileBrowsers,
+    BrowserId,
+    UnboundedReceiver<BrowserEvent>,
+) {
+    let server = TestSshServer::start().await;
+    server.serve_scp(remote);
+    let browsers = FileBrowsers::new();
+    let (id, mut events) = browsers.open(HOST, server.target(), known_hosts(), None, None);
+    match next(&mut events).await {
+        BrowserEvent::TransferOnly { .. } => {}
+        other => panic!("expected transfer only, got {other:?}"),
+    }
+    (server, browsers, id, events)
+}
+
+async fn save(
+    browsers: &FileBrowsers,
+    id: BrowserId,
+    path: &str,
+    opened: &EditOpened,
+    text: &str,
+    options: SaveOptions,
+) -> Result<SaveOutcome, EditError> {
+    browsers
+        .edit_save(id, path, text, &opened.format, &opened.version, options)
+        .await
+}
+
+fn files_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn a_file_opens_as_text_with_the_details_to_write_it_back() {
+    let remote = TempDir::new().unwrap();
+    fs::write(remote.path().join("motd.txt"), "hello\nworld\n").unwrap();
+    let (_server, browsers, id, _events) = connected(remote.path()).await;
+
+    let opened = browsers.edit_open(id, "/motd.txt").await.unwrap();
+    assert_eq!(opened.text, "hello\nworld\n");
+    assert_eq!(opened.name, "motd.txt");
+    assert_eq!(opened.format.encoding, TextEncoding::Utf8);
+    assert_eq!(opened.format.line_ending, LineEnding::Lf);
+    assert_eq!(opened.version.size, 12);
+    assert!(opened.version.modified.is_some());
+    assert_eq!(opened.notice, None);
+}
+
+#[tokio::test]
+async fn crlf_and_a_byte_order_mark_come_back_as_they_were() {
+    let remote = TempDir::new().unwrap();
+    let path = remote.path().join("win.txt");
+    fs::write(&path, b"\xEF\xBB\xBFone\r\ntwo\r\n").unwrap();
+    let (_server, browsers, id, _events) = connected(remote.path()).await;
+
+    let opened = browsers.edit_open(id, "/win.txt").await.unwrap();
+    assert_eq!(opened.text, "one\ntwo\n");
+    assert_eq!(opened.format.encoding, TextEncoding::Utf8Bom);
+    assert_eq!(opened.format.line_ending, LineEnding::CrLf);
+
+    let saved = save(
+        &browsers,
+        id,
+        "/win.txt",
+        &opened,
+        "one\ntwo\nthree\n",
+        SaveOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(saved, SaveOutcome::Saved { .. }), "{saved:?}");
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        b"\xEF\xBB\xBFone\r\ntwo\r\nthree\r\n"
+    );
+}
+
+#[tokio::test]
+async fn utf16_and_old_mac_line_endings_come_back_as_they_were() {
+    let remote = TempDir::new().unwrap();
+    let utf16: Vec<u8> = std::iter::once(0xFEFFu16)
+        .chain("ab\ncd".encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    fs::write(remote.path().join("u16.txt"), &utf16).unwrap();
+    fs::write(remote.path().join("mac.txt"), b"a\rb\r").unwrap();
+    let (_server, browsers, id, _events) = connected(remote.path()).await;
+
+    let opened = browsers.edit_open(id, "/u16.txt").await.unwrap();
+    assert_eq!(opened.text, "ab\ncd");
+    assert_eq!(opened.format.encoding, TextEncoding::Utf16Le);
+    save(
+        &browsers,
+        id,
+        "/u16.txt",
+        &opened,
+        "ab\ncd!",
+        SaveOptions::default(),
+    )
+    .await
+    .unwrap();
+    let expected: Vec<u8> = std::iter::once(0xFEFFu16)
+        .chain("ab\ncd!".encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert_eq!(fs::read(remote.path().join("u16.txt")).unwrap(), expected);
+
+    let opened = browsers.edit_open(id, "/mac.txt").await.unwrap();
+    assert_eq!(opened.text, "a\nb\n");
+    assert_eq!(opened.format.line_ending, LineEnding::Cr);
+    save(
+        &browsers,
+        id,
+        "/mac.txt",
+        &opened,
+        "a\nb\nc\n",
+        SaveOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read(remote.path().join("mac.txt")).unwrap(),
+        b"a\rb\rc\r"
+    );
+}
+
+#[tokio::test]
+async fn mixed_line_endings_are_said_before_the_save_unifies_them() {
+    let remote = TempDir::new().unwrap();
+    fs::write(remote.path().join("mixed.txt"), b"a\r\nb\r\nc\n").unwrap();
+    let (_server, browsers, id, _events) = connected(remote.path()).await;
+
+    let opened = browsers.edit_open(id, "/mixed.txt").await.unwrap();
+    assert!(opened.format.mixed);
+    assert_eq!(opened.format.line_ending, LineEnding::CrLf);
+    assert!(opened
+        .notice
+        .as_deref()
+        .unwrap()
+        .contains("mixes line endings"));
+}
+
+#[tokio::test]
+async fn binary_files_and_text_in_another_encoding_are_refused_with_the_reason() {
+    let remote = TempDir::new().unwrap();
+    fs::write(
+        remote.path().join("image.bin"),
+        b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR",
+    )
+    .unwrap();
+    fs::write(remote.path().join("latin1.txt"), b"caf\xE9\n").unwrap();
+    let (_server, browsers, id, _events) = connected(remote.path()).await;
+
+    match browsers.edit_open(id, "/image.bin").await {
+        Err(error @ EditError::NotText { .. }) => {
+            assert!(error.to_string().contains("binary"), "{error}")
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    match browsers.edit_open(id, "/latin1.txt").await {
+        Err(error @ EditError::NotText { .. }) => {
+            assert!(error.to_string().contains("UTF-8"), "{error}")
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_file_over_the_limit_is_refused_before_it_is_read() {
+    let remote = TempDir::new().unwrap();
+    fs::write(
+        remote.path().join("big.log"),
+        vec![b'x'; EDIT_MAX_BYTES as usize + 1],
+    )
+    .unwrap();
+    fs::write(
+        remote.path().join("limit.log"),
+        vec![b'x'; EDIT_MAX_BYTES as usize],
+    )
+    .unwrap();
+    let (_server, browsers, id, _events) = connected(remote.path()).await;
+
+    match browsers.edit_open(id, "/big.log").await {
+        Err(EditError::TooLarge { size, limit, .. }) => {
+            assert_eq!(size, EDIT_MAX_BYTES + 1);
+            assert_eq!(limit, EDIT_MAX_BYTES);
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(browsers.edit_open(id, "/limit.log").await.is_ok());
+}
+
+#[tokio::test]
+async fn a_folder_and_a_missing_file_are_not_opened() {
+    let remote = TempDir::new().unwrap();
+    fs::create_dir(remote.path().join("configs")).unwrap();
+    let (_server, browsers, id, _events) = connected(remote.path()).await;
+
+    assert!(matches!(
+        browsers.edit_open(id, "/configs").await,
+        Err(EditError::NotAFile { .. })
+    ));
+    assert!(matches!(
+        browsers.edit_open(id, "/nothing.txt").await,
+        Err(EditError::File(_))
+    ));
+}
+
+#[tokio::test]
+async fn save_writes_under_a_temporary_name_and_leaves_nothing_behind() {
+    let remote = TempDir::new().unwrap();
+    let path = remote.path().join("run.cfg");
+    fs::write(&path, "a\n").unwrap();
+    let (_server, browsers, id, _events) = connected(remote.path()).await;
+
+    let opened = browsers.edit_open(id, "/run.cfg").await.unwrap();
+    match save(
+        &browsers,
+        id,
+        "/run.cfg",
+        &opened,
+        "a\nb\n",
+        SaveOptions::default(),
+    )
+    .await
+    .unwrap()
+    {
+        SaveOutcome::Saved { version, note } => {
+            assert_eq!(version.size, 4);
+            assert_eq!(note, None, "a rename was possible");
+        }
+        other => panic!("expected a save, got {other:?}"),
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), "a\nb\n");
+    assert_eq!(files_in(remote.path()), ["run.cfg"]);
+}
+
+#[tokio::test]
+async fn a_device_that_cannot_rename_is_asked_before_the_file_is_written_directly() {
+    let remote = TempDir::new().unwrap();
+    let path = remote.path().join("run.cfg");
+    fs::write(&path, "a\n").unwrap();
+    let (server, browsers, id, _events) = connected(remote.path()).await;
+    server.sftp_quirks().refuse_rename();
+
+    let opened = browsers.edit_open(id, "/run.cfg").await.unwrap();
+    match save(
+        &browsers,
+        id,
+        "/run.cfg",
+        &opened,
+        "b\n",
+        SaveOptions::default(),
+    )
+    .await
+    .unwrap()
+    {
+        SaveOutcome::DirectOnly { reason } => {
+            assert!(reason.contains("cannot rename"), "{reason}")
+        }
+        other => panic!("expected the question, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "a\n",
+        "nothing was written"
+    );
+
+    let direct = SaveOptions {
+        direct: true,
+        ..SaveOptions::default()
+    };
+    match save(&browsers, id, "/run.cfg", &opened, "b\n", direct)
+        .await
+        .unwrap()
+    {
+        SaveOutcome::Saved { note, .. } => {
+            assert!(note.unwrap().contains("cannot rename"))
+        }
+        other => panic!("expected a save, got {other:?}"),
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), "b\n");
+}
+
+#[tokio::test]
+async fn save_asks_when_the_size_changed_on_the_device_and_overwrites_when_told() {
+    let remote = TempDir::new().unwrap();
+    let path = remote.path().join("run.cfg");
+    fs::write(&path, "a\n").unwrap();
+    let (_server, browsers, id, _events) = connected(remote.path()).await;
+    let opened = browsers.edit_open(id, "/run.cfg").await.unwrap();
+
+    fs::write(&path, "changed elsewhere\n").unwrap();
+    match save(
+        &browsers,
+        id,
+        "/run.cfg",
+        &opened,
+        "mine\n",
+        SaveOptions::default(),
+    )
+    .await
+    .unwrap()
+    {
+        SaveOutcome::Changed { reason } => assert!(reason.contains("bytes"), "{reason}"),
+        other => panic!("expected the question, got {other:?}"),
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), "changed elsewhere\n");
+
+    let overwrite = SaveOptions {
+        overwrite: true,
+        ..SaveOptions::default()
+    };
+    assert!(matches!(
+        save(&browsers, id, "/run.cfg", &opened, "mine\n", overwrite)
+            .await
+            .unwrap(),
+        SaveOutcome::Saved { .. }
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "mine\n");
+}
+
+#[tokio::test]
+async fn save_asks_when_only_the_modified_time_changed() {
+    let remote = TempDir::new().unwrap();
+    let path = remote.path().join("run.cfg");
+    fs::write(&path, "same size\n").unwrap();
+    let (_server, browsers, id, _events) = connected(remote.path()).await;
+    let opened = browsers.edit_open(id, "/run.cfg").await.unwrap();
+
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(SystemTime::now() + Duration::from_secs(3_600))
+        .unwrap();
+    match save(
+        &browsers,
+        id,
+        "/run.cfg",
+        &opened,
+        "mine\n",
+        SaveOptions::default(),
+    )
+    .await
+    .unwrap()
+    {
+        SaveOutcome::Changed { reason } => assert!(reason.contains("modified"), "{reason}"),
+        other => panic!("expected the question, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_second_save_goes_through_with_the_version_the_first_gave() {
+    let remote = TempDir::new().unwrap();
+    let path = remote.path().join("run.cfg");
+    fs::write(&path, "a\n").unwrap();
+    let (_server, browsers, id, _events) = connected(remote.path()).await;
+    let opened = browsers.edit_open(id, "/run.cfg").await.unwrap();
+
+    let SaveOutcome::Saved { version, .. } = save(
+        &browsers,
+        id,
+        "/run.cfg",
+        &opened,
+        "b\n",
+        SaveOptions::default(),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected a save");
+    };
+    let outcome = browsers
+        .edit_save(
+            id,
+            "/run.cfg",
+            "c\n",
+            &opened.format,
+            &version,
+            SaveOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SaveOutcome::Saved { .. }), "{outcome:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "c\n");
+}
+
+#[tokio::test]
+async fn a_full_disk_keeps_the_old_file_and_a_direct_write_shows_the_devices_error() {
+    let remote = TempDir::new().unwrap();
+    let path = remote.path().join("run.cfg");
+    fs::write(
+        &path, "a
+",
+    )
+    .unwrap();
+    let (server, browsers, id, _events) = connected(remote.path()).await;
+    let opened = browsers.edit_open(id, "/run.cfg").await.unwrap();
+    server.sftp_quirks().full_after(3);
+    let longer = "a much longer text than fits
+";
+
+    // No room for the second copy: asked before the old file is touched.
+    match save(
+        &browsers,
+        id,
+        "/run.cfg",
+        &opened,
+        longer,
+        SaveOptions::default(),
+    )
+    .await
+    .unwrap()
+    {
+        SaveOutcome::DirectOnly { reason } => {
+            assert!(reason.contains("no room for a second copy"), "{reason}")
+        }
+        other => panic!("expected the question, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "a
+"
+    );
+    assert_eq!(files_in(remote.path()), ["run.cfg"]);
+
+    let direct = SaveOptions {
+        direct: true,
+        ..SaveOptions::default()
+    };
+    let error = save(&browsers, id, "/run.cfg", &opened, longer, direct)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, EditError::Transfer(_)), "{error:?}");
+    assert!(!error.to_string().is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_write_shows_the_error_and_a_gone_folder_is_not_recreated() {
+    let remote = TempDir::new().unwrap();
+    fs::create_dir(remote.path().join("etc")).unwrap();
+    fs::write(
+        remote.path().join("etc/run.cfg"),
+        "a
+",
+    )
+    .unwrap();
+    let (_server, browsers, id, _events) = connected(remote.path()).await;
+    let opened = browsers.edit_open(id, "/etc/run.cfg").await.unwrap();
+    fs::remove_dir_all(remote.path().join("etc")).unwrap();
+
+    let overwrite = SaveOptions {
+        overwrite: true,
+        ..SaveOptions::default()
+    };
+    let error = save(
+        &browsers,
+        id,
+        "/etc/run.cfg",
+        &opened,
+        "b
+",
+        overwrite,
+    )
+    .await
+    .unwrap_err();
+    assert!(!error.to_string().is_empty(), "{error:?}");
+    assert!(!remote.path().join("etc").exists());
+}
+
+#[tokio::test]
+async fn over_scp_a_file_opens_with_the_direct_write_said_and_saves() {
+    let remote = TempDir::new().unwrap();
+    let path = remote.path().join("run.cfg");
+    fs::write(&path, "a\r\n").unwrap();
+    let (_server, browsers, id, _events) = scp_only(remote.path()).await;
+
+    let opened = browsers.edit_open(id, "/run.cfg").await.unwrap();
+    assert_eq!(opened.text, "a\n");
+    assert_eq!(opened.format.line_ending, LineEnding::CrLf);
+    assert_eq!(opened.version.modified, None);
+    assert!(
+        opened
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("writes the file directly"),
+        "{:?}",
+        opened.notice
+    );
+
+    match save(
+        &browsers,
+        id,
+        "/run.cfg",
+        &opened,
+        "a\nb\n",
+        SaveOptions::default(),
+    )
+    .await
+    .unwrap()
+    {
+        SaveOutcome::Saved { note, .. } => assert!(note.is_some(), "the direct write is said"),
+        other => panic!("expected a save, got {other:?}"),
+    }
+    assert_eq!(fs::read(&path).unwrap(), b"a\r\nb\r\n");
+}
+
+#[tokio::test]
+async fn over_scp_a_changed_file_is_found_by_reading_it_again() {
+    let remote = TempDir::new().unwrap();
+    let path = remote.path().join("run.cfg");
+    fs::write(&path, "a\n").unwrap();
+    let (_server, browsers, id, _events) = scp_only(remote.path()).await;
+    let opened = browsers.edit_open(id, "/run.cfg").await.unwrap();
+
+    fs::write(&path, "b\n").unwrap();
+    assert!(matches!(
+        save(
+            &browsers,
+            id,
+            "/run.cfg",
+            &opened,
+            "mine\n",
+            SaveOptions::default()
+        )
+        .await
+        .unwrap(),
+        SaveOutcome::Changed { .. }
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "b\n");
+
+    fs::write(&path, "a\n").unwrap();
+    assert!(matches!(
+        save(
+            &browsers,
+            id,
+            "/run.cfg",
+            &opened,
+            "mine\n",
+            SaveOptions::default()
+        )
+        .await
+        .unwrap(),
+        SaveOutcome::Saved { .. }
+    ));
+}
+
+#[tokio::test]
+async fn over_scp_a_file_over_the_limit_is_stopped_while_it_is_read() {
+    let remote = TempDir::new().unwrap();
+    fs::write(
+        remote.path().join("big.log"),
+        vec![b'x'; EDIT_MAX_BYTES as usize * 3],
+    )
+    .unwrap();
+    let (_server, browsers, id, _events) = scp_only(remote.path()).await;
+
+    assert!(matches!(
+        browsers.edit_open(id, "/big.log").await,
+        Err(EditError::TooLarge { .. })
+    ));
+}

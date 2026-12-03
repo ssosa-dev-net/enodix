@@ -43,6 +43,27 @@ hidden files included, each with its size, time and permissions.
   Explorer on the tab. They go into the folder shown.
 - Tick files and **Download** puts them in a folder you pick; the next
   download starts there.
+- **Edit** on a file opens it in a text editor in place of the listing
+  (over SCP, where there is no listing, type the path in Fetch a file and
+  press Edit). The editor opens text files up to 1 MiB and refuses a binary
+  file, text that is not UTF-8 or UTF-16 with a byte order mark, and a file
+  over the limit, each with its reason, so a file is never opened in a way
+  that would change its bytes. The file's encoding (UTF-8 with or without a
+  BOM, UTF-16) and line ending (LF, CRLF or CR) are kept when it is saved;
+  a file that mixes endings says so and is saved with the commonest one.
+  **Save** (or Ctrl+S) writes the file back through the transfer engine,
+  the same way an upload does: under a temporary name, then renamed over the
+  old file, so a failure leaves the old file as it was. A device that cannot
+  rename, and every device reached over SCP, can only be written directly: a
+  failure part-way would leave the file partly written. The editor says so
+  before you save (SCP), or asks first (an SFTP device that refuses the
+  rename: **Write directly**). If the file changed on the device since you
+  opened it (its size or modified time, or over SCP, which cannot say, its
+  contents read again), Save asks before it overwrites it, Cancel first;
+  nothing is written until you say **Overwrite**. A production host asks
+  before every Save. A permission denied or a full disk shows in the editor
+  and your text stays. **Close** with unsaved text asks before it drops it,
+  and so does closing the Files tab.
 - **Local pane** shows a folder of this computer beside the device's
   listing, starting in your home folder. Its path box takes an absolute
   path or one from the folder shown; a folder's name opens it, and there
@@ -631,5 +652,11 @@ Which device platforms and versions this was tried on is in the
   folder is opened. A whole folder goes with Upload folder and a folder's
   Download. Nothing is dragged between the panes, and only one folder of
   this computer is shown at a time.
-- No editing in place, no change of
-  permissions. A Files tab lives in the main window only.
+- **The editor is for small text files**: up to 1 MiB, UTF-8 or UTF-16 with
+  a BOM; a file in another encoding (Latin-1, for one) is refused rather
+  than guessed. Over SCP the check for a change reads the file again, and
+  the file is only ever written directly. Quitting the app or switching
+  workspace closes the Files tabs without asking about unsaved text (closing
+  the tab and the editor's own Close do ask). Permissions of a file are kept
+  by the transfer engine where the device says them, never edited here.
+- No change of permissions. A Files tab lives in the main window only.
