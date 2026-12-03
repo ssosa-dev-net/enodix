@@ -18778,6 +18778,11 @@ async function screensOf080({
       fail(`the remote forward is listed as ${JSON.stringify(row)}`);
     }
     await pressKey(evaluate, "Escape");
+    // Escape closes the list but leaves the focus on the marker: give it
+    // back to the terminal before typing.
+    await evaluate(
+      `document.querySelector(${JSON.stringify(`${SHOWN_SESSION} .terminal textarea`)}).focus()`,
+    );
     await type("remote 8022 hello\r");
     await until("the device reached the service", async () =>
       (await screen()).includes("remote: remote-target-ok hello"),

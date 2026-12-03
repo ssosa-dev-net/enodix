@@ -241,6 +241,8 @@ const LOOPBACK_TARGET: &str = "127.0.0.1";
 /// unspecified one (which reaches it too), or one of its own addresses
 /// (one a socket can be bound to here).
 pub fn is_this_computer(address: IpAddr) -> bool {
+    // `::ffff:127.0.0.1` is the loopback address too.
+    let address = address.to_canonical();
     address.is_loopback()
         || address.is_unspecified()
         || std::net::UdpSocket::bind(SocketAddr::new(address, 0)).is_ok()
@@ -1028,6 +1030,8 @@ mod tests {
         assert!(is_this_computer("127.0.0.2".parse().unwrap()));
         assert!(is_this_computer("::1".parse().unwrap()));
         assert!(is_this_computer("0.0.0.0".parse().unwrap()));
+        assert!(is_this_computer("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!is_this_computer("::ffff:192.0.2.1".parse().unwrap()));
         // TEST-NET addresses are never this computer's.
         assert!(!is_this_computer("192.0.2.1".parse().unwrap()));
         // An address of this computer's own, if it has a route out.
