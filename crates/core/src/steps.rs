@@ -40,12 +40,13 @@
 //! after it; and run only **if**, or **unless**, a pattern showed in the
 //! last output ([`Step::condition`]): what the device showed during the
 //! last step that ran and waited for something. A kept value comes from the
-//! device, so it is never trusted: it must be one line of at most
-//! [`MAX_KEPT_CHARS`] characters, with no control character (no line break,
-//! no tab, no escape) and nothing the session's encoding cannot hold, else
-//! the run stops there and sends nothing more ([`RunEnd::Refused`]); and a
-//! line it fills that runs a command the command guard knows, where the line
-//! as previewed did not, is refused the same way. A value is never cut or
+//! device, so it is never trusted: it must be at most [`MAX_KEPT_CHARS`]
+//! characters, all of them [`kept_character`]s (ASCII letters, digits and
+//! `. _ : / @ + , = -`: no blank, pipe, separator, quote, `?`, control
+//! character or anything outside ASCII), else the run stops there and sends
+//! nothing more ([`RunEnd::Refused`]); and a line it fills in which the
+//! command guard finds another command than in the line as previewed is
+//! refused the same way. A value is never cut or
 //! cleaned to fit: what goes to the device is what was kept, or nothing.
 //! The preview shows each line with its `{{name}}`, each condition and each
 //! value kept, and the digest covers them all.
@@ -324,6 +325,14 @@ impl Steps {
                         "step 1 runs if or unless a pattern showed, but no step ran before it"
                             .into(),
                     );
+                }
+                if self.steps[..index]
+                    .iter()
+                    .all(|other| other.wait == Wait::Nothing)
+                {
+                    return Some(format!(
+                        "step {number} runs if or unless a pattern showed, but no step before it waits for output"
+                    ));
                 }
                 if let Err(problem) = Pattern::new(condition.pattern()) {
                     return Some(format!("step {number}: {problem}"));
@@ -896,6 +905,25 @@ impl StepsPlan {
             }
             None => does,
         };
+        let used: Vec<String> = step
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                Filled::Later(name) => Some(format!("{{{{{name}}}}}")),
+                Filled::Text(_) => None,
+            })
+            .fold(Vec::new(), |mut names, name| {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+                names
+            });
+        if !used.is_empty() {
+            text.push_str(&format!(
+                " ({} kept from the device, filled as it runs)",
+                used.join(", ")
+            ));
+        }
         if !step.captures.is_empty() {
             let kept: Vec<String> = step
                 .captures
@@ -966,7 +994,32 @@ pub fn unsafe_value(value: &str, encoding: Encoding) -> Option<String> {
             shown_characters(&unencodable)
         ));
     }
+    // Only characters that cannot change what the line does: no blank (a
+    // new word), no `|` `;` `&` `$` `(` `)` backtick, quote, backslash,
+    // `<` `>` `!` `#` `*` `~` (a pipe, another command, a redirection, a
+    // substitution), no `?` (the help key on most devices), and nothing
+    // outside ASCII (no format or separator character, no look-alike).
+    let mut refused: Vec<char> = Vec::new();
+    for c in value.chars() {
+        if !kept_character(c) && !refused.contains(&c) {
+            refused.push(c);
+        }
+    }
+    if !refused.is_empty() {
+        let shown: String = refused.into_iter().collect();
+        return Some(format!(
+            "holds {}, which a kept value may not (only letters, digits and . _ : / @ + , = - are kept)",
+            shown_characters(&shown)
+        ));
+    }
     None
+}
+
+/// The characters a kept value may hold (#162): ASCII letters and digits
+/// and `. _ : / @ + , = -`, which name things (versions, interfaces,
+/// addresses, file names) without changing what a line does.
+pub fn kept_character(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '@' | '+' | ',' | '=' | '-')
 }
 
 /// What a run tells while it goes.
@@ -1709,15 +1762,25 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
             )));
         }
         // The guard asked about the line as previewed, if at all: a kept
-        // value never turns it into a command it knows.
-        if let Some(hit) = self.guard.check([line.as_str()]).first() {
-            if self.guard.check([shown.as_str()]).is_empty() {
-                return Err(refused(format!(
-                    "with the values kept, {} would run {}, which can take a device down",
-                    quoted(&line),
-                    quoted(&hit.command)
-                )));
-            }
+        // value never changes what it finds there (no new command it knows,
+        // nor another one in place of the one previewed).
+        let commands = |text: &str| -> Vec<String> {
+            self.guard
+                .check([text])
+                .into_iter()
+                .map(|hit| hit.command)
+                .collect()
+        };
+        let filled = commands(&line);
+        if filled != commands(shown) {
+            let command = filled
+                .first()
+                .map_or_else(String::new, |command| quoted(command));
+            return Err(refused(format!(
+                "with the values kept, {} would run {}, which can take a device down, other than the line previewed",
+                quoted(&line),
+                command
+            )));
         }
         Ok(Some(line))
     }

@@ -7162,7 +7162,7 @@ async function snippetSteps({
   const keepRows = await rows();
   const keepExpected = [
     "1. Send “size”, wait for “/x\\d+\\s/” (up to 30 s); then keep {{rows}} from “/x(\\d+)/”",
-    "2. Send “later 0 kept-{{rows}}”, wait for “/kept-\\d+/” (up to 30 s)",
+    "2. Send “later 0 kept-{{rows}}”, wait for “/kept-\\d+/” (up to 30 s) ({{rows}} kept from the device, filled as it runs)",
     "3. Unless the last output showed “kept-”: send “size”, wait for “x” (up to 30 s)",
   ];
   if (json(keepRows) !== json(keepExpected))

@@ -1231,6 +1231,10 @@ fn kept_values_and_conditions_written_badly_are_problems() {
             "no step ran before it",
         ),
         (
+            "only none before: {steps: [{send: a, wait: none}, {send: b, if: x}]}\n",
+            "no step before it waits for output",
+        ),
+        (
             "both: {steps: [a, {send: b, if: x, unless: y}]}\n",
             "not both",
         ),
@@ -1289,7 +1293,7 @@ fn the_preview_shows_conditions_and_kept_values_and_the_digest_covers_them() {
         checked.preview(),
         [
             "1. Send \u{201c}show version\u{201d}, wait for the prompt (up to 30 s); then keep {{version}} from \u{201c}/Version (\\S+)/\u{201d}",
-            "2. Only if the last output showed \u{201c}/Version 15\\./\u{201d}: send \u{201c}dir {{version}}\u{201d}, wait for the prompt (up to 30 s)",
+            "2. Only if the last output showed \u{201c}/Version 15\\./\u{201d}: send \u{201c}dir {{version}}\u{201d}, wait for the prompt (up to 30 s) ({{version}} kept from the device, filled as it runs)",
             "3. Unless the last output showed \u{201c}15.\u{201d}: send \u{201c}echo old\u{201d}, wait for the prompt (up to 30 s)",
         ]
     );
@@ -1352,17 +1356,17 @@ async fn a_value_kept_from_the_output_fills_a_later_line() {
         &manager,
         id,
         plan(Steps::new(vec![
-            Step::send("echo Version 15.2(4)M3, RELEASE").capturing("version", r"/Version (\S+),/"),
+            Step::send("echo Version 15.2.4-M3, RELEASE").capturing("version", r"/Version (\S+),/"),
             Step::send("echo running {{version}}"),
         ])),
     );
     let (told, end) = ended(&mut events).await;
     assert_eq!(end, RunEnd::Finished, "{}", shown.text());
     let (_, _, kept) = told_steps(&told);
-    assert_eq!(kept, [("version".to_string(), "15.2(4)M3".to_string())]);
+    assert_eq!(kept, [("version".to_string(), "15.2.4-M3".to_string())]);
     let text = shown.text();
     assert!(
-        text.contains("r1# echo running 15.2(4)M3\r\nrunning 15.2(4)M3\r\n"),
+        text.contains("r1# echo running 15.2.4-M3\r\nrunning 15.2.4-M3\r\n"),
         "{text:?}"
     );
 }
@@ -1516,7 +1520,15 @@ async fn a_value_its_skipped_step_did_not_keep_stops_the_run() {
 fn a_kept_value_is_refused_whole_when_it_could_act_on_the_device() {
     use enodix_core::session::Encoding;
     let utf8 = Encoding::Utf8;
-    assert_eq!(unsafe_value("15.2(4)M3", utf8), None);
+    for fine in [
+        "15.2.4-M3",
+        "Gi0/1",
+        "10.0.0.1",
+        "user@host",
+        "a+b,c=d-e_f:g",
+    ] {
+        assert_eq!(unsafe_value(fine, utf8), None, "{fine:?}");
+    }
     assert_eq!(unsafe_value(&"x".repeat(MAX_KEPT_CHARS), utf8), None);
     let refused = |value: &str, encoding| unsafe_value(value, encoding).unwrap_or_default();
     assert!(refused("a\nb", utf8).contains("line break"));
@@ -1529,7 +1541,26 @@ fn a_kept_value_is_refused_whole_when_it_could_act_on_the_device() {
         );
     }
     assert!(refused(&"x".repeat(MAX_KEPT_CHARS + 1), utf8).contains("more than 256"));
+    // Anything that changes what the line does: a new word, a pipe, a
+    // second command, a redirection, a substitution, quoting, the help
+    // key; and anything outside ASCII (separators, format characters,
+    // look-alikes).
+    for c in [
+        ' ', '|', ';', '&', '$', '(', ')', '`', '\'', '"', '\\', '<', '>', '!', '?', '#', '*', '~',
+        '{', '}', '[', ']', '%', '^', '\u{a0}', '\u{2028}', '\u{2029}', '\u{200b}', '\u{202e}',
+        '\u{e9}', '\u{430}',
+    ] {
+        let value = format!("x{c}y");
+        assert!(
+            refused(&value, utf8).contains("which a kept value may not"),
+            "{value:?}: {:?}",
+            unsafe_value(&value, utf8)
+        );
+    }
+    assert!(refused("x | redirect tftp://1.2.3.4/c", utf8).contains("may not"));
+    assert!(refused("$(reboot)", utf8).contains("may not"));
     // A character the session cannot send would go out as `?`.
     assert!(refused("\u{65e5}", Encoding::Windows1252).contains("U+65E5"));
-    assert_eq!(unsafe_value("\u{65e5}", utf8), None);
+    // Outside ASCII it is refused whatever the encoding.
+    assert!(refused("\u{65e5}", utf8).contains("may not"));
 }

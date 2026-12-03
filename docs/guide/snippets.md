@@ -143,25 +143,28 @@ Save if changed:
 - **if** and **unless** look at the **last output**: what the device showed
   during the last step that ran and waited for something. A step skipped,
   or a step that waits for nothing, leaves it as it was. The first step
-  cannot have a condition, and a step has one or the other, not both.
+  cannot have a condition, nor a step after only steps that wait for
+  nothing; a step has one or the other, not both.
 - For a regular expression across lines, start it with `(?m)` (`^` and `$`
   then match at each line) or `(?s)` (`.` then matches a line break).
   A pattern is at most 1,024 characters.
 - The preview shows each condition, each value kept, and the lines with
-  their `{{name}}` still in them. A change to any of them after the preview
-  stops the run, as any change does.
+  their `{{name}}` still in them, saying which names are kept from the
+  device. A change to any of them after the preview stops the run, as any
+  change does.
 
-A kept value comes from the device, so the app does not trust it. The run
-stops, and nothing more is sent, when the value:
+A kept value comes from the device, so the app does not trust it. It may
+hold only letters and digits (ASCII) and `. _ : / @ + , = -`: enough for a
+version, an interface, an address or a file name, and nothing that can
+change what a line does. The run stops, and nothing more is sent, when the
+value:
 
-- holds a line break, which would send a line of its own;
-- holds another control character: a tab (which completes a command on
-  most devices), an escape;
-- holds a character the host's encoding cannot hold (it would go out as
-  `?`, the help key);
+- holds anything else: a blank (a new word), `|` `;` `&` `$` `(` `)`,
+  quotes, `\`, `<` `>`, `!`, `?` (the help key on most devices), a line
+  break, a tab or another control character, or a letter outside ASCII;
 - is longer than 256 characters;
-- or would turn a line into a command that can take a device down
-  (`reload`, `write erase`) when the line as previewed was not one.
+- or would make the guard find another command that can take a device down
+  (`reload`, `write erase`) than in the line as previewed.
 
 The value is never cut or cleaned to make it fit: what goes to the device is
 the value as kept, or nothing. The bar under the terminal says which step

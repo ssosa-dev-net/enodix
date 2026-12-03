@@ -669,11 +669,25 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   hits the session's `CommandGuard` while the shown line does not →
   `Refused` ("can take a device down"); the guard comes from
   `Permission.guard`, the encoding is the open session's (as at start).
-  Injection decision: refuse, never strip or cut; refused: more than
-  `MAX_KEPT_CHARS` (256) chars, `\r`/`\n`, any `char::is_control` (tab,
-  ESC, C1, DEL; `PlainText` already drops most controls but keeps `\t` and
-  `(?s)` can span `\n`), unencodable in the session's encoding. `?` is
-  allowed (as in any variable). Patterns (all of them): at most
+  Injection decision (after review): refuse, never strip or cut. A kept
+  value is an allowlist, `kept_character` (pub): ASCII alphanumerics and
+  `. _ : / @ + , = -` only (no blank, `|;&$()` backtick, quotes, `\`,
+  `<>!#*~{}[]%^`, `?` the IOS help key, nothing outside ASCII so no
+  Cf/Zl/Zp or look-alikes; parentheses left out on purpose, so IOS
+  versions such as `15.2(4)M3` are refused: write the pattern to keep a part).
+  Order of checks in `unsafe_value`: over `MAX_KEPT_CHARS` (256), CR or
+  LF, `char::is_control`, unencodable in the session's encoding, then the
+  allowlist. No per-capture opt-in for a wider set (left for later if
+  needed). Guard: `line_of` compares the commands the guard finds in the
+  filled line and in the shown line and refuses if they differ (a new hit,
+  or another command in place of the previewed one). Preview: a step whose
+  line uses kept values says "({{v}} kept from the device, filled as it
+  runs)". A condition whose earlier steps all `wait: none` is a problem.
+  Known limit: `Screen::since` leaves the echo out only when the output
+  starts with the line as sent; a long line the device wraps or redraws
+  (an inserted CR, spaces) is kept with its echo, so a capture or condition
+  can match text of the line itself (the same limit as the window's echo
+  skip for waits and stops). Patterns (all of them): at most
   `MAX_PATTERN_CHARS` (1024) chars, compiled with `RegexBuilder`
   `size_limit`/`dfa_size_limit` 1 MiB; the regex crate matches in linear
   time, the text is at most `KEPT_TEXT`. No `/…/m` flag syntax: inline
