@@ -613,7 +613,9 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
 - `examples/test_ssh_server.rs` — the same server standalone, for trying the app
   by hand; `--telnet <port>` also runs the telnet test device and
   `--telnet-tls <port>` the same over TLS with a self-signed certificate
-  (its fingerprint printed; the smoke's 22731, #133); `--sftp
+  (its fingerprint printed; the smoke's 22731, #133), `--telnet-tls-ca
+  <port> <CA file>` the same with a certificate from a CA it writes to the
+  file (the smoke's 22732, for the CA-file card); `--sftp
 <folder>` serves the folder over SFTP (the first and `--device` servers);
   `--scp-only <port> <folder>` runs a server with the same login that
   has no SFTP the way IOS-XE has none (`close_sftp_and_hang_up`, since

@@ -2,7 +2,7 @@
 //! tried by hand without a real device:
 //!
 //! ```text
-//! cargo run -p enodix-core --example test_ssh_server -- 2222 [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--telnet-tls <port>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--sftp-space <free> <total>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>] [--encrypted-key <file>]
+//! cargo run -p enodix-core --example test_ssh_server -- 2222 [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--telnet-tls <port>] [--telnet-tls-ca <port> <CA file>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--sftp-space <free> <total>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>] [--encrypted-key <file>]
 //! ```
 //!
 //! Port 0 (for any of them) takes a free one; the lines printed name it.
@@ -19,7 +19,10 @@
 //! (`tests/support/telnet.rs`, same username and password, asked for in
 //! the terminal) listens on the given port; with `--telnet-tls`, the same
 //! device over TLS (#133), with a self-signed certificate made at start
-//! (for 127.0.0.1 and localhost), whose fingerprint it prints. With `--device`, a server with
+//! (for 127.0.0.1 and localhost), whose fingerprint it prints; with
+//! `--telnet-tls-ca`, the same device over TLS on another port, its
+//! certificate signed by a certificate authority made at start, whose
+//! certificate it writes to the CA file given (PEM). With `--device`, a server with
 //! the same login whose shell runs in device mode as `lab-r1` (prompt
 //! `lab-r1# `, for jobs: the built-in `frr` platform's prompt matches it)
 //! listens on the given port. With `--credential-agent`, the app's
@@ -77,7 +80,7 @@ const DEVICE_HOSTNAME: &str = "lab-r1";
 
 fn usage() -> ! {
     eprintln!(
-        "usage: test_ssh_server [port] [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--telnet-tls <port>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--sftp-space <free> <total>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>] [--encrypted-key <file>]"
+        "usage: test_ssh_server [port] [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--telnet-tls <port>] [--telnet-tls-ca <port> <CA file>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--sftp-space <free> <total>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>] [--encrypted-key <file>]"
     );
     std::process::exit(2);
 }
@@ -89,6 +92,7 @@ async fn main() {
     let mut old_device_port = None;
     let mut telnet_port = None;
     let mut telnet_tls_port = None;
+    let mut telnet_tls_ca: Option<(u16, std::path::PathBuf)> = None;
     let mut device_port = None;
     let mut credential_agent = None;
     let mut sftp_folder = None;
@@ -146,6 +150,10 @@ async fn main() {
         } else if arg == "--telnet-tls" {
             let port = args.next().unwrap_or_else(|| usage());
             telnet_tls_port = Some(port.parse().unwrap_or_else(|_| usage()));
+        } else if arg == "--telnet-tls-ca" {
+            let port = args.next().unwrap_or_else(|| usage());
+            let file = args.next().unwrap_or_else(|| usage());
+            telnet_tls_ca = Some((port.parse().unwrap_or_else(|_| usage()), file.into()));
         } else {
             port = arg.parse().unwrap_or_else(|_| usage());
         }
@@ -262,6 +270,17 @@ async fn main() {
         }
         None => None,
     };
+    let telnet_tls_ca = match telnet_tls_ca {
+        Some((port, file)) => {
+            let authority = support::tls::Authority::new("enodix smoke lab CA");
+            authority.write_to(&file);
+            let identity = authority.device(&support::tls::DEVICE_NAMES, &[]);
+            let server =
+                support::telnet::TestTelnetServer::start_tls_on(port, identity.acceptor()).await;
+            Some((server, file))
+        }
+        None => None,
+    };
     let _agent = match agent_path {
         Some(path) => {
             let agent = support::agent::TestAgent::start_at(
@@ -339,6 +358,13 @@ async fn main() {
         println!(
             "telnet device over TLS listening on 127.0.0.1:{} (certificate {fingerprint})",
             telnet.port()
+        );
+    }
+    if let Some((telnet, file)) = &telnet_tls_ca {
+        println!(
+            "telnet device over TLS listening on 127.0.0.1:{} (its CA in {})",
+            telnet.port(),
+            file.display()
         );
     }
     std::future::pending::<()>().await;

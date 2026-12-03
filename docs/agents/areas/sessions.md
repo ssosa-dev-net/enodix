@@ -2764,4 +2764,10 @@ Part 1 of #133. Part 2 (telnet over TLS) is the next section.
   / `start_tls_on` and `handshakes()`. Smoke: the example server's
   `--telnet-tls` (22731, self-signed), the host editor's two rows, the
   card, Trust and remember, the session connected and not marked
-  Unencrypted, the `known_certificates` line, no card the second time.
+  Unencrypted, the `known_certificates` line, no card the second time;
+  then `--telnet-tls-ca` (22732, a device whose CA the server writes to
+  `lab-ca.pem`), copied to the workspace as `Lab/lab-ca.pem`: the CA-file
+  card (path, contents hash, `CN=enodix smoke lab CA` and its fingerprint,
+  Cancel focused), Cancel ends with "CA file was not approved", Approve and
+  remember connects and lands in `approvals.json`, no card next time,
+  changed contents ask again.
