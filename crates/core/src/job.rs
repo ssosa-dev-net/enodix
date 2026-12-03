@@ -1217,7 +1217,8 @@ impl HostWork {
             line.zeroize();
         }
         self.lines.clear();
-        // Its answers may hold secrets too.
+        // Its answers may hold secrets too (each plan wipes its lines and
+        // answers as it is dropped).
         if let Some(mut steps) = self.steps.take() {
             for secret in &mut steps.secrets {
                 secret.zeroize();

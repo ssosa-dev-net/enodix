@@ -408,6 +408,14 @@ Too soon:
   steps:
     - send: exit
     - send: echo never sent
+Bye unless:
+  steps:
+    - send: echo bye
+    - send: exit
+    - send: echo still here
+      if: never shown
+    - send: echo not logged out
+      unless: Connection closed
 "#;
 
 #[tokio::test]
@@ -447,4 +455,117 @@ async fn steps_that_log_out_at_the_end_are_done_and_earlier_fail() {
         "Stopped at step 1 (after \u{201c}exit\u{201d}): the session ended."
     );
     assert!(!ran.result("r1.yaml").output.contains("never sent"));
+}
+
+#[tokio::test]
+async fn a_log_out_followed_only_by_steps_that_would_be_skipped_is_done() {
+    let r1 = TestSshServer::start_device("r1").await;
+    let lab = Lab::new(&[
+        ("r1.yaml", host(&r1, "frr", "")),
+        (SNIPPETS_FILE, LOG_OUT.to_string()),
+    ]);
+    // After `exit`, step 3 (only if "never shown" showed) would be
+    // skipped, but step 4 (unless "Connection closed" showed) would run:
+    // the session ended too soon...
+    let planned = lab.plan(&folder(""), &snippet_with("Bye unless", &[], false));
+    let ran = run(
+        &support::manager(),
+        planned.clone(),
+        approved(&planned),
+        WAIT * 3,
+    )
+    .await;
+    let reason = ran.failure("r1.yaml");
+    assert!(reason.contains("at step 2"), "{reason}");
+
+    // ...and without step 4, the log out is the end: done.
+    let mut lab = lab;
+    fs::write(
+        lab.root().join(SNIPPETS_FILE),
+        LOG_OUT.replace(
+            "    - send: echo not logged out\n      unless: Connection closed\n",
+            "",
+        ),
+    )
+    .unwrap();
+    lab.reload();
+    let planned = lab.plan(&folder(""), &snippet_with("Bye unless", &[], false));
+    assert_eq!(
+        planned.hosts[0].lines.len(),
+        4,
+        "{:?}",
+        planned.hosts[0].lines
+    );
+    let ran = run(
+        &support::manager(),
+        planned.clone(),
+        approved(&planned),
+        WAIT * 3,
+    )
+    .await;
+    let result = ran.result("r1.yaml");
+    assert_eq!(result.state, HostState::Done, "{}", result.output);
+    assert!(!result.output.contains("still here"), "{}", result.output);
+}
+
+const KEEP_RELOAD: &str = r#"Kept reload:
+  steps:
+    - send: echo reload
+      capture:
+        verb: /(rel\w+)/
+    - send: "{{verb}} in 5"
+"#;
+
+#[tokio::test]
+async fn a_kept_value_that_turns_a_line_into_a_guarded_command_fails_the_host() {
+    let r1 = TestSshServer::start_device("r1").await;
+    let lab = Lab::new(&[
+        ("r1.yaml", host(&r1, "frr", "")),
+        (SNIPPETS_FILE, KEEP_RELOAD.to_string()),
+    ]);
+    let planned = lab.plan(&folder(""), &snippet_with("Kept reload", &[], false));
+    // Pre-flight sees `{{verb}} in 5`, which the guard does not ask about.
+    assert!(planned.hosts[0].guarded.is_empty());
+    let ran = run(
+        &support::manager(),
+        planned.clone(),
+        approved(&planned),
+        WAIT * 3,
+    )
+    .await;
+    let reason = ran.failure("r1.yaml");
+    assert!(reason.starts_with("Stopped at step 2"), "{reason}");
+    assert!(reason.contains("can take a device down"), "{reason}");
+    assert!(
+        !ran.result("r1.yaml").output.contains("reload in 5"),
+        "{}",
+        ran.result("r1.yaml").output
+    );
+}
+
+const PLAIN_WAIT: &str = r#"Clock:
+  steps:
+    - send: show clock
+"#;
+
+#[test]
+fn the_review_digest_covers_the_prompt_the_steps_wait_for() {
+    let mut lab = Lab::new(&[
+        ("r1.yaml", support::jobs::host_at(22, "frr", "")),
+        (SNIPPETS_FILE, PLAIN_WAIT.to_string()),
+    ]);
+    let step = snippet_with("Clock", &[], false);
+    let before = lab.plan(&folder(""), &step);
+    // The platform's prompt pattern changes; what pre-flight shows does
+    // not, but what the steps wait for does.
+    fs::write(
+        lab.root().join("_platforms.yaml"),
+        "frr:\n  prompt: 'r1#'\n",
+    )
+    .unwrap();
+    lab.reload();
+    let after = lab.plan(&folder(""), &step);
+    assert_eq!(after.hosts[0].lines, before.hosts[0].lines);
+    assert_ne!(after.review_digest(), before.review_digest());
+    assert_ne!(after.digest(), before.digest());
 }

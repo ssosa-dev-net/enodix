@@ -697,6 +697,40 @@ fn a_snippet_with_steps_runs_its_steps_through_the_same_engine() {
     assert_eq!(broken.received("echo saving now"), 1);
     assert_eq!(broken.received("echo saving done"), 0);
     assert_eq!(setup.runs().len(), 1);
+
+    // The digest a scheduled run expects covers every step's wait: a
+    // changed timeout, or a changed prompt pattern the steps wait for,
+    // is refused before anything connects.
+    let digest = plan["digest"].as_str().unwrap().to_string();
+    let logins = device.logins();
+    let refused = |setup: &Setup| {
+        let output = setup.run("run", &["Save", "--expect-digest", &digest]);
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains("expected digest"),
+            "{}",
+            stderr(&output)
+        );
+    };
+    fs::write(
+        setup.workspace.join("_snippets.yaml"),
+        "Save:\n  timeout: 7\n  steps:\n    - send: echo saving now\n      capture:\n        word: /(saving)/\n    - send: echo {{word}} done\n",
+    )
+    .unwrap();
+    refused(&setup);
+    fs::write(
+        setup.workspace.join("_snippets.yaml"),
+        "Save:\n  steps:\n    - send: echo saving now\n      capture:\n        word: /(saving)/\n    - send: echo {{word}} done\n",
+    )
+    .unwrap();
+    fs::write(
+        setup.workspace.join("_platforms.yaml"),
+        "frr:\n  prompt: 'r1#'\n",
+    )
+    .unwrap();
+    refused(&setup);
+    assert_eq!(device.logins(), logins);
+    assert_eq!(setup.runs().len(), 1);
 }
 
 #[test]

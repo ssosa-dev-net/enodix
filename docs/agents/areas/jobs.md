@@ -1656,7 +1656,12 @@ NewLiveJob { id, workspace (root), run, label, target, plan })`,
   their preview line, and `fill_lines` offsets that by the lines before.
   `JobPlan::digest` adds `\0steps` + `StepsPlan::digest()` of the real plan
   (prompt, kept parts, waits, timeouts, conditions, captures, answers,
-  stops); `review_digest` covers the shown preview through `host.lines`.
+  stops); `review_digest` (the cli's `--expect-digest`, printed, so never
+  over a secret) adds `\0steps` + `StepsPlan::digest()` of the `shown` plan
+  (secret answers hidden): the prompt pattern and every step field, not only
+  the preview text. `StepsPlan` zeroizes its lines, kept parts and answers
+  on `Drop` (every clone, the job's run copy too), so `forget_logins`
+  dropping `steps` wipes `plan` and `shown`.
   The cli marks guarded lines by `GuardHit.number` now (a step names the
   line it sends, not its preview text): `PlannedShown.marked`, not in the
   JSON.
@@ -1671,21 +1676,34 @@ NewLiveJob { id, workspace (root), run, label, target, plan })`,
   patterns go in as `StepsPlan::stopping_at_error_lines` (crate): matched
   on each trimmed line of the window, after the stops, as
   `RunEnd::Stopped { pattern: the regex as written }`. End mapping:
-  `Finished` → `Done`; `SessionEnded` at the last step with the session
-  closed `RemoteExited` (seen in the events, or within `CLOSE_WAIT` after,
-  `closed_within`) → `Done` (a step that logs out); anything else → `Failed { reason: RunEnd::message() }`
+  `Finished` → `Done`; `SessionEnded` during a step's wait with no later
+  step that would run (`run_in_job` returns `(RunEnd, at_the_end)`;
+  `Runner::none_after`: each later step has a condition that does not hold
+  on that step's output, `Screen::since(step_mark)`, or the last output for
+  a `wait: none` step) and the session closed `RemoteExited` (seen in the
+  events, or within `CLOSE_WAIT` after, `closed_within`) → `Done` (a step
+  that logs out); a `Stopped` whose pattern is the platform's error regex →
+  "the device answered "<line>", which the platform X's error patterns
+  match" (the line, not the regex); anything else → `Failed { reason: RunEnd::message() }`
   ("Stopped at step N (after "line"): ..."), secret answers replaced by
   `HIDDEN_SECRET` (`hide_step_secrets`, also applied to every output chunk
   from then on, by substring). Cancelling drops the run future. The job's
   quiet time / longest command and pager answering do not apply inside
-  steps (steps' own timeouts; paging is off).
+  steps (steps' own timeouts; paging is off). Known limit: a platform with
+  no disable-paging command shows `--More--`, and the step waits to its
+  timeout (answering it would need the pager settle inside `steps::Runner`;
+  not done). Pre-flight: `li[data-job-line-kind=step]` has no list marker
+  (the preview numbers its steps).
 - Not done (later parts of #162): the progress line (which step each host
   is at, `RunEvent`s are dropped in a job), Record, the steps editor.
 - Tests: `tests/job_steps.rs` (own kept values per host, pre-flight lines;
   stop / platform error / unanswered question / hang each fail one host,
   carry on, kept run; digest, guard numbering, production, unattended, an
   answer change behind `********`; a secret answer hidden in the output;
-  `exit` as the last step done, as the first failed),
+  `exit` as the last step done, as the first failed, done when the steps
+  after it would be skipped; a kept value making `reload in 5` refused;
+  a changed platform prompt changes `review_digest`), cli test also
+  refuses `--expect-digest` after a changed timeout or prompt,
   `tests/snippet_steps.rs`
   `a_job_plans_a_snippet_with_steps_as_steps_never_as_lines`, cli
   `a_snippet_with_steps_runs_its_steps_through_the_same_engine`,

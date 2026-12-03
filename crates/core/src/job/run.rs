@@ -1202,7 +1202,7 @@ impl HostRunner {
                 Err(reason) => return failed(format!("the platform {}: {reason}", host.platform)),
             };
         }
-        let count = plan.len();
+        let errors = host.work.error_patterns.clone();
         self.step_secrets = steps.secrets.clone();
         let run = crate::steps::run_in_job(
             self.manager.clone(),
@@ -1227,21 +1227,40 @@ impl HostRunner {
                 },
             }
         };
-        let end = match ended {
-            Ok(end) => end,
+        let (end, at_the_end) = match ended {
+            Ok(ended) => ended,
             Err(reason) => return failed(self.hide_step_secrets(reason)),
         };
-        if let crate::steps::RunEnd::SessionEnded { step, .. } = &end {
+        if matches!(end, crate::steps::RunEnd::SessionEnded { .. }) && at_the_end {
             // How it ended may come just after the run saw it.
             if closed.is_none() {
                 closed = self.closed_within(events, CLOSE_WAIT).await;
             }
-            if *step + 1 == count && matches!(closed, Some(CloseReason::RemoteExited { .. })) {
+            if matches!(closed, Some(CloseReason::RemoteExited { .. })) {
                 return HostState::Done;
             }
         }
         match end {
             crate::steps::RunEnd::Finished => HostState::Done,
+            // A line the platform's error patterns match: say the line,
+            // not the patterns.
+            crate::steps::RunEnd::Stopped {
+                step,
+                line,
+                pattern,
+                shown,
+            } if errors.as_deref() == Some(pattern.as_str()) => {
+                let after = match line {
+                    Some(line) => format!(" (after \u{201c}{line}\u{201d})"),
+                    None => String::new(),
+                };
+                failed(self.hide_step_secrets(format!(
+                    "Stopped at step {}{after}: the device answered \u{201c}{}\u{201d}, which the platform {}'s error patterns match. Nothing more was sent.",
+                    step + 1,
+                    shown.trim(),
+                    host.platform
+                )))
+            }
             end => failed(self.hide_step_secrets(end.message())),
         }
     }

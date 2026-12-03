@@ -333,6 +333,13 @@ impl JobPlan {
             }
             field(host.work.error_patterns.as_deref().unwrap_or("\0none"));
             field(host.work.pace.pager.as_deref().unwrap_or("\0none"));
+            // A snippet's steps exactly as filled (#162): every wait,
+            // timeout, condition and kept value, and the prompt they wait
+            // for, the answers to secret-looking variables hidden.
+            if let Some(steps) = &host.work.steps {
+                field("\0steps");
+                field(&steps.shown.digest());
+            }
         }
         hash.finalize()
             .iter()

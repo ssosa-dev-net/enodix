@@ -729,6 +729,28 @@ struct PlannedAnswer {
     send: String,
 }
 
+impl Drop for StepsPlan {
+    /// The lines and answers it sends are overwritten in memory, not only
+    /// let go: they may hold the answers to secret-looking variables (a
+    /// job's plan of a host is dropped when the vault locks, #96, #162).
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for step in &mut self.steps {
+            if let Some(line) = &mut step.send {
+                line.zeroize();
+            }
+            for part in &mut step.parts {
+                match part {
+                    Filled::Text(text) | Filled::Later(text) => text.zeroize(),
+                }
+            }
+        }
+        for answer in &mut self.answers {
+            answer.send.zeroize();
+        }
+    }
+}
+
 impl StepsPlan {
     /// The same plan, said to come from the snippet `name` (what the
     /// session log and the activity list call it, #153).
@@ -1466,6 +1488,8 @@ impl StepRuns {
                 guard,
                 kept: Variables::new(),
                 last_output: String::new(),
+                step_mark: 0,
+                ended_waiting: None,
                 report: &mut report,
             };
             let end = runner.run().await;
@@ -1582,13 +1606,17 @@ impl StepRuns {
 ///
 /// The caller goes on taking (and acknowledging) the session's output
 /// while it runs: this only watches it.
+///
+/// With the end, whether the session ended during a step's wait with no
+/// step after it that would run (each has a condition that does not hold
+/// on what the device showed): a step that logs out at the end.
 pub(crate) async fn run_in_job(
     manager: SessionManager,
     session: SessionId,
     plan: StepsPlan,
     guard: CommandGuard,
     line_delay: Duration,
-) -> Result<RunEnd, String> {
+) -> Result<(RunEnd, bool), String> {
     let encoding = manager.encoding(session).unwrap_or_default();
     let unencodable = plan.unencodable_shown(encoding);
     if !unencodable.is_empty() {
@@ -1597,10 +1625,13 @@ pub(crate) async fn run_in_job(
         ));
     }
     let Ok(watch) = manager.watch_output(session) else {
-        return Ok(RunEnd::SessionEnded {
-            step: 0,
-            line: None,
-        });
+        return Ok((
+            RunEnd::SessionEnded {
+                step: 0,
+                line: None,
+            },
+            false,
+        ));
     };
     // Held to the end, so the run is never called off.
     let (_call_off, called_off) = watch::channel(None);
@@ -1620,9 +1651,16 @@ pub(crate) async fn run_in_job(
         guard,
         kept: Variables::new(),
         last_output: String::new(),
+        step_mark: 0,
+        ended_waiting: None,
         report: &mut ignore,
     };
-    Ok(runner.run().await)
+    let end = runner.run().await;
+    let at_the_end = match &end {
+        RunEnd::SessionEnded { step, .. } => runner.none_after(*step),
+        _ => false,
+    };
+    Ok((end, at_the_end))
 }
 
 /// What the device showed since a run began, as plain text, and where the
@@ -1784,6 +1822,10 @@ struct Runner<'a, R: FnMut(RunEvent)> {
     kept: Variables,
     /// What the device showed during the last step that ran and waited.
     last_output: String,
+    /// Where the output of the step being run starts ([`Screen::mark`]).
+    step_mark: usize,
+    /// The step whose wait the session's end ended, if it did.
+    ended_waiting: Option<usize>,
     report: &'a mut R,
 }
 
@@ -1830,9 +1872,15 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
                 self.line = Some(line.clone());
             }
             let mark = self.screen.mark();
+            self.step_mark = mark;
             match self.wait(index, step).await {
                 Waited::Done => {}
-                Waited::Ended(end) => return end,
+                Waited::Ended(end) => {
+                    if matches!(end, RunEnd::SessionEnded { .. }) {
+                        self.ended_waiting = Some(index);
+                    }
+                    return end;
+                }
             }
             if !matches!(step.wait, PlannedWait::Nothing) {
                 self.last_output = self.screen.since(mark, line.as_deref());
@@ -1842,6 +1890,31 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
             }
         }
         RunEnd::Finished
+    }
+
+    /// Whether, the session having ended during the wait of step `index`,
+    /// no step after it would run (#162): each has a condition that does
+    /// not hold on what the device showed during that step (or, for a step
+    /// that waits for nothing, the last output before it).
+    fn none_after(&mut self, index: usize) -> bool {
+        if self.ended_waiting != Some(index) {
+            return false;
+        }
+        let Some(step) = self.plan.steps.get(index) else {
+            return false;
+        };
+        let output = if matches!(step.wait, PlannedWait::Nothing) {
+            self.last_output.clone()
+        } else {
+            self.screen.consume(self.screen.all().len());
+            self.screen.since(self.step_mark, self.line.as_deref())
+        };
+        self.plan.steps[index + 1..]
+            .iter()
+            .all(|later| match &later.condition {
+                Some((when, pattern)) => pattern.find(&output).is_some() != *when,
+                None => false,
+            })
     }
 
     /// The line `step` sends, its kept values filled in; or why the run

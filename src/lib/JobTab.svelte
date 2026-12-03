@@ -1502,6 +1502,11 @@
     border-radius: var(--radius-sm);
   }
 
+  /* A snippet's steps (#162) say their own numbers ("1. Send ..."). */
+  .sent-lines li[data-job-line-kind="step"] {
+    list-style: none;
+  }
+
   .sent-lines code {
     overflow-wrap: anywhere;
     white-space: pre-wrap;

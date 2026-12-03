@@ -241,7 +241,13 @@ failure says at which step and after which line ("Stopped at step 2 (after
 seconds unless the snippet says) is what a job waits for; the job's quiet
 time and longest command apply to the login, privileged mode and the paging
 command. A pager is not answered while steps run: the job turns paging off
-first.
+first, so on a platform with no paging command a `--More--` makes the step
+wait until its timeout, and the host fails there.
+
+A step that logs out (`exit`) ends the host as done when no step after it
+would run: there is none, or each has an **if** or **unless** that does not
+hold on what the device showed. A failure on a platform error line quotes
+the line the device printed.
 
 ![Per-device job output](../images/job-results.png)
 
@@ -546,6 +552,9 @@ Two things to know about the folders:
   send or a file fetch.
 - A job runs a snippet's steps on each host but does not show which step
   each host is at while it runs: the result says where a host stopped.
+- While a snippet's steps run, a pager (`--More--`) is not answered: on a
+  platform without a paging command, the step waits until its timeout and
+  the host fails.
   Steps run in a job were tested only against devices simulated inside the
   tests.
 - A script job needs a Python interpreter set in Preferences.
