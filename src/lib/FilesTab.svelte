@@ -2205,7 +2205,10 @@
     display: flex;
     flex-direction: column;
     gap: var(--space-2);
-    padding: var(--space-3);
+    /* Clear of the side view's fold handle, which hangs 7px into this view
+       from the panel edge and would sit over the select boxes. */
+    padding: var(--space-3) var(--space-3) var(--space-3)
+      calc(var(--space-3) + 10px);
     overflow: hidden;
     background: var(--bg);
     font-size: var(--text-sm);
@@ -2222,7 +2225,8 @@
 
   header {
     display: flex;
-    gap: var(--space-2);
+    flex-wrap: wrap;
+    gap: var(--space-1) var(--space-2);
     align-items: baseline;
   }
 
@@ -2265,6 +2269,7 @@
 
   .bar {
     display: flex;
+    flex-wrap: wrap;
     gap: var(--space-1-5);
     align-items: center;
   }
