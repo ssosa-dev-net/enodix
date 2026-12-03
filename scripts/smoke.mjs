@@ -12075,6 +12075,133 @@ async function fileTransfers({
       "Download puts the ticked files in the folder picked; the next starts there and asks before replacing a local file",
     );
 
+    // The local pane (#167): browse a local folder beside the device's,
+    // upload the ticked files into the device's folder (asking over a name
+    // already there) and download the device's selection into the pane's
+    // folder with no folder dialog.
+    const pane = `${tabOf(r1)} [data-local-pane]`;
+    const sameFolder = (a, b) =>
+      String(a).replaceAll("/", "\\").toLowerCase() ===
+      String(b).replaceAll("/", "\\").toLowerCase();
+    const paneFolder = () =>
+      evaluate(
+        `document.querySelector(${json(pane)})?.dataset.localFolder ?? null`,
+      );
+    const paneAt = (where) =>
+      until(`the local pane in ${where}`, async () =>
+        sameFolder(await paneFolder(), where),
+      );
+    const paneNames = () =>
+      evaluate(
+        `[...document.querySelectorAll(${json(`${pane} [data-local-entry]`)})].map((r) => r.dataset.localEntry)`,
+      );
+    if (await exists(pane))
+      fail("the local pane showed before it was asked for");
+    await clickOn(`${tabOf(r1)} [data-files-action=local-pane]`);
+    await until("the local pane", () => exists(pane));
+    await until("the local pane listed", () => paneFolder());
+    await fillForm({ "local-path": into }, `${pane} form`);
+    await paneAt(into);
+    for (const each of ["up1.cfg", "up2.cfg"])
+      if (!(await paneNames()).includes(each))
+        fail(`the local pane lists ${json(await paneNames())}`);
+    if (!(await exists(`${tabOf(r1)} [data-files-entry="up1.cfg"]`)))
+      fail("the device's listing went with the local pane showing");
+    await screenshot("files-local-pane");
+    // Up from a folder inside it, and back down by clicking.
+    mkdirSync(join(into, "inner"), { recursive: true });
+    await clickOn(`${pane} [data-local-action=refresh]`);
+    await until("inner listed", async () =>
+      (await paneNames()).includes("inner"),
+    );
+    await clickOn(`${pane} [data-local-open=inner]`);
+    await paneAt(join(into, "inner"));
+    await clickOn(`${pane} [data-local-action=up]`);
+    await paneAt(into);
+
+    // Up: a new name goes straight in; a name the device has asks first.
+    writeFileSync(join(into, "pane-up.cfg"), "hostname from the pane\n");
+    await clickOn(`${pane} [data-local-action=refresh]`);
+    await until("pane-up.cfg listed", async () =>
+      (await paneNames()).includes("pane-up.cfg"),
+    );
+    if (
+      !(await evaluate(
+        `document.querySelector(${json(`${pane} [data-local-action=upload]`)}).disabled`,
+      ))
+    )
+      fail("Upload was enabled with nothing ticked in the local pane");
+    await clickOn(`${pane} [data-local-select="pane-up.cfg"]`);
+    count = (await transfers(r1)).length;
+    await clickOn(`${pane} [data-local-action=upload]`);
+    await ended(r1, count, "done");
+    if (
+      readFileSync(remote("xfer/pane-up.cfg"), "utf8") !==
+      "hostname from the pane\n"
+    )
+      fail("the pane's file did not reach the device's folder");
+    await until("pane-up.cfg on the device", async () =>
+      (await names(r1)).includes("pane-up.cfg"),
+    );
+    writeFileSync(join(into, "up1.cfg"), "pane edit\n");
+    await clickOn(`${pane} [data-local-select="pane-up.cfg"]`);
+    await clickOn(`${pane} [data-local-select="up1.cfg"]`);
+    count = (await transfers(r1)).length;
+    await clickOn(`${pane} [data-local-action=upload]`);
+    await until("the replace question over the pane's upload", () =>
+      exists(question(r1)),
+    );
+    const paneAsked = await evaluate(
+      `[...document.querySelectorAll(${json(`${question(r1)} [data-files-replace-name]`)})].map((e) => e.dataset.filesReplaceName)`,
+    );
+    if (json(paneAsked) !== json(["up1.cfg"]))
+      fail(`the pane's upload asks over ${json(paneAsked)}`);
+    await clickOn(`${question(r1)} [data-files-transfer-action=cancel]`);
+    await sleep(300);
+    if (
+      readFileSync(remote("xfer/up1.cfg"), "utf8") !== "hostname up1 changed\n"
+    )
+      fail("Cancel replaced up1.cfg from the pane");
+    if ((await transfers(r1)).length !== count)
+      fail("Cancel started the pane's upload");
+    await clickOn(`${pane} [data-local-action=upload]`);
+    await until("the replace question again", () => exists(question(r1)));
+    await clickOn(`${question(r1)} [data-files-transfer-action=confirm]`);
+    await ended(r1, count, "done");
+    if (readFileSync(remote("xfer/up1.cfg"), "utf8") !== "pane edit\n")
+      fail("Replace did not send the pane's up1.cfg");
+    await clickOn(`${pane} [data-local-select="up1.cfg"]`);
+
+    // Down: the device's ticked file goes into the pane's folder, with no
+    // folder asked for.
+    const paneDown = join(userData, "transfers-pane-down");
+    mkdirSync(paneDown, { recursive: true });
+    await fillForm({ "local-path": paneDown }, `${pane} form`);
+    await paneAt(paneDown);
+    // Untick whatever an earlier download left ticked on the device.
+    for (const each of await evaluate(
+      `[...document.querySelectorAll(${json(`${tabOf(r1)} [data-files-select]:checked`)})].map((e) => e.dataset.filesSelect)`,
+    ))
+      await clickOn(`${tabOf(r1)} [data-files-select="${each}"]`);
+    await clickOn(`${tabOf(r1)} [data-files-select="up2.cfg"]`);
+    await answerDialogs([]);
+    count = (await transfers(r1)).length;
+    await clickOn(`${pane} [data-local-action=download]`);
+    await ended(r1, count, "done");
+    if (readFileSync(join(paneDown, "up2.cfg"), "utf8") !== "hostname up2\n")
+      fail("the download did not go into the pane's folder");
+    if ((await dialogsAsked()).length !== 0)
+      fail("a download with the local pane open asked for a folder");
+    await until("the pane lists the download", async () =>
+      (await paneNames()).includes("up2.cfg"),
+    );
+    await clickOn(`${tabOf(r1)} [data-files-select="up2.cfg"]`);
+    await clickOn(`${tabOf(r1)} [data-files-action=local-pane]`);
+    await until("the local pane gone", async () => !(await exists(pane)));
+    step(
+      "the local pane lists a local folder beside the device's; its ticked files upload into the device's folder asking over a name already there; the device's selection downloads into its folder with no folder dialog",
+    );
+
     // A whole folder up and down (#165): its counts and total first, then
     // every file, and a summary at the end.
     const tree = join(localFolder, "tree");

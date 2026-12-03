@@ -9,9 +9,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use enodix_core::files::{
-    existing_locally, follow, Added, BrowserEvent, BrowserId, EntryKind, FileBrowsers, FolderPlan,
-    FolderRunId, FolderStarted, FolderSummary, Listing, PlanId, ResumeOffer, Space, SyncMode,
-    SyncPlan, TransferId, TransferState, TransferWatch,
+    existing_locally, follow, list_local, local_roots, local_start, Added, BrowserEvent, BrowserId,
+    EntryKind, FileBrowsers, FolderPlan, FolderRunId, FolderStarted, FolderSummary, Listing,
+    LocalListing, PlanId, ResumeOffer, Space, SyncMode, SyncPlan, TransferId, TransferState,
+    TransferWatch,
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::{HostKeyDecision, QuestionId};
@@ -417,6 +418,24 @@ pub(super) async fn files_present(
 #[tauri::command]
 pub(super) fn files_existing_locally(folder: PathBuf, names: Vec<String>) -> Vec<String> {
     existing_locally(&folder, &names)
+}
+
+/// The local pane's folder `path`, typed while `folder` was shown ("" =
+/// `folder` again); with no `folder` it starts in the home folder (#167).
+#[tauri::command]
+pub(super) fn files_list_local(
+    folder: Option<PathBuf>,
+    path: String,
+) -> Result<LocalListing, String> {
+    let folder = folder.unwrap_or_else(local_start);
+    list_local(&folder, &path).map_err(|error| error.to_string())
+}
+
+/// The tops of this computer's folders (drives on Windows), for the local
+/// pane (#167).
+#[tauri::command]
+pub(super) fn files_local_roots() -> Vec<String> {
+    local_roots()
 }
 
 /// Compares the partial file a failed or cancelled transfer kept with the

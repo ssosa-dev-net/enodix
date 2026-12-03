@@ -254,6 +254,31 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   would show Not verified; the SFTP check shares the connection with SFTP,
   untried on devices that allow one channel; no hash is read through SFTP
   (russh-sftp has no `check-file`).
+- The local pane (#167, part 2). `files/local.rs`, public as
+  `files::{list_local, local_start, local_roots, LocalListing, LocalEntry,
+  LocalError}`: `list_local(current, typed)` lists the local folder `typed`
+  (empty = `current`, relative = from `current`, `.`/`..` worked out in the
+  text and never above a root; no `canonicalize`, which gives `\\?\` paths
+  on Windows). Entries sort as the device's (folders first, then by lower
+  case name); each has its whole `path` (what `upload` is given, written as
+  the system writes it, so the interface never joins local paths), a size
+  for files and its time. A link is listed as what it points to
+  (`std::fs::metadata`), a dangling one as `Other`; a name that is not UTF-8
+  is left out and counted in `unnamed`. `parent` is `None` at a root.
+  `local_start()` is `local_start_folder(None)` (HOME / USERPROFILE), else
+  where the app is; `local_roots()` is `/` on Unix and each existing drive
+  letter on Windows (the one `cfg` in it). Transfers add nothing: the pane
+  calls the tab's `upload(paths)` and `download()`, so `present`,
+  `existing_locally`, the production question and every engine rule apply
+  unchanged. Shell: `files_list_local(folder: Option<PathBuf>, path)` and
+  `files_local_roots`, no lock. Tests: `tests/file_local_pane.rs` (listing,
+  typed paths, errors, start and roots, upload of a pane selection,
+  download into the pane's folder, same-name questions on both sides, a
+  refused name), `LocalPane.test.ts`, the smoke's `fileTransfers` step
+  (not run by the lane). Known limits: folders cannot be ticked or dragged
+  between the panes; the pane has no rename, delete or new folder; no
+  sorting by columns; a local folder is read once per listing (a transfer's
+  end refreshes it, nothing watches the disk); not run on Linux.
 - Free space on the device (#167, part 1 of the issue; its other six items
   are separate). `Sftp::space(folder) -> Result<Option<Space { free, total }>,
   FileError>` (public as `files::Space`, serialises) asks the OpenSSH
