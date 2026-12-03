@@ -1151,7 +1151,13 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   open SSH/telnet/raw/system ssh sessions' device hosts (not jump hosts).
 - Limits (constants in `tftp.rs`): time limit default 30 min, max 2 h
   (cut); upload default and shell's cap 64 MiB (`MAX_UPLOAD` 1 GiB for the
-  API); 16 transfers, 4 per address (more: error 0 "busy"); 30 requests
+  API); 16 transfers, 4 per address (more: error 0 "busy"; an upload
+  gives its per-address place back once its last ACK is sent, before the
+  dally for a repeat; a request finding the cap full yields a few times
+  first, so transfers whose last ACK already came end; `Link::hear`
+  listens at once: awaiting a plain interval's first tick, which tokio
+  rounds up to the next ms, left a transfer deaf and failed back-to-back
+  fetches busy on Linux); 30 requests
   per address per 10 s and 100/s in all (more: dropped unanswered, counted
   in `dropped`, one log line per address per window); blksize up to 8192
   (8..65464 accepted, answered capped), timeout option 1..10 s (else not
