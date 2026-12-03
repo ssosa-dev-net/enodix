@@ -18642,13 +18642,16 @@ async function telnet({
 
   // A raw TCP session (#133), end to end against the telnet device's port:
   // the bytes come as they are (its negotiation too, never answered), what
-  // is typed goes out with a bare CR, the device answers it.
+  // is typed goes out as typed, the device answers it. The device keeps the
+  // telnet end-of-line rule (a CR waits for the byte after it), so this host
+  // sends CR LF (`enter_sends`), as a raw port to a telnet server needs.
   writeFileSync(
     hostFile,
     `name: console-sw
 address: 127.0.0.1
 port: ${TELNET_PORT}
 protocol: raw
+enter_sends: crlf
 `,
   );
   // The raw host offers SSH as another way (an SSH host does not).
