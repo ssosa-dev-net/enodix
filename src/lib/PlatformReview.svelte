@@ -33,6 +33,7 @@
     ["Guarded commands (added)", "guardedCommands"],
     ["Username question", "usernamePrompt"],
     ["Password question", "passwordPrompt"],
+    ["Logout command", "logoutCommand"],
   ];
 
   const definition = $derived(platform.definition);

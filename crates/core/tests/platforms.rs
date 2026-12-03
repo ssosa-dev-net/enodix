@@ -40,6 +40,7 @@ fn definition(name: &str, prompt: &str) -> PlatformDefinition {
         guarded_commands: None,
         username_prompt: None,
         password_prompt: None,
+        logout_command: None,
     }
 }
 

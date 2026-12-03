@@ -185,10 +185,7 @@ async fn a_refused_telnet_login_fails_the_host_without_trying_again() {
 #[tokio::test]
 async fn pre_flight_leaves_out_what_a_job_cannot_log_in_to() {
     let lab = Lab::new(&[
-        (
-            "typed.yaml",
-            host_at(23, "ios", "protocol: telnet\n"),
-        ),
+        ("typed.yaml", host_at(23, "ios", "protocol: telnet\n")),
         (
             "no-profile.yaml",
             "address: 127.0.0.1\nplatform: ios\nprotocol: telnet\nanswer_login: true\n".into(),
@@ -196,11 +193,6 @@ async fn pre_flight_leaves_out_what_a_job_cannot_log_in_to() {
         (
             "not-set-up.yaml",
             telnet_host(23, "credential_profile: elsewhere\n"),
-        ),
-        (
-            "console.yaml",
-            "address: 192.0.2.10\nplatform: ios\nprotocol: serial\nserial:\n  port: COM9\nanswer_login: true\ncredential_profile: lab\n"
-                .into(),
         ),
         ("answered.yaml", telnet_host(23, "")),
         ("_snippets.yaml", "Size: size\n".into()),
@@ -214,7 +206,6 @@ async fn pre_flight_leaves_out_what_a_job_cannot_log_in_to() {
     assert_eq!(
         skipped,
         [
-            ("console.yaml", &SkipReason::SerialConsole),
             ("no-profile.yaml", &SkipReason::NoProfile),
             (
                 "not-set-up.yaml",
@@ -230,7 +221,7 @@ async fn pre_flight_leaves_out_what_a_job_cannot_log_in_to() {
             ),
         ]
     );
-    let typed = &plan.skipped[3].message;
+    let typed = &plan.skipped[2].message;
     assert!(
         typed.contains("telnet") && typed.contains("cannot type a login"),
         "{typed}"

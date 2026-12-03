@@ -1194,6 +1194,9 @@ struct Inner {
     multi_send: MultiSendSessions,
     /// The sessions snippet steps run on now (#111).
     step_runs: SessionSet,
+    /// The serial ports jobs hold (#134), by name: one job's host at a
+    /// time on each ([`SessionManager::claim_serial_port`]).
+    serial_claims: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// How long nothing typed in the multi-send group ends the line being
@@ -1272,6 +1275,17 @@ struct SessionHandle {
     log_notes: Arc<LogNotes>,
 }
 
+/// A job's turn on a serial port ([`SessionManager::claim_serial_port`]):
+/// the port is the job's until it is dropped.
+#[must_use = "the port is free again once the claim is dropped"]
+pub struct SerialPortClaim(#[allow(dead_code)] tokio::sync::OwnedMutexGuard<()>);
+
+impl fmt::Debug for SerialPortClaim {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SerialPortClaim")
+    }
+}
+
 /// What [`SessionManager::write_to_each`] did, per session, in the order
 /// the sessions were given.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1332,6 +1346,7 @@ impl SessionManager {
                 group_line_pause: GROUP_LINE_PAUSE,
                 multi_send: MultiSendSessions::default(),
                 step_runs: SessionSet::default(),
+                serial_claims: Mutex::default(),
             }),
         }
     }
@@ -1782,6 +1797,38 @@ impl SessionManager {
             .filter_map(|entry| entry.options.log.as_ref())
             .filter(|log| log.move_folder(from, to))
             .count()
+    }
+
+    /// Waits until no job holds the serial port `port` (#134), then holds
+    /// it for a job until the claim is dropped: a job's hosts on one
+    /// console, and the hosts of jobs running at once, take turns on it, in
+    /// the order they asked. Terminals do not claim ports: a job that has
+    /// the claim still checks [`Self::serial_port_session`] before it
+    /// opens the port, and refuses one a terminal has open.
+    pub async fn claim_serial_port(&self, port: &str) -> SerialPortClaim {
+        let turn = self
+            .inner
+            .serial_claims
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(port.to_string())
+            .or_default()
+            .clone();
+        SerialPortClaim(turn.lock_owned().await)
+    }
+
+    /// The open session (not closed, not discarded) that holds the serial
+    /// port `port`, if one does (#134): a terminal's, or a job's while it
+    /// runs a host there. Ports are told by their name as written.
+    pub fn serial_port_session(&self, port: &str) -> Option<SessionId> {
+        self.inner
+            .sessions()
+            .iter()
+            .find(|(_, entry)| {
+                entry.open.is_some()
+                    && matches!(&entry.target, SessionTarget::Serial(serial) if serial.port == port)
+            })
+            .map(|(id, _)| *id)
     }
 
     /// Forgets the session, closing it first if it is open: it can no

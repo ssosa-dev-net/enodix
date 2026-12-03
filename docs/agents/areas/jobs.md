@@ -1304,6 +1304,98 @@ NewLiveJob { id, workspace (root), run, label, target, plan })`,
   (`EchoMode::Careless`, a test device that echoes secrets), a script job's
   hosts unmarked. Lab: `lab_telnet_job` (`Check::TelnetJob`, a config backup over
   telnet on the entry's platform), written, not run.
-- Part 2 (not done): serial consoles (one job at a time per port, a port
-  open in a terminal refused; and what a job leaves on a console it logged
-  in to, since closing the port does not log out).
+- Part 2: serial consoles, below.
+
+## Serial consoles (#134, part 2)
+
+- `runnable`: `Protocol::Serial` with `answer_login` on runs like telnet
+  (`console_way: Option<HostWay>`); off → `NoLoginAnswers { protocol:
+  Serial }` ("it is reached on a serial console and ...", `reached()`).
+  `SkipReason::SerialConsole` is gone. `login_with(id, Serial)` gives
+  `HostLogin::Serial` (or `Moved` for a port that changed, #93); jump hosts
+  are never looked up for serial (a folder's `jump_host` does not apply).
+  `NoLoginPassword`'s message no longer says telnet.
+- `HostWork.console: Option<Console { target: ConsoleTarget::{Telnet,
+  Serial}, origin, logout: Option<String> }>`, worked out by
+  `console_session` (was `telnet_console`) through
+  `Profiles::job_console_session(id, HostWay)` (was `job_telnet_session`;
+  enable part dropped as before). `logout` = the definition's
+  `logout_command` for serial, `None` for telnet (closing the connection
+  ends a vty). `PlannedHost.serial_port: Option<String>` (snippet and
+  backup, serial only).
+- Platform field `logout_command` (`platform.rs`, `LOGOUT_COMMAND`,
+  `#[serde(default)]`; a command: `check()` refuses control and invisible
+  characters; in the digest when set; `workspace/platforms.rs` `OPTIONAL`
+  has 16 keys; Platforms editor `#logout-command`, `PlatformReview`
+  "Logout command"). Built-ins: `exit` (eos, frr, ios, nxos, junos),
+  `quit` (srlinux), none verified on a console. Adding it to the built-ins
+  changes the digest of a workspace's changed built-in, so its approval is
+  asked again once (changelog says so).
+- One host at a time per port (decided: wait, not skip). `HostRunner::run`
+  takes `SessionManager::claim_serial_port(port)` (a per-manager map of
+  port name → `Arc<tokio::sync::Mutex<()>>`, `lock_owned`, FIFO) before
+  the `parallel` permit, so a waiting host holds no place and stays
+  `Waiting`; the claim is dropped after `finish` (logout, close, discard).
+  Hosts on one port in one job and hosts of jobs running at once (the
+  shell's jobs share the one manager) all queue. Why wait: two names for
+  one device and a backup started during a snippet job should both finish;
+  skipping would make the second job fail for nothing. Deadlock-free:
+  claims are taken before permits and never while holding one. A cancel
+  while waiting ends the host `Cancelled` (the wait is inside the select).
+- A port open in a terminal: after the claim, `serial_port_session(port)`
+  (pub: any open session, not discarded, whose target is `Serial` with that
+  port name, compared as written) must be `None`; else the host fails
+  `port_open_elsewhere` ("the serial port COM3 is open in a terminal, and a
+  job never shares a port or takes one over; nothing was sent ..."). Job
+  sessions never count: each is closed and discarded before its claim is
+  let go. Checked at the host's start, not at plan time (plan has no
+  manager). Race left: a terminal opening the port between the check and
+  the job's open gets the system's exclusive-open refusal, or the job does
+  (`OpenError::SerialPort`).
+- Wake: `open` writes one `\r` after `Connected` for a serial console (the
+  login watch takes CR/LF for no typing). A console that needs more than
+  one Enter fails after the quiet time at the first prompt.
+- Logout: `finish` → `leave_console` before `close`, for a serial console
+  whose session is connected and that showed a prompt (`self.at`), whatever
+  the state (done, failed, cancelled). With `logout`: writes it, then takes
+  output until `LOGOUT_QUIET` (500 ms) after the last output or
+  `LOGOUT_WAIT` (5 s); the device's answer is kept in the output. Without:
+  appends `console_left_logged_in(platform, port)` ("[enodix: the platform
+  X has no logout command, so the console on P was left logged in: ...]")
+  to the output. A login that never reached a prompt sends nothing (it
+  would be typed at `Username:`). A cancel in the middle of a command types
+  the logout into whatever runs (known limit), and a console in a mode
+  where `exit` only leaves the mode (configuration) stays logged in.
+- Secrets: as telnet (login password masked until the first prompt, the
+  session discarded at the end). Vault lock (#96 part 1, `be881779`) gap,
+  not fixed here (#96 part 2): `JobPlan::forget_logins` wipes
+  `work.target`, `enable_secret` and `lines` but not `work.console`, whose
+  `origin.login_answers` hold the profile's password; `holds_logins` does
+  not look at it either. So a live job's record (`LiveJobs::start` calls
+  `forget_logins`) keeps a telnet or serial host's login answers until the
+  record is dropped, and a lock does not wipe them; a running host's own
+  copy (`HostRunner`'s plan) lives until the host ends. Kept plans
+  (`KeptPlans::forget_for_lock`) drop whole plans, whose `LoginAnswers`
+  wipe on drop, so pre-flights are covered. The manager's copy (the
+  session's origin) is wiped by `SessionManager::forget_logins`.
+- Interface: `JobTab.svelte` pre-flight row `[data-job-serial=<port>]`
+  ("serial console on P: one host at a time ..."), then
+  `[data-job-logout]` (`logs out at the end with "exit"`, from
+  `platformInUse.definition.logoutCommand`) or `[data-job-no-logout]`
+  (warning colour). vitest: "pre-flight names a serial console's port and
+  whether it logs out (#134)". Smoke: the TelnetJobs step adds
+  `TelnetJobs/jobs-console.yaml` (COM250, `answer_login`, ios,
+  `jobs-login`), planned only: its row has `data-job-serial="COM250"`, a
+  logout `"exit"` and no unencrypted mark.
+- Tests: `tests/serial_jobs.rs` over `support/console.rs` (`TestConsole`:
+  an IOS-like console on a `VirtualDevice`, on a thread; silent until
+  Enter, keeps its login across opens of the port; records logins,
+  enables, logouts and each line with the open number): snippet with
+  enable and logout, config backup, two hosts on one port in one job
+  (opens never interleave), two jobs at once on one port, a port open in a
+  terminal (quick serial session) fails the host and the terminal stays,
+  a cleared `logout_command` (note in the output, console still logged in,
+  the next job finds it logged in), a wrong password (no logout typed),
+  pre-flight reasons. Not verified: a real console or adapter (containerlab
+  has none; `docs/dev/containerlab.md` says so), the built-ins' logout
+  commands, the smoke steps (written, not run in this lane).

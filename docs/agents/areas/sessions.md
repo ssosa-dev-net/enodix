@@ -2278,7 +2278,9 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   a third device's username question (a `telnet` from it) sends that
   device the stored login, so the guide says to log consoles out; a
   device already logged in whose shell prompt matches no pattern is watched until the user types, the 30 s or the 32 KiB; jobs
-  over telnet do not answer (they open by target); enable mode is told
+  on telnet and serial hosts answer through the same watch since #134
+  (`open_host` with the origin, enable dropped: jobs.md "Telnet hosts",
+  "Serial consoles"); enable mode is told
   by the prompt's last character only (`>` user mode), so a platform
   whose user-mode prompt ends otherwise never gets the command, and one
   whose privileged prompt ends in `>` would get it at that prompt (the

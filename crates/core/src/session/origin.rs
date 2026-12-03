@@ -642,13 +642,18 @@ impl Profiles<'_> {
         })
     }
 
-    /// A telnet session to the host `id` for a job (#134): as
-    /// [`Self::host_session`] reaches it by telnet (through its jump hosts,
-    /// with the login answers of its settings and profile), except that the
-    /// session never enters enable mode itself: the job does, as over SSH,
-    /// so that the command is never sent twice.
-    pub(crate) fn job_telnet_session(&self, id: &HostId) -> Result<HostSession, ProfileError> {
-        let mut session = self.host_session(id, HostWay::Telnet)?;
+    /// A telnet or serial session to the host `id` for a job (#134): as
+    /// [`Self::host_session`] reaches it `way` (telnet through its jump
+    /// hosts; serial on its port), with the login answers of its settings
+    /// and profile, except that the session never enters enable mode
+    /// itself: the job does, as over SSH, so that the command is never sent
+    /// twice.
+    pub(crate) fn job_console_session(
+        &self,
+        id: &HostId,
+        way: HostWay,
+    ) -> Result<HostSession, ProfileError> {
+        let mut session = self.host_session(id, way)?;
         session.origin.login_answers = session
             .origin
             .login_answers

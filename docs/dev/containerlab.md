@@ -67,6 +67,13 @@ stricter since #136: see [How a job finds the end of a
 command](#how-a-job-finds-the-end-of-a-command). Device names may not
 start with `_` or be `clab-server` (the suite's own files).
 
+Containerlab gives its devices no serial console, so nothing here checks
+serial sessions. Jobs and config backups on serial consoles (#134) are
+verified only in-process: `crates/core/tests/serial_jobs.rs` drives them
+against a console simulated behind a virtual serial port
+(`tests/support/console.rs` over `tests/support/serial.rs`). The built-in
+platforms' logout commands (`logout_command`) were not tried on a console.
+
 ## Running it
 
 1. Deploy the lab on the containerlab server (you do this; the suite never

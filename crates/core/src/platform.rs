@@ -91,6 +91,12 @@ pub struct PlatformDefinition {
     /// The same for the password question (`Password:`). Not set:
     /// [`crate::session::DEFAULT_PASSWORD_PROMPT`].
     pub password_prompt: Option<String>,
+    /// The command that logs out of the device (`exit`): a job sends it at
+    /// the end of a host it reached on a serial console (#134), since
+    /// closing the port leaves the console logged in. Not set: the job
+    /// says that it left the console logged in.
+    #[serde(default)]
+    pub logout_command: Option<String>,
 }
 
 impl PlatformDefinition {
@@ -141,6 +147,7 @@ impl PlatformDefinition {
             (GUARDED_COMMANDS, &self.guarded_commands),
             (USERNAME_PROMPT, &self.username_prompt),
             (PASSWORD_PROMPT_KEY, &self.password_prompt),
+            (LOGOUT_COMMAND, &self.logout_command),
         ] {
             if let Some(value) = value {
                 field(key, value);
@@ -168,6 +175,7 @@ impl PlatformDefinition {
             (PRIVILEGE_COMMAND, &self.privilege_command),
             (SHOW_CONFIG, &self.show_config),
             (CHECKSUM_COMMAND, &self.checksum_command),
+            (LOGOUT_COMMAND, &self.logout_command),
         ] {
             if command
                 .as_ref()
@@ -278,6 +286,7 @@ pub(crate) const CHECKSUM_ALGORITHM: &str = "checksum_algorithm";
 pub(crate) const GUARDED_COMMANDS: &str = "guarded_commands";
 pub(crate) const USERNAME_PROMPT: &str = "username_prompt";
 pub(crate) const PASSWORD_PROMPT_KEY: &str = "password_prompt";
+pub(crate) const LOGOUT_COMMAND: &str = "logout_command";
 
 /// The most seconds a timeout may be: a day.
 pub const MAX_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
@@ -386,6 +395,7 @@ pub struct BuiltInPlatform {
     pub guarded_commands: &'static [&'static str],
     pub username_prompt: Option<&'static str>,
     pub password_prompt: Option<&'static str>,
+    pub logout_command: Option<&'static str>,
 }
 
 impl BuiltInPlatform {
@@ -414,6 +424,7 @@ impl BuiltInPlatform {
             guarded_commands: None,
             username_prompt: text(self.username_prompt),
             password_prompt: text(self.password_prompt),
+            logout_command: text(self.logout_command),
         }
     }
 }
@@ -464,6 +475,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         checksum_algorithm: Some("sha256"),
         username_prompt: None,
         password_prompt: None,
+        logout_command: Some("quit"),
         // `Parsing error: Unknown token 'x'`, `Error: ...` (a refused path or commit).
         error_patterns: Some(r"^(Parsing error:|Error:)"),
         guarded_commands: &[
@@ -490,6 +502,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         checksum_algorithm: Some("sha256"),
         username_prompt: None,
         password_prompt: None,
+        logout_command: Some("exit"),
         // `% Invalid input`, `% Incomplete command`, `% Ambiguous command`.
         error_patterns: Some(PERCENT_ERRORS),
         guarded_commands: &[
@@ -517,6 +530,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         checksum_algorithm: Some("sha256"),
         username_prompt: None,
         password_prompt: None,
+        logout_command: Some("exit"),
         // vtysh: `% Unknown command: x`, `% Command incomplete`.
         error_patterns: Some(
             r"^(% ?(Unknown|Command incomplete|Incomplete|Ambiguous|Invalid|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Unknown command)",
@@ -549,6 +563,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         checksum_algorithm: Some("md5"),
         username_prompt: None,
         password_prompt: None,
+        logout_command: Some("exit"),
         // `% Invalid input detected at '^' marker.` (the marker line above it is not matched: the `%` line is always there), `Command rejected: ...`.
         error_patterns: Some(PERCENT_ERRORS),
         guarded_commands: &[
@@ -579,6 +594,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         checksum_algorithm: Some("sha256"),
         username_prompt: None,
         password_prompt: None,
+        logout_command: Some("exit"),
         // `% Invalid command at '^' marker.`, `Syntax error while parsing`, `ERROR: ...`.
         error_patterns: Some(
             r"^(% ?(Invalid|Incomplete|Ambiguous|Unknown|Unrecognized|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Syntax error|ERROR:|Invalid command|Unknown command)",
@@ -610,6 +626,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         checksum_algorithm: Some("sha256"),
         username_prompt: None,
         password_prompt: None,
+        logout_command: Some("exit"),
         // `syntax error, expecting <command>.`, `unknown command.`, `error: ...`.
         error_patterns: Some(
             r"^(error:|syntax error|unknown command|missing argument|statement not found|invalid (command|value))",

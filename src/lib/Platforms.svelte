@@ -30,7 +30,8 @@
     | "fileFolder"
     | "guardedCommands"
     | "usernamePrompt"
-    | "passwordPrompt";
+    | "passwordPrompt"
+    | "logoutCommand";
   const FIELDS: readonly {
     key: Field;
     id: string;
@@ -151,6 +152,14 @@
       placeholder: "optional, default password\\s*:",
       note: "The same for the password question. A line with more after it is never taken for it.",
     },
+    {
+      key: "logoutCommand",
+      id: "logout-command",
+      label: "Logout command",
+      mono: true,
+      placeholder: "optional, e.g. exit",
+      note: "Sent at the end of a job on a host reached on a serial console: closing the port does not log out of the console. Without it, the job says it left the console logged in.",
+    },
   ];
 
   /** A definition as the form edits it: every value as text. */
@@ -199,6 +208,7 @@
           .join(", "),
         usernamePrompt: definition.usernamePrompt ?? "",
         passwordPrompt: definition.passwordPrompt ?? "",
+        logoutCommand: definition.logoutCommand ?? "",
       },
     };
   }
@@ -227,6 +237,7 @@
       guardedCommands: value(form.values.guardedCommands),
       usernamePrompt: value(form.values.usernamePrompt),
       passwordPrompt: value(form.values.passwordPrompt),
+      logoutCommand: value(form.values.logoutCommand),
     };
   }
 

@@ -49,10 +49,9 @@ reason. You can read it, go back, or start. Nothing has been sent yet.
 
 A host is skipped when:
 
-- it is reached over telnet and does not answer its login from its
-  credential profile (see [Telnet hosts](#telnet-hosts)): a job cannot type a
-  login;
-- it is reached on a serial console: jobs do not run on serial consoles yet;
+- it is reached over telnet or on a serial console and does not answer its
+  login from its credential profile (see [Telnet hosts](#telnet-hosts) and
+  [Serial consoles](#serial-consoles)): a job cannot type a login;
 - it is reached over telnet or serial, and the job sends a file or fills in
   from devices: those run over SSH only;
 - it has no platform, or its platform has no usable definition, so enodix
@@ -405,6 +404,40 @@ then the lines or the show-config command, each waiting for the prompt.
   always enters privileged mode itself when its platform has a privilege
   command, and never twice.
 
+## Serial consoles
+
+A snippet job and a config backup also run on hosts reached on a serial
+console, with the same rule as telnet: **Answer the login (telnet, serial)**
+on, and a credential profile with a password. A console says nothing until
+it gets Enter, so the job presses Enter once after opening the port; then
+the session answers the login and the job goes on as over SSH.
+
+- Pre-flight names the console's port in the host's row, and says whether
+  the job logs out at the end.
+- **One host at a time per port.** Hosts on the same port, in one job or in
+  jobs started at the same time, wait their turn: each gets the port once
+  the one before has logged out and closed it. A host waiting for its port
+  stays **Waiting** and takes none of the job's places for hosts running at
+  once. (Waiting rather than skipping, so that two names for one device, or
+  a backup that starts while a snippet job runs, both finish.)
+- **A port open in a terminal is never shared or taken over.** The host
+  fails before anything is sent, saying so: close that session and run the
+  job again.
+- **Logging out.** Closing a serial port does not log out of the console:
+  the next person on that console would find it logged in. At the end of a
+  host the job sends its platform's **Logout command** (`exit` on the
+  built-in platforms, `quit` on SR Linux), whether the host ended done,
+  failed or stopped, once it had logged in. A platform without one (cleared
+  in the workspace's definition, or a platform of the workspace's own that
+  sets none) leaves the console logged in, and the job says so at the end
+  of that host's output and in pre-flight. Set `logout_command` in its
+  definition (see [Inventory](inventory.md#_platformsyaml)).
+- A wrong password is sent once, as over telnet, and nothing is sent to log
+  out of a console that never logged in.
+- A console already logged in (by someone who left it so) gets the job's
+  Enter at its prompt, and the job runs from there. A console left in
+  configuration mode runs the job's lines there too: log consoles out.
+
 ## Send a file
 
 **Send file…** copies one file from your computer to each device, over SSH,
@@ -414,9 +447,12 @@ with the Files tab, in [Files on a device](files.md).
 
 ## Limits
 
-- Snippet jobs and config backups run over SSH and over telnet (with
-  **Answer the login** on); scripts, file jobs and filling in from devices
-  over SSH only. Serial consoles and quick connections are skipped.
+- Snippet jobs and config backups run over SSH, over telnet and on serial
+  consoles (with **Answer the login** on); scripts, file jobs and filling in
+  from devices over SSH only. Quick connections are skipped.
+- The built-in platforms' logout commands were not tried on a real serial
+  console; serial jobs were tested only against a console simulated inside
+  the tests.
 - A job never asks you a question. A login that needs a typed password or a
   one-time code, and a host key not yet trusted, fail that host.
 - A device that stays silent for 60 seconds without showing its prompt fails;

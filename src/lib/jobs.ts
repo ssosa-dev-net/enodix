@@ -119,6 +119,11 @@ export interface PlannedHost {
    * reached over telnet, whose login and commands go unencrypted.
    */
   protocol?: "ssh" | "telnet" | "serial";
+  /**
+   * For a host on a serial console: its port (#134). One job's host at a
+   * time runs on a port, and a port open in a terminal fails the host.
+   */
+  serialPort?: string;
   environment: Environment | null;
   /**
    * The platform definition that drives it (a script job: the platform as

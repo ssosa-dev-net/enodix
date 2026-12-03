@@ -449,6 +449,15 @@ The core's integration tests and their support, the interface tests, the contain
   `sending_then_closing` with an orderly close, `negotiating_forever`,
   `ping_pong`, `reading_slowly`, `reading_when_let_go` with `let_go()`;
   `sent()`, `received()`, `refusals()`).
+  `support/console.rs` (#134): `TestConsole::start(device)` serves an
+  IOS-like console (`Switch>`/`Switch#`, silent until Enter, `enable` with
+  `console::ENABLE_SECRET`, `show clock`, `show running-config` →
+  `CONSOLE_CONFIG`, `exit`/`logout` → `LOGGED_OUT`) at the other end of a
+  `support/serial.rs` `VirtualDevice`, on a thread that serves each open
+  of the port in turn and keeps the login across opens, as a real console
+  does; `logins()`, `enables()`, `logouts()`, `logged_in()`, `lines()`
+  (each line with the number of the open it came in on). Used by
+  `tests/serial_jobs.rs`; no real port is ever opened.
   `support/memory.rs`: `resident()`, `open_handles()` (Windows handles,
   Linux descriptors), `Peak`, `exclusive().await` (one measuring test at a
   time in a file; `transfer_memory.rs` uses it too). Helpers
