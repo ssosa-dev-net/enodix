@@ -25,11 +25,29 @@
 //!   (a paste, a snippet, the multi-send group's input), after [`MAX_TIME`]
 //!   from the device's first output and after [`MAX_OUTPUT`] bytes of it.
 //!
-//! The password is written to the device only: never echoed by the
-//! session (a telnet device that leaves the echo to the client), never
-//! passed on as output, so never in the session log. The session reports
-//! that it answered ([`super::SessionEvent::LoginAnswered`]), without the
-//! secret.
+//! With the host's `enter_enable` setting on as well, and a platform that
+//! has a privilege command, the watch goes on after the login it answered
+//! to enter privileged mode with the profile's enable secret:
+//!
+//! - At the device's first prompt after the login this watch answered,
+//!   if it is a user-mode one (ending in `>`), the watch sends the
+//!   platform's privilege command (`enable`), once. A prompt ending in
+//!   `#` is privileged already: nothing is sent.
+//! - The enable secret answers only the platform's privilege password
+//!   question, as the whole last line, right after that command: the only
+//!   lines the device may have finished in between are the command's echo
+//!   (alone or after the prompt) and blank ones. Anything else ends the
+//!   watch unanswered.
+//! - It is answered once; the watch then stops, whatever comes. The
+//!   device's prompt instead of the question (no password asked, or a
+//!   refusal) ends it too.
+//! - Once the password went, anything typed ends the watch, Enter too.
+//!
+//! The password and the enable secret are written to the device only:
+//! never echoed by the session (a telnet device that leaves the echo to
+//! the client), never passed on as output, so never in the session log.
+//! The session reports that it answered
+//! ([`super::SessionEvent::LoginAnswered`]), without the secret.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -67,8 +85,16 @@ pub const DEFAULT_PROMPT: &str = r"[\w.\-@/:~]+(\(\S+\))?[>#$%]";
 pub struct LoginPatterns {
     pub username: String,
     pub password: String,
-    /// The device's prompt: once shown, nothing more is answered.
+    /// The device's prompt: once shown, nothing more is answered (but
+    /// the privilege command, when the host enters enable mode).
     pub prompt: String,
+    /// The platform's privilege command (`enable`), sent at the first
+    /// user-mode prompt when the host enters enable mode. `None`: the
+    /// platform has none, and enable mode is never entered.
+    pub privilege_command: Option<String>,
+    /// The platform's privilege password question. `None`:
+    /// [`DEFAULT_PASSWORD_PROMPT`].
+    pub privilege_prompt: Option<String>,
 }
 
 impl Default for LoginPatterns {
@@ -77,13 +103,16 @@ impl Default for LoginPatterns {
             username: DEFAULT_USERNAME_PROMPT.into(),
             password: DEFAULT_PASSWORD_PROMPT.into(),
             prompt: DEFAULT_PROMPT.into(),
+            privilege_command: None,
+            privilege_prompt: None,
         }
     }
 }
 
 /// What a telnet or serial session answers the device's login questions
-/// with: the username and password of the host's credential profile.
-/// `Debug` leaves the password out, and it is wiped when dropped.
+/// with: the username and password of the host's credential profile, and
+/// its enable secret when the host enters enable mode. `Debug` leaves the
+/// secrets out, and they are wiped when dropped.
 #[derive(Clone, PartialEq, Eq)]
 pub struct LoginAnswers {
     /// The profile's name, as stored: what the header says.
@@ -92,6 +121,10 @@ pub struct LoginAnswers {
     /// `None`: the profile logs in with a key or the agent, so only the
     /// username question is answered.
     password: Option<String>,
+    /// The session enters enable mode after the login it answered.
+    enable: bool,
+    /// The profile's enable secret, if it has one.
+    enable_secret: Option<String>,
     pub patterns: LoginPatterns,
 }
 
@@ -106,13 +139,55 @@ impl LoginAnswers {
             profile,
             username,
             password: password.filter(|password| !password.is_empty()),
+            enable: false,
+            enable_secret: None,
             patterns,
         }
+    }
+
+    /// These answers, entering enable mode after the login with `secret`
+    /// (the profile's enable secret) when the patterns have both a
+    /// privilege command and its password question, as jobs need, and
+    /// there is a secret; else unchanged (the secret is wiped): no
+    /// `enable` is sent that nothing would answer.
+    pub fn entering_enable(mut self, secret: Option<String>) -> Self {
+        let mut secret = secret.filter(|secret| !secret.is_empty());
+        let question = self
+            .patterns
+            .privilege_prompt
+            .as_deref()
+            .is_some_and(|question| !question.trim().is_empty());
+        if self.privilege_command().is_some() && question && secret.is_some() {
+            self.enable = true;
+            self.enable_secret = secret;
+        } else {
+            secret.zeroize();
+        }
+        self
     }
 
     /// Whether the password question is answered too.
     pub fn has_password(&self) -> bool {
         self.password.is_some()
+    }
+
+    /// Whether the session enters enable mode after the login.
+    pub fn enters_enable(&self) -> bool {
+        self.enable
+    }
+
+    /// Whether the privilege password question is answered too.
+    pub fn has_enable_secret(&self) -> bool {
+        self.enable_secret.is_some()
+    }
+
+    /// The privilege command, if the patterns have a usable one.
+    fn privilege_command(&self) -> Option<&str> {
+        self.patterns
+            .privilege_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
     }
 }
 
@@ -122,6 +197,9 @@ impl fmt::Debug for LoginAnswers {
             .field("profile", &self.profile)
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| ".."))
+            .field("enable", &self.enable)
+            // Named apart from the secret's field: no "secret" in the text.
+            .field("enable_answer", &self.enable_secret.as_ref().map(|_| ".."))
             .field("patterns", &self.patterns)
             .finish()
     }
@@ -130,6 +208,7 @@ impl fmt::Debug for LoginAnswers {
 impl Drop for LoginAnswers {
     fn drop(&mut self) {
         self.password.zeroize();
+        self.enable_secret.zeroize();
     }
 }
 
@@ -144,6 +223,9 @@ pub struct LoginAnswered {
     pub username: bool,
     /// The password question was answered.
     pub password: bool,
+    /// The privilege password question was answered with the enable
+    /// secret, after the privilege command the session sent.
+    pub enable: bool,
 }
 
 /// Which question the last line is.
@@ -151,6 +233,20 @@ pub struct LoginAnswered {
 enum Question {
     Username,
     Password,
+    /// The device's user-mode prompt, after the login the watch answered:
+    /// the privilege command is due.
+    UserPrompt,
+    /// The privilege password question, right after that command.
+    EnableSecret,
+}
+
+/// Where the watch is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// The login questions, and the prompt after them.
+    Login,
+    /// The privilege command went: only its password question is answered.
+    EnableSent,
 }
 
 /// An answer to write to the device: the text and Enter, in UTF-8 (the
@@ -173,6 +269,9 @@ pub(super) struct LoginWatch {
     username: WholeLine,
     password: WholeLine,
     prompt: WholeLine,
+    /// The privilege password question.
+    privilege: WholeLine,
+    stage: Stage,
     text: PlainText,
     /// When the device first said something.
     started: Option<Instant>,
@@ -218,16 +317,26 @@ impl LoginWatch {
         let username = WholeLine::new(&patterns.username, DEFAULT_USERNAME_PROMPT);
         let password = WholeLine::new(&patterns.password, DEFAULT_PASSWORD_PROMPT);
         let prompt = WholeLine::new(&patterns.prompt, DEFAULT_PROMPT);
+        let privilege = WholeLine::new(
+            patterns
+                .privilege_prompt
+                .as_deref()
+                .unwrap_or(DEFAULT_PASSWORD_PROMPT),
+            DEFAULT_PASSWORD_PROMPT,
+        );
         let answered = LoginAnswered {
             profile: answers.profile.clone(),
             username: false,
             password: false,
+            enable: false,
         };
         Self {
             answers,
             username,
             password,
             prompt,
+            privilege,
+            stage: Stage::Login,
             text: PlainText::new(),
             started: None,
             seen: 0,
@@ -248,6 +357,13 @@ impl LoginWatch {
         self.text = PlainText::new();
     }
 
+    /// The session wrote something of its own to the device (the
+    /// anti-idle text): what the device shows next may answer it, so the
+    /// watch ends.
+    pub(super) fn interrupted(&mut self) {
+        self.stop();
+    }
+
     /// The device sent `bytes` (as received, before any conversion).
     pub(super) fn output(&mut self, bytes: &[u8], now: Instant) {
         if self.done {
@@ -260,26 +376,77 @@ impl LoginWatch {
             return;
         }
         // Completed lines are no question: only the last one counts.
-        self.text.push(bytes);
-        let line = self.text.current_line();
+        let completed = self.text.push(bytes);
         self.pending = None;
+        if self.stage == Stage::EnableSent && !self.only_the_command(&completed) {
+            // The device said something after the privilege command: what
+            // follows is no answer to it.
+            self.stop();
+            return;
+        }
+        let line = self.text.current_line();
         if line.trim().is_empty() {
             return;
         }
-        if self.prompt.matches(&line) {
-            self.stop();
-        } else if self.password.matches(&line) {
-            self.pending = Some((Question::Password, now + SETTLE));
-        } else if self.username.matches(&line) {
-            self.pending = Some((Question::Username, now + SETTLE));
+        match self.stage {
+            Stage::Login => {
+                if self.prompt.matches(&line) {
+                    if self.enable_due(&line) {
+                        self.pending = Some((Question::UserPrompt, now + SETTLE));
+                    } else {
+                        self.stop();
+                    }
+                } else if self.password.matches(&line) {
+                    self.pending = Some((Question::Password, now + SETTLE));
+                } else if self.username.matches(&line) {
+                    self.pending = Some((Question::Username, now + SETTLE));
+                }
+            }
+            Stage::EnableSent => {
+                // A prompt: privileged mode without a question, or refused.
+                if self.prompt.matches(&line) {
+                    self.stop();
+                } else if self.privilege.matches(&line) {
+                    self.pending = Some((Question::EnableSecret, now + SETTLE));
+                }
+            }
         }
+    }
+
+    /// Whether the privilege command is due at the prompt `line`: the host
+    /// enters enable mode, this watch answered the login, and the prompt
+    /// is a user-mode one.
+    fn enable_due(&self, line: &str) -> bool {
+        self.answers.enable && self.answered.username && line.trim_end().ends_with('>')
+    }
+
+    /// Whether the lines the device finished since the privilege command
+    /// went are only its echo (alone, or after the prompt) and blank ones.
+    fn only_the_command(&self, completed: &str) -> bool {
+        let Some(command) = self.answers.privilege_command() else {
+            return false;
+        };
+        completed.lines().all(|line| {
+            let line = line.trim();
+            line.is_empty()
+                || line == command
+                || line
+                    .strip_suffix(command)
+                    .is_some_and(|before| self.prompt.matches(before))
+        })
     }
 
     /// The user (or anything but this watch) wrote `bytes` to the device:
     /// anything but Enter ends the watch, so that what the user does is
-    /// never answered for them.
+    /// never answered for them; Enter too while a question waits to be
+    /// answered (it answers that question itself), and once the password
+    /// (or the privilege command) went.
     pub(super) fn typed(&mut self, bytes: &[u8]) {
-        if bytes.iter().any(|byte| !matches!(byte, b'\r' | b'\n')) {
+        let strict = self.pending.is_some() || self.answered.password || self.stage != Stage::Login;
+        if bytes
+            .iter()
+            .any(|byte| strict || !matches!(byte, b'\r' | b'\n'))
+        {
             self.stop();
         }
     }
@@ -318,15 +485,38 @@ impl LoginWatch {
             // left at another password question (`enable`, an `ssh` to a
             // third host). Never answered.
             Question::Password if !self.answered.username => None,
-            // Whatever comes after the password is the user's.
+            // Asked again: the login failed.
+            Question::Password if self.answered.password => None,
+            // Whatever comes after the password is the user's, but the
+            // privilege command when the host enters enable mode.
             Question::Password => {
                 let password = self.answers.password.as_deref().map(|password| Answer {
                     text: line(password),
                     secret: true,
                 });
                 self.answered.password = password.is_some();
-                self.stop();
+                if password.is_none() || !self.answers.enable {
+                    self.stop();
+                }
                 password
+            }
+            Question::UserPrompt => self.answers.privilege_command().map(|command| {
+                let answer = Answer {
+                    text: line(command),
+                    secret: false,
+                };
+                self.stage = Stage::EnableSent;
+                answer
+            }),
+            // Answered once at most; whatever comes after it is the user's.
+            Question::EnableSecret => {
+                let secret = self.answers.enable_secret.as_deref().map(|secret| Answer {
+                    text: line(secret),
+                    secret: true,
+                });
+                self.answered.enable = secret.is_some();
+                self.stop();
+                secret
             }
         };
         match answer {
@@ -486,6 +676,174 @@ mod tests {
         assert!(!alone.matches("Password: x y"));
     }
 
+    /// A watch that enters enable mode, by the patterns of a platform with
+    /// `enable` and the default question.
+    fn enabling() -> LoginWatch {
+        let patterns = LoginPatterns {
+            privilege_command: Some("enable".into()),
+            privilege_prompt: Some(DEFAULT_PASSWORD_PROMPT.into()),
+            ..LoginPatterns::default()
+        };
+        LoginWatch::new(
+            LoginAnswers::new(
+                "lab".into(),
+                "admin".into(),
+                Some("secret".into()),
+                patterns,
+            )
+            .entering_enable(Some("enable-secret".into())),
+        )
+    }
+
+    /// Answers the login of `watch`, up to the password.
+    fn logged_in(watch: &mut LoginWatch, now: Instant) {
+        watch.output(b"Username: ", now);
+        assert_eq!(settled(watch, now).as_deref(), Some("admin\r"));
+        watch.output(b"admin\r\nPassword: ", now);
+        assert_eq!(settled(watch, now).as_deref(), Some("secret\r"));
+    }
+
+    #[test]
+    fn enable_mode_is_entered_at_the_first_user_mode_prompt() {
+        let now = Instant::now();
+        let mut watch = enabling();
+        logged_in(&mut watch, now);
+        assert!(watch.watching());
+        watch.output(b"\r\nr1>", now);
+        assert_eq!(settled(&mut watch, now).as_deref(), Some("enable\r"));
+        watch.output(b"enable\r\nPassword: ", now);
+        let (answer, answered) = watch.due(now + SETTLE).unwrap();
+        assert_eq!(answer.text, b"enable-secret\r");
+        assert!(answer.secret);
+        assert!(answered.enable);
+        // Never twice.
+        assert!(!watch.watching());
+        watch.output(b"\r\n% Access denied\r\nr1>enable\r\nPassword: ", now);
+        assert!(settled(&mut watch, now).is_none());
+    }
+
+    #[test]
+    fn the_enable_secret_answers_only_right_after_the_command() {
+        let now = Instant::now();
+        // The device's echo after the prompt is the command's.
+        let mut watch = enabling();
+        logged_in(&mut watch, now);
+        watch.output(b"\r\nr1>", now);
+        settled(&mut watch, now);
+        watch.output(b"\rr1>enable\r\n\r\nPassword: ", now);
+        assert!(settled(&mut watch, now).is_some());
+
+        // Another line in between: a question that is not the command's.
+        let mut watch = enabling();
+        logged_in(&mut watch, now);
+        watch.output(b"\r\nr1>", now);
+        settled(&mut watch, now);
+        watch.output(b"enable\r\nssh -l x 10.9.9.9\r\nPassword: ", now);
+        assert!(settled(&mut watch, now).is_none());
+        assert!(!watch.watching());
+
+        // No question: privileged mode without a password.
+        let mut watch = enabling();
+        logged_in(&mut watch, now);
+        watch.output(b"\r\nr1>", now);
+        settled(&mut watch, now);
+        watch.output(b"enable\r\nr1#", now);
+        assert!(!watch.watching());
+
+        // A question shown before the command went gets nothing.
+        let mut watch = enabling();
+        watch.output(b"Password: ", now);
+        assert!(settled(&mut watch, now).is_none());
+        assert!(!watch.watching());
+    }
+
+    #[test]
+    fn enable_mode_needs_the_login_answered_and_a_user_mode_prompt() {
+        let now = Instant::now();
+        // Logged in already: the console's prompt is no login of the watch.
+        let mut watch = enabling();
+        watch.output(b"\r\nr1>", now);
+        assert!(!watch.watching());
+        // Privileged already.
+        let mut watch = enabling();
+        logged_in(&mut watch, now);
+        watch.output(b"\r\nr1#", now);
+        assert!(!watch.watching());
+        // A password asked again after the login is not answered.
+        let mut watch = enabling();
+        logged_in(&mut watch, now);
+        watch.output(b"\r\n% Bad passwords\r\nPassword: ", now);
+        assert!(settled(&mut watch, now).is_none());
+        assert!(!watch.watching());
+        // Without a privilege command, the setting does nothing.
+        let answers = LoginAnswers::new(
+            "lab".into(),
+            "admin".into(),
+            Some("secret".into()),
+            LoginPatterns::default(),
+        )
+        .entering_enable(Some("enable-secret".into()));
+        assert!(!answers.enters_enable());
+        let mut watch = LoginWatch::new(answers);
+        logged_in(&mut watch, now);
+        assert!(!watch.watching());
+        // Nor without its password question, as jobs need, or without an
+        // enable secret: no `enable` that nothing would answer.
+        let enabling_with = |prompt: Option<&str>, secret: Option<&str>| {
+            LoginAnswers::new(
+                "lab".into(),
+                "admin".into(),
+                Some("secret".into()),
+                LoginPatterns {
+                    privilege_command: Some("enable".into()),
+                    privilege_prompt: prompt.map(str::to_owned),
+                    ..LoginPatterns::default()
+                },
+            )
+            .entering_enable(secret.map(str::to_owned))
+            .enters_enable()
+        };
+        assert!(enabling_with(Some("Password:"), Some("x")));
+        assert!(!enabling_with(None, Some("x")));
+        assert!(!enabling_with(Some(" "), Some("x")));
+        assert!(!enabling_with(Some("Password:"), None));
+        assert!(!enabling_with(Some("Password:"), Some("")));
+    }
+
+    #[test]
+    fn enter_while_a_question_waits_cancels_its_answer() {
+        let now = Instant::now();
+        let mut watch = watch();
+        watch.output(b"Username: ", now);
+        assert_eq!(settled(&mut watch, now).as_deref(), Some("admin\r"));
+        watch.output(b"admin\r\nPassword: ", now);
+        // The user pressed Enter at the question: it is answered already.
+        watch.typed(b"\r");
+        assert!(!watch.watching());
+        assert!(settled(&mut watch, now).is_none());
+    }
+
+    #[test]
+    fn the_session_s_own_input_ends_the_watch() {
+        let now = Instant::now();
+        let mut watch = watch();
+        watch.output(b"Username: ", now);
+        watch.interrupted();
+        assert!(settled(&mut watch, now).is_none());
+        assert!(!watch.watching());
+    }
+
+    #[test]
+    fn once_the_password_went_enter_too_stops_the_watch() {
+        let now = Instant::now();
+        let mut watch = enabling();
+        logged_in(&mut watch, now);
+        watch.typed(b"\r");
+        assert!(!watch.watching());
+        watch.output(b"\r\nr1>", now);
+        assert!(settled(&mut watch, now).is_none());
+    }
+
     #[test]
     fn debug_leaves_the_password_out() {
         let answers = LoginAnswers::new(
@@ -495,5 +853,18 @@ mod tests {
             LoginPatterns::default(),
         );
         assert!(!format!("{answers:?}").contains("secret"));
+        let answers = LoginAnswers::new(
+            "lab".into(),
+            "admin".into(),
+            None,
+            LoginPatterns {
+                privilege_command: Some("enable".into()),
+                privilege_prompt: Some(DEFAULT_PASSWORD_PROMPT.into()),
+                ..LoginPatterns::default()
+            },
+        )
+        .entering_enable(Some("hidden-enable".into()));
+        assert!(answers.has_enable_secret());
+        assert!(!format!("{answers:?}").contains("hidden-enable"));
     }
 }

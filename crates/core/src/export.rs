@@ -473,6 +473,7 @@ fn dropped_settings(settings: &Settings) -> Vec<&'static str> {
     let own = [
         ("agent_forwarding", settings.agent_forwarding.is_some()),
         ("answer_login", settings.answer_login.is_some()),
+        ("enter_enable", settings.enter_enable.is_some()),
         ("connect_timeout", settings.connect_timeout.is_some()),
         ("keepalive", settings.keepalive.is_some()),
         ("keepalive_max", settings.keepalive_max.is_some()),

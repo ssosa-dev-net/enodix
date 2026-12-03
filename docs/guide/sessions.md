@@ -206,7 +206,9 @@ What happens at connect depends on the host:
     that device. Log out of a console before you leave it;
   - it stops at the device's first prompt, as soon as you type anything but
     Enter (a paste, a snippet and the multi-send group count as typing),
-    and 30 seconds or 32 KiB after the device's first output;
+    when you press Enter at a question it was about to answer, when the
+    host's anti-idle text is sent, and 30 seconds or 32 KiB after the
+    device's first output;
   - the password is never shown in the terminal nor written to the session
     log, even when the session echoes what you type itself;
   - the questions are the host's platform's (`username_prompt`,
@@ -217,8 +219,38 @@ What happens at connect depends on the host:
     port: as for SSH, the pane asks first (see
     [credentials.md](credentials.md)).
 
-  The header then says **Login answered**. Entering privileged mode with
-  the enable secret is not done for telnet and serial yet.
+  The header then says **Login answered**.
+
+  With **Enter enable mode (telnet, serial)** on as well (`enter_enable:
+  true`; off unless set), the session goes on to privileged mode after a
+  login it answered, with the profile's enable secret:
+  - it needs a platform with both a privilege command and its password
+    question (`privilege_command` and `privilege_prompt`; the built-in
+    `ios` and `eos` have `enable` and `Password:`; a definition from the
+    workspace counts once you approved it), the same ones jobs use, and
+    an enable secret in the profile. Without any of these, no `enable` is
+    sent at all;
+  - it sends the command once, at the device's first prompt after the
+    login it answered, and only if that prompt is a user-mode one (ending
+    in `>`). A console that was logged in already, or a login that lands
+    at a `#` prompt, gets nothing;
+  - it answers the password question only as the whole last line, right
+    after the command it sent: anything else the device says in between
+    (an error, another command's output) stops it, and the question is
+    yours. It answers once: a wrong secret is not sent again;
+  - anything you type once the password went, even Enter, stops it, and
+    the same 30 seconds and 32 KiB limits apply;
+  - the enable secret is never shown in the terminal nor written to the
+    session log, and with this setting on, a changed address, port or
+    serial port asks first even when the profile logs in with a key or
+    the agent;
+  - the first `>` prompt after the login is taken to be the device's. If
+    it belongs to another device (an autocommand that opens a session to
+    a second device right after the login, or a console port that hops
+    on to one), that device is sent `enable` and the enable secret. Leave
+    the setting off for such hosts.
+
+  The header then says **Login and enable answered**.
 - **The SSH agent.** If a host's profile logs in through the agent and the
   agent fails, the app says why and offers a password login instead.
 

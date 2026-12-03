@@ -105,7 +105,9 @@ pub struct HostOrigin {
     moves: Vec<AddressChange>,
     /// What a telnet or serial session answers the device's login
     /// questions with (#131): `None` unless the host's `answer_login`
-    /// setting is on and its profile is usable here.
+    /// setting is on and its profile is usable here. The password and the
+    /// enable secret both live in it, so dropping it (or setting it to
+    /// `None`) wipes both (`LoginAnswers`' `Drop`).
     login_answers: Option<LoginAnswers>,
 }
 

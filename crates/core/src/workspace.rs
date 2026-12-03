@@ -91,10 +91,10 @@ pub use search::{FieldMatch, FilterView, SearchHit, SearchResults};
 use settings::{
     apply_settings, settings_from_document, Level, AGENT_FORWARDING, ANSWER_LOGIN, ANTI_IDLE,
     ANTI_IDLE_SEND, AUTO_RECONNECT, BACKSPACE, BACKUP_ON_LOGIN, BUTTONS, CONNECT_TIMEOUT,
-    CREDENTIAL_PROFILE, DELETE_KEY, ENCODING, ENVIRONMENT, FORWARDS, JUMP_HOST, KEEPALIVE,
-    KEEPALIVE_MAX, LEGACY_CRYPTO, LOGGING, LOG_ACTIONS, LOG_HEADER, LOG_KEEP_DAYS, LOG_MAX_SIZE,
-    LOG_RAW, LOG_ROTATE_DAILY, LOG_TIMESTAMPS, LOG_TIME_ZONE, PASTE_LINE_DELAY, PASTE_WAIT_PROMPT,
-    PLATFORM, PORT, PROTOCOL, SERIAL, TERMINAL_TYPE, VERIFY_UPLOADS, WEB_LINKS,
+    CREDENTIAL_PROFILE, DELETE_KEY, ENCODING, ENTER_ENABLE, ENVIRONMENT, FORWARDS, JUMP_HOST,
+    KEEPALIVE, KEEPALIVE_MAX, LEGACY_CRYPTO, LOGGING, LOG_ACTIONS, LOG_HEADER, LOG_KEEP_DAYS,
+    LOG_MAX_SIZE, LOG_RAW, LOG_ROTATE_DAILY, LOG_TIMESTAMPS, LOG_TIME_ZONE, PASTE_LINE_DELAY,
+    PASTE_WAIT_PROMPT, PLATFORM, PORT, PROTOCOL, SERIAL, TERMINAL_TYPE, VERIFY_UPLOADS, WEB_LINKS,
 };
 pub use settings::{
     BackspaceKey, DeleteKey, Effective, EffectiveSerial, EffectiveSettings, Encoding, Environment,
@@ -130,7 +130,7 @@ const CUSTOM: &str = "custom";
 /// Where the app puts a built-in key that a host file does not have yet:
 /// right after the nearest key before it in this list that the file has.
 /// Keys the app does not know stay where they are.
-pub const HOST_KEY_ORDER: [&str; 50] = [
+pub const HOST_KEY_ORDER: [&str; 51] = [
     NAME,
     ADDRESS,
     PROTOCOL,
@@ -140,6 +140,7 @@ pub const HOST_KEY_ORDER: [&str; 50] = [
     LEGACY_CRYPTO,
     AGENT_FORWARDING,
     ANSWER_LOGIN,
+    ENTER_ENABLE,
     CONNECT_TIMEOUT,
     KEEPALIVE,
     KEEPALIVE_MAX,
@@ -184,7 +185,7 @@ pub const HOST_KEY_ORDER: [&str; 50] = [
 ];
 
 /// The same for a folder's settings file.
-pub const FOLDER_KEY_ORDER: [&str; 38] = [
+pub const FOLDER_KEY_ORDER: [&str; 39] = [
     DESCRIPTION,
     TAGS,
     PLATFORM,
@@ -195,6 +196,7 @@ pub const FOLDER_KEY_ORDER: [&str; 38] = [
     LEGACY_CRYPTO,
     AGENT_FORWARDING,
     ANSWER_LOGIN,
+    ENTER_ENABLE,
     CONNECT_TIMEOUT,
     KEEPALIVE,
     KEEPALIVE_MAX,

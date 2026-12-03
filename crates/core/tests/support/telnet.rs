@@ -47,6 +47,12 @@ use tokio::sync::mpsc;
 use super::{CTRL_C, FLOOD_LINE, INTERRUPTED, PASSWORD, USERNAME};
 
 pub const TELNET_PROMPT: &[u8] = b"test-telnet> ";
+/// The prompt once `enable` was answered with [`ENABLE_SECRET`].
+pub const TELNET_PRIVILEGED_PROMPT: &[u8] = b"test-telnet# ";
+/// The secret the device's `enable` asks for (#131).
+pub const ENABLE_SECRET: &str = "staple battery";
+/// What the device says to a wrong enable secret, before its prompt.
+pub const ENABLE_DENIED: &[u8] = b"\r\n% Access denied\r\n";
 pub const USERNAME_PROMPT: &[u8] = b"Username: ";
 pub const PASSWORD_PROMPT: &[u8] = b"Password: ";
 pub const BANNER: &[u8] = b"Test telnet device\r\n\r\n";
@@ -90,12 +96,16 @@ pub const BANNER_PAUSE: Duration = Duration::from_millis(60);
 /// A login attempt: the username and password the device received.
 pub type Login = (String, String);
 
+/// What the device received for a password, a login's or `enable`'s.
+pub type Secrets = Arc<Mutex<Vec<String>>>;
+
 pub struct TestTelnetServer {
     port: u16,
     task: tokio::task::JoinHandle<()>,
     probes: Arc<AtomicUsize>,
     nops: Arc<AtomicUsize>,
     logins: Arc<Mutex<Vec<Login>>>,
+    enables: Secrets,
 }
 
 impl TestTelnetServer {
@@ -147,6 +157,8 @@ impl TestTelnetServer {
         let nopped = nops.clone();
         let logins = Arc::<Mutex<Vec<Login>>>::default();
         let tried = logins.clone();
+        let enables = Secrets::default();
+        let enabled = enables.clone();
         let banner = Arc::new(banner);
         let task = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
@@ -155,6 +167,7 @@ impl TestTelnetServer {
                     probes: counted.clone(),
                     nops: nopped.clone(),
                     logins: tried.clone(),
+                    enables: enabled.clone(),
                 };
                 tokio::spawn(serve(socket, mode, asks, banner.clone(), counters));
             }
@@ -165,12 +178,19 @@ impl TestTelnetServer {
             probes,
             nops,
             logins,
+            enables,
         }
     }
 
     /// Every login attempt, on every connection, in order.
     pub fn logins(&self) -> Vec<Login> {
         self.logins.lock().unwrap().clone()
+    }
+
+    /// Every answer to the `enable` command's password question, on every
+    /// connection, in order.
+    pub fn enables(&self) -> Vec<String> {
+        self.enables.lock().unwrap().clone()
     }
 
     /// How many timing marks (`DO TIMING-MARK`) it has answered, on every
@@ -213,6 +233,8 @@ enum Stage {
     Username,
     Password,
     Shell,
+    /// `enable` asked for its secret.
+    Enable,
 }
 
 /// The parser's position in the client's byte stream.
@@ -253,6 +275,10 @@ struct Device {
     nops: Arc<AtomicUsize>,
     /// Login attempts.
     logins: Arc<Mutex<Vec<Login>>>,
+    /// Answers to `enable`.
+    enables: Secrets,
+    /// `enable` was answered with [`ENABLE_SECRET`].
+    privileged: bool,
 }
 
 /// What the server counts over its connections.
@@ -260,6 +286,7 @@ struct Counters {
     probes: Arc<AtomicUsize>,
     nops: Arc<AtomicUsize>,
     logins: Arc<Mutex<Vec<Login>>>,
+    enables: Secrets,
 }
 
 async fn serve(
@@ -273,6 +300,7 @@ async fn serve(
         probes,
         nops,
         logins,
+        enables,
     } = counters;
     let (mut reader, writer) = socket.into_split();
     // Bounded, so that a flood waits for the client like a real device.
@@ -296,6 +324,8 @@ async fn serve(
         probes,
         nops,
         logins,
+        enables,
+        privileged: false,
     };
     let mut greeting = if asks {
         vec![IAC, DO, TTYPE, IAC, DO, NAWS]
@@ -494,7 +524,7 @@ impl Device {
             return Ok(true);
         }
         self.line.push(byte);
-        if self.echoing && self.stage != Stage::Password {
+        if self.echoing && !self.secret() {
             self.send(escape(&[byte])).await?;
         }
         Ok(true)
@@ -505,7 +535,7 @@ impl Device {
             return Ok(true);
         }
         let line = std::mem::take(&mut self.line);
-        if self.echoing && self.stage != Stage::Password {
+        if self.echoing && !self.secret() {
             self.send(b"\r\n".to_vec()).await?;
         }
         match self.stage {
@@ -543,9 +573,51 @@ impl Device {
                 }
                 self.send(reply).await?;
             }
+            Stage::Enable => {
+                let mut reply = Vec::new();
+                if self.mode == EchoMode::Line {
+                    reply.extend_from_slice(&[IAC, WONT, ECHO]);
+                    self.echoing = false;
+                }
+                let secret = String::from_utf8_lossy(&line).into_owned();
+                self.privileged = secret == ENABLE_SECRET;
+                self.enables.lock().unwrap().push(secret);
+                reply.extend_from_slice(if self.privileged {
+                    b"\r\n"
+                } else {
+                    ENABLE_DENIED
+                });
+                reply.extend_from_slice(self.prompt());
+                self.stage = Stage::Shell;
+                self.send(reply).await?;
+            }
+            Stage::Shell if line == b"enable" && !self.privileged => {
+                let mut ask = Vec::new();
+                if self.mode == EchoMode::Line {
+                    ask.extend_from_slice(&[IAC, WILL, ECHO]);
+                    self.echoing = true;
+                }
+                ask.extend_from_slice(PASSWORD_PROMPT);
+                self.stage = Stage::Enable;
+                self.send(ask).await?;
+            }
             Stage::Shell => return self.run(&line).await,
         }
         Ok(true)
+    }
+
+    /// Whether the device is reading a secret (not echoed).
+    fn secret(&self) -> bool {
+        matches!(self.stage, Stage::Password | Stage::Enable)
+    }
+
+    /// The prompt: privileged once `enable` was answered.
+    fn prompt(&self) -> &'static [u8] {
+        if self.privileged {
+            TELNET_PRIVILEGED_PROMPT
+        } else {
+            TELNET_PROMPT
+        }
     }
 
     /// Runs a shell command; `false` closes the connection.
@@ -578,7 +650,7 @@ impl Device {
             b"" => Vec::new(),
             other => escape(&[UNKNOWN_COMMAND, other, b"\r\n"].concat()),
         };
-        reply.extend_from_slice(TELNET_PROMPT);
+        reply.extend_from_slice(self.prompt());
         self.send(reply).await?;
         Ok(true)
     }

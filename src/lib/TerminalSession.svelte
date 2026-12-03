@@ -2275,12 +2275,18 @@
     {#if loginAnswered && status.state === "connected"}
       <span
         class="marker answered"
-        data-login-answered={loginAnswered.password ? "password" : "username"}
-        title={loginAnswered.password
-          ? `The device's username and password questions were answered from the credential profile ${loginAnswered.profile}`
-          : `The device's username question was answered from the credential profile ${loginAnswered.profile}`}
+        data-login-answered={loginAnswered.enable
+          ? "enable"
+          : loginAnswered.password
+            ? "password"
+            : "username"}
+        title={loginAnswered.enable
+          ? `The device's username and password questions, and its enable password question, were answered from the credential profile ${loginAnswered.profile}`
+          : loginAnswered.password
+            ? `The device's username and password questions were answered from the credential profile ${loginAnswered.profile}`
+            : `The device's username question was answered from the credential profile ${loginAnswered.profile}`}
       >
-        Login answered
+        {loginAnswered.enable ? "Login and enable answered" : "Login answered"}
       </span>
     {/if}
     {#if session && !session.encrypted}

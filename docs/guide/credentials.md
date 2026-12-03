@@ -165,7 +165,10 @@ host's profile last logged in at:
   login of its own, the stored username and password go to the console
   server, and the device behind it asks its own questions, which are left
   to you. A password question that does not follow the username the
-  session answered (a console left at `enable`) is never answered. A
+  session answered (a console left at `enable`) is never answered. With
+  **Enter enable mode** on as well, the profile's enable secret counts as
+  a stored secret too: a changed place asks first even for a profile that
+  logs in with a key or the agent. A
   banner line that is only `Password:`, followed by a pause of more than
   a quarter of a second, looks like a question (see
   [sessions.md](sessions.md)).
