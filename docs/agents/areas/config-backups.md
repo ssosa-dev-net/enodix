@@ -491,3 +491,17 @@ left: [(HostId, String)] }`, under the save lock, gives each host whose
   `tests/telnet_jobs.rs` `a_config_backup_runs_over_telnet`,
   `tests/serial_jobs.rs` `a_config_backup_runs_on_a_serial_console` and
   `jobs_at_once_take_turns_on_a_port`.
+
+## Backups from the headless binary (#159, part 1)
+
+- `enodix-cli backup <ws> [limit]` (`cli.md`) runs `JobStep::ConfigBackup`
+  through `job::start` with a `ConfigStore` on the folders
+  `data_folders::located(settings, local)` names (new: looking only, no
+  lock, no move; the app's `settle` decides the same way), the git store
+  and masking from `Preferences::load(settings)` as the shell sets them at
+  start, and the run in a `RunStore` on the same folders: the app's history
+  and Jobs view show them as their own. Workspace id required (never
+  written by the cli). Tests: cli `tests/jobs.rs`
+  `a_backup_keeps_its_run_and_the_versions_where_the_app_lists_them`,
+  core `tests/data_folders.rs` `located_names_where_the_data_is_and_moves_nothing`.
+  Not verified: the git store from the cli (same code path as the app's).

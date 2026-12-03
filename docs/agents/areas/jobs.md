@@ -1564,3 +1564,33 @@ NewLiveJob { id, workspace (root), run, label, target, plan })`,
   `logout_command` is kept. Not verified: a real console or adapter (containerlab
   has none; `docs/dev/containerlab.md` says so), the built-ins' logout
   commands, the smoke steps (written, not run in this lane).
+
+## Jobs with nobody to ask (#159, part 1)
+
+- `job/unattended.rs`: `Unattended { production, guarded,
+  guard_outside_production }` and `JobPlan::unattended(&Unattended)`, which
+  moves to `skipped` (after pre-flight's own skips, `production` list
+  trimmed) the production hosts unless `production` (`SkipReason::Production`)
+  and the hosts `guard::asks` about unless `guarded`
+  (`SkipReason::Guarded { lines }`, each guarded line once; a production
+  host with guarded lines needs both). `target_of(workspace, &Limit)`: the
+  inventory `Limit` as a `JobTarget` (`All` → root folder, the folder's and
+  filter's names as the workspace writes them, hosts resolved as
+  `inventory` resolves them; `inventory::selected` / `find_folder` are now
+  `pub(crate)`). `plan_saved_within(workspace, profiles, name, &Limit)`:
+  `plan_saved` with the target narrowed to the job's hosts the limit also
+  names (job order, as `JobTarget::Hosts`; `Limit::All` keeps the job's
+  target), `UnattendedError::{Limit, Plan, NoneWithin}`. `target_hosts` is
+  `pub(crate)`. Everything else is the engine's as in the app: unknown or
+  changed host key and login questions fail the host, a snippet with steps
+  is `PlanError::SnippetHasSteps`, missing variables refuse the start,
+  unapproved workspace platforms `StartError::NotApproved`.
+- The two new `SkipReason`s reach the interface only through runs kept by
+  the cli (`RunSkipped.reason` keeps the message text).
+- Used by `enodix-cli run` / `backup` (`cli.md`). Tests:
+  `tests/unattended_jobs.rs` (planning only: targets, narrowing, production
+  and guard), `crates/cli/tests/jobs.rs` (runs through the binary).
+- Not done (#159 later parts / other issues): script and enrich steps
+  headless (refused by the cli: they need the app's Python setup and
+  credential agent for the job token), schedules kept in the app, Ctrl+C
+  in the cli (the run is then listed as interrupted, as after a crash).

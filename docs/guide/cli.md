@@ -2,8 +2,8 @@
 
 `enodix-cli.exe` is a command-line companion to the app, for scripts and
 automation. It has no window and does not need the app running. It prints
-your inventory as JSON, hands out stored logins and opens tunnels through
-jump hosts. It is installed beside `enodix.exe` (and is in the portable
+your inventory as JSON, hands out stored logins, opens tunnels through
+jump hosts, and runs saved jobs and config backups. It is installed beside `enodix.exe` (and is in the portable
 zip); on Linux the packages put `enodix-cli` on the `PATH`.
 
 ## Export the inventory
@@ -149,6 +149,124 @@ in all is an error: narrow it with a filter.
 `location`, `role`, `tags`, nested objects) and were tested with made-up
 answers, not a real NetBox or Nautobot. A device that is not in the result of
 one run is never told apart from one that was deleted.
+
+## Run saved jobs and config backups without the window
+
+`enodix-cli run` runs a saved job of a workspace, and `enodix-cli backup`
+backs up the configuration of its hosts, the way the app does, with no
+window. Run them by hand, or from a scheduler for a nightly backup:
+
+```powershell
+enodix-cli backup C:\Work\inventory
+enodix-cli backup C:\Work\inventory --folder Europe/Madrid
+enodix-cli run C:\Work\inventory "Madrid versions"
+enodix-cli run C:\Work\inventory "Madrid versions" --host Europe/Madrid/core-r1.yaml --json
+```
+
+- `run` takes a saved job by name (the **Jobs** view saves them): a
+  snippet, sending a file or fetching one. A job that runs a Python script
+  is refused for now. Without a limit it runs on the job's own folder,
+  filter or host; `--folder`, `--filter` or `--host` narrow it to those of
+  its hosts they also name.
+- `backup` backs up the hosts in `--folder`, `--filter` or `--host`, or
+  every host of the workspace without one.
+- Both keep the run with the app's runs (the **Jobs** view lists it) and
+  the configurations in the app's config history (and its git store, if
+  you set one in Preferences), as if you had run them from the app. The
+  workspace must have been opened in the app once, which gives it the id
+  runs and backups are kept by; nothing is written into the workspace.
+
+Nobody is asked anything while it runs, so what the app would ask is
+decided up front:
+
+- **Production hosts** are left out, with the reason, unless you add
+  `--production`.
+- **Guarded commands** (see [Jobs](jobs.md)): a host whose lines the
+  command guard would ask about is left out unless you add
+  `--confirm-guarded`. A production host with guarded lines needs both.
+- **Host keys**: only the keys the app trusts are accepted. A host the app
+  has never connected to, or whose key changed, fails with the reason;
+  connect to it once from the app to trust its key. Nothing is ever added
+  to the trusted keys from here.
+- **Logins** come as for `credentials`: from the running app, else the
+  keychain, else the vault after asking its master password on the
+  terminal. With the vault on and nobody at a terminal (a scheduled task
+  while nobody is logged on), the run is refused before anything starts.
+  While the app is running, the app asks you to give the logins out, as
+  for any program. A scheduled run suits logins kept in the keychain (the
+  vault off) best.
+- A snippet with steps is refused, as in a job from the app, and so is a
+  job whose snippet needs a value nobody filled in.
+
+It prints a summary: each host done (for a backup, the version saved or
+"unchanged since"), failed with the reason, or skipped with why. `--json`
+prints the same as one JSON document (`format`, `run`, `hosts` with their
+`state` and `backup`, `skipped` with their `reason`, `ok`). It exits with 0
+when every host that ran finished, and with 1 when one failed (the others
+still run), when nothing could run, or when the job could not start; hosts
+left out do not change it. The whole output of each host is in the kept
+run, in the app.
+
+### On a schedule
+
+On Windows, make a task in **Task Scheduler** that runs every night at
+02:00, as you, while you are logged on (so the keychain is yours):
+
+```powershell
+schtasks /Create /TN "enodix nightly backup" /SC DAILY /ST 02:00 /TR "\"%LOCALAPPDATA%\enodix\enodix-cli.exe\" backup C:\Work\inventory --folder Europe"
+```
+
+or with PowerShell:
+
+```powershell
+$action = New-ScheduledTaskAction -Execute "$env:LOCALAPPDATA\enodix\enodix-cli.exe" `
+  -Argument 'backup C:\Work\inventory --json'
+$trigger = New-ScheduledTaskTrigger -Daily -At 2am
+Register-ScheduledTask -TaskName 'enodix nightly backup' -Action $action -Trigger $trigger
+```
+
+The task's last result is the exit status: 0 when every host was backed
+up, 1 when one was not.
+
+On Linux, with **cron** (`crontab -e`):
+
+```
+0 2 * * * /usr/bin/enodix-cli backup "$HOME/inventory" >> "$HOME/enodix-backup.log" 2>&1
+```
+
+or a **systemd** user timer. `~/.config/systemd/user/enodix-backup.service`:
+
+```ini
+[Unit]
+Description=enodix config backup
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/enodix-cli backup %h/inventory
+```
+
+and `~/.config/systemd/user/enodix-backup.timer`:
+
+```ini
+[Unit]
+Description=enodix config backup every night
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+then `systemctl --user enable --now enodix-backup.timer`;
+`journalctl --user -u enodix-backup` shows the summaries. The Secret
+Service (the Linux keychain) answers only within a desktop session that is
+logged in: outside one there is no keychain, the logins can only be in the
+vault, and a timer cannot type its master password, so the run is refused
+with the reason.
+
+The app itself keeps no schedule yet: the system's scheduler runs it.
 
 ## Remove every saved login
 

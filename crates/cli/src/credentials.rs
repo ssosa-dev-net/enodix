@@ -327,7 +327,7 @@ fn kept_private(folder: PathBuf) -> PathBuf {
 
 /// The app's local data folder (where the vault's record is): as the app
 /// finds it, or `ENODIX_DATA_DIR`, which holds both.
-fn local_folder() -> Result<PathBuf, Failure> {
+pub(crate) fn local_folder() -> Result<PathBuf, Failure> {
     if let Some(folder) = std::env::var_os(DATA_DIR_VARIABLE) {
         return Ok(kept_private(PathBuf::from(folder)));
     }
