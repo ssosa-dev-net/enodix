@@ -74,7 +74,7 @@ use enodix_core::session::{
     SessionState, SessionTarget, SshAgent, TerminalSize, TerminalType, TransferDirection,
     TransferRequest, TransferStatus, Transport, TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
 };
-use enodix_core::steps::StepRuns;
+use enodix_core::steps::{Recordings, StepRuns};
 use enodix_core::template::Variables;
 use enodix_core::update::{InstallKind, UpdateChecker, UpdateSource, UpdateStatus};
 use enodix_core::workspace::{
@@ -105,6 +105,7 @@ mod group;
 mod page_watch;
 mod paste_wait;
 mod python;
+mod recording;
 mod session_windows;
 mod steps;
 #[cfg(test)]
@@ -4832,8 +4833,10 @@ fn session_discard(
     records: State<'_, SessionRecords>,
     auto: State<'_, AutoReconnects>,
     stops: State<'_, PasteStops>,
+    recordings: State<'_, Recordings>,
     id: u64,
 ) {
+    recordings.discard(SessionId(id));
     relays.forget(SessionId(id));
     manager.discard(SessionId(id));
     records.forget(SessionId(id));
@@ -4946,6 +4949,7 @@ async fn session_input(
     records: State<'_, SessionRecords>,
     gate: State<'_, PasteGate>,
     stops: State<'_, PasteStops>,
+    recordings: State<'_, Recordings>,
     id: u64,
     data: Vec<u8>,
     origin: InputOrigin,
@@ -4961,7 +4965,19 @@ async fn session_input(
         return Ok(false);
     }
     session_input_now(
-        &app, &shell, &manager, &tabs, &runs, &records, &gate, id, data, origin, paste, token,
+        &app,
+        &shell,
+        &manager,
+        &tabs,
+        &runs,
+        &records,
+        &gate,
+        &recordings,
+        id,
+        data,
+        origin,
+        paste,
+        token,
     );
     Ok(true)
 }
@@ -5037,6 +5053,7 @@ fn session_input_now(
     runs: &StepRuns,
     records: &SessionRecords,
     gate: &PasteGate,
+    recordings: &Recordings,
     id: u64,
     data: Vec<u8>,
     origin: InputOrigin,
@@ -5088,6 +5105,9 @@ fn session_input_now(
     } else {
         targets
     };
+    // A recording of this session sees its own input as it went (#162),
+    // never another member's typing that reached it.
+    let recorded = targets.contains(&SessionId(id));
     // Backspace and Delete send what each target's host wants (#100).
     let pasted = matches!(origin, InputOrigin::Pasted | InputOrigin::GroupPaste);
     for (targets, data) in records.route_input(&targets, origin, &data) {
@@ -5103,6 +5123,9 @@ fn session_input_now(
                 },
             );
         }
+    }
+    if recorded {
+        recordings.input(SessionId(id), origin, &data);
     }
     // Who waits for the next line of the group's typing.
     if origin == InputOrigin::Typed {
@@ -6157,6 +6180,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(SessionRecords::new());
             app.manage(AutoReconnects::new());
             app.manage(enodix_core::paste::PasteWaits::new());
+            app.manage(Recordings::new());
             app.manage(CsvFile(Mutex::new(None)));
             app.manage(NornirFiles(Mutex::new(None)));
             app.manage(SshConfigFiles(Mutex::new(None)));
@@ -6492,6 +6516,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             steps::steps_stop,
             steps::steps_check,
             paste_wait::paste_wait_begin,
+            recording::session_record_start,
+            recording::session_record_stop,
+            recording::session_record_discard,
             paste_wait::paste_wait_line,
             paste_wait::paste_wait_end,
             session_answer,

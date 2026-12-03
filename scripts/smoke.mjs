@@ -7034,8 +7034,91 @@ async function snippets({
   // Steps, on the session the parts above left open (its host file is
   // still there, and the test server's shell).
   await snippetSteps({ evaluate, text, screen, type, screenshot, step });
+  await recordSteps({ evaluate, screen, type, screenshot, step });
   rmSync(hostFile);
   await showSideView(evaluate, "hosts");
+}
+
+/**
+ * "Record…" on a session (#162), on the session `snippetSteps` left open
+ * (the test server's shell, prompt `test-ssh$`): the menu starts it, the
+ * header shows it with Stop and Discard, two commands typed in the
+ * terminal become two steps, and Stop opens them as a new unsaved snippet
+ * in the steps editor. Nothing is written: Cancel closes it, and the
+ * snippets file is still not there.
+ */
+async function recordSteps({ evaluate, screen, type, screenshot, step }) {
+  const json = (value) => JSON.stringify(value);
+  const file = join(workspace, "_snippets.yaml");
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const clickOn = (selector) => mouseClick(evaluate, selector);
+  const recordingMark = `${SHOWN_SESSION} [data-recording]`;
+  const editor = "[data-view=snippet] [data-snippet-recorded]";
+  const focusTerminal = () =>
+    evaluate(
+      `document.querySelector(${json(`${SHOWN_SESSION} .xterm textarea`)}).focus()`,
+    );
+  // A command's answer, then the prompt back, at the end of the screen.
+  const answered = (command) => async () =>
+    new RegExp(String.raw`\$ ${command}\s+\S+\s+test-ssh\$\s*$`).test(
+      (await screen()).trimEnd(),
+    );
+
+  await showSessionTab(evaluate, "snip-r1");
+  await clickOn(`${SHOWN_SESSION} [data-session-menu]`);
+  await until("the session's menu", () => exists("[data-session-actions]"));
+  await clickOn("[data-session-action=record]");
+  await until("the header saying it records", () => exists(recordingMark));
+  if (
+    !(await exists(`${recordingMark} [data-recording-stop]`)) ||
+    !(await exists(`${recordingMark} [data-recording-discard]`))
+  )
+    fail("the recording's header has no Stop or Discard");
+
+  // The menu took the keys: the terminal gets them back before typing.
+  await focusTerminal();
+  await type("size\r");
+  await until("the first command answered", answered("size"));
+  await focusTerminal();
+  await type("term\r");
+  await until("the second command answered", answered("term"));
+  await screenshot("recording");
+  step("Record… showed the recording in the header; two commands were typed");
+
+  await clickOn(`${recordingMark} [data-recording-stop]`);
+  await until("the recorded steps in a snippet tab", () => exists(editor));
+  if (await exists(recordingMark))
+    fail("the header still says it records after Stop");
+  const draft = await evaluate(`(() => {
+    const view = document.querySelector("[data-view=snippet]");
+    return {
+      unsaved: view.hasAttribute("data-unsaved"),
+      sends: [...view.querySelectorAll("[data-step-field=send]")].map(
+        (input) => input.value,
+      ),
+      waits: [...view.querySelectorAll("[data-step-field=waitPattern]")].map(
+        (input) => input.value,
+      ),
+    };
+  })()`);
+  if (!draft.unsaved || json(draft.sends) !== json(["size", "term"]))
+    fail(`the recorded draft is ${json(draft)}`);
+  if (draft.waits.some((wait) => !wait.includes("test-ssh")))
+    fail(`the recorded waits are not the prompt seen: ${json(draft.waits)}`);
+  if (existsSync(file)) fail("the recording wrote the snippets file");
+  await screenshot("recorded-draft");
+  step(
+    "Stop opened the two commands as an unsaved snippet with steps, each waiting for the prompt seen after it",
+  );
+
+  await clickOn("[data-snippet-cancel]");
+  await until(
+    "the recorded snippet's tab closed",
+    async () => !(await exists("[data-view=snippet]")),
+  );
+  if (existsSync(file)) fail("closing the recorded draft wrote a snippet");
+  step("Cancel closed the recorded draft and nothing was written");
 }
 
 /**

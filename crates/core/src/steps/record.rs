@@ -1,0 +1,644 @@
+//! "Record…" on a session (#162): what the user types and the prompts the
+//! device shows, turned into a draft of steps.
+//!
+//! A recording only watches. It never changes, holds back or adds to what
+//! is sent: the shell hands it a copy of the session's own input
+//! ([`Recordings::input`]) after it was sent, and it reads the session's
+//! output beside the terminal ([`crate::session::OutputWatch`]).
+//!
+//! The rule, for each line submitted with Enter (typed, pasted, or a plain
+//! snippet's line; never the terminal's replies or mouse reports):
+//!
+//! - The line shown on the device's current line when its first key came
+//!   (`before`) says what it answers. The first line, a line typed at a
+//!   prompt (the host's platform's `prompt` pattern, or
+//!   [`super::DEFAULT_PROMPT`], at the end of the line) and a line typed
+//!   on an empty line are a **step**'s line. Any other line answers a
+//!   question asked during the step before it (`[confirm]`, `Password:`):
+//!   an **answer** whose pattern is that question, as plain text.
+//! - A step **waits** for the prompt seen after it: the `before` of the
+//!   next step's line, or the device's current line when the recording
+//!   stops. When the host has a platform and its prompt pattern matches
+//!   that line, the step waits for the prompt ([`Wait::Prompt`]);
+//!   otherwise for that very line, escaped and anchored as a whole line
+//!   (`/(?m)^R1\#[ \t]*$/`), which the user can loosen in the editor. An
+//!   empty line waits for nothing.
+//! - A line is **secret** when the question it was typed at matches the
+//!   platform's `password_prompt` or `privilege_prompt`, the default
+//!   password question ([`crate::session::DEFAULT_PASSWORD_PROMPT`]) or a
+//!   wider net of words (passphrase, secret, PIN, token, code ...), or when
+//!   the device did not echo it: the line it was typed on, once complete,
+//!   does not show what was typed. When it cannot be told (the echo did not
+//!   come, the line was edited in ways the recording cannot follow and the
+//!   echo is empty, the text it was typed on was dropped), the line is
+//!   taken as secret. A secret is recorded as a placeholder, `{{password}}`
+//!   or `{{secret}}` (`_2`, `_3` for another question), never its text.
+//! - A line edited with keys the recording cannot follow (Tab completion,
+//!   the arrows and history, other control keys) is taken from the device's
+//!   echo of it instead of from the keys.
+//!
+//! What is typed is held only until its line is decided, in memory wiped
+//! when it is let go ([`zeroize`]); so is the device's text kept to decide
+//! it. Nothing is written anywhere: [`Recordings::stop`] gives the steps to
+//! the caller, which shows them as an unsaved draft.
+//!
+//! Known limits: the lines a snippet's steps send are the core's own, not
+//! input, so they are not recorded; nor is what other members of a
+//! multi-send group type, which reaches this session too (the shell gives
+//! a recording only its own terminal's input).
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+
+use regex::Regex;
+use tokio::sync::Notify;
+use zeroize::{Zeroize, Zeroizing};
+
+use super::{prompt_end, Answer, Step, Steps, Wait, MAX_PATTERN_CHARS};
+use crate::layout::InputOrigin;
+use crate::logging::PlainText;
+use crate::platform::PlatformDefinition;
+use crate::session::{
+    OutputSignal, OutputWatch, SessionId, SessionManager, DEFAULT_PASSWORD_PROMPT,
+};
+
+/// Questions whose answer is taken as secret whatever the platform says:
+/// besides passwords, passphrases, secrets, PINs, tokens and codes.
+const SECRET_QUESTION: &str =
+    r"(?i)(pass ?(word|phrase|code)|secret|\bpin\b|token|\botp\b|one-time|verification code)";
+/// A question about a password, for naming its placeholder.
+const PASSWORD_QUESTION: &str = r"(?i)pass ?(word|phrase|code)";
+/// The most device text a recording keeps to decide its lines.
+const KEPT_TEXT: usize = 1024 * 1024;
+/// How much output is read at a time: lines whose echo came are decided
+/// between pieces, so a long output never pushes their echo out.
+const PIECE: usize = 16 * 1024;
+
+/// The patterns a recording reads the device with, from the host's
+/// platform definition (none: the defaults).
+struct Patterns {
+    /// The platform's prompt, at the end of a line; `None`: no platform.
+    platform_prompt: Option<Regex>,
+    /// What counts as a prompt too when deciding whether a line is a
+    /// step: [`super::DEFAULT_PROMPT`] (a prompt the platform does not
+    /// know, such as a shell's after `run bash`).
+    prompt: Regex,
+    /// Questions whose answer is secret.
+    secret: Vec<Regex>,
+    password: Regex,
+}
+
+impl Patterns {
+    fn new(platform: Option<&PlatformDefinition>) -> Result<Self, String> {
+        let platform_prompt = match platform {
+            Some(platform) if !platform.prompt.trim().is_empty() => {
+                Some(prompt_end(Some(&platform.prompt))?.1)
+            }
+            _ => None,
+        };
+        let prompt = prompt_end(None)?.1;
+        let mut secret: Vec<Regex> = [SECRET_QUESTION, DEFAULT_PASSWORD_PROMPT]
+            .iter()
+            .filter_map(|pattern| Regex::new(pattern).ok())
+            .collect();
+        if let Some(platform) = platform {
+            // A pattern that does not compile adds nothing: the others and
+            // the echo still decide.
+            secret.extend(
+                [&platform.password_prompt, &platform.privilege_prompt]
+                    .into_iter()
+                    .flatten()
+                    .filter(|pattern| !pattern.trim().is_empty())
+                    .filter_map(|pattern| Regex::new(pattern).ok()),
+            );
+        }
+        Ok(Self {
+            platform_prompt,
+            prompt,
+            secret,
+            password: Regex::new(PASSWORD_QUESTION).map_err(|error| error.to_string())?,
+        })
+    }
+
+    fn is_prompt(&self, line: &str) -> bool {
+        self.prompt.is_match(line)
+            || self
+                .platform_prompt
+                .as_ref()
+                .is_some_and(|prompt| prompt.is_match(line))
+    }
+
+    fn asks_secret(&self, line: &str) -> bool {
+        self.secret.iter().any(|pattern| pattern.is_match(line))
+    }
+
+    /// What a step waits for, the device having shown `line` after it.
+    fn wait_for(&self, line: &str) -> Wait {
+        let line = line.trim_end();
+        if line.trim().is_empty() {
+            return Wait::Nothing;
+        }
+        if self
+            .platform_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.is_match(line))
+        {
+            return Wait::Prompt;
+        }
+        let pattern = format!(r"/(?m)^{}[ \t]*$/", regex::escape(line));
+        if pattern.chars().count() > MAX_PATTERN_CHARS {
+            // No prompt is that long: the prompt it is, then.
+            return Wait::Prompt;
+        }
+        Wait::For(pattern)
+    }
+}
+
+/// A line being typed.
+struct Typing {
+    typed: Zeroizing<String>,
+    /// A key came that the recording cannot follow: the device's echo
+    /// says what the line is.
+    unsure: bool,
+    /// The device's current line when its first key came.
+    before: String,
+    /// Where that line starts in the device's text (counted from the
+    /// recording's start).
+    start: usize,
+}
+
+/// What a recording keeps of a session.
+struct Recorder {
+    watch: OutputWatch,
+    patterns: Patterns,
+    text: PlainText,
+    /// The device's lines completed since `base`, kept while a line still
+    /// needs them.
+    done: Zeroizing<String>,
+    /// How much of the device's text came before `done`.
+    base: usize,
+    typing: Option<Typing>,
+    /// Lines sent whose echo has not been looked at yet, oldest first.
+    pending: Vec<Typing>,
+    /// Input bytes of an escape sequence still coming (`ESC [ ...`).
+    escape: Option<Vec<u8>>,
+    /// The last input byte was a carriage return (so a line feed after it
+    /// ends no other line).
+    after_cr: bool,
+    steps: Vec<Step>,
+    answers: Vec<Answer>,
+    /// The placeholder given to each secret question, as asked.
+    secrets: Vec<(String, String)>,
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.forget();
+    }
+}
+
+impl Recorder {
+    fn new(watch: OutputWatch, patterns: Patterns) -> Self {
+        Self {
+            watch,
+            patterns,
+            text: PlainText::new(),
+            done: Zeroizing::new(String::new()),
+            base: 0,
+            typing: None,
+            pending: Vec::new(),
+            escape: None,
+            after_cr: false,
+            steps: Vec::new(),
+            answers: Vec::new(),
+            secrets: Vec::new(),
+        }
+    }
+
+    /// Everything typed and kept wiped: a discarded recording.
+    fn forget(&mut self) {
+        if let Some(typing) = &mut self.typing {
+            typing.typed.zeroize();
+        }
+        for line in &mut self.pending {
+            line.typed.zeroize();
+        }
+        self.typing = None;
+        self.pending.clear();
+        self.done.zeroize();
+        self.text.clear_line();
+        if let Some(escape) = &mut self.escape {
+            escape.zeroize();
+        }
+    }
+
+    /// Takes the output the watch has, a piece at a time, deciding the
+    /// lines whose echo came between pieces. Whether the connection has
+    /// ended.
+    fn pull(&mut self) -> bool {
+        let output = Zeroizing::new(self.watch.take_now());
+        for piece in output.chunks(PIECE) {
+            let completed = Zeroizing::new(self.text.push(piece));
+            self.done.push_str(&completed);
+            self.decide(false);
+        }
+        self.trim();
+        self.watch.is_over()
+    }
+
+    /// Where the device's current line starts, from the recording's start.
+    fn line_start(&self) -> usize {
+        self.base + self.done.len()
+    }
+
+    /// Lets go of the device's text no line needs any more.
+    fn trim(&mut self) {
+        let needed = self
+            .pending
+            .first()
+            .or(self.typing.as_ref())
+            .map_or(self.line_start(), |line| line.start);
+        let mut cut = needed.saturating_sub(self.base).min(self.done.len());
+        let over = self.done.len().saturating_sub(KEPT_TEXT);
+        cut = cut.max(over);
+        while !self.done.is_char_boundary(cut) {
+            cut += 1;
+        }
+        if cut > 0 {
+            // The rest is copied out, and the whole of the old text wiped
+            // (moving it down in place would leave its tail behind).
+            let rest = Zeroizing::new(self.done[cut..].to_string());
+            self.done.zeroize();
+            self.done.push_str(&rest);
+            self.base += cut;
+        }
+    }
+
+    /// The line typed at `line.start`, as the device shows it: the whole
+    /// line, and whether it is complete. `None`: dropped.
+    fn shown_line(&self, start: usize) -> Option<(String, bool)> {
+        let at = start.checked_sub(self.base)?;
+        if at > self.done.len() {
+            return None;
+        }
+        let rest = &self.done[at..];
+        match rest.find('\n') {
+            Some(end) => Some((rest[..end].to_string(), true)),
+            None => {
+                let mut line = rest.to_string();
+                line.push_str(&self.text.current_line());
+                Some((line, false))
+            }
+        }
+    }
+
+    /// Decides the lines sent whose echo came (all of them, `all`: the
+    /// recording stops).
+    fn decide(&mut self, all: bool) {
+        while let Some(line) = self.pending.first() {
+            let shown = self.shown_line(line.start);
+            if !all && shown.as_ref().is_some_and(|(_, complete)| !complete) {
+                return;
+            }
+            let line = self.pending.remove(0);
+            self.add(line, shown.map(|(text, _)| text));
+        }
+    }
+
+    /// Adds a line sent, `shown` the device's line it was typed on.
+    fn add(&mut self, mut line: Typing, shown: Option<String>) {
+        let before = line.before.trim_end().to_string();
+        let at_prompt = before.trim().is_empty() || self.patterns.is_prompt(&before);
+        let asked_secret = !at_prompt && self.patterns.asks_secret(&before);
+        let echoed = shown.as_deref().and_then(|shown| {
+            let shown = shown.trim_end();
+            shown
+                .strip_prefix(before.as_str())
+                .or_else(|| (!line.unsure).then_some(shown))
+                .map(str::to_string)
+        });
+        let typed = line.typed.trim().to_string();
+        // What goes in the draft: the text, or `None` for a secret.
+        let text: Option<String> = if asked_secret {
+            None
+        } else if line.unsure {
+            echoed
+                .map(|echoed| echoed.trim().to_string())
+                .filter(|echoed| !echoed.is_empty() || typed.is_empty())
+        } else if typed.is_empty() {
+            Some(String::new())
+        } else if echoed
+            .as_deref()
+            .is_some_and(|echoed| echoed.contains(&typed))
+        {
+            Some(typed.clone())
+        } else {
+            None
+        };
+        let mut typed = Zeroizing::new(typed);
+        typed.zeroize();
+        line.typed.zeroize();
+        let send = match text {
+            Some(text) => text,
+            None => format!("{{{{{}}}}}", self.secret_name(&before)),
+        };
+        let is_step = self.steps.is_empty() || at_prompt;
+        if is_step {
+            if let Some(last) = self.steps.last_mut() {
+                last.wait = self.patterns.wait_for(&before);
+            }
+            self.steps.push(Step::send(send));
+        } else {
+            let when = question_pattern(&before);
+            if !self.answers.iter().any(|answer| answer.when == when) {
+                self.answers.push(Answer { when, send });
+            }
+        }
+    }
+
+    /// The placeholder for what is typed at the question `question`: the
+    /// same for the same question.
+    fn secret_name(&mut self, question: &str) -> String {
+        let question = question.trim().to_string();
+        if let Some((_, name)) = self.secrets.iter().find(|(asked, _)| *asked == question) {
+            return name.clone();
+        }
+        let word = if self.patterns.password.is_match(&question) {
+            "password"
+        } else {
+            "secret"
+        };
+        let taken = self
+            .secrets
+            .iter()
+            .filter(|(_, name)| name == word || name.starts_with(&format!("{word}_")))
+            .count();
+        let name = if taken == 0 {
+            word.to_string()
+        } else {
+            format!("{word}_{}", taken + 1)
+        };
+        self.secrets.push((question, name.clone()));
+        name
+    }
+
+    fn start_line(&mut self) -> &mut Typing {
+        let before = self.text.current_line();
+        let start = self.line_start();
+        self.typing.get_or_insert_with(|| Typing {
+            typed: Zeroizing::new(String::new()),
+            unsure: false,
+            before,
+            start,
+        })
+    }
+
+    fn input(&mut self, bytes: &[u8]) {
+        let mut plain: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+        for &byte in bytes {
+            if let Some(escape) = &mut self.escape {
+                escape.push(byte);
+                let done = match escape.as_slice() {
+                    // ESC [ parameters, then a final byte.
+                    [b'[', .., last] if escape.len() > 1 => (0x40..=0x7e).contains(last),
+                    [b'[' | b'O'] => false,
+                    // ESC O and one key.
+                    [b'O', _] => true,
+                    _ => true,
+                };
+                if done {
+                    escape.zeroize();
+                    self.escape = None;
+                }
+                continue;
+            }
+            let after_cr = std::mem::replace(&mut self.after_cr, byte == b'\r');
+            if byte >= 0x20 && byte != 0x7f {
+                plain.push(byte);
+                continue;
+            }
+            self.flush_plain(&mut plain);
+            match byte {
+                b'\n' if after_cr => {}
+                b'\r' | b'\n' => {
+                    self.start_line();
+                    if let Some(line) = self.typing.take() {
+                        self.pending.push(line);
+                    }
+                }
+                // Backspace and Delete: the last character goes.
+                0x08 | 0x7f => {
+                    let typing = self.start_line();
+                    typing.typed.pop();
+                }
+                // Ctrl+U: the line is wiped.
+                0x15 => {
+                    let typing = self.start_line();
+                    typing.typed.zeroize();
+                    typing.typed.clear();
+                }
+                // Ctrl+W: the last word goes.
+                0x17 => {
+                    let typing = self.start_line();
+                    let kept = typing.typed.trim_end().len();
+                    let word = typing.typed[..kept]
+                        .rfind(char::is_whitespace)
+                        .map_or(0, |at| at + 1);
+                    typing.typed.truncate(word);
+                }
+                // Ctrl+C: the line is given up.
+                0x03 => {
+                    if let Some(mut line) = self.typing.take() {
+                        line.typed.zeroize();
+                    }
+                }
+                0x1b => {
+                    self.start_line().unsure = true;
+                    self.escape = Some(Vec::new());
+                }
+                // Tab and any other control key: the device's echo says.
+                _ => self.start_line().unsure = true,
+            }
+        }
+        self.flush_plain(&mut plain);
+    }
+
+    fn flush_plain(&mut self, plain: &mut Zeroizing<Vec<u8>>) {
+        if plain.is_empty() {
+            return;
+        }
+        let text = Zeroizing::new(String::from_utf8_lossy(plain).into_owned());
+        self.start_line().typed.push_str(&text);
+        plain.zeroize();
+        plain.clear();
+    }
+
+    /// The steps recorded: every line sent decided, the last step waiting
+    /// for what the device shows now.
+    fn finish(&mut self) -> Steps {
+        self.pull();
+        self.decide(true);
+        if let Some(mut typing) = self.typing.take() {
+            // Typed, never sent: not part of the recording.
+            typing.typed.zeroize();
+        }
+        let now = self.text.current_line();
+        if let Some(last) = self.steps.last_mut() {
+            last.wait = self.patterns.wait_for(&now);
+        }
+        let mut steps = Steps::new(std::mem::take(&mut self.steps));
+        steps.answers = std::mem::take(&mut self.answers);
+        self.forget();
+        steps
+    }
+}
+
+/// The pattern of an answer's question: the question as plain text (which
+/// is found wherever it shows), or escaped between slashes when the text
+/// would read as a regular expression.
+fn question_pattern(question: &str) -> String {
+    let question = question.trim();
+    if question.starts_with('/') && question.ends_with('/') {
+        format!("/{}/", regex::escape(question))
+    } else {
+        question.to_string()
+    }
+}
+
+struct Entry {
+    recorder: Mutex<Recorder>,
+    signal: OutputSignal,
+    ended: Notify,
+}
+
+impl Entry {
+    fn lock(&self) -> MutexGuard<'_, Recorder> {
+        self.recorder.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The sessions being recorded, one recording each. Cheap to clone; the
+/// clones share the recordings.
+#[derive(Clone, Default)]
+pub struct Recordings {
+    entries: Arc<Mutex<HashMap<SessionId, Arc<Entry>>>>,
+}
+
+impl fmt::Debug for Recordings {
+    /// Never what was recorded.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Recordings")
+            .field("sessions", &self.lock().len())
+            .finish()
+    }
+}
+
+/// Why a recording did not start.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RecordError {
+    #[error("this session is already being recorded")]
+    AlreadyRecording,
+    #[error("the session is not connected")]
+    NotConnected,
+    #[error("{0}")]
+    Pattern(String),
+}
+
+impl Recordings {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<SessionId, Arc<Entry>>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Starts recording the connected session `session`, whose host has
+    /// the platform `platform` (none: no host, or no platform). Its output
+    /// is read from now on, from a task of the current Tokio runtime and
+    /// whenever input comes.
+    pub fn start(
+        &self,
+        manager: &SessionManager,
+        session: SessionId,
+        platform: Option<&PlatformDefinition>,
+    ) -> Result<(), RecordError> {
+        let patterns = Patterns::new(platform).map_err(RecordError::Pattern)?;
+        let mut entries = self.lock();
+        if entries.contains_key(&session) {
+            return Err(RecordError::AlreadyRecording);
+        }
+        let watch = manager
+            .watch_output(session)
+            .map_err(|_| RecordError::NotConnected)?;
+        let signal = watch.signal();
+        let entry = Arc::new(Entry {
+            recorder: Mutex::new(Recorder::new(watch, patterns)),
+            signal,
+            ended: Notify::new(),
+        });
+        entries.insert(session, entry.clone());
+        drop(entries);
+        let weak: Weak<Entry> = Arc::downgrade(&entry);
+        drop(entry);
+        tokio::spawn(async move {
+            loop {
+                let Some(entry) = weak.upgrade() else {
+                    return;
+                };
+                tokio::select! {
+                    () = entry.signal.changed() => {}
+                    () = entry.ended.notified() => return,
+                }
+                if entry.lock().pull() {
+                    return;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Whether `session` is being recorded.
+    pub fn recording(&self, session: SessionId) -> bool {
+        self.lock().contains_key(&session)
+    }
+
+    /// Input that was sent to `session`, from `origin`, as its own
+    /// terminal gave it: recorded if the session is being recorded. The
+    /// terminal's replies to the device and mouse reports are not input
+    /// the user gave, and are left out.
+    pub fn input(&self, session: SessionId, origin: InputOrigin, bytes: &[u8]) {
+        if matches!(origin, InputOrigin::Reply | InputOrigin::Mouse) {
+            return;
+        }
+        let Some(entry) = self.lock().get(&session).cloned() else {
+            return;
+        };
+        let mut recorder = entry.lock();
+        // What the device showed before the key is what it was typed at.
+        recorder.pull();
+        recorder.input(bytes);
+    }
+
+    /// Stops recording `session`: the steps recorded, for the user to
+    /// review and save (`None`: it was not being recorded). Nothing is
+    /// kept here.
+    pub fn stop(&self, session: SessionId) -> Option<Steps> {
+        let entry = self.lock().remove(&session)?;
+        entry.ended.notify_one();
+        let steps = entry.lock().finish();
+        Some(steps)
+    }
+
+    /// Drops the recording of `session`, wiping what it held. Whether
+    /// there was one.
+    pub fn discard(&self, session: SessionId) -> bool {
+        let Some(entry) = self.lock().remove(&session) else {
+            return false;
+        };
+        entry.ended.notify_one();
+        entry.lock().forget();
+        true
+    }
+}

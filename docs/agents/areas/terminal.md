@@ -675,6 +675,76 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   `check().first()` in words (`StepProblem::describe`), one copy of the
   rules; a failed `steps_check` shows as a `steps` problem and keeps Save
   off; timeouts are capped to u32 in `seconds()`.
+- Record… (#162 part 4; core `crates/core/src/steps/record.rs`, shell
+  `src-tauri/src/recording.rs`, interface `TerminalSession.svelte`,
+  `recordedSnippets.ts`, `SnippetEditor.svelte`). Core: `Recordings`
+  (managed by the shell; `start(manager, session, platform)` →
+  `RecordError::AlreadyRecording|NotConnected|Pattern`, `recording`,
+  `input(session, origin, bytes)`, `stop` → `Option<Steps>`, `discard`;
+  `Debug` shows only a count). It only watches: an `OutputWatch` drained
+  by a Tokio task (`OutputWatch::signal()` / `OutputSignal::changed`, new,
+  so the task and the input both take output under the recording's lock)
+  and, on each input, first; output is read in 16 KiB pieces through
+  `PlainText`, deciding lines between pieces, so a long output never pushes
+  an echo out. The shell's `session_input_now` gives it the input of `id`
+  only (never another member's typing that reached it), after the writes,
+  and only when `id` was among the targets written (not input a step run
+  swallowed); `Reply` and `Mouse` origins are ignored. Rule per line sent
+  (Enter; `\r\n` is one): `before` = the device's current line at its
+  first key. Step if it is the first line, `before` is empty, or `before`
+  matches the platform prompt or `DEFAULT_PROMPT` at the end; otherwise an
+  answer (`when` = `before` trimmed, plain text, `/escaped/` if it would
+  read as a regex; first answer per question wins; snippet-level answers,
+  the format has no per-step answer). A step's wait comes from the `before`
+  of the next step (or the current line at Stop): `Wait::Prompt` when the
+  host's platform prompt matches it, else `/(?m)^<regex::escape(line)>[
+  \t]*$/`, `Wait::Nothing` for an empty line, `Prompt` past
+  `MAX_PATTERN_CHARS`. Secret (send or answer `{{password}}`, else
+  `{{secret}}`, `_2`... per distinct question): `before` (when no prompt)
+  matches the platform's `password_prompt`/`privilege_prompt`,
+  `DEFAULT_PASSWORD_PROMPT` or `SECRET_QUESTION`; or the echo test fails
+  (the device's line from the line's start, `before` stripped, must
+  contain the typed text; with Tab, arrows or other control keys the
+  echoed text is the line, and an empty echo is secret; an echo cut off or
+  dropped is secret). Typed text and the kept device text are
+  `Zeroizing`, wiped when decided, on discard and on drop; the kept text is
+  trimmed to what pending lines need (max 1 MiB). Shell:
+  `session_record_start {id}` (async; platform via `snippet_host` +
+  `host_platform`), `session_record_stop {id}` → steps or null,
+  `session_record_discard {id}`; `session_discard` discards too.
+  Interface: `TerminalSession` prop `onrecorded(steps)` (App passes it in
+  the main window while a workspace is open; session windows do not), the
+  menu's `[data-session-action=record]` (`data-record-start`) while
+  connected, then `record-stop` / `record-discard`; the header's
+  `[data-recording]` with `[data-recording-stop]` and
+  `[data-recording-discard]`; a reconnect discards it (written dim in the
+  terminal), so does closing the tab (the shell); `moveRefusal` while
+  recording; Stop with no step writes a dim line and opens nothing. App's
+  `showRecorded` keeps the steps under a key (`addRecorded` →
+  `recorded:<n>`) and opens the snippet view with that subject; the
+  editor starts as a new snippet with those steps, unsaved
+  (`[data-snippet-recorded]` note), forgets them on save or when the tab
+  goes; a key with nothing kept (after a restart) shows "closed without
+  being saved". The tab's title is "Recorded snippet". A snippet really
+  named `recorded:<n>` would be taken for one (not guarded). Tests:
+  `tests/step_recording.rs` (typed lines become steps with whole-line
+  waits and replay to the end; platform prompt waits, an unknown prompt's
+  line, a pasted line; a no-echo password at `Password:` is
+  `{{password}}` and not in the steps' `Debug`, JSON or the recordings'
+  `Debug`; a no-echo line at a prompt is `{{secret}}`; `ask` ...
+  `[confirm]` answered `y` is an answer, Ctrl+C drops a line; discard;
+  not connected), the test server's new device-mode `ask <text>`
+  (`CONFIRM`, `CONFIRMED`); vitest "recording a session" in
+  `TerminalSession.test.ts` and "a recording's steps" in
+  `SnippetEditor.test.ts`; smoke `recordSteps` (after `snippetSteps`, on
+  `snip-r1`: menu, header mark with Stop and Discard, `size` and `term`
+  typed with the terminal focused, Stop, the draft's sends and waits,
+  unsaved, nothing written, Cancel). Not verified: a real device's line
+  editing (Tab completion and history are taken from the echo by design,
+  untested; the test server does not edit lines), the smoke steps (not run
+  here). Known limits: the recording starts blind to the prompt already
+  shown (the first line is always a step); lines sent by a snippet's steps
+  are not recorded; a reconnect ends it; not offered in session windows.
 - Kept values and conditions (#162 part 1; jobs are part 2, in `jobs.md`;
   the editor and Record are later parts). Format: a step mapping takes `capture: {name: pattern}`
   (one or more) and `if: pattern` or `unless: pattern` (not both; a step

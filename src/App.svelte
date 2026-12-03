@@ -251,8 +251,10 @@
     type PasteSafety,
     type Protocol,
     type Role,
+    type SnippetSteps,
     type WorkspaceView,
   } from "./lib/workspace";
+  import { addRecorded } from "./lib/recordedSnippets";
 
   /** What the active pane shows when it shows no session. */
   type View =
@@ -550,6 +552,12 @@
     void edit({ kind: "openView", view: view.view, subject: view.subject });
   }
   setViewOpener(openViewTab);
+
+  /** A session's recording stopped (#162): its steps open in a snippet
+   * tab as a new snippet, unsaved until the user saves it. */
+  function showRecorded(steps: SnippetSteps) {
+    openViewTab({ view: "snippet", subject: addRecorded(steps) });
+  }
 
   // A host renamed or moved (#99): the sessions to it and its config
   // history tab follow it to its new id.
@@ -2868,6 +2876,7 @@
                 ondetails={detailsOf(session)}
                 onsaveashost={saveAsHostOf(session)}
                 onfiles={filesOf(session)}
+                onrecorded={inventory.workspace ? showRecorded : undefined}
                 moves={windowMoves(
                   (into) => void openInWindow(tab, into),
                   "Ctrl+Shift+N",

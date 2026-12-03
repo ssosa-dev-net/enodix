@@ -205,6 +205,57 @@ Steps run on one session at a time. They are not sent to a
 them). A job runs them on each of its hosts, one session per host: see
 [Jobs](jobs.md#snippets-with-steps).
 
+### Record the steps from a session
+
+Rather than write steps, you can do the work once by hand and keep it.
+
+1. In a connected session, open the session's menu (the "…" in its header,
+   or the tab's context menu) and choose **Record…**. The header shows a red
+   **Recording** mark with **Stop** and **Discard**.
+2. Work as usual: type your commands, answer the device's questions. Pastes
+   and snippets without steps you send are recorded as their lines.
+   Recording only watches: it never changes what is sent.
+3. Press **Stop**. A snippet tab opens with a new snippet whose steps are
+   what you did, unsaved. Check them, give the snippet a name and **Save**
+   it. Nothing is written until you save; **Discard**, or closing the tab
+   unsaved, keeps nothing.
+
+How the steps are made:
+
+- Each line you send with Enter at a prompt is a step that sends it.
+- Each step waits for the prompt the device showed after it. When the host
+  has a platform and its prompt pattern fits, the step waits for the
+  prompt; otherwise it waits for that very line, as an anchored pattern
+  such as `/(?m)^r1\#[ \t]*$/`. That names the device: loosen it in the
+  editor (to **prompt**, say) before you run the snippet on other hosts.
+- A line you type at a question in the middle of a command (`[confirm]`,
+  `Destination filename [startup-config]?`, `Password:`) is an answer to
+  that question, not a step. Answers belong to the whole snippet: they are
+  given whenever their question shows.
+- **Passwords are never recorded.** What you type at a password or secret
+  question (the platform's password patterns, and questions that mention a
+  password, passphrase, secret, PIN, token or code), and anything the
+  device does not echo back, is recorded as a variable such as
+  `{{password}}` or `{{secret}}`, never the text. When the app cannot tell,
+  it takes the line as secret. You are asked for those variables, hidden,
+  when the snippet runs. What you typed is kept only in memory while it
+  records, and wiped when the recording stops or is discarded.
+- A line edited with Tab completion or the arrow keys is recorded as the
+  device showed it.
+
+Limits of recording:
+
+- It starts at the prompt you are at: the first line you type is always a
+  step.
+- In a [multi-send](multi-send.md) group, a recording keeps only what you
+  type in its own tab, not what other members' typing sends to it.
+- The lines a snippet's steps send are not recorded, and a reconnect ends
+  the recording (it is discarded, and the terminal says so).
+- Recording is offered in the main window, with a workspace open; a session
+  being recorded cannot move to another window.
+- A command you type with `{{` and `}}` in it reads as a variable in the
+  recorded step.
+
 ## Pin snippets to a button bar
 
 The few commands you use all day can sit in a row of buttons under the

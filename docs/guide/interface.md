@@ -100,7 +100,11 @@ it, and the terminals in tabs and split panes.
   protocol, markers, status) and a menu with its actions; the same menu is
   the tab's context menu. Its **Hex view** entry opens a panel below the
   terminal with the last 64 KiB the session received, from then on, as
-  offset, hex and ASCII (see [Sessions](sessions.md)). While an SSH session forwards ports, its header
+  offset, hex and ASCII (see [Sessions](sessions.md)). Its **Record…** entry
+  (main window, with a workspace open) records what you type and the
+  prompts seen; the header then shows **Recording** with **Stop**, which
+  opens the steps as a new unsaved snippet in a snippet tab, and
+  **Discard** (see [Snippets](snippets.md#record-the-steps-from-a-session)). While an SSH session forwards ports, its header
   shows **Forwarding n**; clicking it lists every open forward of every
   session, each with **Stop** (see [Port forwards](sessions.md#port-forwards)); before a remote forward (`R`) of a workspace host first opens, the session's pane asks whether to open it. With back up on login, the header says **Back up?** while the backup asks its first question (a bar under the terminal names the lines it would send), **Backing up** while it runs out of sight, then **Backed up** or **Not backed up** (see [Back up on login](config-backups.md#back-up-on-login)). A telnet or serial session that answered the device's login questions from the credential profile says **Login answered**, or **Login and enable answered** once it entered privileged mode with the profile's enable secret (see [Sessions](sessions.md)). An empty pane offers the palette and quick
   connect (SSH with a password, a key file or the agent, Telnet, serial or a local shell on your own computer; so the **+**

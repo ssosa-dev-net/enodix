@@ -45,6 +45,7 @@
 //! | `retype <ms> ...`     | redraws the prompt and the line as typed, no line break, then quiet for `<ms>`, then the line break and the prompt |
 //! | `splitmore <n> <ms>`  | like `lines <n>`, the pager line in two reads `<ms>` apart |
 //! | `terminal length <n>` | pages of `n` lines; `0` turns paging off        |
+//! | `ask <text>`          | shows `<text> `[`CONFIRM`] and takes a line (echoed); prints [`CONFIRMED`] and the line, then the prompt |
 //! | `enable`              | asks [`ENABLE_QUESTION`] (input not echoed); [`ENABLE_SECRET`] gives the `#` prompt, a wrong one asks again, three wrong print [`BAD_SECRETS`] |
 //! | `disable`             | back to the unprivileged prompt                 |
 //! | `hang`                | never answers (Ctrl+C gives the prompt back)    |
@@ -237,6 +238,12 @@ pub fn device_prompt(hostname: &str) -> Vec<u8> {
 pub fn unprivileged_prompt(hostname: &str) -> Vec<u8> {
     format!("{hostname}> ").into_bytes()
 }
+
+/// What a device-mode shell's `ask <text>` shows after the text, then
+/// waits for a line.
+pub const CONFIRM: &str = "[confirm]";
+/// What a device-mode shell prints, before the line, once `ask` is answered.
+pub const CONFIRMED: &str = "confirmed: ";
 
 /// The secret `enable` takes on a device-mode shell.
 pub const ENABLE_SECRET: &str = "enable sesame";
@@ -1774,6 +1781,8 @@ enum Waiting {
     Secret { typed: Vec<u8>, tries: u32 },
     /// The answer to [`LOGIN_QUESTION`] (not echoed).
     Login { typed: Vec<u8> },
+    /// The answer to `ask`'s question (echoed).
+    Confirm { typed: Vec<u8> },
     /// A key at [`MORE`]: `lines` output goes on with line `next`, up to
     /// line `last`.
     More { next: u32, last: u32 },
@@ -2290,6 +2299,14 @@ impl ScriptedShell {
                 return Ok(());
             }
             Some("enable") if device => {}
+            // A question as IOS asks it (`Proceed with reload? [confirm]`),
+            // answered by a line (echoed).
+            Some("ask") if device => {
+                let text = line.trim_start().strip_prefix("ask").unwrap_or("").trim();
+                state.waiting = Waiting::Confirm { typed: Vec::new() };
+                session.data(channel, format!("{text} {CONFIRM}").into_bytes())?;
+                return Ok(());
+            }
             Some("disable") if device => state.privileged = false,
             Some("hang") if device => {
                 state.waiting = Waiting::Nothing;
@@ -2447,6 +2464,16 @@ impl ScriptedShell {
                 }
             }
             Waiting::Login { typed } => typed.push(byte),
+            Waiting::Confirm { typed } if byte == b'\r' => {
+                let answer = String::from_utf8_lossy(typed).into_owned();
+                session.data(channel, format!("\r\n{CONFIRMED}{answer}\r\n").into_bytes())?;
+                state.waiting = Waiting::Line;
+                session.data(channel, prompt_for(&self.device, state.privileged))?;
+            }
+            Waiting::Confirm { typed } => {
+                typed.push(byte);
+                session.data(channel, vec![byte])?;
+            }
             Waiting::More { next, last } => {
                 let (next, last) = (*next, *last);
                 if self.quirks.ios_erase.load(Ordering::SeqCst) {
