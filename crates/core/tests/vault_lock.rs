@@ -419,45 +419,9 @@ async fn a_lock_while_a_reconnect_is_worked_out_keeps_nothing() {
     asks_for_the_password(&manager, id, &mut events).await;
 }
 
-/// A key passphrase remembered until the app closes is asked again after
-/// a lock.
-#[tokio::test]
-async fn a_remembered_key_passphrase_is_asked_again_after_a_lock() {
-    const PASSPHRASE: &str = "open sesame";
-    let server = TestSshServer::start().await;
-    let lab = Lab::new(1);
-    let manager = support::manager();
-    let locker = VaultLocker::new(lab.store.clone(), manager.clone());
-    let key = lab.temp.path().join("id_ed25519");
-    server.write_client_key(&key, Some(PASSPHRASE));
-    let target = SshTarget {
-        username: USERNAME.into(),
-        auth: SshAuth::PrivateKey {
-            owner: None,
-            key_file: key.clone(),
-            passphrase: None,
-        },
-        ..server.target()
-    };
-    let open = || manager.open(SessionTarget::Ssh(target.clone()), SIZE);
-
-    let (id, mut events) = open();
-    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
-    let prompt = next_prompt(&mut events).await;
-    manager
-        .answer_prompt(id, prompt.id, vec![PASSPHRASE.into(), "session".into()])
-        .unwrap();
-    assert_eq!(next_state(&mut events).await, SessionState::Connected);
-    // Remembered: the next session asks nothing.
-    let (_, mut events) = open();
-    connected(&mut events).await;
-
-    locker.lock().unwrap();
-
-    let (_, mut events) = open();
-    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
-    next_prompt(&mut events).await;
-}
+// A remembered key passphrase asked again after a lock is tested in
+// `vault_lock_passphrase.rs`, a binary of its own: every lock here forgets
+// the process's remembered passphrases, whichever test it belongs to.
 
 /// A Files tab on a device with SCP only keeps its login for each
 /// transfer's connection: a lock drops it, the tab is told, and its
