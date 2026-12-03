@@ -34,6 +34,16 @@
 //! than [`LOCK_WAIT`]: a copy that hangs while it holds the lock makes the
 //! save or read fail with an error, rather than stalling every session of
 //! this copy.
+//!
+//! The TLS certificates trusted for telnet over TLS (#133) are kept beside
+//! it, in a file of their own ([`certificates`]).
+
+mod certificates;
+
+pub use certificates::{
+    entry_name as certificate_entry_name, CertificateFingerprint,
+    FILE_NAME as CERTIFICATES_FILE_NAME,
+};
 
 use std::fs;
 use std::io;
@@ -102,6 +112,8 @@ pub enum KnownHostsError {
 #[derive(Clone)]
 pub struct KnownHosts {
     store: Arc<Mutex<Store>>,
+    /// The trusted TLS certificates (#133), in their own file.
+    certificates: Arc<Mutex<certificates::Store>>,
 }
 
 enum Store {
@@ -137,20 +149,27 @@ impl KnownHosts {
     /// As [`KnownHosts::in_data_folder`], waiting at most `lock_wait`
     /// rather than [`LOCK_WAIT`] for the lock of another copy's save.
     pub fn in_data_folder_with_lock_wait(data_folder: &Path, lock_wait: Duration) -> Self {
-        Self::with(Store::File {
-            file: data_folder.join(FILE_NAME),
-            lock_wait,
-        })
+        Self::with(
+            Store::File {
+                file: data_folder.join(FILE_NAME),
+                lock_wait,
+            },
+            certificates::Store::in_folder(data_folder, lock_wait),
+        )
     }
 
     /// Keys kept only as long as this value (and its clones) lives.
     pub fn in_memory() -> Self {
-        Self::with(Store::Memory(Vec::new()))
+        Self::with(
+            Store::Memory(Vec::new()),
+            certificates::Store::Memory(Vec::new()),
+        )
     }
 
-    fn with(store: Store) -> Self {
+    fn with(store: Store, certificates: certificates::Store) -> Self {
         Self {
             store: Arc::new(Mutex::new(store)),
+            certificates: Arc::new(Mutex::new(certificates)),
         }
     }
 

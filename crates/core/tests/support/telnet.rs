@@ -36,16 +36,21 @@
 //! attempt is kept ([`TestTelnetServer::logins`]), and the banner before
 //! the first question can be given ([`TestTelnetServer::start_with_banner`]),
 //! in pieces sent a moment apart, as a slow device writes it (#131).
+//!
+//! [`TestTelnetServer::start_tls`] serves the same device over TLS (#133),
+//! with a certificate from [`super::tls`]; it counts the handshakes that
+//! finished ([`TestTelnetServer::handshakes`]): a client that refused the
+//! certificate never finishes one.
 
 use enodix_core::session::{TelnetTarget, TerminalType, DEFAULT_CONNECT_TIMEOUT};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::OwnedWriteHalf;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::mpsc;
+use tokio_rustls::TlsAcceptor;
 
 use super::{CTRL_C, FLOOD_LINE, INTERRUPTED, PASSWORD, USERNAME};
 
@@ -115,6 +120,7 @@ pub struct TestTelnetServer {
     nops: Arc<AtomicUsize>,
     logins: Arc<Mutex<Vec<Login>>>,
     enables: Secrets,
+    handshakes: Arc<AtomicUsize>,
 }
 
 impl TestTelnetServer {
@@ -152,11 +158,39 @@ impl TestTelnetServer {
         Self::start_with_script(port, mode, asks, vec![BANNER.to_vec()]).await
     }
 
+    /// The device over TLS (#133) on a free loopback port, presenting what
+    /// `tls` was made with ([`super::tls::Identity::acceptor`]).
+    pub async fn start_tls(tls: TlsAcceptor) -> Self {
+        Self::start_tls_on(0, tls).await
+    }
+
+    /// The same on the given loopback port (0 picks a free one).
+    pub async fn start_tls_on(port: u16, tls: TlsAcceptor) -> Self {
+        Self::start_serving(
+            port,
+            EchoMode::Remote,
+            true,
+            vec![BANNER.to_vec()],
+            Some(tls),
+        )
+        .await
+    }
+
     async fn start_with_script(
         port: u16,
         mode: EchoMode,
         asks: bool,
         banner: Vec<Vec<u8>>,
+    ) -> Self {
+        Self::start_serving(port, mode, asks, banner, None).await
+    }
+
+    async fn start_serving(
+        port: u16,
+        mode: EchoMode,
+        asks: bool,
+        banner: Vec<Vec<u8>>,
+        tls: Option<TlsAcceptor>,
     ) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -169,6 +203,8 @@ impl TestTelnetServer {
         let enables = Secrets::default();
         let enabled = enables.clone();
         let banner = Arc::new(banner);
+        let handshakes = Arc::<AtomicUsize>::default();
+        let shaken = handshakes.clone();
         let task = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 let _ = socket.set_nodelay(true);
@@ -178,7 +214,22 @@ impl TestTelnetServer {
                     logins: tried.clone(),
                     enables: enabled.clone(),
                 };
-                tokio::spawn(serve(socket, mode, asks, banner.clone(), counters));
+                let banner = banner.clone();
+                match tls.clone() {
+                    None => {
+                        tokio::spawn(serve(socket, mode, asks, banner, counters));
+                    }
+                    Some(tls) => {
+                        let shaken = shaken.clone();
+                        tokio::spawn(async move {
+                            // A client that refuses the certificate ends it.
+                            if let Ok(stream) = tls.accept(socket).await {
+                                shaken.fetch_add(1, Ordering::SeqCst);
+                                serve(stream, mode, asks, banner, counters).await;
+                            }
+                        });
+                    }
+                }
             }
         });
         Self {
@@ -188,7 +239,13 @@ impl TestTelnetServer {
             nops,
             logins,
             enables,
+            handshakes,
         }
+    }
+
+    /// How many TLS handshakes finished, over every connection (#133).
+    pub fn handshakes(&self) -> usize {
+        self.handshakes.load(Ordering::SeqCst)
     }
 
     /// Every login attempt, on every connection, in order.
@@ -227,6 +284,7 @@ impl TestTelnetServer {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             jump_hosts: Vec::new(),
             terminal_type: TerminalType::default(),
+            tls: None,
         }
     }
 }
@@ -300,7 +358,7 @@ struct Counters {
 }
 
 async fn serve(
-    socket: TcpStream,
+    socket: impl AsyncRead + AsyncWrite + Send + 'static,
     mode: EchoMode,
     asks: bool,
     banner: Arc<Vec<Vec<u8>>>,
@@ -312,7 +370,7 @@ async fn serve(
         logins,
         enables,
     } = counters;
-    let (mut reader, writer) = socket.into_split();
+    let (mut reader, writer) = tokio::io::split(socket);
     // Bounded, so that a flood waits for the client like a real device.
     let (output, queued) = mpsc::channel(4);
     tokio::spawn(write_out(writer, queued));
@@ -380,7 +438,7 @@ async fn serve(
     }
 }
 
-async fn write_out(mut writer: OwnedWriteHalf, mut queued: mpsc::Receiver<Vec<u8>>) {
+async fn write_out(mut writer: impl AsyncWrite + Unpin, mut queued: mpsc::Receiver<Vec<u8>>) {
     while let Some(bytes) = queued.recv().await {
         if writer.write_all(&bytes).await.is_err() {
             return;

@@ -30,7 +30,7 @@
 //                      panes done n times over (default once)
 
 import { spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, X509Certificate } from "node:crypto";
 import {
   cpSync,
   existsSync,
@@ -87,6 +87,11 @@ const UNSUPPORTED_PORT = 22728;
 // A device whose group exchange sends a 1024-bit group (#83), refused even
 // with legacy crypto on.
 const SMALL_GROUP_PORT = 22730;
+// The test telnet device over TLS, with a self-signed certificate (#133).
+const TELNET_TLS_PORT = 22731;
+// The same device over TLS, its certificate signed by a CA the test server
+// makes and writes to `labCaFile` (#133), for the workspace's CA file.
+const TELNET_TLS_CA_PORT = 22732;
 // Where a workspace host's local port forward listens (the test's own).
 const FORWARD_PORT = 22729;
 const DEVTOOLS_PORT = 9333;
@@ -426,6 +431,8 @@ const openedLinks = join(userData, "opened-links.txt");
 const sftpFolder = join(userData, "sftp");
 /** The folder the SCP-only server serves, as `/` (#106). */
 const scpFolder = join(userData, "scp");
+/** The CA the test server signs its second TLS device's certificate with. */
+const labCaFile = join(userData, "lab-ca.pem");
 /** The test server's client key, encrypted, and its passphrase (#121). */
 const encryptedKey = join(userData, "encrypted_key");
 const KEY_PASSPHRASE = "key phrase";
@@ -1823,6 +1830,11 @@ function startServer() {
       String(OLD_DEVICE_PORT),
       "--telnet",
       String(TELNET_PORT),
+      "--telnet-tls",
+      String(TELNET_TLS_PORT),
+      "--telnet-tls-ca",
+      String(TELNET_TLS_CA_PORT),
+      labCaFile,
       "--device",
       String(DEVICE_PORT),
       "--sftp",
@@ -3663,6 +3675,8 @@ async function main() {
     "delete_key",
     "enter_sends",
     "local_echo",
+    "telnet_tls",
+    "tls_ca_file",
     "log_actions",
   ]) {
     if (
@@ -19058,6 +19072,175 @@ async function telnet({
   );
   await sessionAction(evaluate, "disconnect");
   await newConnection();
+
+  // Telnet over TLS (#133), against the test device's self-signed
+  // certificate: the card shows it as a certificate with its SHA-256
+  // fingerprint; trusted and remembered, the session connects, encrypted,
+  // the fingerprint is kept in the data folder's own file, and the next
+  // connection asks nothing.
+  const certificates = join(appData, "known_certificates");
+  writeFileSync(
+    hostFile,
+    `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_TLS_PORT}\nprotocol: telnet\ntelnet_tls: true\n`,
+  );
+  await mouseClick(evaluate, hostRow);
+  await showDetails(evaluate);
+  // The file was read again: the host editor shows the switch on.
+  await openHostEditor(evaluate);
+  await until("the telnet_tls setting in the host editor", () =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(`${HOST_EDITOR} [name=setting-telnet_tls]`)})?.value === "on"`,
+    ),
+  );
+  await closeHostEditor(evaluate);
+  await doubleClick(hostRow);
+  const certificateCard = `${SHOWN_SESSION} [data-tls-certificate]`;
+  await until("the TLS certificate card", () => exists(certificateCard));
+  const fingerprint = (
+    await text(`${certificateCard} [data-fingerprint=presented]`)
+  ).trim();
+  if (!/^SHA256:([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(fingerprint)) {
+    fail(`the certificate card shows the fingerprint "${fingerprint}"`);
+  }
+  if (
+    !(await text(`${certificateCard} [data-tls-reason]`)).includes(
+      "self-signed",
+    )
+  ) {
+    fail(
+      "the certificate card does not say why the certificate is not trusted",
+    );
+  }
+  await screenshot("telnet-tls-certificate");
+  await mouseClick(
+    evaluate,
+    `${certificateCard} [data-decision=trustAndRemember]`,
+  );
+  await loginPrompt();
+  if (await exists(marker)) {
+    fail("the telnet session over TLS is marked unencrypted");
+  }
+  const remembered = await until("the remembered certificate", () =>
+    existsSync(certificates) ? readFileSync(certificates, "utf8") : null,
+  );
+  if (!remembered.includes(`[127.0.0.1]:${TELNET_TLS_PORT} ${fingerprint}`)) {
+    fail(`the certificates file holds "${remembered}"`);
+  }
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+  await doubleClick(hostRow);
+  await loginPrompt();
+  if (await exists(certificateCard)) {
+    fail("a remembered certificate was asked about again");
+  }
+  step(
+    "a telnet session over TLS showed the self-signed certificate, trusted it once asked, and connected encrypted",
+  );
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+
+  // A workspace's CA file (#133) is asked about before its first use, with
+  // its path, the hash of its contents and its authority, Cancel focused;
+  // Cancel does not connect, Approve and remember does, and the approval
+  // holds until the file's contents change.
+  const caFile = join(workspace, "Lab", "lab-ca.pem");
+  const caPem = await until("the test server's CA file", () =>
+    existsSync(labCaFile) ? readFileSync(labCaFile, "utf8") : null,
+  );
+  writeFileSync(caFile, caPem);
+  const contentsHash = (text) =>
+    `SHA256:${createHash("sha256")
+      .update(text)
+      .digest("hex")
+      .toUpperCase()
+      .match(/../g)
+      .join(":")}`;
+  const caFingerprint = `SHA256:${new X509Certificate(caPem).fingerprint256}`;
+  writeFileSync(
+    hostFile,
+    `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_TLS_CA_PORT}\nprotocol: telnet\ntelnet_tls: true\ntls_ca_file: Lab/lab-ca.pem\n`,
+  );
+  await mouseClick(evaluate, hostRow);
+  await showDetails(evaluate);
+  await openHostEditor(evaluate);
+  await until("the tls_ca_file setting in the host editor", () =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(`${HOST_EDITOR} [name=setting-tls_ca_file]`)})?.value === "Lab/lab-ca.pem"`,
+    ),
+  );
+  await closeHostEditor(evaluate);
+  const caCard = `${SHOWN_SESSION} [data-ca-file]`;
+  const askedAbout = async (contents) => {
+    await doubleClick(hostRow);
+    await until("the CA file card, its buttons ready", () =>
+      exists(`${caCard} [data-decision=cancel]:not(:disabled)`),
+    );
+    const shownPath = (await text(`${caCard} [data-ca-file-path]`)).trim();
+    if (!shownPath.endsWith("lab-ca.pem") || !shownPath.includes("Lab")) {
+      fail(`the CA file card shows the path "${shownPath}"`);
+    }
+    const shownHash = (
+      await text(`${caCard} [data-fingerprint=presented]`)
+    ).trim();
+    if (shownHash !== contentsHash(contents)) {
+      fail(
+        `the CA file card shows the hash "${shownHash}", not ${contentsHash(contents)}`,
+      );
+    }
+    const authority = await text(`${caCard} [data-ca-file-authority]`);
+    if (
+      !authority.includes("CN=enodix smoke lab CA") ||
+      !authority.includes(caFingerprint)
+    ) {
+      fail(`the CA file card shows the authority "${authority}"`);
+    }
+    await until("Cancel focused on the CA file card", () =>
+      evaluate(
+        `document.activeElement?.matches(${JSON.stringify(`${caCard} [data-decision=cancel]`)}) === true`,
+      ),
+    );
+  };
+  await askedAbout(caPem);
+  await screenshot("telnet-tls-ca-file");
+  await mouseClick(evaluate, `${caCard} [data-decision=cancel]`);
+  await until("the session refused for the unapproved CA file", async () =>
+    (await text(`${SHOWN_SESSION} [data-session-ended]`)).includes(
+      "CA file was not approved",
+    ),
+  );
+  await newConnection();
+  await askedAbout(caPem);
+  await mouseClick(evaluate, `${caCard} [data-decision=trustAndRemember]`);
+  await loginPrompt();
+  if (await exists(marker)) {
+    fail("the telnet session over TLS with a CA file is marked unencrypted");
+  }
+  const approvals = readFileSync(join(appData, "approvals.json"), "utf8");
+  if (!approvals.includes(contentsHash(caPem))) {
+    fail(`the CA file's approval is not kept: ${approvals}`);
+  }
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+  await doubleClick(hostRow);
+  await loginPrompt();
+  if (await exists(caCard)) fail("an approved CA file was asked about again");
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+  // Changed contents (a `git pull`): asked again.
+  const changedPem = `${caPem}${caPem}`;
+  writeFileSync(caFile, changedPem);
+  await askedAbout(changedPem);
+  await mouseClick(evaluate, `${caCard} [data-decision=cancel]`);
+  await until("the session refused for the changed CA file", async () =>
+    (await text(`${SHOWN_SESSION} [data-session-ended]`)).includes(
+      "CA file was not approved",
+    ),
+  );
+  await newConnection();
+  rmSync(caFile, { force: true });
+  step(
+    "a workspace's CA file was asked about with its path, hash and authority, refused on Cancel, approved and remembered, and asked about again once changed",
+  );
 
   // Answered from the credential profile (#131): with `answer_login` on,
   // the session answers the device's username and password questions once

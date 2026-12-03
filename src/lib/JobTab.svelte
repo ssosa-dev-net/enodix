@@ -922,7 +922,7 @@
                     >
                   {/if}
                 {/if}
-                {#if host.protocol === "telnet" || host.protocol === "raw"}
+                {#if (host.protocol === "telnet" && !host.tls) || host.protocol === "raw"}
                   <span class="unencrypted" data-job-unencrypted
                     >{host.protocol === "raw" ? "raw TCP" : "telnet"} (unencrypted):
                     the login and everything sent go in the clear</span

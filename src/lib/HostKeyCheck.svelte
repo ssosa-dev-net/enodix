@@ -13,6 +13,10 @@
   let { question, ready, ondecide }: Props = $props();
 
   const changed = $derived(question.stored.length > 0);
+  /** A telnet session's TLS certificate (#133), not an SSH host key. */
+  const certificate = $derived(question.tls ?? null);
+  /** A workspace's CA file for telnet over TLS, before its first use (#133). */
+  const caFile = $derived(question.caFile ?? null);
   const rememberable = $derived(!question.cannotRemember);
   const where = $derived(`${question.host}:${question.port}`);
   let card: HTMLElement;
@@ -25,7 +29,7 @@
     if (!ready || focused) return;
     focused = true;
     const selector =
-      changed || question.unvouched
+      changed || question.unvouched || caFile
         ? "[data-decision=cancel]"
         : rememberable
           ? "[data-decision=trustAndRemember]"
@@ -41,10 +45,57 @@
     class:changed
     bind:this={card}
     role={changed ? "alert" : "dialog"}
-    aria-label={changed ? "Host key changed" : "Unknown host key"}
+    aria-label={changed
+      ? "Host key changed"
+      : caFile
+        ? "Workspace CA file"
+        : certificate
+          ? "Untrusted TLS certificate"
+          : "Unknown host key"}
     data-host-key={changed ? "changed" : "first-use"}
+    data-tls-certificate={certificate ? "" : undefined}
+    data-ca-file={caFile ? "" : undefined}
   >
-    {#if changed}
+    {#if caFile}
+      <h2>Use the workspace's CA file for {where}?</h2>
+      <p>
+        The workspace names a CA file for this host's telnet over TLS. The
+        certificate authorities in it would vouch for the device's certificate
+        in place of this computer's, so whoever wrote the file could read the
+        session, the password sent included. Use it only if you know where it
+        comes from. A certificate you trusted for this host before still wins.
+      </p>
+      <dl>
+        <dt>File</dt>
+        <dd><code data-ca-file-path>{caFile.path}</code></dd>
+        <dt>Contents SHA-256</dt>
+        <dd>
+          <code data-fingerprint="presented">{question.key.fingerprint}</code>
+        </dd>
+        {#each caFile.authorities as authority, index (index)}
+          <dt>Certificate authority</dt>
+          <dd data-ca-file-authority>
+            <span>{authority.subject}</span>
+            <code>{authority.fingerprint}</code>
+          </dd>
+        {/each}
+      </dl>
+    {:else if certificate}
+      <h2>Untrusted certificate for {where}</h2>
+      <p data-tls-reason>
+        The device's TLS certificate is not vouched for by any certificate
+        authority this computer trusts: {certificate}. Check its fingerprint
+        with the device before trusting it. A certificate trusted here is
+        accepted for this host and port only, and a different one later is
+        refused.
+      </p>
+      <dl>
+        <dt>Certificate SHA-256 fingerprint</dt>
+        <dd>
+          <code data-fingerprint="presented">{question.key.fingerprint}</code>
+        </dd>
+      </dl>
+    {:else if changed}
       <h2>Warning: the host key of {where} has changed</h2>
       <p>
         The device presents a different key from the one trusted before. Someone
@@ -118,7 +169,7 @@
         disabled={!ready}
         onclick={() => ondecide("trustOnce")}
       >
-        {changed ? "Connect once" : "Trust once"}
+        {caFile ? "Use once" : changed ? "Connect once" : "Trust once"}
       </button>
       {#if rememberable}
         <button
@@ -127,7 +178,11 @@
           disabled={!ready}
           onclick={() => ondecide("trustAndRemember")}
         >
-          {changed ? "Replace the stored key" : "Trust and remember"}
+          {caFile
+            ? "Approve and remember"
+            : changed
+              ? "Replace the stored key"
+              : "Trust and remember"}
         </button>
       {/if}
     </div>

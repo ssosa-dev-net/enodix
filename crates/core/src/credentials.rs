@@ -967,6 +967,18 @@ impl<'a> Profiles<'a> {
     pub fn telnet_target(&self, id: &HostId) -> Result<TelnetTarget, ProfileError> {
         let mut target = self.resolve(id)?.telnet_target();
         target.jump_hosts = self.jump_hosts(id)?;
+        // A CA file is relative to the workspace folder (#133), and stays
+        // in it.
+        if let Some(file) = target.tls.as_mut().and_then(|tls| tls.ca_file.as_mut()) {
+            if file.is_relative() {
+                *file = inside_workspace(self.workspace.root(), file).map_err(|reason| {
+                    ProfileError::Invalid(format!(
+                        "{id}: the TLS CA file {} {reason}",
+                        file.display()
+                    ))
+                })?;
+            }
+        }
         Ok(target)
     }
 
@@ -995,6 +1007,8 @@ impl<'a> Profiles<'a> {
         }
         let host = self.resolve(id)?;
         let mut target = self.telnet_target(id)?;
+        // Raw TCP is never over TLS (#133).
+        target.tls = None;
         // Raw consoles want a bare CR: the default, unless a level says.
         if host.settings.enter_sends.origin == crate::workspace::Origin::Default {
             target.line.enter_sends = crate::workspace::EnterSends::Cr;
@@ -1230,10 +1244,7 @@ impl<'a> Profiles<'a> {
                 LoginWay::Ssh => {
                     LoginPlace::new(host.host.address.trim(), host.port_or(DEFAULT_SSH_PORT))
                 }
-                LoginWay::Telnet => LoginPlace::new(
-                    host.host.address.trim(),
-                    host.port_or(crate::session::DEFAULT_TELNET_PORT),
-                ),
+                LoginWay::Telnet => LoginPlace::new(host.host.address.trim(), host.telnet_port()),
                 // The console is wherever the host's serial port leads.
                 LoginWay::Serial => match &host.settings.serial.port {
                     Some(port) => LoginPlace::new(port.value.trim(), 0),
@@ -1541,4 +1552,27 @@ fn collect_profile_names(folder: &Folder, names: &mut BTreeMap<String, String>) 
     for child in &folder.folders {
         collect_profile_names(child, names);
     }
+}
+
+/// The CA file `written` (a relative path) inside the workspace folder
+/// `root` (#133), or why it is refused: it must be plain names, no `..`
+/// nor a drive or root, and no part of it a link (a symbolic link or a
+/// junction), which could lead out of the workspace, to a network share
+/// say. The parts that do not exist are left to the reading to report.
+fn inside_workspace(root: &Path, written: &Path) -> Result<PathBuf, &'static str> {
+    use std::path::Component;
+    let mut path = root.to_path_buf();
+    for part in written.components() {
+        match part {
+            Component::Normal(name) => path.push(name),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("leads out of the workspace folder");
+            }
+        }
+        if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err("goes through a link, which could lead out of the workspace folder");
+        }
+    }
+    Ok(path)
 }

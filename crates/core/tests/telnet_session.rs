@@ -506,6 +506,7 @@ async fn a_port_nothing_listens_on_is_reported() {
     let manager = support::manager();
     let target = TelnetTarget {
         line: Default::default(),
+        tls: None,
         anti_idle: None,
         host: "127.0.0.1".into(),
         port,
@@ -576,6 +577,7 @@ fn a_host_whose_resolved_protocol_is_telnet_logs_in_in_the_terminal() {
         profiles.telnet_target(&switch).unwrap(),
         TelnetTarget {
             line: Default::default(),
+            tls: None,
             anti_idle: None,
             host: "10.0.0.9".into(),
             port: DEFAULT_TELNET_PORT,

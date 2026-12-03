@@ -731,6 +731,9 @@ impl Profiles<'_> {
     fn reached(&self, host: &ResolvedHost, transport: Transport) -> Vec<Reached> {
         let port = match transport {
             Transport::Serial | Transport::Local => return Vec::new(),
+            Transport::Telnet if host.settings.telnet_tls.value => {
+                crate::session::DEFAULT_TELNET_TLS_PORT
+            }
             Transport::Telnet | Transport::Raw => DEFAULT_TELNET_PORT,
             Transport::Ssh => DEFAULT_SSH_PORT,
         };

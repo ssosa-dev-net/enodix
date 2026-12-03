@@ -417,6 +417,7 @@ readable by anyone who can read your files:
 | The workspace (hosts, folders, snippets, web links, jobs) | the folder you chose                  | No                                      |
 | Trusted host keys                         | `<data folder>\known_hosts`                           | No (public keys)                        |
 | The lock that saves of trusted keys take  | `<data folder>\known_hosts.lock`                      | No (it holds nothing)                   |
+| Trusted TLS certificates (telnet over TLS) | `<data folder>\known_certificates` and its `.lock`   | No (fingerprints)                       |
 | A system ssh tab's copy of the keys for its host | a new `enodix-ssh-*` folder in your temporary folder, removed when the tab's session ends (one a crash left is removed by the next tab after ten minutes) | No (public keys)          |
 | Where each host's login last went, approved folders | `<data folder>\login-places.json`          | No (addresses and folders)              |
 | Preferences, the list of workspaces       | `<data folder>\preferences.yaml`, `state.yaml`        | No                                      |
@@ -432,7 +433,81 @@ at a device's prompt is not shown on screen by the device, so it is not in
 the log.
 
 Telnet sends everything, passwords included, in the clear; a telnet
-session is marked unencrypted in its header.
+session is marked unencrypted in its header, unless the host has **Telnet
+over TLS** on (see below).
+
+### Telnet over TLS
+
+A host with `telnet_tls: true` runs telnet inside TLS, as console servers
+offer it (port 992 unless the host sets one). How the device is checked:
+
+- TLS 1.2 or 1.3 only, through rustls with the same `ring` provider as the
+  update check. A device that offers only TLS 1.1 or older is refused, with
+  that reason. There is no setting to allow older versions.
+- The device's certificate must lead to a certificate authority this
+  computer trusts (the system's store: the Windows certificate store, or on
+  Linux the system's CA bundle) and be for the host's address as written in
+  the workspace (a name, or an IP address the certificate lists). Through a
+  jump host, TLS runs inside the SSH channel to the device, and the name
+  checked is the device's, not the jump host's.
+- With a **TLS CA file** (`tls_ca_file`, on a host or a folder), the
+  certificate is checked against the authorities in that file instead of
+  the system's. Whoever writes that file could stand in the middle of the
+  session and read it, the telnet password sent included, so the workspace
+  alone never decides it: the first time a CA file is used, a card shows
+  its full path, the SHA-256 of its contents, and the subject and
+  fingerprint of each authority in it, before anything is connected.
+  **Approve and remember** keeps the approval of that path with those
+  contents in `approvals.json`, like the workspace's other risky settings;
+  **Use once** uses it for this session; **Cancel** does not connect. When
+  the file changes (a `git pull`), you are asked again. A job never
+  approves a CA file; connect once in a terminal first.
+- A CA file on a network share (`\\server\share\...`, `//server/...`, a
+  `\\?\` or `\\.\` path, or on Windows a drive letter mapped to a share) is
+  refused before it is opened: opening it would sign in to that server with
+  your account and hand it a hash of your password, as with serial port
+  names. A relative path is read from the workspace's folder and must stay
+  in it: `..`, a drive or a root, or a symbolic link or junction on the way
+  is refused. A full path names a file on this computer, approved the same
+  way.
+- A certificate you trusted for the host before always wins over a CA
+  file: another certificate is refused as changed (below), even if an
+  approved authority signed it.
+- A certificate that leads to no trusted authority (a self-signed one, or
+  one from a private authority you did not name) is shown to you before
+  anything is sent: the card names the host and port, says why it is not
+  trusted (and if it expired), and shows its SHA-256 fingerprint, which you
+  check against the device (`openssl x509 -fingerprint -sha256` shows the
+  same form). **Trust once** connects this time; **Trust and remember**
+  keeps the fingerprint for that host and port in
+  `<data folder>\known_certificates`. Either way the app then connects
+  again and accepts exactly the certificate you saw: nothing goes over a
+  connection whose certificate was not accepted. A remembered certificate
+  stands in for the authority, the name and the dates, as an SSH host key
+  does.
+- A remembered certificate that changes is refused, never asked about: the
+  session fails with both fingerprints, and its advice says which line to
+  remove from `known_certificates` once you have checked the new one. A job
+  never trusts a certificate; connect once in a terminal first.
+- A certificate that a trusted authority signed but that is wrong (for
+  another name, expired, revoked) is refused. There is no switch to ignore
+  certificate errors.
+- The app can only tell that a trusted authority signed a certificate when
+  the device sends the chain up to it. A certificate for another name whose
+  device leaves its chain out looks like a self-signed one and reaches the
+  card. That is no worse than trusting a self-signed certificate on first
+  use: you are shown its fingerprint to check. In the same way, a device
+  whose certificate a trusted authority vouches for is not pinned: if that
+  check ever fails, the card that follows is trust on first use again, as a
+  fall back, not a sign that the device is safe.
+- The system's authorities are read once per run of the app. If none can be
+  read, or the store is empty, the card says so: every certificate then
+  reaches it, since none could be checked.
+- There is no **Forget certificate** action yet: to forget one, remove the
+  host's `[host]:port` line from `known_certificates` (the refusal of a
+  changed certificate names it).
+
+Revocation lists and OCSP are not checked.
 
 On Windows `<data folder>` is in the roaming part of your profile: in a
 domain with roaming profiles it is copied to the profile server, with the
@@ -610,7 +685,7 @@ with other text, at most 1024 bytes at once).
 | -------------------------------------- | --------------------------------------------------------------------- | -------------------------------------------------------------- |
 | The update check                       | The app at start, if **Check for a new version at start** is on; you, with **Check now** | The release server's `latest.json`  |
 | Installing an update                   | You, with **Install and restart**                                     | The release server                                             |
-| An SSH or telnet session               | You                                                                   | The host's address and port                                    |
+| An SSH or telnet session (telnet over TLS too) | You                                                           | The host's address and port                                    |
 | A jump host                            | You, by opening a session through it                                  | Each jump host in turn; the device through the last one        |
 | Back up on login                       | You, by logging in to a host that has it                              | The same device (a second channel or connection)               |
 | A Files tab, a file job                | You                                                                   | The host over SSH (SFTP, or SCP)                               |

@@ -280,7 +280,7 @@ it, and the terminals in tabs and split panes.
   no button of its own any more: each side view, fold the side view, new
   host or folder, a new local shell, both imports, switch workspace, Preferences, platform
   definitions, highlight rules, Python setup.
-- **Questions**: those about one terminal (host key, login questions, the
+- **Questions**: those about one terminal (host key, a telnet device's TLS certificate, login questions, the
   ticket for the log file's name,
   a host whose address changed since its stored password last went there,
   paste confirmation, a snippet's variables, a snippet's steps, closing a

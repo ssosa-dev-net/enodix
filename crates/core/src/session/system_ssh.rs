@@ -610,8 +610,9 @@ impl Route {
         link: &mut Link,
     ) -> Result<Self, CloseReason> {
         let (prompter, asker, replies) = link.askers();
+        let asker = std::sync::Arc::new(tokio::sync::Mutex::new(asker));
         let connected = tokio::select! {
-            connected = open_jump_chain(&jumps.jump_hosts, known_hosts, asker, prompter) => connected,
+            connected = open_jump_chain(&jumps.jump_hosts, known_hosts, &asker, prompter) => connected,
             () = link.close_requested(&replies) => return Err(CloseReason::ClosedLocally),
         };
         Ok(Self {
@@ -831,6 +832,8 @@ async fn prepare(
                     unvouched: !authorities.is_empty(),
                     cannot_remember: crate::known_hosts::not_rememberable(&host.host)
                         .map(Into::into),
+                    ca_file: None,
+                    tls: None,
                 };
                 let decision = tokio::select! {
                     decision = asker.ask(question) => decision,

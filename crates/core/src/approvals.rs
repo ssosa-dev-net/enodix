@@ -19,6 +19,12 @@
 //! logs can hold what a device shows, secrets included, and must not be
 //! written where a workspace says without the user's yes ([`LogFolderKey`]).
 //!
+//! A fourth: a CA file a workspace names for telnet over TLS (`tls_ca_file`,
+//! #133), because the authorities in it are trusted to vouch for the
+//! devices' certificates in place of the system's, so whoever writes the
+//! file could stand in the middle of the session ([`CaFileKey`]: the path
+//! and a hash of its contents, so a changed file asks again).
+//!
 //! Neither is used until the user has said so on this computer. A
 //! definition is approved by its [digest](PlatformDefinition::digest), so
 //! any change to it (a command, a pattern, a name) asks again; the same
@@ -105,9 +111,23 @@ pub struct LogFolderKey {
     pub path: String,
 }
 
+/// A CA file for telnet over TLS that the user approved (#133): this very
+/// file (its full path, after the workspace folder was put before a
+/// relative one) with these very contents (their SHA-256), so another file
+/// or a changed one (a `git pull`) asks again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaFileKey {
+    pub path: String,
+    /// `SHA256:` and the hash of the file's bytes, upper-case hexadecimal,
+    /// colon separated.
+    pub sha256: String,
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Kept {
+    #[serde(default)]
+    ca_files: Vec<CaFileKey>,
     #[serde(default)]
     log_folders: Vec<LogFolderKey>,
     #[serde(default)]
@@ -285,6 +305,21 @@ impl Approvals {
             if !kept.log_folders.contains(&key) {
                 kept.log_folders.push(key);
             }
+        })
+    }
+
+    /// Whether the CA file `key` names, with its contents then, is approved
+    /// for telnet over TLS (#133).
+    pub fn ca_file_approved(&self, key: &CaFileKey) -> bool {
+        self.kept().ca_files.contains(key)
+    }
+
+    /// Approves the CA file `key` names, with these contents, from now on;
+    /// an approval of the same path with other contents is replaced.
+    pub fn approve_ca_file(&self, key: CaFileKey) -> io::Result<()> {
+        self.update(|kept| {
+            kept.ca_files.retain(|kept| kept.path != key.path);
+            kept.ca_files.push(key);
         })
     }
 

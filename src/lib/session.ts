@@ -252,6 +252,21 @@ export interface HostKeyQuestion {
   /** Why the key cannot be remembered for this host name, if it cannot:
    * only "Trust once" is offered (#129). */
   cannotRemember?: string | null;
+  /** The question is about a telnet session's TLS certificate (#133), not
+   * an SSH host key: why no trusted authority vouches for it. The key is
+   * then the certificate and its SHA-256 fingerprint. */
+  tls?: string | null;
+  /** The question is about the CA file a workspace names for telnet over
+   * TLS (#133), before it is used: its path and the authorities in it. The
+   * key is then the file and the SHA-256 of its contents; "trustAndRemember"
+   * approves it with these contents. */
+  caFile?: CaFileQuestion | null;
+}
+
+/** A workspace's CA file for telnet over TLS, as the user is asked about it. */
+export interface CaFileQuestion {
+  path: string;
+  authorities: { subject: string; fingerprint: string }[];
 }
 
 export type HostKeyDecision = "trustAndRemember" | "trustOnce" | "cancel";

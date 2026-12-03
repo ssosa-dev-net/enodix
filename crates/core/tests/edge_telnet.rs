@@ -278,6 +278,7 @@ async fn a_megabyte_pasted_into_a_slow_device_arrives_whole_and_closing_does_not
 fn through(link: &LinkProxy) -> TelnetTarget {
     TelnetTarget {
         line: Default::default(),
+        tls: None,
         anti_idle: None,
         host: "127.0.0.1".into(),
         port: link.port(),
@@ -337,6 +338,7 @@ async fn a_telnet_device_that_never_answers_a_timing_mark_is_not_taken_for_dead(
     let manager = support::manager();
     let target = TelnetTarget {
         line: Default::default(),
+        tls: None,
         anti_idle: None,
         connect_timeout: SHORT,
         ..device.telnet_target()
@@ -366,6 +368,7 @@ async fn a_device_that_never_negotiates_is_never_probed() {
     let manager = support::manager();
     let target = TelnetTarget {
         line: Default::default(),
+        tls: None,
         anti_idle: None,
         connect_timeout: SHORT,
         ..device.telnet_target()
@@ -388,6 +391,7 @@ async fn a_telnet_session_held_back_for_several_timeouts_is_not_taken_for_dead()
     let manager = support::manager();
     let target = TelnetTarget {
         line: Default::default(),
+        tls: None,
         anti_idle: None,
         connect_timeout: SHORT,
         ..server.target()

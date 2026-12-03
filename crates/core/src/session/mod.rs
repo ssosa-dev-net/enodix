@@ -31,6 +31,7 @@ mod ssh;
 mod system_ssh;
 mod tcp;
 mod telnet;
+mod tls;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -125,13 +126,15 @@ pub enum SessionTarget {
 
 impl SessionTarget {
     /// Whether the session's traffic is safe from eavesdroppers on the
-    /// network: SSH encrypts it; telnet and raw TCP send everything,
-    /// passwords included, in the clear. A serial line does not cross a network, so
-    /// it counts as safe, and so does a local shell.
+    /// network: SSH encrypts it, and telnet over TLS (#133); plain telnet
+    /// and raw TCP send everything, passwords included, in the clear. A
+    /// serial line does not cross a network, so it counts as safe, and so
+    /// does a local shell.
     pub fn encrypted(&self) -> bool {
         match self {
             Self::Ssh(_) | Self::Serial(_) | Self::Local(_) | Self::SystemSsh(_) => true,
-            Self::Telnet(_) | Self::Raw(_) => false,
+            Self::Telnet(target) => target.tls.is_some(),
+            Self::Raw(_) => false,
         }
     }
 
@@ -360,7 +363,25 @@ pub struct TelnetTarget {
     pub terminal_type: TerminalType,
     /// What Enter sends and whether typed input is echoed (#133).
     pub line: LineOptions,
+    /// Telnet over TLS (#133): `None` is plain telnet. A raw session
+    /// ([`SessionTarget::Raw`]) never uses it.
+    pub tls: Option<TelnetTls>,
 }
+
+/// How a telnet session over TLS checks the device's certificate (#133):
+/// see the `tls` module. TLS 1.2 or newer, the host name checked.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TelnetTls {
+    /// A file of the certificate authorities (PEM, or one DER certificate)
+    /// to check the device's certificate against, instead of the system's;
+    /// then nothing else is trusted for it and the user is never asked.
+    /// `None`: the system's trusted authorities, and a certificate the
+    /// user trusted for the host and port.
+    pub ca_file: Option<PathBuf>,
+}
+
+/// The port telnet over TLS uses when nothing sets one (`telnets`).
+pub const DEFAULT_TELNET_TLS_PORT: u16 = 992;
 
 /// The line options of a telnet or raw session (#133).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -658,6 +679,20 @@ pub struct HostKeyQuestion {
     /// connection.
     #[serde(rename = "cannotRemember")]
     pub cannot_remember: Option<Box<str>>,
+    /// The question is about the CA file a workspace names for a telnet
+    /// session over TLS (#133), not a key: its path and the authorities in
+    /// it. The key is then the file (algorithm `TLS CA file`, the SHA-256
+    /// of its contents). [`HostKeyDecision::TrustAndRemember`] approves the
+    /// file with these contents in `approvals.json`.
+    #[serde(rename = "caFile")]
+    pub ca_file: Option<Box<CaFileQuestion>>,
+    /// The question is about a telnet session's TLS certificate (#133),
+    /// not an SSH host key: why no trusted authority vouches for it. The
+    /// key is then the certificate (algorithm `TLS certificate`) and its
+    /// SHA-256 fingerprint; [`HostKeyDecision::TrustAndRemember`] keeps it
+    /// in the trusted certificates. Never about a changed one: that is
+    /// refused ([`OpenError::CertificateChanged`]).
+    pub tls: Option<Box<str>>,
 }
 
 impl HostKeyQuestion {
@@ -665,6 +700,25 @@ impl HostKeyQuestion {
     pub fn changed(&self) -> bool {
         !self.stored.is_empty()
     }
+}
+
+/// A CA file a workspace names for telnet over TLS, as the user is asked
+/// about it (#133).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CaFileQuestion {
+    /// Its full path.
+    pub path: String,
+    /// The authorities it holds, in file order.
+    pub authorities: Vec<CaAuthority>,
+}
+
+/// A certificate authority of a CA file (#133).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CaAuthority {
+    /// Its subject, such as `CN=Lab CA, O=Example`.
+    pub subject: String,
+    /// The SHA-256 fingerprint of its certificate.
+    pub fingerprint: String,
 }
 
 /// The user's answer to a [`HostKeyQuestion`].
@@ -830,6 +884,32 @@ pub enum OpenError {
          of the connection"
     )]
     HostKeySignature,
+    /// The user did not trust the TLS certificate of a telnet session's
+    /// device (#133).
+    #[error("the device's TLS certificate was not trusted")]
+    CertificateNotTrusted,
+    /// The user did not approve the CA file the workspace names for the
+    /// host (#133).
+    #[error("the workspace's TLS CA file was not approved")]
+    CaFileNotApproved,
+    /// The device's TLS certificate is not the one the user trusted for
+    /// this host and port, and no trusted authority vouches for the new
+    /// one (#133): refused, never asked about.
+    #[error(
+        "the device's TLS certificate has changed since it was trusted ({presented} now, \
+         {stored} before); the connection was refused"
+    )]
+    CertificateChanged {
+        host: String,
+        port: u16,
+        stored: String,
+        presented: String,
+    },
+    /// Telnet over TLS could not be set up (#133): the device's
+    /// certificate is not valid, a CA file cannot be read, the device
+    /// offers no TLS 1.2 or newer, or the handshake failed.
+    #[error("TLS: {0}")]
+    Tls(String),
     /// The trusted host keys could not be read, or the key could not be
     /// saved.
     #[error("{0}")]
@@ -908,6 +988,10 @@ pub enum ConnectStage {
     /// request for the subsystem `name` (`sftp`).
     #[error("logged in, but the request for the {name} subsystem got no answer")]
     Subsystem { name: String },
+    /// Connected over TCP, but the TLS handshake of telnet over TLS did
+    /// not finish (#133).
+    #[error("connected, but the TLS handshake did not finish")]
+    Tls,
 }
 
 /// Why logging in with an SSH agent did not work.
@@ -992,6 +1076,13 @@ impl OpenError {
                 it offers SHA-2) is refused the same way, with Legacy crypto on or off, as \
                 OpenSSH refuses it, and needs updating."
                 .into(),
+            Self::CertificateChanged { host, port, .. } => format!(
+                "If the device was given a new certificate, check its fingerprint with the \
+                 device, remove the line for {} from the trusted certificates file ({} in the \
+                 app's data folder), then connect again and trust it.",
+                crate::known_hosts::certificate_entry_name(host, *port),
+                crate::known_hosts::CERTIFICATES_FILE_NAME,
+            ),
             Self::JumpHost { name, error } => {
                 return error.advice().map(|advice| {
                     let mut chars = advice.chars();
@@ -1035,6 +1126,10 @@ impl ConnectStage {
             Self::Channel | Self::Shell | Self::Subsystem { .. } => "The device accepted the \
                 login but went no further: it may be busy, or out of sessions for this user. Try \
                 again, or a longer Connect timeout."
+                .into(),
+            Self::Tls => "Check the Port setting: what answers there may not speak TLS (a plain \
+                telnet port, say), or the device is slow to compute the handshake: try a longer \
+                Connect timeout."
                 .into(),
         }
     }
@@ -1250,6 +1345,8 @@ struct Inner {
     serial_ports: Arc<dyn SerialPorts>,
     /// The hosts the user always forwards the agent to.
     agent_approvals: AgentApprovals,
+    /// The CA files of telnet over TLS the user approved (#133).
+    approvals: crate::approvals::Approvals,
     /// Every session not discarded, open or closed.
     sessions: Mutex<HashMap<SessionId, Entry>>,
     /// Which members the multi-send line being typed has reached (#118).
@@ -1440,6 +1537,7 @@ impl SessionManager {
                 known_hosts,
                 serial_ports,
                 agent_approvals: AgentApprovals::in_memory(),
+                approvals: crate::approvals::Approvals::in_memory(),
                 sessions: Mutex::default(),
                 group_line: Mutex::default(),
                 group_line_pause: GROUP_LINE_PAUSE,
@@ -1449,6 +1547,16 @@ impl SessionManager {
                 held_logins: Mutex::default(),
             }),
         }
+    }
+
+    /// The manager, with the approvals (`approvals.json`) a workspace's CA
+    /// file for telnet over TLS is checked against (#133); in memory, none
+    /// at first, unless set. Call it on a new manager, before cloning it.
+    pub fn with_approvals(mut self, approvals: crate::approvals::Approvals) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("set before the manager is shared")
+            .approvals = approvals;
+        self
     }
 
     /// This manager, keeping the hosts the user always forwards the agent
@@ -2091,6 +2199,7 @@ impl SessionManager {
         let manager = Arc::downgrade(&self.inner);
         let link_flow = flow.clone();
         let known_hosts = self.inner.known_hosts.clone();
+        let approvals = self.inner.approvals.clone();
         let serial_ports = self.inner.serial_ports.clone();
         // A terminal (or a reconnect) never opens a port a job holds (#134).
         let held_by_job = match &entry.target {
@@ -2215,10 +2324,10 @@ impl SessionManager {
                     ssh::run(target, known_hosts, &mut link).await
                 }
                 SessionTarget::Telnet(target) => {
-                    telnet::run(target, false, known_hosts, &mut link).await
+                    telnet::run(target, false, known_hosts, approvals, &mut link).await
                 }
                 SessionTarget::Raw(target) => {
-                    telnet::run(target, true, known_hosts, &mut link).await
+                    telnet::run(target, true, known_hosts, approvals, &mut link).await
                 }
                 SessionTarget::Serial(target) if held_by_job => {
                     CloseReason::Failed(OpenError::SerialPort {
@@ -3125,7 +3234,14 @@ pub(crate) async fn open_jump_chain_unattended(
         ids,
         moves: Arc::from([]),
     };
-    let error = match ssh::open_jump_chain(jump_hosts, known_hosts, asker, prompter).await {
+    let error = match ssh::open_jump_chain(
+        jump_hosts,
+        known_hosts,
+        &Arc::new(tokio::sync::Mutex::new(asker)),
+        prompter,
+    )
+    .await
+    {
         Ok(chain) => return Ok(chain),
         Err(error) => error,
     };

@@ -121,6 +121,7 @@ pub fn quick_telnet_target(
         anti_idle: None,
         jump_hosts: jumps(profiles, quick.jump_host.as_ref())?,
         terminal_type: quick.terminal_type,
+        tls: None,
     })
 }
 
