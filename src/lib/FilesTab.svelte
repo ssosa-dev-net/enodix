@@ -1234,69 +1234,75 @@
     {#if production}
       <span class="production" data-files-production>PROD</span>
     {/if}
-    <label
-      class="keep-times"
-      title="Uploads and downloads give the finished file its source's modification time"
-    >
-      <input
-        type="checkbox"
-        name="files-keep-times"
-        data-files-keep-times
-        checked={keepTimes}
-        onchange={(event) => {
-          keepTimes = event.currentTarget.checked;
-          if (browser !== null) void setKeepTimes(browser, keepTimes);
-        }}
-      />
-      Keep file times
-    </label>
-    <label
-      class="keep-times"
-      title={phase.kind === "transferOnly"
-        ? "How many transfers run at once (1 to 8). Over SCP each transfer is a separate login, and a one-time code is asked for each: 1 is the default"
-        : "How many transfers to this host run at once (1 to 8). Use 1 for a device that takes one at a time"}
-    >
-      At once
-      <input
-        type="number"
-        name="files-parallel"
-        data-files-parallel
-        min="1"
-        max={PARALLEL_MAX}
-        value={parallel}
-        onchange={(event) => {
-          const typed = Math.round(Number(event.currentTarget.value));
-          parallel = Math.min(
-            PARALLEL_MAX,
-            Math.max(1, Number.isFinite(typed) ? typed : parallel),
-          );
-          chosenParallel = parallel;
-          event.currentTarget.value = String(parallel);
-          if (browser !== null) void setParallel(browser, parallel);
-        }}
-      />
-      {#if phase.kind === "transferOnly"}
-        <span data-files-parallel-note>(a separate login for each)</span>
-      {/if}
-    </label>
-    {#if phase.kind === "transferOnly"}
-      <label
-        class="keep-times"
-        title="Asks the device's scp to keep the file's time (scp -p). Some devices refuse the flag and then the transfer fails"
-      >
-        <input
-          type="checkbox"
-          name="files-keep-times-scp"
-          data-files-keep-times-scp
-          checked={keepTimesScp}
-          onchange={(event) => {
-            keepTimesScp = event.currentTarget.checked;
-            if (browser !== null) void setKeepTimesScp(browser, keepTimesScp);
-          }}
-        />
-        Send file times over SCP (some devices refuse)
-      </label>
-    {/if}
+    <details class="settings" data-files-settings>
+      <summary>Settings</summary>
+      <div class="settings-body">
+        <label
+          class="keep-times"
+          title="Uploads and downloads give the finished file its source's modification time"
+        >
+          <input
+            type="checkbox"
+            name="files-keep-times"
+            data-files-keep-times
+            checked={keepTimes}
+            onchange={(event) => {
+              keepTimes = event.currentTarget.checked;
+              if (browser !== null) void setKeepTimes(browser, keepTimes);
+            }}
+          />
+          Keep file times
+        </label>
+        <label
+          class="keep-times"
+          title={phase.kind === "transferOnly"
+            ? "How many transfers run at once (1 to 8). Over SCP each transfer is a separate login, and a one-time code is asked for each: 1 is the default"
+            : "How many transfers to this host run at once (1 to 8). Use 1 for a device that takes one at a time"}
+        >
+          At once
+          <input
+            type="number"
+            name="files-parallel"
+            data-files-parallel
+            min="1"
+            max={PARALLEL_MAX}
+            value={parallel}
+            onchange={(event) => {
+              const typed = Math.round(Number(event.currentTarget.value));
+              parallel = Math.min(
+                PARALLEL_MAX,
+                Math.max(1, Number.isFinite(typed) ? typed : parallel),
+              );
+              chosenParallel = parallel;
+              event.currentTarget.value = String(parallel);
+              if (browser !== null) void setParallel(browser, parallel);
+            }}
+          />
+          {#if phase.kind === "transferOnly"}
+            <span data-files-parallel-note>(a separate login for each)</span>
+          {/if}
+        </label>
+        {#if phase.kind === "transferOnly"}
+          <label
+            class="keep-times"
+            title="Asks the device's scp to keep the file's time (scp -p). Some devices refuse the flag and then the transfer fails"
+          >
+            <input
+              type="checkbox"
+              name="files-keep-times-scp"
+              data-files-keep-times-scp
+              checked={keepTimesScp}
+              onchange={(event) => {
+                keepTimesScp = event.currentTarget.checked;
+                if (browser !== null)
+                  void setKeepTimesScp(browser, keepTimesScp);
+              }}
+            />
+            Send file times over SCP (some devices refuse)
+          </label>
+        {/if}
+      </div>
+    </details>
     <span class="status" role="status" data-files-status>
       {#if phase.kind === "connecting" || phase.kind === "starting"}
         Connecting…
@@ -2325,8 +2331,42 @@
     background: var(--env-production);
   }
 
-  .keep-times {
+  /* The settings sit in a menu, so that they add no line to the header
+     (800x520: the panes need the height). */
+  .settings {
+    position: relative;
     margin-left: auto;
+    font-size: var(--text-xs);
+    color: var(--muted);
+  }
+
+  .settings summary {
+    cursor: pointer;
+    list-style: none;
+  }
+
+  .settings summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .settings-body {
+    position: absolute;
+    right: 0;
+    z-index: 5;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1-5);
+    margin-top: var(--space-1);
+    padding: var(--space-2);
+    width: max-content;
+    max-width: 24rem;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--surface-raised);
+    box-shadow: var(--shadow-small);
+  }
+
+  .keep-times {
     display: inline-flex;
     gap: var(--space-1);
     align-items: center;
