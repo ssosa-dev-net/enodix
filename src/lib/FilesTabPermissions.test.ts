@@ -122,6 +122,27 @@ test("over SCP the tab says permissions cannot be changed, and offers no action"
   ).toBeNull();
 });
 
+test("over SCP the time is sent only when its own box, off as it starts, is ticked", async () => {
+  await show();
+  await send({
+    kind: "transferOnly",
+    reason: "no SFTP",
+    hint: null,
+    folder: null,
+  });
+  const box = target.querySelector<HTMLInputElement>(
+    "[data-files-keep-times-scp]",
+  )!;
+  expect(box.checked).toBe(false);
+  expect(shell.called("files_set_keep_times_scp")).toHaveLength(0);
+  box.click();
+  await settle();
+  expect(shell.called("files_set_keep_times_scp")[0]!.args).toEqual({
+    id: 1,
+    keep: true,
+  });
+});
+
 test("Keep file times is on, and switching it off tells the browser", async () => {
   await show();
   await send({ kind: "connected", notice: null, listing: LISTING });

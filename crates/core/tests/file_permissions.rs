@@ -113,14 +113,24 @@ async fn a_file_that_is_not_there_says_so_and_a_mode_that_is_not_one_is_refused(
     fs::write(remote.path().join("running.cfg"), b"x").unwrap();
     let (_server, browsers, id, _events) = connected(remote.path()).await;
 
-    match browsers
+    let set = browsers
         .set_permissions(id, "/", "missing.cfg", 0o600)
-        .await
-    {
+        .await;
+    #[cfg(unix)]
+    match set {
         Err(BrowseError::File(FileError::NotFound { path })) => {
             assert!(path.contains("missing.cfg"), "{path}")
         }
         other => panic!("expected not found, got {other:?}"),
+    }
+    // The Windows test server takes any mode silently, so the change "went
+    // through" and only the read-back finds nothing there: said as that.
+    #[cfg(not(unix))]
+    match set {
+        Err(BrowseError::ChangedNotRead { reason }) => {
+            assert!(reason.contains("missing.cfg"), "{reason}")
+        }
+        other => panic!("expected a failed read-back, got {other:?}"),
     }
     match browsers.permissions(id, "/", "missing.cfg").await {
         Err(BrowseError::File(FileError::NotFound { .. })) => {}

@@ -323,10 +323,15 @@ export const setFilePermissions = (
   mode: number,
 ) => invoke<Permissions>("files_set_permissions", { id, folder, name, mode });
 
-/** Whether this browser's transfers keep the files' modification time
+/** Whether this browser's SFTP transfers keep the files' modification time
  * (on as a browser opens). */
 export const setKeepTimes = (id: number, keep: boolean) =>
   invoke<void>("files_set_keep_times", { id, keep });
+
+/** Whether this browser's SCP transfers send `-p` to keep the files' time
+ * (off as a browser opens: some devices refuse the flag). */
+export const setKeepTimesScp = (id: number, keep: boolean) =>
+  invoke<void>("files_set_keep_times_scp", { id, keep });
 
 /** `bytes` as a person reads it. */
 export function sizeText(bytes: number | null): string {

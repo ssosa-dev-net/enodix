@@ -181,7 +181,7 @@ it, and the terminals in tabs and split panes.
   folder shown), Download and Local pane (a folder of this computer beside
   the device's listing, to upload from and download into). Edit on a file
   opens it in a text editor in place of the listing; Permissions… on a row
-  shows and sets its mode; Keep file times (header, on) gives transfers their
+  shows and sets its mode; Keep file times (header, on) gives SFTP transfers their
   source's modification time. [Files on a device](files.md) covers all of it: what
   each platform needs, transfers and the limits.
 - **Real windows**: a job run and a host's config history can open in a

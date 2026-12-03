@@ -138,6 +138,24 @@ test("Set permissions sends the mode and reports what the device holds", async (
   expect(onchanged).toHaveBeenCalledWith(now);
 });
 
+test("up to three digits keep the device's setuid, setgid and sticky bits; four set the whole mode", async () => {
+  shell.answer("files_permissions", () => ({
+    ...MODE_644,
+    mode: 0o1644,
+    octal: "1644",
+  }));
+  shell.answer("files_set_permissions", () => MODE_644);
+  await open();
+  await type("600");
+  apply().click();
+  await settle();
+  expect(shell.called("files_set_permissions")[0]!.args.mode).toBe(0o1600);
+  await type("0600");
+  apply().click();
+  await settle();
+  expect(shell.called("files_set_permissions")[1]!.args.mode).toBe(0o600);
+});
+
 test("a production host asks first, Back focused, and sets nothing before the yes", async () => {
   shell.answer("files_set_permissions", () => MODE_644);
   const { onchanged } = await open(true);

@@ -594,11 +594,19 @@ pub(super) async fn files_set_permissions(
         .map_err(|error| error.to_string())
 }
 
-/// Whether the transfers this browser adds from now on keep the files'
+/// Whether the SFTP transfers this browser adds from now on keep the files'
 /// modification time (#167).
 #[tauri::command]
 pub(super) fn files_set_keep_times(files: State<'_, FileTabs>, id: BrowserId, keep: bool) {
     files.browsers.set_keep_times(id, keep);
+}
+
+/// Whether the SCP transfers this browser adds from now on send `-p` to
+/// keep the files' modification time (#167). Off unless the user turned it
+/// on: a device's `scp` may refuse the flag.
+#[tauri::command]
+pub(super) fn files_set_keep_times_scp(files: State<'_, FileTabs>, id: BrowserId, keep: bool) {
+    files.browsers.set_keep_times_scp(id, keep);
 }
 
 #[tauri::command]

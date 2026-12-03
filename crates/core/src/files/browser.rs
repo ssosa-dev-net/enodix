@@ -126,6 +126,10 @@ pub enum BrowseError {
     /// A mode that is not up to four octal digits (#167).
     #[error("{reason}")]
     BadMode { reason: String },
+    /// The device took a new mode, but asking what it holds now failed
+    /// (#167): the change was made.
+    #[error("the permissions were changed, but reading them back failed: {reason}")]
+    ChangedNotRead { reason: String },
     /// A transfer cannot go on from where it stopped.
     #[error("{0}")]
     Resume(#[from] ResumeError),
@@ -166,6 +170,9 @@ struct Slot {
     /// Its transfers give the finished file its source's modification time
     /// (#167). On as it starts.
     keep_times: Arc<AtomicBool>,
+    /// Its SCP transfers send the file's time too (`scp -p`). Off as it
+    /// starts: a device's `scp` may refuse the flag (#167).
+    keep_times_scp: Arc<AtomicBool>,
 }
 
 impl Drop for Slot {
@@ -526,6 +533,7 @@ impl FileBrowsers {
                 asking,
                 check,
                 keep_times: Arc::new(AtomicBool::new(true)),
+                keep_times_scp: Arc::new(AtomicBool::new(false)),
             },
         );
         (id, events)
@@ -728,8 +736,14 @@ impl FileBrowsers {
         times: bool,
     ) -> Result<Vec<(Added, TransferWatch)>, BrowseError> {
         let (host, link, check) = self.link_checking(id)?;
-        let times = times && self.keep_times(id);
         let scp = link.protocol() == Protocol::Scp;
+        // SFTP sets the time after the transfer; SCP only sends it, with
+        // `-p`, which is its own choice (a device may refuse it).
+        let times = times
+            && match scp {
+                true => self.keep_times_scp(id),
+                false => self.keep_times(id),
+            };
         // A link the engine dropped (an SCP connection that failed) is
         // given again: the browser still reaches the device that way.
         if !self.transfers.is_connected(&host) {
@@ -762,17 +776,34 @@ impl FileBrowsers {
             .collect())
     }
 
-    /// Whether the browser's transfers keep the files' modification time
-    /// (#167). On as a browser opens.
+    /// Whether the browser's SFTP transfers keep the files' modification
+    /// time (#167). On as a browser opens.
     pub fn keep_times(&self, id: BrowserId) -> bool {
         self.slots()
             .get(&id)
             .is_none_or(|slot| slot.keep_times.load(Ordering::Relaxed))
     }
 
-    /// Chooses whether the browser's transfers added from now on keep the
-    /// files' modification time (#167): uploads and downloads give the
-    /// finished file its source's time.
+    /// Whether the browser's SCP transfers send `-p`, to keep the files'
+    /// modification time (#167). Off as a browser opens.
+    pub fn keep_times_scp(&self, id: BrowserId) -> bool {
+        self.slots()
+            .get(&id)
+            .is_some_and(|slot| slot.keep_times_scp.load(Ordering::Relaxed))
+    }
+
+    /// Chooses whether the browser's SCP transfers added from now on run
+    /// `scp -p` (#167). Some devices refuse the flag, so it is never sent
+    /// unless this is on.
+    pub fn set_keep_times_scp(&self, id: BrowserId, keep: bool) {
+        if let Some(slot) = self.slots().get(&id) {
+            slot.keep_times_scp.store(keep, Ordering::Relaxed);
+        }
+    }
+
+    /// Chooses whether the browser's SFTP transfers added from now on keep
+    /// the files' modification time (#167): uploads and downloads give the
+    /// finished file its source's time (SCP: see [`Self::set_keep_times_scp`]).
     pub fn set_keep_times(&self, id: BrowserId, keep: bool) {
         if let Some(slot) = self.slots().get(&id) {
             slot.keep_times.store(keep, Ordering::Relaxed);

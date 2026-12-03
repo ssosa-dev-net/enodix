@@ -60,7 +60,13 @@ impl FileBrowsers {
         }
         let path = self.permissions_path(id, folder, name)?;
         self.browser(id)?.sftp.set_mode(&path, mode).await?;
-        self.read_permissions(id, &path).await
+        // The change is made by now: a failed read-back says so, and is not
+        // taken for a failed change.
+        self.read_permissions(id, &path)
+            .await
+            .map_err(|error| BrowseError::ChangedNotRead {
+                reason: error.to_string(),
+            })
     }
 
     /// The path of `name`, once the browser is known to speak SFTP.

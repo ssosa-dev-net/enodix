@@ -78,16 +78,21 @@ hidden files included, each with its size, time and permissions.
   is no row and no action: the tab says that permissions cannot be changed
   on a device that offers transfer only.
 - **Keep file times**, in the tab's header and on as it opens, gives each
-  finished transfer its source's modification time: an upload sets the
-  file's time on the device with `setstat`, a download sets the local file's
-  time to the device's, and over SCP the app asks for it with `scp -p`. SFTP
-  keeps whole seconds. A device or a disk that refuses leaves the file with
-  the time of the transfer, and the transfer's row says so. The choice is
-  the tab's: it holds while the tab is open, across a reconnect, and starts
-  on again with the next tab. It applies to the files of a folder upload or
-  download as well, and not to the editor's saves (which write a scratch
-  file). It does not touch a file's mode: an upload keeps the mode of the
-  file it replaces, as before, and a new file gets the device's default.
+  finished SFTP transfer its source's modification time: an upload sets the
+  file's time on the device with `setstat`, and a download sets the local
+  file's time to the device's. SFTP keeps whole seconds. A device or a disk
+  that refuses leaves the file with the time of the transfer, and the
+  transfer's row says so. The choice is the tab's: it holds while the tab is
+  open and across a reconnect, and starts on again with the next tab. It
+  applies to the files of a folder upload or download as well, and not to the
+  editor's saves (which write a scratch file). It does not touch a file's
+  mode: an upload keeps the mode of the file it replaces, as before, and a
+  new file gets the device's default. Over SCP nothing is asked of the device
+  unless you tick **Send file times over SCP** (off as the tab opens): the
+  app then runs `scp -p`, an upload sends the time before the file and a
+  download takes the time the device sends. Some devices' `scp` refuse that
+  flag and the transfer then fails: leave it off for them. An SCP upload says
+  the time was sent, since SCP cannot say whether the device kept it.
 - **Local pane** shows a folder of this computer beside the device's
   listing, starting in your home folder. Its path box takes an absolute
   path or one from the folder shown; a folder's name opens it, and there
@@ -657,10 +662,13 @@ Which device platforms and versions this was tried on is in the
   shows what the device says), and runs no `chmod` on a device that offers
   SCP only. A device whose SFTP server refuses `setstat` says so in its own
   words.
-- **Keeping a file's time over SCP needs `scp -p`.** A device whose `scp`
-  does not understand it was not met; if one refuses the transfer, switch
-  Keep file times off. SFTP and SCP times are whole seconds, so a file's
-  fractions are lost, and a time before 1970 or after 2106 is not set.
+- **Keeping a file's time over SCP is opt-in** (Send file times over SCP),
+  because it needs `scp -p`, which a minimal device `scp` may refuse or
+  hang on; with it off the commands sent are `scp -t` and `scp -f` as ever.
+  SFTP and SCP times are whole seconds, so a file's fractions are lost, and a
+  time before 1970 or after 2106 is not set. Typing up to three octal digits
+  in Permissions keeps the setuid, setgid and sticky bits the device has;
+  four digits set the whole mode.
 - **Free space is shown only where SFTP's `statvfs` extension answers.**
   Over SCP, on a device whose SFTP server lacks the extension (IOS-XE and
   Junos were not tried; an SCP-only device cannot be asked at all) the tab

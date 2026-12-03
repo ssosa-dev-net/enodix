@@ -182,7 +182,7 @@ async fn with_the_choice_off_the_new_file_has_the_time_of_the_transfer() {
 }
 
 #[tokio::test]
-async fn an_scp_upload_and_fetch_keep_the_time_too() {
+async fn an_scp_upload_and_fetch_keep_the_time_when_asked() {
     let remote = TempDir::new().unwrap();
     let local = TempDir::new().unwrap();
     let file = local.path().join("a.cfg");
@@ -190,10 +190,18 @@ async fn an_scp_upload_and_fetch_keep_the_time_too() {
     let then = long_ago();
     stamp(&file, then);
     let old = then.duration_since(UNIX_EPOCH).unwrap().as_secs();
-    let (_server, browsers, id, _events) = scp(remote.path()).await;
+    let (server, browsers, id, _events) = scp(remote.path()).await;
+    assert!(!browsers.keep_times_scp(id), "off as a browser opens");
+    browsers.set_keep_times_scp(id, true);
 
     let (_, watch) = browsers.send(id, file, "/a.cfg").unwrap();
-    assert_done_keeping(last(watch).await);
+    // SCP cannot say the device kept it: the row says it was sent.
+    match last(watch).await {
+        TransferState::Done { time, .. } => {
+            assert!(time.unwrap().contains("sent"), "the time was sent")
+        }
+        other => panic!("expected done, got {other:?}"),
+    }
     assert_eq!(seconds(&remote.path().join("a.cfg")), old);
 
     // The device's file has another time; the fetch brings it along.
@@ -206,10 +214,16 @@ async fn an_scp_upload_and_fetch_keep_the_time_too() {
         seconds(&into.path().join("a.cfg")),
         other.duration_since(UNIX_EPOCH).unwrap().as_secs()
     );
+    let commands: Vec<String> = server
+        .exec_commands()
+        .iter()
+        .map(|command| String::from_utf8_lossy(command).into_owned())
+        .collect();
+    assert_eq!(commands, ["scp -p -t /a.cfg", "scp -p -f /a.cfg"]);
 }
 
 #[tokio::test]
-async fn over_scp_with_the_choice_off_no_time_is_asked_for() {
+async fn over_scp_by_default_no_flag_is_sent_either_way() {
     let remote = TempDir::new().unwrap();
     let local = TempDir::new().unwrap();
     let file = local.path().join("a.cfg");
@@ -217,16 +231,21 @@ async fn over_scp_with_the_choice_off_no_time_is_asked_for() {
     let then = long_ago();
     stamp(&file, then);
     let (server, browsers, id, _events) = scp(remote.path()).await;
-    browsers.set_keep_times(id, false);
+    // The SFTP switch is on and changes nothing over SCP.
+    assert!(browsers.keep_times(id));
 
     let (_, watch) = browsers.send(id, file, "/a.cfg").unwrap();
+    assert_done_keeping(last(watch).await);
+    let into = TempDir::new().unwrap();
+    let (_, watch) = browsers.fetch(id, "/a.cfg", into.path()).unwrap();
     assert_done_keeping(last(watch).await);
 
     assert!(
         seconds(&remote.path().join("a.cfg")) > then.duration_since(UNIX_EPOCH).unwrap().as_secs()
     );
-    let commands = server.exec_commands();
-    assert!(commands
-        .iter()
-        .all(|command| !String::from_utf8_lossy(command).contains("-p")));
+    // Byte for byte what the app has always sent.
+    assert_eq!(
+        server.exec_commands(),
+        [b"scp -t /a.cfg".to_vec(), b"scp -f /a.cfg".to_vec()]
+    );
 }

@@ -47,9 +47,14 @@
 
   const octal = (value: number) => value.toString(8).padStart(4, "0");
   /** The typed octal, when it is a mode. */
-  const parsed = $derived(
-    /^[0-7]{1,4}$/.test(typed.trim()) ? parseInt(typed.trim(), 8) : null,
-  );
+  const parsed = $derived.by(() => {
+    const text = typed.trim();
+    if (!/^[0-7]{1,4}$/.test(text)) return null;
+    // Up to three digits are the nine bits: setuid, setgid and sticky stay
+    // as the device has them. Four digits are the whole mode.
+    const value = parseInt(text, 8);
+    return text.length < 4 ? ((current?.mode ?? 0) & 0o7000) | value : value;
+  });
   const changed = $derived(
     current !== null && parsed !== null && parsed !== current.mode,
   );
@@ -80,7 +85,7 @@
 
   function typedOctal(value: string) {
     typed = value;
-    if (/^[0-7]{1,4}$/.test(value.trim())) mode = parseInt(value.trim(), 8);
+    if (/^[0-7]{1,4}$/.test(value.trim())) mode = parsed ?? mode;
   }
 
   function apply() {
@@ -190,7 +195,7 @@
       <p class="muted" data-files-permissions-now>
         Now <span class="mono" data-files-permissions-text>{current.text}</span>
         ({current.octal}){special !== 0
-          ? `; the setuid, setgid or sticky bits (${octal(special).slice(0, 1)}) are kept as they are`
+          ? `; the setuid, setgid or sticky bits (${octal(special).slice(0, 1)}) stay as they are unless you type all four digits`
           : ""}
       </p>
       {#if parsed === null}

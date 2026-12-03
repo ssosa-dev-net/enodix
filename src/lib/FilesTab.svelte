@@ -83,6 +83,7 @@
     presentFiles,
     renameFile,
     setKeepTimes,
+    setKeepTimesScp,
     type Permissions,
     resumeTransfer,
     sendFile,
@@ -194,6 +195,9 @@
   /** Transfers keep the files' modification time (#167): on as the tab
    * opens, and told to each browser it opens. */
   let keepTimes = $state(true);
+  /** SCP sends the time too (`scp -p`): off unless chosen, since some
+   * devices refuse the flag. */
+  let keepTimesScp = $state(false);
   /** The path of the file open in the editor (#167), if one is. */
   let editing = $state<string | null>(null);
 
@@ -421,6 +425,7 @@
       if (mine === generation) {
         browser = id;
         if (!keepTimes) void setKeepTimes(id, false);
+        if (keepTimesScp) void setKeepTimesScp(id, true);
       } else void closeFiles(id);
     } catch (reason) {
       if (mine === generation)
@@ -1202,6 +1207,24 @@
       />
       Keep file times
     </label>
+    {#if phase.kind === "transferOnly"}
+      <label
+        class="keep-times"
+        title="Asks the device's scp to keep the file's time (scp -p). Some devices refuse the flag and then the transfer fails"
+      >
+        <input
+          type="checkbox"
+          name="files-keep-times-scp"
+          data-files-keep-times-scp
+          checked={keepTimesScp}
+          onchange={(event) => {
+            keepTimesScp = event.currentTarget.checked;
+            if (browser !== null) void setKeepTimesScp(browser, keepTimesScp);
+          }}
+        />
+        Send file times over SCP (some devices refuse)
+      </label>
+    {/if}
     <span class="status" role="status" data-files-status>
       {#if phase.kind === "connecting" || phase.kind === "starting"}
         Connecting…

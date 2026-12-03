@@ -269,6 +269,9 @@ pub enum TimeKept {
     NotAsked,
     /// The finished file has its source's time (to the second over SFTP).
     Kept,
+    /// Over SCP, an upload sent the time (`scp -p`): the device does not
+    /// say whether it kept it.
+    Sent,
     /// The file is in place with a time of its own: the reason.
     NotKept { reason: String },
 }
@@ -278,6 +281,10 @@ impl TimeKept {
     pub fn note(&self) -> Option<String> {
         match self {
             Self::NotAsked | Self::Kept => None,
+            Self::Sent => Some(
+                "the file's modification time was sent to the device; SCP cannot say whether it kept it"
+                    .into(),
+            ),
             Self::NotKept { reason } => Some(format!(
                 "the file's modification time was not kept: {reason}"
             )),
@@ -2537,7 +2544,7 @@ async fn scp_upload(
             verification: Verification::Off,
             time: match (keep_time, modified) {
                 (false, _) => TimeKept::NotAsked,
-                (true, Some(_)) => TimeKept::Kept,
+                (true, Some(_)) => TimeKept::Sent,
                 (true, None) => TimeKept::NotKept {
                     reason: "the local file's time could not be read".into(),
                 },
