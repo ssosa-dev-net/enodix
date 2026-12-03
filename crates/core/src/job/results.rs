@@ -37,6 +37,12 @@ use crate::workspace::HostId;
 
 /// The description file of a run.
 pub const RUN_FILE: &str = "run.yaml";
+/// In a run's folder while it is being recorded: a file its recorder holds
+/// locked (#159), so that a run another process records (the headless
+/// binary's, the app's for the binary) counts as running too. Removed when
+/// the run ends; one left by a process that was killed is not locked, and
+/// the run counts as interrupted.
+pub const RUNNING_FILE: &str = ".running.lock";
 /// The folder of a run holding the hosts' output.
 pub const OUTPUT_FOLDER: &str = "output";
 /// How many matching lines a search shows per host (it counts them all).
@@ -352,13 +358,24 @@ impl RunStore {
         self
     }
 
-    /// The runs of `workspace` still being recorded (their jobs run).
+    /// The runs of `workspace` still being recorded (their jobs run), in
+    /// this process or another one (#159).
     pub fn running(&self, workspace: &str) -> Vec<String> {
-        held(&self.active)
+        let mut running: Vec<String> = held(&self.active)
             .iter()
             .filter(|(ws, _)| ws == workspace)
             .map(|(_, run)| run.clone())
-            .collect()
+            .collect();
+        let Ok(parent) = self.workspace_folder(workspace) else {
+            return running;
+        };
+        for entry in fs::read_dir(&parent).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !running.contains(&name) && recorded_elsewhere(&entry.path()) {
+                running.push(name);
+            }
+        }
+        running
     }
 
     pub fn root(&self) -> &Path {
@@ -384,6 +401,16 @@ impl RunStore {
         let (id, folder) = create_unused(&parent, &stamp).map_err(io_error(&parent))?;
         active.insert((workspace.to_string(), id.clone()));
         drop(active);
+        // What tells other processes it runs (#159): without it, the run
+        // could be deleted under them, so it does not start.
+        let running = match hold_running(&folder) {
+            Ok(running) => Some(running),
+            Err(error) => {
+                held(&self.active).remove(&(workspace.to_string(), id.clone()));
+                let _ = fs::remove_dir_all(&folder);
+                return Err(io_error(&folder.join(RUNNING_FILE))(error));
+            }
+        };
 
         let run_host = |id: &HostId, name: &str, address: &str| RunHost {
             id: id.clone(),
@@ -464,6 +491,7 @@ impl RunStore {
             folder,
             run,
             active: Some(self.active.clone()),
+            running,
             reason: None,
             saved: Instant::now(),
             unsaved: false,
@@ -686,7 +714,11 @@ impl RunStore {
         workspace: &str,
         run: &str,
     ) -> Result<(), ResultsError> {
-        if active.contains(&(workspace.to_string(), run.to_string())) {
+        if active.contains(&(workspace.to_string(), run.to_string()))
+            || self
+                .workspace_folder(workspace)
+                .is_ok_and(|parent| recorded_elsewhere(&parent.join(run)))
+        {
             return Err(ResultsError::Running(run.to_string()));
         }
         Ok(())
@@ -720,6 +752,7 @@ impl RunStore {
                 if name.starts_with('.')
                     || !file.is_file()
                     || held(&self.active).contains(&(id.clone(), name.clone()))
+                    || recorded_elsewhere(&run.path())
                 {
                     continue;
                 }
@@ -785,6 +818,8 @@ pub struct RunRecorder {
     run: StoredRun,
     /// The store's running runs, until this one has ended.
     active: Option<Active>,
+    /// [`RUNNING_FILE`], held locked until this one has ended.
+    running: Option<(fs::File, PathBuf)>,
     /// Why it is being cancelled, if not by the user.
     reason: Option<String>,
     /// When the description was last written, and whether it has changed
@@ -1027,6 +1062,10 @@ impl RunRecorder {
     fn release(&mut self) {
         if let Some(active) = self.active.take() {
             held(&active).remove(&(self.run.workspace.clone(), self.run.id.clone()));
+        }
+        if let Some((file, path)) = self.running.take() {
+            drop(file);
+            let _ = fs::remove_file(path);
         }
     }
 
@@ -1445,4 +1484,30 @@ fn copy_folder(from: &Path, to: &Path) -> Result<(), ResultsError> {
         }
     }
     Ok(())
+}
+
+/// Creates [`RUNNING_FILE`] in the run `folder` and holds it locked.
+fn hold_running(folder: &Path) -> io::Result<(fs::File, PathBuf)> {
+    let path = folder.join(RUNNING_FILE);
+    let file = crate::private::new_file(OpenOptions::new().write(true).create(true)).open(&path)?;
+    file.try_lock().map_err(io::Error::from)?;
+    Ok((file, path))
+}
+
+/// Whether the run `folder` is being recorded by another recorder than
+/// this process's (whose runs [`RunStore`] knows): its [`RUNNING_FILE`] is
+/// there and locked.
+fn recorded_elsewhere(folder: &Path) -> bool {
+    let path = folder.join(RUNNING_FILE);
+    let Ok(file) = OpenOptions::new().read(true).open(&path) else {
+        return false;
+    };
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(fs::TryLockError::WouldBlock) => true,
+        Err(fs::TryLockError::Error(_)) => false,
+    }
 }

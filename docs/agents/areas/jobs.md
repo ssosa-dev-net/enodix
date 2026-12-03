@@ -1564,3 +1564,71 @@ NewLiveJob { id, workspace (root), run, label, target, plan })`,
   `logout_command` is kept. Not verified: a real console or adapter (containerlab
   has none; `docs/dev/containerlab.md` says so), the built-ins' logout
   commands, the smoke steps (written, not run in this lane).
+
+## Jobs with nobody to ask (#159, part 1)
+
+- `job/unattended.rs`: `Unattended { production, guarded,
+  guard_outside_production }` and `JobPlan::unattended(&Unattended)`, which
+  moves to `skipped` (after pre-flight's own skips, `production` list
+  trimmed) the production hosts unless `production` (`SkipReason::Production`)
+  and the hosts `guard::asks` about unless `guarded`
+  (`SkipReason::Guarded { lines }`, each guarded line once; a production
+  host with guarded lines needs both). `target_of(workspace, &Limit)`: the
+  inventory `Limit` as a `JobTarget` (`All` → root folder, the folder's and
+  filter's names as the workspace writes them, hosts resolved as
+  `inventory` resolves them; `inventory::selected` / `find_folder` are now
+  `pub(crate)`). `plan_saved_within(workspace, profiles, name, &Limit)`:
+  `plan_saved` with the target narrowed to the job's hosts the limit also
+  names (job order, as `JobTarget::Hosts`; `Limit::All` keeps the job's
+  target), `UnattendedError::{Limit, Plan, NoneWithin}`. `target_hosts` is
+  `pub(crate)`. Everything else is the engine's as in the app: unknown or
+  changed host key and login questions fail the host, a snippet with steps
+  is `PlanError::SnippetHasSteps`, missing variables refuse the start,
+  unapproved workspace platforms `StartError::NotApproved`.
+- The two new `SkipReason`s reach the interface only through runs kept by
+  the cli (`RunSkipped.reason` keeps the message text).
+- Used by `enodix-cli run` / `backup` (`cli.md`). Tests:
+  `tests/unattended_jobs.rs` (planning only: targets, narrowing, production
+  and guard), `crates/cli/tests/jobs.rs` (runs through the binary).
+- Not done (#159 later parts / other issues): script and enrich steps
+  headless (refused by the cli: they need the app's Python setup and
+  credential agent for the job token), schedules kept in the app, Ctrl+C
+  in the cli (the run is then listed as interrupted, as after a crash).
+- Review (#159 follow-ups): `plan_unattended(ws, profiles, target, step,
+  settings, allowed)` leaves production hosts out before `plan` (target
+  narrowed to `Hosts` of the others) so their logins are never read; the
+  guard is checked after planning (it needs the lines), so a guarded host's
+  login is read and wiped with it. `plan_saved_within` takes `&Unattended`
+  and goes through it. `JobPlan::review_digest()`: unkeyed SHA-256 (unlike
+  `digest`, keyed per process) over the step without secret answers, the
+  file's name/size/mtime, and per running host id, address, `lines`
+  (shown: secrets hidden), error and pager patterns. `run_unattended(manager,
+  runs, ws, target, plan, options, stop)`: `check`, `RunStore::begin`,
+  `start`, every event recorded, `GitStore` kept; `stop` completing →
+  `cancelled_because(INTERRUPTED)` + cancel. `RunStore`: `RUNNING_FILE`
+  (`.running.lock`) in each run folder, created and `try_lock`ed by
+  `begin`, unlocked and removed by `release`; `running()`, `refuse_running`
+  (delete, export) and the secret-answer clean-up also count a run whose
+  file another handle holds locked (`recorded_elsewhere`), so the app sees
+  a cli run as running. A killed process leaves the file unlocked: the run
+  is interrupted, as before. Tests: `tests/unattended_jobs.rs`
+  (`a_production_host_left_out_has_no_login_read`,
+  `the_review_digest_names_what_would_be_sent`), `tests/job_results.rs`
+  (`a_run_another_process_records_counts_as_running`,
+  `an_unattended_run_stopped_is_kept_as_interrupted`).
+- Re-review (#159): `review_digest` also covers each running host's
+  `destination`, `fetch_from`, `fetch_into`, `verification` (the checksum
+  command with the path in place), `protocol`, `serial_port`, profile name,
+  login username and every `KeyPlace` (jump host, address, port), and the
+  file's pinned SHA-256. `JobPlan::pin_file()` (called by
+  `plan_unattended`; the app's pre-flight does not hash) reads the local
+  file's SHA-256 into `PlannedFile::sha256`; `planned_hashes` refuses other
+  bytes (`Reference::Changed`), and a host of a pinned file waits for that
+  check before it connects (`file.rs` `Sender::run`), so other bytes at the
+  same size and time are never sent. `RunStore::begin` now fails (and
+  removes the folder) when `RUNNING_FILE` cannot be held. Tests:
+  `tests/unattended_jobs.rs`
+  `a_host_variable_that_moves_a_file_changes_the_digest`,
+  `tests/edge_job_kinds.rs`
+  `a_pinned_file_rewritten_at_the_same_size_and_time_is_not_sent`, cli
+  `the_json_shapes_of_a_snippet_a_failure_and_guarded_lines_are_a_contract`.

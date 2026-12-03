@@ -76,6 +76,7 @@ mod run;
 mod running;
 pub mod script;
 mod settings;
+mod unattended;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -119,6 +120,10 @@ pub(crate) use run::{host_key_refused, login_question_refused};
 pub use running::{FollowedRun, RunningJobs, APP_CLOSED, APP_CLOSE_WAIT};
 pub use script::{ScriptOptions, ScriptTargets, SCRIPT_OUTPUT};
 pub use settings::{HostTimeouts, JobSettings, Timeout, TimeoutSource};
+pub use unattended::{
+    plan_saved_within, plan_unattended, run_unattended, target_of, Unattended, UnattendedError,
+    UnattendedOutcome, UnattendedRunError, INTERRUPTED,
+};
 
 /// Which hosts a job runs on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,6 +263,10 @@ pub struct PlannedFile {
     /// is still the one planned (#137).
     #[serde(skip)]
     modified: Option<std::time::SystemTime>,
+    /// Its SHA-256 when the plan pinned its content
+    /// ([`JobPlan::pin_file`], #159): the run refuses to send other bytes.
+    #[serde(skip)]
+    sha256: Option<String>,
 }
 
 /// How many hosts a file job sends to at once when the run says nothing
@@ -1268,6 +1277,25 @@ pub enum SkipReason {
     /// to on this computer (#93): a job never sends it there unasked.
     #[error("{changes}: a job does not send its stored password to a new address; connect to it once from the Hosts view and confirm the address")]
     AddressChanged { changes: String },
+    /// A run with nobody to confirm it (#159, [`Unattended`]), and the
+    /// host is marked production: left out unless the run was told to
+    /// include production hosts.
+    #[error("it is marked production, and a run with nobody to confirm it leaves production hosts out unless it is told to include them")]
+    Production,
+    /// A run with nobody to confirm it (#159, [`Unattended`]), and the
+    /// host would be sent lines the command guard asks about (#120): left
+    /// out unless the run was told to send them.
+    #[error("the command guard asks before sending it {}, and a run with nobody to confirm it leaves the host out unless it is told to send them", quoted(.lines))]
+    Guarded { lines: Vec<String> },
+}
+
+/// `lines` quoted, joined: `"reload", "erase startup-config"`.
+fn quoted(lines: &[String]) -> String {
+    lines
+        .iter()
+        .map(|line| format!("{line:?}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 impl SkipReason {
@@ -1648,7 +1676,10 @@ pub fn plan_saved(
 }
 
 /// The hosts `target` names, each once, in order.
-fn target_hosts(workspace: &Workspace, target: &JobTarget) -> Result<Vec<HostId>, PlanError> {
+pub(crate) fn target_hosts(
+    workspace: &Workspace,
+    target: &JobTarget,
+) -> Result<Vec<HostId>, PlanError> {
     match target {
         JobTarget::Folder { path } => {
             let folder = workspace
@@ -2015,6 +2046,7 @@ fn local_file(path: &str) -> Result<PlannedFile, PlanError> {
         size: metadata.len(),
         path: full,
         modified: metadata.modified().ok(),
+        sha256: None,
     })
 }
 

@@ -179,3 +179,66 @@ secret <ws> <name>` prints `NamedSecret`, both pretty JSON, exit 1 with
   place), and an unapproved folder's id gets no profile; `credentials
   secret` and `netbox` read named secrets through `Secrets::with_places`,
   refused at an unapproved folder (`credentials.md`).
+
+- `run` and `backup` (#159, part 1; `src/jobs.rs`, behaviour in the core's
+  `job/unattended.rs`, see `jobs.md`): `enodix-cli run <ws> <saved job>
+  [limit] [--production] [--confirm-guarded] [--json]` and `enodix-cli
+  backup <ws> [limit] [same switches]`. Arguments by
+  `arguments_and_limit::<N>` in `main.rs` (now behind `workspace_and_limit`
+  too, messages unchanged: "no workspace folder given", "no saved job
+  given"); the switches are taken out first (`switches`, up to `--`; a
+  value or a second time is exit 2). Order: refused (exit 1) when
+  `ENODIX_JOB_TARGETS` is set ("a script job cannot run jobs"); the
+  workspace opened read-only, its problems as warnings; no workspace id →
+  exit 1 ("open it once in the app": the id is never written here); data
+  folders by `data_folders::located(data_folder(), local_folder())` (never
+  moved); `Preferences::load` for the guard preference and the git store;
+  `open_store` (app, keychain or vault as `credentials`: a vault and no
+  terminal is refused before anything is planned); `Profiles::new(..)
+  .with_places(LoginPlaces::in_data_folder(..))`; plan
+  (`plan_saved_within` / `target_of` + `plan(ConfigBackup)`), then
+  `JobPlan::unattended`; script and enrich steps refused ("only the app runs
+  for now"); `job::check` with `JobOptions { parallel: default_parallel,
+  configs, approvals: Approvals::in_data_folder }` (`previewed` and
+  `logins_as_of` left `None`, as the field docs say for a headless run); a
+  refused start keeps no run (summary with `run: null` and `error`, exit 1);
+  else `RunStore::begin` (app version = the cli's), `job::start` on a
+  `SessionManager::new(KnownHosts::in_data_folder(..))` in a 2-thread
+  runtime, every event to the recorder, `GitStore` and `Finished` kept.
+  Stdout: text (one line per host: done / failed / cancelled / skipped with
+  the reason, the version saved or "unchanged since", the git summary, a
+  hint naming `--production` / `--confirm-guarded` when such hosts were
+  left out) or `--json` `{ format: 1, workspace: {root, id}, job, step,
+  target, run, hosts: [{id, name, state, backup?}], skipped: [{id, name,
+  reason, message}], git?, ok, approval?, error? }`. Exit 0 when every host
+  that ran is done or already there; 1 when one failed or was cancelled
+  ("<n> of <m> hosts did not finish"), nothing could run or the start was
+  refused; skipped hosts do not count. Host keys: the engine refuses an
+  unknown or changed key per host (the known hosts are never written).
+  Tests `crates/cli/tests/jobs.rs`: a minimal device (`Device`: russh
+  server, password login, `<hostname># ` prompt, `terminal length`,
+  `show running-config`, `echo`, `clear ip bgp *`; `start_broken` knows
+  nothing; built-in platform `frr`), logins from an `AgentServer` in the
+  test (never the keychain or the user's agent): backup kept where the app
+  lists it (RunStore, ConfigStore) and unchanged the second time, a saved
+  job on its target and narrowed, a failed host (exit 1, others done),
+  production and guarded switches, unknown and changed host keys (failed,
+  no login, known hosts unchanged), a snippet with steps refused, a vault
+  with no terminal refused, the command line. Not verified: a real
+  scheduled task, cron or systemd timer (the guide's examples were not
+  run); a run while the app is open and asks for the logins.
+- `run` / `backup` follow-ups (#159 review): `--plan` (dry run: hosts with
+  `lines` and `guarded`, skipped, `digest` = `JobPlan::review_digest`,
+  exit 0; nothing connected or kept, logins read) and `--expect-digest <d>`
+  (refused, exit 1, both digests on stderr, when it differs; with `--plan`
+  the plan is printed with `expected` and exit 1). `--confirm-guarded`
+  without `--expect-digest` (outside `--plan`) is exit 2. With `--json`
+  every failure before the summary prints `{format: 1, error}` on stdout
+  (`with_json_errors`, usage errors after the switches are read too). A
+  `GitOutcome::Failed` makes `ok` false and exit 1 ("the git store
+  failed"). The run itself is `job::run_unattended` with
+  `tokio::signal::ctrl_c` as its stop (tokio `signal` feature). JSON field
+  names are written out with `#[serde(rename)]`, and
+  `the_json_summary_s_fields_are_a_contract` checks every field set and
+  the core values (`kind` tags). Not verified: Ctrl+C through the binary
+  (the core test stops `run_unattended` with a timer).

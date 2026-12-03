@@ -1,0 +1,1085 @@
+//! The headless binary's `run` and `backup` (#159): a saved job or a config
+//! backup through the core's job engine, with nobody to ask. The built
+//! binary runs against a temporary workspace and data folder; logins come
+//! from the core's credential agent served in this test process, as the
+//! running app serves them. A minimal device ([`Device`]: a password login,
+//! a shell with the prompt `<hostname># `, `terminal length`,
+//! `show running-config`, `echo` and a guarded `clear ip bgp *`) stands in
+//! for the hosts; the hosts use the built-in `frr` platform.
+//!
+//! What is checked is what a user sees: the exit status, the summary, the
+//! run and the config versions where the app would list them, the commands
+//! the device received, and the known hosts left as they were.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use enodix_core::configs::ConfigStore;
+use enodix_core::credentials::{
+    vault_file, AgentAccess, AgentEndpoint, AgentServer, CredentialProfile, CredentialStore,
+    KdfParams, MemoryStore, ProfileAuth, StoreContents, Vault,
+};
+use enodix_core::job::results::RunStore;
+use enodix_core::job::HostState;
+use enodix_core::workspace::HostId;
+use serde_json::Value;
+use tempfile::TempDir;
+
+const BINARY: &str = env!("CARGO_BIN_EXE_enodix-cli");
+const SCOPE: &str = "cli-jobs-test";
+/// The device's host key (the core's RSA test fixture's public key), as
+/// the app would have trusted it.
+const DEVICE_KEY: &str = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQCZkcvfK8OMup2sAEnf8XDRIomHqI2xAUiqsv9r8XwTcQgtU4YYl/Y3tBJFjUpEciAeo/RWWi0xY0uSJsDR03BTm8hl9Xt6mEYc4WFIdM/iWRiq/Bvsctze/g0eDf72MSneiB8VS5VLn5fEoHofnjSsMgYaoFNlAea+fGHcPXvCoP104XhU6TCpUOGvlvUaNEDWmzkENTFlrgiofSEU+Esc7HzgpBtsfpRaURx1kjjzzcVx6dTT5wliue5Iaw1d/sKL57L2GcN/Z4V8K17U6jXlzp/m56/v95yZJpeGZ4Pk5dbaVN30wqXBLzpMsWFeR4KBBjB3yE3x6b4CFpUnTfSn";
+
+struct Setup {
+    _temp: TempDir,
+    workspace: PathBuf,
+    data: PathBuf,
+}
+
+impl Setup {
+    /// A workspace with `files` (path, text) and an id, and an empty data
+    /// folder.
+    fn new(files: &[(&str, String)]) -> Self {
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("_workspace.yaml"), format!("id: {SCOPE}\n")).unwrap();
+        for (path, text) in files {
+            let file = workspace.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+        let data = temp.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        Self {
+            _temp: temp,
+            workspace,
+            data,
+        }
+    }
+
+    fn ws(&self) -> &str {
+        self.workspace.to_str().unwrap()
+    }
+
+    /// Runs the binary with `args` after the command and the workspace.
+    fn run(&self, command: &str, args: &[&str]) -> Output {
+        let mut all = vec![command, self.ws()];
+        all.extend_from_slice(args);
+        self.command(&all).output().unwrap()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(BINARY);
+        command
+            .args(args)
+            .env("ENODIX_DATA_DIR", &self.data)
+            .env("ENODIX_KEYCHAIN_PREFIX", "enodix-test-jobs-never-used")
+            .env_remove("ENODIX_JOB_TARGETS");
+        without_terminal(&mut command);
+        command
+    }
+
+    /// Serves the profile `lab` (the device's login) as the running app
+    /// would.
+    fn serve(&self) -> AgentServer {
+        let store = MemoryStore::new();
+        store
+            .put(
+                SCOPE,
+                &CredentialProfile {
+                    name: "lab".into(),
+                    username: "admin".into(),
+                    auth: ProfileAuth::Password {
+                        password: "s3cret".into(),
+                    },
+                    enable_secret: None,
+                },
+            )
+            .unwrap();
+        AgentServer::start(
+            AgentEndpoint::for_data_folder(&self.data),
+            Arc::new(store),
+            approving(SCOPE),
+        )
+        .unwrap()
+    }
+
+    /// Trusts `key` for 127.0.0.1 at each of `ports`, as the app would.
+    fn trust(&self, key: &str, ports: &[u16]) {
+        let lines: String = ports
+            .iter()
+            .map(|port| format!("[127.0.0.1]:{port} {key}\n"))
+            .collect();
+        fs::write(self.known_hosts(), lines).unwrap();
+    }
+
+    fn known_hosts(&self) -> PathBuf {
+        self.data.join("known_hosts")
+    }
+
+    /// The workspace's kept runs, newest first, as the app lists them.
+    fn runs(&self) -> Vec<enodix_core::job::results::StoredRun> {
+        RunStore::new(self.data.join("jobs"))
+            .list(SCOPE)
+            .unwrap()
+            .runs
+    }
+
+    /// How many config versions the app's history has for `host`.
+    fn versions(&self, host: &str) -> usize {
+        ConfigStore::new(self.data.join("configs"))
+            .versions(SCOPE, &HostId::new(host))
+            .map(|versions| versions.len())
+            .unwrap_or(0)
+    }
+}
+
+/// A host file for `device`.
+fn host(device: &Device, extra: &str) -> String {
+    format!(
+        "address: 127.0.0.1\nport: {}\nplatform: frr\ncredential_profile: lab\n{extra}",
+        device.port
+    )
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn json(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!("not JSON ({error}): {}\n{}", stdout(output), stderr(output))
+    })
+}
+
+/// The JSON summary's entry for the host `id`.
+fn entry<'a>(summary: &'a Value, list: &str, id: &str) -> &'a Value {
+    summary[list]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == id)
+        .unwrap_or_else(|| panic!("{id} not in {list}: {summary:#}"))
+}
+
+#[test]
+fn a_backup_keeps_its_run_and_the_versions_where_the_app_lists_them() {
+    let device = Device::start("r1");
+    let setup = Setup::new(&[
+        ("Site/r1.yaml", host(&device, "")),
+        ("Site/r2.yaml", host(&device, "")),
+        ("Other/r3.yaml", host(&device, "")),
+    ]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    let known_hosts = fs::read(setup.known_hosts()).unwrap();
+    let _app = setup.serve();
+
+    let output = setup.run("backup", &["--folder", "site", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let summary = json(&output);
+    assert_eq!(summary["format"], 1);
+    assert_eq!(summary["ok"], true);
+    assert_eq!(summary["job"], Value::Null);
+    assert_eq!(summary["step"]["kind"], "configBackup");
+    // The folder as the workspace writes it.
+    assert_eq!(summary["target"]["path"], "Site");
+    for id in ["Site/r1.yaml", "Site/r2.yaml"] {
+        let host = entry(&summary, "hosts", id);
+        assert_eq!(host["state"]["kind"], "done", "{summary:#}");
+        assert_eq!(host["backup"]["kind"], "saved", "{summary:#}");
+        assert_eq!(setup.versions(id), 1);
+    }
+    assert_eq!(summary["hosts"].as_array().unwrap().len(), 2);
+    assert_eq!(setup.versions("Other/r3.yaml"), 0);
+
+    // The run, as the app's Jobs view lists it.
+    let runs = setup.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(summary["run"], runs[0].id.as_str());
+    assert!(runs[0].ended.is_some());
+    assert!(runs[0]
+        .hosts
+        .iter()
+        .all(|host| host.state == HostState::Done));
+
+    // Again, as text: the same configuration is unchanged.
+    let output = setup.run("backup", &["--folder", "Site"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("Ran the config backup on 2 hosts"), "{text}");
+    assert!(text.contains("unchanged since"), "{text}");
+    assert_eq!(setup.versions("Site/r1.yaml"), 1);
+    assert_eq!(setup.runs().len(), 2);
+
+    // Nothing was trusted on the way.
+    assert_eq!(fs::read(setup.known_hosts()).unwrap(), known_hosts);
+}
+
+#[test]
+fn a_saved_job_runs_on_its_target_or_within_the_limit() {
+    let device = Device::start("r1");
+    let setup = Setup::new(&[
+        ("Site/r1.yaml", host(&device, "")),
+        ("Site/r2.yaml", host(&device, "")),
+        ("Other/r3.yaml", host(&device, "")),
+        ("_snippets.yaml", "Hello: echo hello from the job\n".into()),
+        (
+            "_jobs.yaml",
+            "Greet:\n  snippet: Hello\n  folder: Site\n".into(),
+        ),
+    ]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    let _app = setup.serve();
+
+    let output = setup.run("run", &["greet", "--host", "Site/r2.yaml"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains("Ran the saved job \"Greet\" on 1 host"),
+        "{text}"
+    );
+    assert!(text.contains("done      r2 (Site/r2.yaml)"), "{text}");
+    assert_eq!(device.received("echo hello from the job"), 1);
+    let runs = setup.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].hosts.len(), 1);
+    assert_eq!(runs[0].hosts[0].id, HostId::new("Site/r2.yaml"));
+
+    // Without a limit: the job's own target.
+    let output = setup.run("run", &["Greet", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let summary = json(&output);
+    assert_eq!(summary["job"], "Greet");
+    assert_eq!(summary["hosts"].as_array().unwrap().len(), 2);
+    assert_eq!(device.received("echo hello from the job"), 3);
+
+    // A limit wider than the job: still only the job's hosts.
+    let output = setup.run("run", &["Greet", "--folder", "", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(json(&output)["hosts"].as_array().unwrap().len(), 2);
+    // A limit that leaves none of its hosts, or names one there is not.
+    let output = setup.run("run", &["Greet", "--host", "Other/r3.yaml"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output)
+            .contains("none of the hosts of the saved job \"Greet\" is within the limit"),
+        "{}",
+        stderr(&output)
+    );
+    let output = setup.run("run", &["Greet", "--host", "Elsewhere.yaml"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(device.received("echo hello from the job"), 5);
+}
+
+#[test]
+fn a_host_that_fails_makes_the_exit_status_1_and_the_others_still_run() {
+    let device = Device::start("r1");
+    let broken = Device::start_broken("r2");
+    let setup = Setup::new(&[
+        ("Site/r1.yaml", host(&device, "")),
+        ("Site/r2.yaml", host(&broken, "")),
+        (
+            "_snippets.yaml",
+            "Hello: echo hello
+"
+            .into(),
+        ),
+        (
+            "_jobs.yaml",
+            "Greet:
+  snippet: Hello
+  folder: Site
+"
+            .into(),
+        ),
+    ]);
+    setup.trust(DEVICE_KEY, &[device.port, broken.port]);
+    let _app = setup.serve();
+
+    let output = setup.run("run", &["Greet", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("1 of 2 hosts did not finish"),
+        "{}",
+        stderr(&output)
+    );
+    let summary = json(&output);
+    assert_eq!(summary["ok"], false);
+    let failed = entry(&summary, "hosts", "Site/r2.yaml");
+    assert_eq!(failed["state"]["kind"], "failed", "{summary:#}");
+    assert!(
+        failed["state"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown command"),
+        "{summary:#}"
+    );
+    assert_eq!(
+        entry(&summary, "hosts", "Site/r1.yaml")["state"]["kind"],
+        "done"
+    );
+    // Kept, failure and all.
+    let runs = setup.runs();
+    assert_eq!(runs.len(), 1);
+    assert!(runs[0]
+        .hosts
+        .iter()
+        .any(|host| matches!(host.state, HostState::Failed { .. })));
+}
+
+#[test]
+fn production_hosts_run_only_with_the_production_switch() {
+    let device = Device::start("r1");
+    let production = Device::start("p1");
+    let setup = Setup::new(&[
+        ("Site/r1.yaml", host(&device, "")),
+        (
+            "Site/p1.yaml",
+            host(&production, "environment: production\n"),
+        ),
+    ]);
+    setup.trust(DEVICE_KEY, &[device.port, production.port]);
+    let _app = setup.serve();
+
+    let output = setup.run("backup", &["--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let summary = json(&output);
+    let skipped = entry(&summary, "skipped", "Site/p1.yaml");
+    assert_eq!(skipped["reason"]["kind"], "production");
+    assert!(
+        skipped["message"]
+            .as_str()
+            .unwrap()
+            .contains("marked production"),
+        "{summary:#}"
+    );
+    assert_eq!(summary["hosts"].as_array().unwrap().len(), 1);
+    assert_eq!(production.logins(), 0);
+    assert_eq!(setup.versions("Site/p1.yaml"), 0);
+    // Kept as skipped in the run.
+    assert_eq!(setup.runs()[0].skipped.len(), 1);
+
+    // As text, with the way to run them.
+    let output = setup.run("backup", &["--host", "Site/p1.yaml"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stdout(&output).contains("--production runs them"));
+    assert!(stderr(&output).contains("no host can run"));
+    assert_eq!(production.logins(), 0);
+
+    let output = setup.run("backup", &["--production", "--host", "Site/p1.yaml"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(setup.versions("Site/p1.yaml"), 1);
+}
+
+#[test]
+fn guarded_lines_are_sent_only_with_their_switch() {
+    let device = Device::start("r1");
+    let setup = Setup::new(&[
+        ("Site/r1.yaml", host(&device, "")),
+        ("_snippets.yaml", "Reset: clear ip bgp *\n".into()),
+        (
+            "_jobs.yaml",
+            "Reset:\n  snippet: Reset\n  folder: Site\n".into(),
+        ),
+    ]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    let _app = setup.serve();
+
+    let output = setup.run("run", &["Reset", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let summary = json(&output);
+    let skipped = entry(&summary, "skipped", "Site/r1.yaml");
+    assert_eq!(skipped["reason"]["kind"], "guarded", "{summary:#}");
+    assert_eq!(skipped["reason"]["lines"][0], "clear ip bgp *");
+    assert_eq!(summary["run"], Value::Null);
+    assert_eq!(summary["error"], "no host can run");
+    assert_eq!(device.received("clear ip bgp *"), 0);
+    assert!(setup.runs().is_empty());
+
+    // The yes to guarded lines is only taken for a plan someone looked at.
+    let output = setup.run("run", &["Reset", "--confirm-guarded"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("--expect-digest"),
+        "{}",
+        stderr(&output)
+    );
+
+    // The dry run: what would be sent, guarded lines marked, its digest;
+    // nothing connected to, nothing kept.
+    let output = setup.run("run", &["Reset", "--plan", "--confirm-guarded", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let plan = json(&output);
+    assert_eq!(
+        fields(&plan),
+        [
+            "digest",
+            "format",
+            "hosts",
+            "job",
+            "skipped",
+            "step",
+            "target",
+            "workspace"
+        ]
+    );
+    let host = entry(&plan, "hosts", "Site/r1.yaml");
+    assert_eq!(fields(host), ["address", "guarded", "id", "lines", "name"]);
+    assert_eq!(host["guarded"][0], "clear ip bgp *");
+    assert!(host["lines"]
+        .as_array()
+        .unwrap()
+        .contains(&Value::from("clear ip bgp *")));
+    let digest = plan["digest"].as_str().unwrap().to_string();
+    assert_eq!(device.logins(), 0);
+    assert!(setup.runs().is_empty());
+    let text = stdout(&setup.run("run", &["Reset", "--plan", "--confirm-guarded"]));
+    assert!(text.contains("> clear ip bgp *  (guarded)"), "{text}");
+    assert!(
+        text.contains(&format!("--expect-digest {digest}")),
+        "{text}"
+    );
+
+    let output = setup.run(
+        "run",
+        &["Reset", "--confirm-guarded", "--expect-digest", &digest],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(device.received("clear ip bgp *"), 1);
+
+    // A teammate edits the snippet: the scheduled line no longer runs it.
+    fs::write(
+        setup.workspace.join("_snippets.yaml"),
+        "Reset: reload
+",
+    )
+    .unwrap();
+    let output = setup.run(
+        "run",
+        &[
+            "Reset",
+            "--confirm-guarded",
+            "--expect-digest",
+            &digest,
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let said = stderr(&output);
+    assert!(
+        said.contains(&format!("expected digest {digest}, now ")),
+        "{said}"
+    );
+    assert_eq!(fields(&json(&output)), ["error", "format"]);
+    assert_eq!(device.received("reload"), 0);
+    assert_eq!(setup.runs().len(), 1);
+}
+
+/// The names of a JSON object's fields, sorted.
+fn fields(value: &Value) -> Vec<&str> {
+    let mut fields: Vec<&str> = value
+        .as_object()
+        .unwrap_or_else(|| panic!("not an object: {value:#}"))
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    fields
+}
+
+/// The JSON's field names and the core values in it are a contract (the
+/// Python bridge and scripts read them): a rename in the core breaks this.
+#[test]
+fn the_json_summary_s_fields_are_a_contract() {
+    let device = Device::start("r1");
+    let setup = Setup::new(&[
+        ("Site/r1.yaml", host(&device, "")),
+        (
+            "Site/p1.yaml",
+            host(
+                &device,
+                "environment: production
+",
+            ),
+        ),
+    ]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    let _app = setup.serve();
+
+    let output = setup.run("backup", &["--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let summary = json(&output);
+    assert_eq!(
+        fields(&summary),
+        [
+            "digest",
+            "format",
+            "hosts",
+            "job",
+            "ok",
+            "run",
+            "skipped",
+            "step",
+            "target",
+            "workspace"
+        ]
+    );
+    assert_eq!(fields(&summary["workspace"]), ["id", "root"]);
+    assert_eq!(summary["step"], serde_json::json!({"kind": "configBackup"}));
+    assert_eq!(
+        summary["target"],
+        serde_json::json!({"kind": "folder", "path": ""})
+    );
+    let host = entry(&summary, "hosts", "Site/r1.yaml");
+    assert_eq!(fields(host), ["backup", "id", "name", "state"]);
+    assert_eq!(host["state"], serde_json::json!({"kind": "done"}));
+    assert_eq!(fields(&host["backup"]), ["kind", "version"]);
+    assert_eq!(host["backup"]["kind"], "saved");
+    let skipped = entry(&summary, "skipped", "Site/p1.yaml");
+    assert_eq!(fields(skipped), ["id", "message", "name", "reason"]);
+    assert_eq!(skipped["reason"], serde_json::json!({"kind": "production"}));
+
+    // A failure before the summary is JSON too, with the same exit status.
+    let output = setup.run("backup", &["--folder", "Nowhere", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let error = json(&output);
+    assert_eq!(fields(&error), ["error", "format"]);
+    assert!(error["error"].as_str().unwrap().contains("Nowhere"));
+    let output = setup.run("backup", &["--json", "extra"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(fields(&json(&output)), ["error", "format"]);
+}
+
+/// A git store that cannot be used fails the run's exit status, though
+/// every configuration was kept.
+#[test]
+fn a_git_store_that_fails_makes_the_exit_status_1() {
+    let device = Device::start("r1");
+    let setup = Setup::new(&[("Site/r1.yaml", host(&device, ""))]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    // A file where the repository should be: never a usable repository.
+    let not_a_folder = setup.data.join("not-a-folder");
+    fs::write(
+        &not_a_folder,
+        "a file
+",
+    )
+    .unwrap();
+    fs::write(
+        setup.data.join("preferences.yaml"),
+        format!(
+            "config_git_repository: '{}'
+",
+            not_a_folder.display()
+        ),
+    )
+    .unwrap();
+    let _app = setup.serve();
+
+    let output = setup.run("backup", &["--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let summary = json(&output);
+    assert_eq!(summary["ok"], false);
+    assert_eq!(summary["git"]["kind"], "failed", "{summary:#}");
+    assert_eq!(
+        entry(&summary, "hosts", "Site/r1.yaml")["state"]["kind"],
+        "done"
+    );
+    assert!(
+        stderr(&output).contains("the git store failed"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(setup.versions("Site/r1.yaml"), 1);
+}
+
+#[test]
+fn an_untrusted_or_changed_host_key_fails_the_host_and_is_never_trusted() {
+    let device = Device::start("r1");
+    let stranger = Device::start("r9");
+    let setup = Setup::new(&[
+        ("Site/r1.yaml", host(&device, "")),
+        ("Site/r9.yaml", host(&stranger, "")),
+    ]);
+    // r9's port is not trusted at all.
+    setup.trust(DEVICE_KEY, &[device.port]);
+    let known_hosts = fs::read(setup.known_hosts()).unwrap();
+    let _app = setup.serve();
+
+    let output = setup.run("backup", &["--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let summary = json(&output);
+    assert_eq!(
+        entry(&summary, "hosts", "Site/r1.yaml")["state"]["kind"],
+        "done"
+    );
+    let refused = entry(&summary, "hosts", "Site/r9.yaml");
+    assert_eq!(refused["state"]["kind"], "failed");
+    let reason = refused["state"]["reason"].as_str().unwrap();
+    assert!(reason.contains("host key"), "{reason}");
+    assert_eq!(stranger.logins(), 0);
+    assert_eq!(fs::read(setup.known_hosts()).unwrap(), known_hosts);
+
+    // A key that changed: the app trusted another one for the address.
+    setup.trust(&other_key(), &[device.port]);
+    let known_hosts = fs::read(setup.known_hosts()).unwrap();
+    let output = setup.run("backup", &["--host", "Site/r1.yaml", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let summary = json(&output);
+    let refused = entry(&summary, "hosts", "Site/r1.yaml");
+    assert_eq!(refused["state"]["kind"], "failed");
+    let reason = refused["state"]["reason"].as_str().unwrap();
+    assert!(reason.contains("host key"), "{reason}");
+    assert_eq!(device.logins(), 1, "only the first run logged in");
+    assert_eq!(fs::read(setup.known_hosts()).unwrap(), known_hosts);
+}
+
+#[test]
+fn a_snippet_with_steps_is_refused_as_in_the_app() {
+    let device = Device::start("r1");
+    let setup = Setup::new(&[
+        ("Site/r1.yaml", host(&device, "")),
+        (
+            "_snippets.yaml",
+            "Save:\n  steps:\n    - write memory\n".into(),
+        ),
+        (
+            "_jobs.yaml",
+            "Save:\n  snippet: Save\n  folder: Site\n".into(),
+        ),
+    ]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    let _app = setup.serve();
+
+    let output = setup.run("run", &["Save"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stderr(&output).contains("has steps"), "{}", stderr(&output));
+    assert_eq!(device.logins(), 0);
+    assert!(setup.runs().is_empty());
+}
+
+#[test]
+fn a_vault_nobody_can_unlock_here_is_refused() {
+    let device = Device::start("r1");
+    let setup = Setup::new(&[("Site/r1.yaml", host(&device, ""))]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    drop(
+        Vault::create_with(
+            &vault_file(&setup.data),
+            "password",
+            KdfParams {
+                memory_kib: 8 * 1024,
+                iterations: 1,
+                parallelism: 1,
+            },
+            StoreContents::default(),
+        )
+        .unwrap(),
+    );
+    // No app runs, and there is no terminal to ask on.
+    let output = setup.run("backup", &[]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stderr(&output).contains("vault"), "{}", stderr(&output));
+    assert_eq!(device.logins(), 0);
+    assert!(setup.runs().is_empty());
+}
+
+#[test]
+fn what_it_refuses_before_running_anything() {
+    let setup = Setup::new(&[
+        ("Site/r1.yaml", "address: 127.0.0.1\nplatform: frr\n".into()),
+        ("_snippets.yaml", "Hello: echo hello\n".into()),
+        (
+            "_jobs.yaml",
+            "Greet:\n  snippet: Hello\n  folder: Site\n".into(),
+        ),
+    ]);
+    // Logins would come from the app (never the keychain here).
+    let _app = setup.serve();
+    let usage = |args: &[&str], message: &str| {
+        let output = setup.command(args).output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains(message),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    };
+    let ws = setup.ws();
+    usage(&["run", ws], "no saved job given");
+    usage(&["run"], "no workspace folder given");
+    usage(&["backup", ws, "extra"], "unexpected argument");
+    usage(&["backup", ws, "--json=yes"], "--json takes no value");
+    usage(
+        &["backup", ws, "--production", "--production"],
+        "given twice",
+    );
+    usage(&["backup", ws, "--everything"], "unknown option");
+    usage(
+        &["run", ws, "Greet", "--folder", "Site", "--host", "x"],
+        "only one of",
+    );
+
+    let error = |args: &[&str], message: &str| {
+        let output = setup.command(args).output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains(message),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    };
+    error(&["run", ws, "Nothing"], "Nothing");
+    error(&["backup", ws, "--folder", "Nowhere"], "Nowhere");
+    // From a script job: never.
+    let output = setup
+        .command(&["backup", ws])
+        .env("ENODIX_JOB_TARGETS", setup.data.join("targets.json"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("a script job cannot run jobs"));
+
+    // A workspace the app never opened has no id: nothing is written into
+    // it to make one.
+    fs::remove_file(setup.workspace.join("_workspace.yaml")).unwrap();
+    error(&["backup", ws], "has no workspace id yet");
+    assert!(!setup.workspace.join("_workspace.yaml").exists());
+    assert!(!setup.data.join("jobs").exists());
+}
+
+#[test]
+fn the_help_lists_the_commands() {
+    let output = Command::new(BINARY).arg("--help").output().unwrap();
+    let help = stdout(&output);
+    assert!(
+        help.contains("run <workspace folder> <saved job>"),
+        "{help}"
+    );
+    assert!(help.contains("backup <workspace folder>"), "{help}");
+    assert!(help.contains("--production"), "{help}");
+}
+
+/// An Ed25519 key that no server here has.
+fn other_key() -> String {
+    use russh::keys::ssh_key::public::{Ed25519PublicKey, KeyData};
+    let key = russh::keys::PublicKey::from(KeyData::Ed25519(Ed25519PublicKey([7; 32])));
+    key.to_openssh().unwrap()
+}
+
+/// What the app answers for every request to its credential agent: yes.
+fn approving(scope: &str) -> Arc<AgentAccess> {
+    let access = AgentAccess::open_to(scope);
+    let answering = Arc::downgrade(&access);
+    access.on_question(move |question| {
+        if let Some(access) = answering.upgrade() {
+            access.answer_question(question.id, true);
+        }
+        true
+    });
+    access
+}
+
+#[cfg(windows)]
+fn without_terminal(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    // CREATE_NO_WINDOW: the process gets no console at all.
+    command.creation_flags(0x0800_0000);
+}
+
+#[cfg(unix)]
+fn without_terminal(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setsid is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+}
+
+/// A network device over SSH, as small as a job needs: the login
+/// `admin`/`s3cret`, a shell that echoes what is typed and shows
+/// `<hostname># ` after each line. It knows `terminal length <n>`
+/// (nothing), `show running-config`, `echo <text>` and `clear ip bgp *`;
+/// anything else prints `% Unknown command: <line>`. Its host key is
+/// [`DEVICE_KEY`]. Stops when dropped.
+struct Device {
+    port: u16,
+    seen: Seen,
+    _runtime: tokio::runtime::Runtime,
+}
+
+/// What the device saw: the logins and every line typed.
+#[derive(Clone, Default)]
+struct Seen {
+    logins: Arc<Mutex<usize>>,
+    lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl Device {
+    fn start(hostname: &str) -> Self {
+        Self::started(hostname, false)
+    }
+
+    /// A device that knows no command but `terminal length`.
+    fn start_broken(hostname: &str) -> Self {
+        Self::started(hostname, true)
+    }
+
+    fn started(hostname: &str, broken: bool) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let key = russh::keys::load_secret_key(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../core/tests/fixtures/keys/rsa_client"
+            ),
+            None,
+        )
+        .unwrap();
+        let config = Arc::new(russh::server::Config {
+            auth_rejection_time: Duration::ZERO,
+            keys: vec![key],
+            ..Default::default()
+        });
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Seen::default();
+        let shared = seen.clone();
+        let hostname = hostname.to_string();
+        runtime.spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let config = config.clone();
+                let shell = Shell {
+                    hostname: hostname.clone(),
+                    broken,
+                    seen: shared.clone(),
+                    typed: Vec::new(),
+                    after_cr: false,
+                };
+                tokio::spawn(async move {
+                    if let Ok(session) = russh::server::run_stream(config, socket, shell).await {
+                        let _ = session.await;
+                    }
+                });
+            }
+        });
+        Self {
+            port,
+            seen,
+            _runtime: runtime,
+        }
+    }
+
+    fn logins(&self) -> usize {
+        *self.seen.logins.lock().unwrap()
+    }
+
+    /// How many times `line` was typed.
+    fn received(&self, line: &str) -> usize {
+        self.seen
+            .lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|typed| typed.as_str() == line)
+            .count()
+    }
+}
+
+struct Shell {
+    hostname: String,
+    broken: bool,
+    seen: Seen,
+    typed: Vec<u8>,
+    after_cr: bool,
+}
+
+impl Shell {
+    fn prompt(&self) -> Vec<u8> {
+        format!("{}# ", self.hostname).into_bytes()
+    }
+
+    /// What the device answers to `line`, then its prompt.
+    fn answer(&self, line: &str) -> Vec<u8> {
+        let mut out = String::new();
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("terminal length") {
+        } else if self.broken {
+            out.push_str(&format!("% Unknown command: {line}\r\n"));
+        } else if line == "show running-config" {
+            out.push_str(&format!(
+                "Building configuration...\r\n\r\nhostname {}\r\ninterface lo\r\nend\r\n",
+                self.hostname
+            ));
+        } else if let Some(text) = line.strip_prefix("echo ") {
+            out.push_str(text);
+            out.push_str("\r\n");
+        } else if line == "clear ip bgp *" {
+            out.push_str("cleared\r\n");
+        } else {
+            out.push_str(&format!("% Unknown command: {line}\r\n"));
+        }
+        let mut bytes = out.into_bytes();
+        bytes.extend(self.prompt());
+        bytes
+    }
+}
+
+impl russh::server::Handler for Shell {
+    type Error = russh::Error;
+
+    async fn auth_password(
+        &mut self,
+        user: &str,
+        password: &str,
+    ) -> Result<russh::server::Auth, Self::Error> {
+        Ok(if user == "admin" && password == "s3cret" {
+            *self.seen.logins.lock().unwrap() += 1;
+            russh::server::Auth::Accept
+        } else {
+            russh::server::Auth::reject()
+        })
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: russh::Channel<russh::server::Msg>,
+        reply: russh::server::ChannelOpenHandle,
+        _session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn pty_request(
+        &mut self,
+        channel: russh::ChannelId,
+        _term: &str,
+        _col_width: u32,
+        _row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _modes: &[(russh::Pty, u32)],
+        session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: russh::ChannelId,
+        session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        session.data(channel, self.prompt())
+    }
+
+    async fn data(
+        &mut self,
+        channel: russh::ChannelId,
+        data: &[u8],
+        session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        let mut out = Vec::new();
+        for &byte in data {
+            let after_cr = std::mem::replace(&mut self.after_cr, byte == b'\r');
+            match byte {
+                b'\n' if after_cr => {}
+                b'\r' | b'\n' => {
+                    let line = String::from_utf8_lossy(&self.typed).into_owned();
+                    self.typed.clear();
+                    out.extend_from_slice(b"\r\n");
+                    if !line.trim().is_empty() {
+                        self.seen
+                            .lines
+                            .lock()
+                            .unwrap()
+                            .push(line.trim().to_string());
+                    }
+                    out.extend(self.answer(&line));
+                }
+                byte => {
+                    self.typed.push(byte);
+                    out.push(byte);
+                }
+            }
+        }
+        if !out.is_empty() {
+            session.data(channel, out)?;
+        }
+        Ok(())
+    }
+}
+
+/// More of the JSON contract: a snippet step, a failed host's state and a
+/// guarded host's reason, as scripts read them.
+#[test]
+fn the_json_shapes_of_a_snippet_a_failure_and_guarded_lines_are_a_contract() {
+    let broken = Device::start_broken("r2");
+    let setup = Setup::new(&[
+        ("Site/r2.yaml", host(&broken, "")),
+        ("Site/r3.yaml", host(&broken, "")),
+        ("_snippets.yaml", "Mixed: \"{{line}}\"\n".into()),
+        (
+            "_jobs.yaml",
+            "Mixed:\n  snippet: Mixed\n  folder: Site\n".into(),
+        ),
+    ]);
+    fs::write(
+        setup.workspace.join("Site/r2.yaml"),
+        host(&broken, "custom:\n  line: echo hello\n"),
+    )
+    .unwrap();
+    fs::write(
+        setup.workspace.join("Site/r3.yaml"),
+        host(&broken, "custom:\n  line: clear ip bgp *\n"),
+    )
+    .unwrap();
+    setup.trust(DEVICE_KEY, &[broken.port]);
+    let _app = setup.serve();
+
+    let output = setup.run("run", &["Mixed", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let summary = json(&output);
+    assert_eq!(
+        summary["step"],
+        serde_json::json!({"kind": "snippet", "name": "Mixed", "answers": {}, "carryOn": false})
+    );
+    let failed = entry(&summary, "hosts", "Site/r2.yaml");
+    assert_eq!(fields(&failed["state"]), ["kind", "reason"]);
+    assert_eq!(failed["state"]["kind"], "failed");
+    assert!(failed["state"]["reason"].is_string());
+    let guarded = entry(&summary, "skipped", "Site/r3.yaml");
+    assert_eq!(
+        guarded["reason"],
+        serde_json::json!({"kind": "guarded", "lines": ["clear ip bgp *"]})
+    );
+}

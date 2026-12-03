@@ -17,7 +17,7 @@ enodix-core = { path = "../core" }
 rpassword = "7"
 serde = "1"
 serde_json = "1"
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
 zeroize = "1"
 
 # Whether there is a console to ask for the master password on, on a
@@ -32,7 +32,7 @@ socket2 = { version = "0.6.5", features = ["all"] }
 # A jump host for the tunnel tests.
 russh = { workspace = true }
 tempfile = "3"
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
 
 # A process without a controlling terminal, for the "no terminal" checks.
 [target.'cfg(unix)'.dev-dependencies]

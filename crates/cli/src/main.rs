@@ -18,6 +18,7 @@ use enodix_core::known_hosts::KnownHosts;
 use enodix_core::workspace::{folder_kind, FolderKind, Workspace};
 
 mod credentials;
+mod jobs;
 mod netbox;
 mod tunnel;
 
@@ -37,6 +38,10 @@ Usage:
   {NAME} netbox preview|apply <workspace folder> --url <address> --token-secret <name>
                 [--nautobot] [--site <slug>...] [--role <slug>...] [--tag <slug>...]
                 [--status <name>...] [--folder <path>] [--ca-file <pem file>] [--update]
+  {NAME} run <workspace folder> <saved job> [--folder <path> | --filter <name> | --host <id>...]
+                [--production] [--plan] [--expect-digest <digest> [--confirm-guarded]] [--json]
+  {NAME} backup <workspace folder> [--folder <path> | --filter <name> | --host <id>...]
+                [--production] [--plan] [--expect-digest <digest> [--confirm-guarded]] [--json]
   {NAME} clear-keychain --yes
   {NAME} --approval-from-stdin <command> <arguments>
   {NAME} --help | --version
@@ -82,6 +87,23 @@ netbox      reads the devices of a NetBox (or, with --nautobot, a Nautobot) at
             into. The address must be https (plain http only for this
             computer) and its certificate is always checked: --ca-file adds a
             PEM file of certificates to trust.
+run         runs a saved job of the workspace (a snippet, sending or fetching
+            a file; not a Python script) as {PRODUCT} would, with no window:
+            on its own target, or on those of its hosts the limit names.
+backup      backs up the configuration of the hosts in the limit (all of
+            them without one), as {PRODUCT}'s config backup does.
+            Both keep the run with {PRODUCT}'s runs and the configurations in
+            its config history, and print a summary (--json: as JSON). Nobody
+            is asked anything: production hosts are left out unless
+            --production is given, and hosts the command guard would ask about
+            unless --confirm-guarded is, which is only taken with
+            --expect-digest; a host whose key {PRODUCT} has not trusted, or
+            whose key changed, fails with the reason. --plan only shows what
+            would run (each host's lines) and the plan's digest, connecting to
+            nothing; --expect-digest <digest> refuses a run whose plan has
+            another (a snippet, the job or the hosts changed): give it to every
+            scheduled run. Exit status 1 when a host failed, nothing could run,
+            the git store failed or the digest differs.
 clear-keychain
             removes every credential profile and named secret {PRODUCT}
             keeps in the system keychain, of every workspace, and says how
@@ -154,6 +176,8 @@ fn run(args: &[String]) -> Result<(), Failure> {
         Some("secret") => credentials::secret(&args[1..]),
         Some("tunnel") => tunnel::run(&args[1..]),
         Some("netbox") => netbox::run(&args[1..]),
+        Some("run") => jobs::run(&args[1..]),
+        Some("backup") => jobs::backup(&args[1..]),
         Some("clear-keychain") => credentials::clear_keychain(&args[1..]),
         Some(other) => Err(Failure::Usage(format!("unknown command {other:?}"))),
     }
@@ -241,7 +265,17 @@ pub(crate) fn scoped_export(args: &[String]) -> Result<(Workspace, InventoryExpo
 /// `<workspace> [--folder <path> | --filter <name> | --host <id>...]`, as
 /// `inventory` and `tunnel` take them.
 pub(crate) fn workspace_and_limit(args: &[String]) -> Result<(&str, Limit), Failure> {
-    let mut root: Option<&str> = None;
+    let ([root], limit) = arguments_and_limit(args, ["workspace folder"])?;
+    Ok((root, limit))
+}
+
+/// `N` arguments (named `names`, in order) and a limit
+/// (`[--folder <path> | --filter <name> | --host <id>...]`), in any order.
+pub(crate) fn arguments_and_limit<'a, const N: usize>(
+    args: &'a [String],
+    names: [&str; N],
+) -> Result<([&'a str; N], Limit), Failure> {
+    let mut given: Vec<&str> = Vec::with_capacity(N);
     let mut folder: Option<&str> = None;
     let mut filter: Option<&str> = None;
     let mut hosts: Vec<String> = Vec::new();
@@ -249,9 +283,10 @@ pub(crate) fn workspace_and_limit(args: &[String]) -> Result<(&str, Limit), Fail
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if options_ended || !arg.starts_with('-') {
-            if root.replace(arg.as_str()).is_some() {
+            if given.len() == N {
                 return Err(Failure::Usage(format!("unexpected argument {arg:?}")));
             }
+            given.push(arg.as_str());
             continue;
         }
         if arg == END_OF_OPTIONS {
@@ -267,7 +302,10 @@ pub(crate) fn workspace_and_limit(args: &[String]) -> Result<(&str, Limit), Fail
             _ => return Err(unknown_option(arg)),
         }
     }
-    let root = root.ok_or_else(|| Failure::Usage("no workspace folder given".into()))?;
+    if let Some(missing) = names.get(given.len()) {
+        return Err(Failure::Usage(format!("no {missing} given")));
+    }
+    let given: [&str; N] = given.try_into().expect("exactly N arguments");
     let limit = match (folder, filter, hosts.is_empty()) {
         (None, None, true) => Limit::All,
         (Some(folder), None, true) => Limit::Folder(folder.to_owned()),
@@ -279,7 +317,7 @@ pub(crate) fn workspace_and_limit(args: &[String]) -> Result<(&str, Limit), Fail
             ))
         }
     };
-    Ok((root, limit))
+    Ok((given, limit))
 }
 
 /// The hosts of the script job this process runs for, if it runs for one

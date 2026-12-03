@@ -312,7 +312,7 @@ pub fn export_within(
 }
 
 /// The ids of the hosts `limit` names, in export order.
-fn selected(workspace: &Workspace, limit: &Limit) -> Result<Vec<HostId>, ExportError> {
+pub(crate) fn selected(workspace: &Workspace, limit: &Limit) -> Result<Vec<HostId>, ExportError> {
     match limit {
         Limit::All => Ok(sorted(hosts_below(workspace.tree()))),
         Limit::Folder(path) => {
@@ -372,7 +372,7 @@ fn hosts_below(folder: &Folder) -> Vec<HostId> {
 
 /// The folder at `path` below `root`: each name (trimmed) matched exactly,
 /// else ignoring case.
-fn find_folder<'a>(root: &'a Folder, path: &str) -> Option<&'a Folder> {
+pub(crate) fn find_folder<'a>(root: &'a Folder, path: &str) -> Option<&'a Folder> {
     path.split(['/', '\\'])
         .map(str::trim)
         .filter(|name| !name.is_empty())

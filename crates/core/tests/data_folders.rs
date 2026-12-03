@@ -20,10 +20,10 @@ use std::time::{Duration, Instant};
 use enodix_core::configs::ConfigStore;
 use enodix_core::credentials::KeychainStore;
 use enodix_core::data_folders::{
-    name_in_use, remove_left_environment, settle, settle_with, stub_text, take_over, DataFolders,
-    Former, NameFolders, NameInUse, NameStep, NoticeKind, SettleOptions, Step, TakenOver, Takeover,
-    CONFIGS, FOLDERS, FORMER_IDENTIFIERS, JOBS, MARKER, MOVED, MOVING_LOCK, PYTHON, RUNNING_LOCK,
-    WEBVIEW_FOLDER,
+    located, name_in_use, remove_left_environment, settle, settle_with, stub_text, take_over,
+    DataFolders, Former, NameFolders, NameInUse, NameStep, NoticeKind, SettleOptions, Step,
+    TakenOver, Takeover, CONFIGS, FOLDERS, FORMER_IDENTIFIERS, JOBS, MARKER, MOVED, MOVING_LOCK,
+    PYTHON, RUNNING_LOCK, WEBVIEW_FOLDER,
 };
 use enodix_core::job::results::RunStore;
 use enodix_core::python::{environment_interpreter, PythonChoice, Setup};
@@ -2444,5 +2444,39 @@ fn the_vault_s_record_moves_with_the_local_folder() {
     assert_eq!(
         fs::read_to_string(names.current.local.join(VAULT_RECORD_FILE)).unwrap(),
         record
+    );
+}
+
+/// Where the headless binary finds the data (#159): looking only, it
+/// names the folders the app would use, before and after the move, and
+/// changes nothing on the way (no lock file, no move).
+#[test]
+fn located_names_where_the_data_is_and_moves_nothing() {
+    let folders = Folders::new().with_old_data(2);
+    let before = (tree(&folders.settings), tree(&folders.local));
+    let found = located(&folders.settings, &folders.local);
+    assert_eq!(found.configs, folders.settings.join(CONFIGS));
+    assert_eq!(found.jobs, folders.settings.join(JOBS));
+    assert_eq!(found.settings, folders.settings);
+    assert_eq!((tree(&folders.settings), tree(&folders.local)), before);
+    assert!(!folders.local.join(MOVING_LOCK).exists());
+    assert!(!folders.local.join(RUNNING_LOCK).exists());
+
+    // Once the app has moved it: the local folder.
+    drop(folders.settle(false));
+    let found = located(&folders.settings, &folders.local);
+    assert!(moved_to_local(&found, &folders.local));
+    check_stores_read(&found);
+
+    // Nothing anywhere yet: the local folder, where the app would make it.
+    let fresh = Folders::new();
+    let found = located(&fresh.settings, &fresh.local);
+    assert!(moved_to_local(&found, &fresh.local));
+    assert!(!fresh.local.join(CONFIGS).exists());
+
+    // One folder for both (ENODIX_DATA_DIR, Linux).
+    assert_eq!(
+        located(&fresh.settings, &fresh.settings),
+        DataFolders::in_one(&fresh.settings)
     );
 }
