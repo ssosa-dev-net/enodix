@@ -6541,6 +6541,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
 /// nothing: a script's processes end with the app all the same, see
 /// `enodix_core::job`.)
 fn end_with_the_app(app: &AppHandle) {
+    tftp::stop_on_exit(app);
     let until = std::time::Instant::now() + job::APP_CLOSE_WAIT;
     let setup = app.state::<Arc<python::PythonSetup>>().cancel_running();
     let left = app

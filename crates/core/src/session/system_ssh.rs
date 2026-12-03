@@ -688,7 +688,7 @@ fn loopback_listener() -> io::Result<std::net::TcpListener> {
 /// `SO_EXCLUSIVEADDRUSE`: no other socket may bind the same address, not
 /// even one that asks for `SO_REUSEADDR`.
 #[cfg(windows)]
-fn exclusive_address_use(socket: &socket2::Socket) -> io::Result<()> {
+pub(crate) fn exclusive_address_use(socket: &socket2::Socket) -> io::Result<()> {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{
         setsockopt, SOCKET, SOCKET_ERROR, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,

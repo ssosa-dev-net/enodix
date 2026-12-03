@@ -102,3 +102,37 @@ fn a_server_limited_to_the_open_sessions_answers_no_one_without_them() {
     );
     app.call("tftp_stop", json!({}));
 }
+
+#[test]
+fn two_starts_at_once_give_one_server() {
+    let app = TestApp::start();
+    let folder = TempDir::new().unwrap();
+    let start = json!({
+        "folder": folder.path(),
+        "address": "127.0.0.1",
+        "port": 0,
+        "minutes": 1,
+        "allowWrite": false,
+        "anyAddress": true,
+    });
+    let first = app.invoke_later("tftp_start", start.clone());
+    let second = app.invoke_later("tftp_start", start);
+    let answers = [first, second].map(|answered| {
+        match answered.recv_timeout(Duration::from_secs(10)).unwrap() {
+            tauri::ipc::InvokeResponse::Ok(_) => Ok(()),
+            tauri::ipc::InvokeResponse::Err(error) => Err(error.0.to_string()),
+        }
+    });
+    assert_eq!(
+        answers.iter().filter(|answer| answer.is_ok()).count(),
+        1,
+        "{answers:?}"
+    );
+    assert!(answers.iter().any(|answer| answer
+        .as_ref()
+        .is_err_and(|error| error.contains("running already"))));
+    let offer = app.call("tftp_offer", json!({}));
+    assert_eq!(offer["maxTotalUpload"], 1024 * 1024 * 1024);
+    assert_eq!(offer["maxUploadFiles"], 200);
+    app.call("tftp_stop", json!({}));
+}

@@ -154,7 +154,7 @@
           Listening on <strong data-tftp-address>{running.address}</strong>,
           serving <span class="path">{running.folder}</span>,
           {running.allowWrite
-            ? `uploads allowed (up to ${bytesText(running.maxUpload)}, never replacing a file)`
+            ? `uploads allowed (up to ${bytesText(running.maxUpload)} each, ${bytesText(running.maxTotalUpload)} and ${running.maxUploadFiles} files in all, never replacing a file; ${running.uploadedFiles} taken, ${bytesText(running.uploadedBytes)})`
             : "read only"}.
         </p>
         <p data-tftp-peers>
@@ -174,7 +174,11 @@
             1
               ? ""
               : "s"} going on{/if}{#if running.dropped > 0}; {running.dropped}
-            requests ignored for coming too fast{/if}.
+            requests ignored for coming too fast{/if}{#if running.notAllowed > 0};
+            {running.notAllowed}
+            from addresses not allowed, unanswered{/if}{#if running.partialsRemoved > 0};
+            {running.partialsRemoved}
+            partial uploads of an earlier run removed{/if}.
         </p>
         <div class="buttons">
           <button
@@ -269,8 +273,12 @@
             name="tftp-allow-write"
             bind:checked={allowWrite}
           />
-          Let devices send files into the folder (never replacing one, up to
-          {bytesText(offer?.maxUpload ?? 64 * 1024 * 1024)})
+          <span data-tftp-upload-limits
+            >Let devices send files into the folder (never replacing one, up to {bytesText(
+              offer?.maxUpload ?? 64 * 1024 * 1024,
+            )} each, {bytesText(offer?.maxTotalUpload ?? 1024 * 1024 * 1024)} and
+            {offer?.maxUploadFiles ?? 200} files in all)</span
+          >
         </label>
         <div class="buttons">
           <button type="submit" data-tftp-start disabled={busy || !offer}

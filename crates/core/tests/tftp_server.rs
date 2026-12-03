@@ -195,7 +195,7 @@ async fn the_block_size_transfer_size_and_timeout_options_are_answered() {
     let (data, acknowledged) = tftp::get_with(
         server.address(),
         "ios.bin",
-        &[("blksize", "4"), ("timeout", "999"), ("windowsize", "8")],
+        &[("blksize", "4"), ("timeout", "11"), ("windowsize", "8")],
     )
     .await
     .unwrap();
@@ -614,7 +614,8 @@ async fn a_device_that_stops_answering_is_given_up_and_its_upload_removed() {
     block.extend_from_slice(&content(512));
     writer.send_to(&block, port).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(folder.served.join("half.cfg").exists());
+    assert!(folder.served.join("half.cfg.enodix-partial").exists());
+    assert!(!folder.served.join("half.cfg").exists());
 
     let failed = settled(&server, "image.bin").await;
     assert!(
@@ -625,7 +626,8 @@ async fn a_device_that_stops_answering_is_given_up_and_its_upload_removed() {
         settled(&server, "half.cfg").await,
         TftpOutcome::Failed { .. }
     ));
-    assert!(!folder.served.join("half.cfg").exists());
+    assert!(!folder.served.join("half.cfg.enodix-partial").exists());
+    assert_eq!(fs::read_dir(&folder.served).unwrap().count(), 1);
     assert_eq!(server.status().transfers, 0);
 }
 
@@ -764,4 +766,164 @@ fn the_machine_has_addresses_and_one_faces_each_device() {
         address_facing("127.0.0.1".parse().unwrap()),
         Some("127.0.0.1".parse().unwrap())
     );
+}
+
+#[tokio::test]
+async fn uploads_together_are_capped_in_bytes_and_in_files() {
+    let folder = folder();
+    let mut options = options(&folder, Peers::Any);
+    options.allow_write = true;
+    options.max_total_upload = 3000;
+    options.max_upload_files = 2;
+    let server = start(options).await;
+    let status = server.status();
+    assert_eq!(
+        (status.max_total_upload, status.max_upload_files),
+        (3000, 2)
+    );
+
+    tftp::put(server.address(), "one.cfg", &content(2000))
+        .await
+        .unwrap();
+    // Announced past what is left: refused before a file is made.
+    let failure = tftp::put_with(
+        server.address(),
+        "big.cfg",
+        &content(10),
+        &[("tsize", "1500")],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(failure.code(), Some(DISK_FULL));
+    assert!(refused(&settled(&server, "big.cfg").await).contains("left of the server's total"));
+    // Not announced: stopped at the total, removed, and given back.
+    let failure = tftp::put(server.address(), "two.cfg", &content(1500))
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code(), Some(DISK_FULL));
+    assert!(!folder.served.join("two.cfg").exists());
+    let status = server.status();
+    assert_eq!((status.uploaded_bytes, status.uploaded_files), (2000, 1));
+
+    tftp::put(server.address(), "three.cfg", &content(500))
+        .await
+        .unwrap();
+    let failure = tftp::put(server.address(), "four.cfg", b"x")
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code(), Some(DISK_FULL));
+    assert!(refused(&settled(&server, "four.cfg").await).contains("2 uploads"));
+    let status = server.status();
+    assert_eq!((status.uploaded_bytes, status.uploaded_files), (2500, 2));
+    let mut names: Vec<_> = fs::read_dir(&folder.served)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["one.cfg", "three.cfg"]);
+}
+
+#[tokio::test]
+async fn partial_uploads_left_behind_are_removed_at_start_and_never_served() {
+    let folder = folder();
+    fs::create_dir(folder.served.join("backups")).unwrap();
+    fs::write(folder.served.join("r1.cfg.enodix-partial"), b"half").unwrap();
+    fs::write(
+        folder
+            .served
+            .join("backups")
+            .join("r2 (2).cfg.enodix-partial"),
+        b"half",
+    )
+    .unwrap();
+    fs::write(folder.served.join("r1.cfg"), b"whole").unwrap();
+    let server = start(options(&folder, Peers::Any)).await;
+
+    assert_eq!(server.status().partials_removed, 2);
+    assert!(!folder.served.join("r1.cfg.enodix-partial").exists());
+    assert!(!folder
+        .served
+        .join("backups")
+        .join("r2 (2).cfg.enodix-partial")
+        .exists());
+    assert_eq!(fs::read(folder.served.join("r1.cfg")).unwrap(), b"whole");
+
+    fs::write(folder.served.join("r3.cfg.enodix-partial"), b"half").unwrap();
+    let failure = tftp::get(server.address(), "r3.cfg.enodix-partial")
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code(), Some(ACCESS));
+}
+
+#[tokio::test]
+async fn an_upload_onto_a_link_never_writes_through_it() {
+    let folder = folder();
+    let secret = folder.outside.join("secret.txt");
+    let linked = file_link(&secret, &folder.served.join("r1.cfg"));
+    let elsewhere = folder.outside.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    folder_link(&elsewhere, &folder.served.join("backups"));
+    let mut options = options(&folder, Peers::Any);
+    options.allow_write = true;
+    let server = start(options).await;
+
+    // A link (junction) in the middle: refused.
+    let failure = tftp::put(server.address(), "backups/r1.cfg", b"through")
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code(), Some(ACCESS));
+    assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+
+    if linked {
+        // A link as the name itself: neither read nor written through.
+        let failure = tftp::get(server.address(), "r1.cfg").await.unwrap_err();
+        assert_eq!(failure.code(), Some(ACCESS));
+        tftp::put(server.address(), "r1.cfg", b"new").await.unwrap();
+        assert_eq!(
+            settled(&server, "r1.cfg").await,
+            TftpOutcome::Received {
+                bytes: 3,
+                saved_as: "r1 (2).cfg".into()
+            }
+        );
+        assert_eq!(fs::read(&secret).unwrap(), b"not for devices");
+    }
+}
+
+#[tokio::test]
+async fn requests_from_addresses_not_allowed_are_counted_and_logged_once() {
+    let folder = folder();
+    let other: IpAddr = "192.0.2.1".parse().unwrap();
+    let server = start(options(&folder, Peers::Only(vec![other]))).await;
+    let device = tftp::device().await;
+
+    for _ in 0..REQUESTS_PER_ADDRESS + 10 {
+        device
+            .send_to(&tftp::request(1, "image.bin", &[]), server.address())
+            .await
+            .unwrap();
+    }
+    let until = Instant::now() + Duration::from_secs(5);
+    while server.status().not_allowed < u64::from(REQUESTS_PER_ADDRESS) + 10 {
+        assert!(Instant::now() < until, "{:?}", server.status().not_allowed);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(tftp::receive(&device, Duration::from_millis(300))
+        .await
+        .is_none());
+    let status = server.status();
+    assert_eq!(status.log.len(), 1, "{:?}", status.log);
+    assert!(refused(&status.log[0].outcome).contains("not allowed"));
+    // Not counted as too fast: that budget is the allowed addresses'.
+    assert_eq!(status.dropped, 0);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn no_other_socket_can_bind_beside_the_server() {
+    let folder = folder();
+    let server = start(options(&folder, Peers::Any)).await;
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+    socket.set_reuse_address(true).unwrap();
+    assert!(socket.bind(&server.address().into()).is_err());
 }

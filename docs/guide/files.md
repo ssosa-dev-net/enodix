@@ -483,7 +483,12 @@ palette (Ctrl+K) opens its panel:
   device can send a file into the folder (or a folder in it that exists);
   a file already there is never replaced: the upload is saved as
   `name (2).ext`, then `name (3).ext`, and the log says which. An upload is
-  limited to 64 MB, and one that does not complete is removed.
+  limited to 64 MB, and the uploads to one server to 1 GB and 200 files
+  in all; one is refused if the disk lacks the room. While it comes in it
+  is `<name>.enodix-partial`, renamed once whole; one that does not
+  complete is removed, also when the server stops or the app quits, and a
+  server that starts removes the `*.enodix-partial` files a killed app
+  left in its folder.
 
 While it listens, the status line shows **TFTP address:port · n min** with
 **Stop**, in every window, and the panel shows where it listens, whom it
@@ -503,16 +508,20 @@ What a device cannot do:
   path, a drive (`C:`), a network path (`\\server`), a stream (`a:b`), a
   link or junction, or a name Windows keeps for a device (`CON`, `NUL`,
   `COM1`) is refused, and logged.
-- Replace a file, or send more than 64 MB.
+- Replace a file, or send more than 64 MB (1 GB and 200 files in all).
 - Keep the server busy: at most 16 transfers at once and 4 from one
   address; an address that sends more than 30 requests in 10 seconds is
-  ignored for the rest of them, and the panel counts what was ignored.
+  ignored for the rest of them, and the panel counts what was ignored. A
+  device that stops answering is given up within a minute, and any
+  transfer after an hour. Requests from addresses not allowed are only
+  counted, and the first of each 10 seconds logged.
 
 Nothing else starts a server: no workspace file, job or script can.
 
 Text mode (`netascii`) is served as the file is on disk; the server
 changes no line ends. Block size (up to 8192 bytes), transfer size and
-timeout options are answered (RFC 2347 to 2349).
+timeout options are answered (RFC 2347 to 2349; a timeout of at most 10
+seconds).
 
 ## Where files belong
 

@@ -32,6 +32,11 @@ function running(overrides: Partial<TftpStatus> = {}): TftpStatus {
     folder: "C:\\images",
     allowWrite: false,
     maxUpload: 64 * 1024 * 1024,
+    maxTotalUpload: 1024 * 1024 * 1024,
+    maxUploadFiles: 200,
+    uploadedBytes: 0,
+    uploadedFiles: 0,
+    partialsRemoved: 0,
     peers: ["192.0.2.1"],
     peersFollowSessions: true,
     startedAt: now,
@@ -39,6 +44,7 @@ function running(overrides: Partial<TftpStatus> = {}): TftpStatus {
     ended: null,
     transfers: 0,
     dropped: 0,
+    notAllowed: 0,
     log: [],
     ...overrides,
   };
@@ -56,6 +62,8 @@ const OFFER: TftpOffer = {
   minutes: 30,
   maxMinutes: 120,
   maxUpload: 64 * 1024 * 1024,
+  maxTotalUpload: 1024 * 1024 * 1024,
+  maxUploadFiles: 200,
 };
 
 test("the status line shows a listening server with the time it has left, and stops it", async () => {
@@ -127,6 +135,11 @@ test("the panel offers the address facing a device and starts for the open sessi
   )!;
   expect(any.checked).toBe(false);
   expect(write.checked).toBe(false);
+  expect(
+    target
+      .querySelector("[data-tftp-upload-limits]")
+      ?.textContent?.replace(/\s+/g, " "),
+  ).toMatch(/64\.0 MB each, 1\.0 GB and 200 files in all/);
 
   // No folder: not started.
   target.querySelector<HTMLButtonElement>("[data-tftp-start]")!.click();

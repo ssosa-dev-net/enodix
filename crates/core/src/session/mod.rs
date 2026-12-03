@@ -29,6 +29,8 @@ mod relays;
 mod serial;
 mod ssh;
 mod system_ssh;
+#[cfg(windows)]
+pub(crate) use system_ssh::exclusive_address_use;
 mod tcp;
 mod telnet;
 mod tls;

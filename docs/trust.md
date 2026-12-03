@@ -801,29 +801,48 @@ script or `enodix-cli` command can start one, and no setting names it. It
 then:
 
 - listens on one address you chose among this computer's (UDP; port 69
-  unless you change it), serving one folder;
+  unless you change it), serving one folder. On Windows the port is bound
+  exclusively (`SO_EXCLUSIVEADDRUSE`): no other program can bind it beside
+  the server and take its requests;
 - stops by itself after its time limit (30 minutes unless you change it,
   2 hours at most), or when you click **Stop** in the status line, where it
   shows for as long as it listens, in every window; quitting the app
-  stops it too;
+  stops it too, and removes the uploads going on;
 - answers only the addresses of the devices of the sessions open in the
   app (their names resolved, looked at again every 2 seconds) unless you
   tick **Answer any address**. Any other address gets no reply at all,
-  so the server does not show itself to it; its requests are logged;
+  so the server does not show itself to it. Such requests are counted
+  apart (they use none of the allowed addresses' share of the limits
+  below) and the first of each 10 seconds is logged;
 - is read only unless you tick **Let devices send files**. Then a file is
   only ever created, in the folder or a folder in it that exists, never
-  replacing one (`name (2)`), at most 64 MB, and removed if the upload
-  does not complete;
+  replacing one (`name (2)`), at most 64 MB each and 1 GB and 200 files
+  in all for one server, and only if the disk has room for it (its
+  announced size, or 64 MB, and 16 MB more). An upload is written as
+  `<name>.enodix-partial` and given its name only once whole; it is
+  removed if the upload fails, the server stops or the app quits, and a
+  server that starts removes any `*.enodix-partial` file left in its
+  folder and the folders in it (the app was killed). Nothing else of the
+  folder is touched;
 - refuses any name that would leave the folder (`..`, an absolute path, a
   drive, `\\server`, a stream after `:`, a link or junction on the way),
-  or that Windows keeps for a device (`CON`, `NUL`, `COM1`), on every
-  system alike; the file it opens is checked again to be inside the folder;
+  that Windows keeps for a device (`CON`, `NUL`, `COM1`), or that holds a
+  character that shows as nothing or turns the text around, on every
+  system alike. The check is made on what is opened, not on a path looked
+  at beforehand: on Windows each folder on the way and the file are opened
+  as themselves, never followed (a reparse point, so a link or junction,
+  is refused), the folders stay open so that none can be swapped
+  meanwhile, and the final path of each handle must be inside the folder;
+  on Unix each folder is opened from the one before it and the file from
+  its folder, none through a symbolic link;
 - carries at most 16 transfers at once and 4 from one address, drops
   requests past 30 per address in 10 seconds (and past 100 a second in
-  all) unanswered, holds one block per transfer (8192 bytes at most) and
-  keeps the last 500 lines of its log;
-- logs every request in its panel: the address and port, the file, and
-  what came of it. The log is kept in memory only, and goes with the app.
+  all) unanswered, gives up a device that stops answering after a minute
+  at most and any transfer after an hour, holds one block per transfer
+  (8192 bytes at most) and keeps the last 500 lines of its log;
+- logs every request in its panel (but those from addresses not allowed,
+  above): the address and port, the file, and what came of it. The log
+  is kept in memory only, and goes with the app.
 
 TFTP has no login and no encryption: anyone on the network path sees the
 files it carries, and an address can be forged on a network that does not
@@ -1144,7 +1163,8 @@ check imports nothing before it has taken that folder off Python's path.
   encryption. Whoever can send from an allowed address (or any address,
   if you ticked it), forged or not, can fetch every file of the served
   folder, and, if you let devices send files, add files to it (never
-  replace one); anyone on the path sees what is carried. Serve only what
+  replace one; at most 1 GB and 200 files); anyone on the path sees what
+  is carried. Serve only what
   the devices need, and stop it when they have it.
 - **Tunnel and forward ports.** While a script's tunnel runs, or a
   session's port forward is open, anyone on this computer can use its ports

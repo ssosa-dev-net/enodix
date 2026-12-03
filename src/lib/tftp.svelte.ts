@@ -33,6 +33,13 @@ export interface TftpStatus {
   folder: string;
   allowWrite: boolean;
   maxUpload: number;
+  maxTotalUpload: number;
+  maxUploadFiles: number;
+  /** What the uploads kept or going on add up to. */
+  uploadedBytes: number;
+  uploadedFiles: number;
+  /** Partial uploads of an earlier run removed at start. */
+  partialsRemoved: number;
   /** The addresses answered; null: any. */
   peers: string[] | null;
   peersFollowSessions: boolean;
@@ -42,6 +49,8 @@ export interface TftpStatus {
   ended: null | "timeUp" | "stopped" | "failed";
   transfers: number;
   dropped: number;
+  /** Requests from addresses not allowed (none answered). */
+  notAllowed: number;
   log: TftpLogEntry[];
 }
 
@@ -61,6 +70,8 @@ export interface TftpOffer {
   minutes: number;
   maxMinutes: number;
   maxUpload: number;
+  maxTotalUpload: number;
+  maxUploadFiles: number;
 }
 
 /** What the start form sends. */
@@ -131,7 +142,9 @@ export function timeLeft(status: TftpStatus, now: number): string {
 export function bytesText(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  if (bytes < 1024 * 1024 * 1024)
+    return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  return `${(bytes / 1024 / 1024 / 1024).toFixed(1)} GB`;
 }
 
 /** A log line's result in words. */

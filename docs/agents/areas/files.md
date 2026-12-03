@@ -1154,7 +1154,7 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   API); 16 transfers, 4 per address (more: error 0 "busy"); 30 requests
   per address per 10 s and 100/s in all (more: dropped unanswered, counted
   in `dropped`, one log line per address per window); blksize up to 8192
-  (8..65464 accepted, answered capped), timeout option 1..30 s (else not
+  (8..65464 accepted, answered capped), timeout option 1..10 s (else not
   acknowledged), tsize answered on read, checked against the cap on write;
   5 retries; log 500 lines. A request from an address not allowed gets no
   reply (logged). `netascii` served as octet; `mail` refused (error 4).
@@ -1203,3 +1203,36 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   device behind a jump host is allowed by its address, which may not be
   where its packets come from (NAT): tick "any address" then. The log is in
   memory only.
+- Review fixes (Opus review of the first commit): uploads are capped in
+  all per server (`max_total_upload` 1 GiB, `max_upload_files` 200; a
+  `Share` of the totals is taken per upload and given back if it fails)
+  and need the disk's room (`names::free_space`: `GetDiskFreeSpaceExW` /
+  `statvfs`; the announced or largest size, capped by what is left, plus
+  `FREE_SPACE_MARGIN` 16 MiB). Opening is by handle (`names::platform`):
+  Windows opens each folder with `FILE_FLAG_OPEN_REPARSE_POINT |
+  BACKUP_SEMANTICS` and share read/write only (no delete: not renamed or
+  swapped while held), refuses reparse points, and checks
+  `GetFinalPathNameByHandleW` against the canonical root for the last
+  folder, the opened file and each created file; Unix walks with
+  `openat(.., O_NOFOLLOW)` from the root's descriptor (`ELOOP`, or a
+  `fstatat` that finds a link, is `Link`), and creates, renames
+  (`renameat`) and removes (`unlinkat`) by the folder's descriptor. An
+  upload is `<name>.enodix-partial` (numbered too), renamed when whole
+  onto a free name it first creates empty (`create_new`, so only that
+  file of ours is replaced); `Upload`'s drop removes the part. Names
+  ending in `.enodix-partial` are refused for reading and writing;
+  `clear_partials` runs at each start (no links followed, depth 8, 100k
+  entries), `partials_removed` in the status. The shell stops the server
+  in `end_with_the_app` (`tftp::stop_on_exit`, 3 s at most). Addresses
+  not allowed are checked before the rates (`not_allowed`, one log line
+  per `RATE_WINDOW`); `MAX_TIMEOUT_SECONDS` is 10 (a silent device is
+  given up within 60 s) and `MAX_TRANSFER_TIME` 60 min caps a slot;
+  the main socket is bound through socket2 with `SO_EXCLUSIVEADDRUSE` on
+  Windows (`session::exclusive_address_use`); `TftpServers` is a tokio
+  mutex held from the check to the start (shell test
+  `two_starts_at_once_give_one_server`); logged names lose
+  `platform::invisible` characters and requests with them are refused.
+  Tests added: totals, partials at start, an upload onto a link (file
+  symlink when the account may make one; junction in the middle always),
+  not-allowed counting, the exclusive bind (Windows). A swap of a folder
+  for a junction mid-transfer is not tested (no deterministic way).

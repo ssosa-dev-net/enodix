@@ -26,7 +26,7 @@
 //! no line ends are changed. `mail` is refused.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -90,7 +90,25 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The largest `timeout` option taken, in seconds; a larger one is
 /// ignored (not acknowledged), so the default applies.
-pub const MAX_TIMEOUT_SECONDS: u64 = 30;
+pub const MAX_TIMEOUT_SECONDS: u64 = 10;
+
+/// The longest one transfer may take: a device that answers just before
+/// each timeout cannot hold its slot for longer. A device that stops
+/// answering is given up after `timeout` times `RETRIES + 1` (a minute
+/// at most).
+pub const MAX_TRANSFER_TIME: Duration = Duration::from_secs(60 * 60);
+
+/// All the uploads of one server may add up to this many bytes, unless
+/// the user says otherwise ([`TftpOptions::max_total_upload`]).
+pub const DEFAULT_MAX_TOTAL_UPLOAD: u64 = 1024 * 1024 * 1024;
+
+/// And to this many files ([`TftpOptions::max_upload_files`]).
+pub const DEFAULT_MAX_UPLOAD_FILES: u32 = 200;
+
+/// The room kept free on the disk beside an upload's size: an upload is
+/// refused before its file is made if the disk has less than its size
+/// (announced, or the largest allowed) and this.
+pub const FREE_SPACE_MARGIN: u64 = 16 * 1024 * 1024;
 
 /// How many times a packet is sent again before the transfer is given up.
 pub const RETRIES: u32 = 5;
@@ -135,6 +153,9 @@ pub struct TftpOptions {
     pub allow_write: bool,
     /// The largest upload taken, in bytes; cut to [`MAX_UPLOAD`].
     pub max_upload: u64,
+    /// All uploads together, in bytes and in files.
+    pub max_total_upload: u64,
+    pub max_upload_files: u32,
     /// Which addresses are answered.
     pub peers: Peers,
 }
@@ -149,6 +170,8 @@ impl TftpOptions {
             time_limit: DEFAULT_TIME_LIMIT,
             allow_write: false,
             max_upload: DEFAULT_MAX_UPLOAD,
+            max_total_upload: DEFAULT_MAX_TOTAL_UPLOAD,
+            max_upload_files: DEFAULT_MAX_UPLOAD_FILES,
             peers,
         }
     }
@@ -207,7 +230,8 @@ pub struct TftpLogEntry {
     /// Its address and port.
     pub peer: SocketAddr,
     pub operation: TftpOperation,
-    /// The name asked for, control characters shown as `?`.
+    /// The name asked for, control characters shown as `?`, characters
+    /// that show as nothing or turn the text around left out.
     pub file: String,
     pub outcome: TftpOutcome,
 }
@@ -233,6 +257,13 @@ pub struct TftpStatus {
     pub folder: PathBuf,
     pub allow_write: bool,
     pub max_upload: u64,
+    pub max_total_upload: u64,
+    pub max_upload_files: u32,
+    /// What the uploads that are whole or going on add up to.
+    pub uploaded_bytes: u64,
+    pub uploaded_files: u32,
+    /// Partial uploads of an earlier run removed from the folder at start.
+    pub partials_removed: usize,
     /// The addresses answered; `None`: any.
     pub peers: Option<Vec<IpAddr>>,
     /// Whether the addresses follow the open sessions.
@@ -247,6 +278,9 @@ pub struct TftpStatus {
     pub transfers: usize,
     /// Requests dropped unanswered for coming too fast.
     pub dropped: u64,
+    /// Requests from addresses not allowed (none answered; the first of
+    /// each [`RATE_WINDOW`] is logged).
+    pub not_allowed: u64,
     /// The latest requests, oldest first ([`MAX_LOG`] at most).
     pub log: Vec<TftpLogEntry>,
 }
@@ -264,6 +298,9 @@ struct Shared {
     address: SocketAddr,
     allow_write: bool,
     max_upload: u64,
+    max_total_upload: u64,
+    max_upload_files: u32,
+    partials_removed: usize,
     peers: Arc<AllowedPeers>,
     started_at: u64,
     stops_at: u64,
@@ -279,6 +316,11 @@ struct State {
     transfers: usize,
     per_address: HashMap<IpAddr, usize>,
     dropped: u64,
+    not_allowed: u64,
+    /// When a request from an address not allowed was last logged.
+    not_allowed_logged: Option<Instant>,
+    uploaded_bytes: u64,
+    uploaded_files: u32,
 }
 
 impl TftpServer {
@@ -291,13 +333,17 @@ impl TftpServer {
         if !root.is_dir() {
             return Err(TftpStartError::Folder("it is not a folder".into()));
         }
-        let socket =
-            UdpSocket::bind(options.address)
+        let socket = bind(options.address).map_err(|error| TftpStartError::Listen {
+            address: options.address,
+            reason: listen_reason(&error, options.address.port()),
+        })?;
+        // Partial uploads left by a run that did not end (the app was
+        // killed): ours by their name, never whole.
+        let cleaning = root.clone();
+        let partials_removed =
+            tokio::task::spawn_blocking(move || names::clear_partials(&cleaning))
                 .await
-                .map_err(|error| TftpStartError::Listen {
-                    address: options.address,
-                    reason: listen_reason(&error, options.address.port()),
-                })?;
+                .unwrap_or(0);
         let address = socket
             .local_addr()
             .map_err(|error| TftpStartError::Listen {
@@ -312,6 +358,9 @@ impl TftpServer {
             address,
             allow_write: options.allow_write,
             max_upload: options.max_upload.min(MAX_UPLOAD),
+            max_total_upload: options.max_total_upload,
+            max_upload_files: options.max_upload_files,
+            partials_removed,
             peers,
             started_at,
             stops_at: started_at + time_limit.as_millis() as u64,
@@ -349,6 +398,11 @@ impl TftpServer {
             folder: shared.root.clone(),
             allow_write: shared.allow_write,
             max_upload: shared.max_upload,
+            max_total_upload: shared.max_total_upload,
+            max_upload_files: shared.max_upload_files,
+            uploaded_bytes: state.uploaded_bytes,
+            uploaded_files: state.uploaded_files,
+            partials_removed: shared.partials_removed,
             peers: shared.peers.list(),
             peers_follow_sessions: shared.peers.follows_sessions(),
             started_at: shared.started_at,
@@ -356,6 +410,7 @@ impl TftpServer {
             ended: state.ended,
             transfers: state.transfers,
             dropped: state.dropped,
+            not_allowed: state.not_allowed,
             log: state.log.iter().cloned().collect(),
         }
     }
@@ -599,6 +654,44 @@ async fn take_request(
     stop: &watch::Receiver<Option<TftpEnd>>,
 ) {
     let address = super::canonical(peer.ip());
+    if !shared.peers.allows(address) {
+        // No reply: the server does not show itself to them. Counted
+        // apart from the rates, so that forged addresses use none of the
+        // allowed ones' budget, and logged once per window, so that they
+        // cannot fill the log.
+        let log = {
+            let mut state = shared.lock();
+            state.not_allowed += 1;
+            let now = Instant::now();
+            let due = state
+                .not_allowed_logged
+                .is_none_or(|last| now.duration_since(last) >= RATE_WINDOW);
+            if due {
+                state.not_allowed_logged = Some(now);
+            }
+            due
+        };
+        if log {
+            let (operation, file) = match parse_request(packet) {
+                Ok(request) => (request.operation, request.file),
+                Err(_) => (TftpOperation::Other, String::new()),
+            };
+            shared.log(
+                peer,
+                operation,
+                &file,
+                TftpOutcome::Refused {
+                    reason: format!(
+                        "address not allowed (no reply sent); the next from addresses not allowed are only counted for {} seconds",
+                        RATE_WINDOW.as_secs()
+                    ),
+                },
+            );
+        } else {
+            shared.changed();
+        }
+        return;
+    }
     match rates.count(address) {
         Rate::Take => {}
         Rate::Drop { first } => {
@@ -626,18 +719,6 @@ async fn take_request(
         Ok(request) => (request.operation, request.file.as_str()),
         Err(_) => (TftpOperation::Other, ""),
     };
-    if !shared.peers.allows(address) {
-        // No reply: the server does not show itself to them.
-        shared.log(
-            peer,
-            operation,
-            file,
-            TftpOutcome::Refused {
-                reason: "address not allowed (no reply sent)".into(),
-            },
-        );
-        return;
-    }
     let request = match request {
         Ok(request) => request,
         Err(reason) => {
@@ -835,6 +916,7 @@ async fn transfer(
             .unwrap_or(DEFAULT_TIMEOUT),
         stop,
         ended: shared.clone(),
+        deadline: Instant::now() + MAX_TRANSFER_TIME,
     };
     match request.operation {
         TftpOperation::Read => send_file(shared, &mut link, request, id).await,
@@ -852,6 +934,8 @@ struct Link {
     stop: watch::Receiver<Option<TftpEnd>>,
     /// The server, whose end ends the transfer too (its time limit).
     ended: Arc<Shared>,
+    /// [`MAX_TRANSFER_TIME`] after it started.
+    deadline: Instant,
 }
 
 /// What came back while waiting.
@@ -915,8 +999,17 @@ impl Link {
         mut accept: impl FnMut(&[u8]) -> Answer<T>,
     ) -> Result<T, String> {
         for _ in 0..=RETRIES {
+            if Instant::now() >= self.deadline {
+                let _ = self
+                    .send(&error_packet(ERR_UNDEFINED, "the transfer took too long"))
+                    .await;
+                return Err(format!(
+                    "it took longer than {} minutes",
+                    MAX_TRANSFER_TIME.as_secs() / 60
+                ));
+            }
             self.send(packet).await?;
-            let until = Instant::now() + self.timeout;
+            let until = (Instant::now() + self.timeout).min(self.deadline);
             loop {
                 let left = until.saturating_duration_since(Instant::now());
                 match self.hear(left, buffer).await {
@@ -1084,17 +1177,55 @@ fn read_block(file: &mut impl Read, size: usize) -> std::io::Result<Vec<u8>> {
     Ok(data)
 }
 
-/// Removes an upload that did not complete, when dropped.
-struct Partial {
-    path: Option<PathBuf>,
+/// An upload's share of the server's totals: given back when dropped,
+/// unless it was kept (the file is whole).
+struct Share {
+    shared: Arc<Shared>,
+    bytes: u64,
+    kept: bool,
 }
 
-impl Drop for Partial {
+impl Share {
+    /// Takes one file of the total, if there is one left.
+    fn take(shared: &Arc<Shared>) -> Option<Self> {
+        let mut state = shared.lock();
+        if state.uploaded_files >= shared.max_upload_files {
+            return None;
+        }
+        state.uploaded_files += 1;
+        Some(Self {
+            shared: shared.clone(),
+            bytes: 0,
+            kept: false,
+        })
+    }
+
+    /// Takes `length` more bytes of the total, if they are left.
+    fn grow(&mut self, length: u64) -> bool {
+        let mut state = self.shared.lock();
+        if state.uploaded_bytes + length > self.shared.max_total_upload {
+            return false;
+        }
+        state.uploaded_bytes += length;
+        self.bytes += length;
+        true
+    }
+}
+
+impl Drop for Share {
     fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = std::fs::remove_file(path);
+        if !self.kept {
+            let mut state = self.shared.lock();
+            state.uploaded_files = state.uploaded_files.saturating_sub(1);
+            state.uploaded_bytes = state.uploaded_bytes.saturating_sub(self.bytes);
         }
     }
+}
+
+/// Tells the device why its upload is refused, before anything was taken.
+async fn refuse_upload(link: &Link, code: u16, reason: String) -> TftpOutcome {
+    let _ = link.send(&error_packet(code, &reason)).await;
+    TftpOutcome::Refused { reason }
 }
 
 /// Takes a file from the device.
@@ -1104,35 +1235,54 @@ async fn receive_file(
     request: &Request,
     id: u64,
 ) -> TftpOutcome {
+    let left = {
+        let state = shared.lock();
+        shared.max_total_upload.saturating_sub(state.uploaded_bytes)
+    };
     if let Some(size) = request.tsize {
         if size > shared.max_upload {
             let reason = format!(
                 "too large: {size} bytes announced, {} at most",
                 shared.max_upload
             );
-            let _ = link.send(&error_packet(ERR_DISK_FULL, &reason)).await;
-            return TftpOutcome::Refused { reason };
+            return refuse_upload(link, ERR_DISK_FULL, reason).await;
+        }
+        if size > left {
+            let reason = format!(
+                "too large: {size} bytes announced, {left} left of the server's total for uploads"
+            );
+            return refuse_upload(link, ERR_DISK_FULL, reason).await;
         }
     }
+    let Some(mut share) = Share::take(shared) else {
+        let reason = format!(
+            "the server took its {} uploads already",
+            shared.max_upload_files
+        );
+        return refuse_upload(link, ERR_DISK_FULL, reason).await;
+    };
     let root = shared.root.clone();
     let name = request.file.clone();
-    let created = tokio::task::spawn_blocking(move || names::create_for_upload(&root, &name))
+    let needed = request
+        .tsize
+        .unwrap_or(shared.max_upload)
+        .min(left)
+        .saturating_add(FREE_SPACE_MARGIN);
+    let begun = tokio::task::spawn_blocking(move || names::begin_upload(&root, &name, needed))
         .await
         .unwrap_or_else(|_| Err(NameRefusal::Io("the file could not be created".into())));
-    let (file, path, saved_as) = match created {
-        Ok(created) => created,
+    let mut upload = match begun {
+        Ok(upload) => upload,
         Err(refusal) => {
             let code = match refusal {
                 NameRefusal::NotFound => ERR_NOT_FOUND,
                 NameRefusal::Taken => ERR_EXISTS,
+                NameRefusal::NoSpace { .. } => ERR_DISK_FULL,
                 _ => ERR_ACCESS,
             };
-            let reason = refusal.reason();
-            let _ = link.send(&error_packet(code, &reason)).await;
-            return TftpOutcome::Refused { reason };
+            return refuse_upload(link, code, refusal.reason()).await;
         }
     };
-    let mut partial = Partial { path: Some(path) };
     let blksize = request.blksize.unwrap_or(DEFAULT_BLKSIZE);
     let mut buffer = vec![0u8; MAX_BLKSIZE + 5];
     let mut options = Vec::new();
@@ -1150,7 +1300,6 @@ async fn receive_file(
     } else {
         oack_packet(&options)
     };
-    let file = Arc::new(Mutex::new(std::io::BufWriter::new(file)));
     let mut received: u64 = 0;
     let mut block: u16 = 1;
     let max_upload = shared.max_upload;
@@ -1174,65 +1323,71 @@ async fn receive_file(
                 }
             })
             .await;
+        let failed = |reason: String| TftpOutcome::Failed {
+            reason,
+            bytes: received,
+        };
         let data = match data {
             Ok(data) => data,
-            Err(reason) => {
-                return TftpOutcome::Failed {
-                    reason,
-                    bytes: received,
-                }
-            }
+            Err(reason) => return failed(reason),
         };
         if data.len() > blksize {
             let reason = "a block larger than agreed".to_string();
             let _ = link.send(&error_packet(ERR_ILLEGAL, &reason)).await;
-            return TftpOutcome::Failed {
-                reason,
-                bytes: received,
-            };
+            return failed(reason);
         }
         if received + data.len() as u64 > max_upload {
             let reason = format!("too large: more than {max_upload} bytes");
             let _ = link.send(&error_packet(ERR_DISK_FULL, &reason)).await;
-            return TftpOutcome::Failed {
-                reason,
-                bytes: received,
-            };
+            return failed(reason);
+        }
+        if !share.grow(data.len() as u64) {
+            let reason = format!(
+                "the server's total for uploads ({} bytes) is reached",
+                shared.max_total_upload
+            );
+            let _ = link.send(&error_packet(ERR_DISK_FULL, &reason)).await;
+            return failed(reason);
         }
         let last = data.len() < blksize;
-        let writer = file.clone();
-        let written = tokio::task::spawn_blocking(move || {
-            let mut file = writer.lock().unwrap_or_else(PoisonError::into_inner);
-            file.write_all(&data)?;
-            if last {
-                file.flush()?;
-                file.get_ref().sync_all()?;
-            }
-            Ok::<usize, std::io::Error>(data.len())
+        let length = data.len() as u64;
+        let (back, written) = tokio::task::spawn_blocking(move || {
+            let written = upload.write(&data);
+            (upload, written)
         })
         .await
-        .unwrap_or_else(|_| Err(std::io::Error::other("the write failed")));
-        match written {
-            Ok(length) => received += length as u64,
-            Err(error) => {
-                let _ = link
-                    .send(&error_packet(
-                        ERR_DISK_FULL,
-                        "the file could not be written",
-                    ))
-                    .await;
-                return TftpOutcome::Failed {
-                    reason: format!("the file could not be written: {error}"),
-                    bytes: received,
-                };
-            }
+        .expect("an upload's write does not panic");
+        upload = back;
+        if let Err(error) = written {
+            let _ = link
+                .send(&error_packet(
+                    ERR_DISK_FULL,
+                    "the file could not be written",
+                ))
+                .await;
+            return failed(format!("the file could not be written: {error}"));
         }
+        received += length;
         shared.update(id, TftpOutcome::InProgress { bytes: received });
         reply = ack_packet(block);
         if last {
+            let root = shared.root.clone();
+            let finished = tokio::task::spawn_blocking(move || upload.finish(&root))
+                .await
+                .unwrap_or_else(|_| Err(NameRefusal::Io("the file could not be named".into())));
+            let saved_as = match finished {
+                Ok(saved_as) => saved_as,
+                Err(refusal) => {
+                    let reason = refusal.reason();
+                    let _ = link.send(&error_packet(ERR_ACCESS, &reason)).await;
+                    return TftpOutcome::Failed {
+                        reason,
+                        bytes: received,
+                    };
+                }
+            };
+            share.kept = true;
             let _ = link.send(&reply).await;
-            // Kept: the file is whole.
-            partial.path = None;
             // The last acknowledgement may be lost: answer a repeat of the
             // last block once more, for a moment.
             let wait = link.timeout;
@@ -1251,6 +1406,20 @@ async fn receive_file(
         }
         block = block.wrapping_add(1);
     }
+}
+
+/// The server's port: on Windows with `SO_EXCLUSIVEADDRUSE`, so that no
+/// other program can bind the same address and port beside it (with
+/// `SO_REUSEADDR`) and take its requests.
+fn bind(address: SocketAddr) -> std::io::Result<UdpSocket> {
+    use socket2::{Domain, Socket, Type};
+
+    let socket = Socket::new(Domain::for_address(address), Type::DGRAM, None)?;
+    #[cfg(windows)]
+    crate::session::exclusive_address_use(&socket)?;
+    socket.bind(&address.into())?;
+    socket.set_nonblocking(true)?;
+    UdpSocket::from_std(socket.into())
 }
 
 fn ack_packet(block: u16) -> Vec<u8> {
