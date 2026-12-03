@@ -213,8 +213,23 @@ impl Folders {
         if let Some(go) = go {
             command.env(GO_VARIABLE, go);
         }
-        command.spawn().unwrap()
+        spawn(&mut command)
     }
+}
+
+/// Held while a helper is spawned, and by a test that lends a socket to the
+/// process: a child between `fork` and `exec` holds a copy of every open
+/// descriptor, so a listener dropped in that moment would go on answering
+/// until the child has executed.
+static SPAWNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn spawning() -> std::sync::MutexGuard<'static, ()> {
+    SPAWNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn spawn(command: &mut std::process::Command) -> Child {
+    let _spawning = spawning();
+    command.spawn().unwrap()
 }
 
 /// Every file under `root` (relative `/` path → bytes), the lock files and
@@ -1057,7 +1072,7 @@ impl Names {
                 .env(FORMER_PREFIX_VARIABLE, former)
                 .env(CURRENT_PREFIX_VARIABLE, current);
         }
-        command.spawn().unwrap()
+        spawn(&mut command)
     }
 
     /// The move is complete: everything the former folders held is in the
@@ -2005,6 +2020,8 @@ fn the_vault_is_private_at_every_step() {
 fn an_older_copy_s_agent_answering_keeps_the_data_where_it_is() {
     use enodix_core::credentials::AGENT_SOCKET;
     use std::os::unix::net::UnixListener;
+    // No helper is spawned while the socket is open or being closed.
+    let _spawning = spawning();
     let names = Names::in_one().with_former_data();
     let expected = expected_after(&names);
     let socket = names.former.settings.join(AGENT_SOCKET);

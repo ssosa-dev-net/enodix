@@ -26,12 +26,18 @@ const SIZE: u64 = 40 * MIB;
 /// 16 MiB failed there (#114).
 const GROWTH: u64 = 24 * MIB;
 
-/// Writes a file of [`SIZE`] bytes a piece at a time.
-fn write_large(path: &Path) {
+/// The size of the file moved first, to warm the process up: its threads,
+/// the allocator's arenas and the servers' buffers exist before the memory
+/// is measured, whatever the machine's load, which changes how much of a
+/// transfer is in flight at once but not how much a warm process keeps.
+const WARM_UP: u64 = 8 * MIB;
+
+/// Writes a file of `size` bytes a piece at a time.
+fn write_large(path: &Path, size: u64) {
     let mut file = fs::File::create(path).unwrap();
     let mut state = 0x2545_f491_u32;
     let mut piece = vec![0u8; MIB as usize];
-    for _ in 0..SIZE / MIB {
+    for _ in 0..size / MIB {
         for byte in &mut piece {
             state ^= state << 13;
             state ^= state >> 17;
@@ -87,7 +93,9 @@ async fn up_and_down(server: &TestSshServer, local: &Path, remote: &str, back: &
 async fn files_of_tens_of_megabytes_move_without_memory_growing_with_their_size() {
     let local = TempDir::new().unwrap();
     let image = local.path().join("image.bin");
-    write_large(&image);
+    write_large(&image, SIZE);
+    let warm = local.path().join("warm.bin");
+    write_large(&warm, WARM_UP);
     let sftp_folder = TempDir::new().unwrap();
     let sftp = TestSshServer::start().await;
     sftp.serve_sftp(sftp_folder.path());
@@ -95,6 +103,22 @@ async fn files_of_tens_of_megabytes_move_without_memory_growing_with_their_size(
     let scp = TestSshServer::start().await;
     scp.serve_scp(scp_folder.path());
 
+    // The same moves with a small file, unmeasured; the growth that
+    // counts is what the large files add to a process that has done them.
+    up_and_down(
+        &sftp,
+        &warm,
+        "/warm.bin",
+        &local.path().join("warm-sftp.bin"),
+    )
+    .await;
+    up_and_down(
+        &scp,
+        &warm,
+        "flash:warm.bin",
+        &local.path().join("warm-scp.bin"),
+    )
+    .await;
     let baseline = resident();
     let peak = Peak::start();
     let sftp_back = local.path().join("sftp.bin");
