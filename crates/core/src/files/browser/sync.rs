@@ -184,6 +184,10 @@ pub(super) struct StoredSync {
     browser: BrowserId,
     local_root: PathBuf,
     remote_root: String,
+    /// What the device's folder was in its parent's listing (a link or a
+    /// folder), and how many vault locks there had been, at the plan.
+    remote_root_kind: Option<EntryKind>,
+    locks: u64,
     delete: bool,
     copies: Vec<SyncCopy>,
     make_local: Vec<PlannedFolder>,
@@ -204,6 +208,8 @@ pub(super) struct SyncRun {
     deletes: Vec<StoredDelete>,
     local_root: PathBuf,
     remote_root: String,
+    remote_root_kind: Option<EntryKind>,
+    locks: u64,
 }
 
 #[derive(Clone)]
@@ -448,6 +454,7 @@ impl FileBrowsers {
             ));
         }
         let browser = self.browser(id)?;
+        let locks = self.locks();
         let metadata = std::fs::symlink_metadata(local)
             .map_err(|error| bad_name(&format!("{} cannot be read: {error}", local.display())))?;
         if !metadata.is_dir() {
@@ -795,6 +802,8 @@ impl FileBrowsers {
             browser: id,
             local_root: local.to_owned(),
             remote_root: remote.to_owned(),
+            remote_root_kind: root_kind(&browser.sftp, remote).await,
+            locks,
             delete,
             copies: found.copies,
             make_local: found.make_local,
@@ -963,6 +972,8 @@ impl FileBrowsers {
                     deletes: if delete { stored.deletes } else { Vec::new() },
                     local_root: stored.local_root.clone(),
                     remote_root: stored.remote_root.clone(),
+                    remote_root_kind: stored.remote_root_kind,
+                    locks: stored.locks,
                 }),
             },
         );
@@ -1021,7 +1032,33 @@ impl FileBrowsers {
             );
             return;
         }
+        // A vault lock since the plan (#96): the connection stays, as an open
+        // session does, but nothing is deleted after it.
+        if self.locks() != sync.locks {
+            summary.deletes_held =
+                Some("nothing was deleted: the vault was locked since the comparison".to_owned());
+            return;
+        }
         let browser = self.browser(sync.browser).ok();
+        // Both roots must still be what they were: a folder moved away and a
+        // link left in its place would take the deletions elsewhere.
+        let root_moved = match tokio::fs::symlink_metadata(&sync.local_root).await {
+            Ok(metadata) => is_link(&metadata) || !metadata.is_dir(),
+            Err(_) => true,
+        };
+        let device_moved = match browser.as_deref() {
+            Some(browser) => {
+                root_kind(&browser.sftp, &sync.remote_root).await != sync.remote_root_kind
+            }
+            None => true,
+        };
+        if root_moved || device_moved {
+            summary.deletes_held = Some(
+                "nothing was deleted: a folder being synchronised has become a link or is gone"
+                    .to_owned(),
+            );
+            return;
+        }
         let mut local_checked: HashMap<String, Option<String>> = HashMap::new();
         let mut remote_cache: RemoteCache = HashMap::new();
         // Files first, then folders from the deepest.
@@ -1087,6 +1124,19 @@ async fn link_in_way(
         }
     }
     None
+}
+
+/// What the device's folder `root` is in its parent's listing (which does
+/// not follow links); `None` when that cannot be told (no parent, or the
+/// listing fails).
+async fn root_kind(sftp: &crate::files::sftp::Sftp, root: &str) -> Option<EntryKind> {
+    let parent = super::parent_folder(root)?;
+    let name = super::remote_name(root.trim_end_matches('/'));
+    let entries = sftp.list(&parent).await.ok()?;
+    entries
+        .iter()
+        .find(|entry| entry.name == name)
+        .map(|entry| entry.kind)
 }
 
 type RemoteCache = HashMap<String, Vec<crate::files::sftp::RemoteEntry>>;

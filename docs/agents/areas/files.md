@@ -448,7 +448,15 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   (`read_dir` or `symlink_metadata` fails) skips its folder or is an `Odd`
   entry, never absent. Clock skew between the device and this computer is not
   detectable over SFTP: only documented, and said in the dialog for both
-  ways. A caller that never awaits `folder_summary` makes no deletion:
+  ways. Vault lock (#96): an SFTP tab stays connected after a lock, as an open
+  session does, so copies already started go on; but `SyncRun.locks` is
+  `FileBrowsers::locks()` at the plan, and `finish_deletes` holds every
+  deletion (`deletes_held`) if it changed, and also if the local root or
+  the device root (`root_kind`, from the parent listing) is a link or gone
+  by then (tested in `vault_lock.rs`). Limit: the copy re-check
+  (`target_changed`) runs when the run starts, not when each queued
+  transfer begins (the engine has no hook for it); a target edited in
+  between is overwritten, as any upload overwrites. A caller that never awaits `folder_summary` makes no deletion:
   the tab always does.
   Copies keep their source's time: after each done transfer `stamp` sets it
   (`Sftp::set_modified`, SFTP setstat with atime and mtime, to the second;

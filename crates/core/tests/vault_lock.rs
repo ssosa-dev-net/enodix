@@ -781,3 +781,56 @@ async fn a_folder_transfer_after_a_lock_sends_nothing() {
     );
     assert_eq!(fs::read_dir(remote.path()).unwrap().count(), 0);
 }
+
+/// A synchronisation (#165) on a Files tab connected over SFTP: the
+/// connection stays after a lock, as an open session does, but nothing is
+/// deleted once the vault was locked since the comparison.
+#[tokio::test]
+async fn a_sync_deletes_nothing_after_a_lock() {
+    use enodix_core::files::{BrowserEvent, FileBrowsers, SyncMode};
+    let server = TestSshServer::start().await;
+    let remote = TempDir::new().unwrap();
+    server.serve_sftp(remote.path());
+    fs::write(remote.path().join("extra.cfg"), b"only on the device").unwrap();
+    let lab = Lab::new(1);
+    let browsers = Arc::new(FileBrowsers::new());
+    let locker = VaultLocker::new(lab.store.clone(), support::manager());
+    let forgetting = browsers.clone();
+    locker.on_lock(move || forgetting.forget_logins());
+    let (id, mut events) = browsers.open(
+        "r1",
+        server.target(),
+        support::known_hosts(),
+        Some("/".into()),
+        None,
+    );
+    let event = tokio::time::timeout(support::WAIT, events.recv())
+        .await
+        .expect("an event in time")
+        .expect("an event");
+    assert!(matches!(event, BrowserEvent::Connected { .. }), "{event:?}");
+    let local = TempDir::new().unwrap();
+    fs::write(local.path().join("a.cfg"), b"hostname a").unwrap();
+    let plan = browsers
+        .plan_sync(id, local.path(), "/", SyncMode::Up, true)
+        .await
+        .unwrap();
+    assert_eq!(plan.delete_count, 1);
+
+    locker.lock().unwrap();
+
+    let (started, _) = browsers.start_sync(plan.id, false, true).await.unwrap();
+    let summary = tokio::time::timeout(support::WAIT, browsers.folder_summary(started.run))
+        .await
+        .expect("the run ends in time")
+        .expect("a summary");
+    assert_eq!(summary.deleted, 0, "{summary:?}");
+    assert!(
+        summary
+            .deletes_held
+            .as_deref()
+            .is_some_and(|why| why.contains("vault was locked")),
+        "{summary:?}"
+    );
+    assert!(remote.path().join("extra.cfg").exists());
+}
