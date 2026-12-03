@@ -287,6 +287,7 @@ impl TestApp {
         let (on_prompt, prompts) = self.channel();
         let (on_host_key, host_keys) = self.channel();
         let (on_agent_forwarding, _) = self.channel();
+        let (on_remote_forward, _) = self.channel();
         let (on_algorithms, _) = self.channel();
         let (on_log_failure, _) = self.channel();
         let (on_backup, _) = self.channel();
@@ -297,6 +298,7 @@ impl TestApp {
             "onPrompt": on_prompt,
             "onHostKey": on_host_key,
             "onAgentForwarding": on_agent_forwarding,
+            "onRemoteForward": on_remote_forward,
             "onAlgorithms": on_algorithms,
             "onLogFailure": on_log_failure,
             "onBackup": on_backup,

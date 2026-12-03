@@ -317,9 +317,9 @@ impl WebLink {
 }
 
 /// A named port forward, as written in a settings file (see
-/// [`PortForward::parse`]): `L [address:]port:host:port` or
-/// `D [address:]port`, or [`FORWARD_OFF`] to drop a forward of that name
-/// set further up.
+/// [`PortForward::parse`]): `L [address:]port:host:port`,
+/// `D [address:]port` or `R [address:]port:[host:]port` (#126), or
+/// [`FORWARD_OFF`] to drop a forward of that name set further up.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForwardSetting {
     pub name: String,
@@ -342,14 +342,16 @@ impl ForwardSetting {
         self.forward.trim().eq_ignore_ascii_case(FORWARD_OFF)
     }
 
-    /// The forward it sets; `None` when it is off. A forward from the
-    /// workspace listens on a loopback address only (127.0.0.1, `localhost`,
-    /// ::1 or none): a shared workspace must not open this computer's ports
-    /// to the network (#21 review); any other address is refused.
+    /// The forward it sets; `None` when it is off. A local or dynamic
+    /// forward from the workspace listens on a loopback address only
+    /// (127.0.0.1, `localhost`, ::1 or none): a shared workspace must not
+    /// open this computer's ports to the network (#21 review); any other
+    /// address is refused. A remote one listens on the device, on whatever
+    /// address it names: the user sees it before it is opened (#126).
     pub fn port_forward(&self) -> Option<Result<PortForward, String>> {
         (!self.is_off()).then(|| {
             let forward = PortForward::parse(&self.name, &self.forward)?;
-            if !forward.bind.is_loopback() {
+            if !forward.is_remote() && !forward.bind.is_loopback() {
                 return Err(format!(
                     "`{}` would listen on {}, reachable from the network; a forward \
                      in the workspace listens on 127.0.0.1 or ::1 only, so leave the \

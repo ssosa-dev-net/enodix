@@ -88,6 +88,7 @@ export interface SessionChannels {
   onPrompt: Channel<unknown>;
   onHostKey: Channel<unknown>;
   onAgentForwarding: Channel<unknown>;
+  onRemoteForward: Channel<unknown>;
   onAlgorithms: Channel<unknown>;
   onLogFailure: Channel<unknown>;
   onBackup: Channel<unknown>;

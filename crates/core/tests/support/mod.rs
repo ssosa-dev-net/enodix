@@ -397,6 +397,8 @@ pub struct TestSshServer {
     /// How many agent forwards (`auth-agent-req@openssh.com`) its clients
     /// asked for.
     agent_requests: Arc<AtomicUsize>,
+    /// The remote forwards (`tcpip-forward`) its clients asked for.
+    remote_forwards: Arc<RemoteForwards>,
     /// How many connections it has now, logged in or not.
     alive: Arc<AtomicUsize>,
     /// How it misbehaves on purpose.
@@ -856,6 +858,7 @@ impl TestSshServer {
         let execs = scp::Execs::default();
         let shells = Arc::<AtomicUsize>::default();
         let agent_requests = Arc::<AtomicUsize>::default();
+        let remote_forwards = Arc::<RemoteForwards>::default();
         let alive = Arc::<AtomicUsize>::default();
         let mut server = ScriptedServer {
             authorized_keys,
@@ -872,6 +875,7 @@ impl TestSshServer {
             execs: execs.clone(),
             shells: shells.clone(),
             agent_requests: agent_requests.clone(),
+            remote_forwards: remote_forwards.clone(),
             alive: alive.clone(),
             quirks: quirks.clone(),
         };
@@ -930,6 +934,7 @@ impl TestSshServer {
             execs,
             shells,
             agent_requests,
+            remote_forwards,
             alive,
             quirks,
         }
@@ -1005,6 +1010,41 @@ impl TestSshServer {
     pub fn close_sftp_and_hang_up(&self) {
         *self.sftp.lock().unwrap() = sftp::SftpMode::CloseAndHangUp;
     }
+    /// The remote forwards its clients have asked for and not cancelled,
+    /// as address and port (the port it gave, for 0), on any connection.
+    #[allow(dead_code)]
+    pub fn remote_forwards(&self) -> Vec<(String, u32)> {
+        self.remote_forwards.active.lock().unwrap().clone()
+    }
+
+    /// How many remote forwards its clients have asked for, ever.
+    #[allow(dead_code)]
+    pub fn remote_forward_requests(&self) -> usize {
+        self.remote_forwards.asked.load(Ordering::SeqCst)
+    }
+
+    /// Opens a `forwarded-tcpip` channel to the client of its latest
+    /// connection, as a device does for a connection it took on `address`
+    /// port `port` for a remote forward: whether or not the client asked
+    /// for one there.
+    #[allow(dead_code)]
+    pub async fn open_forwarded(
+        &self,
+        address: &str,
+        port: u32,
+    ) -> Result<Channel<russh::server::Msg>, russh::Error> {
+        let handle = self
+            .serving
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("a client is connected");
+        handle
+            .channel_open_forwarded_tcpip(address, port, "198.51.100.7", 40123)
+            .await
+    }
+
     /// How many shells its clients have asked for.
     pub fn shell_requests(&self) -> usize {
         self.shells.load(Ordering::SeqCst)
@@ -1359,6 +1399,7 @@ struct ScriptedServer {
     execs: scp::Execs,
     shells: Arc<AtomicUsize>,
     agent_requests: Arc<AtomicUsize>,
+    remote_forwards: Arc<RemoteForwards>,
     alive: Arc<AtomicUsize>,
     quirks: Arc<ServerQuirks>,
 }
@@ -1367,6 +1408,57 @@ struct ScriptedServer {
 /// shell's `show sftp` counts them and `cut sftp` cuts them, so the smoke
 /// test can see a Files tab's connection go and cut it.
 type SftpServing = Arc<Mutex<HashMap<usize, russh::server::Handle>>>;
+
+/// The remote forwards a server's clients asked for.
+#[derive(Default)]
+struct RemoteForwards {
+    /// Asked for and not cancelled: address and port.
+    active: Mutex<Vec<(String, u32)>>,
+    /// How many were asked for, ever.
+    asked: AtomicUsize,
+}
+
+/// What the shell's `remote` command prints: a forwarded-tcpip channel for
+/// `address` port `port` opened, `text` sent, and two lines read back.
+async fn remote_answer(
+    handle: &russh::server::Handle,
+    address: &str,
+    port: u32,
+    text: &str,
+) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Ok(channel) = handle
+        .channel_open_forwarded_tcpip(address, port, "198.51.100.7", 40123)
+        .await
+    else {
+        return "remote: refused\r\n".into();
+    };
+    let mut stream = channel.into_stream();
+    if stream
+        .write_all(format!("{text}\n").as_bytes())
+        .await
+        .is_err()
+    {
+        return "remote: failed\r\n".into();
+    }
+    let mut back = Vec::new();
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(10), async {
+        while back.iter().filter(|b| **b == b'\n').count() < 2 {
+            match stream.read(&mut byte).await {
+                Ok(1) => back.push(byte[0]),
+                _ => break,
+            }
+        }
+    })
+    .await;
+    if read.is_err() {
+        return "remote: no answer\r\n".into();
+    }
+    let lines = String::from_utf8_lossy(&back);
+    let lines: Vec<&str> = lines.lines().collect();
+    format!("remote: {}\r\n", lines.join(" "))
+}
 
 impl Server for ScriptedServer {
     type Handler = ScriptedShell;
@@ -1399,6 +1491,7 @@ impl Server for ScriptedServer {
             },
             shells: self.shells.clone(),
             agent_requests: self.agent_requests.clone(),
+            remote_forwards: self.remote_forwards.clone(),
             alive: self.alive.clone(),
             quirks: self.quirks.clone(),
             three_asked: 0,
@@ -1483,6 +1576,7 @@ struct ScriptedShell {
     execs: scp::Execs,
     shells: Arc<AtomicUsize>,
     agent_requests: Arc<AtomicUsize>,
+    remote_forwards: Arc<RemoteForwards>,
     alive: Arc<AtomicUsize>,
     quirks: Arc<ServerQuirks>,
     /// How many of [`THREE_QUESTIONS`] this login has asked.
@@ -1780,6 +1874,42 @@ impl ScriptedShell {
                     });
                 } else {
                     session.data(channel, &b"agent: not forwarded\r\n"[..])?;
+                }
+            }
+            // A connection to the remote forward on PORT, as the device
+            // takes one (#126): `remote PORT TEXT` opens a forwarded-tcpip
+            // channel for it, sends TEXT and a newline, and prints the
+            // first two lines that come back (an echo service's banner and
+            // the echo) as `remote: <banner> <echo>`, or `remote: refused`;
+            // `remote: not forwarded` if the client asked for none there.
+            // `remote unasked PORT` opens one anyway, as a hostile device
+            // would.
+            Some("remote") => {
+                let mut next = words.next();
+                let unasked = next == Some("unasked");
+                if unasked {
+                    next = words.next();
+                }
+                let port: u32 = next.and_then(|p| p.parse().ok()).unwrap_or(0);
+                let text = words.collect::<Vec<_>>().join(" ");
+                let address = self
+                    .remote_forwards
+                    .active
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(_, p)| *p == port)
+                    .map(|(a, _)| a.clone())
+                    .or_else(|| unasked.then(|| "localhost".to_owned()));
+                match address {
+                    Some(address) => {
+                        let handle = session.handle();
+                        tokio::spawn(async move {
+                            let answer = remote_answer(&handle, &address, port, &text).await;
+                            let _ = handle.data(channel, answer.into_bytes()).await;
+                        });
+                    }
+                    None => session.data(channel, &b"remote: not forwarded\r\n"[..])?,
                 }
             }
             // What the keys send: each chunk typed, in hex, as `key <hex>`;
@@ -2661,6 +2791,39 @@ impl Handler for ScriptedShell {
         Ok(())
     }
 
+    /// A remote forward: granted, and kept (port 0 is given one of its
+    /// own), so that the shell's `remote` command and the tests can open
+    /// channels for it. Nothing listens for real.
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        let asked = self.remote_forwards.asked.fetch_add(1, Ordering::SeqCst);
+        if *port == 0 {
+            *port = 41000 + u32::try_from(asked).unwrap_or(0);
+        }
+        self.remote_forwards
+            .active
+            .lock()
+            .unwrap()
+            .push((address.to_owned(), *port));
+        Ok(true)
+    }
+
+    async fn cancel_tcpip_forward(
+        &mut self,
+        address: &str,
+        port: u32,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        let mut active = self.remote_forwards.active.lock().unwrap();
+        let before = active.len();
+        active.retain(|(a, p)| !(a == address && *p == port));
+        Ok(active.len() != before)
+    }
+
     async fn agent_request(
         &mut self,
         channel: ChannelId,
@@ -2994,6 +3157,9 @@ pub async fn next_state(events: &mut SessionEvents) -> SessionState {
                     panic!(
                         "expected a state change, got the agent forwarding question {question:?}"
                     )
+                }
+                Some(SessionEvent::RemoteForward(question)) => {
+                    panic!("expected a state change, got the remote forward question {question:?}")
                 }
                 // Announced just before `Connected`; tests about it read it
                 // with `next_algorithms`.

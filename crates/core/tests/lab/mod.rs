@@ -3056,7 +3056,8 @@ impl<'a> Conversation<'a> {
                 | SessionEvent::ZmodemOffer(_)
                 | SessionEvent::ZmodemOfferClosed
                 | SessionEvent::LoginAnswered(_)
-                | SessionEvent::AgentForwarding(_) => {}
+                | SessionEvent::AgentForwarding(_)
+                | SessionEvent::RemoteForward(_) => {}
                 SessionEvent::Output(bytes) => session.received.extend_from_slice(&bytes),
                 SessionEvent::LogFailed(failure) => {
                     return Err(Failure::Other(format!("log failed: {failure}")))

@@ -781,8 +781,8 @@ comes first, under a grey line naming the host.
 
 ## Port forwards
 
-A host can forward ports through its SSH session, as `ssh -L` and `ssh -D`
-do. Set them per host or per folder in the workspace files (see
+A host can forward ports through its SSH session, as `ssh -L`, `ssh -D` and
+`ssh -R` do. Set them per host or per folder in the workspace files (see
 [Port forwards](inventory.md#port-forwards)); the app opens them each time
 the session connects, over the session's own connection (so through its jump
 hosts, with no second login), and closes them when it ends.
@@ -794,6 +794,11 @@ hosts, with no second login), and closes them when it ends.
 - A **dynamic forward** (`D 1080`) is a SOCKS5 proxy through the device: point
   a browser or `curl --socks5-hostname 127.0.0.1:1080` at it, and names are
   looked up by the device.
+- A **remote forward** (`R 8080:80`) works the other way: the device listens
+  on its port 8080 (on its own loopback address, unless the forward names
+  another), and each connection made there reaches port 80 of this computer
+  (or the host the forward names, as this computer reaches it). Use it to
+  let a device fetch a file from a web server on your computer.
 
 While a forward is open the header shows **Forwarding n**. Clicking it lists
 every open forward of every session, where each one listens, and why the last
@@ -802,8 +807,38 @@ connection through it failed if one did ("the device could not reach
 opens again when the session reconnects. A port another program holds fails
 that forward alone, and says so.
 
-Forwards listen on `127.0.0.1` (or `::1`) only, never on the network. While
-one is open, **any program on this computer can use its port**.
+Local and dynamic forwards listen on `127.0.0.1` (or `::1`) only, never on
+the network. While one is open, **any program on this computer can use its
+port**.
+
+A remote forward lets the device reach a service through this computer, and
+a workspace is shared, so writing one in the workspace only asks. The first
+time a session to the host would open it, the session's pane asks before
+anything reaches the device. It shows the device's address and port, the
+forward as written, where the device would listen, and the service it would
+reach: the service's host is looked up once, on connecting, and the question
+shows the addresses it resolved to. Every connection goes to those addresses
+only, and the approval covers them, so a name that later points elsewhere
+asks again. The question warns when the service is not this computer (a
+name that resolves to a loopback address or one of this computer's own
+counts as this computer) or when the device would listen on more than its
+loopback address. A host that cannot be looked up is not asked about: the
+forward is listed as not open, with why.
+
+- **Connect without it** (the default; Escape answers it too). The device is
+  never asked to listen.
+- **Open for this session**: this tab opens it, its reconnects too, until it
+  is closed.
+- **Always open for this host**: from now on it opens without asking. This
+  is kept in the app's data folder (`remote_forwards.json`), never in the  workspace, and covers only that forward exactly as written (both ends),
+  with the addresses its service resolved to, of that host of that workspace
+  at that address and port.
+
+Connecting without it also holds for the tab until it is closed. A host with
+several remote forwards asks about each in turn. Once open, it is listed
+under **Forwarding n** with the device's address and port. The app accepts
+only the connections the device sends for a forward it asked for; any other
+the device tries to send is refused. A quick connection never opens one.
 
 ## Local shell
 
@@ -1114,7 +1149,10 @@ and a serial line send what the terminal does, the keypad included. The Backspac
   transfer runs on it.
 - Port forwards share the terminal's connection: while the terminal is
   paused (its window cannot keep up with the output), they pause with it. A duplicate or a
-  second channel of a session opens none. Remote forwards (`ssh -R`) are not
-  supported.
+  second channel of a session opens none. A device's connection for a remote
+  forward is matched by the port and address it listens on, as the device
+  names them; a device that names its address differently than it was asked
+  has its connections refused. Remote forwards to a Unix socket and remote
+  SOCKS (`ssh -R port` alone) are not supported.
 - Session windows have been checked on Windows; on Linux they are built but
   not yet tried on a desktop.

@@ -1,5 +1,6 @@
-// Port forwards of the open sessions (#21): local ones (`ssh -L`) and
-// SOCKS5 proxies (`ssh -D`), set per host in the workspace. The core opens
+// Port forwards of the open sessions (#21): local ones (`ssh -L`), SOCKS5
+// proxies (`ssh -D`) and remote ones (`ssh -R`, #126: the address is the
+// device's), set per host in the workspace. The core opens
 // them with each SSH session; this keeps the window's view of every open
 // one, asked again whenever any session's forwards change.
 
@@ -9,7 +10,7 @@ import { listen } from "@tauri-apps/api/event";
 /** A forward of an open session, as the core reports it. */
 export type ForwardStatus = {
   name: string;
-  /** As written: `L 8443:10.0.0.1:443`, `D 1080`. */
+  /** As written: `L 8443:10.0.0.1:443`, `D 1080`, `R 8080:127.0.0.1:80`. */
   spec: string;
   /** Why the last connection through it could not be carried, if one. */
   lastFailure: string | null;
@@ -61,6 +62,22 @@ export function forwardsOf(id: number | null): ForwardStatus[] {
 export async function stopForward(id: number, name: string): Promise<void> {
   await invoke<boolean>("forward_stop", { id, name });
   await reload();
+}
+
+/**
+ * Where a local or remote forward's connections go, from its spec (`L
+ * 8443:10.0.0.1:443`, `R [::1]:80:[2001:db8::1]:8080`): the last host and
+ * port, an IPv6 address without its brackets. `null` for a dynamic one.
+ */
+export function forwardTarget(
+  spec: string,
+): { host: string; port: number } | null {
+  const match = /(?:\[([^\]]*)\]|([^:[\]\s]+)):(\d+)$/.exec(spec.trim());
+  if (!match || /^D\b/i.test(spec.trim())) return null;
+  const parts = spec.trim().split(/\s+/, 2)[1] ?? "";
+  // A target needs a listen part before it.
+  if (!parts.includes(":") || parts === match[0]) return null;
+  return { host: match[1] ?? match[2], port: Number(match[3]) };
 }
 
 /** Where a listening forward is reached, as a program is pointed at it. */

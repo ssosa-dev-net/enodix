@@ -1,0 +1,513 @@
+//! Remote port forwards (`R`, like `ssh -R`, #126): the device listens on
+//! its side and each connection it takes comes back as a `forwarded-tcpip`
+//! channel, carried to a service this computer reaches. The in-process test
+//! server grants `tcpip-forward` requests and opens such channels when told
+//! to (`TestSshServer::open_forwarded`, or the scripted shell's `remote`
+//! command); the service is a TCP echo service on the loopback address.
+//!
+//! A workspace is shared, so an `R` forward in it is requested only once the
+//! user approves it on this computer, as agent forwarding is: for the tab,
+//! or always (kept in the data folder, never in the workspace).
+
+mod support;
+
+use std::path::Path;
+use std::time::Duration;
+
+use enodix_core::credentials::Profiles;
+use enodix_core::session::{
+    ForwardState, ForwardStatus, HostSession, HostWay, OpenOptions, PortForward,
+    RemoteForwardApprovals, RemoteForwardDecision, RemoteForwardQuestion, SessionEvent,
+    SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, TerminalSize,
+};
+use enodix_core::workspace::HostId;
+use support::jobs::{host, Lab};
+use support::tcp::TcpService;
+use support::{next_state, output_ending_with, TestSshServer, PROMPT, WAIT};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
+
+/// A workspace whose host `r1.yaml` (on `server`) has the forwards
+/// `forwards` (YAML mapping lines, indented).
+fn lab_with(server: &TestSshServer, forwards: &str) -> Lab {
+    Lab::new(&[(
+        "r1.yaml",
+        host(server, "frr", &format!("forwards:\n{forwards}")),
+    )])
+}
+
+/// A manager keeping its approvals in the data folder `data`, as the app's.
+fn manager_in(data: &Path) -> SessionManager {
+    support::manager().with_remote_forward_approvals(RemoteForwardApprovals::in_data_folder(data))
+}
+
+/// The terminal session to `id` as the app works it out, with its
+/// forwards as the shell gives them.
+fn session_to(lab: &Lab, id: &str) -> (HostSession, OpenOptions) {
+    let session = Profiles::new(&lab.store, &lab.workspace)
+        .host_session(&HostId::new(id), HostWay::Ssh { typed: None })
+        .unwrap();
+    let forwards = lab
+        .workspace
+        .resolve_host(&HostId::new(id))
+        .unwrap()
+        .port_forwards();
+    let options = OpenOptions {
+        forwards,
+        ..OpenOptions::default()
+    };
+    (session, options)
+}
+
+fn open_host(manager: &SessionManager, lab: &Lab) -> (SessionId, SessionEvents) {
+    let (session, options) = session_to(lab, "r1.yaml");
+    manager.open_host(session, SIZE, options)
+}
+
+/// Waits for the question whether to open a remote forward, asked once
+/// the session starts connecting.
+async fn remote_question(events: &mut SessionEvents) -> RemoteForwardQuestion {
+    assert_eq!(next_state(events).await, SessionState::Connecting);
+    next_question(events).await
+}
+
+async fn next_question(events: &mut SessionEvents) -> RemoteForwardQuestion {
+    match tokio::time::timeout(WAIT, events.next()).await {
+        Ok(Some(SessionEvent::RemoteForward(question))) => question,
+        other => panic!("expected the remote forward question, got {other:?}"),
+    }
+}
+
+/// Waits until the session shows its prompt; the forwards it reported on
+/// the way, if any.
+async fn logged_in(events: &mut SessionEvents) -> Option<Vec<ForwardStatus>> {
+    let forwards = tokio::time::timeout(WAIT, async {
+        let mut forwards = None;
+        loop {
+            match events.next().await {
+                Some(SessionEvent::Forwards(now)) => forwards = Some(now),
+                Some(SessionEvent::State(SessionState::Connected)) => return forwards,
+                Some(SessionEvent::Output(bytes)) => events.acknowledge(bytes.len()),
+                Some(SessionEvent::Algorithms(_)) => {}
+                other => panic!("expected the session to connect, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for the session to connect");
+    output_ending_with(events, PROMPT).await;
+    forwards
+}
+
+async fn closed(manager: &SessionManager, id: SessionId, events: &mut SessionEvents) {
+    manager.close(id).unwrap();
+    loop {
+        if let SessionState::Closed(_) = next_state(events).await {
+            return;
+        }
+    }
+}
+
+/// Reads one line (without its newline) from `stream`.
+async fn line(stream: &mut (impl AsyncReadExt + Unpin)) -> String {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    tokio::time::timeout(WAIT, async {
+        while stream.read(&mut byte).await.unwrap() == 1 {
+            if byte[0] == b'\n' {
+                break;
+            }
+            line.push(byte[0]);
+        }
+    })
+    .await
+    .expect("timed out reading a line");
+    String::from_utf8(line).unwrap()
+}
+
+#[tokio::test]
+async fn the_question_shows_exactly_where_the_device_listens_and_what_it_reaches() {
+    let server = TestSshServer::start().await;
+    let lab = lab_with(
+        &server,
+        "  web: R 8080:3000\n  share: R *:9445:192.0.2.10:445\n",
+    );
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+
+    let (id, mut events) = open_host(&manager, &lab);
+
+    let first = remote_question(&mut events).await;
+    assert_eq!(
+        first,
+        RemoteForwardQuestion {
+            name: "r1".into(),
+            host: "127.0.0.1".into(),
+            port: server.port(),
+            forward: "web".into(),
+            spec: "R 8080:127.0.0.1:3000".into(),
+            listen_address: "127.0.0.1".into(),
+            listen_port: 8080,
+            listen_loopback: true,
+            to_host: "127.0.0.1".into(),
+            to_addresses: vec!["127.0.0.1".into()],
+            to_port: 3000,
+            to_loopback: true,
+        }
+    );
+    // Unanswered, nothing reaches the device.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(server.connections(), 0);
+
+    manager
+        .decide_remote_forward(id, RemoteForwardDecision::DoNotOpen)
+        .unwrap();
+    let second = next_question(&mut events).await;
+    assert_eq!(second.forward, "share");
+    assert_eq!(second.listen_address, "*");
+    assert!(!second.listen_loopback, "every address of the device");
+    assert_eq!(
+        (second.to_host.as_str(), second.to_port),
+        ("192.0.2.10", 445)
+    );
+    assert!(!second.to_loopback, "another machine than this computer");
+}
+
+#[tokio::test]
+async fn an_approved_remote_forward_carries_bytes_both_ways() {
+    let server = TestSshServer::start().await;
+    let service = TcpService::echo("local service").await;
+    let lab = lab_with(&server, &format!("  web: R 8080:{}\n", service.port()));
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let (id, mut events) = open_host(&manager, &lab);
+    remote_question(&mut events).await;
+
+    manager
+        .decide_remote_forward(id, RemoteForwardDecision::OpenThisSession)
+        .unwrap();
+
+    let forwards = logged_in(&mut events).await.expect("the forwards reported");
+    assert_eq!(forwards.len(), 1);
+    assert_eq!(
+        forwards[0].spec,
+        format!("R 8080:127.0.0.1:{}", service.port())
+    );
+    assert_eq!(
+        forwards[0].state,
+        ForwardState::Listening {
+            address: "127.0.0.1".into(),
+            port: 8080
+        }
+    );
+    assert_eq!(manager.forwards(id).unwrap(), forwards);
+    // Asked for as OpenSSH asks: the loopback address by name.
+    assert_eq!(server.remote_forwards(), vec![("localhost".into(), 8080)]);
+
+    // A connection the device took: the service answers through it, and
+    // what the device sends reaches the service.
+    let channel = server.open_forwarded("localhost", 8080).await.unwrap();
+    let mut stream = channel.into_stream();
+    assert_eq!(line(&mut stream).await, "local service");
+    stream.write_all(b"from the device\n").await.unwrap();
+    assert_eq!(line(&mut stream).await, "from the device");
+    assert_eq!(service.accepted(), 1);
+
+    // The same, as the device's shell sees it.
+    manager.write(id, b"remote 8080 hello\r".to_vec()).unwrap();
+    output_ending_with(&mut events, b"remote: local service hello\r\n").await;
+    assert_eq!(service.accepted(), 2);
+    // Nothing was remembered in the data folder.
+    assert!(!data.path().join("remote_forwards.json").exists());
+}
+
+#[tokio::test]
+async fn an_unapproved_remote_forward_is_never_requested() {
+    let server = TestSshServer::start().await;
+    let service = TcpService::echo("local service").await;
+    let lab = lab_with(&server, &format!("  web: R 8080:{}\n", service.port()));
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let (id, mut events) = open_host(&manager, &lab);
+    remote_question(&mut events).await;
+
+    manager
+        .decide_remote_forward(id, RemoteForwardDecision::DoNotOpen)
+        .unwrap();
+
+    assert_eq!(logged_in(&mut events).await, None, "no forwards at all");
+    assert_eq!(server.remote_forward_requests(), 0);
+    assert!(manager.forwards(id).unwrap().is_empty());
+    // A device that sends a connection anyway is refused.
+    assert!(server.open_forwarded("localhost", 8080).await.is_err());
+    assert_eq!(service.accepted(), 0);
+
+    // The tab keeps its answer: a reconnect neither asks nor requests it.
+    closed(&manager, id, &mut events).await;
+    let mut events = manager.reconnect(id, SIZE).unwrap();
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    logged_in(&mut events).await;
+    assert_eq!(server.remote_forward_requests(), 0);
+    assert!(!data.path().join("remote_forwards.json").exists());
+
+    // Another tab asks again.
+    let (_other, mut other) = open_host(&manager, &lab);
+    remote_question(&mut other).await;
+}
+
+#[tokio::test]
+async fn a_session_without_a_workspace_host_never_requests_one() {
+    let server = TestSshServer::start().await;
+    let manager = support::manager();
+    let options = OpenOptions {
+        forwards: vec![PortForward::parse("web", "R 8080:3000").unwrap()],
+        ..OpenOptions::default()
+    };
+
+    let (_id, mut events) = manager.open_with(SessionTarget::Ssh(server.target()), SIZE, options);
+
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(logged_in(&mut events).await, None);
+    assert_eq!(server.remote_forward_requests(), 0);
+}
+
+#[tokio::test]
+async fn an_unexpected_forwarded_channel_is_refused() {
+    let server = TestSshServer::start().await;
+    let service = TcpService::echo("local service").await;
+    let lab = lab_with(&server, &format!("  web: R 8080:{}\n", service.port()));
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let (id, mut events) = open_host(&manager, &lab);
+    remote_question(&mut events).await;
+    manager
+        .decide_remote_forward(id, RemoteForwardDecision::OpenThisSession)
+        .unwrap();
+    logged_in(&mut events).await;
+
+    // Another port, or another address of the device, than requested.
+    assert!(server.open_forwarded("localhost", 8081).await.is_err());
+    assert!(server.open_forwarded("192.0.2.1", 8080).await.is_err());
+    manager
+        .write(id, b"remote unasked 2222 x\r".to_vec())
+        .unwrap();
+    output_ending_with(&mut events, b"remote: refused\r\n").await;
+    assert_eq!(service.accepted(), 0);
+    // The one requested still works.
+    assert!(server.open_forwarded("127.0.0.1", 8080).await.is_ok());
+
+    // Stopped, it is cancelled on the device and refused from then on.
+    assert!(manager.stop_forward(id, "web").await.unwrap());
+    assert!(server.remote_forwards().is_empty());
+    assert!(server.open_forwarded("localhost", 8080).await.is_err());
+}
+
+#[tokio::test]
+async fn remote_forwards_close_with_the_session() {
+    let server = TestSshServer::start().await;
+    // A service of the test's own, to see its connection end.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let local = listener.local_addr().unwrap().port();
+    // Port 0: the device picks one.
+    let lab = lab_with(&server, &format!("  any: R 0:{local}\n"));
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let (id, mut events) = open_host(&manager, &lab);
+    remote_question(&mut events).await;
+    manager
+        .decide_remote_forward(id, RemoteForwardDecision::OpenThisSession)
+        .unwrap();
+    let forwards = logged_in(&mut events).await.unwrap();
+    let ForwardState::Listening { port, .. } = forwards[0].state else {
+        panic!("not listening: {forwards:?}");
+    };
+    let (address, given) = server.remote_forwards()[0].clone();
+    assert_eq!(u32::from(port), given);
+    assert_ne!(port, 0);
+
+    let channel = server.open_forwarded(&address, given).await.unwrap();
+    let (mut accepted, _) = tokio::time::timeout(WAIT, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut stream = channel.into_stream();
+    stream.write_all(b"ping").await.unwrap();
+    let mut ping = [0u8; 4];
+    accepted.read_exact(&mut ping).await.unwrap();
+    assert_eq!(&ping, b"ping");
+
+    closed(&manager, id, &mut events).await;
+
+    // The connection it carried is closed on this computer's side.
+    let mut rest = Vec::new();
+    tokio::time::timeout(WAIT, accepted.read_to_end(&mut rest))
+        .await
+        .expect("the carried connection stayed open")
+        .ok();
+    assert!(rest.is_empty());
+    assert!(manager.forwards(id).unwrap_or_default().is_empty());
+}
+
+#[tokio::test]
+async fn a_name_is_looked_up_once_and_one_that_is_this_computer_says_so() {
+    let server = TestSshServer::start().await;
+    let service = TcpService::echo("local service").await;
+    let lab = lab_with(
+        &server,
+        &format!("  web: R 8080:localhost:{}\n", service.port()),
+    );
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let (id, mut events) = open_host(&manager, &lab);
+
+    let question = remote_question(&mut events).await;
+    assert_eq!(question.to_host, "localhost");
+    // What the name resolved to is shown, and it is this computer.
+    assert!(!question.to_addresses.is_empty());
+    for address in &question.to_addresses {
+        let ip: std::net::IpAddr = address.parse().unwrap();
+        assert!(ip.is_loopback(), "{address}");
+    }
+    assert!(question.to_loopback);
+
+    manager
+        .decide_remote_forward(id, RemoteForwardDecision::AlwaysOpen)
+        .unwrap();
+    logged_in(&mut events).await;
+    // The approval covers the addresses shown.
+    let kept = std::fs::read_to_string(data.path().join("remote_forwards.json")).unwrap();
+    assert!(kept.contains("to_addresses"), "{kept}");
+    assert!(
+        question
+            .to_addresses
+            .iter()
+            .all(|a| kept.contains(a.as_str())),
+        "{kept}"
+    );
+    // Connections go to those addresses.
+    let channel = server.open_forwarded("localhost", 8080).await.unwrap();
+    let mut stream = channel.into_stream();
+    assert_eq!(line(&mut stream).await, "local service");
+}
+
+#[tokio::test]
+async fn a_service_that_cannot_be_looked_up_is_neither_asked_about_nor_requested() {
+    let server = TestSshServer::start().await;
+    let lab = lab_with(&server, "  web: R 8080:nowhere.invalid:80\n");
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+
+    let (id, mut events) = open_host(&manager, &lab);
+
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let forwards = logged_in(&mut events).await.expect("the forwards reported");
+    match &forwards[0].state {
+        ForwardState::Failed { reason } => {
+            assert!(
+                reason.contains("cannot look up nowhere.invalid"),
+                "{reason}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(server.remote_forward_requests(), 0);
+    assert!(server.open_forwarded("localhost", 8080).await.is_err());
+    let _ = id;
+}
+
+#[tokio::test]
+async fn always_open_is_remembered_for_that_forward_of_that_host() {
+    let server = TestSshServer::start().await;
+    let service = TcpService::echo("local service").await;
+    let mut lab = lab_with(&server, &format!("  web: R 8080:{}\n", service.port()));
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let (id, mut events) = open_host(&manager, &lab);
+    remote_question(&mut events).await;
+
+    manager
+        .decide_remote_forward(id, RemoteForwardDecision::AlwaysOpen)
+        .unwrap();
+
+    logged_in(&mut events).await;
+    assert_eq!(server.remote_forward_requests(), 1);
+    let kept = std::fs::read_to_string(data.path().join("remote_forwards.json")).unwrap();
+    assert!(kept.contains("R 8080:127.0.0.1:"), "{kept}");
+    // Never in the workspace.
+    let in_workspace = std::fs::read_to_string(lab.workspace.root().join("r1.yaml")).unwrap();
+    assert!(!in_workspace.contains("always"));
+
+    // The app started again opens it without asking.
+    let again = manager_in(data.path());
+    let (_id, mut events) = open_host(&again, &lab);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    logged_in(&mut events).await;
+    assert_eq!(server.remote_forward_requests(), 2);
+
+    // A forward that reaches another service asks again.
+    std::fs::write(
+        lab.workspace.root().join("r1.yaml"),
+        host(&server, "frr", "forwards:\n  web: R 8080:9999\n"),
+    )
+    .unwrap();
+    lab.reload();
+    let (_id, mut events) = open_host(&again, &lab);
+    let question = remote_question(&mut events).await;
+    assert_eq!(question.to_port, 9999);
+}
+
+#[tokio::test]
+async fn closing_the_question_closes_the_session_without_connecting() {
+    let server = TestSshServer::start().await;
+    let lab = lab_with(&server, "  web: R 8080:3000\n");
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let (id, mut events) = open_host(&manager, &lab);
+    remote_question(&mut events).await;
+
+    manager.close(id).unwrap();
+
+    assert!(matches!(
+        next_state(&mut events).await,
+        SessionState::Closed(_)
+    ));
+    assert_eq!(server.connections(), 0);
+}
+
+#[test]
+fn a_remote_forward_in_the_workspace_may_listen_on_any_address_of_the_device() {
+    let lab = Lab::new(&[(
+        "r1.yaml",
+        "address: 192.0.2.1\nforwards:\n  share: R *:9445:3000\n  web: R 8080:80\n".into(),
+    )]);
+    let forwards = lab
+        .workspace
+        .resolve_host(&HostId::new("r1.yaml"))
+        .unwrap()
+        .port_forwards();
+    let specs: Vec<String> = forwards.iter().map(PortForward::spec).collect();
+    assert_eq!(specs, ["R *:9445:127.0.0.1:3000", "R 8080:127.0.0.1:80"]);
+}
+
+#[test]
+fn a_remote_forward_that_cannot_be_read_is_a_problem_of_its_file() {
+    let temp = TempDir::new().unwrap();
+    std::fs::write(
+        temp.path().join("r1.yaml"),
+        "address: 192.0.2.1\nforwards:\n  web: R 8080:host:0\n",
+    )
+    .unwrap();
+    let workspace = enodix_core::workspace::Workspace::open(temp.path()).unwrap();
+    let problems: Vec<String> = workspace
+        .problems()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        problems.iter().any(|p| p.contains("not a port to reach")),
+        "{problems:?}"
+    );
+}

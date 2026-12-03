@@ -62,6 +62,11 @@ struct Client {
     /// The agent the server may reach back to, when the session forwards
     /// one; without one, the server's agent channels are refused.
     forward_agent: Option<SshAgent>,
+    /// The remote port forwards (#126) of the terminal session this is the
+    /// device's connection of: the only `forwarded-tcpip` channels its
+    /// server may open are for one of those it requested. `None` (a jump
+    /// host, a file connection): every such channel is refused.
+    remote_forwards: Option<std::sync::Weak<forward::Forwards>>,
     /// The certificate authorities trusted for this host (`@cert-authority`
     /// lines of the known hosts): host certificates are asked for only when
     /// there is one.
@@ -276,6 +281,37 @@ impl client::Handler for Client {
             let mut remote = channel.into_stream();
             let _ = tokio::io::copy_bidirectional(&mut remote, &mut local).await;
         });
+        Ok(())
+    }
+
+    /// The device took a connection for a remote forward: carried if this
+    /// session requested a forward listening there (and the user approved
+    /// it), refused otherwise, as a channel nobody asked for.
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let forwarded = forward::Forwarded { channel, reply };
+        let refused = match self
+            .remote_forwards
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            Some(forwards) => forwards.forwarded(forwarded, connected_address, connected_port),
+            None => Some(forwarded),
+        };
+        if let Some(refused) = refused {
+            refused
+                .reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+        }
         Ok(())
     }
 
@@ -494,7 +530,15 @@ pub(super) async fn run(
         drop(opening_tx);
     }
     let opened = {
-        let opening_shell = open_shell(&target, known_hosts, asker, requested_size, &mut prompter);
+        let remote_forwards = Arc::downgrade(&link.forwards);
+        let opening_shell = open_shell(
+            &target,
+            known_hosts,
+            asker,
+            requested_size,
+            &mut prompter,
+            remote_forwards,
+        );
         tokio::pin!(opening_shell);
         loop {
             tokio::select! {
@@ -564,6 +608,59 @@ pub(super) struct DeviceConnection {
 }
 
 impl DeviceConnection {
+    /// The device's connect timeout.
+    pub(super) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Asks the device to listen on `address` port `port` and send back
+    /// what it takes there (`tcpip-forward`): the port it listens on (the
+    /// one it picked, for 0), or why not, in words.
+    /// A device that answers only after the connect timeout is told to
+    /// listen no more once it does (the request runs on in its own task):
+    /// it is never left listening for a forward nobody carries.
+    pub(super) async fn tcpip_forward(&self, address: &str, port: u32) -> Result<u32, String> {
+        let connection = self.connection.clone();
+        let asked = address.to_owned();
+        let mut request = tokio::spawn(async move { connection.tcpip_forward(asked, port).await });
+        let answered = match tokio::time::timeout(self.timeout, &mut request).await {
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(_)) => Ok(Err(russh::Error::Disconnect)),
+            Err(_) => Err(()),
+        };
+        if answered.is_err() {
+            let connection = self.connection.clone();
+            let address = address.to_owned();
+            tokio::spawn(async move {
+                if let Ok(Ok(given)) = request.await {
+                    let cancelled = if port == 0 { given } else { port };
+                    let _ = connection.cancel_tcpip_forward(address, cancelled).await;
+                }
+            });
+        }
+        match answered {
+            Ok(Ok(port)) => Ok(port),
+            Ok(Err(russh::Error::RequestDenied)) => {
+                Err("it does not allow it, or the port is taken there".into())
+            }
+            Ok(Err(_)) if self.connection.is_closed() => {
+                Err("the connection to it was lost".into())
+            }
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Err(format!("no answer within {} s", self.timeout.as_secs_f64())),
+        }
+    }
+
+    /// Tells the device to listen no more on `address` port `port`; its
+    /// answer is not waited for longer than the connect timeout.
+    pub(super) async fn cancel_tcpip_forward(&self, address: &str, port: u32) {
+        let _ = tokio::time::timeout(
+            self.timeout,
+            self.connection.cancel_tcpip_forward(address, port),
+        )
+        .await;
+    }
+
     /// A channel to `host:port` as the device reaches them, for a program
     /// that connected from `from`.
     pub(super) async fn direct_tcpip(
@@ -899,6 +996,7 @@ async fn pump(
                 Command::Answer(_)
                 | Command::HostKey(_)
                 | Command::AgentForwarding(_)
+                | Command::RemoteForward(_)
                 | Command::Break => {}
                 Command::Transfer { transfer: new, reply } => {
                     if transfer.is_some() || starting.is_some() {
@@ -1725,6 +1823,9 @@ struct Hop<'a> {
     followed: Option<Followed>,
     /// The agent the device may use, when the session forwards one.
     forward_agent: Option<SshAgent>,
+    /// The terminal session's forwards, whose remote ones the device may
+    /// open channels for (#126).
+    remote_forwards: Option<std::sync::Weak<forward::Forwards>>,
 }
 
 /// The jump host a hop is reached through.
@@ -1751,6 +1852,7 @@ async fn connect_device(
     asker: HostKeyAsker,
     prompter: &mut Prompter,
     followed: Option<Followed>,
+    remote_forwards: Option<std::sync::Weak<forward::Forwards>>,
 ) -> Result<Device, OpenError> {
     let asker = Arc::new(Mutex::new(asker));
     let (jumps, mut algorithms) =
@@ -1772,6 +1874,7 @@ async fn connect_device(
             .then(|| forwarded_agent(target))
             .flatten(),
         followed,
+        remote_forwards,
     };
     let through = last_via(&target.jump_hosts, &jumps);
     let connected = connect(hop, through, &known_hosts, &asker, prompter).await;
@@ -1879,9 +1982,17 @@ async fn open_shell(
     asker: HostKeyAsker,
     size: TerminalSize,
     prompter: &mut Prompter,
+    remote_forwards: std::sync::Weak<forward::Forwards>,
 ) -> Result<Shell, OpenError> {
-    let (connection, jumps, algorithms) =
-        connect_device(target, known_hosts, asker, prompter, None).await?;
+    let (connection, jumps, algorithms) = connect_device(
+        target,
+        known_hosts,
+        asker,
+        prompter,
+        None,
+        Some(remote_forwards),
+    )
+    .await?;
 
     let progress = Progress::new(Step::At(ConnectStage::Channel));
     let started = within(
@@ -1934,6 +2045,7 @@ async fn connect_jumps(
             keepalive_max: KEEPALIVES_UNANSWERED,
             followed: None,
             forward_agent: None,
+            remote_forwards: None,
         };
         let through = last_via(jump_hosts, &jumps);
         prompter.jump_host = Some(jump.name.clone());
@@ -2236,6 +2348,7 @@ async fn connect_and_log_in(
             jump_host: hop.jump_host.map(str::to_owned),
         }),
         forward_agent: hop.forward_agent,
+        remote_forwards: hop.remote_forwards,
         authorities,
         revoked,
     };
@@ -2578,7 +2691,7 @@ pub(super) async fn open_connection(
         channels_ended: channels_ended.clone(),
     };
     let (connection, jumps, algorithms) =
-        connect_device(target, known_hosts, asker, prompter, Some(followed)).await?;
+        connect_device(target, known_hosts, asker, prompter, Some(followed), None).await?;
     let mut connections = vec![connection];
     connections.extend(jumps.into_iter().rev());
     Ok(Connected {

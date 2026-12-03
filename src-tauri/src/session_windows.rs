@@ -37,8 +37,8 @@ use enodix_core::layout::{
 };
 use enodix_core::session::{
     AgentForwardingQuestion, HostKeyQuestion, LoginAnswered, LoginPrompt, NegotiatedAlgorithms,
-    SessionId, SessionManager, SessionRecord, SessionRecords, SessionRelays, SessionState,
-    Transport,
+    RemoteForwardQuestion, SessionId, SessionManager, SessionRecord, SessionRecords, SessionRelays,
+    SessionState, Transport,
 };
 use enodix_core::workspace::{HostId, Workspace};
 use serde::{Deserialize, Serialize};
@@ -716,6 +716,7 @@ pub(super) async fn session_attach(
     on_prompt: Channel<LoginPrompt>,
     on_host_key: Channel<HostKeyQuestion>,
     on_agent_forwarding: Channel<AgentForwardingQuestion>,
+    on_remote_forward: Channel<RemoteForwardQuestion>,
     on_algorithms: Channel<Vec<NegotiatedAlgorithms>>,
     on_log_failure: Channel<String>,
     on_backup: Channel<LoginBackupOutcome>,
@@ -745,6 +746,7 @@ pub(super) async fn session_attach(
                 prompt: on_prompt,
                 host_key: on_host_key,
                 agent_forwarding: on_agent_forwarding,
+                remote_forward: on_remote_forward,
                 algorithms: on_algorithms,
                 log_failure: on_log_failure,
                 backup: on_backup,

@@ -272,6 +272,7 @@ pub(super) async fn run(
                 Command::Answer(_)
                 | Command::HostKey(_)
                 | Command::AgentForwarding(_)
+                | Command::RemoteForward(_)
                 | Command::OpenChannel { .. }
                 | Command::Transfer { .. }
                 | Command::CancelTransfer
