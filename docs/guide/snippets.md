@@ -251,7 +251,9 @@ How the steps are made:
   or sent by a snippet. After `password`, `passwd`, `secret` or
   `psksecret` everything to the end of the line is masked (but the type
   words before the value, and `role` or `privilege` after it), as are
-  values such as `password=…` and `secret=…`; the lines you type at a
+  values such as `password=…` and `secret=…` (on a RouterOS
+  `/snmp community` or `/ppp secret` line, `name=…` too) and the word
+  after `-p` or `--password`; the lines you type at a
   `>` continuation prompt after such a line are masked whole, until the
   device's prompt comes back. The draft
   lists each step masked this way: check

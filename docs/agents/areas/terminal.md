@@ -724,10 +724,13 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   `mask_text`: after `password`, `passwd`, `secret` or `psksecret`, every
   word to the end of the line but the type words before the value
   (`SECRET_QUALIFIERS`, a digit, `level n`) and the rest from
-  `AFTER_SECRET` (`role`, `privilege`); `name=value` where the name ends
+  `AFTER_SECRET` (`role`, `privilege`), a type word that is the last word
+  being the value; flags `-p`, `--password` (and `--secret`...) and
+  `password= value` mask the next word; `name=value` where the name ends
   with those, `key` or `community`, up to a space or the closing quote; a
-  line starting with `/` (RouterOS) takes only the `=` form and skips the
-  other rules. A line ending inside a value makes every line after it
+  line starting with `/` (RouterOS, `Rules::of`) takes only the `=` form
+  and skips the other rules, and on a menu with a `community` or `secret`
+  word masks `name=` too. A line ending inside a value makes every line after it
   at a prompt ending in `>` (other than the one the value was typed at)
   a fresh `{{secret_n}}` with a note, until a line comes at another
   prompt (test server: device-mode `multiline`, `CONTINUE`, `.` ends). Platforms have no

@@ -439,16 +439,49 @@ const TO_THE_END: &[(&str, &str, &[&str])] = &[
         "/user add name=a password={{secret_5}} group=full",
         &["Mikr0tikA"],
     ),
+    // On a menu of secrets, `name=` is one too.
     (
-        "/ppp secret add name=b secret=Mikr0tikB",
-        "/ppp secret add name=b secret={{secret_6}}",
-        &["Mikr0tikB"],
+        "/ppp secret add name=Us3rB secret=Mikr0tikB",
+        "/ppp secret add name={{secret_6}} secret={{secret_7}}",
+        &["Us3rB", "Mikr0tikB"],
     ),
-    ("set passwd F0rtiA", "set passwd {{secret_7}}", &["F0rtiA"]),
+    ("set passwd F0rtiA", "set passwd {{secret_8}}", &["F0rtiA"]),
     (
         "set psksecret F0rtiB",
-        "set psksecret {{secret_8}}",
+        "set psksecret {{secret_9}}",
         &["F0rtiB"],
+    ),
+    (
+        "/snmp community add name=C0mmA addresses=10.0.0.0/8",
+        "/snmp community add name={{secret_10}} addresses=10.0.0.0/8",
+        &["C0mmA"],
+    ),
+    (
+        "/ip ipsec peer add address=1.2.3.4 secret=Ips3cA",
+        "/ip ipsec peer add address=1.2.3.4 secret={{secret_11}}",
+        &["Ips3cA"],
+    ),
+    // A password that is a type word, alone after the keyword.
+    ("password plain", "password {{secret_12}}", &["plain"]),
+    (
+        "username b secret hash",
+        "username b secret {{secret_13}}",
+        &["hash"],
+    ),
+    (
+        "set password= Sp4ceA",
+        "set password= {{secret_14}}",
+        &["Sp4ceA"],
+    ),
+    (
+        "sshpass -p Fl4gA ssh admin@r1",
+        "sshpass -p {{secret_15}} ssh admin@r1",
+        &["Fl4gA"],
+    ),
+    (
+        "tool --password Fl4gB --host r1",
+        "tool --password {{secret_16}} --host r1",
+        &["Fl4gB"],
     ),
 ];
 
