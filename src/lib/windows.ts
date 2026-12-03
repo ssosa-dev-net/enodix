@@ -407,6 +407,12 @@ export function closeWorkspaceSessionsElsewhere(workspace: string) {
   return invoke<void>("session_windows_close_workspace", { workspace });
 }
 
+/** Closes the Files tabs of every session window (#167): the main window
+ * switched workspace, whatever it chose about the sessions. */
+export function closeSessionWindowFiles() {
+  return invoke<void>("session_windows_close_files");
+}
+
 /** Closes the main window, and so every window (#88). */
 export function closeMainWindow() {
   return invoke<void>("main_window_close");

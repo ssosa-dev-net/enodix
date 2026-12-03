@@ -49,9 +49,14 @@
   );
 
   // Taken from the terminal, which would otherwise keep the keys. Enter by
-  // reflex keeps the sessions: docked back, or (production, or only files
-  // to lose) the window.
-  onMount(() => (production || onlyFiles || !dock ? cancel : dock).focus());
+  // reflex keeps the sessions: docked back, or (production, or transfers or
+  // unsaved text to lose, which docking back would still cancel) the window.
+  onMount(() =>
+    (production || onlyFiles || transfers > 0 || edits > 0 || !dock
+      ? cancel
+      : dock
+    ).focus(),
+  );
 
   function onkeydown(event: KeyboardEvent) {
     if (event.key === "Escape") {

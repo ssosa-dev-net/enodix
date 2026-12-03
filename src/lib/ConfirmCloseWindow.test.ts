@@ -40,11 +40,20 @@ test("live sessions and Files tabs are asked about together, Dock back first", (
   expect(root().textContent).toContain(
     "2 files open in editors have unsaved changes",
   );
+  // Docking back still closes the Files tabs, so Cancel has the focus.
   expect(document.activeElement).toBe(
-    root().querySelector("[data-close-window=dock]"),
+    root().querySelector("[data-close-window=cancel]"),
   );
   root().querySelector<HTMLButtonElement>("[data-close-window=dock]")!.click();
   expect(handlers.ondock).toHaveBeenCalledOnce();
+});
+
+test("with only sessions to ask about, Dock back has the focus", () => {
+  show({ live: ["r1"] });
+
+  expect(document.activeElement).toBe(
+    root().querySelector("[data-close-window=dock]"),
+  );
 });
 
 test("with no session, Close ends the window and Cancel has the focus", () => {

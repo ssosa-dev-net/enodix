@@ -1581,9 +1581,10 @@ split-right|split-down|close-pane` (new tab and multi-send only where
   `src/lib/ConfirmCloseWindow.test.ts`; smoke in `filesTab` ("from a session
   window": the tab opens in that window, a dropped upload, `hold sftp`
   with the close question naming 1 transfer, Cancel, release, Dock back).
+  Every switch of workspace calls `session_windows_close_files` (main only;
+  `closeSessionWindowFiles`, after the question and the open, Keep or not).
   Known: a session window's title keeps the last session's name while a
-  Files tab is shown; closing a Files tab leaves transfers the other
-  window's tab to the same host started going (one transfer list per host).
+  Files tab is shown.
 - WebView2 kept off the network (#115, #135). Every window (`main`,
   `open_detached`, `session_windows.rs`) is built with
   `.additional_browser_args(WEBVIEW_ARGUMENTS)` (`src-tauri/src/lib.rs`:

@@ -6322,7 +6322,10 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 close_detached(window.app_handle());
             } else {
                 // Its Files tabs' connections go with it (#167).
+                // On the runtime, so that a cancelled upload removes its
+                // partial file before the browsers drop.
                 if let Some(id) = session_windows::window_of(window.label()) {
+                    let _runtime = tauri::async_runtime::handle().inner().enter();
                     window.state::<files::FileTabs>().browsers.close_owner(id.0);
                 }
                 session_windows::destroyed(window.app_handle(), window.label());
@@ -6399,6 +6402,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_windows::main_window_close,
             session_windows::session_windows_live,
             session_windows::session_windows_files,
+            session_windows::session_windows_close_files,
             session_windows::files_activity,
             session_windows::session_windows_close_workspace,
             session_snippet_expand,

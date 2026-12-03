@@ -76,6 +76,7 @@
     closeWorkspaceSessionsElsewhere,
     liveInSessionWindows,
     filesInSessionWindows,
+    closeSessionWindowFiles,
     onBackUpHost,
     onDockConfigs,
     onDockRun,
@@ -1993,6 +1994,12 @@
         inventory.editError = `Cannot close the sessions in session windows: ${error}`;
       });
     }
+    // The Files tabs of session windows name hosts of the workspace left:
+    // they close whatever was chosen about the sessions (#167).
+    if (current && next.root !== current.root)
+      await closeSessionWindowFiles().catch((error) => {
+        inventory.editError = `Cannot close the Files tabs in session windows: ${error}`;
+      });
     settled();
     // Saved or discarded above; what is left belongs to no host now.
     if (current && next.root !== current.root) revertAll();

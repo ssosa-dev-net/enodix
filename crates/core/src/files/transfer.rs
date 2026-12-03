@@ -1177,6 +1177,20 @@ impl Transfers {
         false
     }
 
+    /// Cancels the transfer `id` as its tab closing does (#167): a running
+    /// one removes its partial file instead of keeping it to go on from.
+    pub fn cancel_closing(&self, id: TransferId) -> bool {
+        {
+            let state = self.state.lock().unwrap();
+            for host in state.hosts.values() {
+                if let Some(running) = host.running.iter().find(|r| r.id == id) {
+                    running.keep.store(false, Ordering::Release);
+                }
+            }
+        }
+        self.cancel(id)
+    }
+
     /// Cancels every transfer of `host`, waiting and running, and forgets
     /// its link (the Files tab closing).
     pub fn close(&self, host: &str) {
@@ -1213,6 +1227,22 @@ impl Transfers {
         for id in ids {
             self.cancel(id);
         }
+    }
+
+    /// Whether the transfer `id` is still running or waiting (#167).
+    pub fn is_active(&self, id: TransferId) -> bool {
+        let state = self.state.lock().unwrap();
+        state.hosts.values().any(|entry| {
+            entry.running.iter().any(|r| r.id == id)
+                || entry.waiting.iter().any(|queued| queued.id == id)
+        })
+    }
+
+    /// Whether kept parts of `host`'s ended transfers are being removed
+    /// (#167).
+    pub fn discarding(&self, host: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        state.discarding.get(host).is_some_and(|n| *n > 0)
     }
 
     /// Whether `host` still has a transfer running or kept parts being

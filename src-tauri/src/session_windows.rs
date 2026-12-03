@@ -1000,6 +1000,44 @@ pub(super) fn session_windows_close_workspace(
     Ok(())
 }
 
+/// The main window switched workspace, whatever was chosen about the
+/// sessions (#167): a Files tab names a host of the workspace left, so
+/// every session window's Files tabs close (the core's
+/// `close_session_window_files`); a window left without a tab is destroyed,
+/// the others told their layout. Main only.
+#[tauri::command]
+pub(super) fn session_windows_close_files(
+    app: AppHandle,
+    window: WebviewWindow,
+    tabs: State<'_, Tabs>,
+) -> Result<(), String> {
+    if calling_window(&window)? != WindowId::MAIN {
+        return Err("only the main window switches workspace".into());
+    }
+    let (closed, views) = {
+        let mut windows = tabs.lock();
+        let (closed, changed) = windows.close_session_window_files();
+        let views: Vec<_> = changed
+            .into_iter()
+            .filter_map(|window| Some((window, windows.view(window)?)))
+            .collect();
+        (closed, views)
+    };
+    for (window, view) in views {
+        let _ = app.emit_to(
+            label_of(window).as_str(),
+            super::group::LAYOUT_CHANGED_EVENT,
+            view,
+        );
+    }
+    for window in closed {
+        if let Some(webview) = app.get_webview_window(&label_of(window)) {
+            let _ = webview.destroy();
+        }
+    }
+    Ok(())
+}
+
 /// The main window closes (#88), its question answered or none needed:
 /// every window goes, and their sessions with them (`close_detached`, on
 /// its `Destroyed`).

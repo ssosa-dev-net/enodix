@@ -25,7 +25,7 @@ app) while its Files tab has transfers running or text edited and not saved
 asks first, as closing the tab does. Two Files tabs to one host, one in each
 window, are two connections that share the host's limit of transfers at once
 (see **At once**). A Files tab is not kept when you save a layout, and
-switching workspace closes the Files tabs of every window.
+switching workspace closes the Files tabs of every window, whichever way you answer about the sessions.
 
 The tab makes a connection of its own, the way a terminal would: the
 host's credential profile, its jump hosts, its legacy-crypto setting and
@@ -718,9 +718,7 @@ Which device platforms and versions this was tried on is in the
   the size and lands in the same second as you opened the file is not seen.
   Permissions of a file are kept
   by the transfer engine where the device says them, never edited here.
-- **Two Files tabs to one host share its transfers.** The app keeps one
-  list of transfers per host, so closing one of the two tabs (they are in
-  different windows) leaves the other connected, but the transfers the
-  closing tab had under way keep going and show in the other tab only if it
-  started them. A Files tab does not move to another window: close it and
+- **Two Files tabs to one host share its limit, not its lists.** The
+  host's transfers at once are counted together, but each tab lists, and
+  closing it cancels, only the transfers it started. A Files tab does not move to another window: close it and
   open it in the one you want.

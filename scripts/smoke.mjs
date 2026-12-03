@@ -12057,6 +12057,34 @@ async function filesTab({
       "closing a session window while its Files tab has a transfer running asked, naming it; Cancel kept the window and the transfer going",
     );
 
+    // The tab's own close question (ConfirmClose files) over its pane.
+    await showWindowFiles();
+    const windowFilesTab = await inWindow(
+      `document.querySelector(${json(windowTab)})?.closest(".slot")?.dataset.tab ?? null`,
+    );
+    await mouseClick(
+      there.evaluate,
+      `[role=tab][data-tab="${windowFilesTab}"] [data-tab-close]`,
+    );
+    await until("the Files tab's close question in the window", () =>
+      inWindow(
+        `document.querySelector("[data-confirm-close][data-confirm-transfers]")?.dataset.confirmTransfers === "1"`,
+      ),
+    );
+    await mouseClick(there.evaluate, `[data-confirm=cancel]`);
+    await until(
+      "the Files tab's question gone",
+      async () =>
+        !(await inWindow(`!!document.querySelector("[data-confirm-close]")`)),
+    );
+    if (!(await inWindow(`!!document.querySelector(${json(windowTab)})`)))
+      fail("Cancel closed the window's Files tab");
+    if ((await windowTransfers()).at(-1) !== "running")
+      fail("Cancel on the Files tab's question stopped the transfer");
+    step(
+      "closing the Files tab of a session window while a transfer runs asked over its pane, naming the transfer; Cancel kept the tab and the transfer going",
+    );
+
     await windowTerminal("release sftp", "sftp released");
     await until(
       "the big upload done",

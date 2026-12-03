@@ -664,11 +664,12 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   A Files tab opens in a session window too (#167 part 6): `files_open`
   tags the browser with the calling window (`FileBrowsers::set_owner`, the
   `WindowId`'s number), `files_close_host` is `close_host_of(host, owner)`:
-  the host's browsers and transfers close only when no other window has a
-  browser on it, else only the owner's browsers (one transfer list per host,
-  so the closing tab's own transfers go on, a known limit in
-  `docs/guide/files.md`), and a session window's `Destroyed` is
-  `close_owner(window)`. The transfer engine is per host, so two tabs to one
+  the host's browsers and transfers close when no other window has a
+  browser on it, else only the owner's browsers close and only the transfers
+  they added are cancelled (`FileBrowsers.owned`, recorded in `add_with` and
+  `resume_with`; `Transfers::cancel_closing` drops the kept part, then the
+  browsers drop once those are done and the partial files removed). A session
+  window's `Destroyed` is `close_owner(window)` entered on the runtime. The transfer engine is per host, so two tabs to one
   host (one in each window) share its limit (`tests/file_tab_transfers.rs`).
   `MainRequest::Files` is gone (a session window opens its own tab).
   `files_activity { tab, transfers, unsaved }` and `session_windows_files`

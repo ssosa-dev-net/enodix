@@ -413,6 +413,9 @@ pub struct FileBrowsers {
     /// How many times the logins were dropped ([`Self::forget_logins`]):
     /// a browser still logging in at a lock keeps nothing (#96).
     locks: Arc<AtomicU64>,
+    /// The transfers each browser added (#167): closing its tab cancels
+    /// these, and only these, whatever other tabs the host has.
+    owned: Mutex<HashMap<BrowserId, Vec<TransferId>>>,
 }
 
 impl FileBrowsers {
@@ -553,11 +556,12 @@ impl FileBrowsers {
         }
     }
 
-    /// The host's Files tab of `owner` closed (#167): as
-    /// [`Self::close_host`] when no other owner has a browser on the host,
-    /// else only `owner`'s browsers close. The host's transfers are shared
-    /// by its tabs (one engine per host), so those of the closing tab keep
-    /// going while another tab to the host stays.
+    /// The host's Files tab of `owner` closed (#167): its browsers close and
+    /// the transfers they added are cancelled, running and waiting, and
+    /// nothing else: another window's tab to the host keeps its connection
+    /// and its transfers. With no other owner on the host this is
+    /// [`Self::close_host`]. A cancelled upload removes its partial file over
+    /// its browser's connection first, as for a closed host.
     pub fn close_host_of(&self, host: &str, owner: u64) {
         let (mine, others): (Vec<BrowserId>, bool) = {
             let slots = self.slots();
@@ -572,13 +576,48 @@ impl FileBrowsers {
             }
             (mine, others)
         };
-        if others {
-            for id in mine {
-                self.close(id);
+        if !others {
+            for id in &mine {
+                self.owned().remove(id);
             }
-        } else {
-            self.close_host(host);
+            return self.close_host(host);
         }
+        let ids: Vec<TransferId> = {
+            let mut owned = self.owned();
+            mine.iter()
+                .flat_map(|id| owned.remove(id).unwrap_or_default())
+                .collect()
+        };
+        for id in &ids {
+            self.transfers.cancel_closing(*id);
+        }
+        let slots: Vec<Slot> = {
+            let mut all = self.slots();
+            mine.iter()
+                .filter_map(|id| all.remove(id).map(|slot| (*id, slot)))
+                .map(|(id, slot)| {
+                    self.release(id, &slot);
+                    slot
+                })
+                .collect()
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return drop(slots);
+        };
+        let transfers = self.transfers.clone();
+        let host = host.to_owned();
+        runtime.spawn(async move {
+            let _ = tokio::time::timeout(CLOSE_WAIT, async {
+                while ids.iter().any(|id| transfers.is_active(*id)) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                while transfers.discarding(&host) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await;
+            drop(slots);
+        });
     }
 
     /// The window `owner` is gone (#167): every host it had a browser on is
@@ -651,23 +690,36 @@ impl FileBrowsers {
     pub fn close(&self, id: BrowserId) {
         let slot = self.slots().remove(&id);
         if let Some(slot) = &slot {
-            self.transfers.remove_notice(&slot.host, id.0);
-            let link = slot
-                .open
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .link
-                .clone();
-            if let Some(link) = link {
-                self.transfers.forget_scp(&slot.host, &link);
-            }
-            if slot.asking.load(Ordering::SeqCst) {
-                for connecting in self.transfers.connecting(&slot.host) {
-                    self.transfers.cancel(connecting);
-                }
-            }
+            self.release(id, slot);
         }
         drop(slot);
+    }
+
+    /// What closing a browser undoes besides dropping its slot.
+    fn release(&self, id: BrowserId, slot: &Slot) {
+        self.transfers.remove_notice(&slot.host, id.0);
+        let link = slot
+            .open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .link
+            .clone();
+        if let Some(link) = link {
+            self.transfers.forget_scp(&slot.host, &link);
+        }
+        if slot.asking.load(Ordering::SeqCst) {
+            for connecting in self.transfers.connecting(&slot.host) {
+                self.transfers.cancel(connecting);
+            }
+        }
+    }
+
+    fn owned(&self) -> MutexGuard<'_, HashMap<BrowserId, Vec<TransferId>>> {
+        self.owned.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn own(&self, browser: BrowserId, transfer: TransferId) {
+        self.owned().entry(browser).or_default().push(transfer);
     }
 
     /// Closes the host's browsers and cancels its transfers, running and
@@ -714,6 +766,7 @@ impl FileBrowsers {
     /// Closes every browser and cancels every transfer (the window that
     /// showed them is gone).
     pub fn close_all(&self) {
+        self.owned().clear();
         let slots: Vec<Slot> = self.slots().drain().map(|(_, slot)| slot).collect();
         let hosts: Vec<String> = self.hosts().drain().collect();
         for host in &hosts {
@@ -827,9 +880,10 @@ impl FileBrowsers {
                 let direction = transfer.direction;
                 let remote = transfer.remote.clone();
                 let local = transfer.local.clone();
-                let (id, watch) = self.transfers.add(&host, transfer);
+                let (transfer_id, watch) = self.transfers.add(&host, transfer);
+                self.own(id, transfer_id);
                 let added = Added {
-                    id,
+                    id: transfer_id,
                     direction,
                     name,
                     remote,
@@ -1078,6 +1132,15 @@ impl FileBrowsers {
             .ended_transfer(transfer)
             .ok_or(ResumeError::Nothing)?;
         let (id, watch) = self.transfers.resume_with(transfer, ignore_space)?;
+        // The resumed transfer belongs to the tab the old one did.
+        let browser = self
+            .owned()
+            .iter()
+            .find(|(_, own)| own.contains(&transfer))
+            .map(|(browser, _)| *browser);
+        if let Some(browser) = browser {
+            self.own(browser, id);
+        }
         let name = match old.direction {
             Direction::Upload => remote_name(&old.remote).to_owned(),
             Direction::Download => local_name(&old.local)?,
