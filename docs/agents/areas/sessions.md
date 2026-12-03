@@ -2887,13 +2887,16 @@ Part 1 of #133. Part 2 (telnet over TLS) is the next section.
   Telnet's `open` (no jump hosts) likewise; keepalive is set on the socket
   to the proxy. Tunnels key their shared chains by the jump hosts' names
   and the proxy (`chain_key`).
-- **Which setting counts.** The opened host's own effective `proxy`
-  (`ResolvedHost::proxy_address`), whether it is reached directly or
-  through jump hosts (then it carries the first jump host's connection);
-  a jump host's own `proxy` counts only when it is opened itself. Quick
-  connect through a picked jump host uses that host's proxy
-  (`quick::jumps` → `Profiles::proxy`). `ResolvedHost::ssh_target_with`
-  and `telnet_target` set the proxy without a login; `Profiles::proxy_of`
+- **Which setting counts.** The **first hop's** own effective `proxy`
+  and `proxy_login` (`Workspace::first_hop`: the first jump host, else the
+  host itself; also when the chain is broken): a proxy set on a jump host
+  (or its folder) carries every host behind it, and a host behind a jump
+  host that sets another proxy still goes through the jump host's (or
+  none). Quick connect through a picked jump host uses the first hop of
+  that host's chain (`quick::jumps` → `Profiles::proxy`).
+  `ResolvedHost::ssh_target_with` and `telnet_target` set the host's own
+  proxy without a login (right only without jump hosts: every
+  connecting path overrides it); `Profiles::proxy_of`
   (in `profile_target`, `prompted_target`, `telnet_target` (so raw),
   `asked_session`, `system_ssh_host`, `tunnel::request`) adds the login
   from the secret `proxy_login` names (`store.get_secret` under the scope,
@@ -2927,19 +2930,52 @@ Part 1 of #133. Part 2 (telnet over TLS) is the next section.
   (`SessionTarget::proxy_login`, `SystemSshTarget::proxy_mut`); a
   forgotten one fails with `LoginDropped` before connecting. Reconnects of
   workspace hosts read the secret again (`host_session`).
-- **Record.** `SessionRecord.proxy` (`proxy` in the JSON): the opened
-  host's proxy as written, SSH, telnet and raw only.
+- **Record.** `SessionRecord.proxy` (`proxy` in the JSON): `for_host`
+  gives the first hop's proxy from the workspace; the shell then sets it
+  from the target it actually opens (`SessionRecord::through(&target)`,
+  `SessionTarget::proxy()`), in `host_made`, quick SSH and telnet, and the
+  system ssh tab. The header (`TerminalSession`) shows
+  `session.record.proxy`, never the settings.
+- **#93 (moved logins).** `LoginPlace.via` (the proxy URL, serde-optional,
+  compared by `same` ignoring case; kept in `login-places.json` as `via`)
+  is set on the **first hop's** leg only (`Profiles::legs`): adding,
+  changing or dropping the proxy in front of a login that sends a secret
+  (an SSH password or enable secret, a telnet or serial login answered
+  from the profile) waits for `accept_address` like a new address. A proxy
+  login is its own leg, `LoginWay::Proxy` (`Profiles::proxy_leg`): the
+  secret's name with the proxy URL and port as its place, kept by the
+  secret's name (`kept_key`: as an SSH place of `proxy login <name>`, so
+  older versions still read the file), so the same secret going to another
+  proxy from whichever host waits. Added to `legs` whenever jump hosts are
+  settled (`jump_hosts`, `profile_target`, `waiting`, `accept_address`),
+  and checked again in `proxy_of` itself (`settle_legs`). The reconnect
+  check (`origin.rs` `reached`) puts the proxy in the first hop's place
+  too. The text: "r1 was 10.0.0.1 directly and is now 10.0.0.1 through
+  the proxy <url>", "the proxy login <secret> went to the proxy <a> and
+  would now go to the proxy <b>" (mirrored in `credentials.ts`
+  `addressChangeText`). The first use of a host or secret is kept without
+  asking, as for profiles.
+- **Scripts.** `tunnel::plan` tunnels an SSH host with a proxy and no jump
+  host (`TunnelRequest.jump_hosts` empty, `proxy` set): no chain is
+  connected beforehand, and each accepted connection goes through
+  `connect_through_proxy` (`proxy::connect`, now `pub(crate)`) to the
+  device, then `pump_socket` (`copy_bidirectional`). A telnet or raw host
+  with a proxy is `Refused` ("reached over telnet through a proxy, and
+  only SSH is tunnelled"). `behind_jump_hosts` lists proxied hosts. Chains
+  are keyed by jump hosts, proxy and proxy login secret. The export's
+  `ExportedHost.proxy` is the first hop's proxy (never a login; `None` for
+  serial); the bridge's `behind` counts an SSH host with `proxy`, and
+  `_behind_any` a telnet or raw one, so neither is connected directly
+  (`enrich.py` refuses an untunnelled one too).
 - **Safety choice.** Both kinds send the proxy login in the clear (RFC
   1929, Basic): documented in `docs/trust.md` "Proxies" and the editor's
   note instead of asking before an `http://` one (SOCKS5 is no better, and
-  no TLS to the proxy is offered). A changed `proxy` sends the named login
-  to the new proxy without the #93 moved-login check: a known gap.
+  no TLS to the proxy is offered). The RFC 1929 reply's version byte must
+  be 1. The password is a `Zeroizing<String>`, so every copy is wiped when
+  dropped.
 - **Not done (part 2 and later).** `proxy_command` and its approval;
-  HTTPS proxies; a proxy for scripts' own connections (tunnels cover hosts
-  behind jump hosts only, so a proxied host without one is not tunnelled
-  and a script reaches it directly); the inventory export, CSV import and
-  the Python bridge do not carry `proxy`; the SSH config import still
-  leaves `ProxyCommand` out.
+  HTTPS proxies; CSV import does not read `proxy`; the SSH config import
+  still leaves `ProxyCommand` out.
 - **Tests.** `tests/proxies.rs`: SSH through SOCKS5 and HTTP with the
   device's name resolvable only at the proxy (and the record's proxy),
   telnet through SOCKS5, the login from a named secret through each kind
@@ -2951,14 +2987,22 @@ Part 1 of #133. Part 2 (telnet over TLS) is the next section.
   out at `ConnectStage::Proxy`, a jump host behind an HTTP proxy with a
   login (the proxy asked only for the bastion), `proxy: off` under a
   folder's proxy, a file connection, a snippet job and a script tunnel
-  through the proxy, the setting's parsing and its workspace problems,
-  and `write_host` checking and writing it. Support:
+  through the jump host's proxy, the first jump host's own proxy winning
+  over the host's (and the record's proxy from the target), a script
+  tunnel through a proxy alone (telnet refused; the export's `proxy`), a
+  proxy added or changed before a saved password asking first (nothing
+  sent), the same for a telnet login answered from the profile, a proxy
+  login going to another proxy from another host asking first (the tunnel
+  refused too), the setting's parsing and its workspace problems,
+  and `write_host` checking and writing it. Python: `test_tunnels.py`
+  `ProxyTunnels` (a Python SOCKS5 proxy; Netmiko through the tunnel, the
+  device's name resolved at the proxy; a telnet host refused). Support:
   `tests/support/proxies.rs` (`TestProxy::socks5()` / `http()`,
   `require_login`, `name(name, port)` resolving at the proxy only, `url()`,
   `asked()` with the target, `by_name` and the login, `connections()`).
   Interface: `SettingsPanel.test.ts` (the inherited chip and its origin,
   bad values refused before saving, good ones saved, the secret names
-  offered, `proxyOf`). Smoke: in `telnet`, a SOCKS5 proxy written in
+  offered, `proxyOf`, `addressChangeText` with a proxy). Smoke: in `telnet`, a SOCKS5 proxy written in
   `smoke.mjs` (node `net`) carries `Lab/console-sw.yaml` at the name
   `console-sw.proxy.smoke`: `[data-details-proxy]`, the editor's
   `[name=setting-proxy]`, `[data-session-proxy]` "via proxy <url>", and the

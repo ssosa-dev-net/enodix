@@ -88,6 +88,8 @@ export type HostLogin =
 export interface LoginPlace {
   address: string;
   port: number;
+  /** The proxy the first hop goes through (#127); absent: none. */
+  via?: string | null;
 }
 
 /** A host whose address differs from the one its credential profile last
@@ -102,8 +104,9 @@ export interface AddressChange {
   sendsSecret: boolean;
   jumpHost: boolean;
   /** How the login goes: over SSH, or a telnet or serial login answered
-   * from the profile (#131; the place of a serial one is its port). */
-  way?: "ssh" | "telnet" | "serial";
+   * from the profile (#131; the place of a serial one is its port), or a
+   * proxy login (#127: `name` is the secret, the place the proxy). */
+  way?: "ssh" | "telnet" | "serial" | "proxy";
 }
 
 /** The changes a login to `host` waits on (#93). */
@@ -114,13 +117,23 @@ export interface AddressChanges {
 
 /** "r1 was 10.0.0.1 and is now 203.0.113.9", as the core says it. */
 export function addressChangeText(change: AddressChange): string {
+  if (change.way === "proxy")
+    return `the proxy login ${change.name} went to the proxy ${change.was.address} and would now go to the proxy ${change.now.address}`;
   const ports = change.was.port !== change.now.port || change.now.port !== 22;
-  const place = (place: LoginPlace) =>
+  const via = (place: LoginPlace) => place.via?.trim().toLowerCase() ?? null;
+  const proxies = via(change.was) !== via(change.now);
+  const at = (place: LoginPlace) =>
     change.way === "serial"
       ? `the serial port ${place.address}`
       : ports
         ? `${place.address} port ${place.port}`
         : place.address;
+  const place = (place: LoginPlace) =>
+    !proxies
+      ? at(place)
+      : place.via
+        ? `${at(place)} through the proxy ${place.via}`
+        : `${at(place)} directly`;
   const kind = change.jumpHost ? "the jump host " : "";
   return `${kind}${change.name} was ${place(change.was)} and is now ${place(change.now)}`;
 }

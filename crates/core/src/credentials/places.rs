@@ -48,6 +48,11 @@ pub enum LoginWay {
     Telnet,
     /// The place is the serial port's name (port number 0).
     Serial,
+    /// A proxy login (#127): the named secret sent to the proxy a host's
+    /// first hop goes through. Its place is the proxy (the setting, and
+    /// its port); it is kept by the secret's name, so the same secret going
+    /// to another proxy, from whichever host, waits for the user's yes.
+    Proxy,
 }
 
 impl LoginWay {
@@ -61,6 +66,10 @@ impl LoginWay {
 pub struct LoginPlace {
     pub address: String,
     pub port: u16,
+    /// The proxy the connection goes through (#127), as the setting writes
+    /// it: only for the first hop, the one this computer connects to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
 }
 
 impl LoginPlace {
@@ -68,16 +77,26 @@ impl LoginPlace {
         Self {
             address: address.into(),
             port,
+            via: None,
         }
     }
 
-    /// The same place: addresses ignoring case (host names), same port.
+    /// The same place, reached through the proxy `via` (#127).
+    pub fn through(mut self, via: Option<String>) -> Self {
+        self.via = via;
+        self
+    }
+
+    /// The same place: addresses ignoring case (host names), same port,
+    /// through the same proxy (or none).
     pub fn same(&self, other: &Self) -> bool {
+        let folded = |via: &Option<String>| via.as_deref().map(|via| via.trim().to_lowercase());
         self.port == other.port
             && self
                 .address
                 .trim()
                 .eq_ignore_ascii_case(other.address.trim())
+            && folded(&self.via) == folded(&other.via)
     }
 }
 
@@ -109,15 +128,32 @@ pub struct AddressChange {
 
 impl fmt::Display for AddressChange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.way == LoginWay::Proxy {
+            return write!(
+                f,
+                "the proxy login {} went to the proxy {} and would now go to the proxy {}",
+                self.name, self.was.address, self.now.address
+            );
+        }
         // Ports are said when they differ or are not SSH's.
         let ports = self.was.port != self.now.port || self.now.port != 22;
+        // The proxy is said when it changed (#127).
+        let proxies = !self.was.same(&LoginPlace {
+            via: self.now.via.clone(),
+            ..self.was.clone()
+        });
         let place = |place: &LoginPlace| {
-            if self.way == LoginWay::Serial {
+            let at = if self.way == LoginWay::Serial {
                 format!("the serial port {}", place.address)
             } else if ports {
                 format!("{} port {}", place.address, place.port)
             } else {
                 place.address.clone()
+            };
+            match (&place.via, proxies) {
+                (Some(via), true) => format!("{at} through the proxy {via}"),
+                (None, true) => format!("{at} directly"),
+                (_, false) => at,
             }
         };
         let kind = if self.jump_host { "the jump host " } else { "" };
@@ -187,6 +223,19 @@ struct KeptHost {
     way: LoginWay,
     address: String,
     port: u16,
+    /// The proxy it went through (#127); none when not written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    via: Option<String>,
+}
+
+/// How a place is kept: a proxy login under its secret's name, as an SSH
+/// one with a name no host id has, so that a file read by a version
+/// before #127 still reads.
+fn kept_key(host: &HostId, way: LoginWay) -> (String, LoginWay) {
+    match way {
+        LoginWay::Proxy => (format!("proxy login {host}"), LoginWay::Ssh),
+        way => (host.to_string(), way),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,7 +343,7 @@ impl LoginPlaces {
 
     /// [`Self::last`] for the login going `way` (#131).
     pub fn last_by(&self, scope: &str, host: &HostId, way: LoginWay) -> Option<LoginPlace> {
-        let host = host.to_string();
+        let (host, way) = kept_key(host, way);
         self.kept()
             .hosts
             .into_iter()
@@ -302,6 +351,7 @@ impl LoginPlaces {
             .map(|kept| LoginPlace {
                 address: kept.address,
                 port: kept.port,
+                via: kept.via,
             })
     }
 
@@ -319,7 +369,7 @@ impl LoginPlaces {
         way: LoginWay,
         place: &LoginPlace,
     ) -> io::Result<()> {
-        let host = host.to_string();
+        let (host, way) = kept_key(host, way);
         self.update(|kept| {
             kept.hosts
                 .retain(|kept| !(kept.workspace == scope && kept.host == host && kept.way == way));
@@ -329,6 +379,7 @@ impl LoginPlaces {
                 way,
                 address: place.address.clone(),
                 port: place.port,
+                via: place.via.clone(),
             });
         })
     }

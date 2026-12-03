@@ -2,12 +2,18 @@
 // shown with where it comes from; one the host sets is checked before it is
 // saved (a login written in it, an https:// proxy, no port), and saved as
 // typed; the proxy login names a secret, offered from the Credentials
-// view's secrets. `proxy.ts` says what the session header shows.
+// view's secrets. A proxy put in front of a saved login, or a proxy login
+// going to another proxy, is said as the core says it (#93).
 
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, expect, test } from "vitest";
 import SettingsPanel from "./SettingsPanel.svelte";
 import { profiles } from "./profiles.svelte";
+import {
+  addressChangeText,
+  type AddressChange,
+  type LoginPlace,
+} from "./credentials";
 import { proxyOf, proxyProblem } from "./proxy";
 import type { EffectiveSettings, Settings } from "./workspace";
 import { fakeShell, settle } from "../test/shell";
@@ -160,4 +166,40 @@ test("the header shows a proxy, and not one turned off", () => {
   expect(proxyProblem("")).toBeNull();
   expect(proxyProblem("HTTP://proxy.example:8080/")).toBeNull();
   expect(proxyProblem("socks5://proxy:0")).toContain("1 to 65535");
+});
+
+test("a proxy put in front of a saved login is said as the core says it", () => {
+  const change = (
+    was: LoginPlace,
+    now: LoginPlace,
+    way: AddressChange["way"] = "ssh",
+  ): AddressChange => ({
+    host: "r1.yaml",
+    name: way === "proxy" ? "corp-proxy" : "r1",
+    profile: "lab",
+    was,
+    now,
+    sendsSecret: true,
+    jumpHost: false,
+    way,
+  });
+  const direct = { address: "10.0.0.1", port: 22 };
+  const through = { ...direct, via: "socks5://proxy:1080" };
+  expect(addressChangeText(change(direct, through))).toBe(
+    "r1 was 10.0.0.1 directly and is now 10.0.0.1 through the proxy socks5://proxy:1080",
+  );
+  expect(
+    addressChangeText(change(direct, { address: "10.0.0.2", port: 22 })),
+  ).toBe("r1 was 10.0.0.1 and is now 10.0.0.2");
+  expect(
+    addressChangeText(
+      change(
+        { address: "socks5://proxy:1080", port: 1080 },
+        { address: "socks5://evil:1080", port: 1080 },
+        "proxy",
+      ),
+    ),
+  ).toBe(
+    "the proxy login corp-proxy went to the proxy socks5://proxy:1080 and would now go to the proxy socks5://evil:1080",
+  );
 });

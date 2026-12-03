@@ -361,11 +361,11 @@ vault]` and JobTab's `[data-job-python-preferences]` call
   markers shown): role, title, `[data-session-address]` (the host's
   address when the title lacks it), `[data-session-jump-host=<id>]`
   (resolved by `App.connect` with `settings_resolve`, SSH host sessions
-  only), `[data-session-proxy=<url>]` "via proxy <url>" (#127: the host's
-  own effective `proxy`, `proxyOf` in `src/lib/proxy.ts`, resolved with
-  the jump host, or the record's `proxy` for an adopted session; the
-  details sheet's facts show `[data-details-proxy=<url>]` after "via <jump
-  host>"; the editor's rows `[data-setting=proxy]` and
+  only), `[data-session-proxy=<url>]` "via proxy <url>" (#127: the
+  session record's `proxy`, which the shell sets from the target the core
+  opens, `SessionRecord::through`; the details sheet's facts show
+  `[data-details-proxy=<url>]`, the host's own setting through `proxyOf` in
+  `src/lib/proxy.ts`, only for a host with no jump host; the editor's rows `[data-setting=proxy]` and
   `[data-setting=proxy_login]`, see `sessions.md` "Proxies"), `[data-session-protocol=ssh|telnet|serial]`, the markers
   (`[data-environment-badge]`, `[data-unencrypted]`,
   `[data-legacy-crypto]`, `[data-multi-send-bar]`, `[data-login-backup]`,

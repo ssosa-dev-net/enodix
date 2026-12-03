@@ -75,6 +75,14 @@ impl SessionRecord {
         }
     }
 
+    /// The same record, with the proxy `target` actually goes through
+    /// (#127): what the header shows, from the core's target rather than
+    /// the settings.
+    pub fn through(mut self, target: &super::SessionTarget) -> Self {
+        self.proxy = target.proxy().map(|proxy| proxy.address.to_string());
+        self
+    }
+
     /// The same record, marked insecure for `warning` (#27).
     pub fn insecure(mut self, warning: impl Into<String>) -> Self {
         self.insecure = Some(warning.into());
@@ -104,9 +112,10 @@ impl SessionRecord {
             Transport::Serial | Transport::Local => None,
         };
         let proxy = match transport {
-            Transport::Ssh | Transport::Telnet | Transport::Raw => {
-                resolved.proxy_address().map(|proxy| proxy.to_string())
-            }
+            Transport::Ssh | Transport::Telnet | Transport::Raw => workspace
+                .first_hop(&resolved)
+                .proxy_address()
+                .map(|proxy| proxy.to_string()),
             Transport::Serial | Transport::Local => None,
         };
         Some(Self {

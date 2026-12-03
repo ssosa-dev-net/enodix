@@ -86,6 +86,7 @@ pub use output_watch::{OutputWatch, WATCH_LIMIT};
 pub use passphrase::{
     forget_key_passphrases, key_needing_passphrase, on_save_key_passphrase, PASSPHRASE_ATTEMPTS,
 };
+pub(crate) use proxy::connect as connect_through_proxy;
 pub use proxy::{
     Proxy, ProxyAddress, ProxyFailure, ProxyKind, ProxyLogin, ProxySetting, PROXY_RULE,
 };
@@ -214,6 +215,21 @@ impl SessionTarget {
                         }
                 )
             })
+    }
+
+    /// The proxy its first hop goes through (#127), as it connects: what
+    /// the session header shows.
+    pub fn proxy(&self) -> Option<&Proxy> {
+        match self {
+            Self::Ssh(target) => target.proxy.as_ref(),
+            Self::Telnet(target) | Self::Raw(target) => target.proxy.as_ref(),
+            Self::SystemSsh(target) => target
+                .host
+                .jumps
+                .as_ref()
+                .and_then(|jumps| jumps.proxy.as_ref()),
+            Self::Serial(_) | Self::Local(_) => None,
+        }
     }
 
     /// The login of the proxy its first hop goes through, if it has one.

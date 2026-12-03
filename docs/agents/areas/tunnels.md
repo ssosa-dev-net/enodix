@@ -12,9 +12,12 @@ jump_hosts, host_keys, connect_timeout (the device's: `forward` waits that
 long) })
 | Planned::Refused { host, reason }] }`, only hosts behind
   jump hosts (a broken chain counts; serial and direct left out), in the
-  given order (#127: `proxy`, the host's own proxy for the first jump
-  host, from `Profiles::proxy`; chains are shared by jump hosts and proxy,
-  `chain_key`; a proxied host with no jump host is not tunnelled).
+  given order (#127: `proxy`, the first hop's own proxy, from
+  `Profiles::proxy`; chains are shared by jump hosts, proxy and proxy
+  login, `chain_key`). A host with a proxy and no jump host is tunnelled
+  too: `jump_hosts` empty, nothing connected beforehand, each connection
+  through `connect_through_proxy` to the device (`sessions.md`
+  "Proxies"); a telnet or raw one is refused ("through a proxy").
   Refused: telnet ("only SSH is tunnelled"), broken chain,
   a hop with `SshAuth::Prompt` (no stored profile), profile errors, and
   **a device whose key the app has not trusted** (`KnownHosts::trusted(

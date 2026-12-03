@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from . import Tunnels, credentials, inventory, tunnels
-from ._tunnel import direct_host_keys, host_key_options
+from ._tunnel import behind as _behind, direct_host_keys, host_key_options
 
 #: The variable naming the file the facts go to.
 FACTS_VARIABLE = "ENODIX_FACTS_FILE"
@@ -204,7 +204,7 @@ def collect(
         exported = {host["id"]: host for host in inventory(hosts=ids)["hosts"]} if ids else {}
     except Exception as error:
         return fail_all(f"the inventory could not be read: {_reason(error)}")
-    behind = [host for host, value in exported.items() if value["jump_hosts"] or value["jump_chain_error"]]
+    behind = [host for host, value in exported.items() if _behind(value)]
     tunnelled: Dict[str, Dict[str, Any]] = {}
     opened: Optional[Tunnels] = None
     if behind:
@@ -225,6 +225,9 @@ def collect(
         tunnel = tunnelled.get(host_id)
         if tunnel is not None and "error" in tunnel:
             return {"id": host_id, "error": f"it cannot be reached through its jump hosts: {tunnel['error']}"}
+        if tunnel is None and _behind(host):
+            # Never directly: past its jump hosts or its proxy (#127).
+            return {"id": host_id, "error": "it is behind jump hosts or a proxy and was not tunnelled"}
         direct = None
         if tunnel is None:
             # Reached directly: its key is checked as a tunnelled host's is,

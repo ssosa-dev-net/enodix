@@ -738,10 +738,14 @@ impl Profiles<'_> {
             Transport::Telnet | Transport::Raw => DEFAULT_TELNET_PORT,
             Transport::Ssh => DEFAULT_SSH_PORT,
         };
+        // The first hop is reached through its proxy (#127).
+        let first = self.workspace().first_hop(host);
+        let via = first.proxy_address().map(|proxy| proxy.to_string());
         let one = |host: &ResolvedHost, port: u16, jump_host: bool| Reached {
             host: host.host.id.clone(),
             name: host.host.name.clone(),
-            place: LoginPlace::new(host.host.address.trim(), host.port_or(port)),
+            place: LoginPlace::new(host.host.address.trim(), host.port_or(port))
+                .through(via.clone().filter(|_| host.host.id == first.host.id)),
             jump_host,
         };
         let mut reached = vec![one(host, port, false)];

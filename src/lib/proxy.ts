@@ -1,6 +1,8 @@
-// The proxy a host's first hop goes through (#127), as the host editor
-// checks it and the session header shows it. The core checks the setting
-// again (`ProxySetting::parse`): this only says beforehand what it would.
+// A host's proxy setting (#127), as the host editor checks it and the
+// details sheet shows it. The core checks the setting again
+// (`ProxySetting::parse`): this only says beforehand what it would. The
+// session header shows the proxy the core's target goes through
+// (`SessionRecord.proxy`), not this.
 
 import type { EffectiveSettings } from "./workspace";
 
@@ -31,7 +33,7 @@ export function proxyProblem(value: string): string | null {
 /**
  * The proxy the host's own connection goes through, as its settings say
  * (`effective`); null when none is set or it is `off`. Behind a jump
- * host, it carries the connection to the first jump host.
+ * host it is not used: the first jump host's own proxy carries the way.
  */
 export function proxyOf(effective: EffectiveSettings | null): string | null {
   const proxy = effective?.proxy?.value;

@@ -790,13 +790,17 @@ and the session's header show `via proxy` and the proxy.
 
 The proxy carries only the connection this computer makes: to the host
 itself, or, for a host behind jump hosts, to the first jump host (the jump
-hosts reach the rest). The setting that counts is the one of the host you
-open, so set it where both the host and its jump host can inherit it (their
-folder), or on each. The device's name is looked up by the proxy, not
-here: a name only the proxy's network knows works. SSH and telnet sessions,
-raw TCP, the Files tab, jobs and config backups, and the tunnels scripts use
-all go through it. The system ssh tab goes through it only behind a jump
-host (the app connects the jump hosts); without one it is refused.
+hosts reach the rest). The setting that counts is the one of that first
+host: set it on the jump host (or its folder), and every host behind it
+goes through it. A host behind a jump host that sets a proxy of its own
+still goes through the jump host's (or none, if the jump host has none).
+The device's name is looked up by the proxy, not here: a name only the
+proxy's network knows works. SSH and telnet sessions, raw TCP, the Files
+tab, jobs and config backups, and the tunnels scripts use all go through
+it; a script never connects to a proxied host directly (a telnet or raw
+one is refused to scripts, as behind a jump host). The system ssh tab goes
+through it only behind a jump host (the app connects the jump hosts);
+without one it is refused.
 
 A proxy that wants a login gets it from a named secret: store
 `username:password` as a secret in the Credentials view's **Secrets**, and
@@ -808,6 +812,12 @@ Basic login, are plain text on the wire): anyone who can watch the network
 between this computer and the proxy can read it. The SSH session itself
 stays encrypted end to end through the proxy. Use a login that is only for
 the proxy, and a proxy on a network you trust.
+
+As with a host whose address changed, the app asks before a stored login
+goes somewhere new: a proxy login sent to another proxy than it went to
+before (from whichever host), and a host's stored password, or a telnet
+login answered from its profile, about to go through a proxy (or another
+proxy) it did not go through before. Nothing is sent until you confirm.
 
 A proxy that fails says so, naming the proxy: it could not be reached or
 refused the connection, refused the login, asked for a login and none is

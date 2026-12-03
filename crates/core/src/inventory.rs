@@ -146,6 +146,11 @@ pub struct ExportedHost {
     /// Why the jump hosts of an SSH host cannot be worked out, if they
     /// cannot.
     pub jump_chain_error: Option<String>,
+    /// The proxy its first hop (its first jump host, else itself) is
+    /// reached through (#127), as the setting writes it, never with a
+    /// login; `None` when there is none, and for a serial host. A script
+    /// must not connect to such a host directly: the tunnels carry it.
+    pub proxy: Option<String>,
 }
 
 /// The settings that apply to a host, values only.
@@ -455,6 +460,10 @@ fn exported_host(workspace: &Workspace, resolved: &ResolvedHost) -> ExportedHost
         settings: exported_settings(resolved),
         jump_hosts,
         jump_chain_error,
+        proxy: (resolved.settings.protocol.value != Protocol::Serial)
+            .then(|| workspace.first_hop(resolved).proxy_address())
+            .flatten()
+            .map(|proxy| proxy.to_string()),
     }
 }
 

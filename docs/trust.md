@@ -715,8 +715,12 @@ to the proxy for it to look up.
 
 A host or folder's `proxy` setting (`socks5://host:port` or
 `http://host:port`) sends the first connection of every session, Files tab,
-job and script tunnel to that host through the proxy: to the host, or to its
-first jump host. The proxy sees which host and port you reach and when, and
+job and script tunnel through the proxy: the proxy of the first host this
+computer connects to (the host itself, or its first jump host, whose own
+`proxy` then counts, not the host's). Scripts and the Nornir plugin never
+connect to a proxied host directly: they go through the app's tunnel,
+which goes through the proxy, and a telnet or raw host behind a proxy is
+refused to them. The proxy sees which host and port you reach and when, and
 carries the bytes; for SSH those are encrypted end to end, and the host key
 is checked as without a proxy, so a proxy cannot read or change an SSH
 session unnoticed. Telnet and raw TCP through a proxy stay in the clear, as
@@ -732,10 +736,16 @@ say so here and beside the setting rather than to ask before sending it
 over `http://`: SOCKS5 sends it just as openly, so asking for one kind
 only would suggest the other is safe, and neither offers a way to encrypt
 it (an HTTPS proxy, TLS to the proxy, is not supported). Use a login that
-is only for the proxy. A workspace's writer chooses the proxy, as they
-choose the hosts' addresses: a changed `proxy` setting sends the named
-login to the new proxy without asking (the check of a moved login, which
-covers credential profiles, does not cover proxy logins yet).
+is only for the proxy.
+
+A workspace's writer chooses the proxy, as they choose the hosts'
+addresses, so the check of a moved login covers proxies too. A proxy login
+is remembered by its secret's name with the proxy it went to: sent to
+another proxy, from whichever host names it, it waits for your yes. A host
+whose stored password (or a telnet login answered from its profile) went
+there directly, or through another proxy, waits for your yes before it goes
+through a new one. Nothing is sent to the proxy before that. The first use
+of a secret or a host is not asked about, as for a credential profile.
 
 ### The update check
 

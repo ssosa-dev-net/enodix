@@ -11,15 +11,16 @@ use std::fs;
 use std::time::Duration;
 
 use enodix_core::credentials::{
-    CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, ProfileError, Profiles, Secrets,
+    AddressChange, CredentialProfile, CredentialStore, HostLogin, LoginPlaces, LoginWay,
+    MemoryStore, ProfileAuth, ProfileError, Profiles, Secrets,
 };
 use enodix_core::files::FileConnection;
 use enodix_core::job::{HostState, JobStep, JobTarget};
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::{
-    CloseReason, ConnectStage, OpenError, ProxyAddress, ProxyFailure, ProxyKind, ProxySetting,
-    SessionEvents, SessionManager, SessionRecord, SessionState, SessionTarget, SshTarget,
-    TerminalSize, Transport,
+    CloseReason, ConnectStage, HostWay, OpenError, ProxyAddress, ProxyFailure, ProxyKind,
+    ProxySetting, SessionEvents, SessionManager, SessionRecord, SessionState, SessionTarget,
+    SshTarget, TerminalSize, Transport,
 };
 use enodix_core::tunnel::{self, TunnelOptions, TunnelState, Tunnels};
 use enodix_core::workspace::{HostId, Workspace};
@@ -541,7 +542,8 @@ async fn a_job_reaches_its_host_through_the_proxy() {
     );
 }
 
-/// A script's tunnel connects its jump host through the proxy.
+/// A script's tunnel connects its jump host through the jump host's own
+/// proxy.
 #[tokio::test]
 async fn a_tunnel_connects_its_jump_host_through_the_proxy() {
     let bastion = TestSshServer::start().await;
@@ -552,16 +554,16 @@ async fn a_tunnel_connects_its_jump_host_through_the_proxy() {
         (
             "bastion.yaml",
             format!(
-                "address: {BASTION}\nport: {}\ncredential_profile: lab\n",
-                bastion.port()
+                "address: {BASTION}\nport: {}\ncredential_profile: lab\nproxy: {}\n",
+                bastion.port(),
+                proxy.url()
             ),
         ),
         (
             "r1.yaml",
             format!(
-                "address: 127.0.0.1\nport: {}\njump_host: bastion.yaml\nproxy: {}\n",
-                device.port(),
-                proxy.url()
+                "address: 127.0.0.1\nport: {}\njump_host: bastion.yaml\n",
+                device.port()
             ),
         ),
     ]);
@@ -704,5 +706,302 @@ fn saving_a_host_checks_and_writes_the_proxy() {
     assert_eq!(
         resolved.proxy_address().unwrap().to_string(),
         "socks5://proxy.example:1080"
+    );
+}
+
+/// A jump host's own proxy carries the way to it, when only the jump host
+/// sets one; when the host behind it sets another, the jump host's (the
+/// first hop's) still wins.
+#[tokio::test]
+async fn the_first_jump_hosts_own_proxy_carries_the_way() {
+    let bastion = TestSshServer::start().await;
+    let router = TestSshServer::start().await;
+    let proxy = TestProxy::socks5().await;
+    let other = TestProxy::socks5().await;
+    behind(&proxy, BASTION, &bastion);
+    let (_temp, workspace) = workspace(&[
+        (
+            "bastion.yaml",
+            format!(
+                "address: {BASTION}\nport: {}\ncredential_profile: lab\nproxy: {}\n",
+                bastion.port(),
+                proxy.url()
+            ),
+        ),
+        (
+            "router.yaml",
+            format!(
+                "address: 127.0.0.1\nport: {}\ncredential_profile: lab\njump_host: bastion.yaml\n",
+                router.port()
+            ),
+        ),
+        (
+            "router2.yaml",
+            format!(
+                "address: 127.0.0.1\nport: {}\ncredential_profile: lab\njump_host: bastion.yaml\nproxy: {}\n",
+                router.port(),
+                other.url()
+            ),
+        ),
+    ]);
+    let store = store(&workspace, None);
+    for id in ["router.yaml", "router2.yaml"] {
+        let target = profile_target(&store, &workspace, id);
+        assert_eq!(
+            target.proxy.as_ref().map(|p| p.address.to_string()),
+            Some(proxy.url()),
+            "{id}"
+        );
+        let record = SessionRecord::for_host(&workspace, &HostId::new(id), Transport::Ssh, id, id)
+            .unwrap()
+            .through(&SessionTarget::Ssh(target.clone()));
+        assert_eq!(record.proxy, Some(proxy.url()));
+        let (_manager, mut events) = open(target).await;
+        connected(&mut events).await;
+    }
+    let asked: Vec<String> = proxy.asked().into_iter().map(|a| a.target).collect();
+    assert_eq!(asked, vec![format!("{BASTION}:{}", bastion.port()); 2]);
+    assert_eq!(other.connections(), 0);
+}
+
+/// A host reached through a proxy and no jump host is tunnelled for
+/// scripts through the proxy, never directly; one reached over telnet is
+/// refused, and both are listed as needing a tunnel.
+#[tokio::test]
+async fn a_tunnel_to_a_host_behind_a_proxy_alone_goes_through_it() {
+    let device = TestSshServer::start().await;
+    let proxy = TestProxy::socks5().await;
+    let (_temp, workspace) = workspace(&[
+        (
+            "r1.yaml",
+            device_host(&device, &format!("proxy: {}\n", proxy.url())),
+        ),
+        (
+            "t1.yaml",
+            format!(
+                "address: {DEVICE}\nprotocol: telnet\nproxy: {}\n",
+                proxy.url()
+            ),
+        ),
+        ("direct.yaml", "address: 127.0.0.1\n".into()),
+    ]);
+    behind(&proxy, DEVICE, &device);
+    let ids = [
+        HostId::new("r1.yaml"),
+        HostId::new("t1.yaml"),
+        HostId::new("direct.yaml"),
+    ];
+    assert_eq!(tunnel::behind_jump_hosts(&workspace, &ids), ids[..2]);
+    let export =
+        enodix_core::inventory::export(&workspace, &enodix_core::inventory::Limit::All).unwrap();
+    let proxies: Vec<Option<String>> = export.hosts.iter().map(|h| h.proxy.clone()).collect();
+    assert_eq!(proxies, [None, Some(proxy.url()), Some(proxy.url())]);
+
+    let store = store(&workspace, None);
+    let known_hosts = known_hosts();
+    let plan = tunnel::plan(
+        &workspace,
+        &Profiles::new(&store, &workspace),
+        &known_hosts,
+        &ids,
+        &[],
+    );
+    assert_eq!(plan.hosts.len(), 2);
+    let tunnels = Tunnels::open(plan, known_hosts, TunnelOptions::default(), |_| {})
+        .await
+        .unwrap();
+    match &tunnels.status()[1].state {
+        TunnelState::Refused { reason } => {
+            assert!(
+                reason.contains("through a proxy, and only SSH is tunnelled"),
+                "{reason}"
+            )
+        }
+        other => panic!("telnet was not refused: {other:?}"),
+    }
+    let port = match &tunnels.status()[0].state {
+        TunnelState::Listening { port, .. } => *port,
+        TunnelState::Refused { reason } => panic!("refused: {reason}"),
+    };
+    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut banner = [0u8; 8];
+    tokio::time::timeout(WAIT, socket.read_exact(&mut banner))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&banner, b"SSH-2.0-");
+    let asked: Vec<String> = proxy.asked().into_iter().map(|a| a.target).collect();
+    assert_eq!(asked, [format!("{DEVICE}:{}", device.port())]);
+}
+
+/// Rewrites the host file `path` of `workspace` and opens it again.
+fn rewrite(workspace: &Workspace, path: &str, text: String) -> Workspace {
+    fs::write(workspace.root().join(path), text).unwrap();
+    Workspace::open(workspace.root()).unwrap()
+}
+
+/// The text of the changes a refusal waits on (#93).
+fn waiting(refused: ProfileError) -> Vec<AddressChange> {
+    match refused {
+        ProfileError::AddressChanged(changes) => changes.changes,
+        other => panic!("expected a change to confirm, got {other}"),
+    }
+}
+
+/// A proxy put in front of a host whose stored password went there
+/// directly waits for the user's yes before anything is sent (#93), and so
+/// does another proxy; once confirmed, it connects.
+#[tokio::test]
+async fn adding_or_changing_a_proxy_before_a_saved_password_asks_first() {
+    let server = TestSshServer::start().await;
+    let proxy = TestProxy::socks5().await;
+    let other = TestProxy::socks5().await;
+    behind(&proxy, DEVICE, &server);
+    behind(&other, DEVICE, &server);
+    let (_temp, workspace) = workspace(&[("r1.yaml", device_host(&server, ""))]);
+    let store = store(&workspace, None);
+    let places = LoginPlaces::in_memory();
+    let id = HostId::new("r1.yaml");
+    Profiles::new(&store, &workspace)
+        .with_places(places.clone())
+        .profile_target(&id)
+        .unwrap();
+
+    for (through, before) in [(&proxy, 0), (&other, 1)] {
+        let workspace = rewrite(
+            &workspace,
+            "r1.yaml",
+            device_host(&server, &format!("proxy: {}\n", through.url())),
+        );
+        let profiles = Profiles::new(&store, &workspace).with_places(places.clone());
+        let changes = waiting(profiles.profile_target(&id).unwrap_err());
+        assert_eq!(changes.len(), 1);
+        let said = changes[0].to_string();
+        assert!(
+            said.contains(&format!("through the proxy {}", through.url())),
+            "{said}"
+        );
+        assert!(changes[0].sends_secret);
+        // Nothing was sent anywhere before the yes.
+        assert_eq!(proxy.connections() + other.connections(), before);
+        profiles.accept_address(&id, &changes).unwrap();
+        let (_manager, mut events) = open(profiles.profile_target(&id).unwrap()).await;
+        connected(&mut events).await;
+    }
+}
+
+/// A telnet host answering its login from the profile asks before its
+/// password goes through a proxy it did not go through before.
+#[test]
+fn a_proxy_before_a_telnet_login_answered_from_the_profile_asks_first() {
+    let (_temp, workspace) = workspace(&[(
+        "t1.yaml",
+        "address: 10.0.0.9\nprotocol: telnet\ncredential_profile: lab\nanswer_login: true\n".into(),
+    )]);
+    let store = store(&workspace, None);
+    let places = LoginPlaces::in_memory();
+    let id = HostId::new("t1.yaml");
+    Profiles::new(&store, &workspace)
+        .with_places(places.clone())
+        .host_session(&id, HostWay::Telnet)
+        .unwrap();
+    let workspace = rewrite(
+        &workspace,
+        "t1.yaml",
+        "address: 10.0.0.9\nprotocol: telnet\ncredential_profile: lab\nanswer_login: true\nproxy: socks5://203.0.113.5:1080\n"
+            .into(),
+    );
+    let profiles = Profiles::new(&store, &workspace).with_places(places.clone());
+    match profiles.login(&id).unwrap() {
+        HostLogin::Moved(changes) => {
+            assert_eq!(changes.changes[0].way, LoginWay::Telnet);
+            assert_eq!(
+                changes.changes[0].now.via.as_deref(),
+                Some("socks5://203.0.113.5:1080")
+            );
+        }
+        other => panic!("expected the move to be asked, got {other:?}"),
+    }
+    let changes = match profiles.host_session(&id, HostWay::Telnet) {
+        Err(refused) => waiting(refused),
+        Ok(_) => panic!("the telnet session was made without asking"),
+    };
+    profiles.accept_address(&id, &changes).unwrap();
+    profiles.host_session(&id, HostWay::Telnet).unwrap();
+}
+
+/// A proxy login going to a proxy it never went to waits for a yes, from
+/// whichever host names it: a hostile edit that adds a proxy and names a
+/// stored proxy login sends nothing until confirmed.
+#[tokio::test]
+async fn a_proxy_login_going_to_another_proxy_asks_first() {
+    let server = TestSshServer::start().await;
+    let corporate = TestProxy::socks5().await;
+    let stranger = TestProxy::socks5().await;
+    for proxy in [&corporate, &stranger] {
+        behind(proxy, DEVICE, &server);
+        proxy.require_login(PROXY_USER, PROXY_PASSWORD);
+    }
+    let with = |proxy: &TestProxy| {
+        format!(
+            "address: {DEVICE}\nport: {}\nproxy: {}\nproxy_login: {SECRET}\n",
+            server.port(),
+            proxy.url()
+        )
+    };
+    let (_temp, workspace) = workspace(&[
+        ("r1.yaml", with(&corporate)),
+        ("r2.yaml", "address: 10.0.0.2\n".into()),
+    ]);
+    let store = store(&workspace, Some(&format!("{PROXY_USER}:{PROXY_PASSWORD}")));
+    let places = LoginPlaces::in_memory();
+    let profiles = Profiles::new(&store, &workspace).with_places(places.clone());
+    let first = profiles
+        .prompted_target(&HostId::new("r1.yaml"), USERNAME.into(), PASSWORD.into())
+        .unwrap();
+    let (_manager, mut events) = open(first).await;
+    connected(&mut events).await;
+
+    // Another host, never connected to, naming the same secret.
+    let workspace = rewrite(&workspace, "r2.yaml", with(&stranger));
+    let profiles = Profiles::new(&store, &workspace).with_places(places.clone());
+    let r2 = HostId::new("r2.yaml");
+    let changes = waiting(
+        profiles
+            .prompted_target(&r2, USERNAME.into(), PASSWORD.into())
+            .unwrap_err(),
+    );
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].way, LoginWay::Proxy);
+    let said = changes[0].to_string();
+    assert!(said.contains(SECRET), "{said}");
+    assert!(said.contains(&stranger.url()), "{said}");
+    assert!(!said.contains(PROXY_PASSWORD), "{said}");
+    assert!(profiles.proxy(&r2).is_err(), "the login was handed out");
+    assert!(stranger.asked().is_empty());
+    // The tunnel is refused too, saying why.
+    let plan = tunnel::plan(
+        &workspace,
+        &profiles,
+        &known_hosts(),
+        std::slice::from_ref(&r2),
+        &[],
+    );
+    match &plan.hosts[0] {
+        tunnel::Planned::Refused { reason, .. } => assert!(reason.contains(SECRET), "{reason}"),
+        other => panic!("the tunnel was planned: {other:?}"),
+    }
+
+    profiles.accept_address(&r2, &changes).unwrap();
+    let target = profiles
+        .prompted_target(&r2, USERNAME.into(), PASSWORD.into())
+        .unwrap();
+    let (_manager, mut events) = open(target).await;
+    connected(&mut events).await;
+    assert_eq!(
+        stranger.asked()[0].login,
+        Some((PROXY_USER.to_owned(), PROXY_PASSWORD.to_owned()))
     );
 }

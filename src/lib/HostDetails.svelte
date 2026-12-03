@@ -104,7 +104,9 @@
   /** Why the host's own way in cannot be used (serial without a port). */
   const ownBlocked = $derived(ownWayBlocked(effective.current));
   const jumpHost = $derived(jumpHostOf(host.id, effective.current));
-  const proxy = $derived(proxyOf(effective.current));
+  // Behind a jump host, the jump host's own proxy carries the way (#127):
+  // the host's own is said only when it is reached directly.
+  const proxy = $derived(jumpHost ? null : proxyOf(effective.current));
   const environment = $derived(effective.current?.environment?.value ?? null);
 
   const target = $derived({ kind: "hosts" as const, ids: [host.id] });
@@ -400,9 +402,7 @@
         <span
           class="via"
           data-details-proxy={proxy}
-          title={jumpHost
-            ? "Its first jump host is reached through this proxy"
-            : "Reached through this proxy"}>via proxy {proxy}</span
+          title="Reached through this proxy">via proxy {proxy}</span
         >
       {/if}
     </span>

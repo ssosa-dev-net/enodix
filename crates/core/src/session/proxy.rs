@@ -154,8 +154,9 @@ pub struct ProxyLogin {
     /// The named secret it was read from, for what failures say.
     pub secret: String,
     pub username: String,
-    /// `None` once dropped from memory (#96: the vault was locked).
-    password: Option<String>,
+    /// `None` once dropped from memory (#96: the vault was locked). Every
+    /// copy is overwritten when dropped.
+    password: Option<zeroize::Zeroizing<String>>,
 }
 
 impl ProxyLogin {
@@ -175,7 +176,7 @@ impl ProxyLogin {
         Ok(Self {
             secret: secret.to_owned(),
             username: username.to_owned(),
-            password: Some(password.to_owned()),
+            password: Some(zeroize::Zeroizing::new(password.to_owned())),
         })
     }
 
@@ -187,7 +188,7 @@ impl ProxyLogin {
     /// The password overwritten in memory, where it is.
     pub(crate) fn wipe(&mut self) {
         if let Some(password) = &mut self.password {
-            zeroize::Zeroize::zeroize(password);
+            zeroize::Zeroize::zeroize(&mut **password);
         }
     }
 
@@ -288,7 +289,7 @@ const MAX_RESPONSE_HEAD: usize = 16 * 1024;
 /// The TCP connection to `host` on `port` through `proxy`: connected to
 /// the proxy, then the proxy asked to connect onwards, all within
 /// `timeout` (the hop's connect timeout).
-pub(super) async fn connect(
+pub(crate) async fn connect(
     proxy: &Proxy,
     host: &str,
     port: u16,
@@ -387,7 +388,10 @@ async fn socks5(
                 secret: login.secret.clone(),
                 reason: reason.into(),
             };
-            let password = login.password.as_deref().unwrap_or_default();
+            let password = login
+                .password
+                .as_ref()
+                .map_or("", |password| password.as_str());
             let username = u8::try_from(login.username.len())
                 .map_err(|_| refused("SOCKS5 takes a username of at most 255 bytes"))?;
             let length = u8::try_from(password.len())
@@ -406,6 +410,13 @@ async fn socks5(
                 .read_exact(&mut status)
                 .await
                 .map_err(|e| broken(&e))?;
+            // RFC 1929: the reply's version is that of the login, 1.
+            if status[0] != 1 {
+                return Err(bad(format!(
+                    "it answered the login with version {} (not 1)",
+                    status[0]
+                )));
+            }
             if status[1] != 0 {
                 return Err(ProxyFailure::LoginRefused {
                     secret: login.secret.clone(),
@@ -535,7 +546,10 @@ async fn http_connect(
     }
     let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
     if let Some(login) = login {
-        let password = login.password.as_deref().unwrap_or_default();
+        let password = login
+            .password
+            .as_ref()
+            .map_or("", |password| password.as_str());
         if login.username.contains(':') || login.username.chars().any(char::is_control) {
             return Err(ProxyFailure::LoginUnusable {
                 secret: login.secret.clone(),
