@@ -27,7 +27,6 @@ use super::connection::Lost;
 use super::forward;
 use super::modem;
 use super::recording::{FirstBytes, Recording};
-use super::tcp;
 use super::PASSPHRASE_ATTEMPTS;
 use super::{
     agent, passphrase, AgentError, AntiIdle, CloseReason, Command, ConnectStage, HostKeyAsker,
@@ -386,6 +385,7 @@ impl client::Handler for Client {
             cannot_remember: crate::known_hosts::not_rememberable(&self.host).map(Into::into),
             ca_file: None,
             tls: None,
+            proxy_command: None,
         };
         let changed = question.changed();
         let decision = self.asker.lock().await.ask(question).await;
@@ -509,7 +509,14 @@ struct Shell {
     early_output: Vec<u8>,
     /// What each connection agreed on, jump hosts first.
     algorithms: Vec<NegotiatedAlgorithms>,
+    /// The proxy command that carries the first hop, if one does: ended
+    /// with the session, whether or not it ends its output (#127).
+    proxy_command: CommandGuard,
 }
+
+/// What ends the proxy command that carries a chain's first hop, if one
+/// does, when dropped (#127).
+type CommandGuard = Option<super::proxy_command::CommandGuard>;
 
 /// Runs one SSH session over `link` until it ends.
 pub(super) async fn run(
@@ -559,6 +566,7 @@ pub(super) async fn run(
         channel,
         early_output,
         algorithms,
+        proxy_command: _proxy_command,
     } = match opened {
         Ok(shell) => shell,
         Err(error) => return CloseReason::Failed(error),
@@ -1838,11 +1846,13 @@ struct Via<'a> {
 }
 
 /// A logged-in connection to the device, with its jump connections (in
-/// connect order) and what each agreed on, jump hosts first.
+/// connect order) and what each agreed on, jump hosts first, and the proxy
+/// command that carries the first hop.
 type Device = (
     Handle<Client>,
     Vec<Handle<Client>>,
     Vec<NegotiatedAlgorithms>,
+    CommandGuard,
 );
 
 /// Connects to each jump host in turn, each through the one before, then
@@ -1858,7 +1868,7 @@ async fn connect_device(
     remote_forwards: Option<std::sync::Weak<forward::Forwards>>,
 ) -> Result<Device, OpenError> {
     let asker = Arc::new(Mutex::new(asker));
-    let (jumps, mut algorithms) = connect_jumps(
+    let (jumps, mut algorithms, mut guard) = connect_jumps(
         &target.jump_hosts,
         target.proxy.as_ref(),
         &known_hosts,
@@ -1892,12 +1902,15 @@ async fn connect_device(
     };
     let through = last_via(&target.jump_hosts, &jumps);
     let connected = connect(hop, through, &known_hosts, &asker, prompter).await;
-    let (connection, agreed) = match connected {
+    let (connection, agreed, own) = match connected {
         Ok(connected) => connected,
         Err(error) => return Err(blame_jump_hosts(&target.jump_hosts, &jumps, error).await),
     };
     algorithms.push(agreed);
-    Ok((connection, jumps, algorithms))
+    if guard.is_none() {
+        guard = own;
+    }
+    Ok((connection, jumps, algorithms, guard))
 }
 
 /// Why reaching the hop after `jumps` failed with `error`: a jump host's
@@ -1998,7 +2011,7 @@ async fn open_shell(
     prompter: &mut Prompter,
     remote_forwards: std::sync::Weak<forward::Forwards>,
 ) -> Result<Shell, OpenError> {
-    let (connection, jumps, algorithms) = connect_device(
+    let (connection, jumps, algorithms, proxy_command) = connect_device(
         target,
         known_hosts,
         asker,
@@ -2033,6 +2046,7 @@ async fn open_shell(
         channel,
         early_output,
         algorithms,
+        proxy_command,
     })
 }
 
@@ -2044,9 +2058,10 @@ async fn connect_jumps(
     known_hosts: &KnownHosts,
     asker: &SharedAsker,
     prompter: &mut Prompter,
-) -> Result<(Vec<Handle<Client>>, Vec<NegotiatedAlgorithms>), OpenError> {
+) -> Result<(Vec<Handle<Client>>, Vec<NegotiatedAlgorithms>, CommandGuard), OpenError> {
     let mut jumps: Vec<Handle<Client>> = Vec::with_capacity(jump_hosts.len());
     let mut algorithms = Vec::with_capacity(jump_hosts.len() + 1);
+    let mut guard = None;
     for (index, jump) in jump_hosts.iter().enumerate() {
         let hop = Hop {
             jump_host: Some(&jump.name),
@@ -2066,7 +2081,7 @@ async fn connect_jumps(
         let through = last_via(jump_hosts, &jumps);
         prompter.jump_host = Some(jump.name.clone());
         let connected = connect(hop, through, known_hosts, asker, prompter).await;
-        let (connection, agreed) = match connected {
+        let (connection, agreed, own) = match connected {
             Ok(connected) => connected,
             Err(error) => {
                 let own = OpenError::JumpHost {
@@ -2083,9 +2098,12 @@ async fn connect_jumps(
         };
         jumps.push(connection);
         algorithms.push(agreed);
+        if guard.is_none() {
+            guard = own;
+        }
     }
     prompter.jump_host = None;
-    Ok((jumps, algorithms))
+    Ok((jumps, algorithms, guard))
 }
 
 /// Open connections to a chain of jump hosts, through the last of which
@@ -2095,6 +2113,8 @@ pub(crate) struct JumpConnections {
     /// The jump hosts' names, in connect order.
     names: Vec<String>,
     connections: Vec<Handle<Client>>,
+    /// The proxy command that carries the first jump host, if one does.
+    _proxy_command: CommandGuard,
 }
 
 /// Connects to the chain `jump_hosts` (at least one), the first through
@@ -2107,11 +2127,12 @@ pub(super) async fn open_jump_chain(
     asker: &Arc<Mutex<HostKeyAsker>>,
     mut prompter: Prompter,
 ) -> Result<JumpConnections, OpenError> {
-    let (connections, _) =
+    let (connections, _, proxy_command) =
         connect_jumps(jump_hosts, proxy, known_hosts, asker, &mut prompter).await?;
     Ok(JumpConnections {
         names: jump_hosts.iter().map(|jump| jump.name.clone()).collect(),
         connections,
+        _proxy_command: proxy_command,
     })
 }
 
@@ -2299,7 +2320,7 @@ async fn connect(
     known_hosts: &KnownHosts,
     asker: &SharedAsker,
     prompter: &mut Prompter,
-) -> Result<(Handle<Client>, NegotiatedAlgorithms), OpenError> {
+) -> Result<(Handle<Client>, NegotiatedAlgorithms, CommandGuard), OpenError> {
     let user = prompter.user_wait();
     let progress = Progress::new(Step::At(match (hop.proxy, &via) {
         (Some(proxy), None) => ConnectStage::Proxy {
@@ -2330,7 +2351,7 @@ async fn connect_and_log_in(
     asker: &SharedAsker,
     prompter: &mut Prompter,
     progress: &Progress,
-) -> Result<(Handle<Client>, NegotiatedAlgorithms), OpenError> {
+) -> Result<(Handle<Client>, NegotiatedAlgorithms, CommandGuard), OpenError> {
     let login = login(hop.auth).await?;
     let unreadable = |error: KnownHostsError| OpenError::KnownHosts(error.to_string());
     let authorities = known_hosts
@@ -2380,18 +2401,27 @@ async fn connect_and_log_in(
     };
     // What the server sends first, for reporting a failed negotiation.
     let first_bytes = FirstBytes::new();
+    // A proxy command's failure, said if the handshake then fails (#127).
+    let mut watch = None;
+    // And what ends it with the session: held from here, so that a
+    // failure or a timeout below ends it too.
+    let mut guard = None;
     let connected = async {
         let connected = match via {
             None => {
-                let socket = match hop.proxy {
-                    Some(proxy) => {
-                        super::proxy::connect(proxy, hop.host, hop.port, hop.connect_timeout)
-                            .await?
-                    }
-                    None => tcp::connect(hop.host, hop.port, hop.connect_timeout).await?,
-                };
+                let carried = super::proxy::open(
+                    hop.proxy,
+                    hop.host,
+                    hop.port,
+                    Some(hop.username),
+                    hop.connect_timeout,
+                    Some(asker),
+                )
+                .await?;
+                watch = carried.watch();
+                guard = carried.guard();
                 progress.set(Step::Handshake(first_bytes.clone()));
-                let stream = Recording::new(socket, first_bytes.clone());
+                let stream = Recording::new(carried.boxed(), first_bytes.clone());
                 client::connect_stream(config, stream, client).await
             }
             Some(via) => {
@@ -2437,6 +2467,22 @@ async fn connect_and_log_in(
     .await;
     // Needed only for a failed negotiation: stop keeping what arrives.
     drop(first_bytes.take());
+    // The connection a proxy command carried ended: its own failure, with
+    // what it wrote to its standard error, says why (#127).
+    let connected = match (connected, watch, hop.proxy) {
+        (
+            Err(error @ (OpenError::ClosedBeforeLogin | OpenError::Connect(_))),
+            Some(watch),
+            Some(proxy),
+        ) => match watch.failure().await {
+            Some(failure) => Err(OpenError::Proxy {
+                proxy: proxy.to_string(),
+                failure,
+            }),
+            None => Err(error),
+        },
+        (connected, _, _) => connected,
+    };
     let mut connection = connected?;
     progress.set(Step::At(ConnectStage::Login));
     let agreed = negotiated
@@ -2464,7 +2510,7 @@ async fn connect_and_log_in(
             OpenError::Protocol(_) if connection.is_closed() => ended_during_login(&ended),
             error => error,
         })?;
-    Ok((connection, agreed))
+    Ok((connection, agreed, guard))
 }
 
 /// Why a connection ended, once it has (told by its handler).
@@ -2706,6 +2752,9 @@ pub(super) struct Connected {
     channels_ended: ChannelsEnded,
     /// The device's connect timeout: the wait for a channel.
     pub(super) connect_timeout: Duration,
+    /// The proxy command that carries the first hop, if one does: ended
+    /// with the connection (#127).
+    _proxy_command: CommandGuard,
 }
 
 /// [`open_shell`] without the shell: [`connect_device`], watching why the
@@ -2722,7 +2771,7 @@ pub(super) async fn open_connection(
         ended: ended_tx,
         channels_ended: channels_ended.clone(),
     };
-    let (connection, jumps, algorithms) =
+    let (connection, jumps, algorithms, proxy_command) =
         connect_device(target, known_hosts, asker, prompter, Some(followed), None).await?;
     let mut connections = vec![connection];
     connections.extend(jumps.into_iter().rev());
@@ -2733,6 +2782,7 @@ pub(super) async fn open_connection(
         ended,
         channels_ended,
         connect_timeout: target.connect_timeout,
+        _proxy_command: proxy_command,
     })
 }
 

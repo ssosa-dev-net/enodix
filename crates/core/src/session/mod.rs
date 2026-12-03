@@ -23,6 +23,7 @@ mod output;
 mod output_watch;
 mod passphrase;
 mod proxy;
+mod proxy_command;
 mod record;
 mod recording;
 mod relay;
@@ -86,9 +87,13 @@ pub use output_watch::{OutputSignal, OutputWatch, WATCH_LIMIT};
 pub use passphrase::{
     forget_key_passphrases, key_needing_passphrase, on_save_key_passphrase, PASSPHRASE_ATTEMPTS,
 };
-pub(crate) use proxy::connect as connect_through_proxy;
+pub(crate) use proxy::open_unattended as open_first_hop_unattended;
 pub use proxy::{
-    Proxy, ProxyAddress, ProxyFailure, ProxyKind, ProxyLogin, ProxySetting, PROXY_RULE,
+    Proxy, ProxyAddress, ProxyFailure, ProxyKind, ProxyLogin, ProxyRoute, ProxySetting, PROXY_RULE,
+};
+pub use proxy_command::{
+    resolve_program, ProxyCommand, ProxyCommandKey, ProxyCommandQuestion, ProxyCommandSpec,
+    MAX_STDERR as PROXY_COMMAND_MAX_STDERR, PROXY_COMMAND_ALGORITHM, PROXY_COMMAND_RULE,
 };
 pub use record::{SessionRecord, SessionRecords};
 pub use relay::{Attached, Consumer, ConsumerGone, ConsumerKey, HandoverError, Relay, Reported};
@@ -240,7 +245,19 @@ impl SessionTarget {
             Self::SystemSsh(target) => target.proxy_mut(),
             Self::Serial(_) | Self::Local(_) => None,
         };
-        proxy.and_then(|proxy| proxy.login.as_mut())
+        proxy.and_then(Proxy::login_mut)
+    }
+
+    /// The proxy command its first hop goes through, if it goes through
+    /// one (#127).
+    fn proxy_command_mut(&mut self) -> Option<&mut ProxyCommand> {
+        let proxy = match self {
+            Self::Ssh(target) => target.proxy.as_mut(),
+            Self::Telnet(target) | Self::Raw(target) => target.proxy.as_mut(),
+            Self::SystemSsh(target) => target.proxy_mut(),
+            Self::Serial(_) | Self::Local(_) => None,
+        };
+        proxy.and_then(Proxy::command_mut)
     }
 
     fn logins(&mut self) -> Vec<&mut SshAuth> {
@@ -263,7 +280,7 @@ impl SshTarget {
         for jump in &mut self.jump_hosts {
             jump.auth.wipe();
         }
-        if let Some(login) = self.proxy.as_mut().and_then(|proxy| proxy.login.as_mut()) {
+        if let Some(login) = self.proxy.as_mut().and_then(Proxy::login_mut) {
             login.wipe();
         }
     }
@@ -276,7 +293,7 @@ impl TelnetTarget {
         for jump in &mut self.jump_hosts {
             jump.auth.forget_secret();
         }
-        if let Some(login) = self.proxy.as_mut().and_then(|proxy| proxy.login.as_mut()) {
+        if let Some(login) = self.proxy.as_mut().and_then(Proxy::login_mut) {
             login.forget();
         }
     }
@@ -287,7 +304,7 @@ impl TelnetTarget {
         let proxy = self
             .proxy
             .as_ref()
-            .and_then(|proxy| proxy.login.as_ref())
+            .and_then(Proxy::login)
             .is_some_and(ProxyLogin::holds_password);
         proxy
             || self.jump_hosts.iter().any(|jump| {
@@ -766,6 +783,12 @@ pub struct HostKeyQuestion {
     /// in the trusted certificates. Never about a changed one: that is
     /// refused ([`OpenError::CertificateChanged`]).
     pub tls: Option<Box<str>>,
+    /// The question is about a proxy command the workspace names (#127),
+    /// not a key: the program and its arguments, before anything runs. The
+    /// key is then the command (algorithm `proxy command`, the program's
+    /// full path); see [`ProxyCommandQuestion`] for the answers.
+    #[serde(rename = "proxyCommand")]
+    pub proxy_command: Option<Box<ProxyCommandQuestion>>,
 }
 
 impl HostKeyQuestion {
@@ -1509,6 +1532,9 @@ struct Entry {
     /// What the tab answered about its remote forwards, for its
     /// reconnects (#126).
     remote_answers: remote_approval::TabAnswers,
+    /// What the tab answered about running its proxy command, for its
+    /// reconnects (#127).
+    proxy_answers: proxy_command::TabAnswers,
     /// For a second channel: whether it asks the device to forward the
     /// agent on it (as its session's connection does). A duplicated
     /// terminal does; the channel a backup on login runs on does not.
@@ -1952,6 +1978,7 @@ impl SessionManager {
                 agent_answer: Arc::new(Mutex::new(agent_answer)),
                 agent_live: Arc::new(AtomicBool::new(false)),
                 remote_answers: remote_approval::TabAnswers::default(),
+                proxy_answers: proxy_command::TabAnswers::default(),
                 channel_agent,
                 open: None,
                 connection: 0,
@@ -2322,7 +2349,13 @@ impl SessionManager {
             }
             _ => false,
         };
-        let target = entry.target.clone();
+        let mut target = entry.target.clone();
+        // A proxy command runs once approved in this computer's approvals,
+        // or as the tab answered: kept across its reconnects (#127).
+        if let Some(command) = target.proxy_command_mut() {
+            command.approvals = approvals.clone();
+            command.answers = entry.proxy_answers.clone();
+        }
         let log = entry.options.log.clone();
         let log_details = log
             .as_ref()

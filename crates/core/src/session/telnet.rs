@@ -353,7 +353,7 @@ async fn connect(
         )
     };
     let Some(options) = &target.tls else {
-        let (reader, writer) = tokio::io::split(open(target, jumps.as_ref()).await?);
+        let (reader, writer) = tokio::io::split(open(target, jumps.as_ref(), &asker).await?);
         return Ok((Box::new(reader), Box::new(writer), jumps));
     };
     let trust = tls::Trust::of(
@@ -365,7 +365,7 @@ async fn connect(
         &asker,
     )
     .await?;
-    let stream = open(target, jumps.as_ref()).await?;
+    let stream = open(target, jumps.as_ref(), &asker).await?;
     let question = match tls::handshake(
         stream,
         &target.host,
@@ -393,7 +393,7 @@ async fn connect(
     }
     // The refused handshake ended that connection: a new one, accepting
     // exactly the certificate the user saw.
-    let stream = open(target, jumps.as_ref()).await?;
+    let stream = open(target, jumps.as_ref(), &asker).await?;
     match tls::handshake(
         stream,
         &target.host,
@@ -423,24 +423,30 @@ fn split(
     (Box::new(reader), Box::new(writer), jumps)
 }
 
-/// A byte stream to the device: a TCP connection, or the channel the last
-/// of `jumps` opens to it.
+/// A byte stream to the device: a TCP connection (through the proxy, if
+/// any), a proxy command's (asked about through `asker`), or the channel
+/// the last of `jumps` opens to it.
 async fn open(
     target: &TelnetTarget,
     jumps: Option<&JumpConnections>,
+    asker: &tls::SharedAsker,
 ) -> Result<tls::BoxedStream, OpenError> {
     let Some(jumps) = jumps else {
-        let socket = match &target.proxy {
-            Some(proxy) => {
-                super::proxy::connect(proxy, &target.host, target.port, target.connect_timeout)
-                    .await?
-            }
-            None => tcp::connect(&target.host, target.port, target.connect_timeout).await?,
-        };
-        // Keystrokes go out at once: `tcp::connect` turned Nagle off.
-        // For a link that drops packets, if the probe cannot be used.
-        let _ = tcp::keep_alive(&socket, target.connect_timeout);
-        return Ok(Box::new(socket));
+        let carried = super::proxy::open(
+            target.proxy.as_ref(),
+            &target.host,
+            target.port,
+            None,
+            target.connect_timeout,
+            Some(asker),
+        )
+        .await?;
+        if let super::proxy::Carried::Tcp(socket) = &carried {
+            // Keystrokes go out at once: `tcp::connect` turned Nagle off.
+            // For a link that drops packets, if the probe cannot be used.
+            let _ = tcp::keep_alive(socket, target.connect_timeout);
+        }
+        return Ok(carried.boxed());
     };
     let channel = jumps
         .forward(&target.host, target.port, target.connect_timeout)

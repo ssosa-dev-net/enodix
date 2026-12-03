@@ -72,7 +72,15 @@ fn jumps(
     let profiles = profiles.ok_or_else(|| {
         ProfileError::Invalid("a jump host needs an open workspace to take it from".into())
     })?;
-    Ok((profiles.jump_hosts_through(id)?, profiles.proxy(id)?))
+    let proxy = profiles.proxy(id)?;
+    // A quick connection never runs a program the workspace names (#127).
+    if let Some(command) = proxy.as_ref().and_then(|proxy| proxy.as_command()) {
+        return Err(ProfileError::Invalid(format!(
+            "the jump host {id} is reached through the proxy command {}, which a quick connection never runs: open a host of the workspace behind it instead",
+            command.spec
+        )));
+    }
+    Ok((profiles.jump_hosts_through(id)?, proxy))
 }
 
 /// The SSH target for `quick`, with the other settings a host has at their

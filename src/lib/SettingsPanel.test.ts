@@ -156,6 +156,69 @@ test("the proxy login names a secret, offered from the stored ones", async () =>
   expect(saved.at(-1)?.proxy_login).toBe("corp-proxy");
 });
 
+test("a proxy command the host sets is checked before it is saved, and saved as typed", async () => {
+  await start(own({}), effective({}));
+  expect(document.querySelector("[data-setting=proxy_command]")).not.toBeNull();
+  for (const [value, says] of [
+    ["ssh -W %h:%p bastion | tee log", "never runs in a shell"],
+    ["nc %h %p; rm -rf ~", "never runs in a shell"],
+    ["nc $HOST %p", "never runs in a shell"],
+    ["nc `id` %p", "never runs in a shell"],
+    ['ssh -W "%h:%p bastion', "not closed"],
+    ["bin/relay %h %p", "full path"],
+    ["%h-relay %p", "arguments"],
+    ["nc %h %x", "%h (the host)"],
+  ]) {
+    await type("proxy_command", value);
+    expect(text("[data-setting-error=proxy_command]")).toContain(says);
+  }
+  expect(saved.every((settings) => !settings.proxy_command)).toBe(true);
+
+  await type("proxy_command", 'ssh -W %h:%p "jump box"');
+  expect(
+    document.querySelector("[data-setting-error=proxy_command]"),
+  ).toBeNull();
+  expect(saved.at(-1)?.proxy_command).toBe('ssh -W %h:%p "jump box"');
+  await type("proxy_command", "C:\\Tools\\relay.exe %h %p %r");
+  expect(saved.at(-1)?.proxy_command).toBe("C:\\Tools\\relay.exe %h %p %r");
+});
+
+test("a proxy command inherited from a folder shows with its origin", async () => {
+  await start(
+    own({}),
+    effective({
+      proxy_command: {
+        value: "ssh -W %h:%p bastion",
+        origin: { kind: "folder", path: "Site" },
+      },
+    }),
+  );
+  const chip = text("[data-inherited=proxy_command]");
+  expect(chip).toContain("ssh -W %h:%p bastion");
+  expect(chip).toContain("Inherited from Site");
+});
+
+test("a proxy command put in front of a saved login is said as the core says it", () => {
+  expect(
+    addressChangeText({
+      host: "r1.yaml",
+      name: "r1",
+      profile: "lab",
+      was: { address: "10.0.0.1", port: 22 },
+      now: {
+        address: "10.0.0.1",
+        port: 22,
+        via: "command ssh -W %h:%p bastion",
+      },
+      sendsSecret: true,
+      jumpHost: false,
+      way: "ssh",
+    }),
+  ).toBe(
+    "r1 was 10.0.0.1 directly and is now 10.0.0.1 through the proxy command ssh -W %h:%p bastion",
+  );
+});
+
 test("the header shows a proxy, and not one turned off", () => {
   const at = (value: string) =>
     effective({ proxy: { value, origin: { kind: "host" } } });
@@ -163,6 +226,13 @@ test("the header shows a proxy, and not one turned off", () => {
   expect(proxyOf(at("off"))).toBeNull();
   expect(proxyOf(effective({}))).toBeNull();
   expect(proxyOf(null)).toBeNull();
+  expect(
+    proxyOf(
+      effective({
+        proxy_command: { value: "nc %h %p", origin: { kind: "host" } },
+      }),
+    ),
+  ).toBe("command nc %h %p");
   expect(proxyProblem("")).toBeNull();
   expect(proxyProblem("HTTP://proxy.example:8080/")).toBeNull();
   expect(proxyProblem("socks5://proxy:0")).toContain("1 to 65535");

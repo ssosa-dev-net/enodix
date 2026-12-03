@@ -824,7 +824,48 @@ refused the connection, refused the login, asked for a login and none is
 set, could not reach the device (with the proxy's reason), or answered as
 no SOCKS5 or HTTP proxy does. A proxy that does not answer waits the
 host's **Connect timeout**, as a device would. HTTPS proxies (TLS to the
-proxy) and a proxy command (`ProxyCommand`) are not supported yet.
+proxy) are not supported yet.
+
+### Proxy commands
+
+Instead of a proxy, a host or folder can name a program on this computer
+that carries the first connection over its input and output, as OpenSSH's
+`ProxyCommand` does: set **Proxy command** (`proxy_command`), for example
+`ssh -W %h:%p bastion`, `nc %h %p` or a vendor's connector. `%h` is
+replaced by the host's address, `%p` by its port and `%r` by the username,
+`%%` by a `%`. It carries the same connection a proxy would (to the host, or
+to its first jump host), for the same sessions, Files tabs, jobs and script
+tunnels. A file sets `proxy` or `proxy_command`, never both; between levels
+the nearer one counts, so a host's `proxy: off` also turns off a folder's
+command.
+
+The command never runs in a shell: the app splits it into a program and its
+arguments itself, so `|`, `&`, `;`, `<`, `>`, `(`, `)`, `$`, a backquote,
+`^` and `!` are refused. Put an argument with spaces in double or single
+quotes (`"C:\Program Files\relay\relay.exe" %h %p`); there are no escapes,
+so a Windows path's backslashes stay as written. The program is a full path
+or a bare name found on the `PATH` (never the current folder). A value put
+in for `%h`, `%p` or `%r` that holds a space or one of those characters, or
+that would start an argument with `-`, is refused rather than passed on.
+
+A workspace's writer chooses the command, and it runs as you, so it runs
+only once you approve it on this computer. The first time, the session's
+pane shows the program, as its full path, and each argument as it will run,
+with **Cancel** focused: **Run once** runs it for this tab, **Always run**
+remembers it on this computer (outside the workspace), and **Cancel** runs
+nothing for this tab. Approval covers the program and the arguments as
+written: a change to either asks again. A stored login waits for your yes
+before it first goes through a new command, as through a new proxy. A
+quick connection never runs one, and a job or a script's tunnel never asks:
+they run only a command already approved with **Always run**. The system
+ssh tab is refused for a host with a proxy command and no jump host
+(`ssh` would run it through your shell); behind a jump host, the app runs
+it to reach the first jump host.
+
+The command runs with no window, and ends with the session (or the Files
+tab, or the tunnel), when the connect timeout passes, and with everything it
+started. If it fails, the session says so with the start of what it wrote
+to its error output.
 
 ## Port forwards
 

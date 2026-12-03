@@ -740,7 +740,7 @@ impl Profiles<'_> {
         };
         // The first hop is reached through its proxy (#127).
         let first = self.workspace().first_hop(host);
-        let via = first.proxy_address().map(|proxy| proxy.to_string());
+        let via = first.proxy_route().map(|proxy| proxy.to_string());
         let one = |host: &ResolvedHost, port: u16, jump_host: bool| Reached {
             host: host.host.id.clone(),
             name: host.host.name.clone(),

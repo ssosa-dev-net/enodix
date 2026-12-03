@@ -148,8 +148,9 @@ pub struct ExportedHost {
     pub jump_chain_error: Option<String>,
     /// The proxy its first hop (its first jump host, else itself) is
     /// reached through (#127), as the setting writes it, never with a
-    /// login; `None` when there is none, and for a serial host. A script
-    /// must not connect to such a host directly: the tunnels carry it.
+    /// login; a proxy command as `command ` and the command. `None` when
+    /// there is none, and for a serial host. A script must not connect to
+    /// such a host directly: the tunnels carry it.
     pub proxy: Option<String>,
 }
 
@@ -461,7 +462,7 @@ fn exported_host(workspace: &Workspace, resolved: &ResolvedHost) -> ExportedHost
         jump_hosts,
         jump_chain_error,
         proxy: (resolved.settings.protocol.value != Protocol::Serial)
-            .then(|| workspace.first_hop(resolved).proxy_address())
+            .then(|| workspace.first_hop(resolved).proxy_route())
             .flatten()
             .map(|proxy| proxy.to_string()),
     }

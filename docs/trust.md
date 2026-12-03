@@ -692,6 +692,7 @@ with other text, at most 1024 bytes at once).
 | An SSH or telnet session (telnet over TLS too) | You                                                           | The host's address and port                                    |
 | A jump host                            | You, by opening a session through it                                  | Each jump host in turn; the device through the last one        |
 | A proxy (a host's `proxy` setting)     | You, by opening a session, a Files tab, a job or a tunnel to a host that sets it | The proxy, which connects onwards to the host (or its first jump host) |
+| A proxy command (`proxy_command`)      | You, by opening a session, a Files tab, a job or a tunnel to a host that sets it, once you approved the command on this computer | Wherever the program you approved connects (it runs as you) |
 | Back up on login                       | You, by logging in to a host that has it                              | The same device (a second channel or connection)               |
 | A Files tab, a file job                | You                                                                   | The host over SSH (SFTP, or SCP)                               |
 | A job (snippet, config backup)         | You, with **Start**                                                   | Each host of the job                                           |
@@ -746,6 +747,59 @@ whose stored password (or a telnet login answered from its profile) went
 there directly, or through another proxy, waits for your yes before it goes
 through a new one. Nothing is sent to the proxy before that. The first use
 of a secret or a host is not asked about, as for a credential profile.
+
+### Proxy commands
+
+A host or folder's `proxy_command` names a program on this computer that
+carries the first connection over its standard input and output (as
+OpenSSH's `ProxyCommand`). It runs as you, with your files, your keys and
+your network, so a workspace's writer who could choose it could run
+anything. So:
+
+- **It runs only once you approved it on this computer.** The first time,
+  the session's pane (or the Files tab's) shows the program as the full
+  path that would run, each argument as it would run, and the setting as
+  written, with **Cancel** focused. **Always run** keeps the approval in the
+  app's data folder (`approvals.json`), never in the workspace; **Run once**
+  and **Cancel** hold for the tab only (a refusal, like agent forwarding's,
+  is not asked again in that tab). The approval covers the resolved program
+  and the arguments as written (`%h`, `%p`, `%r` and all): a change to
+  either, or the same name found elsewhere on the `PATH`, asks again.
+  Nothing is started before the answer.
+- **Nobody is asked where nobody watches.** A job, a config backup, a
+  script's tunnel and `enodix-cli` run only a command already approved
+  with **Always run**, and refuse any other; a quick connection never runs
+  one (a quick connection's jump host with one is refused).
+- **It never runs in a shell.** The app splits the setting into a program
+  and its arguments itself, quotes kept whole, no escapes, and refuses
+  `| & ; < > ( ) $` `` ` `` `^ !`, line breaks and control characters, a
+  `%` sequence other than `%h`, `%p`, `%r` and `%%`, and a program written
+  as a relative path. The host, port and user put in for `%h`, `%p` and
+  `%r` stay one argument each, and one that holds a space or one of those
+  characters, or that would start an argument with `-` (an option), is
+  refused before anything runs. A bare program name is looked up on the
+  `PATH`'s absolute folders only, never the current folder.
+- **The system ssh tab never gets one.** OpenSSH runs `ProxyCommand`
+  through your shell, which would undo the point above, so a host with a
+  proxy command and no jump host is refused to the system ssh tab. Behind
+  a jump host, the app reaches the first jump host through the command
+  itself (after the same approval) and the system ssh client only through
+  the app's tunnel.
+- **It ends with what it carries.** The program runs with no console
+  window, and it and everything it started are ended when the session, the
+  Files tab or the tunnel ends, when the connect timeout passes, or when it
+  fails; it is never left running. The first 4 KiB of what it writes to
+  its error output are kept for the session's error, and the rest is read
+  and dropped.
+- **A stored login is still checked.** A stored password that went to the
+  host directly, or another way, waits for your yes before it first goes
+  through a new command, as through a new proxy.
+
+The command sees the host's address, port and (with `%r`) the username,
+and carries the session's bytes: for SSH those are encrypted end to end
+and the host key is checked as always, so the command cannot read or
+change the session unnoticed. Telnet and raw TCP through it stay in the
+clear.
 
 ### The update check
 
@@ -1137,7 +1191,10 @@ check imports nothing before it has taken that folder off Python's path.
   them. Its jump hosts are machines your sessions pass through, and they
   get the jump host's login. Its proxies see where your sessions go, and
   are sent the proxy login its `proxy_login` names (a secret of yours for
-  that workspace), unencrypted (see [Proxies](#proxies)). Its port forwards open ports on this computer
+  that workspace), unencrypted (see [Proxies](#proxies)). Its proxy
+  commands are programs that would run as you: none runs until you have
+  approved that exact program and arguments on this computer (see
+  [Proxy commands](#proxy-commands)). Its port forwards open ports on this computer
   while a session to the host is open. Its remote forwards only ask: one
   would let the device reach a service through this computer, and it opens
   only once you say so on this computer. Its **Agent forwarding** setting

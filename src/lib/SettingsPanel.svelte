@@ -14,7 +14,7 @@
   } from "./inventory.svelte";
   import { tick } from "svelte";
   import { profileNames, profiles } from "./profiles.svelte";
-  import { proxyProblem } from "./proxy";
+  import { proxyCommandProblem, proxyProblem } from "./proxy";
   import { openView } from "./views";
   import { serialPorts, type SerialPortInfo } from "./session";
   import {
@@ -255,6 +255,24 @@
         "host, or to its first jump host. The device's name is looked up by " +
         "the proxy. SSH, telnet, files, jobs and script tunnels all use it; " +
         "the system's ssh client only behind a jump host.",
+    },
+    {
+      key: "proxy_command",
+      label: "Proxy command",
+      input: { kind: "text" },
+      own: (s) => s.proxy_command ?? "",
+      set: (s, v) => ({ ...s, proxy_command: toText(v) }),
+      effective: (e) => e.proxy_command,
+      unset: "none",
+      validate: proxyCommandProblem,
+      note:
+        "Instead of a proxy: a program on this computer that carries the " +
+        "first connection over its input and output, as ssh -W %h:%p bastion " +
+        "or nc %h %p does. %h, %p and %r are the host, port and user. It " +
+        "never runs in a shell, and runs only once you approve this exact " +
+        "program and arguments on this computer; a change asks again. A " +
+        "quick connection never runs one, and the system's ssh client only " +
+        "behind a jump host.",
     },
     {
       key: "proxy_login",

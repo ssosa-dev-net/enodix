@@ -367,7 +367,11 @@ vault]` and JobTab's `[data-job-python-preferences]` call
   opens, `SessionRecord::through`; the details sheet's facts show
   `[data-details-proxy=<url>]`, the host's own setting through `proxyOf` in
   `src/lib/proxy.ts`, only for a host with no jump host; the editor's rows `[data-setting=proxy]` and
-  `[data-setting=proxy_login]`, see `sessions.md` "Proxies"), `[data-session-protocol=ssh|telnet|serial]`, the markers
+  `[data-setting=proxy_login]`, see `sessions.md` "Proxies"; a proxy
+  command shows as "command <spec>" in both, its editor row is
+  `[data-setting=proxy_command]` checked by `proxyCommandProblem`, and its
+  approval card is `HostKeyCheck` with `[data-proxy-command]`, see
+  `sessions.md` "Proxy commands"), `[data-session-protocol=ssh|telnet|serial]`, the markers
   (`[data-environment-badge]`, `[data-unencrypted]`,
   `[data-legacy-crypto]`, `[data-multi-send-bar]`, `[data-login-backup]`,
   `[data-login-answered=username|password|enable]` "Login answered" (#131, a

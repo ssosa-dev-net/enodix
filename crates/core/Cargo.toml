@@ -60,8 +60,9 @@ serialport = "4"
 # socket (`all` has the count); already in the tree through tokio.
 socket2 = { version = "0.6.5", features = ["all"] }
 thiserror = "2"
-# `fs`: the transfer engine reads and writes local files.
-tokio = { workspace = true, features = ["fs"] }
+# `fs`: the transfer engine reads and writes local files. `process`: a
+# proxy command's pipes, read and written without blocking (#127).
+tokio = { workspace = true, features = ["fs", "process"] }
 # Host, folder and profile names compared in one Unicode form (NFC): `café`
 # written with one character for the é and with a combining accent is one
 # name (#132).
@@ -106,6 +107,16 @@ escape-tests = []
 [[test]]
 name = "credential_agent_escapes"
 required-features = ["escape-tests"]
+
+# The stand-in proxy command of `tests/proxy_command.rs` (#127): relays its
+# standard input and output to a TCP address. Only the tests run it
+# (`CARGO_BIN_EXE_enodix-test-relay`); the app never ships it.
+[[bin]]
+name = "enodix-test-relay"
+path = "tests/support/relay_command.rs"
+test = false
+bench = false
+doc = false
 
 [dev-dependencies]
 # Streams of connections for the in-process SSH agent (tests/support).

@@ -1,0 +1,745 @@
+//! Reaching a host through a proxy command (#127, part 2): the
+//! `proxy_command` setting, its approval on this computer before anything
+//! runs, its arguments (`%h`, `%p`, `%r`) never given to a shell, the
+//! program's failure said with its standard error, and the program ended
+//! with the session. The program is `enodix-test-relay`
+//! (`tests/support/relay_command.rs`), which relays its standard input and
+//! output to a TCP address. The device's name resolves nowhere: only the
+//! relay, told `127.0.0.1`, reaches it.
+
+mod support;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use enodix_core::approvals::{Approvals, ProxyCommandKey};
+use enodix_core::credentials::{
+    CredentialProfile, CredentialStore, LoginPlaces, MemoryStore, ProfileAuth, ProfileError,
+    Profiles,
+};
+use enodix_core::files::{ConnectError, FileConnection};
+use enodix_core::quick::{quick_ssh_target, QuickLogin, QuickSsh};
+use enodix_core::session::{
+    resolve_program, CloseReason, HostKeyDecision, OpenError, Proxy, ProxyCommandSpec,
+    ProxyFailure, SessionEvents, SessionManager, SessionRecord, SessionState, SessionTarget,
+    SshTarget, TerminalSize, Transport, PROXY_COMMAND_ALGORITHM,
+};
+use enodix_core::tunnel::{self, TunnelOptions, TunnelState, Tunnels};
+use enodix_core::workspace::{HostId, Workspace};
+use support::processes::{running, wait_gone};
+use support::{
+    known_hosts, next_host_key_question, next_state, output_ending_with, TestSshServer, PASSWORD,
+    PROMPT, USERNAME, WAIT,
+};
+use tempfile::TempDir;
+use tokio::io::AsyncReadExt;
+
+const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
+
+/// A name nothing resolves: only the relay reaches the device.
+const DEVICE: &str = "router.behind-the-command.test";
+
+/// The relay, as built for these tests.
+fn relay() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_enodix-test-relay"))
+}
+
+/// A `proxy_command` setting running the relay with `options`, to
+/// `127.0.0.1` and the device's port (`%p`), noting `%h` in its arguments.
+fn command(options: &str) -> String {
+    format!("\"{}\" {options} --note %h 127.0.0.1 %p", relay().display())
+}
+
+/// The same as a YAML line (single quotes keep its backslashes).
+fn setting(options: &str) -> String {
+    format!("proxy_command: '{}'\n", command(options))
+}
+
+fn workspace(files: &[(&str, String)]) -> (TempDir, Workspace) {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("commands");
+    fs::create_dir_all(&root).unwrap();
+    for (path, text) in files {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+    let workspace = Workspace::open(&root).unwrap();
+    assert!(
+        workspace.problems().is_empty(),
+        "{:?}",
+        workspace.problems()
+    );
+    (temp, workspace)
+}
+
+/// A store with the profile `lab`, the test servers' login.
+fn store(workspace: &Workspace) -> MemoryStore {
+    let store = MemoryStore::new();
+    store
+        .put(
+            &workspace.credential_scope(),
+            &CredentialProfile {
+                name: "lab".into(),
+                username: USERNAME.into(),
+                auth: ProfileAuth::Password {
+                    password: PASSWORD.into(),
+                },
+                enable_secret: None,
+            },
+        )
+        .unwrap();
+    store
+}
+
+fn device_host(server: &TestSshServer, extra: &str) -> String {
+    format!(
+        "address: {DEVICE}\nport: {}\ncredential_profile: lab\n{extra}",
+        server.port()
+    )
+}
+
+/// The device's key, trusted at its name.
+fn trust(server: &TestSshServer) {
+    known_hosts()
+        .remember(DEVICE, server.port(), server.host_key())
+        .unwrap();
+}
+
+/// The approval of `text` (a `proxy_command` setting) as the core keys it.
+fn key_of(text: &str) -> ProxyCommandKey {
+    let spec = ProxyCommandSpec::parse(text).unwrap();
+    ProxyCommandKey {
+        program: resolve_program(&spec.program)
+            .unwrap()
+            .display()
+            .to_string(),
+        args: spec.args,
+    }
+}
+
+/// A manager whose approvals are `approvals`.
+fn manager(approvals: &Approvals) -> SessionManager {
+    support::manager().with_approvals(approvals.clone())
+}
+
+async fn open(
+    manager: &SessionManager,
+    target: SshTarget,
+) -> (enodix_core::session::SessionId, SessionEvents) {
+    let (id, mut events) = manager.open(SessionTarget::Ssh(target), SIZE);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    (id, events)
+}
+
+async fn failure(events: &mut SessionEvents) -> OpenError {
+    match tokio::time::timeout(WAIT, next_state(events)).await {
+        Ok(SessionState::Closed(CloseReason::Failed(error))) => error,
+        Ok(other) => panic!("expected a failure, got {other:?}"),
+        Err(_) => panic!("the session neither failed nor connected in time"),
+    }
+}
+
+fn proxy_failure(error: &OpenError) -> ProxyFailure {
+    match error {
+        OpenError::Proxy { proxy, failure } => {
+            assert!(proxy.starts_with("command "), "{proxy}");
+            failure.clone()
+        }
+        other => panic!("expected the proxy command's failure, got {other:?}"),
+    }
+}
+
+/// The relay's process id, once it wrote it to `file`.
+fn pid_in(file: &Path) -> u32 {
+    let until = std::time::Instant::now() + WAIT;
+    loop {
+        if let Some(pid) = fs::read_to_string(file)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+        {
+            return pid;
+        }
+        assert!(std::time::Instant::now() < until, "the relay never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A command the user has not approved asks before anything runs, showing
+/// the program's full path and its arguments as written and as they would
+/// run; "do not run" runs nothing, fails the session, and holds for the
+/// tab's reconnects.
+#[tokio::test]
+async fn an_unapproved_command_asks_first_and_never_runs_when_refused() {
+    let server = TestSshServer::start().await;
+    trust(&server);
+    let temp = TempDir::new().unwrap();
+    let pid_file = temp.path().join("relay.pid");
+    let options = format!("--pid-file \"{}\"", pid_file.display());
+    let (_temp, workspace) = workspace(&[("r1.yaml", device_host(&server, &setting(&options)))]);
+    let store = store(&workspace);
+    let target = Profiles::new(&store, &workspace)
+        .profile_target(&HostId::new("r1.yaml"))
+        .unwrap();
+    assert!(matches!(target.proxy, Some(Proxy::Command(_))));
+    let approvals = Approvals::in_memory();
+    let manager = manager(&approvals);
+
+    let (id, mut events) = open(&manager, target).await;
+    let question = next_host_key_question(&mut events).await;
+    assert_eq!(question.key.algorithm, PROXY_COMMAND_ALGORITHM);
+    assert_eq!(
+        (question.host.as_str(), question.port),
+        (DEVICE, server.port())
+    );
+    let asked = question.proxy_command.clone().expect("about the command");
+    assert_eq!(asked.program, relay().display().to_string());
+    assert_eq!(
+        asked.args,
+        [
+            "--pid-file",
+            &pid_file.display().to_string(),
+            "--note",
+            "%h",
+            "127.0.0.1",
+            "%p"
+        ]
+    );
+    assert_eq!(
+        asked.argv,
+        [
+            "--pid-file",
+            &pid_file.display().to_string(),
+            "--note",
+            DEVICE,
+            "127.0.0.1",
+            &server.port().to_string()
+        ]
+    );
+    // Nothing ran while asking.
+    assert!(!pid_file.exists());
+
+    manager
+        .decide_host_key_question(id, question.id, HostKeyDecision::Cancel)
+        .unwrap();
+    let error = failure(&mut events).await;
+    assert_eq!(proxy_failure(&error), ProxyFailure::CommandDenied);
+    assert!(!error.allows_auto_reconnect());
+    assert!(!pid_file.exists(), "the refused command ran");
+    assert_eq!(server.logins(), 0);
+    assert!(!approvals.proxy_command_approved(&key_of(&command(&options))));
+
+    // The tab's reconnect keeps its answer: refused without asking.
+    let mut events = manager.reconnect(id, SIZE).unwrap();
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let error = failure(&mut events).await;
+    assert_eq!(proxy_failure(&error), ProxyFailure::CommandDenied);
+    assert!(!pid_file.exists());
+}
+
+/// Nobody to ask (a file connection opened unattended, a script's tunnel)
+/// runs only an approved command: an unapproved one never starts.
+#[tokio::test]
+async fn an_unapproved_command_never_runs_where_nobody_is_asked() {
+    let server = TestSshServer::start().await;
+    trust(&server);
+    let temp = TempDir::new().unwrap();
+    let pid_file = temp.path().join("relay.pid");
+    let options = format!("--pid-file \"{}\"", pid_file.display());
+    let (_temp, workspace) = workspace(&[("r1.yaml", device_host(&server, &setting(&options)))]);
+    let store = store(&workspace);
+    let target = Profiles::new(&store, &workspace)
+        .profile_target(&HostId::new("r1.yaml"))
+        .unwrap();
+
+    match FileConnection::open_unattended(target, known_hosts()).await {
+        Err(ConnectError::HostKeyRefused(question)) => {
+            assert!(question.proxy_command.is_some(), "{question:?}");
+            let said = ConnectError::HostKeyRefused(question).to_string();
+            assert!(said.contains("not approved on this computer"), "{said}");
+        }
+        Err(other) => panic!("expected the command refused, got {other}"),
+        Ok(_) => panic!("the unapproved command was run"),
+    }
+
+    let plan = tunnel::plan(
+        &workspace,
+        &Profiles::new(&store, &workspace),
+        &known_hosts(),
+        &[HostId::new("r1.yaml")],
+        &[],
+    );
+    let tunnels = Tunnels::open(plan, known_hosts(), TunnelOptions::default(), |_| {})
+        .await
+        .unwrap();
+    let port = match &tunnels.status()[0].state {
+        TunnelState::Listening { port, .. } => *port,
+        TunnelState::Refused { reason } => panic!("refused: {reason}"),
+    };
+    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut rest = Vec::new();
+    let read = tokio::time::timeout(WAIT, socket.read_to_end(&mut rest))
+        .await
+        .expect("the tunnel closed the connection");
+    assert!(read.is_ok_and(|read| read == 0), "{rest:?}");
+    assert!(!pid_file.exists(), "the unapproved command ran");
+    assert_eq!(server.logins(), 0);
+}
+
+/// An approved command (its program's full path and its arguments as
+/// written) runs without asking and carries the SSH session; `%h` and `%p`
+/// are the device's, each one argument. The record the header shows says
+/// the command.
+#[tokio::test]
+async fn an_approved_command_carries_the_ssh_session() {
+    let server = TestSshServer::start().await;
+    trust(&server);
+    let temp = TempDir::new().unwrap();
+    let args_file = temp.path().join("relay.args");
+    let options = format!("--args-file \"{}\"", args_file.display());
+    let (_temp, workspace) = workspace(&[("r1.yaml", device_host(&server, &setting(&options)))]);
+    let store = store(&workspace);
+    let approvals = Approvals::in_memory();
+    approvals
+        .approve_proxy_command(key_of(&command(&options)))
+        .unwrap();
+    let target = Profiles::new(&store, &workspace)
+        .profile_target(&HostId::new("r1.yaml"))
+        .unwrap();
+    let manager = manager(&approvals);
+
+    let (_id, mut events) = open(&manager, target).await;
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    output_ending_with(&mut events, PROMPT).await;
+    assert_eq!(server.logins(), 1);
+    let ran: Vec<String> = fs::read_to_string(&args_file)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        ran,
+        [
+            "--args-file",
+            &args_file.display().to_string(),
+            "--note",
+            DEVICE,
+            "127.0.0.1",
+            &server.port().to_string()
+        ]
+    );
+
+    let record = SessionRecord::for_host(
+        &workspace,
+        &HostId::new("r1.yaml"),
+        Transport::Ssh,
+        "r1",
+        "r1",
+    )
+    .unwrap();
+    assert_eq!(
+        record.proxy,
+        Some(format!(
+            "command {}",
+            ProxyCommandSpec::parse(&command(&options)).unwrap()
+        ))
+    );
+}
+
+/// "Run once" runs it for the tab (its reconnects too) and keeps nothing;
+/// "Always run" keeps it, and another tab then runs it without asking.
+#[tokio::test]
+async fn run_once_holds_for_the_tab_and_always_run_is_kept() {
+    let server = TestSshServer::start().await;
+    trust(&server);
+    let (_temp, workspace) = workspace(&[("r1.yaml", device_host(&server, &setting("")))]);
+    let store = store(&workspace);
+    let id = HostId::new("r1.yaml");
+    let approvals = Approvals::in_memory();
+    let manager = manager(&approvals);
+
+    let target = Profiles::new(&store, &workspace)
+        .profile_target(&id)
+        .unwrap();
+    let (session, mut events) = open(&manager, target).await;
+    let question = next_host_key_question(&mut events).await;
+    manager
+        .decide_host_key_question(session, question.id, HostKeyDecision::TrustOnce)
+        .unwrap();
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    output_ending_with(&mut events, PROMPT).await;
+    assert!(!approvals.proxy_command_approved(&key_of(&command(""))));
+    manager.close(session).unwrap();
+    while !matches!(next_state(&mut events).await, SessionState::Closed(_)) {}
+    let mut events = manager.reconnect(session, SIZE).unwrap();
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+
+    let target = Profiles::new(&store, &workspace)
+        .profile_target(&id)
+        .unwrap();
+    let (other, mut events) = open(&manager, target.clone()).await;
+    let question = next_host_key_question(&mut events).await;
+    manager
+        .decide_host_key_question(other, question.id, HostKeyDecision::TrustAndRemember)
+        .unwrap();
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    assert!(approvals.proxy_command_approved(&key_of(&command(""))));
+    let (_third, mut events) = open(&manager, target).await;
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+}
+
+/// Any change to an approved command (an argument, the program) asks
+/// again.
+#[tokio::test]
+async fn a_changed_command_asks_again() {
+    let server = TestSshServer::start().await;
+    trust(&server);
+    let approvals = Approvals::in_memory();
+    approvals
+        .approve_proxy_command(key_of(&command("")))
+        .unwrap();
+    let changed = "--note changed";
+    let (_temp, workspace) = workspace(&[("r1.yaml", device_host(&server, &setting(changed)))]);
+    let store = store(&workspace);
+    let target = Profiles::new(&store, &workspace)
+        .profile_target(&HostId::new("r1.yaml"))
+        .unwrap();
+    let manager = manager(&approvals);
+    let (id, mut events) = open(&manager, target).await;
+    let question = next_host_key_question(&mut events).await;
+    assert_eq!(
+        question.proxy_command.as_ref().unwrap().args[..2],
+        ["--note", "changed"]
+    );
+    manager
+        .decide_host_key_question(id, question.id, HostKeyDecision::Cancel)
+        .unwrap();
+    failure(&mut events).await;
+    assert_eq!(server.logins(), 0);
+}
+
+/// A command that fails says why: its exit and what it wrote to its
+/// standard error, in the session's error.
+#[tokio::test]
+async fn a_failing_command_says_its_standard_error() {
+    let server = TestSshServer::start().await;
+    trust(&server);
+    let approvals = Approvals::in_memory();
+    approvals
+        .approve_proxy_command(key_of(&command("--fail 7")))
+        .unwrap();
+    let mut target = support::target_at(DEVICE, server.port());
+    target.proxy = Some(Proxy::command(
+        ProxyCommandSpec::parse(&command("--fail 7")).unwrap(),
+    ));
+    let manager = manager(&approvals);
+    let (_id, mut events) = open(&manager, target).await;
+    let error = failure(&mut events).await;
+    match proxy_failure(&error) {
+        ProxyFailure::CommandFailed { status, stderr } => {
+            assert_eq!(status, "exit code 7");
+            assert!(
+                stderr.contains(&format!(
+                    "relay: cannot reach 127.0.0.1 port {}: told to fail",
+                    server.port()
+                )),
+                "{stderr}"
+            );
+        }
+        other => panic!("expected the command's failure, got {other:?}"),
+    }
+    assert!(error.to_string().contains("told to fail"), "{error}");
+    assert_eq!(server.logins(), 0);
+
+    // A program that is not there says so, and nothing runs.
+    let missing = Approvals::in_memory();
+    let mut target = support::target_at(DEVICE, server.port());
+    target.proxy = Some(Proxy::command(
+        ProxyCommandSpec::parse("enodix-no-such-program-here %h %p").unwrap(),
+    ));
+    let elsewhere = self::manager(&missing);
+    let (_id, mut events) = open(&elsewhere, target).await;
+    match proxy_failure(&failure(&mut events).await) {
+        ProxyFailure::CommandNotStarted(reason) => {
+            assert!(reason.contains("not found on the PATH"), "{reason}")
+        }
+        other => panic!("expected the program not found, got {other:?}"),
+    }
+}
+
+/// Closing the session ends the command, even one that would stay: no
+/// process is left behind.
+#[tokio::test]
+async fn the_command_ends_with_the_session() {
+    let server = TestSshServer::start().await;
+    trust(&server);
+    let temp = TempDir::new().unwrap();
+    let pid_file = temp.path().join("relay.pid");
+    let options = format!("--linger --pid-file \"{}\"", pid_file.display());
+    let approvals = Approvals::in_memory();
+    approvals
+        .approve_proxy_command(key_of(&command(&options)))
+        .unwrap();
+    let mut target = support::target_at(DEVICE, server.port());
+    target.proxy = Some(Proxy::command(
+        ProxyCommandSpec::parse(&command(&options)).unwrap(),
+    ));
+    let manager = manager(&approvals);
+    let (id, mut events) = open(&manager, target).await;
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    output_ending_with(&mut events, PROMPT).await;
+    let pid = pid_in(&pid_file);
+    assert!(running(pid));
+
+    manager.close(id).unwrap();
+    while !matches!(next_state(&mut events).await, SessionState::Closed(_)) {}
+    assert_eq!(
+        wait_gone(&[pid], WAIT),
+        Vec::<u32>::new(),
+        "the relay outlived its session"
+    );
+}
+
+/// A command whose device never answers is ended at the connect timeout.
+#[tokio::test]
+async fn the_command_ends_at_the_connect_timeout() {
+    let silent = support::SilentServer::start().await;
+    let temp = TempDir::new().unwrap();
+    let pid_file = temp.path().join("relay.pid");
+    let options = format!("--pid-file \"{}\"", pid_file.display());
+    let approvals = Approvals::in_memory();
+    approvals
+        .approve_proxy_command(key_of(&command(&options)))
+        .unwrap();
+    let mut target = support::target_at(DEVICE, silent.port());
+    target.connect_timeout = Duration::from_secs(2);
+    target.proxy = Some(Proxy::command(
+        ProxyCommandSpec::parse(&command(&options)).unwrap(),
+    ));
+    let manager = manager(&approvals);
+    let (_id, mut events) = open(&manager, target).await;
+    let error = failure(&mut events).await;
+    assert!(matches!(error, OpenError::TimedOut { .. }), "{error:?}");
+    let pid = pid_in(&pid_file);
+    assert_eq!(
+        wait_gone(&[pid], WAIT),
+        Vec::<u32>::new(),
+        "the relay outlived the timeout"
+    );
+}
+
+/// A script's tunnel to a host behind an approved command alone goes
+/// through it; the export says the command, so the bridge never connects
+/// directly.
+#[tokio::test]
+async fn a_tunnel_goes_through_an_approved_command() {
+    let server = TestSshServer::start().await;
+    trust(&server);
+    let (_temp, workspace) = workspace(&[("r1.yaml", device_host(&server, &setting("")))]);
+    let store = store(&workspace);
+    let approvals = Approvals::in_memory();
+    approvals
+        .approve_proxy_command(key_of(&command("")))
+        .unwrap();
+    let plan = tunnel::plan(
+        &workspace,
+        &Profiles::new(&store, &workspace).with_approvals(approvals),
+        &known_hosts(),
+        &[HostId::new("r1.yaml")],
+        &[],
+    );
+    let tunnels = Tunnels::open(plan, known_hosts(), TunnelOptions::default(), |_| {})
+        .await
+        .unwrap();
+    let port = match &tunnels.status()[0].state {
+        TunnelState::Listening { port, .. } => *port,
+        TunnelState::Refused { reason } => panic!("refused: {reason}"),
+    };
+    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut banner = [0u8; 8];
+    tokio::time::timeout(WAIT, socket.read_exact(&mut banner))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&banner, b"SSH-2.0-");
+
+    let exported = enodix_core::inventory::export(
+        &workspace,
+        &enodix_core::inventory::Limit::Hosts(vec!["r1.yaml".into()]),
+    )
+    .unwrap();
+    assert!(exported.hosts[0]
+        .proxy
+        .as_deref()
+        .is_some_and(|proxy| proxy.starts_with("command ")));
+}
+
+/// A proxy command added in front of a host whose stored password went
+/// there directly, or changed, waits for the user's yes (#93) before
+/// anything is sent or run.
+#[test]
+fn a_changed_command_before_a_saved_password_asks_first() {
+    let (_temp, workspace) = workspace(&[(
+        "r1.yaml",
+        format!("address: {DEVICE}\ncredential_profile: lab\n"),
+    )]);
+    let store = store(&workspace);
+    let places = LoginPlaces::in_memory();
+    let id = HostId::new("r1.yaml");
+    Profiles::new(&store, &workspace)
+        .with_places(places.clone())
+        .profile_target(&id)
+        .unwrap();
+    for options in ["", "--note other"] {
+        fs::write(
+            workspace.root().join("r1.yaml"),
+            format!(
+                "address: {DEVICE}\ncredential_profile: lab\n{}",
+                setting(options)
+            ),
+        )
+        .unwrap();
+        let workspace = Workspace::open(workspace.root()).unwrap();
+        let profiles = Profiles::new(&store, &workspace).with_places(places.clone());
+        let changes = match profiles.profile_target(&id).unwrap_err() {
+            ProfileError::AddressChanged(changes) => changes.changes,
+            other => panic!("expected the change asked about, got {other}"),
+        };
+        let said = changes[0].to_string();
+        assert!(said.contains("through the proxy command"), "{said}");
+        profiles.accept_address(&id, &changes).unwrap();
+        profiles.profile_target(&id).unwrap();
+    }
+}
+
+/// A quick connection never runs a proxy command, even its jump host's.
+#[test]
+fn a_quick_connection_never_runs_a_command() {
+    let (_temp, workspace) = workspace(&[(
+        "bastion.yaml",
+        format!(
+            "address: {DEVICE}\ncredential_profile: lab\n{}",
+            setting("")
+        ),
+    )]);
+    let store = store(&workspace);
+    let profiles = Profiles::new(&store, &workspace);
+    let refused = quick_ssh_target(
+        Some(&profiles),
+        QuickSsh {
+            host: "10.0.0.1".into(),
+            port: 22,
+            username: USERNAME.into(),
+            login: QuickLogin::Password(PASSWORD.into()),
+            jump_host: Some(HostId::new("bastion.yaml")),
+            legacy_crypto: false,
+            terminal_type: Default::default(),
+        },
+    )
+    .unwrap_err();
+    assert!(refused.to_string().contains("never runs"), "{refused}");
+}
+
+/// The setting is split into arguments here, never by a shell: what a
+/// shell would treat specially is refused when the workspace is read and
+/// when the editor saves; `proxy` and `proxy_command` are never set
+/// together; the nearer of the two counts.
+#[test]
+fn shell_metacharacters_are_refused_and_the_nearer_setting_counts() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("bad");
+    fs::create_dir_all(&root).unwrap();
+    for (index, bad) in [
+        "nc %h %p | tee /tmp/x",
+        "nc %h %p; calc",
+        "nc $(whoami) %p",
+        "nc %h %p > out",
+        "nc %h %p & calc",
+        "cmd /c nc %h ^& calc",
+        "nc %USERPROFILE% %p",
+        "bin/nc %h %p",
+    ]
+    .iter()
+    .enumerate()
+    {
+        fs::write(
+            root.join(format!("r{index}.yaml")),
+            format!("address: 10.0.0.1\nproxy_command: '{bad}'\n"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("both.yaml"),
+        "address: 10.0.0.1\nproxy: socks5://127.0.0.1:1080\nproxy_command: nc %h %p\n",
+    )
+    .unwrap();
+    let workspace = Workspace::open(&root).unwrap();
+    let problems: Vec<String> = workspace
+        .problems()
+        .iter()
+        .map(|problem| format!("{problem:?}"))
+        .collect();
+    assert_eq!(problems.len(), 9, "{problems:?}");
+    assert!(
+        problems.iter().all(|p| p.contains("proxy_command")),
+        "{problems:?}"
+    );
+
+    let (_temp, mut workspace) = workspace_with_folder();
+    let id = HostId::new("Site/r1.yaml");
+    // The host's own command wins over its folder's proxy...
+    let resolved = workspace.resolve_host(&id).unwrap();
+    assert!(resolved.settings.proxy.is_none());
+    assert_eq!(
+        resolved.proxy_route().unwrap().to_string(),
+        "command nc %h %p"
+    );
+    // ... and its own `proxy: off` over its folder's command.
+    let other = workspace
+        .resolve_host(&HostId::new("Jump/r2.yaml"))
+        .unwrap();
+    assert!(other.proxy_route().is_none());
+
+    let mut host = workspace.host(&id).unwrap().clone();
+    host.settings.proxy_command = Some("nc %h %p && calc".into());
+    let refused = workspace.write_host(&host).unwrap_err();
+    assert!(refused.to_string().contains("shell"), "{refused}");
+    host.settings.proxy_command = Some("nc %h %p".into());
+    host.settings.proxy = Some("socks5://127.0.0.1:1080".into());
+    let refused = workspace.write_host(&host).unwrap_err();
+    assert!(
+        refused.to_string().contains("not set together"),
+        "{refused}"
+    );
+    host.settings.proxy = None;
+    host.settings.proxy_command = Some(" ssh -W %h:%p bastion ".into());
+    workspace.write_host(&host).unwrap();
+    let text = fs::read_to_string(workspace.root().join("Site/r1.yaml")).unwrap();
+    assert!(
+        text.contains("proxy_command: ssh -W %h:%p bastion\n"),
+        "{text}"
+    );
+}
+
+/// A folder with a proxy and a host with its own command; a folder with a
+/// command and a host with `proxy: off`.
+fn workspace_with_folder() -> (TempDir, Workspace) {
+    workspace(&[
+        (
+            "Site/_folder.yaml",
+            "proxy: socks5://127.0.0.1:1080\n".into(),
+        ),
+        (
+            "Site/r1.yaml",
+            "address: 10.0.0.1\nproxy_command: nc %h %p\n".into(),
+        ),
+        ("Jump/_folder.yaml", "proxy_command: nc %h %p\n".into()),
+        ("Jump/r2.yaml", "address: 10.0.0.2\nproxy: off\n".into()),
+    ])
+}

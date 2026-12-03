@@ -1,0 +1,947 @@
+//! Reaching the first hop through a proxy command (#127): a local program
+//! whose standard input and output carry the connection, as OpenSSH's
+//! `ProxyCommand` (`ssh -W %h:%p bastion`, `aws ssm start-session ...`,
+//! `cloudflared access ssh --hostname %h`).
+//!
+//! A workspace is shared, so a command it names is a program whoever
+//! writes the workspace has this computer run. It runs only once the user
+//! has approved that exact command on this computer: the program's full
+//! path (a bare name found on the `PATH` first) and its arguments as
+//! written ([`ProxyCommandKey`]). "Always" is kept in `approvals.json`, in
+//! the per-user data folder, never in the workspace; "once" and "do not
+//! run" are kept for the tab, as agent forwarding's answers are
+//! ([`TabAnswers`]). Nobody to ask (a script's tunnel, a headless job)
+//! runs only an approved command.
+//!
+//! It is never given to a shell: the setting is split into arguments here
+//! ([`ProxyCommandSpec::parse`]), with double or single quotes around an
+//! argument holding spaces and no other quoting, and any character a
+//! shell (`sh`, `cmd.exe`) would treat specially is refused, in the
+//! setting and in what replaces `%h`, `%p` and `%r`. Each replaced value
+//! stays one argument whatever it holds.
+//!
+//! The program starts with no console window on Windows and in a session
+//! of its own elsewhere (no terminal to ask a password on), held with every
+//! process it starts ([`crate::process::Tree`]): when the connection is
+//! dropped (the session closed, the connect timeout reached), the whole
+//! tree is ended and waited for. What it writes to its standard error is
+//! kept (at most [`MAX_STDERR`] bytes) and said in the session's error if
+//! it ends before the connection is made.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::process::{ChildStdin, ChildStdout};
+
+use crate::approvals::Approvals;
+pub use crate::approvals::ProxyCommandKey;
+
+use super::{HostKeyAsker, HostKeyDecision, HostKeyQuestion, OpenError, ProxyFailure, QuestionId};
+
+/// What a `proxy_command` setting must be, after its name.
+pub const PROXY_COMMAND_RULE: &str = "must be a program (a full path, or a name found on the PATH) and its arguments, with %h, %p and %r for the host, port and user, quotes around an argument with spaces, and none of | & ; < > ( ) $ ` ^ ! or a line break: it never runs in a shell";
+
+/// What [`HostKeyQuestion::key`] calls a proxy command.
+pub const PROXY_COMMAND_ALGORITHM: &str = "proxy command";
+
+/// The most of a proxy command's standard error kept for its error.
+pub const MAX_STDERR: usize = 4 * 1024;
+
+/// How long opening waits for the command's first output, or for it to
+/// end, before handing the connection on (a telnet device may say nothing
+/// first): a command that fails at once is reported with its output.
+const SETTLE: Duration = Duration::from_secs(1);
+
+/// How long a command that ended is given to finish writing its standard
+/// error, and to be seen ended, before its failure is reported.
+const END_GRACE: Duration = Duration::from_secs(2);
+
+/// Characters refused anywhere in a proxy command: what `sh` or `cmd.exe`
+/// would treat specially, so that the command means the same whatever runs
+/// it (a `.cmd` program is started through `cmd.exe` on Windows).
+const REFUSED: &[char] = &[
+    '|', '&', ';', '<', '>', '(', ')', '$', '`', '^', '!', '"', '\'',
+];
+
+/// A proxy command as the setting writes it, split into its program and
+/// arguments, `%h`, `%p` and `%r` not yet replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ProxyCommandSpec {
+    /// A full path, or a bare name looked up on the `PATH` when it runs.
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+impl ProxyCommandSpec {
+    /// Reads a `proxy_command` setting: words separated by spaces, a word
+    /// in double or single quotes kept whole (no escapes: a Windows path's
+    /// backslashes are themselves), `%h`, `%p`, `%r` and `%%` the only `%`
+    /// sequences. Refused: nothing, an unclosed quote, a character a shell
+    /// treats specially ([`PROXY_COMMAND_RULE`]), a `%` in the program, a
+    /// program written as a relative path.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(format!("a proxy command {PROXY_COMMAND_RULE}"));
+        }
+        let mut words: Vec<String> = Vec::new();
+        let mut word = String::new();
+        let mut in_word = false;
+        let mut quote: Option<char> = None;
+        for c in text.chars() {
+            if c.is_control() {
+                return Err(format!(
+                    "a proxy command holds no line break or control character: it {PROXY_COMMAND_RULE}"
+                ));
+            }
+            match quote {
+                Some(open) if c == open => quote = None,
+                Some(_) => {
+                    refuse(c)?;
+                    word.push(c);
+                }
+                None if c == '"' || c == '\'' => {
+                    quote = Some(c);
+                    in_word = true;
+                }
+                None if c.is_whitespace() => {
+                    if in_word {
+                        words.push(std::mem::take(&mut word));
+                        in_word = false;
+                    }
+                }
+                None => {
+                    refuse(c)?;
+                    word.push(c);
+                    in_word = true;
+                }
+            }
+        }
+        if quote.is_some() {
+            return Err("the proxy command has a quote that is not closed".into());
+        }
+        if in_word {
+            words.push(word);
+        }
+        let mut words = words.into_iter();
+        let program = words.next().unwrap_or_default();
+        if program.is_empty() {
+            return Err(format!("a proxy command {PROXY_COMMAND_RULE}"));
+        }
+        if program.contains('%') {
+            return Err(
+                "the proxy command's program is written as it is: %h, %p and %r go in its arguments"
+                    .into(),
+            );
+        }
+        if !Path::new(&program).is_absolute() && program.contains(['/', '\\']) {
+            return Err(format!(
+                "the proxy command's program `{program}` is a relative path: write its full path, or a bare name found on the PATH"
+            ));
+        }
+        let args: Vec<String> = words.collect();
+        for arg in &args {
+            check_percent(arg)?;
+        }
+        Ok(Self { program, args })
+    }
+
+    /// The arguments with `%h`, `%p` and `%r` replaced by `host`, `port`
+    /// and `user` (and `%%` by `%`), each staying the one argument it was
+    /// in. A value that could be read as something else is refused: one
+    /// holding a space, a control character or a character a shell treats
+    /// specially, or one that starts an argument with `-` (an option).
+    pub fn substitute(
+        &self,
+        host: &str,
+        port: u16,
+        user: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let port = port.to_string();
+        let value = |what: &str, value: &str, at_start: bool| -> Result<String, String> {
+            if value.is_empty() {
+                return Err(format!(
+                    "the proxy command uses {what}, which is empty here"
+                ));
+            }
+            if value
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || REFUSED.contains(&c) || c == '%')
+            {
+                return Err(format!(
+                    "the {what} `{}` cannot be given to the proxy command safely",
+                    shown(value)
+                ));
+            }
+            if at_start && value.starts_with('-') {
+                return Err(format!(
+                    "the {what} `{}` would start an argument of the proxy command with -, as an option",
+                    shown(value)
+                ));
+            }
+            Ok(value.to_owned())
+        };
+        self.args
+            .iter()
+            .map(|arg| {
+                let mut out = String::new();
+                let mut chars = arg.chars();
+                while let Some(c) = chars.next() {
+                    if c != '%' {
+                        out.push(c);
+                        continue;
+                    }
+                    let at_start = out.is_empty();
+                    match chars.next() {
+                        Some('h') => out.push_str(&value("host", host, at_start)?),
+                        Some('p') => out.push_str(&value("port", &port, at_start)?),
+                        Some('r') => {
+                            out.push_str(&value("user", user.unwrap_or_default(), at_start)?)
+                        }
+                        Some('%') => out.push('%'),
+                        // Refused when the setting was read.
+                        _ => return Err(format!("`{arg}` has a % that is not %h, %p, %r or %%")),
+                    }
+                }
+                Ok(out)
+            })
+            .collect()
+    }
+}
+
+/// Refuses a character a shell treats specially.
+fn refuse(c: char) -> Result<(), String> {
+    if REFUSED.contains(&c) && c != '"' && c != '\'' {
+        return Err(format!(
+            "a proxy command never runs in a shell, so `{c}` is refused: it {PROXY_COMMAND_RULE}"
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a `%` sequence other than `%h`, `%p`, `%r` and `%%`.
+fn check_percent(arg: &str) -> Result<(), String> {
+    let mut chars = arg.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            match chars.next() {
+                Some('h' | 'p' | 'r' | '%') => {}
+                Some(other) => {
+                    return Err(format!(
+                        "`%{other}` in the proxy command is not known: %h is the host, %p its port, %r the user and %% a %"
+                    ))
+                }
+                None => {
+                    return Err(
+                        "a proxy command argument ends with a lone %: write %% for a %".into(),
+                    )
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl fmt::Display for ProxyCommandSpec {
+    /// The command as it is kept and shown: its words, those holding a
+    /// space (or nothing) in double quotes.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let word = |word: &str| {
+            if word.contains('"') {
+                format!("'{word}'")
+            } else if word.is_empty()
+                || word.contains('\'')
+                || word.chars().any(char::is_whitespace)
+            {
+                format!("\"{word}\"")
+            } else {
+                word.to_owned()
+            }
+        };
+        f.write_str(&word(&self.program))?;
+        for arg in &self.args {
+            write!(f, " {}", word(arg))?;
+        }
+        Ok(())
+    }
+}
+
+/// What a tab answered about the proxy commands it was asked about, for
+/// its reconnects (and a file connection's, for each of its connections):
+/// run (once or always) or not, while the command stays the same.
+pub type TabAnswers = Arc<Mutex<Vec<(ProxyCommandKey, bool)>>>;
+
+/// A proxy command a session's first hop goes through, with where its
+/// approval is looked up and kept. Two are equal when their commands are.
+#[derive(Debug, Clone)]
+pub struct ProxyCommand {
+    pub spec: ProxyCommandSpec,
+    /// The approvals of this computer (`approvals.json`): in memory only
+    /// unless given ([`Self::with_approvals`]); a terminal session uses
+    /// its manager's.
+    pub(crate) approvals: Approvals,
+    /// The tab's answers ([`TabAnswers`]).
+    pub(crate) answers: TabAnswers,
+}
+
+impl PartialEq for ProxyCommand {
+    fn eq(&self, other: &Self) -> bool {
+        self.spec == other.spec
+    }
+}
+
+impl Eq for ProxyCommand {}
+
+impl ProxyCommand {
+    /// `spec`, approved nowhere yet (approvals in memory).
+    pub fn new(spec: ProxyCommandSpec) -> Self {
+        Self {
+            spec,
+            approvals: Approvals::in_memory(),
+            answers: TabAnswers::default(),
+        }
+    }
+
+    /// The same command, its approval looked up and kept in `approvals`.
+    pub fn with_approvals(mut self, approvals: Approvals) -> Self {
+        self.approvals = approvals;
+        self
+    }
+}
+
+/// A proxy command as the user is asked about it, with
+/// [`HostKeyQuestion::proxy_command`]: nothing runs until it is answered.
+/// [`HostKeyDecision::TrustOnce`] runs it for the tab,
+/// [`HostKeyDecision::TrustAndRemember`] approves it in `approvals.json`,
+/// [`HostKeyDecision::Cancel`] runs nothing, for the tab.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ProxyCommandQuestion {
+    /// The setting as written.
+    pub command: String,
+    /// The program that would run: its full path.
+    pub program: String,
+    /// Its arguments as written (what an approval covers).
+    pub args: Vec<String>,
+    /// Its arguments as they would run now, `%h`, `%p` and `%r` replaced.
+    pub argv: Vec<String>,
+}
+
+/// The full path of `program`: itself when absolute, else the first
+/// executable of that name in a folder of the `PATH` (with `PATHEXT`'s
+/// extensions on Windows, for a name without one). A relative folder of the
+/// `PATH` is skipped, as is the current folder.
+pub fn resolve_program(program: &str) -> Result<PathBuf, String> {
+    let path = Path::new(program);
+    if path.is_absolute() {
+        return if is_program(path) {
+            Ok(path.to_path_buf())
+        } else {
+            Err(format!(
+                "the program {program} does not exist, or is not a program"
+            ))
+        };
+    }
+    if program.contains(['/', '\\']) {
+        return Err(format!(
+            "the program {program} is a relative path: write its full path, or a bare name found on the PATH"
+        ));
+    }
+    let extensions: Vec<OsString> = if cfg!(windows) && path.extension().is_none() {
+        std::env::var_os("PATHEXT")
+            .map(|list| {
+                list.to_string_lossy()
+                    .split(';')
+                    .filter(|extension| !extension.is_empty())
+                    .map(OsString::from)
+                    .collect()
+            })
+            .filter(|list: &Vec<OsString>| !list.is_empty())
+            .unwrap_or_else(|| {
+                [".COM", ".EXE", ".BAT", ".CMD"]
+                    .into_iter()
+                    .map(OsString::from)
+                    .collect()
+            })
+    } else {
+        vec![OsString::new()]
+    };
+    let folders = std::env::var_os("PATH").unwrap_or_default();
+    for folder in std::env::split_paths(&folders) {
+        if !folder.is_absolute() {
+            continue;
+        }
+        for extension in &extensions {
+            let mut name = OsString::from(program);
+            name.push(extension);
+            let candidate = folder.join(name);
+            if is_program(&candidate) {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(format!("the program {program} was not found on the PATH"))
+}
+
+/// Whether `path` is a file this computer may run.
+fn is_program(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.is_file()
+    }
+}
+
+/// Text from the command or a setting as shown in an error: printable, not
+/// long.
+fn shown(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(200).collect()
+}
+
+/// What the command wrote to its standard error, and whether it is all
+/// there (its stream ended).
+#[derive(Default)]
+struct Stderr {
+    kept: Vec<u8>,
+    cut: bool,
+    ended: bool,
+}
+
+/// What opening and the connection share about the running command.
+#[derive(Default)]
+struct Running {
+    stderr: Mutex<Stderr>,
+    /// How it ended by itself ("exit code 255"), once ended here: `None`
+    /// while it runs, or when it still ran when it was ended (its standard
+    /// error not ended yet).
+    exited: Mutex<Option<String>>,
+    /// Set once it was ended and waited for.
+    stopped: std::sync::atomic::AtomicBool,
+}
+
+impl Running {
+    fn stderr_ended(&self) -> bool {
+        self.stderr
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ended
+    }
+
+    /// Ends `tree` and waits for it (a blocking call), keeping how it
+    /// ended if it had ended by itself.
+    fn stop(&self, mut tree: crate::process::Tree) {
+        let ended_first = self.stderr_ended();
+        tree.stop();
+        if ended_first {
+            if let Ok(Some(status)) = tree.child.try_wait() {
+                *self.exited.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(describe(status));
+            }
+        }
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn stderr_text(&self) -> String {
+        let stderr = self.stderr.lock().unwrap_or_else(PoisonError::into_inner);
+        let text = String::from_utf8_lossy(&stderr.kept);
+        let mut lines: Vec<String> = text
+            .lines()
+            .map(|line| line.chars().filter(|c| !c.is_control()).collect::<String>())
+            .map(|line| line.trim().to_owned())
+            .filter(|line| !line.is_empty())
+            .collect();
+        if stderr.cut {
+            lines.push("...".into());
+        }
+        lines.join(" / ")
+    }
+}
+
+/// The running command, ended (with every process it started) by the
+/// first of its connection and its session to let go of it.
+struct Owner {
+    tree: Mutex<Option<crate::process::Tree>>,
+    running: Arc<Running>,
+}
+
+impl Owner {
+    fn end(&self) {
+        let tree = self
+            .tree
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(tree) = tree {
+            end(tree, self.running.clone());
+        }
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+/// Held by the session (or the jump connections, or the file connection)
+/// the command carries: dropping it ends the command, whatever the
+/// connection's reader still waits for. A command that keeps its output
+/// open after the device closed (or a device that never closes) would
+/// otherwise outlive the session.
+pub(crate) struct CommandGuard(Arc<Owner>);
+
+impl Drop for CommandGuard {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+/// The connection a proxy command carries: its standard output read, its
+/// standard input written. Dropping it, or shutting it down, ends the
+/// command and every process it started, and waits for them (on a
+/// blocking thread).
+pub(crate) struct CommandStream {
+    stdin: Option<ChildStdin>,
+    stdout: ChildStdout,
+    /// What it wrote before the connection was handed on, not read yet.
+    first: Vec<u8>,
+    owner: Arc<Owner>,
+}
+
+impl CommandStream {
+    /// A handle that says, after the connection failed, whether the
+    /// command's own failure explains it.
+    pub(crate) fn watch(&self) -> CommandWatch {
+        CommandWatch {
+            running: self.owner.running.clone(),
+        }
+    }
+
+    /// What ends the command with the session ([`CommandGuard`]).
+    pub(crate) fn guard(&self) -> CommandGuard {
+        CommandGuard(self.owner.clone())
+    }
+
+    fn running(&self) -> &Running {
+        &self.owner.running
+    }
+}
+
+impl Drop for CommandStream {
+    fn drop(&mut self) {
+        self.stdin = None;
+        self.owner.end();
+    }
+}
+
+/// Ends `tree` and waits for it, on a blocking thread when there is a
+/// runtime (never waited for before: `Tree::stop`).
+fn end(tree: crate::process::Tree, running: Arc<Running>) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => {
+            runtime.spawn_blocking(move || running.stop(tree));
+        }
+        Err(_) => running.stop(tree),
+    }
+}
+
+impl AsyncRead for CommandStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.first.is_empty() {
+            let n = self.first.len().min(buf.remaining());
+            buf.put_slice(&self.first[..n]);
+            self.first.drain(..n);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.stdout).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for CommandStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.stdin.as_mut() {
+            Some(stdin) => Pin::new(stdin).poll_write(cx, buf),
+            None => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.stdin.as_mut() {
+            Some(stdin) => Pin::new(stdin).poll_flush(cx),
+            None => Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let shut = match self.stdin.as_mut() {
+            Some(stdin) => Pin::new(stdin).poll_shutdown(cx),
+            None => Poll::Ready(Ok(())),
+        };
+        if shut.is_ready() {
+            // The connection is over: as OpenSSH does when its session
+            // ends, the command is ended, whether or not it would end
+            // by itself at the end of its input.
+            self.stdin = None;
+            self.owner.end();
+        }
+        shut
+    }
+}
+
+/// Says why a connection through a proxy command failed, when the command
+/// did ([`CommandStream::watch`]).
+pub(crate) struct CommandWatch {
+    running: Arc<Running>,
+}
+
+impl CommandWatch {
+    /// The command's failure, if it ended by itself or wrote to its
+    /// standard error: waits a moment for that output to end and for the
+    /// command to be ended (the connection dropped).
+    pub(crate) async fn failure(&self) -> Option<ProxyFailure> {
+        let deadline = tokio::time::Instant::now() + END_GRACE;
+        while !(self.running.stderr_ended()
+            && self
+                .running
+                .stopped
+                .load(std::sync::atomic::Ordering::Acquire))
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let stderr = self.running.stderr_text();
+        let exited = self
+            .running
+            .exited
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if exited.is_none() && stderr.is_empty() {
+            return None;
+        }
+        Some(ProxyFailure::CommandFailed {
+            status: exited.unwrap_or_else(|| "ended".into()),
+            stderr,
+        })
+    }
+}
+
+/// How a process ended, in words.
+fn describe(status: std::process::ExitStatus) -> String {
+    match status.code() {
+        Some(code) => format!("exit code {code}"),
+        None => format!("{status}"),
+    }
+}
+
+/// Opens the connection to `host` on `port` through `command`, for the
+/// user `user` (`%r`): once approved (as remembered, as the tab answered,
+/// or as the user answers now through `asker`; nobody to ask runs only an
+/// approved one), the program started, and its first output (or a moment)
+/// waited for, so that one that fails at once says why. `display` is how
+/// errors name it.
+pub(crate) async fn open(
+    command: &ProxyCommand,
+    host: &str,
+    port: u16,
+    user: Option<&str>,
+    asker: Option<&Arc<tokio::sync::Mutex<HostKeyAsker>>>,
+) -> Result<CommandStream, OpenError> {
+    let failed = |failure| OpenError::Proxy {
+        proxy: super::Proxy::Command(command.clone()).to_string(),
+        failure,
+    };
+    let spec = &command.spec;
+    let program = resolve_program(&spec.program)
+        .map_err(|reason| failed(ProxyFailure::CommandNotStarted(reason)))?;
+    let argv = spec
+        .substitute(host, port, user)
+        .map_err(|reason| failed(ProxyFailure::CommandRefused(reason)))?;
+    let key = ProxyCommandKey {
+        program: program.display().to_string(),
+        args: spec.args.clone(),
+    };
+    if !command.approvals.proxy_command_approved(&key) {
+        let answered = command
+            .answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(kept, _)| *kept == key)
+            .map(|(_, run)| *run);
+        match answered {
+            Some(true) => {}
+            Some(false) => return Err(failed(ProxyFailure::CommandDenied)),
+            None => {
+                let Some(asker) = asker else {
+                    return Err(failed(ProxyFailure::CommandNotApproved));
+                };
+                let question = HostKeyQuestion {
+                    id: QuestionId::default(),
+                    host: host.to_owned(),
+                    port,
+                    key: crate::known_hosts::HostKey {
+                        algorithm: PROXY_COMMAND_ALGORITHM.into(),
+                        fingerprint: key.program.clone(),
+                    },
+                    stored: Vec::new(),
+                    certificate: None,
+                    moved: None,
+                    unvouched: false,
+                    cannot_remember: None,
+                    ca_file: None,
+                    tls: None,
+                    proxy_command: Some(Box::new(ProxyCommandQuestion {
+                        command: spec.to_string(),
+                        program: key.program.clone(),
+                        args: spec.args.clone(),
+                        argv: argv.clone(),
+                    })),
+                };
+                let decision = asker.lock().await.ask(question).await;
+                let run = match decision {
+                    Some(HostKeyDecision::TrustAndRemember) => {
+                        command
+                            .approvals
+                            .approve_proxy_command(key.clone())
+                            .map_err(|error| {
+                                failed(ProxyFailure::CommandNotStarted(format!(
+                                    "its approval could not be kept: {error}"
+                                )))
+                            })?;
+                        true
+                    }
+                    Some(HostKeyDecision::TrustOnce) => true,
+                    Some(HostKeyDecision::Cancel) => false,
+                    // Nobody answered: nothing kept, nothing run.
+                    None => return Err(failed(ProxyFailure::CommandNotApproved)),
+                };
+                let mut answers = command
+                    .answers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                answers.retain(|(kept, _)| *kept != key);
+                answers.push((key.clone(), run));
+                drop(answers);
+                if !run {
+                    return Err(failed(ProxyFailure::CommandDenied));
+                }
+            }
+        }
+    }
+    let mut stream = start(&program, &argv)
+        .await
+        .map_err(|reason| failed(ProxyFailure::CommandNotStarted(reason)))?;
+    // Its first output, or its end, or a moment.
+    let mut first = vec![0u8; 16 * 1024];
+    match tokio::time::timeout(SETTLE, stream.stdout.read(&mut first)).await {
+        Ok(Ok(read)) if read > 0 => {
+            first.truncate(read);
+            stream.first = first;
+            Ok(stream)
+        }
+        // It ended its output: it ended, or is about to. Its standard
+        // error ends with it.
+        Ok(_) => {
+            let watch = stream.watch();
+            let deadline = tokio::time::Instant::now() + END_GRACE;
+            while !stream.running().stderr_ended() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            drop(stream);
+            let failure = watch
+                .failure()
+                .await
+                .unwrap_or(ProxyFailure::CommandFailed {
+                    status: "ended its output".into(),
+                    stderr: String::new(),
+                });
+            Err(failed(failure))
+        }
+        // Nothing yet: the device may wait for the client.
+        Err(_) => Ok(stream),
+    }
+}
+
+/// Starts `program` with `argv`, its three streams piped (see the module).
+async fn start(program: &Path, argv: &[String]) -> Result<CommandStream, String> {
+    let program = program.to_path_buf();
+    let argv = argv.to_vec();
+    let started = tokio::task::spawn_blocking(move || {
+        let mut command = std::process::Command::new(&program);
+        crate::python::leave_the_bundle(&mut command);
+        command
+            .args(&argv)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: `setsid` is async-signal-safe and touches no memory
+            // of the parent.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                });
+            }
+        }
+        // No console window on Windows: `process::start` starts it so.
+        crate::process::start(&mut command)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    let mut tree = started;
+    let stdin = tree.child.stdin.take();
+    let stdout = tree.child.stdout.take();
+    let stderr = tree.child.stderr.take();
+    let running = Arc::new(Running::default());
+    let ended = |tree: crate::process::Tree, error: io::Error| {
+        end(tree, Arc::new(Running::default()));
+        error.to_string()
+    };
+    let (Some(stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
+        return Err(ended(tree, io::Error::other("its streams were not given")));
+    };
+    let stdin = match ChildStdin::from_std(stdin) {
+        Ok(stdin) => stdin,
+        Err(error) => return Err(ended(tree, error)),
+    };
+    let stdout = match ChildStdout::from_std(stdout) {
+        Ok(stdout) => stdout,
+        Err(error) => return Err(ended(tree, error)),
+    };
+    let stderr = match tokio::process::ChildStderr::from_std(stderr) {
+        Ok(stderr) => stderr,
+        Err(error) => return Err(ended(tree, error)),
+    };
+    tokio::spawn(keep_stderr(stderr, running.clone()));
+    Ok(CommandStream {
+        stdin: Some(stdin),
+        stdout,
+        first: Vec::new(),
+        owner: Arc::new(Owner {
+            tree: Mutex::new(Some(tree)),
+            running,
+        }),
+    })
+}
+
+/// Reads the command's standard error to its end, keeping the first
+/// [`MAX_STDERR`] bytes (the rest is read and dropped, so that the command
+/// never waits on a full pipe).
+async fn keep_stderr(mut stderr: tokio::process::ChildStderr, running: Arc<Running>) {
+    let mut buffer = [0u8; 1024];
+    loop {
+        match stderr.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let mut kept = running
+                    .stderr
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let room = MAX_STDERR.saturating_sub(kept.kept.len());
+                let taken = read.min(room);
+                kept.kept.extend_from_slice(&buffer[..taken]);
+                if taken < read {
+                    kept.cut = true;
+                }
+            }
+        }
+    }
+    running
+        .stderr
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .ended = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_quotes_and_percent_sequences() {
+        let spec =
+            ProxyCommandSpec::parse(r#"  "C:\Program Files\x\relay.exe" -W %h:%p 'a b' %%  "#)
+                .unwrap();
+        assert_eq!(spec.program, r"C:\Program Files\x\relay.exe");
+        assert_eq!(spec.args, ["-W", "%h:%p", "a b", "%%"]);
+        assert_eq!(
+            spec.substitute("r1.example", 22, Some("admin")).unwrap(),
+            ["-W", "r1.example:22", "a b", "%"]
+        );
+        assert_eq!(
+            spec.to_string(),
+            r#""C:\Program Files\x\relay.exe" -W %h:%p "a b" %%"#
+        );
+        assert_eq!(ProxyCommandSpec::parse(&spec.to_string()).unwrap(), spec);
+    }
+
+    #[test]
+    fn metacharacters_and_bad_sequences_are_refused() {
+        for bad in [
+            "nc %h %p | tee x",
+            "nc %h %p; rm -rf /",
+            "nc $(whoami) %p",
+            "nc `id` %p",
+            "nc %h %p > out",
+            "nc %h %p & calc",
+            "nc \"%h|x\" %p",
+            "cmd /c echo ^& %h",
+            "nc %USERNAME% %p",
+            "nc %h %",
+            "%h -W",
+            "bin/nc %h %p",
+            "nc 'unclosed %h",
+            "",
+        ] {
+            assert!(
+                ProxyCommandSpec::parse(bad).is_err(),
+                "{bad:?} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn values_that_would_mean_something_else_are_refused() {
+        let spec = ProxyCommandSpec::parse("ssh -W %h:%p bastion %r").unwrap();
+        assert!(spec
+            .substitute("-oProxyCommand=calc", 22, Some("u"))
+            .is_err());
+        assert!(spec.substitute("a b", 22, Some("u")).is_err());
+        assert!(spec.substitute("a;b", 22, Some("u")).is_err());
+        assert!(spec.substitute("r1", 22, None).is_err());
+        assert!(spec.substitute("r1", 22, Some("-l")).is_err());
+        // Not at the start of an argument, a - is only text.
+        let spec = ProxyCommandSpec::parse("relay x%h").unwrap();
+        assert_eq!(spec.substitute("-r1", 22, None).unwrap(), ["x-r1"]);
+    }
+}
