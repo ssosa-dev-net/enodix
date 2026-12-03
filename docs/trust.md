@@ -767,7 +767,9 @@ anything. So:
   covers the resolved program, the hash of its bytes and the arguments as
   written (`%h`, `%p`, `%r` and all), and every existing file an argument
   names (a script an interpreter runs, such as `node relay.mjs`; also a
-  path after `=`, as in `--script=...`), each with the hash of its bytes:
+  path glued to an option or a prefix: `-F/x/config`, `@/x/args`,
+  `--config:/x`, `file:///x`, after a `=`, `:`, `@` or `,`, or from a drive
+  letter, `\\` or `/` on), each with the hash of its bytes:
   a change to any of them (another file put at the same path, an edited
   script), or the same name found elsewhere on the `PATH`, asks again.
   The program and those files are hashed again just before it starts, and
@@ -778,13 +780,29 @@ anything. So:
 - **Never a file the workspace could replace.** A program inside the
   workspace's folder, or the log folder it suggests, is refused, approved
   or not (symbolic links followed): whoever writes the workspace could
-  swap it. So is an argument that names a path there, whether the file
-  exists yet or not (an interpreter's script, a configuration): the
+  swap it. So is an argument in which the path of one of those folders
+  appears anywhere (glued to an option or not, either slash, any case on
+  Windows), or that names a path inside one, whether the file or the
+  folder exists yet or not (an interpreter's script, a configuration): the
   approved interpreter would run whatever the workspace puts there. So is
   a batch file (`.bat`, `.cmd`, by its path or found through `PATHEXT`):
-  Windows runs it through `cmd.exe`, a shell. An argument counts as a
-  path when it is absolute, holds a `/` or `\`, or names something that
-  exists.
+  Windows runs it through `cmd.exe`, a shell. Only an absolute path, or
+  text holding a `/` or `\`, counts as a path: a plain word such as
+  `bastion` never does, whatever exists by that name, so the app and
+  `enodix-cli` key the same command the same way.
+- **It starts in a folder of its own.** The program starts in your home
+  folder (or the system's temporary folder, if the home folder is inside
+  the workspace), never the app's current folder, which may be the
+  workspace; its relative arguments are read against that folder too. So
+  `python -m relay`, `node relay`, a default configuration file or a
+  library looked up in the current folder is never the workspace's.
+- **What it cannot cover.** There is a short window between the last
+  check of the program and its files and the start, in which a program
+  running as you could still swap them; and an interpreter that reads its
+  script, or any file not named in its arguments, after it started reads
+  whatever is there then. The checks keep the workspace's writer out;
+  they do not protect against a program already running as you (see
+  [What it does not protect against](#what-it-does-not-protect-against)).
 - **Nobody is asked where nobody watches.** A job, a config backup, a
   script's tunnel and `enodix-cli` (`run`, `tunnel`) use this computer's
   **Always run** approvals: they run only a command approved so, and

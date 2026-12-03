@@ -4,12 +4,13 @@
 //! a real program the core starts.
 //!
 //! ```text
-//! enodix-test-relay [--pid-file FILE] [--args-file FILE] [--note TEXT] [--fail CODE] [--linger] HOST PORT
+//! enodix-test-relay [--pid-file FILE] [--args-file FILE] [--cwd-file FILE] [--note TEXT] [--fail CODE] [--linger] HOST PORT
 //! ```
 //!
 //! - `--pid-file`: writes its process id there first (so a test can tell
 //!   that it started, and whether it still runs).
 //! - `--args-file`: writes its arguments there, one per line.
+//! - `--cwd-file`: writes the folder it was started in there.
 //! - `--note`: ignored but for the arguments file (where a test reads
 //!   what `%h` or `%r` became).
 //! - `--fail`: writes a line to its standard error and ends with `CODE`,
@@ -28,6 +29,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let mut pid_file = None;
     let mut args_file = None;
+    let mut cwd_file = None;
     let mut fail = None;
     let mut linger = false;
     let mut rest = Vec::new();
@@ -35,6 +37,7 @@ fn main() {
         match arg.as_str() {
             "--pid-file" => pid_file = args.next(),
             "--args-file" => args_file = args.next(),
+            "--cwd-file" => cwd_file = args.next(),
             "--fail" => fail = args.next().and_then(|code| code.parse::<i32>().ok()),
             "--linger" => linger = true,
             // Only kept in the arguments file (`%h` there, say).
@@ -50,6 +53,10 @@ fn main() {
     if let Some(file) = args_file {
         let all: Vec<String> = std::env::args().skip(1).collect();
         std::fs::write(file, all.join("\n")).expect("the arguments file is written");
+    }
+    if let Some(file) = cwd_file {
+        let folder = std::env::current_dir().expect("the current folder is known");
+        std::fs::write(file, folder.display().to_string()).expect("the folder file is written");
     }
     let [host, port] = rest.as_slice() else {
         eprintln!("relay: usage: enodix-test-relay [options] HOST PORT");

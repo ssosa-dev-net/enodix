@@ -571,6 +571,15 @@ async fn a_workspace_file_named_in_an_argument_is_refused() {
         format!("--note \"{}\"", script.display()),
         format!("\"--script={}\"", script.display()),
         format!("--note \"{}\"", missing.display()),
+        // Glued to an option or a prefix.
+        format!("\"-F{}\"", script.display()),
+        format!("\"@{}\"", script.display()),
+        format!("\"--config:{}\"", script.display()),
+        format!(
+            "\"file:///{}\"",
+            script.display().to_string().replace('\\', "/")
+        ),
+        format!("\"k=v,cfg={}\"", script.display()),
     ] {
         let options = format!("--pid-file \"{}\" {named}", pid_file.display());
         fs::write(
@@ -594,6 +603,45 @@ async fn a_workspace_file_named_in_an_argument_is_refused() {
     }
     assert!(!pid_file.exists(), "a command naming a workspace file ran");
     assert_eq!(server.logins(), 0);
+}
+
+/// The command starts in a folder of its own (the home folder, else the
+/// temporary one), never the app's current folder, which may be the
+/// workspace: what it loads by a relative name is never the workspace's.
+#[tokio::test]
+async fn the_command_starts_outside_the_apps_folder() {
+    let server = TestSshServer::start().await;
+    trust(&server);
+    let temp = TempDir::new().unwrap();
+    let cwd_file = temp.path().join("relay.cwd");
+    let options = format!("--cwd-file \"{}\"", cwd_file.display());
+    let (_temp, workspace) = workspace(&[("r1.yaml", device_host(&server, &setting(&options)))]);
+    let store = store(&workspace);
+    let approvals = Approvals::in_memory();
+    approvals
+        .approve_proxy_command(key_of(&command(&options)))
+        .unwrap();
+    let target = Profiles::new(&store, &workspace)
+        .profile_target(&HostId::new("r1.yaml"))
+        .unwrap();
+    let manager = manager(&approvals);
+    let (_id, mut events) = open(&manager, target).await;
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+
+    let started_in = fs::canonicalize(fs::read_to_string(&cwd_file).unwrap().trim()).unwrap();
+    assert_ne!(
+        started_in,
+        fs::canonicalize(std::env::current_dir().unwrap()).unwrap()
+    );
+    assert!(!started_in.starts_with(fs::canonicalize(workspace.root()).unwrap()));
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .and_then(|home| fs::canonicalize(home).ok());
+    let temporary = fs::canonicalize(std::env::temp_dir()).ok();
+    assert!(
+        Some(&started_in) == home.as_ref() || Some(&started_in) == temporary.as_ref(),
+        "started in {}",
+        started_in.display()
+    );
 }
 
 /// A file outside the workspace that an argument names (a script) is part

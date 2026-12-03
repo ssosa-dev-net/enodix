@@ -3051,11 +3051,20 @@ Part 1 of #133. Part 2 (telnet over TLS) is the next section.
   one reads as `""` and asks again), args: as written, files:
   `Vec<ArgumentFile { path, sha256 }>` }`. `fingerprint` (blocking
   thread) hashes the program and, for each substituted argument, the
-  paths it names (`named_paths`: itself and what follows its first `=`,
-  when absolute, holding `/` or `\`, or existing): one under the refused
-  folders (`real_path`: symbolic links followed, a missing file placed
-  under its deepest existing folder) is `CommandRefused`, an existing
-  file is hashed into `files`. Run before the lookup and again just
+  paths it names (`named_paths`: the whole argument, every part from a
+  drive letter, `\\` or `/`, and every part after `=`, `:`, `@` or `,`;
+  only those absolute or holding `/` or `\`, never a plain word, whatever
+  exists, so the app and the CLI key alike), read against the working
+  folder: one under the refused folders (`real_path`: symbolic links
+  followed, a missing file placed under its deepest existing folder;
+  `inside` uses `app_folder`, so a folder not made yet still counts) is
+  `CommandRefused`, an existing file is hashed into `files`. Before that,
+  an argument in which a refused folder's path appears anywhere
+  (`comparable`: `/` for `\`, no `\\?\`, lower case on Windows; as
+  written and as its real path) is refused. The child starts in
+  `working_folder` (home, else the temporary folder, never one inside the
+  refused folders; `Command::current_dir`), never the app's current
+  folder. Run before the lookup and again just
   before `start`: a mismatch is `CommandRefused` ("changed since it was
   checked"), nothing run. A file the command rewrites each run asks each
   time (the smoke relay is given its folder, not its log). `open` checks
@@ -3102,6 +3111,7 @@ Part 1 of #133. Part 2 (telnet over TLS) is the next section.
 - **Tests.** `tests/proxy_command.rs` with the relay binary
   `tests/support/relay_command.rs` (`[[bin]] enodix-test-relay`, run via
   `CARGO_BIN_EXE_enodix-test-relay`; `--pid-file`, `--args-file`,
+  `--cwd-file` (the folder it started in, outside the app's),
   `--note`, `--fail CODE`, `--linger`): refused never runs (no pid file),
   unattended (file connection, tunnel) never runs, approved carries SSH,
   Run once for the tab and Always run kept, a changed command asks again,
