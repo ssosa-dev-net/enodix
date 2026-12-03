@@ -644,27 +644,59 @@ fn an_untrusted_or_changed_host_key_fails_the_host_and_is_never_trusted() {
 }
 
 #[test]
-fn a_snippet_with_steps_is_refused_as_in_the_app() {
+fn a_snippet_with_steps_runs_its_steps_through_the_same_engine() {
     let device = Device::start("r1");
+    let broken = Device::start_broken("r2");
     let setup = Setup::new(&[
         ("Site/r1.yaml", host(&device, "")),
+        ("Site/r2.yaml", host(&broken, "")),
         (
             "_snippets.yaml",
-            "Save:\n  steps:\n    - write memory\n".into(),
+            "Save:\n  steps:\n    - send: echo saving now\n      capture:\n        word: /(saving)/\n    - send: echo {{word}} done\n"
+                .into(),
         ),
         (
             "_jobs.yaml",
             "Save:\n  snippet: Save\n  folder: Site\n".into(),
         ),
     ]);
-    setup.trust(DEVICE_KEY, &[device.port]);
+    setup.trust(DEVICE_KEY, &[device.port, broken.port]);
     let _app = setup.serve();
 
-    let output = setup.run("run", &["Save"]);
-    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
-    assert!(stderr(&output).contains("has steps"), "{}", stderr(&output));
+    // The dry run shows each step, as the app's pre-flight does.
+    let output = setup.run("run", &["Save", "--plan", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let plan = json(&output);
+    let lines = entry(&plan, "hosts", "Site/r1.yaml")["lines"].clone();
+    assert!(
+        lines.as_array().unwrap().iter().any(|line| line
+            .as_str()
+            .unwrap()
+            .starts_with("2. Send \u{201c}echo {{word}} done\u{201d}")),
+        "{plan:#}"
+    );
     assert_eq!(device.logins(), 0);
-    assert!(setup.runs().is_empty());
+
+    // The run: the value kept on the device fills the next line; the host
+    // whose device does not know the command fails at that step, the other
+    // is done, and the run is kept.
+    let output = setup.run("run", &["Save", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let summary = json(&output);
+    assert_eq!(
+        entry(&summary, "hosts", "Site/r1.yaml")["state"]["kind"],
+        "done",
+        "{summary:#}"
+    );
+    let failed = entry(&summary, "hosts", "Site/r2.yaml");
+    let reason = failed["state"]["reason"].as_str().unwrap();
+    assert!(reason.starts_with("Stopped at step 1"), "{reason}");
+    assert!(reason.contains("Unknown command"), "{reason}");
+    assert_eq!(device.received("echo saving now"), 1);
+    assert_eq!(device.received("echo saving done"), 1);
+    assert_eq!(broken.received("echo saving now"), 1);
+    assert_eq!(broken.received("echo saving done"), 0);
+    assert_eq!(setup.runs().len(), 1);
 }
 
 #[test]

@@ -8,7 +8,8 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import JobTab from "./JobTab.svelte";
 import { addDraft, type JobKind } from "./jobTabs.svelte";
 import { stateText, type JobStep, type ShownPlan } from "./jobs";
-import type { PlatformInUse } from "./workspace";
+import type { PlatformInUse, WorkspaceView } from "./workspace";
+import { inventory } from "./inventory.svelte";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
 
 const MINE: PlatformInUse = {
@@ -713,4 +714,90 @@ test("a fetch job asks for the path and folder, plans them, and shows where each
       .querySelector<HTMLButtonElement>("[data-job=start]")!
       .textContent!.replace(/\s+/g, " "),
   ).toContain("Fetch from 1 host");
+});
+
+test("a snippet with steps shows its steps and how each host runs them, and pre-flight lists each step (#162)", async () => {
+  inventory.workspace = {
+    snippets: [
+      { name: "Show", group: null, text: "show version" },
+      {
+        name: "Save",
+        group: null,
+        text: "",
+        steps: {
+          steps: [
+            {
+              send: "copy running-config startup-config",
+              wait: { kind: "prompt" },
+              timeoutSecs: null,
+            },
+          ],
+          answers: [{ when: "[confirm]", send: "" }],
+          stops: ["% Invalid input"],
+          timeoutSecs: 30,
+        },
+      },
+    ],
+  } as unknown as WorkspaceView;
+  try {
+    const plan = planned(1, { ...SNIPPET, name: "Save" }, true);
+    plan.hosts[0].lines = [
+      { kind: "paging", text: "terminal length 0" },
+      { kind: "step", text: "Whenever “[confirm]” shows: answer with Enter" },
+      { kind: "step", text: "Whenever “% Invalid input” shows: stop" },
+      {
+        kind: "step",
+        text: "1. Send “copy running-config startup-config”, wait for the prompt (up to 30 s)",
+      },
+    ];
+    shell.answer("job_plan", () => plan);
+    const subject = addDraft({
+      kind: "snippet",
+      target: { kind: "folder", path: "" },
+      label: "lab",
+      planned: null,
+    });
+    component = mount(JobTab, {
+      target: document.body.appendChild(document.createElement("div")),
+      props: { subject, onclose: () => {} },
+    });
+    await settle();
+
+    // A snippet of lines: its text and the line-by-line note.
+    expect(document.querySelector("[data-job-carry-on-note]")).not.toBe(null);
+    expect(document.querySelector("[data-job-steps-note]")).toBe(null);
+    const select =
+      document.querySelector<HTMLSelectElement>("[name=job-snippet]")!;
+    select.value = "Save";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    await settle();
+    const text = document.querySelector(
+      "[data-job-snippet-text]",
+    )!.textContent!;
+    expect(text).toContain("copy running-config startup-config");
+    expect(text).toContain("stop at % Invalid input");
+    expect(
+      document.querySelector("[data-job-steps-note]")?.textContent,
+    ).toContain("fails that host at that step");
+    expect(document.querySelector("[data-job-carry-on-note]")).toBe(null);
+
+    document.querySelector<HTMLButtonElement>("[data-job=plan]")!.click();
+    await settle();
+    expect(shell.called("job_plan")[0]?.args).toMatchObject({
+      step: { kind: "snippet", name: "Save" },
+    });
+    document
+      .querySelector<HTMLButtonElement>("[data-job-lines-toggle='r1.yaml']")!
+      .click();
+    await settle();
+    const open = document.querySelector("[data-job-lines='r1.yaml']")!;
+    expect(
+      [...open.querySelectorAll("li")].map((li) => li.dataset.jobLineKind),
+    ).toEqual(["paging", "step", "step", "step"]);
+    expect(open.textContent).toContain(
+      "1. Send “copy running-config startup-config”",
+    );
+  } finally {
+    inventory.workspace = null;
+  }
 });

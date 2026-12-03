@@ -573,12 +573,14 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   line is cut at its first line break). `Workspace::plan_snippet_steps(name,
   host, answers)` fills from the host and uses `host_platform(id).prompt`,
   else `DEFAULT_PROMPT` (`\S*[>#$%]`); `expand_snippet(_for_each)` on a
-  stepped snippet is `ExpandError::HasSteps` (so the group path and jobs,
-  `PlanError::SnippetHasSteps`, refuse it); `NoSteps`, `BadSteps`.
+  stepped snippet is `ExpandError::HasSteps` (so the group path refuses
+  it; a job plans the steps instead, #162 part 2 in `jobs.md`); `NoSteps`,
+  `BadSteps`.
   `StepsPlan::{len, lines, prompt, preview, digest}` (preview: answers,
   stops, then numbered steps, the core's words; digest: SHA-256 over the
-  prompt, steps, waits, timeouts, answers and stops). A job refuses a
-  stepped snippet before expanding it, whatever its hosts. Running: `StepRuns` (one run per
+  prompt, steps, waits, timeouts, answers and stops). A job runs a
+  stepped snippet's steps on each host (`steps::run_in_job`, see `jobs.md`
+  #162 part 2), never its lines. Running: `StepRuns` (one run per
   session; `start(manager, session, plan, &Permission, report)` needs a
   Tokio runtime, takes an `OutputWatch` before the first line). The gates
   are in the core: `Permission {safety, confirm_multi_line, previewed,
@@ -632,8 +634,8 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   preview refused). Known limits: no paging handling (a
   `--More--` waits to the timeout), no editing of steps in the app, no
   loops (conditions and kept values: next entry).
-- Kept values and conditions (#162 part 1; the editor, jobs and Record are
-  later parts). Format: a step mapping takes `capture: {name: pattern}`
+- Kept values and conditions (#162 part 1; jobs are part 2, in `jobs.md`;
+  the editor and Record are later parts). Format: a step mapping takes `capture: {name: pattern}`
   (one or more) and `if: pattern` or `unless: pattern` (not both; a step
   with either is always written back as a mapping). Model: `Step.condition:
   Option<Condition::If|Unless(String)>`, `Step.capture: Vec<Capture{name,

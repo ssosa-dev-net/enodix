@@ -202,7 +202,8 @@ and nothing is sent; the window names the characters by their Unicode code.
 
 Steps run on one session at a time. They are not sent to a
 [multi-send](multi-send.md) group (take the tab out of the group to run
-them), and not run in a job.
+them). A job runs them on each of its hosts, one session per host: see
+[Jobs](jobs.md#snippets-with-steps).
 
 ## Pin snippets to a button bar
 

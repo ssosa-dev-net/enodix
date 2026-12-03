@@ -1583,7 +1583,7 @@ NewLiveJob { id, workspace (root), run, label, target, plan })`,
   target), `UnattendedError::{Limit, Plan, NoneWithin}`. `target_hosts` is
   `pub(crate)`. Everything else is the engine's as in the app: unknown or
   changed host key and login questions fail the host, a snippet with steps
-  is `PlanError::SnippetHasSteps`, missing variables refuse the start,
+  runs its steps (#162, below), missing variables refuse the start,
   unapproved workspace platforms `StartError::NotApproved`.
 - The two new `SkipReason`s reach the interface only through runs kept by
   the cli (`RunSkipped.reason` keeps the message text).
@@ -1632,3 +1632,63 @@ NewLiveJob { id, workspace (root), run, label, target, plan })`,
   `tests/edge_job_kinds.rs`
   `a_pinned_file_rewritten_at_the_same_size_and_time_is_not_sent`, cli
   `the_json_shapes_of_a_snippet_a_failure_and_guarded_lines_are_a_contract`.
+
+## Snippets with steps in a job (#162, part 2)
+
+- `PlanError::SnippetHasSteps` is gone: `plan_hosts` sends a stepped
+  snippet to `plan_steps` (job.rs), which fills
+  `Workspace::plan_snippet_steps(name, Some(id), answers)` per host twice,
+  with the real answers and with the secret-looking ones as
+  `HIDDEN_SECRET` (`import::is_secret_name`), into
+  `HostWork.steps: Option<JobSteps { plan, shown, line_delay (the host's
+  paste line delay), secrets (the non-empty secret answers) }>`
+  (`PartialEq` by digest and preview). Missing variables are gathered over
+  all hosts, ordered by `Snippet::variables()`. `ExpandError::BadSteps` (a
+  platform prompt the regex crate refuses) skips that host with
+  `SkipReason::Steps { error }` (and drops it from `production`).
+  `HostWork::forget_logins` drops `steps` (wiping `secrets`).
+- Pre-flight: `LineKind::Step` (tag `"step"`; interface `"step"`, no label):
+  after privilege / secret / paging, one line per `StepsPlan::preview()`
+  line of `shown` (answers, stops, numbered steps). `sent()` pairs each
+  shown preview line with the real one. Guard: `Step` lines are not checked
+  as text; `StepsPlan::guarded_in_preview(shown, guard)` (crate) checks the
+  lines and answers sent (real), names them as `shown`, numbers them as
+  their preview line, and `fill_lines` offsets that by the lines before.
+  `JobPlan::digest` adds `\0steps` + `StepsPlan::digest()` of the real plan
+  (prompt, kept parts, waits, timeouts, conditions, captures, answers,
+  stops); `review_digest` covers the shown preview through `host.lines`.
+  The cli marks guarded lines by `GuardHit.number` now (a step names the
+  line it sends, not its preview text): `PlannedShown.marked`, not in the
+  JSON.
+- Run (`run.rs` `HostRunner::run_steps`): after the first prompt,
+  privilege and paging, `steps::run_in_job(manager, id, plan, guard,
+  line_delay)` (crate; no `StepRuns`, no activity record or log note: job
+  sessions are not logged) while the host runner keeps taking and
+  acknowledging `SessionEvents` (the runner only watches, through an
+  `OutputWatch` taken on its first poll, before the first line). It refuses
+  an unencodable plan before sending (`Err`, host failed; job sessions are
+  UTF-8 today, so it does not fire). Unless carry on, the platform's error
+  patterns go in as `StepsPlan::stopping_at_error_lines` (crate): matched
+  on each trimmed line of the window, after the stops, as
+  `RunEnd::Stopped { pattern: the regex as written }`. End mapping:
+  `Finished` → `Done`; `SessionEnded` at the last step with the session
+  closed `RemoteExited` (seen in the events, or within `CLOSE_WAIT` after,
+  `closed_within`) → `Done` (a step that logs out); anything else → `Failed { reason: RunEnd::message() }`
+  ("Stopped at step N (after "line"): ..."), secret answers replaced by
+  `HIDDEN_SECRET` (`hide_step_secrets`, also applied to every output chunk
+  from then on, by substring). Cancelling drops the run future. The job's
+  quiet time / longest command and pager answering do not apply inside
+  steps (steps' own timeouts; paging is off).
+- Not done (later parts of #162): the progress line (which step each host
+  is at, `RunEvent`s are dropped in a job), Record, the steps editor.
+- Tests: `tests/job_steps.rs` (own kept values per host, pre-flight lines;
+  stop / platform error / unanswered question / hang each fail one host,
+  carry on, kept run; digest, guard numbering, production, unattended, an
+  answer change behind `********`; a secret answer hidden in the output;
+  `exit` as the last step done, as the first failed),
+  `tests/snippet_steps.rs`
+  `a_job_plans_a_snippet_with_steps_as_steps_never_as_lines`, cli
+  `a_snippet_with_steps_runs_its_steps_through_the_same_engine`,
+  `src/lib/JobTab.test.ts` (steps text, `data-job-steps-note`, step lines),
+  smoke `jobs` (pick "Job steps", note, pre-flight `1. Send "echo stepped"`,
+  Back; not started).

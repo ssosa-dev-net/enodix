@@ -323,6 +323,7 @@ impl LoginBackup {
             disable_paging: given(&definition.disable_paging),
             lines: Vec::new(),
             shown_lines: Vec::new(),
+            steps: None,
             error_patterns: None,
             pace: super::Pace::of(definition),
             backup: Some(BackupWork {

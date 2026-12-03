@@ -214,9 +214,10 @@ export function jobGuardedLines(plan: JobPlan): GuardedLine[] {
   );
 }
 
-/** What a line of a host's pre-flight is for. */
+/** What a line of a host's pre-flight is for: "step" is a line of the
+ * preview of a snippet with steps (#162), an answer, a stop or one step. */
 export type LineKind =
-  "privilege" | "enableSecret" | "paging" | "line" | "show";
+  "privilege" | "enableSecret" | "paging" | "line" | "show" | "step";
 
 /** One thing a host will be sent, as pre-flight shows it. */
 export interface PlannedLine {

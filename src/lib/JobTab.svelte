@@ -49,6 +49,7 @@
   import { openView } from "./views";
   import { detachRun } from "./windows";
   import { python, pythonOff, refreshPython } from "./python.svelte";
+  import { stepsText } from "./steps";
 
   interface Props {
     /** The tab's subject: the key of its draft (see `jobTabs.svelte.ts`). */
@@ -158,6 +159,11 @@
   let snippet = $state(
     untrack(() => initialStep?.name ?? snippets[0]?.name ?? ""),
   );
+  const chosenSnippet = $derived(
+    snippets.find((entry) => entry.name === snippet),
+  );
+  /** The chosen snippet's steps, if it has some: each host runs them (#162). */
+  const chosenSteps = $derived(chosenSnippet?.steps ?? null);
   let answers = $state<Record<string, string>>({
     ...(initialStep?.answers ?? {}),
     ...Object.fromEntries(
@@ -683,22 +689,37 @@
             {/each}
           </select>
         </label>
-        <pre class="text" data-job-snippet-text>{snippets.find(
-            (entry) => entry.name === snippet,
-          )?.text ?? ""}</pre>
+        <pre class="text" data-job-snippet-text>{chosenSteps
+            ? stepsText(chosenSteps)
+            : (chosenSnippet?.text ?? "")}</pre>
         <label class="check">
           <input type="checkbox" name="job-carry-on" bind:checked={carryOn} />
           <span>Carry on after errors</span>
         </label>
-        <p class="note" data-job-carry-on-note>
-          Each host logs in with its own credential profile, over its own
-          session (your terminals are not touched), and gets the snippet line by
-          line, waiting for its prompt after each. A host stops at the first
-          line its device prints that matches its platform's error patterns
-          (such as <code>% Invalid input</code>), fails with that line and is
-          sent nothing more; with the option on, every line is sent whatever the
-          device answers. Nothing is sent before you start.
-        </p>
+        {#if chosenSteps}
+          <p class="note" data-job-steps-note>
+            This snippet has steps. Each host logs in with its own credential
+            profile, over its own session (your terminals are not touched), and
+            runs the steps as a terminal does: each line waits for what its step
+            waits for, questions get their answers, and values a step keeps are
+            the host's own. A stop pattern, a wait that runs out (a question
+            nothing answers) or a line that matches the platform's error
+            patterns fails that host at that step, and it is sent nothing more;
+            the other hosts carry on. With the option on, the platform's error
+            patterns are left alone; the snippet's own stops still stop. Nothing
+            is sent before you start.
+          </p>
+        {:else}
+          <p class="note" data-job-carry-on-note>
+            Each host logs in with its own credential profile, over its own
+            session (your terminals are not touched), and gets the snippet line
+            by line, waiting for its prompt after each. A host stops at the
+            first line its device prints that matches its platform's error
+            patterns (such as <code>% Invalid input</code>), fails with that
+            line and is sent nothing more; with the option on, every line is
+            sent whatever the device answers. Nothing is sent before you start.
+          </p>
+        {/if}
         <div class="actions">
           <button
             type="submit"

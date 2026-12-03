@@ -22,10 +22,10 @@
 //!
 //! Everything else is the job's own rule, as in the app: an untrusted or
 //! changed host key or a login question fails the host with the reason
-//! (the run never asks), a snippet with steps is refused
-//! ([`PlanError::SnippetHasSteps`]), a variable without an answer is
-//! missing and the job cannot start, a workspace platform definition not
-//! approved on this computer refuses the start.
+//! (the run never asks), a snippet with steps runs its steps on each host
+//! (#162) under these same rules, a variable without an answer is missing
+//! and the job cannot start, a workspace platform definition not approved
+//! on this computer refuses the start.
 
 use std::collections::HashSet;
 use std::future::Future;
