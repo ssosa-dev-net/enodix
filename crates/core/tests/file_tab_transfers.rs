@@ -1231,3 +1231,34 @@ async fn a_window_closed_mid_upload_leaves_no_partial_file() {
         assert_eq!(browsers.owned_by(1), 0);
     }
 }
+
+#[tokio::test]
+async fn a_transfer_started_before_a_reconnect_is_still_cancelled_with_its_tab() {
+    let remote = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    fs::write(local.path().join("big.bin"), vec![3u8; 2 * 1024 * 1024]).unwrap();
+    let (server, browsers, first, _events) = connected(remote.path()).await;
+    let other_window = second_tab(&server, &browsers).await;
+    browsers.set_owner(first, 1);
+    browsers.set_owner(other_window, 2);
+    server.sftp_quirks().hold_from(512 * 1024);
+    let watch = running_upload(&browsers, first, local.path(), "big.bin", true).await;
+
+    // The reconnect: the tab's browser is closed and a new one opened.
+    browsers.close(first);
+    let reconnected = second_tab(&server, &browsers).await;
+    browsers.set_owner(reconnected, 1);
+
+    browsers.close_host_of(HOST, 1);
+    server.sftp_quirks().release();
+
+    match last(watch).await {
+        TransferState::Cancelled { partial, .. } => {
+            assert_eq!(partial, "the partial file was removed from the device")
+        }
+        other => panic!("expected cancelled, got {other:?}"),
+    }
+    assert!(!remote.path().join("big.bin").exists(), "no partial file");
+    assert_eq!(browsers.owned_by(1), 0);
+    assert!(browsers.list(other_window, "/", "").await.is_ok());
+}

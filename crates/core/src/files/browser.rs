@@ -413,9 +413,10 @@ pub struct FileBrowsers {
     /// How many times the logins were dropped ([`Self::forget_logins`]):
     /// a browser still logging in at a lock keeps nothing (#96).
     locks: Arc<AtomicU64>,
-    /// The transfers each browser added (#167): closing its tab cancels
-    /// these, and only these, whatever other tabs the host has.
-    owned: Mutex<HashMap<BrowserId, Vec<TransferId>>>,
+    /// The transfers each window's tabs added to a host (#167), by window
+    /// and host so that a reconnect (a new browser) keeps them: closing the
+    /// tab cancels these, and only these, whatever other tabs the host has.
+    owned: Mutex<HashMap<(u64, String), Vec<TransferId>>>,
 }
 
 impl FileBrowsers {
@@ -576,18 +577,13 @@ impl FileBrowsers {
             }
             (mine, others)
         };
+        let ids: Vec<TransferId> = self
+            .owned()
+            .remove(&(owner, host.to_owned()))
+            .unwrap_or_default();
         if !others {
-            for id in &mine {
-                self.owned().remove(id);
-            }
             return self.close_host(host);
         }
-        let ids: Vec<TransferId> = {
-            let mut owned = self.owned();
-            mine.iter()
-                .flat_map(|id| owned.remove(id).unwrap_or_default())
-                .collect()
-        };
         for id in &ids {
             self.transfers.cancel_closing(*id);
         }
@@ -623,12 +619,19 @@ impl FileBrowsers {
     /// The window `owner` is gone (#167): every host it had a browser on is
     /// closed for it ([`Self::close_host_of`]).
     pub fn close_owner(&self, owner: u64) {
-        let hosts: HashSet<String> = self
+        let mut hosts: HashSet<String> = self
             .slots()
             .values()
             .filter(|slot| slot.owner == Some(owner))
             .map(|slot| slot.host.clone())
             .collect();
+        // A tab whose browser was replaced (a reconnect) still has its transfers.
+        hosts.extend(
+            self.owned()
+                .keys()
+                .filter(|(window, _)| *window == owner)
+                .map(|(_, host)| host.clone()),
+        );
         for host in hosts {
             self.close_host_of(&host, owner);
         }
@@ -714,12 +717,22 @@ impl FileBrowsers {
         }
     }
 
-    fn owned(&self) -> MutexGuard<'_, HashMap<BrowserId, Vec<TransferId>>> {
+    fn owned(&self) -> MutexGuard<'_, HashMap<(u64, String), Vec<TransferId>>> {
         self.owned.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The key `browser`'s transfers are kept under: its window (any, until
+    /// named) and host.
+    fn owner_key(&self, browser: BrowserId) -> Option<(u64, String)> {
+        let slots = self.slots();
+        let slot = slots.get(&browser)?;
+        Some((slot.owner.unwrap_or(u64::MAX), slot.host.clone()))
+    }
+
     fn own(&self, browser: BrowserId, transfer: TransferId) {
-        self.owned().entry(browser).or_default().push(transfer);
+        if let Some(key) = self.owner_key(browser) {
+            self.owned().entry(key).or_default().push(transfer);
+        }
     }
 
     /// Closes the host's browsers and cancels its transfers, running and
@@ -1133,13 +1146,12 @@ impl FileBrowsers {
             .ok_or(ResumeError::Nothing)?;
         let (id, watch) = self.transfers.resume_with(transfer, ignore_space)?;
         // The resumed transfer belongs to the tab the old one did.
-        let browser = self
+        if let Some(own) = self
             .owned()
-            .iter()
-            .find(|(_, own)| own.contains(&transfer))
-            .map(|(browser, _)| *browser);
-        if let Some(browser) = browser {
-            self.own(browser, id);
+            .values_mut()
+            .find(|own| own.contains(&transfer))
+        {
+            own.push(id);
         }
         let name = match old.direction {
             Direction::Upload => remote_name(&old.remote).to_owned(),
