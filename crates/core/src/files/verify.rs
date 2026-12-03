@@ -386,6 +386,9 @@ async fn run_over(
                     format!("could not connect to run the command: {reason}")
                 }
                 ConnectFailure::Declined(reason) => reason,
+                ConnectFailure::Refused(reason) => {
+                    format!("could not connect to run the command: {reason}")
+                }
             })?;
             let run = connection.run_command(command, limit, quiet).await;
             connection.close().await;

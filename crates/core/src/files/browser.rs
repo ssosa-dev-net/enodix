@@ -42,7 +42,7 @@ use super::sftp::{EntryKind, FileError, RemoteEntry, Sftp, Space, StartError};
 use super::transfer::{
     Connect, ConnectFailure, Connecting, Direction, Hashes, Link, Outcome, Partial, Presence,
     ResumeError, ResumeOffer, SizeCheck, Status, Transfer, TransferError, TransferId,
-    TransferWatch, Transfers,
+    TransferWatch, Transfers, PARALLEL_DEFAULT,
 };
 use super::verify::{ChecksumMismatch, UploadCheck, Verification};
 use super::{Files, Protocol, Scp};
@@ -510,6 +510,7 @@ impl FileBrowsers {
             Run {
                 locks: self.locks.clone(),
                 as_of,
+                key: id.0,
                 host: host.to_owned(),
                 transfers: self.transfers.clone(),
                 target,
@@ -587,6 +588,7 @@ impl FileBrowsers {
     pub fn close(&self, id: BrowserId) {
         let slot = self.slots().remove(&id);
         if let Some(slot) = &slot {
+            self.transfers.remove_notice(&slot.host, id.0);
             let link = slot
                 .open
                 .lock()
@@ -597,8 +599,8 @@ impl FileBrowsers {
                 self.transfers.forget_scp(&slot.host, &link);
             }
             if slot.asking.load(Ordering::SeqCst) {
-                if let Some(running) = self.transfers.running(&slot.host) {
-                    self.transfers.cancel(running);
+                for connecting in self.transfers.connecting(&slot.host) {
+                    self.transfers.cancel(connecting);
                 }
             }
         }
@@ -774,6 +776,25 @@ impl FileBrowsers {
                 (added, watch)
             })
             .collect())
+    }
+
+    /// How many transfers the browser's host runs at once (#167): up to
+    /// [`super::PARALLEL_MAX`], [`PARALLEL_DEFAULT`] until set. A device that
+    /// refuses an extra channel lowers it, and the tab is told once
+    /// ([`BrowserEvent::Notice`]).
+    pub fn parallel(&self, id: BrowserId) -> usize {
+        self.slots()
+            .get(&id)
+            .map_or(PARALLEL_DEFAULT, |slot| self.transfers.parallel(&slot.host))
+    }
+
+    /// Sets how many transfers the browser's host runs at once, between 1
+    /// and [`PARALLEL_MAX`] (clamped). Running ones go on.
+    pub fn set_parallel(&self, id: BrowserId, count: usize) {
+        let host = self.slots().get(&id).map(|slot| slot.host.clone());
+        if let Some(host) = host {
+            self.transfers.set_parallel(&host, count);
+        }
     }
 
     /// Whether the browser's SFTP transfers keep the files' modification
@@ -1079,6 +1100,8 @@ impl FileBrowsers {
 
 /// What a browser's task is given.
 struct Run {
+    /// The browser's id: what its notice is kept under.
+    key: u64,
     host: String,
     transfers: Transfers,
     target: SshTarget,
@@ -1107,6 +1130,7 @@ async fn run(
     open: Arc<Mutex<Reach>>,
 ) {
     let Run {
+        key,
         host,
         transfers,
         target,
@@ -1122,6 +1146,12 @@ async fn run(
     let send = |event| {
         let _ = events.send(event);
     };
+    // The tab is told, once, when the device takes fewer transfers at once
+    // than asked (#167).
+    let notices = events.clone();
+    transfers.on_notice(&host, key, move |text| {
+        let _ = notices.send(BrowserEvent::Notice { text });
+    });
     let mut opening = FileConnection::open_moved(target, known_hosts, moves);
     let connection = loop {
         tokio::select! {
@@ -1240,8 +1270,9 @@ async fn run(
 /// attended, as the browser's own login was. A host-key or login question
 /// goes out as the browser's event and its answer comes in through the
 /// browser's commands. The login typed for the tab is in the target, so
-/// only what the device itself asks is asked. Transfers run one at a time
-/// per host, so one connection asks at a time.
+/// only what the device itself asks is asked. Transfers run several at a
+/// time per host: a question is asked by one connection at a time (each
+/// waits for the commands), and the others go on.
 struct Asking {
     scp: Scp,
     events: mpsc::UnboundedSender<BrowserEvent>,
@@ -1355,8 +1386,11 @@ impl Asking {
                     Some(OpeningEvent::Opened(connection)) => return Ok(connection),
                     Some(OpeningEvent::Failed(error)) => {
                         let reason = error.to_string();
+                        let no_more = matches!(error, crate::session::OpenError::ClosedBeforeLogin);
                         return Err(if declined {
                             ConnectFailure::Declined(reason)
+                        } else if no_more {
+                            ConnectFailure::Refused(reason)
                         } else {
                             ConnectFailure::Failed(reason)
                         });

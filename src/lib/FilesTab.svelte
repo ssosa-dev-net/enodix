@@ -32,7 +32,7 @@
   // one-time code, a host key trusted once) comes as the browser's events
   // and is asked over the tab with the same components; Cancel fails that
   // transfer alone.
-  import { onDestroy, onMount, tick } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import ArrowDown from "@lucide/svelte/icons/arrow-down";
@@ -84,6 +84,10 @@
     renameFile,
     setKeepTimes,
     setKeepTimesScp,
+    setParallel,
+    getParallel,
+    PARALLEL_DEFAULT,
+    PARALLEL_MAX,
     type Permissions,
     resumeTransfer,
     sendFile,
@@ -198,6 +202,13 @@
   /** SCP sends the time too (`scp -p`): off unless chosen, since some
    * devices refuse the flag. */
   let keepTimesScp = $state(false);
+  /** How many transfers to this host run at once (#167): 1 to 8, told to
+   * each browser the tab opens. */
+  let parallel = $state(PARALLEL_DEFAULT);
+  /** What the user typed, sent to each browser the tab opens (even 3); the
+   * box shows what the core says it runs, which a device that refused an
+   * extra session may have lowered. */
+  let chosenParallel = $state<number | null>(null);
   /** The path of the file open in the editor (#167), if one is. */
   let editing = $state<string | null>(null);
 
@@ -443,6 +454,8 @@
         break;
       case "notice":
         notice = event.text;
+        // The device may have lowered how many run at once.
+        if (browser !== null) void readParallel(browser);
         break;
       case "connected":
         typed = trying;
@@ -492,6 +505,36 @@
         break;
     }
   }
+
+  /** The core's number of transfers at once, shown in the box. */
+  async function readParallel(id: number) {
+    try {
+      const now = await getParallel(id);
+      if (typeof now === "number" && browser === id) parallel = now;
+    } catch {
+      // The box keeps what it shows.
+    }
+  }
+
+  // Once a browser is connected (its protocol known): send the choice, if
+  // there is one, and show what the core runs.
+  $effect(() => {
+    const id = browser;
+    const kind = phase.kind;
+    if (id === null || (kind !== "connected" && kind !== "transferOnly"))
+      return;
+    const chosen = untrack(() => chosenParallel);
+    void (async () => {
+      if (chosen !== null) {
+        try {
+          await setParallel(id, chosen);
+        } catch {
+          // The core keeps its own number.
+        }
+      }
+      await readParallel(id);
+    })();
+  });
 
   function show(next: Listing) {
     if (next.folder !== listing?.folder) selected = [];
@@ -1191,40 +1234,75 @@
     {#if production}
       <span class="production" data-files-production>PROD</span>
     {/if}
-    <label
-      class="keep-times"
-      title="Uploads and downloads give the finished file its source's modification time"
-    >
-      <input
-        type="checkbox"
-        name="files-keep-times"
-        data-files-keep-times
-        checked={keepTimes}
-        onchange={(event) => {
-          keepTimes = event.currentTarget.checked;
-          if (browser !== null) void setKeepTimes(browser, keepTimes);
-        }}
-      />
-      Keep file times
-    </label>
-    {#if phase.kind === "transferOnly"}
-      <label
-        class="keep-times"
-        title="Asks the device's scp to keep the file's time (scp -p). Some devices refuse the flag and then the transfer fails"
-      >
-        <input
-          type="checkbox"
-          name="files-keep-times-scp"
-          data-files-keep-times-scp
-          checked={keepTimesScp}
-          onchange={(event) => {
-            keepTimesScp = event.currentTarget.checked;
-            if (browser !== null) void setKeepTimesScp(browser, keepTimesScp);
-          }}
-        />
-        Send file times over SCP (some devices refuse)
-      </label>
-    {/if}
+    <details class="settings" data-files-settings>
+      <summary>Settings</summary>
+      <div class="settings-body">
+        <label
+          class="keep-times"
+          title="Uploads and downloads give the finished file its source's modification time"
+        >
+          <input
+            type="checkbox"
+            name="files-keep-times"
+            data-files-keep-times
+            checked={keepTimes}
+            onchange={(event) => {
+              keepTimes = event.currentTarget.checked;
+              if (browser !== null) void setKeepTimes(browser, keepTimes);
+            }}
+          />
+          Keep file times
+        </label>
+        <label
+          class="keep-times"
+          title={phase.kind === "transferOnly"
+            ? "How many transfers run at once (1 to 8). Over SCP each transfer is a separate login, and a one-time code is asked for each: 1 is the default"
+            : "How many transfers to this host run at once (1 to 8). Use 1 for a device that takes one at a time"}
+        >
+          At once
+          <input
+            type="number"
+            name="files-parallel"
+            data-files-parallel
+            min="1"
+            max={PARALLEL_MAX}
+            value={parallel}
+            onchange={(event) => {
+              const typed = Math.round(Number(event.currentTarget.value));
+              parallel = Math.min(
+                PARALLEL_MAX,
+                Math.max(1, Number.isFinite(typed) ? typed : parallel),
+              );
+              chosenParallel = parallel;
+              event.currentTarget.value = String(parallel);
+              if (browser !== null) void setParallel(browser, parallel);
+            }}
+          />
+          {#if phase.kind === "transferOnly"}
+            <span data-files-parallel-note>(a separate login for each)</span>
+          {/if}
+        </label>
+        {#if phase.kind === "transferOnly"}
+          <label
+            class="keep-times"
+            title="Asks the device's scp to keep the file's time (scp -p). Some devices refuse the flag and then the transfer fails"
+          >
+            <input
+              type="checkbox"
+              name="files-keep-times-scp"
+              data-files-keep-times-scp
+              checked={keepTimesScp}
+              onchange={(event) => {
+                keepTimesScp = event.currentTarget.checked;
+                if (browser !== null)
+                  void setKeepTimesScp(browser, keepTimesScp);
+              }}
+            />
+            Send file times over SCP (some devices refuse)
+          </label>
+        {/if}
+      </div>
+    </details>
     <span class="status" role="status" data-files-status>
       {#if phase.kind === "connecting" || phase.kind === "starting"}
         Connecting…
@@ -2253,8 +2331,42 @@
     background: var(--env-production);
   }
 
-  .keep-times {
+  /* The settings sit in a menu, so that they add no line to the header
+     (800x520: the panes need the height). */
+  .settings {
+    position: relative;
     margin-left: auto;
+    font-size: var(--text-xs);
+    color: var(--muted);
+  }
+
+  .settings summary {
+    cursor: pointer;
+    list-style: none;
+  }
+
+  .settings summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .settings-body {
+    position: absolute;
+    right: 0;
+    z-index: 5;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1-5);
+    margin-top: var(--space-1);
+    padding: var(--space-2);
+    width: max-content;
+    max-width: 24rem;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--surface-raised);
+    box-shadow: var(--shadow-small);
+  }
+
+  .keep-times {
     display: inline-flex;
     gap: var(--space-1);
     align-items: center;

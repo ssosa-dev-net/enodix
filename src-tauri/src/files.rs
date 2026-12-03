@@ -601,6 +601,18 @@ pub(super) fn files_set_keep_times(files: State<'_, FileTabs>, id: BrowserId, ke
     files.browsers.set_keep_times(id, keep);
 }
 
+/// How many transfers this browser's host runs at once now (#167).
+#[tauri::command]
+pub(super) fn files_parallel(files: State<'_, FileTabs>, id: BrowserId) -> usize {
+    files.browsers.parallel(id)
+}
+
+/// Sets how many transfers this browser's host runs at once, 1 to 8 (#167).
+#[tauri::command]
+pub(super) fn files_set_parallel(files: State<'_, FileTabs>, id: BrowserId, count: usize) {
+    files.browsers.set_parallel(id, count);
+}
+
 /// Whether the SCP transfers this browser adds from now on send `-p` to
 /// keep the files' modification time (#167). Off unless the user turned it
 /// on: a device's `scp` may refuse the flag.

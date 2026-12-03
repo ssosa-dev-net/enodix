@@ -66,7 +66,8 @@ pub(crate) use transfer::hash_file;
 pub use transfer::{
     Connect, ConnectFailure, Connecting, Direction, Done, Hashes, Link, Outcome, Partial, Placed,
     Presence, ResumeError, ResumeKind, ResumeOffer, SizeCheck, Status, TimeKept, Transfer,
-    TransferError, TransferId, TransferWatch, Transfers, CANCEL_REMOVE_WAIT,
+    TransferError, TransferId, TransferWatch, Transfers, CANCEL_REMOVE_WAIT, PARALLEL_DEFAULT,
+    PARALLEL_MAX,
 };
 pub use verify::{
     command_line, parse_checksum, Algorithm, ChecksumCommand, ChecksumMismatch, UploadCheck,

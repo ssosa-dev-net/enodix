@@ -6338,6 +6338,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             files::files_set_permissions,
             files::files_set_keep_times,
             files::files_set_keep_times_scp,
+            files::files_set_parallel,
+            files::files_parallel,
             files::files_delete,
             files::files_make_folder,
             data_notices,

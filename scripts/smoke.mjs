@@ -13042,7 +13042,23 @@ async function fileTransfers({
     );
 
     // A held transfer: progress and speed, the next waiting in order and
-    // removed; going on while the terminal is shown.
+    // removed; going on while the terminal is shown. Several at once is
+    // the default (#167), so the box is set to 1 for the second upload to
+    // wait, and back to 3 after.
+    const parallelBox = `${tabOf(r1)} [data-files-parallel]`;
+    const setParallelBox = (value) =>
+      evaluate(
+        `(() => { const box = document.querySelector(${json(parallelBox)}); box.value = ${json(String(value))}; box.dispatchEvent(new Event("change", { bubbles: true })); })()`,
+      );
+    const parallelValue = () =>
+      evaluate(`document.querySelector(${json(parallelBox)}).value`);
+    if ((await parallelValue()) !== "3")
+      fail(`the At once box shows ${await parallelValue()}, not 3`);
+    await setParallelBox(1);
+    await until(
+      "the At once box at 1",
+      async () => (await parallelValue()) === "1",
+    );
     await terminal("hold sftp 1048576", "sftp held from 1048576");
     const r1Tab = await tabIdOf(tabOf(r1));
     await showTab(r1Tab);
@@ -13087,8 +13103,13 @@ async function fileTransfers({
     await ended(r1, count, "done");
     if (readFileSync(remote("xfer/big.bin")).length !== big.length)
       fail("big.bin did not arrive whole while the terminal was shown");
+    await setParallelBox(3);
+    await until(
+      "the At once box back at 3",
+      async () => (await parallelValue()) === "3",
+    );
     step(
-      "a running transfer shows progress and speed, the next waits in order and Remove takes it off the list; it goes on to the end while another tab is shown",
+      "a running transfer shows progress and speed, the next waits in order (the At once box at 1) and Remove takes it off the list; it goes on to the end while another tab is shown",
     );
 
     // Cancel a running upload: its partial file is kept, and Resume goes on

@@ -496,6 +496,8 @@ async fn a_started_folder_can_be_cancelled_whole() {
         fs::write(top.join(format!("f{n}.bin")), vec![1u8; 400_000]).unwrap();
     }
     let (server, browsers, id) = connected(remote.path()).await;
+    // The count of what never started needs one file at a time (#167).
+    browsers.set_parallel(id, 1);
     server.sftp_quirks().throttle(200_000);
     let plan = browsers.plan_upload_folder(id, &top, "/").await.unwrap();
     let (started, _) = browsers.start_folder(plan.id, false).await.unwrap();
