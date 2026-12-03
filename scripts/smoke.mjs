@@ -9474,6 +9474,51 @@ async function jobs({
   };
 
   try {
+    // A telnet host that answers its login from a profile with a password
+    // runs in a snippet job, and pre-flight marks it unencrypted (#134). In
+    // a folder of its own, removed after, so the Jobs folder's runs stay.
+    const telnetFolder = join(workspace, "TelnetJobs");
+    mkdirSync(telnetFolder, { recursive: true });
+    writeFileSync(
+      join(telnetFolder, "jobs-answered.yaml"),
+      `address: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: telnet\nanswer_login: true\nplatform: ios\ncredential_profile: jobs-login\n`,
+    );
+    const telnetRow = 'nav button[data-item=folder][data-path="TelnetJobs"]';
+    await until("the TelnetJobs folder in the tree", () => exists(telnetRow));
+    await clickOn(telnetRow);
+    await showDetails(evaluate);
+    await until("the TelnetJobs folder's side panel", () =>
+      exists(".side [data-folder-run-snippet]"),
+    );
+    await clickOn(".side [data-folder-run-snippet]");
+    await until("the telnet folder's run-snippet tab", () => atStep("snippet"));
+    await pickSnippet("Job hang");
+    await clickOn(`${dialog} [data-job=plan]`);
+    await until("the telnet job's pre-flight", () => atStep("preflight"));
+    const marked = await evaluate(
+      `[...document.querySelectorAll("${dialog} [data-job-host]")].map((r) => [r.dataset.jobHost, r.querySelector("[data-job-unencrypted]")?.textContent ?? null])`,
+    );
+    if (
+      marked.length !== 1 ||
+      marked[0][0] !== "TelnetJobs/jobs-answered.yaml" ||
+      !marked[0][1]?.includes("telnet (unencrypted)")
+    )
+      fail(`the telnet job's pre-flight marks ${json(marked)}`);
+    await screenshot("job-preflight-telnet");
+    step(
+      'a snippet job runs on a telnet host that answers its login, and pre-flight marks it "telnet (unencrypted)" (#134)',
+    );
+    await clickOn(`${dialog} [data-job=dismiss]`);
+    await until(
+      "the telnet job tab closed",
+      async () => !(await exists(dialog)),
+    );
+    rmSync(telnetFolder, { recursive: true, force: true });
+    await until(
+      "the TelnetJobs folder gone",
+      async () => !(await exists(telnetRow)),
+    );
+
     await runFromFolder();
     await preflight(
       {

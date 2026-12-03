@@ -1289,7 +1289,11 @@ NewLiveJob { id, workspace (root), run, label, target, plan })`,
   `[data-job-unencrypted]` "telnet (unencrypted)" in its pre-flight row
   (`JobTab.svelte`, vitest). Smoke checks that the script job's pre-flight
   marks no host (jobs-telnet included), and the snippet job's skip reason
-  for jobs-telnet is `noLoginAnswers`; no smoke host runs a telnet job.
+  for jobs-telnet is `noLoginAnswers`. Before the Jobs folder's run, smoke
+  plans "Job hang" on a folder of its own, `TelnetJobs/jobs-answered.yaml`
+  (the smoke telnet server, `answer_login`, `ios`, `jobs-login`), checks its
+  `[data-job-unencrypted]` mark, dismisses the tab and deletes the folder
+  (planned only, never started).
 - The config history records no transport, so a version fetched over
   telnet does not say so (nothing to add it to).
 - Tests: `tests/telnet_jobs.rs` (the telnet test server now answers
