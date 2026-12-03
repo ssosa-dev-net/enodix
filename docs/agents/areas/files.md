@@ -297,6 +297,66 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   the smoke caught it; a test reads the JSON keys). Known limits: not tried on a lab device (OpenSSH
   servers answer; IOS-XE, cEOS, SR Linux and Junos untested); the figure
   is per file system of the folder shown; the file job does not check.
+- Whole folders (#165, part 1; Synchronise and one file from many hosts are
+  parts 2 and 3), `src/files/browser/folder.rs`, public as
+  `enodix_core::files::{PlanId, FolderRunId, FolderPlan, FolderStarted,
+  FolderSummary, FolderFailure, Skipped, FOLDER_MAX_FILES}`. Three steps on
+  `FileBrowsers`: `plan_upload_folder(id, local, folder)` /
+  `plan_download_folder(id, folder, name, into)` walk the folder and move
+  nothing; the plan is kept **in the core** (`plans`, 16 at most, oldest
+  dropped; `discard_plan`) under a `PlanId` and the interface only gets its
+  counts (`files`, `folders` including the top one, `bytes`, `skipped`,
+  `not_enough_space`, `note`), so a confirmed plan cannot hold a path the
+  walk did not find. `start_folder(plan, anyway) -> (FolderStarted, Vec<
+  TransferWatch>)` makes the folders (upload: `Sftp::make_folder`, an
+  existing folder is fine, a file in the way is a failure; download:
+  `create_dir_all`), then adds one `Transfer` per file through the
+  browser's `add` (so keep_part, the upload check, resume, size checks
+  and the per-file free-space check all apply; `Added.name` is the path
+  inside the folder with `/`). A folder that cannot be made fails the files
+  under it (`FolderStarted.failures`), never the rest. `folder_summary(run)`
+  (async, once per run) waits for each watch's outcome: done and bytes,
+  `failed` (path and the transfer's error text), `cancelled`, `skipped`.
+  Rules: links are never followed, either way (`symlink_metadata` locally,
+  `EntryKind::Link` on the device) and are `Skipped`, as is any other kind of
+  entry; every name from the device goes through `local_path` (the rule of
+  the security review below: `/ \ : * ? " < > |`, control characters, device
+  names, trailing dot or space, `..`), and one refused is `Skipped` with
+  the reason, so nothing is written outside `<into>/<name>`; the top name
+  goes through `checked_name` and `local_path` too (`BadName`). Limits:
+  `FOLDER_MAX_FILES` 20,000 files (`BadName` asking to send it in parts),
+  depth 32 (deeper is skipped). Space: an upload's plan compares
+  `Link::space(folder)` (statvfs, unknown over SCP) with the total;
+  `start_folder(.., false)` then refuses with `BrowseError::NoRoom { free,
+  needed }` (the plan is kept for a yes) and `anyway` sets
+  `Transfer::ignore_space` on every file. No local free-space check for a
+  download. SCP: no listing, no `mkdir`: `plan_download_folder` is
+  `FileError::TransferOnly`, and `plan_upload_folder` sends only the files
+  directly inside to `folder` itself (the SCP form's folder), skipping the
+  subfolders (`Skipped`, with a `note`). Shell: `files_plan_upload_folder`,
+  `files_plan_download_folder`, `files_discard_plan`, `files_start_folder {
+  plan, anyway, onUpdate }` (forwards every watch like `files_upload`) and
+  `files_folder_summary { run }`. Interface (`FilesTab.svelte`): **Upload
+  folder** (`data-files-action=upload-folder`; over SCP `send-folder` in the
+  form), a folder row's **Download**
+  (`data-files-entry-action=download-folder`), the transfer question with
+  the counts (always asked, `always` in the question; production adds its
+  own line; `data-files-folder-skipped` lists what is left out) and, when it
+  ends, `data-files-folder-summary` = `running` | `done` with
+  `data-files-folder-line`, `data-files-folder-failure` and `-skip` items and
+  Dismiss. The folder's files are ordinary rows in Transfers. Tests:
+  `tests/folder_transfers.rs` (counts then both directions byte for byte,
+  links skipped on Unix, hostile names listed by the device skipped and
+  nothing written beside the chosen folder, folder names refused, a file
+  lost between plan and yes failing alone, a folder that cannot be made, no
+  room asked and then sent anyway, SCP flat and a download refused, a plan
+  used once), with the test server's `sftp_quirks().list_also(name,
+  folder)` (a listing that holds any name); the smoke's `fileTransfers`
+  step (up and down with the question's counts, not run for this ticket).
+  Known limits: a plan is a snapshot (a file changed since fails alone); a
+  folder of many files adds that many rows; the links test does not run
+  on Windows (no symlinks there); not tried on a lab device; over SCP the
+  folders inside are skipped, never made.
 - Shell (`src-tauri/src/files.rs`, managed `FileTabs { browsers,
   known_hosts }`, the same `KnownHosts` as the `SessionManager`):
   `files_open { host, credentials?, folder?, onEvent }` (main window only;

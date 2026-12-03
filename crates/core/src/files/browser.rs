@@ -23,6 +23,12 @@ use std::time::Duration;
 use serde::Serialize;
 use tokio::sync::mpsc;
 
+mod folder;
+pub use folder::{
+    FolderFailure, FolderPlan, FolderRunId, FolderStarted, FolderSummary, PlanId, Skipped,
+    FOLDER_MAX_FILES,
+};
+
 use super::sftp::{EntryKind, FileError, RemoteEntry, Sftp, Space, StartError};
 use super::transfer::{
     Connect, ConnectFailure, Connecting, Direction, Hashes, Link, Outcome, Partial, Presence,
@@ -111,6 +117,9 @@ pub enum BrowseError {
     /// A transfer cannot go on from where it stopped.
     #[error("{0}")]
     Resume(#[from] ResumeError),
+    /// A folder the device says it has no room for (#165).
+    #[error("the device has {free} bytes free and the folder is {needed} bytes: it may not fit. Nothing was sent")]
+    NoRoom { free: u64, needed: u64 },
 }
 
 enum Command {
@@ -364,6 +373,10 @@ pub struct FileBrowsers {
     transfers: Transfers,
     /// Every host given a transfer, for [`FileBrowsers::close_all`].
     hosts: Mutex<HashSet<String>>,
+    /// Folder plans waiting for a yes, and started folders (#165).
+    plans: Mutex<HashMap<u64, folder::StoredPlan>>,
+    runs: Mutex<HashMap<u64, folder::Run>>,
+    next_plan: AtomicU64,
 }
 
 impl FileBrowsers {

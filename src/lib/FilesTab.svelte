@@ -64,11 +64,20 @@
     sendFileAnyway,
     resumeTransferAnyway,
     folderSpace,
+    discardFolderPlan,
+    folderSummary,
+    planDownloadFolder,
+    planUploadFolder,
+    startFolder,
     sizeText,
     timeText,
     uploadFiles,
     type Added,
     type BrowserEvent,
+    type FolderFailure,
+    type FolderPlan,
+    type FolderSummary,
+    type Skipped,
     type Listing,
     type RemoteEntry,
     type Space,
@@ -163,6 +172,18 @@
     run: () => void;
     /** More to say before the question's buttons. */
     detail?: string;
+    /** Asked even with nothing to replace (a folder: its counts). */
+    always?: boolean;
+    /** What a folder leaves out, and why. */
+    skipped?: Skipped[];
+    /** A plan to drop when the answer is no. */
+    plan?: number;
+  } | null>(null);
+  /** How the last folder ended, file by file (#165). */
+  let folderResult = $state<{
+    name: string;
+    summary: FolderSummary | null;
+    early: FolderFailure[];
   } | null>(null);
   let nameInput = $state<HTMLInputElement>();
   let cancelButton = $state<HTMLButtonElement>();
@@ -531,6 +552,7 @@
    * upload), or runs `run` when there is nothing to ask. */
   function askTransfer(question: NonNullable<typeof transferQuestion>) {
     const ask =
+      question.always ||
       question.replaced.length > 0 ||
       (question.kind === "upload" && production);
     if (!ask) return question.run();
@@ -547,6 +569,90 @@
     const question = transferQuestion;
     transferQuestion = null;
     if (go && question) question.run();
+    else if (question?.plan !== undefined)
+      void discardFolderPlan(question.plan);
+  }
+
+  const plural = (count: number, one: string, many = `${one}s`) =>
+    `${count} ${count === 1 ? one : many}`;
+
+  /** Asks about a folder planned by the core: its counts and total size
+   * first, what is left out, then yes. */
+  function askFolder(plan: FolderPlan) {
+    const up = plan.direction === "upload";
+    const short = plan.notEnoughSpace;
+    const parts = [
+      `${plural(plan.files, "file")} (${sizeText(plan.bytes)})`,
+      plan.folders > 0 ? plural(plan.folders, "folder") : null,
+    ].filter((part) => part !== null);
+    let detail = `${parts.join(" in ")} will be ${up ? "uploaded" : "downloaded"}. Files of the same name are replaced.`;
+    if (plan.note) detail += ` ${plan.note}.`;
+    if (short)
+      detail += ` The device says it has ${sizeText(short.free)} free, and the folder is ${sizeText(short.needed)}: it may not fit.`;
+    const verb = up ? "Upload" : "Download";
+    askTransfer({
+      kind: plan.direction,
+      title: `${verb} the folder ${plan.name} ${up ? "to" : "into"} ${plan.target}?`,
+      replaced: [],
+      where: "",
+      label: short ? `${verb} anyway` : verb,
+      detail,
+      always: true,
+      skipped: plan.skipped,
+      plan: plan.id,
+      run: () => void runFolder(plan, short !== null),
+    });
+  }
+
+  /** Starts a confirmed folder, then shows how it ended. */
+  async function runFolder(plan: FolderPlan, anyway: boolean) {
+    error = null;
+    folderResult = null;
+    try {
+      const started = await startFolder(plan.id, anyway, track);
+      list(started.added);
+      const result = {
+        name: plan.name,
+        summary: null as FolderSummary | null,
+        early: started.failures,
+      };
+      folderResult = result;
+      const summary = await folderSummary(started.run);
+      if (folderResult === result) folderResult = { ...result, summary };
+      void refreshListing();
+    } catch (reason) {
+      error = String(reason);
+    }
+  }
+
+  async function chooseUploadFolder() {
+    const id = browser;
+    const folder =
+      phase.kind === "transferOnly" ? phase.folder : listing?.folder;
+    if (id === null || !folder) return;
+    const local = await chooseFolder(`Upload a folder to ${folder} on ${name}`);
+    if (!local) return;
+    error = null;
+    try {
+      askFolder(await planUploadFolder(id, folder, local));
+    } catch (reason) {
+      error = String(reason);
+    }
+  }
+
+  async function chooseDownloadFolder(entry: RemoteEntry) {
+    const id = browser;
+    const folder = listing?.folder;
+    if (id === null || folder === undefined) return;
+    const into = await chooseFolder(`Download the folder ${entry.name} into`);
+    if (!into) return;
+    downloadFolder = into;
+    error = null;
+    try {
+      askFolder(await planDownloadFolder(id, folder, entry.name, into));
+    } catch (reason) {
+      error = String(reason);
+    }
   }
 
   /** Lists transfers the core added, applying states that came first. */
@@ -1007,6 +1113,15 @@
       <button
         type="button"
         class="text"
+        data-files-action="upload-folder"
+        title="Upload a whole folder into this folder"
+        disabled={phase.kind !== "connected"}
+        onclick={chooseUploadFolder}
+        ><Upload size={15} aria-hidden="true" />Upload folder</button
+      >
+      <button
+        type="button"
+        class="text"
         data-files-action="download"
         title={selected.length > 0
           ? "Download the selected files into a folder"
@@ -1041,6 +1156,51 @@
   {/if}
   {#if error}
     <p class="error" role="alert" data-files-error>{error}</p>
+  {/if}
+  {#if folderResult}
+    {@const result = folderResult}
+    {@const failed = [...result.early, ...(result.summary?.failed ?? [])]}
+    {@const left = result.summary?.skipped ?? []}
+    <section
+      class="note folder-result"
+      data-files-folder-summary={result.summary ? "done" : "running"}
+    >
+      {#if result.summary}
+        <p data-files-folder-line>
+          Folder {result.name}: {plural(result.summary.done, "file")} done ({sizeText(
+            result.summary.bytes,
+          )}){failed.length > 0 ? `, ${failed.length} failed` : ""}{result
+            .summary.cancelled > 0
+            ? `, ${result.summary.cancelled} cancelled`
+            : ""}{left.length > 0 ? `, ${left.length} skipped` : ""}.
+        </p>
+      {:else}
+        <p data-files-folder-line>Folder {result.name}: transferring…</p>
+      {/if}
+      {#if failed.length > 0}
+        <ul data-files-folder-failed>
+          {#each failed as each (each.path)}
+            <li data-files-folder-failure={each.path}>
+              {each.path}: {each.reason}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+      {#if left.length > 0}
+        <ul data-files-folder-skipped>
+          {#each left as each (each.path)}
+            <li data-files-folder-skip={each.path}>
+              {each.path}: {each.reason}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+      <button
+        type="button"
+        data-files-folder-action="dismiss"
+        onclick={() => (folderResult = null)}>Dismiss</button
+      >
+    </section>
   {/if}
 
   {#if phase.kind === "transferOnly"}
@@ -1092,6 +1252,13 @@
           />
         </label>
         <div class="actions">
+          <button
+            type="button"
+            data-files-action="send-folder"
+            title="Send the files directly inside a folder, one by one, into the folder shown above"
+            disabled={!phase.folder}
+            onclick={chooseUploadFolder}>Send folder files…</button
+          >
           <button
             type="submit"
             data-files-action="send"
@@ -1214,6 +1381,15 @@
               <td class="mono">{entry.permissions ?? ""}</td>
               <td class="actions">
                 <div>
+                  {#if entry.kind === "folder"}
+                    <button
+                      data-files-entry-action="download-folder"
+                      title="Download this folder and everything in it"
+                      disabled={busy || phase.kind !== "connected"}
+                      onclick={() => chooseDownloadFolder(entry)}
+                      >Download</button
+                    >
+                  {/if}
                   <button
                     data-files-entry-action="rename"
                     disabled={busy || phase.kind !== "connected"}
@@ -1575,6 +1751,21 @@
         <h3 id="files-transfer-title">{question.title}</h3>
         {#if question.detail}
           <p data-files-transfer-detail>{question.detail}</p>
+        {/if}
+        {#if question.skipped && question.skipped.length > 0}
+          <p data-files-folder-left-out>
+            {plural(question.skipped.length, "item")} left out:
+          </p>
+          <ul class="replaced" data-files-folder-skipped>
+            {#each question.skipped.slice(0, 8) as each (each.path)}
+              <li data-files-folder-skip={each.path}>
+                {each.path}: {each.reason}
+              </li>
+            {/each}
+            {#if question.skipped.length > 8}
+              <li>and {question.skipped.length - 8} more</li>
+            {/if}
+          </ul>
         {/if}
         {#if asksProduction}
           <p data-files-transfer-production>{name} is a production host.</p>
@@ -1958,6 +2149,14 @@
 
   .hashes code {
     overflow-wrap: anywhere;
+    font-family: var(--font-mono);
+  }
+
+  .folder-result ul {
+    margin: var(--space-2) 0;
+    padding-left: var(--space-4);
+    max-height: 10rem;
+    overflow: auto;
     font-family: var(--font-mono);
   }
 

@@ -11783,6 +11783,62 @@ async function fileTransfers({
       "Download puts the ticked files in the folder picked; the next starts there and asks before replacing a local file",
     );
 
+    // A whole folder up and down (#165): its counts and total first, then
+    // every file, and a summary at the end.
+    const tree = join(localFolder, "tree");
+    mkdirSync(join(tree, "sub"), { recursive: true });
+    writeFileSync(join(tree, "a.txt"), "alpha\n");
+    writeFileSync(join(tree, "sub", "b.txt"), "bravo bravo\n");
+    const folderSummary = `${tabOf(r1)} [data-files-folder-summary=done] [data-files-folder-line]`;
+    await answerDialogs([tree]);
+    await clickOn(`${tabOf(r1)} [data-files-action=upload-folder]`);
+    await until("the folder question", () => exists(question(r1)));
+    const folderQuestion = await evaluate(
+      `document.querySelector(${json(question(r1))}).textContent.replace(/\\s+/g, " ")`,
+    );
+    if (
+      !folderQuestion.includes("2 files (18 B) in 2 folders") ||
+      !folderQuestion.includes("tree")
+    )
+      fail(`the folder question says: ${folderQuestion}`);
+    if (existsSync(remote("xfer/tree")))
+      fail("the folder went before the question was answered");
+    await screenshot("files-folder-question");
+    await clickOn(`${question(r1)} [data-files-transfer-action=confirm]`);
+    await until("the folder summary", () => exists(folderSummary));
+    const upSummary = await evaluate(
+      `document.querySelector(${json(folderSummary)}).textContent.replace(/\\s+/g, " ").trim()`,
+    );
+    if (!upSummary.includes("2 files done"))
+      fail(`the upload's summary says: ${upSummary}`);
+    if (
+      readFileSync(remote("xfer/tree/a.txt"), "utf8") !== "alpha\n" ||
+      readFileSync(remote("xfer/tree/sub/b.txt"), "utf8") !== "bravo bravo\n"
+    )
+      fail("the folder did not arrive whole");
+    await clickOn(`${tabOf(r1)} [data-files-folder-action=dismiss]`);
+    const treeInto = join(userData, "transfers-folder-down");
+    mkdirSync(treeInto, { recursive: true });
+    await until("the folder listed", async () =>
+      (await names(r1)).includes("tree"),
+    );
+    await answerDialogs([treeInto]);
+    await clickOn(
+      `${tabOf(r1)} [data-files-entry="tree"] [data-files-entry-action=download-folder]`,
+    );
+    await until("the download question", () => exists(question(r1)));
+    await clickOn(`${question(r1)} [data-files-transfer-action=confirm]`);
+    await until("the download's summary", () => exists(folderSummary));
+    if (
+      readFileSync(join(treeInto, "tree", "sub", "b.txt"), "utf8") !==
+      "bravo bravo\n"
+    )
+      fail("the folder did not come down whole");
+    await clickOn(`${tabOf(r1)} [data-files-folder-action=dismiss]`);
+    step(
+      "Upload folder asks with the counts and total size first, sends every file and says how it ended; a folder's Download brings it down the same way",
+    );
+
     // Production: an upload asks first, Cancel focused.
     await openFiles(prod);
     await listed(prod, "/xfer");

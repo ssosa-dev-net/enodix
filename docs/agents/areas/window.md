@@ -1412,7 +1412,7 @@ split-right|split-down|close-pane` (new tab and multi-send only where
   for an upload or send on production, Cancel focused; else the confirm
   button), names `[data-files-replace-name]`, buttons
   `[data-files-transfer-action=cancel|confirm]` ("Replace" / "Upload" /
-  "Send"). The list `[data-files-transfers]`, rows `[data-transfer=<id>]
+  "Send"; a folder's question is always asked, #165, see `files.md`: its markers `[data-files-folder-skipped]`, `[data-files-folder-summary=running|done]`). The list `[data-files-transfers]`, rows `[data-transfer=<id>]
   [data-transfer-name][data-direction=upload|download][data-transfer-state=
   waiting|connecting|running|done|failed|cancelled]` with
   `[data-transfer-progress]`, `[data-transfer-speed]` (smoothed, every

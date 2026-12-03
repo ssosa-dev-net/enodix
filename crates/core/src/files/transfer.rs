@@ -625,7 +625,7 @@ impl std::fmt::Debug for Link {
 /// Follows one transfer: its latest [`Status`], ending with
 /// [`Status::Finished`]. Only the latest status is kept, so a watch read
 /// slowly (or never) costs the transfer nothing.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TransferWatch {
     status: watch::Receiver<Status>,
 }

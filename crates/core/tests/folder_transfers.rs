@@ -1,0 +1,446 @@
+//! Whole folders through `enodix_core::files::FileBrowsers` (#165, part 1),
+//! against the test SSH server: a folder planned first (counts and size,
+//! nothing moved), sent and fetched with every file through the transfer
+//! engine, links skipped, a device's hostile names never written, a file
+//! that fails not stopping the rest, the room on the device asked about,
+//! and over SCP file by file.
+
+mod support;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use enodix_core::files::{
+    BrowseError, BrowserEvent, BrowserId, Direction, FileBrowsers, FileError, FolderSummary,
+};
+use support::{known_hosts, TestSshServer, WAIT};
+use tempfile::TempDir;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+const HOST: &str = "r1";
+
+async fn next(events: &mut UnboundedReceiver<BrowserEvent>) -> BrowserEvent {
+    tokio::time::timeout(WAIT, events.recv())
+        .await
+        .expect("an event in time")
+        .expect("an event")
+}
+
+/// A server serving `remote` over SFTP and a browser on it at `/`.
+async fn connected(remote: &Path) -> (TestSshServer, FileBrowsers, BrowserId) {
+    let server = TestSshServer::start().await;
+    server.serve_sftp(remote);
+    let browsers = FileBrowsers::new();
+    let (id, mut events) =
+        browsers.open(HOST, server.target(), known_hosts(), Some("/".into()), None);
+    match next(&mut events).await {
+        BrowserEvent::Connected { .. } => {}
+        other => panic!("expected a listing, got {other:?}"),
+    }
+    (server, browsers, id)
+}
+
+/// Every file under `root`, by its path from there with `/`, with its bytes;
+/// folders with no bytes are listed with a trailing `/`.
+fn tree(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+    fn walk(base: &Path, folder: &Path, out: &mut BTreeMap<String, Option<Vec<u8>>>) {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            let rel = path
+                .strip_prefix(base)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if path.is_dir() {
+                out.insert(format!("{rel}/"), None);
+                walk(base, &path, out);
+            } else {
+                out.insert(rel, Some(fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// A folder `top` with files, a nested folder and an empty one.
+fn sample(root: &Path) -> PathBuf {
+    let top = root.join("top");
+    fs::create_dir_all(top.join("sub/deep")).unwrap();
+    fs::create_dir_all(top.join("empty")).unwrap();
+    fs::write(top.join("a.txt"), b"alpha").unwrap();
+    fs::write(top.join("b.bin"), vec![9u8; 300_000]).unwrap();
+    fs::write(top.join("sub/c.txt"), b"charlie").unwrap();
+    fs::write(top.join("sub/deep/d.txt"), b"delta delta").unwrap();
+    top
+}
+
+async fn summary(browsers: &FileBrowsers, run: enodix_core::files::FolderRunId) -> FolderSummary {
+    tokio::time::timeout(WAIT, browsers.folder_summary(run))
+        .await
+        .expect("the folder ends in time")
+        .expect("a summary")
+}
+
+#[tokio::test]
+async fn a_folder_is_counted_first_then_goes_up_with_everything_in_it() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    let top = sample(local.path());
+    let (_server, browsers, id) = connected(remote.path()).await;
+
+    let plan = browsers.plan_upload_folder(id, &top, "/").await.unwrap();
+    assert_eq!(plan.direction, Direction::Upload);
+    assert_eq!(plan.name, "top");
+    assert_eq!(plan.files, 4);
+    // top, sub, deep and empty
+    assert_eq!(plan.folders, 4);
+    assert_eq!(plan.bytes, 5 + 300_000 + 7 + 11);
+    assert!(plan.skipped.is_empty());
+    assert!(plan.not_enough_space.is_none());
+    // Nothing moved by planning.
+    assert_eq!(fs::read_dir(remote.path()).unwrap().count(), 0);
+
+    let (started, watches) = browsers.start_folder(plan.id, false).await.unwrap();
+    assert_eq!(started.added.len(), 4);
+    assert_eq!(watches.len(), 4);
+    assert!(started.failures.is_empty());
+    let summary = summary(&browsers, started.run).await;
+    assert_eq!(summary.done, 4);
+    assert_eq!(summary.bytes, 300_023);
+    assert!(summary.failed.is_empty());
+    assert_eq!(summary.cancelled, 0);
+
+    assert_eq!(tree(&remote.path().join("top")), tree(&top));
+    // Every file was checked as any transfer is: no temporary name is left.
+    assert!(!tree(remote.path())
+        .keys()
+        .any(|name| name.contains(".part")));
+}
+
+#[tokio::test]
+async fn a_folder_comes_down_with_everything_in_it() {
+    let remote = TempDir::new().unwrap();
+    let into = TempDir::new().unwrap();
+    let top = sample(remote.path());
+    let (_server, browsers, id) = connected(remote.path()).await;
+
+    let plan = browsers
+        .plan_download_folder(id, "/", "top", into.path())
+        .await
+        .unwrap();
+    assert_eq!(plan.direction, Direction::Download);
+    assert_eq!((plan.files, plan.folders), (4, 4));
+    assert_eq!(plan.bytes, 300_023);
+    assert_eq!(fs::read_dir(into.path()).unwrap().count(), 0);
+
+    let (started, _) = browsers.start_folder(plan.id, false).await.unwrap();
+    let summary = summary(&browsers, started.run).await;
+    assert_eq!((summary.done, summary.failed.len()), (4, 0));
+    assert_eq!(tree(&into.path().join("top")), tree(&top));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn links_are_skipped_and_never_followed_both_ways() {
+    let outside = TempDir::new().unwrap();
+    fs::write(outside.path().join("secret.txt"), b"secret").unwrap();
+
+    // Up: a link to a file and a link to a folder.
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    let top = sample(local.path());
+    std::os::unix::fs::symlink(outside.path().join("secret.txt"), top.join("l.txt")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), top.join("lf")).unwrap();
+    let (_server, browsers, id) = connected(remote.path()).await;
+    let plan = browsers.plan_upload_folder(id, &top, "/").await.unwrap();
+    assert_eq!(plan.files, 4);
+    let skipped: Vec<_> = plan.skipped.iter().map(|s| s.path.as_str()).collect();
+    assert_eq!(skipped, ["top/l.txt", "top/lf"]);
+    assert!(plan.skipped[0].reason.contains("link"));
+    let (started, _) = browsers.start_folder(plan.id, false).await.unwrap();
+    let done = summary(&browsers, started.run).await;
+    assert_eq!(done.skipped.len(), 2);
+    assert!(!remote.path().join("top/l.txt").exists());
+    assert!(!remote.path().join("top/lf").exists());
+
+    // Down: the same on the device's side.
+    let served = TempDir::new().unwrap();
+    let top = sample(served.path());
+    std::os::unix::fs::symlink(outside.path().join("secret.txt"), top.join("l.txt")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), top.join("lf")).unwrap();
+    let into = TempDir::new().unwrap();
+    let (_server, browsers, id) = connected(served.path()).await;
+    let plan = browsers
+        .plan_download_folder(id, "/", "top", into.path())
+        .await
+        .unwrap();
+    assert_eq!(plan.skipped.len(), 2);
+    let (started, _) = browsers.start_folder(plan.id, false).await.unwrap();
+    summary(&browsers, started.run).await;
+    assert!(!into.path().join("top/l.txt").exists());
+    assert!(!into.path().join("top/lf").exists());
+}
+
+#[tokio::test]
+async fn names_a_device_lists_that_could_leave_the_folder_are_skipped_not_written() {
+    let remote = TempDir::new().unwrap();
+    let top = remote.path().join("top");
+    fs::create_dir_all(&top).unwrap();
+    fs::write(top.join("real.txt"), b"fine").unwrap();
+    let (server, browsers, id) = connected(remote.path()).await;
+    let hostile = [
+        "../escape.txt",
+        "..\\escape.txt",
+        "/etc/passwd",
+        "C:evil.txt",
+        "\\\\server\\share",
+        "a/b.txt",
+        "...",
+        "CON",
+        "line\nbreak",
+    ];
+    for name in hostile {
+        server.sftp_quirks().list_also(name, false);
+    }
+    server.sftp_quirks().list_also("..\\dir", true);
+
+    // A place with a parent to escape into.
+    let scratch = TempDir::new().unwrap();
+    let into = scratch.path().join("chosen");
+    fs::create_dir(&into).unwrap();
+    let plan = browsers
+        .plan_download_folder(id, "/", "top", &into)
+        .await
+        .unwrap();
+    assert_eq!(plan.files, 1, "{:?}", plan.skipped);
+    assert_eq!(plan.skipped.len(), hostile.len() + 1);
+    for name in hostile.iter().chain(&["..\\dir"]) {
+        let found = plan
+            .skipped
+            .iter()
+            .find(|skipped| skipped.path == format!("top/{name}"))
+            .unwrap_or_else(|| panic!("{name:?} skipped: {:?}", plan.skipped));
+        assert!(!found.reason.is_empty());
+    }
+
+    let (started, _) = browsers.start_folder(plan.id, false).await.unwrap();
+    let summary = summary(&browsers, started.run).await;
+    assert_eq!((summary.done, summary.failed.len()), (1, 0));
+
+    // Only the chosen folder was written to, and only with the real file.
+    assert_eq!(
+        tree(scratch.path()),
+        BTreeMap::from([
+            ("chosen/".to_owned(), None),
+            ("chosen/top/".to_owned(), None),
+            ("chosen/top/real.txt".to_owned(), Some(b"fine".to_vec())),
+        ])
+    );
+    // Nothing next to the chosen folder or above.
+    let parent = scratch.path().parent().unwrap();
+    assert!(!parent.join("escape.txt").exists());
+    assert!(!scratch.path().join("escape.txt").exists());
+}
+
+#[tokio::test]
+async fn a_folder_name_that_is_not_one_plain_name_is_refused() {
+    let remote = TempDir::new().unwrap();
+    let into = TempDir::new().unwrap();
+    let (_server, browsers, id) = connected(remote.path()).await;
+    for name in ["..", "../x", "/abs", "a\\b", ""] {
+        let plan = browsers
+            .plan_download_folder(id, "/", name, into.path())
+            .await;
+        assert!(
+            matches!(plan, Err(BrowseError::BadName { .. })),
+            "{name:?}: {plan:?}"
+        );
+    }
+    assert_eq!(fs::read_dir(into.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn a_file_that_fails_does_not_stop_the_others_and_the_summary_says_which() {
+    let remote = TempDir::new().unwrap();
+    let into = TempDir::new().unwrap();
+    sample(remote.path());
+    let (_server, browsers, id) = connected(remote.path()).await;
+    let plan = browsers
+        .plan_download_folder(id, "/", "top", into.path())
+        .await
+        .unwrap();
+    // The device loses a file between the plan and the yes.
+    fs::remove_file(remote.path().join("top/sub/c.txt")).unwrap();
+
+    let (started, _) = browsers.start_folder(plan.id, false).await.unwrap();
+    let summary = summary(&browsers, started.run).await;
+    assert_eq!(summary.done, 3);
+    assert_eq!(summary.failed.len(), 1);
+    assert_eq!(summary.failed[0].path, "top/sub/c.txt");
+    assert!(!summary.failed[0].reason.is_empty());
+    assert!(into.path().join("top/sub/deep/d.txt").exists());
+    assert!(into.path().join("top/b.bin").exists());
+    assert!(!into.path().join("top/sub/c.txt").exists());
+}
+
+#[tokio::test]
+async fn a_folder_that_cannot_be_made_fails_its_files_and_the_rest_goes() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    let top = sample(local.path());
+    // On the device `top/sub` is a file.
+    fs::create_dir(remote.path().join("top")).unwrap();
+    fs::write(remote.path().join("top/sub"), b"in the way").unwrap();
+    let (_server, browsers, id) = connected(remote.path()).await;
+
+    let plan = browsers.plan_upload_folder(id, &top, "/").await.unwrap();
+    let (started, _) = browsers.start_folder(plan.id, false).await.unwrap();
+    let paths: Vec<_> = started.failures.iter().map(|f| f.path.as_str()).collect();
+    assert!(paths.contains(&"top/sub"), "{paths:?}");
+    assert!(paths.contains(&"top/sub/c.txt"), "{paths:?}");
+    assert!(paths.contains(&"top/sub/deep/d.txt"), "{paths:?}");
+    let summary = summary(&browsers, started.run).await;
+    assert_eq!(summary.done, 2, "{:?}", summary.failed);
+    assert_eq!(summary.failed.len(), started.failures.len());
+    assert_eq!(fs::read(remote.path().join("top/a.txt")).unwrap(), b"alpha");
+    assert_eq!(
+        fs::read(remote.path().join("top/sub")).unwrap(),
+        b"in the way"
+    );
+}
+
+#[tokio::test]
+async fn a_folder_the_device_has_no_room_for_asks_first_and_goes_when_told() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    let top = sample(local.path());
+    let server = TestSshServer::start().await;
+    server.serve_sftp(remote.path());
+    // Room for each file but not for the folder.
+    server.sftp_quirks().report_space(310_000 - 20_000, 1 << 30);
+    let browsers = FileBrowsers::new();
+    let (id, mut events) =
+        browsers.open(HOST, server.target(), known_hosts(), Some("/".into()), None);
+    assert!(matches!(
+        next(&mut events).await,
+        BrowserEvent::Connected { .. }
+    ));
+
+    let plan = browsers.plan_upload_folder(id, &top, "/").await.unwrap();
+    let short = plan.not_enough_space.expect("the folder does not fit");
+    assert_eq!((short.free, short.needed), (290_000, 300_023));
+
+    let refused = browsers.start_folder(plan.id, false).await;
+    assert!(
+        matches!(
+            refused,
+            Err(BrowseError::NoRoom {
+                free: 290_000,
+                needed: 300_023
+            })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(fs::read_dir(remote.path()).unwrap().count(), 0);
+
+    // The same plan, now yes anyway.
+    let (started, _) = browsers.start_folder(plan.id, true).await.unwrap();
+    let summary = summary(&browsers, started.run).await;
+    assert_eq!((summary.done, summary.failed.len()), (4, 0));
+    assert_eq!(tree(&remote.path().join("top")), tree(&top));
+}
+
+#[tokio::test]
+async fn a_folder_that_fits_is_not_asked_about() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    let top = sample(local.path());
+    let server = TestSshServer::start().await;
+    server.serve_sftp(remote.path());
+    server.sftp_quirks().report_space(1 << 20, 1 << 30);
+    let browsers = FileBrowsers::new();
+    let (id, mut events) =
+        browsers.open(HOST, server.target(), known_hosts(), Some("/".into()), None);
+    assert!(matches!(
+        next(&mut events).await,
+        BrowserEvent::Connected { .. }
+    ));
+    let plan = browsers.plan_upload_folder(id, &top, "/").await.unwrap();
+    assert!(plan.not_enough_space.is_none());
+}
+
+#[tokio::test]
+async fn over_scp_the_files_go_one_by_one_and_folders_inside_are_skipped() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    let top = sample(local.path());
+    let server = TestSshServer::start().await;
+    server.serve_scp(remote.path());
+    let browsers = FileBrowsers::new();
+    let (id, mut events) =
+        browsers.open(HOST, server.target(), known_hosts(), Some("/".into()), None);
+    assert!(matches!(
+        next(&mut events).await,
+        BrowserEvent::TransferOnly { .. }
+    ));
+
+    let plan = browsers.plan_upload_folder(id, &top, "/").await.unwrap();
+    assert_eq!((plan.files, plan.folders), (2, 0));
+    assert_eq!(plan.bytes, 300_005);
+    let mut skipped: Vec<_> = plan.skipped.iter().map(|s| s.path.as_str()).collect();
+    skipped.sort();
+    assert_eq!(skipped, ["empty", "sub"]);
+    assert!(plan.skipped[0].reason.contains("SCP"));
+    assert!(plan
+        .note
+        .as_deref()
+        .is_some_and(|note| note.contains("SCP")));
+
+    let (started, _) = browsers.start_folder(plan.id, false).await.unwrap();
+    let summary = summary(&browsers, started.run).await;
+    assert_eq!((summary.done, summary.failed.len()), (2, 0));
+    assert_eq!(summary.skipped.len(), 2);
+    assert_eq!(
+        tree(remote.path()).keys().collect::<Vec<_>>(),
+        ["a.txt", "b.bin"]
+    );
+
+    // A folder cannot be fetched: SCP cannot list it.
+    let into = TempDir::new().unwrap();
+    let refused = browsers
+        .plan_download_folder(id, "/", "top", into.path())
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(BrowseError::File(FileError::TransferOnly { .. }))
+        ),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_plan_is_used_once_and_only_the_core_decides_what_is_in_it() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    let top = sample(local.path());
+    let (_server, browsers, id) = connected(remote.path()).await;
+    let plan = browsers.plan_upload_folder(id, &top, "/").await.unwrap();
+    browsers.discard_plan(plan.id);
+    assert!(matches!(
+        browsers.start_folder(plan.id, false).await,
+        Err(BrowseError::BadName { .. })
+    ));
+    let plan = browsers.plan_upload_folder(id, &top, "/").await.unwrap();
+    browsers.start_folder(plan.id, false).await.unwrap();
+    assert!(browsers.start_folder(plan.id, false).await.is_err());
+    // Not a folder: refused when planning.
+    let file = top.join("a.txt");
+    assert!(matches!(
+        browsers.plan_upload_folder(id, &file, "/").await,
+        Err(BrowseError::BadName { .. })
+    ));
+}
