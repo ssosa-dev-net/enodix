@@ -188,7 +188,7 @@ impl SessionTarget {
         let (auth, jumps) = match self {
             Self::Ssh(target) => (Some(&mut target.auth), &mut target.jump_hosts),
             Self::Telnet(target) => (None, &mut target.jump_hosts),
-            Self::Serial(_) | Self::Local(_) => return Vec::new(),
+            Self::Serial(_) | Self::Local(_) | Self::SystemSsh(_) => return Vec::new(),
         };
         auth.into_iter()
             .chain(jumps.iter_mut().map(|jump| &mut jump.auth))
