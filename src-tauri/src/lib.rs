@@ -68,7 +68,8 @@ use enodix_core::session::{
     AgentForwardingQuestion, AlgorithmKind, AlgorithmLists, AutoReconnects, Consumer, ConsumerGone,
     ConsumerKey, ForwardStatus, HostKeyDecision, HostKeyQuestion, HostSession, HostWay,
     LoginAnswered, LoginPrompt, NegotiatedAlgorithms, OpenOptions, OutputOptions, QuestionId,
-    ReconnectRefused, Reconnection, SerialParameters, SerialPortInfo, SerialPorts, SerialTarget,
+    ReconnectRefused, Reconnection, RemoteForwardApprovals, RemoteForwardDecision,
+    RemoteForwardQuestion, SerialParameters, SerialPortInfo, SerialPorts, SerialTarget,
     SessionEvent, SessionId, SessionManager, SessionRecord, SessionRecords, SessionRelays,
     SessionState, SessionTarget, SshAgent, TerminalSize, TerminalType, TransferDirection,
     TransferRequest, TransferStatus, Transport, TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
@@ -3445,6 +3446,7 @@ async fn session_open(
     on_prompt: Channel<LoginPrompt>,
     on_host_key: Channel<HostKeyQuestion>,
     on_agent_forwarding: Channel<AgentForwardingQuestion>,
+    on_remote_forward: Channel<RemoteForwardQuestion>,
     on_algorithms: Channel<Vec<NegotiatedAlgorithms>>,
     on_log_failure: Channel<String>,
     on_backup: Channel<LoginBackupOutcome>,
@@ -3649,6 +3651,7 @@ async fn session_open(
             prompt: on_prompt,
             host_key: on_host_key,
             agent_forwarding: on_agent_forwarding,
+            remote_forward: on_remote_forward,
             algorithms: on_algorithms,
             log_failure: on_log_failure,
             backup: on_backup,
@@ -3992,6 +3995,8 @@ struct Channels {
     host_key: Channel<HostKeyQuestion>,
     /// Whether to forward the SSH agent, asked before connecting.
     agent_forwarding: Channel<AgentForwardingQuestion>,
+    /// Whether to open a remote forward (#126), asked before connecting.
+    remote_forward: Channel<RemoteForwardQuestion>,
     algorithms: Channel<Vec<NegotiatedAlgorithms>>,
     /// Why the session's log could not be written.
     log_failure: Channel<String>,
@@ -4037,6 +4042,7 @@ impl Consumer for Channels {
             SessionEvent::Prompt(prompt) => self.prompt.send(prompt),
             SessionEvent::HostKey(question) => self.host_key.send(question),
             SessionEvent::AgentForwarding(question) => self.agent_forwarding.send(question),
+            SessionEvent::RemoteForward(question) => self.remote_forward.send(question),
             SessionEvent::Algorithms(algorithms) => self.algorithms.send(algorithms),
             SessionEvent::LogFailed(failure) => self.log_failure.send(failure.to_string()),
             SessionEvent::Backup(outcome) => {
@@ -4167,6 +4173,7 @@ async fn session_reconnect(
     on_prompt: Channel<LoginPrompt>,
     on_host_key: Channel<HostKeyQuestion>,
     on_agent_forwarding: Channel<AgentForwardingQuestion>,
+    on_remote_forward: Channel<RemoteForwardQuestion>,
     on_algorithms: Channel<Vec<NegotiatedAlgorithms>>,
     on_log_failure: Channel<String>,
     on_backup: Channel<LoginBackupOutcome>,
@@ -4250,6 +4257,7 @@ async fn session_reconnect(
             prompt: on_prompt,
             host_key: on_host_key,
             agent_forwarding: on_agent_forwarding,
+            remote_forward: on_remote_forward,
             algorithms: on_algorithms,
             log_failure: on_log_failure,
             backup: on_backup,
@@ -4282,6 +4290,7 @@ async fn session_duplicate(
     on_prompt: Channel<LoginPrompt>,
     on_host_key: Channel<HostKeyQuestion>,
     on_agent_forwarding: Channel<AgentForwardingQuestion>,
+    on_remote_forward: Channel<RemoteForwardQuestion>,
     on_algorithms: Channel<Vec<NegotiatedAlgorithms>>,
     on_log_failure: Channel<String>,
     on_backup: Channel<LoginBackupOutcome>,
@@ -4304,6 +4313,7 @@ async fn session_duplicate(
             prompt: on_prompt,
             host_key: on_host_key,
             agent_forwarding: on_agent_forwarding,
+            remote_forward: on_remote_forward,
             algorithms: on_algorithms,
             log_failure: on_log_failure,
             backup: on_backup,
@@ -4856,6 +4866,19 @@ fn session_decide_agent_forwarding(
 ) -> Result<(), String> {
     manager
         .decide_agent_forwarding(SessionId(id), decision)
+        .map_err(|error| error.to_string())
+}
+
+/// Answers whether to open a remote forward (#126), as the session asked
+/// last (the approval store and its keying live in the core).
+#[tauri::command]
+fn session_decide_remote_forward(
+    manager: State<'_, SessionManager>,
+    id: u64,
+    decision: RemoteForwardDecision,
+) -> Result<(), String> {
+    manager
+        .decide_remote_forward(SessionId(id), decision)
         .map_err(|error| error.to_string())
 }
 
@@ -6073,6 +6096,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             };
             let manager = manager
                 .with_agent_approvals(AgentApprovals::in_data_folder(&data_folder))
+                // The remote forwards always opened, in
+                // remote_forwards.json (#126).
+                .with_remote_forward_approvals(RemoteForwardApprovals::in_data_folder(&data_folder))
                 // A workspace's CA file for telnet over TLS is approved
                 // in approvals.json (#133).
                 .with_approvals(Approvals::in_data_folder(&data_folder));
@@ -6465,6 +6491,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_answer,
             session_decide_host_key,
             session_decide_agent_forwarding,
+            session_decide_remote_forward,
             session_decide_login_backup,
             platform_approve,
             session_acknowledge,

@@ -41,9 +41,12 @@
   function describe(status: ForwardStatus): string {
     if (status.state === "listening") {
       const where = forwardAddress(status);
+      const to = status.spec.split(":").slice(-2).join(" port ");
       const kind = status.spec.startsWith("D")
         ? `SOCKS5 proxy on ${where}`
-        : `${where} reaches ${status.spec.split(":").slice(-2).join(" port ")}`;
+        : status.spec.startsWith("R")
+          ? `The device's ${where} reaches ${to} from this computer`
+          : `${where} reaches ${to}`;
       return status.lastFailure
         ? `${kind}. Last failure: ${status.lastFailure}`
         : kind;
@@ -54,7 +57,10 @@
 
   let markerTitle = $derived(
     own.map((f) => `${f.name} (${f.spec}): ${describe(f)}`).join("\n") +
-      "\nAny program on this computer can use a forwarded port while it is open.",
+      "\nAny program on this computer can use a forwarded port while it is open." +
+      (own.some((f) => f.spec.startsWith("R"))
+        ? "\nA remote forward (R) lets the device reach a service through this computer."
+        : ""),
   );
 
   async function stop(id: number, name: string) {
@@ -110,8 +116,9 @@
         <h3>Port forwards</h3>
         <p class="note">
           Any program on this computer can use a forwarded port while it is
-          open. Forwards are set per host in the workspace (<code>forwards</code
-          >).
+          open; a remote forward (<code>R</code>) lets the device reach a
+          service through this computer. Forwards are set per host in the
+          workspace (<code>forwards</code>).
         </p>
         {#each sessions as session (session.id)}
           <section>

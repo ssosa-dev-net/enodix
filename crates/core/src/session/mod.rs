@@ -26,6 +26,7 @@ mod record;
 mod recording;
 mod relay;
 mod relays;
+mod remote_approval;
 mod serial;
 mod ssh;
 mod system_ssh;
@@ -87,6 +88,9 @@ pub use passphrase::{
 pub use record::{SessionRecord, SessionRecords};
 pub use relay::{Attached, Consumer, ConsumerGone, ConsumerKey, HandoverError, Relay, Reported};
 pub use relays::SessionRelays;
+pub use remote_approval::{
+    RemoteForwardApprovals, RemoteForwardDecision, RemoteForwardKey, RemoteForwardQuestion,
+};
 pub use serial::{
     PortNameRule, SerialLine, SerialParameters, SerialPortInfo, SerialPortKind, SerialPorts,
     SerialTarget, SystemSerialPorts, BREAK_DURATION, MAX_PORT_NAME_LEN, SERIAL_POLL,
@@ -519,6 +523,12 @@ pub enum SessionEvent {
     /// Nothing is sent to the device until
     /// [`SessionManager::decide_agent_forwarding`] (or closing) decides.
     AgentForwarding(AgentForwardingQuestion),
+    /// Before connecting, a session to a workspace host with a remote port
+    /// forward (`R`, #126) asks whether to open it, once per forward,
+    /// unless the user has approved it for this host or answered for this
+    /// session already. Nothing is sent to the device until
+    /// [`SessionManager::decide_remote_forward`] (or closing) decides.
+    RemoteForward(RemoteForwardQuestion),
     /// The algorithms each connection of the session agreed on, in connect
     /// order (jump hosts first, the device last). Sent once, just before
     /// [`SessionState::Connected`]; a session using any of the outdated
@@ -1347,6 +1357,8 @@ struct Inner {
     serial_ports: Arc<dyn SerialPorts>,
     /// The hosts the user always forwards the agent to.
     agent_approvals: AgentApprovals,
+    /// The remote forwards the user always opens (#126).
+    remote_approvals: RemoteForwardApprovals,
     /// The CA files of telnet over TLS the user approved (#133).
     approvals: crate::approvals::Approvals,
     /// Every session not discarded, open or closed.
@@ -1409,6 +1421,9 @@ struct Entry {
     agent_answer: Arc<Mutex<Option<agent_approval::TabAnswer>>>,
     /// Whether this connection forwards the agent, once settled.
     agent_live: Arc<AtomicBool>,
+    /// What the tab answered about its remote forwards, for its
+    /// reconnects (#126).
+    remote_answers: remote_approval::TabAnswers,
     /// For a second channel: whether it asks the device to forward the
     /// agent on it (as its session's connection does). A duplicated
     /// terminal does; the channel a backup on login runs on does not.
@@ -1539,6 +1554,7 @@ impl SessionManager {
                 known_hosts,
                 serial_ports,
                 agent_approvals: AgentApprovals::in_memory(),
+                remote_approvals: RemoteForwardApprovals::in_memory(),
                 approvals: crate::approvals::Approvals::in_memory(),
                 sessions: Mutex::default(),
                 group_line: Mutex::default(),
@@ -1568,6 +1584,16 @@ impl SessionManager {
         Arc::get_mut(&mut self.inner)
             .expect("agent approvals are set on a new manager")
             .agent_approvals = approvals;
+        self
+    }
+
+    /// This manager, keeping the remote forwards the user always opens in
+    /// `approvals` (by default, in memory only). Call it on a new manager,
+    /// before cloning it.
+    pub fn with_remote_forward_approvals(mut self, approvals: RemoteForwardApprovals) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("remote forward approvals are set on a new manager")
+            .remote_approvals = approvals;
         self
     }
 
@@ -1840,6 +1866,7 @@ impl SessionManager {
                 channel_of,
                 agent_answer: Arc::new(Mutex::new(agent_answer)),
                 agent_live: Arc::new(AtomicBool::new(false)),
+                remote_answers: remote_approval::TabAnswers::default(),
                 channel_agent,
                 open: None,
                 connection: 0,
@@ -2224,11 +2251,43 @@ impl SessionManager {
             entry.options.encoding
         };
         entry.encoding = encoding;
-        let forward_options = if channel {
+        let mut forward_options = if channel {
             Vec::new()
         } else {
             entry.options.forwards.clone()
         };
+        // A remote forward lets the device reach this computer: one from a
+        // workspace host is requested only once the user approves it (on
+        // connecting, each in turn); a session opened by its target alone
+        // requests none (#126).
+        let mut remote_gates = Vec::new();
+        match (&entry.target, &entry.origin) {
+            (SessionTarget::Ssh(ssh), Some(origin)) => {
+                for forward in forward_options.iter().filter(|f| f.is_remote()) {
+                    remote_gates.push((
+                        forward.name.clone(),
+                        remote_approval::Gate {
+                            key: RemoteForwardKey {
+                                workspace: origin.workspace_identity(),
+                                host: origin.host().to_string(),
+                                address: ssh.host.clone(),
+                                port: ssh.port,
+                                forward: forward.spec(),
+                            },
+                            question: RemoteForwardQuestion::about(
+                                origin.name(),
+                                &ssh.host,
+                                ssh.port,
+                                forward,
+                            ),
+                            approvals: self.inner.remote_approvals.clone(),
+                            answers: entry.remote_answers.clone(),
+                        },
+                    ));
+                }
+            }
+            _ => forward_options.retain(|f| !f.is_remote()),
+        }
         // A session to a workspace host whose settings ask to forward the
         // agent settles it with the user before connecting; one opened by
         // its target alone forwards only if its options say so in so many
@@ -2323,6 +2382,14 @@ impl SessionManager {
                         target.agent_forwarding &= forward_unasked;
                     }
                     agent_live.store(target.agent_forwarding, Ordering::Release);
+                    for (name, gate) in remote_gates {
+                        let Some(open) = gate.settle(&mut link).await else {
+                            break 'ssh CloseReason::ClosedLocally;
+                        };
+                        if !open {
+                            link.forward_options.retain(|f| f.name != name);
+                        }
+                    }
                     ssh::run(target, known_hosts, &mut link).await
                 }
                 SessionTarget::Telnet(target) => {
@@ -2667,6 +2734,21 @@ impl SessionManager {
         self.send(id, Command::AgentForwarding(decision))
     }
 
+    /// Answers the last [`SessionEvent::RemoteForward`] question.
+    pub fn decide_remote_forward(
+        &self,
+        id: SessionId,
+        decision: RemoteForwardDecision,
+    ) -> Result<(), SessionError> {
+        self.send(id, Command::RemoteForward(decision))
+    }
+
+    /// The remote forwards its sessions always open (shared: the same
+    /// store, not a copy).
+    pub fn remote_forward_approvals(&self) -> RemoteForwardApprovals {
+        self.inner.remote_approvals.clone()
+    }
+
     /// Decides the [`SessionEvent::HostKey`] question waiting, whichever it
     /// is: for a program deciding what it was just asked. A person's
     /// decisions go through [`Self::decide_host_key_question`].
@@ -2879,6 +2961,8 @@ enum Command {
     HostKey(Reply<HostKeyDecision>),
     /// The answer about forwarding the agent.
     AgentForwarding(AgentForwardingDecision),
+    /// The answer about opening a remote forward.
+    RemoteForward(RemoteForwardDecision),
     /// A break on a serial line.
     Break,
     /// Another shell on this session's SSH connection, for a second
@@ -3025,6 +3109,7 @@ impl Link {
                 // Not connected: a second channel cannot open yet.
                 Command::Write(_)
                 | Command::AgentForwarding(_)
+                | Command::RemoteForward(_)
                 | Command::Break
                 | Command::OpenChannel { .. }
                 | Command::Transfer { .. }
@@ -3173,6 +3258,41 @@ impl Link {
         &mut self,
         question: AgentForwardingQuestion,
     ) -> Option<AgentForwardingDecision> {
+        self.ask_before_connecting(
+            SessionEvent::AgentForwarding(question),
+            |command| match command {
+                Command::AgentForwarding(decision) => Some(*decision),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    /// Asks whether to open a remote forward and waits for the answer,
+    /// before anything is sent to the device, as
+    /// [`Link::ask_agent_forwarding`] does.
+    async fn ask_remote_forward(
+        &mut self,
+        question: RemoteForwardQuestion,
+    ) -> Option<RemoteForwardDecision> {
+        self.ask_before_connecting(
+            SessionEvent::RemoteForward(question),
+            |command| match command {
+                Command::RemoteForward(decision) => Some(*decision),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    /// Sends `question` and waits for the command `answer` takes. Input
+    /// typed meanwhile is dropped; resizes are remembered. `None`: the
+    /// session was closed.
+    async fn ask_before_connecting<T>(
+        &mut self,
+        question: SessionEvent,
+        answer: impl Fn(&Command) -> Option<T>,
+    ) -> Option<T> {
         // Answers sent before this question was asked were not about it.
         while let Ok(command) = self.commands.try_recv() {
             match command {
@@ -3181,12 +3301,13 @@ impl Link {
                 _ => {}
             }
         }
-        self.events
-            .send(SessionEvent::AgentForwarding(question))
-            .ok()?;
+        self.events.send(question).ok()?;
         loop {
-            match self.command().await {
-                Command::AgentForwarding(decision) => return Some(decision),
+            let command = self.command().await;
+            if let Some(answer) = answer(&command) {
+                return Some(answer);
+            }
+            match command {
                 Command::Close => return None,
                 Command::Resize(size) => self.size = size,
                 _ => {}

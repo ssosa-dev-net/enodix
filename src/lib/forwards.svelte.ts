@@ -1,5 +1,6 @@
-// Port forwards of the open sessions (#21): local ones (`ssh -L`) and
-// SOCKS5 proxies (`ssh -D`), set per host in the workspace. The core opens
+// Port forwards of the open sessions (#21): local ones (`ssh -L`), SOCKS5
+// proxies (`ssh -D`) and remote ones (`ssh -R`, #126: the address is the
+// device's), set per host in the workspace. The core opens
 // them with each SSH session; this keeps the window's view of every open
 // one, asked again whenever any session's forwards change.
 
@@ -9,7 +10,7 @@ import { listen } from "@tauri-apps/api/event";
 /** A forward of an open session, as the core reports it. */
 export type ForwardStatus = {
   name: string;
-  /** As written: `L 8443:10.0.0.1:443`, `D 1080`. */
+  /** As written: `L 8443:10.0.0.1:443`, `D 1080`, `R 8080:127.0.0.1:80`. */
   spec: string;
   /** Why the last connection through it could not be carried, if one. */
   lastFailure: string | null;

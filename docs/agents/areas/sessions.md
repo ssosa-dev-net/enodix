@@ -2095,7 +2095,7 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   `forwards_list` (with the record's name/title) and calls
   `forward_stop`. Limits: forwards share the terminal's connection, so a
   paused terminal (flow control, the russh quirk above) pauses them; no
-  `ssh -R`; no forward without a terminal; no question before opening one
+  remote SOCKS or streamlocal; no forward without a terminal; no question before opening one
   on a production host (they are set in the workspace on purpose; the
   trust page warns that any local program can use them). Tests:
   `tests/port_forwards.rs` (local, SOCKS by address and name, a SOCKS
@@ -2108,6 +2108,89 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   port of the test's own and `D 0`: **Forwarding 2**, the list with where
   each listens, a connection through each, **Stop**, all gone when the
   session closes). Not tried on a real device.
+
+- Remote forwards (#126 part 1, `ssh -R`). `ForwardKind::Remote { host,
+  port }` (the local target); `PortForward.bind`/`port` are the device's
+  listen address and port. `PortForward::parse("R [b:]p:[h:]hp")`: two
+  parts = `port:hostport` to `127.0.0.1` (`LOOPBACK_TARGET`); three =
+  `port:host:hostport` when the first is a number, else
+  `bind:port:hostport`; four = `bind:port:host:hostport`. Helpers:
+  `is_remote`, `listen_text` (`*` for 0.0.0.0), `reaches_loopback`
+  (`localhost` or a loopback IP), `remote_bind_address` (what is sent, as
+  OpenSSH sends it: `localhost` for 127.0.0.1, `""` for `*`), `names_bind`
+  (whether a `forwarded-tcpip`'s connected address is that bind: the sent
+  text, the same IP, any loopback for a loopback bind, any unspecified
+  for `*`). In `Forwards::start` a remote one is `request`ed instead of
+  bound: registered in `Inner.requested` first (so a channel right after
+  the grant is matched), then `DeviceConnection::tcpip_forward` (within
+  the connect timeout; `RequestDenied` → "it does not allow it, or the port
+  is taken there") → `Listening { address: bind, port: given }` (the
+  device's pick for port 0) or `Failed { "the device would not listen on
+  …" }`. The device's `Client` (only a terminal's device connection: jump
+  hosts and file connections get `None`) holds a `Weak<Forwards>`
+  (`Hop.remote_forwards`, passed `open_shell` → `connect_device`);
+  `server_channel_open_forwarded_tcpip` hands the channel and its
+  `ChannelOpenHandle` to `Forwards::forwarded`, which gives it to the
+  `Requested` whose port and bind match, else hands it back to be rejected
+  `AdministrativelyProhibited` (russh's default would accept any). Each
+  remote forward's task (`serve_remote`) connects to the target within the
+  connect timeout, then accepts (or rejects `ConnectFailed` and sets
+  `last_failure` "this computer could not reach H port P (nothing listens
+  there | …)") and `tunnel::pump`s. `stop_forward` drops it from
+  `requested` first, aborts the task, then `cancel_tcpip_forward` (best
+  effort); `end` clears `requested` and the device. Approval
+  (`session/remote_approval.rs`, modelled on `agent_approval.rs`, whose
+  file store is now the generic `KeptKeys<K>` both use): in
+  `SessionManager::start`, an SSH session with a `HostOrigin` gets a
+  `remote_approval::Gate` per remote forward (`RemoteForwardKey {
+  workspace, host, address, port, forward: spec }`); a session without
+  one (`open`, `open_with`, quick connect, jobs) has its remote forwards
+  dropped, never requested. The gates settle after the agent's, before
+  `ssh::run`: approved in `<data folder>/remote_forwards.json`
+  (`RemoteForwardApprovals::in_data_folder`, the shell's; in memory unless
+  `SessionManager::with_remote_forward_approvals`) → open; else the tab's
+  answer (`Entry.remote_answers`, a list per key, kept over reconnects; a
+  duplicate opens no forwards anyway); else `SessionEvent::RemoteForward(
+  RemoteForwardQuestion { name, host, port, forward, spec, listenAddress,
+  listenPort, listenLoopback, toHost, toPort, toLoopback })`, answered
+  with `SessionManager::decide_remote_forward(id, RemoteForwardDecision::
+  DoNotOpen | OpenThisSession | AlwaysOpen)`; closing meanwhile =
+  `ClosedLocally`. A denied forward is removed from `Link.forward_options`
+  (not listed at all). `Link::ask_remote_forward` and
+  `ask_agent_forwarding` share `ask_before_connecting`. Jobs answer
+  `DoNotOpen`. Shell: `onRemoteForward` channel on `session_open` /
+  `session_reconnect` / `session_duplicate` / `session_attach` and the
+  session window's attach, `session_decide_remote_forward`.
+  `TerminalSession` shows `RemoteForwardCheck.svelte`
+  (`[data-remote-question=<forward name>]`, `[data-remote-question-listen]`,
+  `[data-remote-question-target]`, warnings `[data-remote-question-elsewhere]`
+  (target not this computer) and `[data-remote-question-open]` (device
+  bind not loopback), buttons `[data-decision=doNotOpen|openThisSession|
+  alwaysOpen]`; "do not open" has focus, Escape answers it).
+  `ForwardsMarker` lists an `R` row as "The device's A:P reaches H port P
+  from this computer". Tests: `tests/remote_forwards.rs` (the question's
+  fields and order, both ways through an approved forward (directly and
+  with the shell's `remote` command), a denied forward never requested and
+  its channel refused, kept over a reconnect, a session by target alone
+  requesting none, unexpected channels (other port, other address,
+  `remote unasked`) refused and a stopped forward cancelled, the carried
+  connection closed with the session and port 0, "always" across a new
+  manager and asking again for a changed forward, closing at the
+  question, workspace parsing); parse unit tests in `forward.rs`;
+  `RemoteForwardCheck.test.ts`. The test server grants `tcpip-forward`
+  (port 0 → 41000+n; nothing listens), records it
+  (`TestSshServer::remote_forwards`, `remote_forward_requests`), opens
+  `forwarded-tcpip` channels with `open_forwarded(address, port)` and
+  the shell's `remote PORT TEXT` (prints `remote: <banner> <echo>`,
+  `remote: refused`, `remote: not forwarded`; `remote unasked PORT`).
+  Smoke: after the agent forwarding steps (`R 8022:<a port of the
+  test's own>`: the question's two ends before the login, Escape, then
+  Open for this session, **Forwarding 1**, the row, `remote 8022 hello`
+  through it, nothing written down). Written without a smoke run (the
+  lane was told not to run one): the first CI run is its first. Not tried
+  on a real device: a device naming its connected address differently
+  from the request (beyond the loopback / unspecified equivalences) has
+  its channels refused.
 
 ## Local shell (#22)
 

@@ -36,6 +36,7 @@
   import HexView from "./HexView.svelte";
   import { highlighting, highlightTerminal } from "./highlight.svelte";
   import AgentForwardingCheck from "./AgentForwardingCheck.svelte";
+  import RemoteForwardCheck from "./RemoteForwardCheck.svelte";
   import LoginBackupCheck from "./LoginBackupCheck.svelte";
   import HostKeyCheck from "./HostKeyCheck.svelte";
   import LogTicketQuestion from "./LogTicketQuestion.svelte";
@@ -105,6 +106,8 @@
     stopAutoReconnect,
     type AgentForwardingDecision,
     type AgentForwardingQuestion,
+    type RemoteForwardDecision,
+    type RemoteForwardQuestion,
     logTicketNeeded,
     type HostKeyDecision,
     type HostKeyQuestion,
@@ -287,6 +290,7 @@
       prompt ||
       hostKey ||
       agentQuestion ||
+      remoteQuestion ||
       addressQuestion ||
       pasteQuestion ||
       stepsQuestion ||
@@ -365,6 +369,10 @@
   } | null>(null);
   let agentQuestion = $state<{
     question: AgentForwardingQuestion;
+    key: number;
+  } | null>(null);
+  let remoteQuestion = $state<{
+    question: RemoteForwardQuestion;
     key: number;
   } | null>(null);
   /** What each connection agreed on, jump hosts first. */
@@ -776,6 +784,12 @@
     xterm?.focus();
   }
 
+  function decideRemoteForward(decision: RemoteForwardDecision) {
+    session?.decideRemoteForward(decision);
+    remoteQuestion = null;
+    xterm?.focus();
+  }
+
   function answer(answers: string[]) {
     if (prompt) session?.answer(prompt.prompt.id, answers);
     prompt = null;
@@ -885,6 +899,7 @@
     addressQuestion = null;
     vaultQuestion = null;
     agentQuestion = null;
+    remoteQuestion = null;
     algorithms = [];
     bannerShown = false;
     logFailure = null;
@@ -1054,6 +1069,7 @@
       !prompt &&
       !hostKey &&
       !agentQuestion &&
+      !remoteQuestion &&
       !addressQuestion &&
       !closedCard &&
       !searching &&
@@ -2156,6 +2172,7 @@
                     prompt = null;
                     hostKey = null;
                     agentQuestion = null;
+                    remoteQuestion = null;
                   }
                   // Nothing is pasted into a session that ended.
                   if (state.state === "closed" && pasteQuestion) {
@@ -2175,6 +2192,8 @@
                   (hostKey = { question, key: ++prompts }),
                 onAgentForwarding: (question) =>
                   (agentQuestion = { question, key: ++prompts }),
+                onRemoteForward: (question) =>
+                  (remoteQuestion = { question, key: ++prompts }),
                 onAlgorithms: (agreed) => (algorithms = agreed),
                 onLogFailure: (reason) => (logFailure = reason),
                 onBackup: (outcome) => {
@@ -2838,6 +2857,15 @@
           question={agentQuestion.question}
           ready={session !== null}
           ondecide={decideAgentForwarding}
+        />
+      {/key}
+    {/if}
+    {#if remoteQuestion}
+      {#key remoteQuestion.key}
+        <RemoteForwardCheck
+          question={remoteQuestion.question}
+          ready={session !== null}
+          ondecide={decideRemoteForward}
         />
       {/key}
     {/if}

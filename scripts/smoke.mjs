@@ -18686,6 +18686,115 @@ async function screensOf080({
   await removeHost(agentHost);
   rmSync(agentFile, { force: true });
 
+  // ---- A remote forward (#126): asked on this computer before the device
+  // is asked to listen; once approved, a connection the device takes
+  // (the test shell's `remote` command) reaches a service of the test's own.
+  const remoteFile = join(appData, "remote_forwards.json");
+  rmSync(remoteFile, { force: true });
+  const service = createTcpServer((socket) => {
+    socket.write("remote-target-ok\n");
+    socket.pipe(socket);
+  });
+  await new Promise((resolve) => service.listen(0, "127.0.0.1", resolve));
+  const servicePort = service.address().port;
+  try {
+    const remoteHost = await labHost(
+      "rfwd-r1",
+      `forwards:\n  back: R 8022:${servicePort}\n`,
+    );
+    const remoteQuestion = async () => {
+      await doubleClick(remoteHost.row);
+      await until("the remote forward question", () =>
+        exists(
+          `${SHOWN_SESSION} [data-remote-question=back] [data-decision=doNotOpen]:not(:disabled)`,
+        ),
+      );
+    };
+    await remoteQuestion();
+    const listen = await text(`${SHOWN_SESSION} [data-remote-question-listen]`);
+    const reaches = await text(
+      `${SHOWN_SESSION} [data-remote-question-target]`,
+    );
+    if (
+      listen.trim() !== "127.0.0.1:8022" ||
+      reaches.trim() !== `127.0.0.1:${servicePort}`
+    ) {
+      fail(
+        `the remote forward question names ${JSON.stringify(listen)} and ${JSON.stringify(reaches)}`,
+      );
+    }
+    if (
+      (await status()) === "Connected" ||
+      (await screen()).includes("test-ssh$")
+    ) {
+      fail("the remote forward question came after the session connected");
+    }
+    await reachable(
+      evaluate,
+      `${SHOWN_SESSION} [data-decision=openThisSession]`,
+    );
+    await screenshot("remote-forward-question");
+    await until("the safe answer focused", () =>
+      evaluate(`document.activeElement?.dataset.decision === "doNotOpen"`),
+    );
+    await pressKey(evaluate, "Escape");
+    await connected();
+    if (await exists(shown("[data-forwards-marker]"))) {
+      fail("a declined remote forward was opened");
+    }
+    await type("remote 8022 hi\r");
+    await until("the device has no forward", async () =>
+      (await screen()).includes("remote: not forwarded"),
+    );
+    step(
+      "the remote forward question showed where the device listens and what it reaches before connecting; Escape connected without it",
+    );
+    await closeShown();
+
+    await remoteQuestion();
+    await mouseClick(
+      evaluate,
+      `${SHOWN_SESSION} [data-decision=openThisSession]`,
+    );
+    await connected();
+    const remoteMarker = shown("[data-forwards-marker]");
+    await until(
+      "the Forwarding 1 marker",
+      async () =>
+        (await exists(remoteMarker)) &&
+        (await text(remoteMarker)).trim() === "Forwarding 1",
+    );
+    await mouseClick(evaluate, remoteMarker);
+    const row = await until("the remote forward listed", () =>
+      evaluate(
+        `document.querySelector("[data-forwards-panel] [data-forward-row=back][data-forward-state=listening]")?.textContent ?? null`,
+      ),
+    );
+    if (
+      !row.includes(
+        `The device's 127.0.0.1:8022 reaches 127.0.0.1 port ${servicePort}`,
+      )
+    ) {
+      fail(`the remote forward is listed as ${JSON.stringify(row)}`);
+    }
+    await pressKey(evaluate, "Escape");
+    await type("remote 8022 hello\r");
+    await until("the device reached the service", async () =>
+      (await screen()).includes("remote: remote-target-ok hello"),
+    );
+    if (existsSync(remoteFile)) {
+      fail("Open for this session was written down");
+    }
+    step(
+      "Open for this session opened the remote forward (Forwarding 1, listed as the device's); the device reached a service here through it",
+    );
+    await closeShown();
+    await removeHost(remoteHost);
+  } finally {
+    service.close();
+    rmSync(remoteFile, { force: true });
+  }
+
   // ---- Automatic reconnect (#24): the closed bar counts down and tries.
   const autoHost = await labHost("auto-r1", "auto_reconnect: true\n");
   await doubleClick(autoHost.row);

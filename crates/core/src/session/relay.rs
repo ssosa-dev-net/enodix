@@ -114,6 +114,7 @@ impl Reported {
             | SessionEvent::Prompt(_)
             | SessionEvent::HostKey(_)
             | SessionEvent::AgentForwarding(_)
+            | SessionEvent::RemoteForward(_)
             | SessionEvent::Forwards(_)
             | SessionEvent::Transfer(_)
             | SessionEvent::ZmodemOffer(_)

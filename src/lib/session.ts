@@ -291,6 +291,40 @@ export interface AgentForwardingQuestion {
 export type AgentForwardingDecision =
   "withoutForwarding" | "forwardThisSession" | "alwaysForward";
 
+/**
+ * A remote port forward (`R`, #126) of a workspace host that the user has not
+ * approved: the device would listen and reach a service on this computer's
+ * side. Nothing reaches the device until answered.
+ */
+export interface RemoteForwardQuestion {
+  /** The host's name in the workspace. */
+  name: string;
+  /** The address and port connected to. */
+  host: string;
+  port: number;
+  /** The forward's name in the workspace, and as written. */
+  forward: string;
+  spec: string;
+  /** Where the device listens (`*`: every address; port 0: one it picks). */
+  listenAddress: string;
+  listenPort: number;
+  /** Whether the device listens on its loopback address only. */
+  listenLoopback: boolean;
+  /** The service the device reaches through this computer. */
+  toHost: string;
+  toPort: number;
+  /** Whether that service is on this computer itself. */
+  toLoopback: boolean;
+}
+
+/**
+ * The answer: connect without it (the default, and what closing the question
+ * means), open it for this tab until it is closed, or always open it for this
+ * host (kept on this computer).
+ */
+export type RemoteForwardDecision =
+  "doNotOpen" | "openThisSession" | "alwaysOpen";
+
 /** A new id for one paste: every line of it carries the id, so the core can
  * refuse the rest of a paste whose first line stopped a snippet's steps. */
 export const newPasteId = (): number => Math.floor(Math.random() * 2 ** 47) + 1;
@@ -333,6 +367,8 @@ export interface Session {
   decideHostKey(question: number, decision: HostKeyDecision): void;
   /** Answers `onAgentForwarding`'s question. */
   decideAgentForwarding(decision: AgentForwardingDecision): void;
+  /** Answers `onRemoteForward`'s question. */
+  decideRemoteForward(decision: RemoteForwardDecision): void;
   /** Answers the backup on login's question (`asking`). */
   decideLoginBackup(decision: LoginBackupDecision): void;
   resize(size: TerminalSize): void;
@@ -503,6 +539,12 @@ export interface SessionHandlers {
    */
   onAgentForwarding: (question: AgentForwardingQuestion) => void;
   /**
+   * Whether to open a remote forward (`Session.decideRemoteForward`), asked
+   * before connecting, once per forward; nothing reaches the device
+   * meanwhile.
+   */
+  onRemoteForward: (question: RemoteForwardQuestion) => void;
+  /**
    * What each connection agreed on (jump hosts first), just before the
    * session is connected.
    */
@@ -625,6 +667,9 @@ function channels(handlers: SessionHandlers) {
     onAgentForwarding: new Channel<AgentForwardingQuestion>(
       handlers.onAgentForwarding,
     ),
+    onRemoteForward: new Channel<RemoteForwardQuestion>(
+      handlers.onRemoteForward,
+    ),
     onAlgorithms: new Channel<NegotiatedAlgorithms[]>(handlers.onAlgorithms),
     onLogFailure: new Channel<string>(handlers.onLogFailure),
     onBackup: new Channel<LoginBackupOutcome>(handlers.onBackup),
@@ -652,13 +697,15 @@ function channels(handlers: SessionHandlers) {
 /** The channels alone, as a command takes them. */
 function eventsOf(current: ReturnType<typeof channels>) {
   const { onOutput, onState, onPrompt, onHostKey, onAlgorithms } = current;
-  const { onAgentForwarding, onLogFailure, onBackup } = current;
+  const { onAgentForwarding, onRemoteForward, onLogFailure, onBackup } =
+    current;
   return {
     onOutput,
     onState,
     onPrompt,
     onHostKey,
     onAgentForwarding,
+    onRemoteForward,
     onAlgorithms,
     onLogFailure,
     onBackup,
@@ -899,6 +946,8 @@ export async function openSession(
       send(id, "session_decide_host_key", { question, decision }),
     decideAgentForwarding: (decision) =>
       send(id, "session_decide_agent_forwarding", { decision }),
+    decideRemoteForward: (decision) =>
+      send(id, "session_decide_remote_forward", { decision }),
     decideLoginBackup: (decision) =>
       send(id, "session_decide_login_backup", { decision }),
     resize: (size) => send(id, "session_resize", { size }),

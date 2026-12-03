@@ -698,6 +698,7 @@ with other text, at most 1024 bytes at once).
 | A tunnel for a script                  | A script, through `enodix-cli tunnel`                                | Listens on `127.0.0.1`; reaches the device through the jump hosts |
 | A system ssh tab behind jump hosts     | You, with **Open with the system ssh**                                | Each jump host in turn; a port on `127.0.0.1` that takes one connection, to the device through the last one |
 | A port forward                         | You, by opening a session to a host that sets `forwards`             | Listens on `127.0.0.1` (or `::1`) only; reaches what the device reaches |
+| A remote port forward (`R`)            | You, by approving it in the session's pane (for the session, or always) | The device listens; each connection it takes reaches the service the forward names, as this computer reaches it |
 | The TFTP server                        | You, with **Start** in its panel                                      | Listens on the address you chose (UDP, port 69 by default), for 30 minutes unless you say otherwise, at most 2 hours; answers only the open sessions' devices unless you tick **Answer any address** |
 | The Python setup                       | You, after confirming its list                                        | The package index, only for libraries you ticked               |
 | A web link, a release's page           | You, with a click                                                     | Your web browser opens it, not the app                         |
@@ -789,6 +790,18 @@ the device until a program connects; then the device opens the connection, as
 computer can connect to its port**, and reach through the device whatever the
 device can reach. A workspace from someone else can set forwards: read it
 first (below).
+
+A remote forward (`R`) makes the device listen instead, and carries each
+connection it takes there to a service this computer reaches: this computer
+by default, or another machine the forward names. A workspace's remote
+forward only asks: the session's pane shows where the device would listen
+and the exact service it would reach before anything reaches the device,
+and warns when that service is not this computer or the device would listen
+beyond its loopback address. Nothing is requested unless you say so on this
+computer, for the session or always (kept in the app's data folder, never
+in the workspace, for that forward of that host at that address only). The
+app accepts only the connections the device sends for a forward it asked
+for and refuses any other, and closes them all with the session.
 
 ### The TFTP server
 
@@ -1055,8 +1068,9 @@ check imports nothing before it has taken that folder off Python's path.
   the port forwards of open sessions and the one-connection port of a
   system ssh tab behind jump hosts (all on `127.0.0.1`; a forward may use
   `::1`).
-- It does not forward X11 to devices, nor ports from a device back to this
-  computer (`ssh -R`). It forwards your SSH agent only to a host whose
+- It does not forward X11 to devices. It forwards ports from a device back
+  to this computer (`ssh -R`) only for a remote forward you approved on this
+  computer, in the session's pane before it logs in. It forwards your SSH agent only to a host whose
   **Agent forwarding** setting asks for it (off by default) and only once
   you have said yes on this computer, in the session's pane before it logs
   in: for that session, or always for that host at that address. It shows
@@ -1080,7 +1094,9 @@ check imports nothing before it has taken that folder off Python's path.
   send a host's address and other fields to that address when you click
   them. Its jump hosts are machines your sessions pass through, and they
   get the jump host's login. Its port forwards open ports on this computer
-  while a session to the host is open. Its **Agent forwarding** setting
+  while a session to the host is open. Its remote forwards only ask: one
+  would let the device reach a service through this computer, and it opens
+  only once you say so on this computer. Its **Agent forwarding** setting
   only asks: a session to such a host asks you before the login whether to
   forward your SSH agent, and nothing is forwarded unless you say so on
   this computer (an "always" is kept in the app's data folder, never in the

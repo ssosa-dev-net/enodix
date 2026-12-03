@@ -22,8 +22,8 @@ use crate::files::Hashes;
 use crate::logging::PlainText;
 use crate::session::{
     AgentForwardingDecision, CloseReason, HostKeyDecision, HostKeyQuestion, HostSession,
-    LoginPrompt, OpenError, OpenOptions, SessionEvent, SessionEvents, SessionId, SessionManager,
-    SessionState, SessionTarget, SshTarget, TerminalSize,
+    LoginPrompt, OpenError, OpenOptions, RemoteForwardDecision, SessionEvent, SessionEvents,
+    SessionId, SessionManager, SessionState, SessionTarget, SshTarget, TerminalSize,
 };
 use crate::workspace::HostId;
 
@@ -1667,6 +1667,12 @@ impl HostRunner {
                     let _ = self
                         .manager
                         .decide_agent_forwarding(id, AgentForwardingDecision::WithoutForwarding);
+                }
+                // Nor does it open remote forwards (it opens no forwards).
+                Some(SessionEvent::RemoteForward(_)) => {
+                    let _ = self
+                        .manager
+                        .decide_remote_forward(id, RemoteForwardDecision::DoNotOpen);
                 }
                 Some(
                     SessionEvent::Algorithms(_)

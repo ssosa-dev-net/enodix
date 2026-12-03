@@ -67,53 +67,98 @@ pub enum AgentForwardingDecision {
 /// handle to the same approvals.
 #[derive(Clone)]
 pub struct AgentApprovals {
-    store: Arc<Mutex<Store>>,
-}
-
-enum Store {
-    File(PathBuf),
-    Memory(Vec<AgentForwardingKey>),
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct Approvals {
-    /// Each host the agent is always forwarded to.
-    #[serde(default)]
-    always: Vec<AgentForwardingKey>,
+    kept: KeptKeys<AgentForwardingKey>,
 }
 
 impl AgentApprovals {
     /// The approvals kept in `data_folder` (the per-user application data
     /// folder). The file is created when the first one is remembered.
     pub fn in_data_folder(data_folder: &Path) -> Self {
-        Self::with(Store::File(data_folder.join(FILE_NAME)))
+        Self {
+            kept: KeptKeys::in_file(data_folder.join(FILE_NAME)),
+        }
     }
 
     /// Approvals kept only as long as this value (and its clones) lives.
     pub fn in_memory() -> Self {
+        Self {
+            kept: KeptKeys::in_memory(),
+        }
+    }
+
+    /// Whether the user always forwards the agent for `key`.
+    pub fn approved(&self, key: &AgentForwardingKey) -> bool {
+        self.kept.contains(key)
+    }
+
+    /// Remembers to always forward the agent for `key`.
+    pub fn remember(&self, key: AgentForwardingKey) -> io::Result<()> {
+        self.kept.remember(key)
+    }
+}
+
+/// Keys the user said "always" to, kept in a file of the data folder (as
+/// `{"always": [...]}`) or in memory. Shared by agent forwarding and remote
+/// port forwards (#126). The file is read on every check; one that cannot
+/// be read holds no key, and is never overwritten.
+pub(super) struct KeptKeys<K> {
+    store: Arc<Mutex<Store<K>>>,
+}
+
+impl<K> Clone for KeptKeys<K> {
+    fn clone(&self) -> Self {
+        Self {
+            store: self.store.clone(),
+        }
+    }
+}
+
+enum Store<K> {
+    File(PathBuf),
+    Memory(Vec<K>),
+}
+
+#[derive(Serialize, Deserialize)]
+struct Approvals<K> {
+    /// Each key approved for good.
+    #[serde(default = "Vec::new")]
+    always: Vec<K>,
+}
+
+impl<K> KeptKeys<K>
+where
+    K: PartialEq + Serialize + serde::de::DeserializeOwned,
+{
+    pub(super) fn in_file(file: PathBuf) -> Self {
+        Self::with(Store::File(file))
+    }
+
+    pub(super) fn in_memory() -> Self {
         Self::with(Store::Memory(Vec::new()))
     }
 
-    fn with(store: Store) -> Self {
+    fn with(store: Store<K>) -> Self {
         Self {
             store: Arc::new(Mutex::new(store)),
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Store> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Store<K>> {
         self.store.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether the user always forwards the agent for `key`.
-    pub fn approved(&self, key: &AgentForwardingKey) -> bool {
+    /// Whether `key` was approved for good.
+    pub(super) fn contains(&self, key: &K) -> bool {
         match &*self.lock() {
             Store::Memory(keys) => keys.contains(key),
-            Store::File(file) => read(file).is_ok_and(|approvals| approvals.always.contains(key)),
+            Store::File(file) => {
+                read::<K>(file).is_ok_and(|approvals| approvals.always.contains(key))
+            }
         }
     }
 
-    /// Remembers to always forward the agent for `key`.
-    pub fn remember(&self, key: AgentForwardingKey) -> io::Result<()> {
+    /// Remembers `key` for good.
+    pub(super) fn remember(&self, key: K) -> io::Result<()> {
         match &mut *self.lock() {
             Store::Memory(keys) => {
                 if !keys.contains(&key) {
@@ -122,9 +167,11 @@ impl AgentApprovals {
                 Ok(())
             }
             Store::File(file) => {
-                let mut approvals = match read(file) {
+                let mut approvals = match read::<K>(file) {
                     Ok(approvals) => approvals,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Approvals::default(),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        Approvals { always: Vec::new() }
+                    }
                     // Never overwrite a file that cannot be read.
                     Err(error) => return Err(error),
                 };
@@ -138,7 +185,7 @@ impl AgentApprovals {
     }
 }
 
-fn read(file: &Path) -> io::Result<Approvals> {
+fn read<K: serde::de::DeserializeOwned>(file: &Path) -> io::Result<Approvals<K>> {
     let text = fs::read_to_string(file)?;
     serde_json::from_str(&text).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
