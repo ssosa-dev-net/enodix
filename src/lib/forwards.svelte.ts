@@ -64,6 +64,22 @@ export async function stopForward(id: number, name: string): Promise<void> {
   await reload();
 }
 
+/**
+ * Where a local or remote forward's connections go, from its spec (`L
+ * 8443:10.0.0.1:443`, `R [::1]:80:[2001:db8::1]:8080`): the last host and
+ * port, an IPv6 address without its brackets. `null` for a dynamic one.
+ */
+export function forwardTarget(
+  spec: string,
+): { host: string; port: number } | null {
+  const match = /(?:\[([^\]]*)\]|([^:[\]\s]+)):(\d+)$/.exec(spec.trim());
+  if (!match || /^D\b/i.test(spec.trim())) return null;
+  const parts = spec.trim().split(/\s+/, 2)[1] ?? "";
+  // A target needs a listen part before it.
+  if (!parts.includes(":") || parts === match[0]) return null;
+  return { host: match[1] ?? match[2], port: Number(match[3]) };
+}
+
 /** Where a listening forward is reached, as a program is pointed at it. */
 export function forwardAddress(status: ForwardStatus): string | null {
   if (status.state !== "listening") return null;

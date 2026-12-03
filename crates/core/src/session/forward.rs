@@ -112,7 +112,8 @@ impl PortForward {
             }
             _ => {
                 return Err(format!(
-                    "`{text}` is not a forward: write `L [address:]port:host:port`,                      `D [address:]port` or `R [address:]port:[host:]port`"
+                    "`{text}` is not a forward: write `L [address:]port:host:port`, \
+                     `D [address:]port` or `R [address:]port:[host:]port`"
                 ))
             }
         };
@@ -167,12 +168,38 @@ impl PortForward {
         }
     }
 
-    /// For a remote forward: whether the service it reaches is this
-    /// computer itself (a loopback address or `localhost`).
-    pub fn reaches_loopback(&self) -> bool {
-        match &self.kind {
-            ForwardKind::Remote { host, .. } => is_loopback_name(host),
-            _ => false,
+    /// For a remote forward: the addresses its service is reached at,
+    /// looked up once (within `timeout`) and then used for every
+    /// connection, tried in the order the system gave them, so that a name
+    /// cannot point somewhere else later than what the user approved; or
+    /// why not, in words.
+    pub(super) async fn resolve_target(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<SocketAddr>, String> {
+        let ForwardKind::Remote { host, port } = &self.kind else {
+            return Err("not a remote forward".into());
+        };
+        let failed = |reason: String| format!("cannot look up {host}: {reason}");
+        match tokio::time::timeout(timeout, tokio::net::lookup_host((host.as_str(), *port))).await {
+            Ok(Ok(addresses)) => {
+                let mut found: Vec<SocketAddr> = Vec::new();
+                for address in addresses {
+                    if !found.contains(&address) {
+                        found.push(address);
+                    }
+                }
+                if found.is_empty() {
+                    Err(failed("it has no address".into()))
+                } else {
+                    Ok(found)
+                }
+            }
+            Ok(Err(error)) => Err(failed(error.to_string())),
+            Err(_) => Err(failed(format!(
+                "no answer within {} s",
+                timeout.as_secs_f64()
+            ))),
         }
     }
 
@@ -210,12 +237,21 @@ impl PortForward {
 /// computer.
 const LOOPBACK_TARGET: &str = "127.0.0.1";
 
-/// Whether `host` names this computer: a loopback address or `localhost`.
-fn is_loopback_name(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
+/// Whether `address` is this computer: a loopback address, the
+/// unspecified one (which reaches it too), or one of its own addresses
+/// (one a socket can be bound to here).
+pub fn is_this_computer(address: IpAddr) -> bool {
+    address.is_loopback()
+        || address.is_unspecified()
+        || std::net::UdpSocket::bind(SocketAddr::new(address, 0)).is_ok()
+}
+
+/// Whether `host` is written with only the characters of a host name or
+/// an IP address: letters, digits, `.`, `-`, `_` and `:` (IPv6), all
+/// ASCII, so that no look-alike or invisible character hides in it.
+fn plain_host(host: &str) -> bool {
+    host.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
 }
 
 impl fmt::Display for PortForward {
@@ -250,6 +286,12 @@ fn local(host: &str, port: &str) -> Result<ForwardKind, String> {
 fn remote(host: &str, port: &str) -> Result<ForwardKind, String> {
     if host.is_empty() {
         return Err("a remote forward needs the host to reach, or none for this computer".into());
+    }
+    if !plain_host(host) {
+        return Err(format!(
+            "`{}` is not a host name or address: use letters, digits, `.`, `-` and `_`",
+            host.escape_default()
+        ));
     }
     let port = port
         .parse::<u16>()
@@ -379,10 +421,14 @@ impl Forwards {
     }
 
     /// Starts listening for each of `forwards`, carrying their connections
-    /// over `device`; reports them all once, then on every change.
+    /// over `device`; reports them all once, then on every change. A
+    /// remote one is requested only with its target's address in
+    /// `targets` (by name: looked up and approved before connecting); one
+    /// whose lookup failed is reported failed.
     pub(super) async fn start(
         self: &Arc<Self>,
         forwards: &[PortForward],
+        targets: &[(String, Result<Vec<SocketAddr>, String>)],
         device: DeviceConnection,
         events: &mpsc::UnboundedSender<SessionEvent>,
     ) {
@@ -399,7 +445,23 @@ impl Forwards {
             };
             let mut task = None;
             if forward.is_remote() {
-                task = self.request(forward, &device, &mut status).await;
+                match targets.iter().find(|(name, _)| *name == forward.name) {
+                    Some((_, Ok(target))) => {
+                        task = self
+                            .request(forward, target.clone(), &device, &mut status)
+                            .await;
+                    }
+                    Some((_, Err(reason))) => {
+                        status.state = ForwardState::Failed {
+                            reason: reason.clone(),
+                        };
+                    }
+                    None => {
+                        status.state = ForwardState::Failed {
+                            reason: "its service was not looked up".into(),
+                        };
+                    }
+                }
                 slots.push(Slot { status, task });
                 continue;
             }
@@ -443,12 +505,13 @@ impl Forwards {
     async fn request(
         self: &Arc<Self>,
         forward: &PortForward,
+        target: Vec<SocketAddr>,
         device: &DeviceConnection,
         status: &mut ForwardStatus,
     ) -> Option<JoinHandle<()>> {
-        let ForwardKind::Remote { host, port } = &forward.kind else {
+        if !forward.is_remote() {
             return None;
-        };
+        }
         let (channels, carried) = mpsc::unbounded_channel();
         self.inner().requested.push(Requested {
             forward: forward.clone(),
@@ -496,8 +559,7 @@ impl Forwards {
         Some(tokio::spawn(serve_remote(
             carried,
             forward.name.clone(),
-            host.clone(),
-            *port,
+            target,
             device.timeout(),
             Arc::downgrade(self),
         )))
@@ -755,14 +817,13 @@ async fn carry(
     pump(socket, channel, DEFAULT_BUFFER_LIMIT).await
 }
 
-/// Carries the connections a remote forward's device takes, each to `host`
-/// and `port` as this computer reaches them, until aborted; aborting it
-/// ends the connections it carries too.
+/// Carries the connections a remote forward's device takes, each to
+/// `target` (the address approved, never looked up again), until aborted;
+/// aborting it ends the connections it carries too.
 async fn serve_remote(
     mut channels: mpsc::UnboundedReceiver<Forwarded>,
     name: String,
-    host: String,
-    port: u16,
+    target: Vec<SocketAddr>,
     timeout: std::time::Duration,
     forwards: std::sync::Weak<Forwards>,
 ) {
@@ -771,9 +832,9 @@ async fn serve_remote(
         tokio::select! {
             next = channels.recv() => {
                 let Some(forwarded) = next else { return };
-                let (name, host, forwards) = (name.clone(), host.clone(), forwards.clone());
+                let (name, target, forwards) = (name.clone(), target.clone(), forwards.clone());
                 carried.spawn(async move {
-                    if let Err(reason) = carry_back(forwarded, &host, port, timeout).await {
+                    if let Err(reason) = carry_back(forwarded, &target, timeout).await {
                         if let Some(forwards) = forwards.upgrade() {
                             forwards.failed(&name, reason);
                         }
@@ -785,18 +846,22 @@ async fn serve_remote(
     }
 }
 
-/// Connects to `host:port` for one connection the device took, then carries
+/// Connects to `target` for one connection the device took, then carries
 /// it; the device's channel is refused if that fails.
 async fn carry_back(
     forwarded: Forwarded,
-    host: &str,
-    port: u16,
+    target: &[SocketAddr],
     timeout: std::time::Duration,
 ) -> Result<(), String> {
     let Forwarded { channel, reply } = forwarded;
-    let failed =
-        |reason: String| format!("this computer could not reach {host} port {port} ({reason})");
-    let socket = match tokio::time::timeout(timeout, TcpStream::connect((host, port))).await {
+    let failed = |reason: String| {
+        let addresses: Vec<String> = target.iter().map(ToString::to_string).collect();
+        format!(
+            "this computer could not reach {} ({reason})",
+            addresses.join(", ")
+        )
+    };
+    let socket = match tokio::time::timeout(timeout, TcpStream::connect(target)).await {
         Ok(Ok(socket)) => socket,
         Ok(Err(error)) => {
             reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
@@ -937,14 +1002,13 @@ mod tests {
             }
         );
         assert_eq!(web.spec(), "R 8080:127.0.0.1:80");
-        assert!(web.is_remote() && web.reaches_loopback());
+        assert!(web.is_remote());
         assert_eq!(web.remote_bind_address(), "localhost");
         assert!(web.names_bind("localhost") && web.names_bind("127.0.0.1"));
         assert!(!web.names_bind("192.0.2.1"));
 
         let other = parsed("-r *:9000:files.example:445");
         assert_eq!(other.spec(), "R *:9000:files.example:445");
-        assert!(!other.reaches_loopback());
         assert_eq!(other.remote_bind_address(), "");
         assert_eq!(other.listen_text(), "*");
         assert!(other.names_bind("") && other.names_bind("0.0.0.0"));
@@ -952,11 +1016,28 @@ mod tests {
 
         let v6 = parsed("R [::1]:8080:[::1]:80");
         assert_eq!(v6.spec(), "R [::1]:8080:[::1]:80");
-        assert!(v6.reaches_loopback());
-        assert!(parsed("R 0:localhost:22").reaches_loopback());
+        assert_eq!(parsed("R 0:localhost:22").spec(), "R 0:localhost:22");
         let everywhere = parsed("R *:9445:3000");
         assert_eq!(everywhere.spec(), "R *:9445:127.0.0.1:3000");
         assert_eq!(everywhere.port, 9445);
+    }
+
+    #[test]
+    fn this_computer_is_its_loopback_and_own_addresses() {
+        assert!(is_this_computer("127.0.0.1".parse().unwrap()));
+        assert!(is_this_computer("127.0.0.2".parse().unwrap()));
+        assert!(is_this_computer("::1".parse().unwrap()));
+        assert!(is_this_computer("0.0.0.0".parse().unwrap()));
+        // TEST-NET addresses are never this computer's.
+        assert!(!is_this_computer("192.0.2.1".parse().unwrap()));
+        // An address of this computer's own, if it has a route out.
+        if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if socket.connect("192.0.2.1:9").is_ok() {
+                if let Ok(own) = socket.local_addr() {
+                    assert!(is_this_computer(own.ip()), "{own}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -974,6 +1055,9 @@ mod tests {
             ("R 8080:0", "not a port to reach"),
             ("R a:b:c:d:e", "is not a remote forward"),
             ("R nowhere:8080:h:80", "not an address to listen on"),
+            ("R 8080:loc\u{200b}alhost:80", "not a host name or address"),
+            ("R 8080:\u{ff4c}ocalhost:80", "not a host name or address"),
+            ("R 8080:evil\u{202e}moc:80", "not a host name or address"),
         ] {
             let error = PortForward::parse("f", text).unwrap_err();
             assert!(error.contains(says), "{text}: {error}");

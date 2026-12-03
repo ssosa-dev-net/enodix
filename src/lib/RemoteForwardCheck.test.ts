@@ -32,6 +32,7 @@ const question: RemoteForwardQuestion = {
   listenPort: 8080,
   listenLoopback: true,
   toHost: "127.0.0.1",
+  toAddresses: ["127.0.0.1"],
   toPort: 3000,
   toLoopback: true,
 };
@@ -60,6 +61,13 @@ test("a forward to this computer names both ends, and Connect without it has the
     target.querySelector("[data-remote-question-target]")?.textContent,
   ).toBe("127.0.0.1:3000");
   expect(target.textContent).toContain("on this computer");
+  expect(
+    target.querySelector("[data-remote-question-device]")?.textContent,
+  ).toBe("10.0.0.7:22");
+  expect(target.querySelector("[data-remote-question-spec]")?.textContent).toBe(
+    "R 8080:127.0.0.1:3000",
+  );
+  expect(target.querySelector("[data-remote-question-name]")).toBeNull();
   expect(target.querySelector("[data-remote-question-elsewhere]")).toBeNull();
   expect(target.querySelector("[data-remote-question-open]")).toBeNull();
   expect(document.activeElement).toBe(decision("doNotOpen"));
@@ -80,12 +88,16 @@ test("another machine, and a device listening everywhere, are warned of", async 
     listenPort: 9445,
     listenLoopback: false,
     toHost: "files.example",
+    toAddresses: ["192.0.2.10", "2001:db8::10"],
     toPort: 445,
     toLoopback: false,
   });
   expect(
     target.querySelector("[data-remote-question-target]")?.textContent,
-  ).toBe("files.example:445");
+  ).toBe("192.0.2.10:445, [2001:db8::10]:445");
+  expect(target.querySelector("[data-remote-question-name]")?.textContent).toBe(
+    "files.example",
+  );
   expect(
     target.querySelector("[data-remote-question-elsewhere]")?.textContent,
   ).toContain("not this computer");
@@ -95,4 +107,12 @@ test("another machine, and a device listening everywhere, are warned of", async 
 
   decision("alwaysOpen")?.click();
   expect(ondecide).toHaveBeenCalledWith("alwaysOpen");
+});
+
+test("a port the device picks is said in words", async () => {
+  await show({ ...question, listenPort: 0, spec: "R 0:127.0.0.1:3000" });
+  const listen = target.querySelector(
+    "[data-remote-question-listen]",
+  )?.textContent;
+  expect(listen).toBe("127.0.0.1, a port the device picks");
 });

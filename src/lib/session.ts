@@ -310,10 +310,13 @@ export interface RemoteForwardQuestion {
   listenPort: number;
   /** Whether the device listens on its loopback address only. */
   listenLoopback: boolean;
-  /** The service the device reaches through this computer. */
+  /** The service the device reaches through this computer: its host as
+   * written, the addresses it resolved to (the only ones connected to), and
+   * its port. */
   toHost: string;
+  toAddresses: string[];
   toPort: number;
-  /** Whether that service is on this computer itself. */
+  /** Whether every one of those addresses is this computer itself. */
   toLoopback: boolean;
 }
 

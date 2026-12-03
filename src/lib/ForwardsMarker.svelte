@@ -5,6 +5,7 @@
   import Button from "./Button.svelte";
   import {
     forwardAddress,
+    forwardTarget,
     forwards,
     forwardsOf,
     followForwards,
@@ -41,7 +42,8 @@
   function describe(status: ForwardStatus): string {
     if (status.state === "listening") {
       const where = forwardAddress(status);
-      const to = status.spec.split(":").slice(-2).join(" port ");
+      const target = forwardTarget(status.spec);
+      const to = target ? `${target.host} port ${target.port}` : "";
       const kind = status.spec.startsWith("D")
         ? `SOCKS5 proxy on ${where}`
         : status.spec.startsWith("R")

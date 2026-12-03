@@ -16,12 +16,31 @@
   let { question, ready, ondecide }: Props = $props();
 
   const bracketed = (host: string) => (host.includes(":") ? `[${host}]` : host);
+  const listenPort = $derived(
+    question.listenPort === 0
+      ? "a port the device picks"
+      : `port ${question.listenPort}`,
+  );
   const listen = $derived(
     question.listenAddress === "*"
-      ? `every address of the device, port ${question.listenPort}`
-      : `${bracketed(question.listenAddress)}:${question.listenPort}`,
+      ? `every address of the device, ${listenPort}`
+      : question.listenPort === 0
+        ? `${bracketed(question.listenAddress)}, ${listenPort}`
+        : `${bracketed(question.listenAddress)}:${question.listenPort}`,
   );
-  const target = $derived(`${bracketed(question.toHost)}:${question.toPort}`);
+  const device = $derived(`${bracketed(question.host)}:${question.port}`);
+  // The addresses the host resolved to: the only ones connected to.
+  const target = $derived(
+    question.toAddresses
+      .map((address) => `${bracketed(address)}:${question.toPort}`)
+      .join(", "),
+  );
+  const named = $derived(
+    question.toAddresses.length === 1 &&
+      question.toAddresses[0] === question.toHost
+      ? null
+      : question.toHost,
+  );
   let card: HTMLElement;
 
   // The terminal has focus; take it once the buttons work. The safe answer,
@@ -59,10 +78,13 @@
   >
     <h2>Let {question.name} reach this computer?</h2>
     <p>
-      The workspace's forward <code>{question.forward}</code> asks the device to
-      listen on <code data-remote-question-listen>{listen}</code> and send every
-      connection made there to
-      <code data-remote-question-target>{target}</code>
+      The workspace's forward <code>{question.forward}</code> (<code
+        data-remote-question-spec>{question.spec}</code
+      >) asks the device at <code data-remote-question-device>{device}</code>
+      to listen on <code data-remote-question-listen>{listen}</code> and send
+      every connection made there to
+      <code data-remote-question-target>{target}</code>{#if named}
+        (<code data-remote-question-name>{named}</code>){/if}
       {question.toLoopback ? "on this computer." : "through this computer."}
     </p>
     {#if !question.toLoopback}

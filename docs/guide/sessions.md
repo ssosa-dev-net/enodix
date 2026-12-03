@@ -814,18 +814,25 @@ port**.
 A remote forward lets the device reach a service through this computer, and
 a workspace is shared, so writing one in the workspace only asks. The first
 time a session to the host would open it, the session's pane asks before
-anything reaches the device, showing where the device would listen and the
-exact service it would reach, and warning when that service is not this
-computer or when the device would listen on more than its loopback address:
+anything reaches the device. It shows the device's address and port, the
+forward as written, where the device would listen, and the service it would
+reach: the service's host is looked up once, on connecting, and the question
+shows the addresses it resolved to. Every connection goes to those addresses
+only, and the approval covers them, so a name that later points elsewhere
+asks again. The question warns when the service is not this computer (a
+name that resolves to a loopback address or one of this computer's own
+counts as this computer) or when the device would listen on more than its
+loopback address. A host that cannot be looked up is not asked about: the
+forward is listed as not open, with why.
 
 - **Connect without it** (the default; Escape answers it too). The device is
   never asked to listen.
 - **Open for this session**: this tab opens it, its reconnects too, until it
   is closed.
 - **Always open for this host**: from now on it opens without asking. This
-  is kept in the app's data folder (`remote_forwards.json`), never in the
-  workspace, and covers only that forward exactly as written (both ends), of
-  that host of that workspace at that address and port.
+  is kept in the app's data folder (`remote_forwards.json`), never in the  workspace, and covers only that forward exactly as written (both ends),
+  with the addresses its service resolved to, of that host of that workspace
+  at that address and port.
 
 Connecting without it also holds for the tab until it is closed. A host with
 several remote forwards asks about each in turn. Once open, it is listed

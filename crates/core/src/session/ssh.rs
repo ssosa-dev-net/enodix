@@ -616,9 +616,29 @@ impl DeviceConnection {
     /// Asks the device to listen on `address` port `port` and send back
     /// what it takes there (`tcpip-forward`): the port it listens on (the
     /// one it picked, for 0), or why not, in words.
+    /// A device that answers only after the connect timeout is told to
+    /// listen no more once it does (the request runs on in its own task):
+    /// it is never left listening for a forward nobody carries.
     pub(super) async fn tcpip_forward(&self, address: &str, port: u32) -> Result<u32, String> {
-        match tokio::time::timeout(self.timeout, self.connection.tcpip_forward(address, port)).await
-        {
+        let connection = self.connection.clone();
+        let asked = address.to_owned();
+        let mut request = tokio::spawn(async move { connection.tcpip_forward(asked, port).await });
+        let answered = match tokio::time::timeout(self.timeout, &mut request).await {
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(_)) => Ok(Err(russh::Error::Disconnect)),
+            Err(_) => Err(()),
+        };
+        if answered.is_err() {
+            let connection = self.connection.clone();
+            let address = address.to_owned();
+            tokio::spawn(async move {
+                if let Ok(Ok(given)) = request.await {
+                    let cancelled = if port == 0 { given } else { port };
+                    let _ = connection.cancel_tcpip_forward(address, cancelled).await;
+                }
+            });
+        }
+        match answered {
             Ok(Ok(port)) => Ok(port),
             Ok(Err(russh::Error::RequestDenied)) => {
                 Err("it does not allow it, or the port is taken there".into())

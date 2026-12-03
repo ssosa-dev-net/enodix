@@ -794,8 +794,11 @@ first (below).
 A remote forward (`R`) makes the device listen instead, and carries each
 connection it takes there to a service this computer reaches: this computer
 by default, or another machine the forward names. A workspace's remote
-forward only asks: the session's pane shows where the device would listen
-and the exact service it would reach before anything reaches the device,
+forward only asks: the session's pane shows the device's address, the
+forward as written, where the device would listen and the exact service it
+would reach (its host looked up once; every connection goes to the addresses
+shown, and a name that later resolves elsewhere asks again) before anything
+reaches the device,
 and warns when that service is not this computer or the device would listen
 beyond its loopback address. Nothing is requested unless you say so on this
 computer, for the session or always (kept in the app's data folder, never

@@ -2114,9 +2114,13 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   listen address and port. `PortForward::parse("R [b:]p:[h:]hp")`: two
   parts = `port:hostport` to `127.0.0.1` (`LOOPBACK_TARGET`); three =
   `port:host:hostport` when the first is a number, else
-  `bind:port:hostport`; four = `bind:port:host:hostport`. Helpers:
-  `is_remote`, `listen_text` (`*` for 0.0.0.0), `reaches_loopback`
-  (`localhost` or a loopback IP), `remote_bind_address` (what is sent, as
+  `bind:port:hostport`; four = `bind:port:host:hostport`. Helpers:  `is_remote`, `listen_text` (`*` for 0.0.0.0), the target host limited to
+  ASCII letters, digits, `.`, `-`, `_`, `:` (no bidi, zero-width or
+  fullwidth characters),  `resolve_target` (the target looked up once per connect, within the
+  connect timeout, all addresses kept in order; `TcpStream::connect` then
+  tries only those, never the name: no rebinding), `is_this_computer`
+  (loopback, unspecified, or an address a UDP socket binds to here),
+  `remote_bind_address` (what is sent, as
   OpenSSH sends it: `localhost` for 127.0.0.1, `""` for `*`), `names_bind`
   (whether a `forwarded-tcpip`'s connected address is that bind: the sent
   text, the same IP, any loopback for a loopback bind, any unspecified
@@ -2136,23 +2140,25 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   remote forward's task (`serve_remote`) connects to the target within the
   connect timeout, then accepts (or rejects `ConnectFailed` and sets
   `last_failure` "this computer could not reach H port P (nothing listens
-  there | …)") and `tunnel::pump`s. `stop_forward` drops it from
-  `requested` first, aborts the task, then `cancel_tcpip_forward` (best
-  effort); `end` clears `requested` and the device. Approval
+  there | …)") and `tunnel::pump`s. `stop_forward` drops it from  `requested` first, aborts the task, then `cancel_tcpip_forward` (best
+  effort; a `tcpip-forward` answered only after the connect timeout runs on
+  in its own task and is cancelled once granted); `end` clears `requested` and the device. Approval
   (`session/remote_approval.rs`, modelled on `agent_approval.rs`, whose
   file store is now the generic `KeptKeys<K>` both use): in
-  `SessionManager::start`, an SSH session with a `HostOrigin` gets a
-  `remote_approval::Gate` per remote forward (`RemoteForwardKey {
-  workspace, host, address, port, forward: spec }`); a session without
+  `SessionManager::start`, an SSH session with a `HostOrigin` gets a  `remote_approval::Gate` per remote forward (`RemoteForwardKey {
+  workspace, host, address, port, forward: spec, to_addresses }`, the
+  resolved addresses sorted; `Gate::settle` resolves first: a failed
+  lookup is `Settled::Unresolved`, not asked, listed `Failed { "cannot look
+  up …" }` via `Link.remote_targets`, never requested); a session without
   one (`open`, `open_with`, quick connect, jobs) has its remote forwards
   dropped, never requested. The gates settle after the agent's, before
   `ssh::run`: approved in `<data folder>/remote_forwards.json`
   (`RemoteForwardApprovals::in_data_folder`, the shell's; in memory unless
   `SessionManager::with_remote_forward_approvals`) → open; else the tab's
   answer (`Entry.remote_answers`, a list per key, kept over reconnects; a
-  duplicate opens no forwards anyway); else `SessionEvent::RemoteForward(
-  RemoteForwardQuestion { name, host, port, forward, spec, listenAddress,
-  listenPort, listenLoopback, toHost, toPort, toLoopback })`, answered
+  duplicate opens no forwards anyway); else `SessionEvent::RemoteForward(  RemoteForwardQuestion { name, host, port, forward, spec, listenAddress,
+  listenPort, listenLoopback, toHost, toAddresses, toPort, toLoopback })`
+  (`toLoopback`: every resolved address is this computer), answered
   with `SessionManager::decide_remote_forward(id, RemoteForwardDecision::
   DoNotOpen | OpenThisSession | AlwaysOpen)`; closing meanwhile =
   `ClosedLocally`. A denied forward is removed from `Link.forward_options`
@@ -2161,22 +2167,25 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   `DoNotOpen`. Shell: `onRemoteForward` channel on `session_open` /
   `session_reconnect` / `session_duplicate` / `session_attach` and the
   session window's attach, `session_decide_remote_forward`.
-  `TerminalSession` shows `RemoteForwardCheck.svelte`
-  (`[data-remote-question=<forward name>]`, `[data-remote-question-listen]`,
-  `[data-remote-question-target]`, warnings `[data-remote-question-elsewhere]`
+  `TerminalSession` shows `RemoteForwardCheck.svelte`  (`[data-remote-question=<forward name>]`, `[data-remote-question-device]`
+  (host:port), `[data-remote-question-spec]`, `[data-remote-question-listen]`
+  (port 0: "a port the device picks"), `[data-remote-question-target]` (the
+  resolved addresses with the port), `[data-remote-question-name]` (the host
+  as written, when it differs), warnings `[data-remote-question-elsewhere]`
   (target not this computer) and `[data-remote-question-open]` (device
   bind not loopback), buttons `[data-decision=doNotOpen|openThisSession|
-  alwaysOpen]`; "do not open" has focus, Escape answers it).
-  `ForwardsMarker` lists an `R` row as "The device's A:P reaches H port P
+  alwaysOpen]`; "do not open" has focus, Escape answers it).  `ForwardsMarker` reads targets with `forwardTarget` (IPv6-safe,
+  `forwards.test.ts`) and lists an `R` row as "The device's A:P reaches H port P
   from this computer". Tests: `tests/remote_forwards.rs` (the question's
   fields and order, both ways through an approved forward (directly and
   with the shell's `remote` command), a denied forward never requested and
   its channel refused, kept over a reconnect, a session by target alone
   requesting none, unexpected channels (other port, other address,
   `remote unasked`) refused and a stopped forward cancelled, the carried
-  connection closed with the session and port 0, "always" across a new
-  manager and asking again for a changed forward, closing at the
-  question, workspace parsing); parse unit tests in `forward.rs`;
+  connection closed with the session and port 0, "always" across a new  manager and asking again for a changed forward, closing at the
+  question, `localhost` looked up to loopback addresses shown, kept and
+  marked this computer, an unresolvable `.invalid` host neither asked nor
+  requested, workspace parsing); the late-grant cancel is untested; parse unit tests in `forward.rs`;
   `RemoteForwardCheck.test.ts`. The test server grants `tcpip-forward`
   (port 0 → 41000+n; nothing listens), records it
   (`TestSshServer::remote_forwards`, `remote_forward_requests`), opens

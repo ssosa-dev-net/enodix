@@ -2264,26 +2264,16 @@ impl SessionManager {
         match (&entry.target, &entry.origin) {
             (SessionTarget::Ssh(ssh), Some(origin)) => {
                 for forward in forward_options.iter().filter(|f| f.is_remote()) {
-                    remote_gates.push((
-                        forward.name.clone(),
-                        remote_approval::Gate {
-                            key: RemoteForwardKey {
-                                workspace: origin.workspace_identity(),
-                                host: origin.host().to_string(),
-                                address: ssh.host.clone(),
-                                port: ssh.port,
-                                forward: forward.spec(),
-                            },
-                            question: RemoteForwardQuestion::about(
-                                origin.name(),
-                                &ssh.host,
-                                ssh.port,
-                                forward,
-                            ),
-                            approvals: self.inner.remote_approvals.clone(),
-                            answers: entry.remote_answers.clone(),
-                        },
-                    ));
+                    remote_gates.push(remote_approval::Gate {
+                        workspace: origin.workspace_identity(),
+                        host: origin.host().to_string(),
+                        name: origin.name().to_owned(),
+                        address: ssh.host.clone(),
+                        port: ssh.port,
+                        forward: forward.clone(),
+                        approvals: self.inner.remote_approvals.clone(),
+                        answers: entry.remote_answers.clone(),
+                    });
                 }
             }
             _ => forward_options.retain(|f| !f.is_remote()),
@@ -2361,6 +2351,7 @@ impl SessionManager {
                 encoding,
                 forward_options,
                 forwards,
+                remote_targets: Vec::new(),
                 id,
                 multi_send,
                 step_runs,
@@ -2382,12 +2373,22 @@ impl SessionManager {
                         target.agent_forwarding &= forward_unasked;
                     }
                     agent_live.store(target.agent_forwarding, Ordering::Release);
-                    for (name, gate) in remote_gates {
-                        let Some(open) = gate.settle(&mut link).await else {
+                    for gate in remote_gates {
+                        let name = gate.forward.name.clone();
+                        let Some(settled) = gate.settle(&mut link, target.connect_timeout).await
+                        else {
                             break 'ssh CloseReason::ClosedLocally;
                         };
-                        if !open {
-                            link.forward_options.retain(|f| f.name != name);
+                        match settled {
+                            remote_approval::Settled::Open(at) => {
+                                link.remote_targets.push((name, Ok(at)));
+                            }
+                            remote_approval::Settled::Unresolved(reason) => {
+                                link.remote_targets.push((name, Err(reason)));
+                            }
+                            remote_approval::Settled::Denied => {
+                                link.forward_options.retain(|f| f.name != name);
+                            }
                         }
                     }
                     ssh::run(target, known_hosts, &mut link).await
@@ -3027,6 +3028,9 @@ struct Link {
     forward_options: Vec<PortForward>,
     /// Those forwards, as they run (shared with the manager's handle).
     forwards: Arc<forward::Forwards>,
+    /// Where each approved remote forward's connections go, by name, as
+    /// looked up before connecting (or why it could not be) (#126).
+    remote_targets: Vec<(String, Result<Vec<std::net::SocketAddr>, String>)>,
     /// This session, and the sessions in the multi-send group (#111).
     id: SessionId,
     multi_send: MultiSendSessions,
@@ -3237,7 +3241,10 @@ impl Link {
     /// its shell has started).
     async fn start_forwards(&mut self, device: ssh::DeviceConnection) {
         let options = std::mem::take(&mut self.forward_options);
-        self.forwards.start(&options, device, &self.events).await;
+        let targets = std::mem::take(&mut self.remote_targets);
+        self.forwards
+            .start(&options, &targets, device, &self.events)
+            .await;
     }
 
     /// Ends the session's forwards: its connection has ended. They listen

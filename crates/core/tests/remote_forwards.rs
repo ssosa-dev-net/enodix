@@ -133,7 +133,7 @@ async fn the_question_shows_exactly_where_the_device_listens_and_what_it_reaches
     let server = TestSshServer::start().await;
     let lab = lab_with(
         &server,
-        "  web: R 8080:3000\n  share: R *:9445:files.example:445\n",
+        "  web: R 8080:3000\n  share: R *:9445:192.0.2.10:445\n",
     );
     let data = TempDir::new().unwrap();
     let manager = manager_in(data.path());
@@ -153,6 +153,7 @@ async fn the_question_shows_exactly_where_the_device_listens_and_what_it_reaches
             listen_port: 8080,
             listen_loopback: true,
             to_host: "127.0.0.1".into(),
+            to_addresses: vec!["127.0.0.1".into()],
             to_port: 3000,
             to_loopback: true,
         }
@@ -170,7 +171,7 @@ async fn the_question_shows_exactly_where_the_device_listens_and_what_it_reaches
     assert!(!second.listen_loopback, "every address of the device");
     assert_eq!(
         (second.to_host.as_str(), second.to_port),
-        ("files.example", 445)
+        ("192.0.2.10", 445)
     );
     assert!(!second.to_loopback, "another machine than this computer");
 }
@@ -348,6 +349,73 @@ async fn remote_forwards_close_with_the_session() {
         .ok();
     assert!(rest.is_empty());
     assert!(manager.forwards(id).unwrap_or_default().is_empty());
+}
+
+#[tokio::test]
+async fn a_name_is_looked_up_once_and_one_that_is_this_computer_says_so() {
+    let server = TestSshServer::start().await;
+    let service = TcpService::echo("local service").await;
+    let lab = lab_with(
+        &server,
+        &format!("  web: R 8080:localhost:{}\n", service.port()),
+    );
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let (id, mut events) = open_host(&manager, &lab);
+
+    let question = remote_question(&mut events).await;
+    assert_eq!(question.to_host, "localhost");
+    // What the name resolved to is shown, and it is this computer.
+    assert!(!question.to_addresses.is_empty());
+    for address in &question.to_addresses {
+        let ip: std::net::IpAddr = address.parse().unwrap();
+        assert!(ip.is_loopback(), "{address}");
+    }
+    assert!(question.to_loopback);
+
+    manager
+        .decide_remote_forward(id, RemoteForwardDecision::AlwaysOpen)
+        .unwrap();
+    logged_in(&mut events).await;
+    // The approval covers the addresses shown.
+    let kept = std::fs::read_to_string(data.path().join("remote_forwards.json")).unwrap();
+    assert!(kept.contains("to_addresses"), "{kept}");
+    assert!(
+        question
+            .to_addresses
+            .iter()
+            .all(|a| kept.contains(a.as_str())),
+        "{kept}"
+    );
+    // Connections go to those addresses.
+    let channel = server.open_forwarded("localhost", 8080).await.unwrap();
+    let mut stream = channel.into_stream();
+    assert_eq!(line(&mut stream).await, "local service");
+}
+
+#[tokio::test]
+async fn a_service_that_cannot_be_looked_up_is_neither_asked_about_nor_requested() {
+    let server = TestSshServer::start().await;
+    let lab = lab_with(&server, "  web: R 8080:nowhere.invalid:80\n");
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+
+    let (id, mut events) = open_host(&manager, &lab);
+
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let forwards = logged_in(&mut events).await.expect("the forwards reported");
+    match &forwards[0].state {
+        ForwardState::Failed { reason } => {
+            assert!(
+                reason.contains("cannot look up nowhere.invalid"),
+                "{reason}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(server.remote_forward_requests(), 0);
+    assert!(server.open_forwarded("localhost", 8080).await.is_err());
+    let _ = id;
 }
 
 #[tokio::test]
