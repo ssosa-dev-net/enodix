@@ -346,6 +346,8 @@ impl LoginBackup {
                 name: host.host.name.clone(),
                 address: host.host.address.clone(),
                 protocol: Some(Protocol::Ssh),
+                serial_port: None,
+                logout: None,
                 environment: host.settings.environment.as_ref().map(|e| e.value),
                 platform: definition.name.clone(),
                 platform_in_use: Some(platform.clone()),

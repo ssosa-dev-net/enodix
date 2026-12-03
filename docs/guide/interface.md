@@ -122,7 +122,8 @@ it, and the terminals in tabs and split panes.
   many jobs were planned since) refuses to start and offers Plan again.
   In a snippet or backup job, a host reached over telnet is marked
   **telnet (unencrypted)** in its
-  row. Pre-flight also warns of a host whose host key the app has not trusted
+  row; a host on a serial console names its port and whether the job logs
+  out of the console at the end. Pre-flight also warns of a host whose host key the app has not trusted
   yet, the device's or a jump host's on the way (every kind of job;
   for a script or fill-in job only hosts behind a jump host, which its
   tunnel reaches): the host stays in the list with the key named and "the

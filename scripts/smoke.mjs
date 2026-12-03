@@ -9503,13 +9503,20 @@ async function jobs({
 
   try {
     // A telnet host that answers its login from a profile with a password
-    // runs in a snippet job, and pre-flight marks it unencrypted (#134). In
-    // a folder of its own, removed after, so the Jobs folder's runs stay.
+    // runs in a snippet job, and pre-flight marks it unencrypted (#134). So
+    // does a serial console's host (part 2), whose row names its port and
+    // the logout the job sends at the end (planned only: COM250 is a port
+    // no machine has, never opened). In a folder of its own, removed after,
+    // so the Jobs folder's runs stay.
     const telnetFolder = join(workspace, "TelnetJobs");
     mkdirSync(telnetFolder, { recursive: true });
     writeFileSync(
       join(telnetFolder, "jobs-answered.yaml"),
       `address: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: telnet\nanswer_login: true\nplatform: ios\ncredential_profile: jobs-login\n`,
+    );
+    writeFileSync(
+      join(telnetFolder, "jobs-console.yaml"),
+      "address: 192.0.2.52\nprotocol: serial\nserial:\n  port: COM250\nanswer_login: true\nplatform: ios\ncredential_profile: jobs-login\n",
     );
     const telnetRow = 'nav button[data-item=folder][data-path="TelnetJobs"]';
     await until("the TelnetJobs folder in the tree", () => exists(telnetRow));
@@ -9524,17 +9531,26 @@ async function jobs({
     await clickOn(`${dialog} [data-job=plan]`);
     await until("the telnet job's pre-flight", () => atStep("preflight"));
     const marked = await evaluate(
-      `[...document.querySelectorAll("${dialog} [data-job-host]")].map((r) => [r.dataset.jobHost, r.querySelector("[data-job-unencrypted]")?.textContent ?? null])`,
+      `[...document.querySelectorAll("${dialog} [data-job-host]")].map((r) => [r.dataset.jobHost, r.querySelector("[data-job-unencrypted]")?.textContent ?? null, r.querySelector("[data-job-serial]")?.dataset.jobSerial ?? null, r.querySelector("[data-job-logout]")?.textContent.replace(/\\s+/g, " ") ?? null])`,
+    );
+    const telnetMark = marked.find(
+      ([id]) => id === "TelnetJobs/jobs-answered.yaml",
+    );
+    const consoleMark = marked.find(
+      ([id]) => id === "TelnetJobs/jobs-console.yaml",
     );
     if (
-      marked.length !== 1 ||
-      marked[0][0] !== "TelnetJobs/jobs-answered.yaml" ||
-      !marked[0][1]?.includes("telnet (unencrypted)")
+      marked.length !== 2 ||
+      !telnetMark?.[1]?.includes("telnet (unencrypted)") ||
+      telnetMark[2] !== null ||
+      consoleMark?.[1] !== null ||
+      consoleMark[2] !== "COM250" ||
+      !consoleMark[3]?.includes('"exit"')
     )
-      fail(`the telnet job's pre-flight marks ${json(marked)}`);
+      fail(`the telnet and serial job's pre-flight marks ${json(marked)}`);
     await screenshot("job-preflight-telnet");
     step(
-      'a snippet job runs on a telnet host that answers its login, and pre-flight marks it "telnet (unencrypted)" (#134)',
+      'a snippet job runs on a telnet host that answers its login, and pre-flight marks it "telnet (unencrypted)"; a serial console\'s row names its port and its logout (#134)',
     );
     await clickOn(`${dialog} [data-job=dismiss]`);
     await until(

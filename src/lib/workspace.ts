@@ -498,6 +498,11 @@ export interface PlatformDefinition {
   usernamePrompt?: string | null;
   /** The same for the password question. */
   passwordPrompt?: string | null;
+  /**
+   * The command that logs out of the device (`exit`), sent at the end of a
+   * job on a serial console (#134): closing the port does not log out.
+   */
+  logoutCommand?: string | null;
 }
 
 /**

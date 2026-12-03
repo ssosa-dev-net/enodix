@@ -7,7 +7,7 @@ import { mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import JobTab from "./JobTab.svelte";
 import { addDraft, type JobKind } from "./jobTabs.svelte";
-import type { JobStep, ShownPlan } from "./jobs";
+import { stateText, type JobStep, type ShownPlan } from "./jobs";
 import type { PlatformInUse } from "./workspace";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
 
@@ -584,4 +584,70 @@ test("pre-flight marks a host reached over telnet as unencrypted (#134)", async 
     document.querySelector(`[data-job-host="${id}"] [data-job-unencrypted]`);
   expect(marked("r1.yaml")).toBeNull();
   expect(marked("old.yaml")?.textContent).toContain("telnet (unencrypted)");
+});
+
+test("pre-flight names a serial console's port and whether it logs out (#134)", async () => {
+  const plan = planned(1, SNIPPET, true);
+  plan.hosts = [
+    { ...plan.hosts[0], protocol: "ssh" },
+    {
+      ...plan.hosts[0],
+      id: "sw1.yaml",
+      name: "sw1",
+      protocol: "serial",
+      serialPort: "COM3",
+      logout: "exit",
+    },
+    {
+      ...plan.hosts[0],
+      id: "sw2.yaml",
+      name: "sw2",
+      protocol: "serial",
+      serialPort: "COM4",
+    },
+  ];
+  const subject = addDraft({
+    kind: "snippet",
+    target: { kind: "folder", path: "" },
+    label: "lab",
+    planned: plan,
+  });
+  component = mount(JobTab, {
+    target: document.body.appendChild(document.createElement("div")),
+    props: { subject, onclose: () => {} },
+  });
+  await settle();
+
+  const row = (id: string) =>
+    document.querySelector(`[data-job-host="${id}"]`)!;
+  expect(row("r1.yaml").querySelector("[data-job-serial]")).toBeNull();
+  expect(
+    row("sw1.yaml").querySelector("[data-job-serial]")?.textContent,
+  ).toContain("serial console on COM3");
+  expect(
+    row("sw1.yaml").querySelector("[data-job-logout]")?.textContent,
+  ).toContain('"exit"');
+  expect(row("sw1.yaml").querySelector("[data-job-no-logout]")).toBeNull();
+  expect(
+    row("sw2.yaml").querySelector("[data-job-no-logout]")?.textContent,
+  ).toContain("no logout command");
+  expect(row("sw2.yaml").querySelector("[data-job-unencrypted]")).toBeNull();
+});
+
+test("a host waiting for its serial port says which (#134)", () => {
+  expect(
+    stateText(
+      { kind: "waitingForPort", port: "COM3" },
+      {
+        waiting: "Waiting",
+        waitingForPort: "Waiting for its port",
+        connecting: "Connecting",
+        running: "Running",
+        done: "Done",
+        alreadyThere: "Already there",
+        failed: "Failed",
+        cancelled: "Cancelled",
+      },
+    ),
+  ).toBe("Waiting for COM3");
 });

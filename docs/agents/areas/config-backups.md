@@ -478,3 +478,16 @@ left: [(HostId, String)] }`, under the save lock, gives each host whose
   not rewrite earlier commits; a masked repository cannot restore a device.
   Version ids: part 1 (#163) already moved them to UTC with a `Z`
   (`stamp_of`), local-time ids are still read (`stamp_instant`).
+
+## Backups over telnet and on serial consoles (#134)
+
+- The config backup job runs on telnet hosts and serial consoles whose
+  `answer_login` is on, through the job engine's console path (jobs.md,
+  "Telnet hosts" and "Serial consoles"): same `BackupWork`, same kept
+  version; the history records no transport. On a serial console one host
+  at a time per port (backups and snippet jobs share the port's turn), and
+  the job logs out after the backup with the platform's `logout_command`.
+  Back up on login stays SSH only (a second channel). Tests:
+  `tests/telnet_jobs.rs` `a_config_backup_runs_over_telnet`,
+  `tests/serial_jobs.rs` `a_config_backup_runs_on_a_serial_console` and
+  `jobs_at_once_take_turns_on_a_port`.

@@ -33,6 +33,7 @@
     hostLinesText,
     jobGuardedLines,
     lineLabel,
+    stateText,
     type UploadVerification,
   } from "./jobs";
   import { forgetFinished, launchJob, type LiveJob } from "./jobs.svelte";
@@ -407,6 +408,7 @@
 
   const STATE_LABELS: Record<HostState["kind"], string> = {
     waiting: "Waiting",
+    waitingForPort: "Waiting for its port",
     connecting: "Connecting",
     running: sending ? "Sending" : "Running",
     done: sending ? "Sent" : "Done",
@@ -821,6 +823,22 @@
                     the clear</span
                   >
                 {/if}
+                {#if host.protocol === "serial" && host.serialPort}
+                  <span class="console" data-job-serial={host.serialPort}
+                    >serial console on {host.serialPort}: one host at a time on
+                    the port, and none while a terminal has it open</span
+                  >
+                  {#if host.logout}
+                    <span class="console" data-job-logout
+                      >logs out at the end with "{visible(host.logout)}"</span
+                    >
+                  {:else}
+                    <span class="unencrypted" data-job-no-logout
+                      >its platform has no logout command: the console stays
+                      logged in after the job</span
+                    >
+                  {/if}
+                {/if}
                 {#if host.platformWarning}
                   <span class="host-key-warning" data-job-platform-warning
                     >{visible(host.platformWarning)}</span
@@ -1028,7 +1046,9 @@
         open
       >
         <summary>
-          <span class="state {state.kind}">{STATE_LABELS[state.kind]}</span>
+          <span class="state {state.kind}"
+            >{stateText(state, STATE_LABELS)}</span
+          >
           <span
             >{plan.step.kind === "script"
               ? plan.step.path
@@ -1123,7 +1143,9 @@
           open={plan.hosts.length === 1}
         >
           <summary>
-            <span class="state {state.kind}">{STATE_LABELS[state.kind]}</span>
+            <span class="state {state.kind}"
+              >{stateText(state, STATE_LABELS)}</span
+            >
             <span>{host.name}</span>
             {#if state.kind === "failed"}
               <span class="reason" data-job-reason>{state.reason}</span>
@@ -1330,6 +1352,10 @@
   .unencrypted {
     display: block;
     color: var(--warning);
+  }
+
+  .console {
+    display: block;
   }
 
   .sent-lines {

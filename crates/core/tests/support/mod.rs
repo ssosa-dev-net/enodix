@@ -100,6 +100,7 @@
 pub mod agent;
 pub mod algorithms;
 pub mod checksum;
+pub mod console;
 pub mod credentials;
 pub mod http;
 pub mod jobs;

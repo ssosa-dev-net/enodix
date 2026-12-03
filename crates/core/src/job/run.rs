@@ -10,7 +10,9 @@ use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::time::Instant;
 
 use super::script::{self, ScriptOptions};
-use super::{file, BackupWork, EnableSecret, JobPlan, JobStep, PlannedHost, TimeoutSource};
+use super::{
+    file, BackupWork, Console, EnableSecret, JobPlan, JobStep, PlannedHost, TimeoutSource,
+};
 use crate::approvals::Approvals;
 use crate::configs::{ConfigStore, GitOutcome, SaveOutcome};
 use crate::enrich::CollectedFacts;
@@ -119,6 +121,9 @@ impl Default for JobOptions {
 pub enum HostState {
     /// Not started yet: other hosts take all the room.
     Waiting,
+    /// A host on a serial console, waiting for its port (#134): another
+    /// host of this job or of another job is on it.
+    WaitingForPort { port: String },
     /// Its session is being opened.
     Connecting,
     /// Logged in; the snippet is being sent.
@@ -656,6 +661,47 @@ fn changes_prompt(line: &str) -> bool {
 /// How long a closed session may take to say so before it is let go.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
+/// The longest a job waits for a serial console to answer its logout
+/// command before it closes the port (#134).
+const LOGOUT_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a serial console must stay quiet after answering the logout
+/// command for the logout to count as done (#134).
+const LOGOUT_QUIET: Duration = Duration::from_millis(500);
+
+/// Why a host on the serial port `port` fails when a terminal has the port
+/// open (#134): a job never shares a port, nor takes one over.
+fn port_open_elsewhere(port: &str) -> String {
+    format!(
+        "the serial port {port} is open in a terminal, and a job never shares a port or takes one over; nothing was sent (close that session, then run the job again)"
+    )
+}
+
+/// The line a job adds to the output of a host on the serial port `port`
+/// that it left logged in, its platform having no logout command (#134).
+pub fn console_left_logged_in(platform: &str, port: &str) -> String {
+    format!(
+        "[enodix: the platform {platform} has no logout command, so the console on {port} was left logged in: closing the port does not log out]\n"
+    )
+}
+
+/// The line a job adds to the output of a host on the serial port `port`
+/// whose logout it could not see through (#134): `why`.
+pub fn console_may_be_logged_in(port: &str, why: &str) -> String {
+    format!("[enodix: the console on {port} may still be logged in: {why}]\n")
+}
+
+/// A login question as a console shows it after a logout that did not
+/// end the login (#134), matched on the last line trimmed.
+fn login_question(line: &str) -> bool {
+    static QUESTION: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    QUESTION
+        .get_or_init(|| {
+            Regex::new(r"(?i)(user ?name|login|user|password)\s*:$").expect("a valid pattern")
+        })
+        .is_match(line.trim())
+}
+
 /// Backs `host` up over a second channel on the connected session `of`
 /// (or, if the device refuses one and the host has a target, a second
 /// connection); keeps the configuration in `configs`' store under its
@@ -725,6 +771,10 @@ impl HostRunner {
         // Held until the session has closed, so that no more than
         // `parallel` connections are ever open.
         let mut permit = None;
+        // A serial console's port, held the same way (#134): one job's host
+        // at a time on it. Taken before a place among the `parallel`, so
+        // that a host waiting for its port holds no place.
+        let mut claim = None;
         let mut session: Opened = None;
         // Read as the host starts: an approval given since pre-flight
         // counts, one taken back does too.
@@ -734,11 +784,29 @@ impl HostRunner {
                 return self.finish(host, session, failed(reason)).await;
             }
         }
+        let port = host
+            .work
+            .console
+            .as_ref()
+            .and_then(Console::serial_port)
+            .map(str::to_string);
         let state = tokio::select! {
             state = async {
+                if let Some(port) = &port {
+                    self.state(HostState::WaitingForPort { port: port.clone() });
+                    claim = Some(self.manager.claim_serial_port(port).await);
+                }
                 match room.acquire_owned().await {
                     Ok(room) => permit = Some(room),
                     Err(_) => return HostState::Cancelled,
+                }
+                // Just before the port is opened: a terminal's session on
+                // it (one open since the claim is refused; the job's own
+                // are closed and discarded before their claim is let go).
+                if let Some(port) = &port {
+                    if self.manager.serial_port_session(port).is_some() {
+                        return failed(port_open_elsewhere(port));
+                    }
                 }
                 self.drive(&host, &mut session, Open::Connect).await
             } => state,
@@ -746,6 +814,7 @@ impl HostRunner {
         };
         let result = self.finish(host, session, state).await;
         drop(permit);
+        drop(claim);
         result
     }
 
@@ -756,7 +825,8 @@ impl HostRunner {
         mut session: Opened,
         state: HostState,
     ) -> HostResult {
-        if let Some((id, events)) = session.take() {
+        if let Some((id, mut events)) = session.take() {
+            self.leave_console(&host, id, &mut events).await;
             self.close(id, events).await;
         }
         let rest = self.text.finish();
@@ -773,6 +843,103 @@ impl HostRunner {
             facts: None,
             bytes: None,
         }
+    }
+
+    /// For a host on a serial console that the job logged in to (it
+    /// showed a prompt): logs out with the platform's logout command, since
+    /// closing the port does not (#134), whatever the host's state (a host
+    /// that failed or was cancelled after the login too). Only at a prompt:
+    /// a pager, a question or a command still running would take the line
+    /// for something else, so then nothing is sent and the output says the
+    /// console may still be logged in; so it does when the console answers
+    /// the logout with a prompt or a login question. With no logout
+    /// command, the output says the console stays logged in.
+    async fn leave_console(
+        &mut self,
+        host: &PlannedHost,
+        id: SessionId,
+        events: &mut SessionEvents,
+    ) {
+        let Some(console) = &host.work.console else {
+            return;
+        };
+        let Some(port) = console.serial_port() else {
+            return;
+        };
+        if self.at.is_none() {
+            return;
+        }
+        let Some(command) = &console.logout else {
+            self.note(console_left_logged_in(&host.platform, port));
+            return;
+        };
+        let Ok(patterns) = self.patterns(host) else {
+            return;
+        };
+        let line = self.text.current_line();
+        let at_prompt = !line.trim().is_empty()
+            && !self.pager_shown(&patterns)
+            && !login_question(&line)
+            && (patterns.prompt_line.is_match(&line) || patterns.prompt_end.is_match(&line));
+        if !self.manager.is_connected(id) {
+            self.note(console_may_be_logged_in(
+                port,
+                "the port closed before the job could log out",
+            ));
+            return;
+        }
+        if !at_prompt {
+            let why = if line.trim().is_empty() {
+                format!("the console was not at its prompt (it showed nothing on its last line), so {command:?} was not sent")
+            } else {
+                format!(
+                    "the console was not at its prompt (its last line is {:?}), so {command:?} was not sent",
+                    line.trim()
+                )
+            };
+            self.note(console_may_be_logged_in(port, &why));
+            return;
+        }
+        self.last_sent = command.trim().to_string();
+        if self
+            .manager
+            .write(id, format!("{command}\r").into_bytes())
+            .is_err()
+        {
+            return;
+        }
+        let until = Instant::now() + LOGOUT_WAIT;
+        let mut quiet_until = until;
+        loop {
+            match tokio::time::timeout_at(quiet_until.min(until), events.next()).await {
+                Ok(Some(SessionEvent::Output(bytes))) => {
+                    self.take(events, &bytes);
+                    quiet_until = Instant::now() + LOGOUT_QUIET;
+                }
+                Ok(Some(SessionEvent::State(SessionState::Closed(_))) | None) | Err(_) => break,
+                Ok(Some(_)) => {}
+            }
+        }
+        let after = self.text.current_line();
+        let after = after.trim();
+        let still = !after.is_empty()
+            && (login_question(after)
+                || patterns.prompt_line.is_match(after)
+                || patterns.prompt_end.is_match(after));
+        if still {
+            self.note(console_may_be_logged_in(
+                port,
+                &format!("after {command:?} it showed {after:?}"),
+            ));
+        }
+    }
+
+    /// Adds `note` (a whole line) to the output, after what the device
+    /// showed so far.
+    fn note(&mut self, note: String) {
+        let line = self.text.finish();
+        self.add_output(line);
+        self.add_output(note);
     }
 
     /// Closes the session `id` and waits (a little) until it has, keeping
@@ -1193,18 +1360,34 @@ impl HostRunner {
             if let Some(console) = &host.work.console {
                 // Logged in by the session's answers to the device's
                 // questions, never logged, never asking (#134).
-                let telnet = HostSession {
-                    target: SessionTarget::Telnet(console.target.clone()),
+                let opened = HostSession {
+                    target: console.session_target(),
                     origin: console.origin.clone(),
                     login: super::SessionLogin::Typed,
                     note: None,
                 };
-                let (id, events) = session.insert(self.manager.open_host(
-                    telnet,
+                // A serial console's port is the job's (claimed in `run`).
+                let open = if console.serial_port().is_some() {
+                    SessionManager::open_host_claimed
+                } else {
+                    SessionManager::open_host
+                };
+                let (id, events) = session.insert(open(
+                    &self.manager,
+                    opened,
                     JOB_TERMINAL_SIZE,
                     OpenOptions::default(),
                 ));
-                return self.connect(*id, events).await;
+                let id = *id;
+                self.connect(id, events).await?;
+                // A console says nothing until it is woken with Enter, which
+                // the login answers take for no typing of the user's.
+                if console.serial_port().is_some()
+                    && self.manager.write(id, b"\r".to_vec()).is_err()
+                {
+                    return Err("the console's port closed before it could be woken".into());
+                }
+                return Ok(());
             }
             let Some(target) = &host.work.target else {
                 return Err("there is nothing to connect it with".into());

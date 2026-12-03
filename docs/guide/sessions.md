@@ -207,7 +207,10 @@ What happens at connect depends on the host:
   - a console left at another device's username question (someone ran
     `telnet` or `ssh` to a third device from it and walked away) cannot be
     told from the device's own: the stored username and password go to
-    that device. Log out of a console before you leave it;
+    that device. Log out of a console before you leave it (a snippet job
+    or a config backup on a serial console logs out at the end itself, when
+    the platform has a logout command: see
+    [Jobs](jobs.md#serial-consoles));
   - it stops at the device's first prompt, as soon as you type anything but
     Enter (a paste, a snippet and the multi-send group count as typing),
     when you press Enter at a question it was about to answer, when the

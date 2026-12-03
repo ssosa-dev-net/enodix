@@ -33,8 +33,19 @@
 //! setting is the job's rule too: a job cannot type, so a telnet host
 //! without it is skipped ([`SkipReason::NoLoginAnswers`]) rather than left
 //! to time out at its username question. Pre-flight marks telnet hosts
-//! ([`PlannedHost::protocol`]): their login goes unencrypted. Serial
-//! consoles are skipped ([`SkipReason::SerialConsole`]).
+//! ([`PlannedHost::protocol`]): their login goes unencrypted.
+//!
+//! A host reached on a serial console runs the same way (#134, part 2),
+//! with the same rule: `answer_login` on, a profile with a password. The
+//! job wakes the console with Enter, since a console says nothing until
+//! then. Each port is one job's host at a time
+//! ([`crate::session::SessionManager::claim_serial_port`]): hosts on the
+//! same port, in one job or in jobs running at once, wait their turn, and
+//! a port a terminal has open fails the host before anything is sent.
+//! Closing a port does not log out of the console, so at the end of the
+//! host the job sends its platform's
+//! [logout command](crate::platform::PlatformDefinition::logout_command),
+//! or says in the output that it left the console logged in.
 //!
 //! The [`JobStep::ConfigBackup`] step sends the definition's show-config
 //! command instead of a snippet and keeps what it showed (the command's
@@ -76,7 +87,9 @@ use crate::files::{Algorithm, UploadCheck};
 use crate::guard::{CommandGuard, GuardHit};
 use crate::known_hosts::KnownHosts;
 use crate::platform::{ListedPlatform, PlatformDefinition, PlatformInUse};
-use crate::session::{HostOrigin, JumpHost, SessionTarget, SshAuth, SshTarget, TelnetTarget};
+use crate::session::{
+    HostOrigin, HostWay, JumpHost, SerialTarget, SessionTarget, SshAuth, SshTarget, TelnetTarget,
+};
 use crate::template::{Template, Variables};
 use crate::workspace::{
     EffectiveSettings, Environment, ExpandError, Folder, HostId, Protocol, ResolvedHost, SavedJob,
@@ -90,10 +103,11 @@ pub use login::{
     NotAsking, SessionLogin, BACKUP_VAULT_LOCKED,
 };
 pub use run::{
-    check, output_cut, start, HostResult, HostState, Job, JobCanceller, JobEvent, JobOptions,
-    JobReport, SentFile, StartError, DEFAULT_COMMAND_LIMIT, DEFAULT_COMMAND_TIMEOUT,
-    DEFAULT_OUTPUT_LIMIT, DEFAULT_PARALLEL, HIDDEN_SECRET, JOB_TERMINAL_SIZE, MAX_PARALLEL,
-    PROGRESS_EVERY, PROMPT_CHANGE_SETTLE, PROMPT_DOUBT_SETTLE, PROMPT_SETTLE,
+    check, console_left_logged_in, console_may_be_logged_in, output_cut, start, HostResult,
+    HostState, Job, JobCanceller, JobEvent, JobOptions, JobReport, SentFile, StartError,
+    DEFAULT_COMMAND_LIMIT, DEFAULT_COMMAND_TIMEOUT, DEFAULT_OUTPUT_LIMIT, DEFAULT_PARALLEL,
+    HIDDEN_SECRET, JOB_TERMINAL_SIZE, MAX_PARALLEL, PROGRESS_EVERY, PROMPT_CHANGE_SETTLE,
+    PROMPT_DOUBT_SETTLE, PROMPT_SETTLE,
 };
 /// The reasons an unattended file connection gives for a refused question.
 pub(crate) use run::{host_key_refused, login_question_refused};
@@ -456,6 +470,16 @@ pub struct PlannedHost {
     /// in or file job (the script picks its own way; files go over SSH).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol: Option<Protocol>,
+    /// For a host a snippet or config backup reaches on a serial console:
+    /// its port (#134). Pre-flight names it: one job's host at a time runs
+    /// on a port, and a port open in a terminal fails the host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serial_port: Option<String>,
+    /// For a host on a serial console: the line the job sends to log out
+    /// of it at the end (#134); `None` there: the console stays logged in,
+    /// and pre-flight says so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logout: Option<String>,
     /// The environment it is marked with; production hosts are confirmed
     /// before the job starts.
     pub environment: Option<Environment>,
@@ -956,13 +980,42 @@ struct HostWork {
     console: Option<Console>,
 }
 
-/// A telnet session a job opens to a host (#134), as worked out at plan
-/// time: its target (jump hosts included) and its origin, which carries
-/// the login answers (never entering enable mode: the job does that).
+/// A telnet or serial session a job opens to a host (#134), as worked out
+/// at plan time: its target (a telnet one with its jump hosts, or a serial
+/// one) and its origin, which carries the login answers (never entering
+/// enable mode: the job does that).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Console {
-    target: TelnetTarget,
+    target: ConsoleTarget,
     origin: HostOrigin,
+    /// For a serial console: the command that logs out of it at the end
+    /// of the host (the platform's), if one is known.
+    logout: Option<String>,
+}
+
+/// Where a [`Console`] connects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConsoleTarget {
+    Telnet(TelnetTarget),
+    Serial(SerialTarget),
+}
+
+impl Console {
+    /// The serial port it opens, if it is a serial console.
+    fn serial_port(&self) -> Option<&str> {
+        match &self.target {
+            ConsoleTarget::Serial(serial) => Some(&serial.port),
+            ConsoleTarget::Telnet(_) => None,
+        }
+    }
+
+    /// The session's target.
+    fn session_target(&self) -> SessionTarget {
+        match &self.target {
+            ConsoleTarget::Telnet(telnet) => SessionTarget::Telnet(telnet.clone()),
+            ConsoleTarget::Serial(serial) => SessionTarget::Serial(serial.clone()),
+        }
+    }
 }
 
 /// The definition's pager pattern and timeouts, as a host's run uses them.
@@ -1070,19 +1123,16 @@ pub enum SkipReason {
     /// devices), and the host is reached another way.
     #[error("it is reached over {}, and this job runs only over SSH", .protocol.as_str())]
     NotSsh { protocol: Protocol },
-    /// A snippet or config backup, and the host is reached over telnet
-    /// with its `answer_login` setting off (#134): the device asks for the
-    /// login in its output, and a job cannot type it.
-    #[error("it is reached over {} and does not answer the device's login questions from its credential profile (the Answer the login setting is off), and a job cannot type a login", .protocol.as_str())]
+    /// A snippet or config backup, and the host is reached over telnet or
+    /// on a serial console with its `answer_login` setting off (#134): the
+    /// device asks for the login in its output, and a job cannot type it.
+    #[error("it is reached {} and does not answer the device's login questions from its credential profile (the Answer the login setting is off), and a job cannot type a login", reached(*.protocol))]
     NoLoginAnswers { protocol: Protocol },
-    /// A snippet or config backup, and the host is reached on a serial
-    /// console: jobs do not run on serial consoles yet (#134).
-    #[error("it is reached on a serial console, and jobs do not run on serial consoles yet")]
-    SerialConsole,
-    /// A snippet or config backup over telnet, and the host's credential
-    /// profile logs in with a key or the agent (#134): it has no password
-    /// to answer the device's password question with.
-    #[error("it is reached over telnet, and its credential profile {profile} has no password (it logs in with a key or the agent) to answer the device's password question with")]
+    /// A snippet or config backup over telnet or on a serial console, and
+    /// the host's credential profile logs in with a key or the agent
+    /// (#134): it has no password to answer the device's password question
+    /// with.
+    #[error("it answers the device's login questions, and its credential profile {profile} has no password (it logs in with a key or the agent) to answer the password question with")]
     NoLoginPassword { profile: String },
     /// No platform applies to it, or the one that applies names no usable
     /// definition.
@@ -1341,6 +1391,15 @@ fn plan_hosts(
                     address: host.host.address.clone(),
                     protocol: matches!(step, JobStep::Snippet { .. } | JobStep::ConfigBackup)
                         .then_some(host.settings.protocol.value),
+                    serial_port: work
+                        .console
+                        .as_ref()
+                        .and_then(Console::serial_port)
+                        .map(str::to_string),
+                    logout: work
+                        .console
+                        .as_ref()
+                        .and_then(|console| console.logout.clone()),
                     environment,
                     platform,
                     platform_in_use: work.platform.clone(),
@@ -1550,11 +1609,12 @@ fn runnable(
     let protocol = host.settings.protocol.value;
     // Over telnet a job logs in only by the answers the session gives the
     // device's login questions from the profile (#131): it cannot type.
-    let telnet = match protocol {
-        Protocol::Ssh => false,
-        Protocol::Telnet if host.settings.answer_login.value => true,
-        Protocol::Telnet => return Err(SkipReason::NoLoginAnswers { protocol }),
-        Protocol::Serial => return Err(SkipReason::SerialConsole),
+    // So on a serial console too (#134, part 2).
+    let console_way = match protocol {
+        Protocol::Ssh => None,
+        Protocol::Telnet if host.settings.answer_login.value => Some(HostWay::Telnet),
+        Protocol::Serial if host.settings.answer_login.value => Some(HostWay::Serial),
+        Protocol::Telnet | Protocol::Serial => return Err(SkipReason::NoLoginAnswers { protocol }),
     };
     let listed = workspace
         .host_platform_listed(id)
@@ -1577,7 +1637,7 @@ fn runnable(
         HostLogin::Profile { profile, .. } => profile,
         HostLogin::NotSetUp { profile } => return Err(SkipReason::ProfileNotSetUp { profile }),
         HostLogin::Moved(changes) => return Err(SkipReason::address_changed(&changes)),
-        HostLogin::Telnet if telnet => {
+        HostLogin::Telnet | HostLogin::Serial if console_way.is_some() => {
             let named = host
                 .settings
                 .credential_profile
@@ -1602,13 +1662,17 @@ fn runnable(
         .and_then(|stored| stored.enable_secret.clone())
         .filter(|secret| !secret.is_empty())
         .map(EnableSecret);
-    let jump_hosts = profiles.jump_hosts(id).map_err(skip)?;
+    // A serial console has no jump hosts, whatever its folder says.
+    let jump_hosts = match protocol {
+        Protocol::Serial => Vec::new(),
+        Protocol::Ssh | Protocol::Telnet => profiles.jump_hosts(id).map_err(skip)?,
+    };
     if let Some(jump) = jump_hosts.iter().find(|j| j.auth == SshAuth::Prompt) {
         return Err(SkipReason::JumpHostNeedsLogin {
             jump_host: jump.name.clone(),
         });
     }
-    let (target, console, keys) = if telnet {
+    let (target, console, keys) = if let Some(way) = console_way {
         // Only the jump hosts have keys of their own to unlock.
         let mut hops = host.ssh_target_with(String::new(), SshAuth::Prompt);
         hops.jump_hosts = jump_hosts;
@@ -1617,8 +1681,11 @@ fn runnable(
                 key_file: key_file.display().to_string(),
             });
         }
-        let console = telnet_console(profiles, id)?;
-        let keys = KeyPlace::of_jumps(&console.target.jump_hosts);
+        let console = console_session(profiles, id, way, listed)?;
+        let keys = match &console.target {
+            ConsoleTarget::Telnet(telnet) => KeyPlace::of_jumps(&telnet.jump_hosts),
+            ConsoleTarget::Serial(_) => Vec::new(),
+        };
         (None, Some(console), keys)
     } else {
         let target = profiles.profile_target(id).map_err(skip)?;
@@ -1660,11 +1727,19 @@ fn runnable(
     Ok((work, definition.name.clone()))
 }
 
-/// The telnet session a job opens to the host `id` (#134): through its
-/// jump hosts, logging in with the answers its profile gives (the session
-/// never enters enable mode: the job does), never typing anti-idle text.
-fn telnet_console(profiles: &Profiles<'_>, id: &HostId) -> Result<Console, SkipReason> {
-    let session = profiles.job_telnet_session(id).map_err(skip)?;
+/// The telnet or serial session a job opens to the host `id` (#134):
+/// telnet through its jump hosts, logging in with the answers its profile
+/// gives (the session never enters enable mode: the job does), never
+/// typing anti-idle text; on a serial console, logging out at the end with
+/// the platform's logout command, if it has one
+/// ([`crate::platform::logout_command`]).
+fn console_session(
+    profiles: &Profiles<'_>,
+    id: &HostId,
+    way: HostWay,
+    listed: &ListedPlatform,
+) -> Result<Console, SkipReason> {
+    let session = profiles.job_console_session(id, way).map_err(skip)?;
     let Some(answers) = session.origin.login_answers() else {
         return Err(SkipReason::NoProfile);
     };
@@ -1675,15 +1750,33 @@ fn telnet_console(profiles: &Profiles<'_>, id: &HostId) -> Result<Console, SkipR
             profile: answers.profile.clone(),
         });
     }
-    let SessionTarget::Telnet(mut target) = session.target else {
-        unreachable!("a telnet session has a telnet target")
+    let (target, logout) = match session.target {
+        SessionTarget::Telnet(mut telnet) => {
+            // A job never types anti-idle text (#111): only a terminal does.
+            telnet.anti_idle = None;
+            // Closing the connection ends the device's line.
+            (ConsoleTarget::Telnet(telnet), None)
+        }
+        SessionTarget::Serial(serial) => (
+            ConsoleTarget::Serial(serial),
+            crate::platform::logout_command(&listed.definition, listed.source),
+        ),
+        _ => unreachable!("a telnet or serial session"),
     };
-    // A job never types anti-idle text (#111): only a terminal does.
-    target.anti_idle = None;
     Ok(Console {
         target,
         origin: session.origin,
+        logout,
     })
+}
+
+/// How a host reached over `protocol` is: "over telnet", "on a serial
+/// console".
+fn reached(protocol: Protocol) -> String {
+    match protocol {
+        Protocol::Serial => "on a serial console".into(),
+        _ => format!("over {}", protocol.as_str()),
+    }
 }
 
 /// How `host` takes part in a script job (nothing to drive: the script

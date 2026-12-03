@@ -20,6 +20,7 @@
     type RunList,
     type SearchHit,
     type StoredRun,
+    stateText,
   } from "./jobs";
   import { liveJob, liveJobs } from "./jobs.svelte";
   import { runTitles } from "./jobTabs.svelte";
@@ -195,6 +196,7 @@
 
   const STATE_LABELS: Record<HostState["kind"], string> = {
     waiting: "Waiting",
+    waitingForPort: "Waiting for its port",
     connecting: "Connecting",
     running: "Running",
     done: "Done",
@@ -209,7 +211,7 @@
       if (state.kind === "running") return "Sending";
       if (state.kind === "done") return "Sent";
     }
-    return STATE_LABELS[state.kind];
+    return stateText(state, STATE_LABELS);
   }
 
   /** What a file run did to the file a device had of that name. */
