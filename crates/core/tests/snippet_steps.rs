@@ -1466,6 +1466,32 @@ async fn a_kept_value_never_turns_a_line_into_a_command_that_takes_a_device_down
 }
 
 #[tokio::test]
+async fn a_kept_value_never_drops_the_command_that_was_previewed_and_confirmed() {
+    let (_server, manager, id, shown) = device(false).await;
+    let runs = StepRuns::new();
+    // The line previewed runs `reload` (and was confirmed as such); with
+    // the value kept it would be `reload cancel`, which the guard leaves
+    // alone: not the line the user said yes to.
+    let checked = plan(Steps::new(vec![
+        Step::send("echo cancel").capturing("when", r"/(?m)^(can\w+)$/"),
+        Step::send("reload {{when}}"),
+    ]));
+    assert_eq!(checked.guarded(&CommandGuard::everywhere()).len(), 1);
+    let mut events = start(&runs, &manager, id, checked);
+    let end = ends_with_nothing_more_sent(&shown, &mut events, "# reload cancel").await;
+    let RunEnd::Refused {
+        step: 1, reason, ..
+    } = &end
+    else {
+        panic!("expected a refusal at step 2, got {end:?}");
+    };
+    assert_eq!(
+        reason,
+        "with the values kept, \u{201c}reload cancel\u{201d} would no longer run \u{201c}rel[oad]\u{201d}, the command previewed and confirmed"
+    );
+}
+
+#[tokio::test]
 async fn a_value_that_does_not_show_stops_the_run() {
     let (_server, manager, id, shown) = device(false).await;
     let runs = StepRuns::new();
@@ -1559,6 +1585,10 @@ fn a_kept_value_is_refused_whole_when_it_could_act_on_the_device() {
     }
     assert!(refused("x | redirect tftp://1.2.3.4/c", utf8).contains("may not"));
     assert!(refused("$(reboot)", utf8).contains("may not"));
+    // A leading `-` is an option to many commands; inside, it is not.
+    assert!(refused("-oProxyCommand=/tmp/x", utf8).contains("as an option"));
+    assert!(refused("-", utf8).contains("as an option"));
+    assert_eq!(unsafe_value("gi0-1", utf8), None);
     // A character the session cannot send would go out as `?`.
     assert!(refused("\u{65e5}", Encoding::Windows1252).contains("U+65E5"));
     // Outside ASCII it is refused whatever the encoding.

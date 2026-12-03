@@ -1012,6 +1012,11 @@ pub fn unsafe_value(value: &str, encoding: Encoding) -> Option<String> {
             shown_characters(&shown)
         ));
     }
+    // A leading `-` would be taken as an option (`ssh {{host}}` with
+    // `-oProxyCommand=...`).
+    if value.starts_with('-') {
+        return Some("starts with -, which a command would take as an option".into());
+    }
     None
 }
 
@@ -1772,15 +1777,26 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
                 .collect()
         };
         let filled = commands(&line);
-        if filled != commands(shown) {
-            let command = filled
-                .first()
-                .map_or_else(String::new, |command| quoted(command));
-            return Err(refused(format!(
-                "with the values kept, {} would run {}, which can take a device down, other than the line previewed",
-                quoted(&line),
-                command
-            )));
+        let previewed = commands(shown);
+        if filled != previewed {
+            let line = quoted(&line);
+            let reason = match (filled.first(), previewed.first()) {
+                (Some(now), Some(before)) => format!(
+                    "with the values kept, {line} would run {}, which can take a device down, in place of {}, the command previewed",
+                    quoted(now),
+                    quoted(before)
+                ),
+                (Some(now), None) => format!(
+                    "with the values kept, {line} would run {}, which can take a device down, where the line previewed ran no such command",
+                    quoted(now)
+                ),
+                (None, Some(before)) => format!(
+                    "with the values kept, {line} would no longer run {}, the command previewed and confirmed",
+                    quoted(before)
+                ),
+                (None, None) => format!("with the values kept, {line} differs from the line previewed"),
+            };
+            return Err(refused(reason));
         }
         Ok(Some(line))
     }

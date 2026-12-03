@@ -676,11 +676,17 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   Cf/Zl/Zp or look-alikes; parentheses left out on purpose, so IOS
   versions such as `15.2(4)M3` are refused: write the pattern to keep a part).
   Order of checks in `unsafe_value`: over `MAX_KEPT_CHARS` (256), CR or
-  LF, `char::is_control`, unencodable in the session's encoding, then the
-  allowlist. No per-capture opt-in for a wider set (left for later if
-  needed). Guard: `line_of` compares the commands the guard finds in the
-  filled line and in the shown line and refuses if they differ (a new hit,
-  or another command in place of the previewed one). Preview: a step whose
+  LF, `char::is_control`, unencodable in the session's encoding, the
+  allowlist, then a leading `-` (option injection: `ssh {{host}}` with
+  `-oProxyCommand=…`). No per-capture opt-in for a wider set (left for
+  later if needed); a value is still any word or URL within the allowlist,
+  so the guide tells users to anchor patterns to a known label. Guard:
+  `line_of` compares the commands the guard finds in the filled line and
+  in the shown line and refuses if they differ, each case worded: a new
+  hit, another command in place of the previewed one, or the previewed
+  one dropped ("would no longer run “rel[oad]”, the command previewed and
+  confirmed"; test with `reload {{when}}` kept as `cancel`, which
+  `NOT_GUARDED` leaves alone). Preview: a step whose
   line uses kept values says "({{v}} kept from the device, filled as it
   runs)". A condition whose earlier steps all `wait: none` is a problem.
   Known limit: `Screen::since` leaves the echo out only when the output

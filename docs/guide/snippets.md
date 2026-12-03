@@ -162,13 +162,23 @@ value:
 - holds anything else: a blank (a new word), `|` `;` `&` `$` `(` `)`,
   quotes, `\`, `<` `>`, `!`, `?` (the help key on most devices), a line
   break, a tab or another control character, or a letter outside ASCII;
+- starts with `-`, which a command would take as an option;
 - is longer than 256 characters;
-- or would make the guard find another command that can take a device down
-  (`reload`, `write erase`) than in the line as previewed.
+- or would change which command that can take a device down (`reload`,
+  `write erase`) the line runs: one more, another, or none where the line
+  as previewed (and confirmed) had one.
 
 The value is never cut or cleaned to make it fit: what goes to the device is
 the value as kept, or nothing. The bar under the terminal says which step
 was skipped and what was kept.
+
+Within those characters, a kept value fills its place in the line as it
+is: it can still be any word, an address or a URL such as
+`ftp://192.0.2.9/image.bin`, whatever the device printed there. So write
+patterns narrowly, anchored to a label you know, such as
+`/(?m)^Cisco IOS Software.*Version ([\w.]+),/` rather than `/Version (\S+)/`,
+and keep values from your own devices' output rather than from text a
+neighbour or a user controls (an LLDP system name, a description).
 
 Click the snippet as any other. You first see what it will do, step by step,
 and **Run** it (the same rule as a paste: asked unless you turned **Ask
