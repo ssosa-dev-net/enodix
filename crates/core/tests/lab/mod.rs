@@ -3052,6 +3052,7 @@ impl<'a> Conversation<'a> {
                 SessionEvent::Forwards(_)
                 | SessionEvent::Transfer(_)
                 | SessionEvent::ZmodemOffer(_)
+                | SessionEvent::ZmodemOfferClosed
                 | SessionEvent::LoginAnswered(_)
                 | SessionEvent::AgentForwarding(_) => {}
                 SessionEvent::Output(bytes) => session.received.extend_from_slice(&bytes),

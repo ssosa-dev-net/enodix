@@ -805,6 +805,7 @@ async fn pump(
         let deadline = transfer
             .as_ref()
             .map(|transfer| tokio::time::Instant::from_std(transfer.deadline()));
+        let offer_due = offers.deadline().map(tokio::time::Instant::from_std);
         if sending.is_none() {
             let next = unsent.pop_front().or_else(|| {
                 idle_text
@@ -959,6 +960,9 @@ async fn pump(
                         if !link.output(data.to_vec()) {
                             break ended_here(&outgoing, second).await;
                         }
+                        if offers.take_closed() {
+                            link.report(SessionEvent::ZmodemOfferClosed);
+                        }
                         if let Some(direction) = offer {
                             link.report(SessionEvent::ZmodemOffer(direction));
                         }
@@ -980,6 +984,13 @@ async fn pump(
                 }
                 None => break Ended::There(CloseReason::ConnectionLost),
             },
+            // An open offer closes once the device stayed quiet.
+            () = until(offer_due), if offer_due.is_some() => {
+                offers.tick(std::time::Instant::now());
+                if offers.take_closed() {
+                    link.report(SessionEvent::ZmodemOfferClosed);
+                }
+            }
             () = until(deadline), if deadline.is_some() => {
                 if let Some(transfer) = &mut transfer {
                     transfer.tick(std::time::Instant::now());

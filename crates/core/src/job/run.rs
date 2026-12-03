@@ -1553,6 +1553,7 @@ impl HostRunner {
                     | SessionEvent::Forwards(_)
                     | SessionEvent::Transfer(_)
                     | SessionEvent::ZmodemOffer(_)
+                    | SessionEvent::ZmodemOfferClosed
                     | SessionEvent::LoginAnswered(_),
                 ) => {}
                 None => return Err(refused.unwrap_or_else(|| "the session went away".into())),

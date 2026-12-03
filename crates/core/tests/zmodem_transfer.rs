@@ -124,6 +124,22 @@ impl Console {
         reading.await.unwrap();
     }
 
+    /// Waits for the open offer to close by itself.
+    async fn offer_closed(&mut self) {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                match self.events.next().await {
+                    Some(SessionEvent::ZmodemOfferClosed) => return,
+                    Some(SessionEvent::Output(bytes)) => self.events.acknowledge(bytes.len()),
+                    Some(_) => {}
+                    None => panic!("the session ended"),
+                }
+            }
+        })
+        .await
+        .expect("the offer did not close");
+    }
+
     /// Waits for the device's announcement to be offered.
     async fn offered(&mut self) -> TransferDirection {
         tokio::time::timeout(WAIT, async {
@@ -334,6 +350,9 @@ async fn a_device_never_writes_a_file_unasked() {
     );
     assert_eq!(console.offered().await, TransferDirection::Receive);
     device_saw(device).await;
+    // Its prompt back: the offer closes, and the window is told.
+    console.device.send(b"\r\nroot@sw1:~# ").unwrap();
+    console.offer_closed().await;
     // It all went to the terminal: nothing was written anywhere.
     console.terminal_is_back().await;
     assert!(listing(&inbox).is_empty());

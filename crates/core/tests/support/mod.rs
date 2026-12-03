@@ -3002,7 +3002,7 @@ pub async fn next_state(events: &mut SessionEvents) -> SessionState {
                 // Transfer progress: `serial_transfer.rs` reads it.
                 Some(SessionEvent::Transfer(_)) => {}
                 // ZMODEM offers: `zmodem_transfer.rs` reads them.
-                Some(SessionEvent::ZmodemOffer(_)) => {}
+                Some(SessionEvent::ZmodemOffer(_) | SessionEvent::ZmodemOfferClosed) => {}
                 // Login answers: `login_answers.rs` reads them.
                 Some(SessionEvent::LoginAnswered(_)) => {}
                 Some(SessionEvent::LogFailed(failure)) => {

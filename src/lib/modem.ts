@@ -123,12 +123,13 @@ export function refuseZmodem(id: number): Promise<void> {
 }
 
 /** Calls `handler` each time the device on the session `id` starts `sz`
- * (the app would receive) or `rz` (it would send). */
+ * (the app would receive) or `rz` (it would send), and with `null` when
+ * that offer closed by itself (the program is over: the bar goes). */
 export function followZmodemOffers(
   id: number,
-  handler: (direction: "send" | "receive") => void,
+  handler: (direction: "send" | "receive" | null) => void,
 ): Promise<UnlistenFn> {
-  return listen<{ id: number; direction: "send" | "receive" }>(
+  return listen<{ id: number; direction: "send" | "receive" | null }>(
     "session-zmodem-offer",
     (event) => {
       if (event.payload.id === id) handler(event.payload.direction);

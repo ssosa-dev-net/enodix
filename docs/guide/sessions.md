@@ -906,8 +906,8 @@ sizes, checks each piece with a 32-bit CRC, and goes on where it stopped.
   Only the program's full announcement makes the offer, not stray bytes
   that look like a part of it, and no other offer follows for half a
   minute (nor after you refuse one). Once the program is over (the
-  device prints its prompt again, or stays quiet for 15 seconds),
-  **Refuse** sends it nothing, so no stray bytes reach the shell.
+  device prints its prompt again, or stays quiet for 15 seconds), the
+  question goes away by itself, and nothing more is sent to the device.
 - **Or start from the menu.** **Send file…** or **Receive file…** with
   ZMODEM works too, once `rz` or `sz` runs on the device: what you type is
   held while a transfer runs, so start the device's program first.

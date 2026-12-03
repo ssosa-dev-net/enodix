@@ -607,6 +607,7 @@ pub(super) async fn run(
             .as_ref()
             .is_none_or(|running| running.wants_input() && jobs.idle());
         let waiting = !jobs.idle() && (transfer.is_some() || starting.is_some());
+        let offer_due = offers.deadline().map(tokio::time::Instant::from_std);
         let deadline = transfer
             .as_ref()
             .map(|transfer| tokio::time::Instant::from_std(transfer.deadline()));
@@ -694,6 +695,9 @@ pub(super) async fn run(
                         if !link.forward_counted(bytes) {
                             break CloseReason::ClosedLocally;
                         }
+                        if offers.take_closed() {
+                            link.report(SessionEvent::ZmodemOfferClosed);
+                        }
                         if let Some(direction) = offer {
                             link.report(SessionEvent::ZmodemOffer(direction));
                         }
@@ -702,6 +706,13 @@ pub(super) async fn run(
                 Some(Err(error)) => break lost(error),
                 None => break lost(io::Error::other("reading it stopped")),
             },
+            // An open offer closes once the device stayed quiet.
+            () = sleep_until(offer_due), if offer_due.is_some() => {
+                offers.tick(Instant::now());
+                if offers.take_closed() {
+                    link.report(SessionEvent::ZmodemOfferClosed);
+                }
+            }
             () = sleep_until(deadline), if deadline.is_some() => {
                 if let Some(transfer) = &mut transfer {
                     transfer.tick(Instant::now());

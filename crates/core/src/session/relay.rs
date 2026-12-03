@@ -116,7 +116,8 @@ impl Reported {
             | SessionEvent::AgentForwarding(_)
             | SessionEvent::Forwards(_)
             | SessionEvent::Transfer(_)
-            | SessionEvent::ZmodemOffer(_) => {}
+            | SessionEvent::ZmodemOffer(_)
+            | SessionEvent::ZmodemOfferClosed => {}
         }
     }
 }

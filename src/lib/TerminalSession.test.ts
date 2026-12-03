@@ -2988,4 +2988,23 @@ describe("a ZMODEM offer (#135)", () => {
       shell.calls.filter((call) => call.command === "session_zmodem_refuse"),
     ).toEqual([expect.objectContaining({ args: { id: ID } })]);
   });
+
+  test("closed by itself (the program is over), the bar goes", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await shell.emit("session-zmodem-offer", { id: ID, direction: "receive" });
+    await settle();
+    expect(offer()).not.toBeNull();
+    // Another session's offer closing leaves this one.
+    await shell.emit("session-zmodem-offer", { id: ID + 1, direction: null });
+    await settle();
+    expect(offer()).not.toBeNull();
+    await shell.emit("session-zmodem-offer", { id: ID, direction: null });
+    await settle();
+    expect(offer()).toBeNull();
+    // Nothing was refused: the device is not told anything.
+    expect(
+      shell.calls.filter((call) => call.command === "session_zmodem_refuse"),
+    ).toEqual([]);
+  });
 });

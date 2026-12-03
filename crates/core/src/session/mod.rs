@@ -526,9 +526,15 @@ pub enum SessionEvent {
     /// transfer running: its whole announcement, with a right CRC, came in
     /// the output (#135). Only an offer: nothing happens until the user
     /// starts the transfer ([`SessionManager::start_transfer`]) or turns
-    /// it down ([`SessionManager::refuse_zmodem`]). The same offer is not
-    /// repeated within 30 seconds, as the device's program repeats itself.
+    /// it down ([`SessionManager::refuse_zmodem`]). No other offer follows
+    /// within 30 seconds of it or of a refusal, as the device's program
+    /// repeats itself.
     ZmodemOffer(TransferDirection),
+    /// The open [`SessionEvent::ZmodemOffer`] closed by itself: the
+    /// device's program is over (it printed text again, such as its
+    /// prompt) or it went quiet for 15 seconds. Refusing it would send
+    /// nothing now; the window drops it.
+    ZmodemOfferClosed,
     /// A telnet or serial session answered a login question of the device
     /// from the host's credential profile (#131): sent after each answer,
     /// saying which questions were answered so far. Never the secret.

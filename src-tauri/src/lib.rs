@@ -203,7 +203,9 @@ const IDLE_LOCK_CHECK: std::time::Duration = std::time::Duration::from_secs(10);
 const TRANSFER_EVENT: &str = "session-transfer";
 /// Told to every window when a device's ZMODEM `sz` or `rz` announced
 /// itself on a session (#135), with the session's id and the direction the
-/// app would take: the window showing it offers the transfer.
+/// app would take: the window showing it offers the transfer. A `null`
+/// direction says the offer closed by itself (the device's program is
+/// over): the window drops it.
 const ZMODEM_OFFER_EVENT: &str = "session-zmodem-offer";
 /// Told to every window when a telnet or serial session answered a login
 /// question of its device from the credential profile (#131), with the
@@ -229,7 +231,8 @@ struct TransferMessage {
 #[derive(Clone, Serialize)]
 struct ZmodemOfferMessage {
     id: u64,
-    direction: TransferDirection,
+    /// `None` once the offer closed.
+    direction: Option<TransferDirection>,
 }
 
 /// The main window's label; a detached run window's is this prefix and
@@ -4053,7 +4056,15 @@ impl Consumer for Channels {
             SessionEvent::ZmodemOffer(direction) => {
                 let message = ZmodemOfferMessage {
                     id: self.session.0,
-                    direction,
+                    direction: Some(direction),
+                };
+                let _ = self.app.emit(ZMODEM_OFFER_EVENT, message);
+                Ok(())
+            }
+            SessionEvent::ZmodemOfferClosed => {
+                let message = ZmodemOfferMessage {
+                    id: self.session.0,
+                    direction: None,
                 };
                 let _ = self.app.emit(ZMODEM_OFFER_EVENT, message);
                 Ok(())

@@ -612,6 +612,8 @@ pub(in crate::session) struct OfferWatch {
     /// An offer made and not yet answered: when the device last sent a
     /// ZMODEM header.
     pending: Option<Instant>,
+    /// The open offer closed by itself since [`OfferWatch::take_closed`].
+    closed: bool,
 }
 
 impl OfferWatch {
@@ -642,6 +644,7 @@ impl OfferWatch {
             } else if text {
                 // Text alone: its program is over.
                 self.pending = None;
+                self.closed = true;
             }
         }
         let direction = found?;
@@ -666,7 +669,25 @@ impl OfferWatch {
             .is_some_and(|at| now.saturating_duration_since(at) >= OFFER_LIVE)
         {
             self.pending = None;
+            self.closed = true;
         }
+    }
+
+    /// When the open offer closes unless the device talks ZMODEM again:
+    /// the session calls [`OfferWatch::tick`] then.
+    pub(in crate::session) fn deadline(&self) -> Option<Instant> {
+        self.pending.map(|at| at + OFFER_LIVE)
+    }
+
+    /// Closes the offer if its time is up.
+    pub(in crate::session) fn tick(&mut self, now: Instant) {
+        self.expire(now);
+    }
+
+    /// Whether the open offer closed by itself (the device printed text,
+    /// or went quiet) since last asked: the window then drops it.
+    pub(in crate::session) fn take_closed(&mut self) -> bool {
+        std::mem::take(&mut self.closed)
     }
 
     fn byte(&mut self, byte: u8) -> Option<Seen> {
@@ -715,6 +736,7 @@ impl OfferWatch {
     pub(in crate::session) fn started(&mut self) {
         self.last = None;
         self.pending = None;
+        self.closed = false;
     }
 
     /// The user refused: returns whether the offer is still open (the
@@ -722,6 +744,7 @@ impl OfferWatch {
     /// [`OFFER_REPEAT`].
     pub(in crate::session) fn refused(&mut self, now: Instant) -> bool {
         self.expire(now);
+        self.closed = false;
         self.last = Some(now);
         self.pending.take().is_some()
     }
@@ -1862,11 +1885,21 @@ mod tests {
 
         let mut watch = OfferWatch::default();
         assert!(watch.output(&sz, now).is_some());
+        assert!(!watch.take_closed());
         watch.output(b"\r\nuser@device:~$ ", now + Duration::from_secs(1));
+        // Closed: the window is told once.
+        assert!(watch.take_closed());
+        assert!(!watch.take_closed());
+        assert_eq!(watch.deadline(), None);
         assert!(!watch.refused(now + Duration::from_secs(2)));
 
         let mut watch = OfferWatch::default();
         assert!(watch.output(&sz, now).is_some());
+        assert_eq!(watch.deadline(), Some(now + OFFER_LIVE));
+        watch.tick(now + OFFER_LIVE - Duration::from_secs(1));
+        assert!(!watch.take_closed());
+        watch.tick(now + OFFER_LIVE);
+        assert!(watch.take_closed());
         assert!(!watch.refused(now + OFFER_LIVE));
     }
 

@@ -1108,8 +1108,12 @@ block 1 as a NAK, as `sx` does; `VirtualDevice::line()`), the engine's unit
   `OFFER_LIVE` (15 s) after the last one: text alone (the prompt back) or
   silence closes it. `SessionManager::refuse_zmodem(id)`
   (`Command::RefuseZmodem`) sends the cancel only while it is open, so a
-  late Refuse puts no CAN and backspaces into the shell. The bar stays in
-  the window until answered.
+  late Refuse puts no CAN and backspaces into the shell. Closing by
+  itself (text, or `deadline` passed: the loops wake for it and call
+  `tick`) is told once by `take_closed`, as
+  `SessionEvent::ZmodemOfferClosed`, which the shell sends as
+  `session-zmodem-offer` with `direction: null`; the window drops the
+  bar.
   Bounded (a security review's finding): `Transfer::received` keeps what
   it was given in `unread` and reads it only while its `output` is under
   `OUTPUT_ROOM` (32 KiB), `read_on` going on once that output is written;

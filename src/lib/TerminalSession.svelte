@@ -623,8 +623,11 @@
     });
     let offersUnlisten: (() => void) | null = null;
     void followZmodemOffers(id, (direction) => {
+      // Closed by itself (the program is over): the bar goes.
+      if (direction === null) zmodemOffer = null;
       // Not while a transfer or its form is up: the device repeats itself.
-      if (transferAsk === null && !transferRunning) zmodemOffer = direction;
+      else if (transferAsk === null && !transferRunning)
+        zmodemOffer = direction;
     }).then((stop) => {
       if (gone) stop();
       else offersUnlisten = stop;
