@@ -76,10 +76,10 @@ impl AppState {
 
     /// Writes the state to `data_folder`, creating the folder if needed.
     pub fn save(&self, data_folder: &Path) -> io::Result<()> {
-        fs::create_dir_all(data_folder)?;
+        crate::private::make_folders(data_folder)?;
         let text = serde_norway::to_string(self).map_err(io::Error::other)?;
         let temporary = data_folder.join(format!("{FILE_NAME}.tmp"));
-        fs::write(&temporary, text)?;
+        crate::private::write(&temporary, text)?;
         fs::rename(&temporary, data_folder.join(FILE_NAME))
     }
 

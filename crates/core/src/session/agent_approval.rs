@@ -147,12 +147,12 @@ fn read(file: &Path) -> io::Result<Approvals> {
 /// never leaves half a file. Creates the folder if needed.
 fn write_atomically(file: &Path, text: &str) -> io::Result<()> {
     if let Some(folder) = file.parent() {
-        fs::create_dir_all(folder)?;
+        crate::private::make_folders(folder)?;
     }
     let mut temporary = file.as_os_str().to_owned();
     temporary.push(format!(".{}.tmp", std::process::id()));
     let temporary = PathBuf::from(temporary);
-    fs::write(&temporary, text)?;
+    crate::private::write(&temporary, text)?;
     fs::rename(&temporary, file)
 }
 

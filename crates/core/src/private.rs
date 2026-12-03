@@ -42,13 +42,28 @@ pub fn new_file(options: &mut OpenOptions) -> &mut OpenOptions {
     options
 }
 
-/// [`fs::write`], with the file created 0600 ([`new_file`]).
+/// [`fs::write`], with the file only the user's: created 0600
+/// ([`new_file`]), and a file already there (a temporary file an older
+/// version left, say) tightened through the same handle before anything
+/// is written into it. A link at `path` is refused, not followed.
 pub fn write(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
-    new_file(&mut options)
-        .open(path)?
-        .write_all(contents.as_ref())
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = new_file(&mut options).open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file.metadata()?.permissions().mode() & 0o7777;
+        if mode & 0o077 != 0 {
+            file.set_permissions(fs::Permissions::from_mode(mode & !0o077))?;
+        }
+    }
+    file.write_all(contents.as_ref())
 }
 
 /// [`fs::create_dir_all`], with every folder it creates 0700 on Unix.

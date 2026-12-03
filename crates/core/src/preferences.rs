@@ -572,9 +572,9 @@ impl Preferences {
             );
         }
         let text = serde_norway::to_string(&mapping).map_err(io::Error::other)?;
-        fs::create_dir_all(data_folder)?;
+        crate::private::make_folders(data_folder)?;
         let temporary = data_folder.join(format!("{FILE_NAME}.tmp"));
-        fs::write(&temporary, text)?;
+        crate::private::write(&temporary, text)?;
         fs::rename(&temporary, data_folder.join(FILE_NAME))
     }
 

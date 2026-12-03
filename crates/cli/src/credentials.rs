@@ -308,21 +308,31 @@ pub(crate) struct WithApproval<'a, T: serde::Serialize> {
 /// app has moved it), or `ENODIX_DATA_DIR`.
 pub(crate) fn data_folder() -> Result<PathBuf, Failure> {
     if let Some(folder) = std::env::var_os(DATA_DIR_VARIABLE) {
-        return Ok(PathBuf::from(folder));
+        return Ok(kept_private(PathBuf::from(folder)));
     }
     names()
-        .map(|(_, folder, _)| folder)
+        .map(|(_, folder, _)| kept_private(folder))
         .ok_or_else(|| Failure::Error("cannot tell where this user's data folder is".into()))
+}
+
+/// `folder`, made the user's alone (0700 on Unix, #97) if it is there, as
+/// the app makes it at every start: the binary may be the first to run
+/// after an upgrade. What it creates there is created private anyway.
+fn kept_private(folder: PathBuf) -> PathBuf {
+    if folder.is_dir() {
+        let _ = enodix_core::private::private_folder(&folder);
+    }
+    folder
 }
 
 /// The app's local data folder (where the vault's record is): as the app
 /// finds it, or `ENODIX_DATA_DIR`, which holds both.
 fn local_folder() -> Result<PathBuf, Failure> {
     if let Some(folder) = std::env::var_os(DATA_DIR_VARIABLE) {
-        return Ok(PathBuf::from(folder));
+        return Ok(kept_private(PathBuf::from(folder)));
     }
     names()
-        .map(|(_, _, folder)| folder)
+        .map(|(_, _, folder)| kept_private(folder))
         .ok_or_else(|| Failure::Error("cannot tell where this user's data folder is".into()))
 }
 
