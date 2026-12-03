@@ -184,6 +184,7 @@ fn a_job_run_is_only_the_users() {
                 exit_status: None,
                 facts: None,
                 bytes: None,
+                fetched: None,
             }],
             file: None,
         }))
