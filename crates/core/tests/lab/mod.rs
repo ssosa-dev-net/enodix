@@ -2551,13 +2551,8 @@ async fn telnet_job(
     fs::write(
         root.join(id.as_str()),
         format!(
-            "address: {}
-port: {port}
-protocol: telnet
-platform: {}
-             credential_profile: {}
-answer_login: true
-",
+            "address: {}\nport: {port}\nprotocol: telnet\nplatform: {}\n\
+             credential_profile: {}\nanswer_login: true\n",
             yaml_text(&address),
             yaml_text(definition),
             yaml_text(&device.name)

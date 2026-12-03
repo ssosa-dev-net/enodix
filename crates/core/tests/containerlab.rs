@@ -580,6 +580,26 @@ async fn every_check_passes_through_a_jump_host() {
     );
 }
 
+/// The telnet job check's own workspace and job (#134), against the
+/// in-process telnet device on the built-in `ios` platform: the lab helper
+/// plans, logs in with the stored answers, enters enable and keeps the
+/// configuration, as it does against a real device.
+#[tokio::test]
+async fn the_telnet_job_check_runs_against_the_in_process_device() {
+    let ssh = TestSshServer::start().await;
+    let telnet = TestTelnetServer::start().await;
+    let mut lab = loopback_lab(ssh.port(), Some(telnet.port()), None);
+    let device = &mut lab.devices[0];
+    device.definition = Some("ios".into());
+    device.enable_secret = Some(support::telnet::ENABLE_SECRET.into());
+    device.config_end = Some(regex::Regex::new("^end$").unwrap());
+    let run = LabRun::new(lab).unwrap();
+    let outcome = Check::TelnetJob.run(&run, &run.lab.devices[0]).await;
+    assert!(matches!(outcome, Outcome::Passed(_)), "{outcome:?}");
+    assert_eq!(telnet.logins().len(), 1);
+    assert_eq!(telnet.enables(), [support::telnet::ENABLE_SECRET]);
+}
+
 #[tokio::test]
 async fn telnet_behind_a_jump_host_is_checked_at_its_own_address() {
     // A lab reached through its server, whose telnet is published on an
