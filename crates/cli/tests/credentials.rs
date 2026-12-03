@@ -24,8 +24,10 @@ use enodix_core::credentials::{
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-/// The sweep of what killed test processes left in Credential Manager.
-#[cfg(windows)]
+/// Whether there is a keychain to test against (on Linux a Secret
+/// Service, #97), and the sweep of what killed test processes left in
+/// Credential Manager.
+#[cfg(any(windows, target_os = "linux"))]
 #[path = "../../core/tests/support/keychain.rs"]
 mod keychain_support;
 
@@ -86,6 +88,19 @@ impl Setup {
     /// Runs the binary with no terminal to ask on.
     fn run(&self, args: &[&str]) -> Output {
         let mut command = self.command(args);
+        without_terminal(&mut command);
+        command.output().expect("the binary starts")
+    }
+
+    /// [`run`](Self::run) in a session with no keychain: on Linux, no
+    /// D-Bus session bus, so no Secret Service.
+    #[cfg(not(windows))]
+    fn run_without_keychain(&self, args: &[&str]) -> Output {
+        let mut command = self.command(args);
+        command.env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/enodix-test-no-session-bus",
+        );
         without_terminal(&mut command);
         command.output().expect("the binary starts")
     }
@@ -485,7 +500,7 @@ fn run_by_a_script_job_it_gives_only_the_jobs_hosts_credentials() {
 
 /// With the app closed and no vault, the binary reads the keychain itself
 /// (entries under this test's own prefix, removed afterwards).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn with_the_app_closed_it_reads_the_keychain() {
     use enodix_core::credentials::KeychainStore;
@@ -504,6 +519,9 @@ fn with_the_app_closed_it_reads_the_keychain() {
         }
     }
 
+    if !keychain_support::keychain_here() {
+        return;
+    }
     keychain_support::sweep_leftovers();
     let setup = Setup::new();
     let keychain = Cleanup(KeychainStore::new(setup.keychain_prefix.clone()));
@@ -518,7 +536,7 @@ fn with_the_app_closed_it_reads_the_keychain() {
 
 /// `clear-keychain` removes the entries under the app's prefix (here this
 /// test's own), of every workspace, and nothing under another prefix.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn clear_keychain_removes_every_saved_login_and_only_those() {
     use enodix_core::credentials::KeychainStore;
@@ -531,6 +549,9 @@ fn clear_keychain_removes_every_saved_login_and_only_those() {
         }
     }
 
+    if !keychain_support::keychain_here() {
+        return;
+    }
     keychain_support::sweep_leftovers();
     let setup = Setup::new();
     let keychain = Cleanup(KeychainStore::new(setup.keychain_prefix.clone()));
@@ -571,13 +592,14 @@ fn clear_keychain_removes_every_saved_login_and_only_those() {
     );
 }
 
-/// Elsewhere there is no keychain: nothing to remove.
+/// Without a keychain (on Linux, no Secret Service in the session):
+/// nothing to remove.
 #[cfg(not(windows))]
 #[test]
 fn clear_keychain_has_nothing_to_remove_without_a_keychain() {
     let setup = Setup::new();
     for args in [&["clear-keychain"][..], &["clear-keychain", "--yes"][..]] {
-        let output = setup.run(args);
+        let output = setup.run_without_keychain(args);
         assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
         assert!(String::from_utf8_lossy(&output.stdout).contains("nothing removed"));
     }
@@ -604,20 +626,28 @@ fn clear_keychain_takes_only_yes_and_is_refused_to_a_script_job() {
     );
 }
 
-/// Elsewhere there is no keychain: with the app closed and no vault, the
-/// binary says the vault is where credentials are kept.
+/// Without a keychain (on Linux, no Secret Service in the session): with
+/// the app closed and no vault, the binary says why, and that the vault is
+/// where credentials are kept.
 #[cfg(not(windows))]
 #[test]
 fn with_the_app_closed_and_no_vault_it_points_to_the_vault() {
     let setup = Setup::new();
-    refused(
-        &setup.run(&["credentials", setup.ws(), "site/r1.yaml"]),
-        "keeps them only in its vault, which is not turned on",
-    );
-    refused(
-        &setup.run(&["secret", setup.ws(), "netbox-token"]),
-        "keeps them only in its vault, which is not turned on",
-    );
+    for args in [
+        &["credentials", setup.ws(), "site/r1.yaml"][..],
+        &["secret", setup.ws(), "netbox-token"][..],
+    ] {
+        let output = setup.run_without_keychain(args);
+        refused(
+            &output,
+            "keeps them only in its vault, which is not turned on",
+        );
+        #[cfg(target_os = "linux")]
+        refused(
+            &output,
+            "no Secret Service (GNOME Keyring, KWallet) answers",
+        );
+    }
 }
 
 /// A pseudo terminal running the binary, its screen collected as text.
@@ -836,7 +866,7 @@ fn approving(scope: &str) -> std::sync::Arc<AgentAccess> {
 /// under each former one (#185; here this test's own prefixes, the former
 /// ones the current with a part after it), and nothing under another
 /// prefix.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn clear_keychain_removes_the_saved_logins_under_every_name() {
     use enodix_core::credentials::KeychainStore;
@@ -848,6 +878,9 @@ fn clear_keychain_removes_the_saved_logins_under_every_name() {
         }
     }
 
+    if !keychain_support::keychain_here() {
+        return;
+    }
     keychain_support::sweep_leftovers();
     let setup = Setup::new();
     let former_prefixes = [

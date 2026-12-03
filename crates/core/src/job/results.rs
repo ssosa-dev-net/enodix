@@ -375,7 +375,7 @@ impl RunStore {
         plan: &JobPlan,
     ) -> Result<RunRecorder, ResultsError> {
         let parent = self.workspace_folder(workspace)?;
-        fs::create_dir_all(&parent).map_err(io_error(&parent))?;
+        crate::private::make_folders(&parent).map_err(io_error(&parent))?;
         let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
         // Held until the run is marked active, so that no delete comes
         // between.
@@ -474,9 +474,9 @@ impl RunStore {
         for host in &recorder.run.hosts {
             let path = recorder.folder.join(&host.file);
             if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(io_error(parent))?;
+                crate::private::make_folders(parent).map_err(io_error(parent))?;
             }
-            fs::write(&path, "").map_err(io_error(&path))?;
+            crate::private::write(&path, "").map_err(io_error(&path))?;
         }
         recorder.save()?;
         Ok(recorder)
@@ -749,8 +749,8 @@ impl RunStore {
             return None;
         }
         let cleaned = self.clean_secret_answers();
-        if cleaned.failed.is_empty() && fs::create_dir_all(&self.root).is_ok() {
-            let _ = fs::write(
+        if cleaned.failed.is_empty() && crate::private::make_folders(&self.root).is_ok() {
+            let _ = crate::private::write(
                 &marker,
                 "answers to secret-looking variables removed (#94)
 ",
@@ -938,7 +938,7 @@ impl RunRecorder {
                     }
                     // The whole output again: a piece was not kept.
                     let path = self.folder.join(&entry.file);
-                    if let Err(error) = fs::write(&path, &result.output) {
+                    if let Err(error) = crate::private::write(&path, &result.output) {
                         first_error.get_or_insert(io_error(&path)(error));
                     }
                 }
@@ -1002,9 +1002,7 @@ impl RunRecorder {
         let output = self.files.entry(file.to_string()).or_default();
         let written = match &mut output.open {
             Some(open) => open.write_all(text.as_bytes()),
-            None => OpenOptions::new()
-                .append(true)
-                .create(true)
+            None => crate::private::new_file(OpenOptions::new().append(true).create(true))
                 .open(&path)
                 .and_then(|mut open| {
                     open.write_all(text.as_bytes())?;
@@ -1043,7 +1041,7 @@ impl RunRecorder {
         })?;
         let path = self.folder.join(RUN_FILE);
         let temporary = self.folder.join(format!(".{RUN_FILE}.tmp"));
-        fs::write(&temporary, text)
+        crate::private::write(&temporary, text)
             .and_then(|()| fs::rename(&temporary, &path))
             .map_err(io_error(&path))
     }
@@ -1285,7 +1283,13 @@ fn clean_run_file(file: &Path) -> io::Result<(usize, Vec<String>)> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let beside = file.with_extension("yaml.cleaning");
     {
-        let mut out = fs::File::create(&beside)?;
+        let mut out = crate::private::new_file(
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true),
+        )
+        .open(&beside)?;
         out.write_all(cleaned.as_bytes())?;
         out.sync_all()?;
     }
@@ -1395,7 +1399,7 @@ fn create_unused(parent: &Path, base: &str) -> io::Result<(String, PathBuf)> {
             n => format!("{base}_{n}"),
         };
         let folder = parent.join(&name);
-        match fs::create_dir(&folder) {
+        match crate::private::make_folder(&folder) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             result => return result.map(|()| (name, folder)),
         }

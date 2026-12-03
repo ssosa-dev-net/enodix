@@ -29,12 +29,21 @@ The app appears in the application menu with its icon.
 
 ## How it differs from Windows
 
-- **Logins.** There is no Linux keychain backend: the app's own encrypted
-  vault is the only store. Until it is turned on the app lists no profiles,
-  and saving a profile explains that and offers to turn the vault on (the
-  profile you typed is then saved into it). Turning the vault off is
-  refused with an explanation, since there is no other store to move the
-  profiles to. `enodix-cli` with the app closed and no vault says the same.
+- **Logins.** Without the vault, profiles and secrets go into your
+  desktop's keychain, the **Secret Service** (GNOME Keyring, or KWallet),
+  where Seahorse ("Passwords and Keys") lists them. Where no Secret Service
+  answers (a headless or SSH session, WSL, a desktop without a keyring),
+  the Credentials view says so and why, and the app's own encrypted vault is
+  the only store: until it is turned on the app lists no profiles, saving a
+  profile explains that and offers to turn the vault on (the profile you
+  typed is then saved into it), and turning the vault off is refused, since
+  there is no other store to move the profiles to. `enodix-cli` finds the
+  keychain the same way, and says why when it finds none.
+- **Files only you can read.** The data folder is yours alone (0700), and
+  session logs, job results, config versions and the known host keys are
+  created readable by you alone (0600), whatever your umask. The first
+  start after an upgrade tightens what an older version left, once
+  ([how](../trust.md#files-only-you-can-read)).
 - **Updates.** The update check only announces a new version, with a link
   to its page; it never installs. Packages are updated with the package
   manager, and the notice of a copy installed from the .deb or the .rpm
@@ -97,7 +106,9 @@ install finds it. Delete that folder to remove settings, the vault, known
 hosts, logs, job results, config backups and the Python environment too.
 Delete the file `~/.local/share/dev.enodix.app` too, if an upgrade from
 0.8 or earlier left it.
-Nothing is kept in a system keychain on Linux.
+Saved logins in the Secret Service stay too: run `enodix-cli clear-keychain
+--yes` in your desktop session before you remove the package to delete them
+(or delete the `dev.enodix.enodix` items in Seahorse).
 
 ## Limits
 

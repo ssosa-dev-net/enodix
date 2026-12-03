@@ -44,7 +44,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, SystemTime};
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -861,37 +861,21 @@ mod private {
 
     /// New files `options` opens are readable by their owner only.
     pub(super) fn file(options: &mut OpenOptions) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        #[cfg(not(unix))]
-        let _ = options;
+        crate::private::new_file(options);
     }
 
     /// Takes others' access to the vault at `vault`, its lock and its
-    /// folder (best effort: a file the user does not own stays as it is).
+    /// folder, never following a link (best effort: a file the user does
+    /// not own stays as it is).
     pub(super) fn tighten(vault: &Path) {
-        #[cfg(unix)]
+        if let Some(folder) = vault
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
         {
-            use std::fs;
-            use std::os::unix::fs::PermissionsExt;
-            let set = |path: &Path, mode: u32| {
-                if let Ok(metadata) = fs::metadata(path) {
-                    if metadata.permissions().mode() & 0o777 != mode {
-                        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-                    }
-                }
-            };
-            if let Some(folder) = vault.parent().filter(|p| !p.as_os_str().is_empty()) {
-                set(folder, 0o700);
-            }
-            set(vault, 0o600);
-            set(&super::lock_file(vault), 0o600);
+            let _ = crate::private::private_folder(folder);
         }
-        #[cfg(not(unix))]
-        let _ = vault;
+        let _ = crate::private::tighten(vault);
+        let _ = crate::private::tighten(&super::lock_file(vault));
     }
 }
 
@@ -1257,6 +1241,40 @@ enum State {
     Missing,
 }
 
+/// The keychain of an [`ActiveStore`], and whether it is a real one.
+enum Keychain {
+    Decided(Box<dyn CredentialStore>, bool),
+    Deciding {
+        decide: Mutex<Option<DecideKeychain>>,
+        decided: OnceLock<(Box<dyn CredentialStore>, bool)>,
+    },
+}
+
+/// What decides an [`ActiveStore`]'s keychain ([`ActiveStore::deciding`]).
+type DecideKeychain = Box<dyn FnOnce() -> Option<Box<dyn CredentialStore>> + Send>;
+
+impl Keychain {
+    fn decided(store: Box<dyn CredentialStore>, real: bool) -> Self {
+        Self::Decided(store, real)
+    }
+
+    fn get(&self) -> (&dyn CredentialStore, bool) {
+        match self {
+            Self::Decided(store, real) => (store.as_ref(), *real),
+            Self::Deciding { decide, decided } => {
+                let (store, real) = decided.get_or_init(|| {
+                    let decide = decide.lock().unwrap_or_else(PoisonError::into_inner).take();
+                    match decide.and_then(|decide| decide()) {
+                        Some(store) => (store, true),
+                        None => (Box::new(NoKeychain) as Box<dyn CredentialStore>, false),
+                    }
+                });
+                (store.as_ref(), *real)
+            }
+        }
+    }
+}
+
 /// What a system without a keychain the app can use has instead: nothing
 /// stored, and storing refused until the vault is turned on.
 struct NoKeychain;
@@ -1315,8 +1333,9 @@ impl CredentialStore for NoKeychain {
 /// store: nothing is kept until it is turned on, and it cannot be turned
 /// off.
 pub struct ActiveStore {
-    keychain: Box<dyn CredentialStore>,
-    has_keychain: bool,
+    /// The keychain, or what decides it the first time it is needed
+    /// ([`ActiveStore::deciding`]).
+    keychain: Keychain,
     vault_file: PathBuf,
     state: RwLock<State>,
     /// The vault's record ([`ActiveStore::with_record`]), if it keeps one.
@@ -1346,8 +1365,7 @@ impl ActiveStore {
             State::Off
         };
         Self {
-            keychain,
-            has_keychain: true,
+            keychain: Keychain::decided(keychain, true),
             vault_file,
             state: RwLock::new(state),
             record: None,
@@ -1450,21 +1468,44 @@ impl ActiveStore {
     /// the vault at `vault_file` only.
     pub fn without_keychain(vault_file: impl Into<PathBuf>) -> Self {
         Self {
-            has_keychain: false,
+            keychain: Keychain::decided(Box::new(NoKeychain), false),
             ..Self::new(Box::new(NoKeychain), vault_file)
         }
+    }
+
+    /// The store whose keychain is the one `decide` gives, or none (as
+    /// [`without_keychain`](Self::without_keychain)) if it gives none.
+    /// `decide` runs the first time the keychain is needed, not here: on
+    /// Linux it looks for the Secret Service, which may take seconds, and
+    /// the app's window must not wait for that (#97).
+    pub fn deciding(
+        decide: impl FnOnce() -> Option<Box<dyn CredentialStore>> + Send + 'static,
+        vault_file: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            keychain: Keychain::Deciding {
+                decide: Mutex::new(Some(Box::new(decide))),
+                decided: OnceLock::new(),
+            },
+            ..Self::new(Box::new(NoKeychain), vault_file)
+        }
+    }
+
+    /// The keychain (a [`NoKeychain`] where there is none).
+    fn keychain(&self) -> &dyn CredentialStore {
+        self.keychain.get().0
     }
 
     /// Whether there is a keychain to keep credentials while the vault is
     /// off (and to move them back to when it is turned off).
     pub fn has_keychain(&self) -> bool {
-        self.has_keychain
+        self.keychain.get().1
     }
 
     /// Whether nothing can be stored until the vault is turned on: no
     /// keychain and no vault.
     pub fn needs_vault(&self) -> bool {
-        !self.has_keychain && self.status() == VaultStatus::Off
+        !self.has_keychain() && self.status() == VaultStatus::Off
     }
 
     /// Off, locked or unlocked. A vault file that appeared while this store
@@ -1561,11 +1602,11 @@ impl ActiveStore {
     /// empties the keychain: all under the lock, so that no other copy
     /// turns the vault off (filling the keychain) in between.
     fn take_back_keychain_copies(&self, vault: &Vault) -> Result<(), StoreError> {
-        if !self.has_keychain {
+        if !self.has_keychain() {
             return Ok(());
         }
         let lock = WriteLock::take(&self.vault_file).map_err(store_error)?;
-        let copies = Wiping(self.keychain.contents()?);
+        let copies = Wiping(self.keychain().contents()?);
         if copies.0.is_empty() {
             return Ok(());
         }
@@ -1583,12 +1624,12 @@ impl ActiveStore {
         })?;
         *vault.body() = fresh;
         for entry in &copies.0.profiles {
-            self.keychain.delete(&entry.scope, &entry.profile.name)?;
+            self.keychain().delete(&entry.scope, &entry.profile.name)?;
         }
         for entry in &copies.0.secrets {
-            self.keychain.delete_secret(&entry.scope, &entry.name)?;
+            self.keychain().delete_secret(&entry.scope, &entry.name)?;
         }
-        super::left_over(&Wiping(self.keychain.contents()?).0)
+        super::left_over(&Wiping(self.keychain().contents()?).0)
     }
 
     /// Turns the vault on: creates it with `password` (typed twice, the
@@ -1625,7 +1666,7 @@ impl ActiveStore {
         if present(&self.vault_file) {
             return Err(VaultError::AlreadyExists);
         }
-        let contents = Wiping(self.keychain.contents()?.sorted());
+        let contents = Wiping(self.keychain().contents()?.sorted());
         *vault.body() = Body::from_contents(contents.0.clone());
         vault.write_new(&lock)?;
         let undo = |error: VaultError| {
@@ -1661,7 +1702,7 @@ impl ActiveStore {
     /// failure puts back what was already removed, so that the keychain is
     /// complete again.
     fn empty_keychain(&self, contents: &StoreContents) -> Emptied {
-        let keychain = self.keychain.as_ref();
+        let keychain = self.keychain();
         let mut removed = Wiping::default();
         let mut remove = || -> Result<(), StoreError> {
             for entry in &contents.profiles {
@@ -1741,18 +1782,18 @@ impl ActiveStore {
     pub fn turn_off(&self, password: &str) -> Result<(), VaultError> {
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         unlocked_vault(&state)?;
-        if !self.has_keychain {
+        if !self.has_keychain() {
             return Err(VaultError::NoKeychain);
         }
         let opened = Vault::unlock(&self.vault_file, password)?;
         let lock = WriteLock::take(&self.vault_file)?;
         let contents = Wiping(opened.reread(&lock)?.contents());
-        self.keychain.check_fits(&contents.0).map_err(|error| {
+        self.keychain().check_fits(&contents.0).map_err(|error| {
             VaultError::Store(StoreError(format!(
                 "{error}; nothing was moved, and the vault stays on"
             )))
         })?;
-        let before = Wiping(self.keychain.contents()?);
+        let before = Wiping(self.keychain().contents()?);
         let mut undo = Wiping::default();
         let mut added = Wiping::default();
         let moved = self.fill_keychain(&contents.0, &before.0, &mut undo.0, &mut added.0);
@@ -1793,7 +1834,7 @@ impl ActiveStore {
         undo: &mut StoreContents,
         added: &mut StoreContents,
     ) -> Result<(), StoreError> {
-        let keychain = self.keychain.as_ref();
+        let keychain = self.keychain();
         let same_profile = |a: &ScopedProfile, b: &ScopedProfile| {
             key(&a.scope, &a.profile.name) == key(&b.scope, &b.profile.name)
         };
@@ -1833,7 +1874,7 @@ impl ActiveStore {
     /// Takes `added` out of the keychain and puts `undo` back; whether
     /// all of it worked.
     fn restore_keychain(&self, undo: &StoreContents, added: &StoreContents) -> bool {
-        let keychain = self.keychain.as_ref();
+        let keychain = self.keychain();
         let mut restored = true;
         for entry in &added.profiles {
             restored &= keychain.delete(&entry.scope, &entry.profile.name).is_ok();
@@ -1871,7 +1912,7 @@ impl ActiveStore {
             State::Locked => {}
         }
         let _lock = WriteLock::take(&self.vault_file)?;
-        self.keychain.remove_everything().map_err(|error| {
+        self.keychain().remove_everything().map_err(|error| {
             VaultError::Store(StoreError(format!(
                 "cannot remove the copies of profiles and secrets the keychain still holds ({error}), so the vault was not deleted"
             )))
@@ -1896,7 +1937,7 @@ impl ActiveStore {
             return Err(StoreError(TURNED_ON.into()));
         }
         match &*self.state() {
-            State::Off => use_store(self.keychain.as_ref()),
+            State::Off => use_store(self.keychain()),
             State::Locked => Err(StoreError(VaultError::Locked.to_string())),
             State::Unlocked(vault) => use_store(vault),
             State::Missing => Err(StoreError(self.missing().to_string())),
@@ -1917,14 +1958,14 @@ impl ActiveStore {
             return Err(StoreError(TURNED_ON.into()));
         }
         match &*self.state() {
-            State::Off if self.has_keychain => {
+            State::Off if self.has_keychain() => {
                 let _lock = WriteLock::take(&self.vault_file).ok();
                 if present(&self.vault_file) {
                     return Err(StoreError(TURNED_ON.into()));
                 }
-                change(self.keychain.as_ref())
+                change(self.keychain())
             }
-            State::Off => change(self.keychain.as_ref()),
+            State::Off => change(self.keychain()),
             State::Locked => Err(StoreError(VaultError::Locked.to_string())),
             State::Unlocked(vault) => change(vault),
             State::Missing => Err(StoreError(self.missing().to_string())),

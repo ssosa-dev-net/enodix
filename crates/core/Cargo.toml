@@ -75,6 +75,18 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# The Linux keychain (#97): the Secret Service (GNOME Keyring, KWallet) over
+# D-Bus, through `secret-service`, the library the keyring project's Secret
+# Service store is built on, used directly: the store unlocks locked items
+# with a prompt that has no timeout and holds a lock meanwhile, which the
+# app must never do. Pure Rust (zbus 5, in the tree already through
+# tauri-plugin-opener, and the RustCrypto ciphers of its session): nothing
+# of the desktop is needed to build it. zbus for a connection whose calls
+# time out.
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+
 [features]
 # Builds the credential agent's escape tests (`tests/credential_agent_escapes.rs`),
 # off by default: that test binary starts processes through WMI and names a
@@ -96,6 +108,11 @@ tempfile = "3"
 # chosen hash. Both are already in the tree through russh.
 curve25519-dalek = "5"
 signature = "3"
+
+# Items written by another program, or before the app's attribute, in the
+# keychain tests (#97): the same crate the store uses.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
 
 # The in-process stand-in for Pageant needs Pageant's pipe name; the
 # transfer memory test reads the process's working set; the TCP keepalive

@@ -29,6 +29,11 @@ export interface ProfilesView {
   secrets: string[];
   /** Nothing can be stored until the vault is turned on (no keychain). */
   needs_vault: boolean;
+  /**
+   * Why there is no keychain (on Linux, no Secret Service in this session),
+   * said in the Credentials view; null when there is one.
+   */
+  no_keychain: string | null;
 }
 
 /**

@@ -695,7 +695,7 @@ mod listener {
         pub fn bind(endpoint: &AgentEndpoint) -> Result<Self, AgentError> {
             let path = endpoint.path().to_path_buf();
             if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
+                crate::private::make_folders(parent)?;
             }
             if path.exists() {
                 // A socket nobody answers on is left over from a crash.

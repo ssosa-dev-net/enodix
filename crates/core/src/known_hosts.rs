@@ -498,9 +498,9 @@ impl SaveLock {
     /// none.
     fn take(file: &Path, lock_wait: Duration) -> io::Result<Self> {
         if let Some(folder) = file.parent() {
-            fs::create_dir_all(folder)?;
+            crate::private::make_folders(folder)?;
         }
-        let lock = fs::OpenOptions::new()
+        let lock = crate::private::new_file(&mut fs::OpenOptions::new())
             .read(true)
             .write(true)
             .create(true)
@@ -586,15 +586,16 @@ fn lock_file(file: &Path) -> PathBuf {
 
 /// Writes `text` to a temporary file beside `file`, then puts it in place,
 /// so that a crash never leaves half a file. Creates the folder if needed.
+/// The file is only the user's (0600 on Unix, #97).
 pub(crate) fn write_atomically(file: &Path, text: &str) -> io::Result<()> {
     if let Some(folder) = file.parent() {
-        fs::create_dir_all(folder)?;
+        crate::private::make_folders(folder)?;
     }
     // Named per process; the save lock keeps two saves from sharing it.
     let mut temporary = file.as_os_str().to_owned();
     temporary.push(format!(".{}.tmp", std::process::id()));
     let temporary = PathBuf::from(temporary);
-    fs::write(&temporary, text)?;
+    crate::private::write(&temporary, text)?;
     fs::rename(&temporary, file)
 }
 

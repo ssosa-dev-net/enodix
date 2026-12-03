@@ -43,6 +43,7 @@ beforeEach(() => {
     missing: [],
     secrets: [],
     needs_vault: false,
+    no_keychain: null,
   }));
   target = document.createElement("div");
   document.body.append(target);

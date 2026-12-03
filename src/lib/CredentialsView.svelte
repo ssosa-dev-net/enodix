@@ -227,10 +227,16 @@
           onclick={() => openView("preferences")}
         />
       </div>
+      {#if view.no_keychain}
+        <p class="note" data-profiles-no-keychain>
+          No keychain is available here ({view.no_keychain}), so profiles and
+          secrets are kept only in the vault.
+        </p>
+      {/if}
       {#if view.needs_vault}
         <p class="note" data-profiles-needs-vault>
-          This system has no keychain the app can use: profiles and secrets are
-          kept only in the vault, which saving one offers to turn on.
+          The vault is off, so nothing can be saved yet: saving a profile or a
+          secret offers to turn it on.
         </p>
       {/if}
       {#if profiles.error}

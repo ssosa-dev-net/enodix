@@ -8,8 +8,22 @@
 //! `<prefix>.secret:<scope>:<secret name in lower case>`: a profile's name
 //! always has `:` right after the prefix, so the two never meet, whatever
 //! the names. Its secret is the scope, the name as written and the value,
-//! as JSON. Other systems have no keychain support yet: every call fails
-//! with a [`StoreError`].
+//! as JSON.
+//!
+//! On Linux each entry is one item of the Secret Service (GNOME Keyring,
+//! KWallet), through the `secret-service` crate: the same name as the
+//! Windows credential in its `username` attribute, the part before the
+//! first `:` (`<prefix>` or `<prefix>.secret`) in its `service` attribute,
+//! which listings search on, and `application` = this crate's name; its
+//! secret is the same JSON. Items go to the default collection (the login
+//! keyring). Nothing ever asks the desktop to unlock: a locked keyring
+//! refuses the call, saying so. A session with no Secret Service
+//! (headless, WSL), or one without a default collection, has no keychain:
+//! [`KeychainStore::unavailable`] says why, and the app keeps credentials
+//! only in the vault.
+//!
+//! Other systems have no keychain support yet: every call fails with a
+//! [`StoreError`].
 //!
 //! Credential Manager loses changes and hands back old values when
 //! several processes call it at the same moment, even for entries no
@@ -39,11 +53,27 @@ impl KeychainStore {
     }
 
     /// Whether this system has a keychain this store can use (Windows'
-    /// Credential Manager); elsewhere every call fails, and the app keeps
-    /// credentials only in the vault
+    /// Credential Manager; on Linux a Secret Service answering in this
+    /// session); elsewhere every call fails, and the app keeps credentials
+    /// only in the vault
     /// ([`ActiveStore::without_keychain`](super::ActiveStore::without_keychain)).
     pub fn is_supported() -> bool {
-        cfg!(windows)
+        Self::unavailable().is_none()
+    }
+
+    /// Why this system has no keychain this store can use, in a sentence
+    /// for the user; `None` when it has one. On Linux the Secret Service is
+    /// looked for once per process (waiting a few seconds at most for it to
+    /// answer), and the answer kept.
+    pub fn unavailable() -> Option<String> {
+        os::unavailable()
+    }
+
+    /// Starts looking for the keychain ([`unavailable`](Self::unavailable))
+    /// on a thread of its own, without waiting: the app calls it first
+    /// thing, so that the answer is there, or nearly, when it is needed.
+    pub fn look_for() {
+        os::look_for();
     }
 
     fn target(&self, scope: &str, name: &str) -> String {
@@ -221,9 +251,9 @@ pub struct RemovedEntries {
     pub secrets: usize,
 }
 
-/// What kind of entry is written: its comment in Credential Manager and
-/// what an error calls it.
-#[cfg_attr(not(windows), allow(dead_code))]
+/// What kind of entry is written: its comment in Credential Manager (in
+/// the Secret Service, its label) and what an error calls it.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 struct EntryKind {
     comment: &'static str,
     noun: &'static str,
@@ -406,8 +436,11 @@ impl CredentialStore for KeychainStore {
     }
 
     /// Each entry as it would be written, against what a Windows
-    /// credential holds.
+    /// credential holds. The Secret Service has no such bounds.
     fn check_fits(&self, contents: &StoreContents) -> Result<(), StoreError> {
+        if !cfg!(windows) {
+            return Ok(());
+        }
         for entry in &contents.profiles {
             let blob = encode(&entry.scope, &entry.profile)?;
             let what = format!(
@@ -470,6 +503,12 @@ mod os {
     use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
     use super::{Blob, EntryKind, StoreError};
+
+    pub fn unavailable() -> Option<String> {
+        None
+    }
+
+    pub fn look_for() {}
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
@@ -720,9 +759,437 @@ mod os {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod os {
+    //! The Secret Service (GNOME Keyring, KWallet) over D-Bus, through the
+    //! `secret-service` crate (the library the keyring project's Secret
+    //! Service store is built on), used directly so that nothing here ever
+    //! asks the desktop to unlock anything and every call is bounded (#97
+    //! review).
+    //!
+    //! An item has three attributes: `service` (the name up to the first
+    //! `:`, which listings search on: the Secret Service matches attributes
+    //! exactly, it has no patterns), `username` (the whole name) and
+    //! [`APPLICATION_ATTRIBUTE`] = [`APPLICATION`], so that an item another
+    //! program wrote with the same two is never taken for the app's. Items
+    //! written before that attribute (none has it) are still read, and get
+    //! it at their next write.
+    //!
+    //! Nothing prompts. A locked default collection (the login keyring
+    //! locked) refuses every call with [`LOCKED`]; an item of the app's
+    //! found in another, locked, collection is refused the same way rather
+    //! than unlocked. The two calls the Secret Service may answer with a
+    //! prompt (creating an item, deleting one: when the keyring was locked
+    //! in between) are made here on the bus, not through the crate, which
+    //! would show the prompt and wait for it for ever: a prompt is
+    //! dismissed and the call refused. A call waits at most [`CALL_WAIT`]
+    //! (each D-Bus call has a timeout of its own, so the thread that made it
+    //! ends too).
+
+    use std::collections::HashMap;
+    use std::sync::mpsc;
+    use std::sync::{Mutex, OnceLock, PoisonError};
+    use std::time::Duration;
+
+    use secret_service::blocking::{Item, SecretService};
+    use secret_service::EncryptionType;
+    use zbus::blocking::Connection;
+    use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+
+    use super::{Blob, EntryKind, StoreError};
+
+    /// How long the Secret Service has to answer the first time it is
+    /// looked for, and each D-Bus call after: a bus that starts a service
+    /// that hangs must not hold anything for long.
+    const ANSWER_WAIT: Duration = Duration::from_secs(5);
+
+    /// How long one keychain call (a few D-Bus calls) is waited for.
+    const CALL_WAIT: Duration = Duration::from_secs(15);
+
+    /// The attribute naming the program that wrote an item, and its value.
+    const APPLICATION_ATTRIBUTE: &str = "application";
+    const APPLICATION: &str = env!("CARGO_PKG_NAME");
+
+    /// Why a call is refused while the keyring is locked.
+    const LOCKED: &str = "the keyring is locked: unlock it in your desktop (Seahorse, \"Passwords and Keys\", or log in again), then try again";
+
+    /// The content type items are written with.
+    const CONTENT_TYPE: &str = "text/plain";
+
+    /// The Secret Service's bus name, and the interfaces called directly.
+    const DESTINATION: &str = "org.freedesktop.secrets";
+    const SERVICE_PATH: &str = "/org/freedesktop/secrets";
+    const SERVICE: &str = "org.freedesktop.Secret.Service";
+    const COLLECTION: &str = "org.freedesktop.Secret.Collection";
+    const ITEM: &str = "org.freedesktop.Secret.Item";
+    const PROMPT: &str = "org.freedesktop.Secret.Prompt";
+    const SESSION: &str = "org.freedesktop.Secret.Session";
+
+    /// The connection to the Secret Service and its bus.
+    struct Connected {
+        service: SecretService<'static>,
+        bus: Connection,
+    }
+
+    /// The connection, made once per process, or why there is none.
+    type Reached = Result<Mutex<Connected>, String>;
+
+    fn connection() -> &'static Reached {
+        static CONNECTED: OnceLock<Reached> = OnceLock::new();
+        CONNECTED.get_or_init(|| {
+            // On a thread of its own, waited for at most `ANSWER_WAIT` (and a
+            // little): every call it makes has that timeout too, so it ends.
+            let (sender, answer) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = sender.send(connect());
+            });
+            match answer.recv_timeout(ANSWER_WAIT + Duration::from_secs(1)) {
+                Ok(connected) => connected.map(Mutex::new),
+                Err(_) => Err(format!(
+                    "the Secret Service did not answer within {} s",
+                    ANSWER_WAIT.as_secs()
+                )),
+            }
+        })
+    }
+
+    /// Connects, and checks that there is a default collection to keep
+    /// entries in: without one (WSL, a bare session) the first write would
+    /// ask to create a keyring, with nobody there to answer.
+    fn connect() -> Result<Connected, String> {
+        let absent = |error: &dyn std::fmt::Display| {
+            format!("no Secret Service (GNOME Keyring, KWallet) answers in this session ({error})")
+        };
+        let bus = zbus::blocking::connection::Builder::session()
+            .and_then(|builder| builder.method_timeout(ANSWER_WAIT).build())
+            .map_err(|e| absent(&e))?;
+        let service = SecretService::connect_with_existing(EncryptionType::Dh, bus.clone())
+            .map_err(|e| absent(&e))?;
+        if let Err(error) = service.get_default_collection() {
+            return Err(format!(
+                "the Secret Service has no default keyring to keep them in ({error})"
+            ));
+        }
+        Ok(Connected { service, bus })
+    }
+
+    /// Starts looking for the Secret Service, without waiting.
+    pub fn look_for() {
+        std::thread::spawn(|| {
+            let _ = connection();
+        });
+    }
+
+    pub fn unavailable() -> Option<String> {
+        connection().as_ref().err().cloned()
+    }
+
+    /// Runs `call` with the connection, on a thread of its own, waiting
+    /// for it at most [`CALL_WAIT`]; refused at once while the default
+    /// collection is locked.
+    fn call<T: Send + 'static>(
+        call: impl FnOnce(&Connected) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        let connected = connection()
+            .as_ref()
+            .map_err(|reason| StoreError(format!("no keychain: {reason}")))?;
+        let (sender, answer) = mpsc::channel();
+        std::thread::spawn(move || {
+            let connected = connected.lock().unwrap_or_else(PoisonError::into_inner);
+            let done = unlocked(&connected.service).and_then(|()| call(&connected));
+            let _ = sender.send(done);
+        });
+        answer.recv_timeout(CALL_WAIT).unwrap_or_else(|_| {
+            Err(StoreError(format!(
+                "the Secret Service did not answer within {} s; a change asked for may still be made: look again before trying again",
+                CALL_WAIT.as_secs()
+            )))
+        })
+    }
+
+    /// Refuses with [`LOCKED`] while the default collection is locked.
+    fn unlocked(service: &SecretService<'_>) -> Result<(), StoreError> {
+        let collection = service
+            .get_default_collection()
+            .map_err(|e| failure("reach", e))?;
+        match collection.is_locked() {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(StoreError(LOCKED.into())),
+            Err(error) => Err(failure("reach", error)),
+        }
+    }
+
+    fn failure(action: &str, error: impl std::fmt::Display) -> StoreError {
+        StoreError(format!("cannot {action} the Secret Service item: {error}"))
+    }
+
+    /// Calls `method` of `interface` at `path` on the Secret Service.
+    fn bus_call<B, R>(
+        bus: &Connection,
+        path: &str,
+        interface: &str,
+        method: &str,
+        body: &B,
+    ) -> Result<R, zbus::Error>
+    where
+        B: serde::Serialize + zbus::zvariant::DynamicType,
+        R: for<'d> zbus::zvariant::DynamicDeserialize<'d>,
+    {
+        bus.call_method(Some(DESTINATION), path, Some(interface), method, body)?
+            .body()
+            .deserialize::<R>()
+    }
+
+    /// A call answered with `prompt`: none ("/") is fine; a prompt (the
+    /// keyring was locked in between) is dismissed, never shown, and the
+    /// call refused as locked.
+    fn no_prompt(bus: &Connection, prompt: &ObjectPath<'_>) -> Result<(), StoreError> {
+        if prompt.as_str() == "/" {
+            return Ok(());
+        }
+        let _ = bus_call::<_, ()>(bus, prompt.as_str(), PROMPT, "Dismiss", &());
+        Err(StoreError(LOCKED.into()))
+    }
+
+    /// Creates an empty item with `attributes` in the default collection,
+    /// on the bus (a prompt refused, [`no_prompt`]): the secret is set
+    /// after, through the crate's encrypted session. The empty secret goes
+    /// over a plain session of its own, closed after.
+    fn create_empty<'a>(
+        connected: &'a Connected,
+        label: &str,
+        attributes: HashMap<&str, &str>,
+    ) -> Result<Item<'a>, StoreError> {
+        let bus = &connected.bus;
+        let collection = connected
+            .service
+            .get_default_collection()
+            .map_err(|e| failure("write", e))?;
+        let (_, session): (OwnedValue, OwnedObjectPath) = bus_call(
+            bus,
+            SERVICE_PATH,
+            SERVICE,
+            "OpenSession",
+            &("plain", Value::from("")),
+        )
+        .map_err(|e| failure("write", e))?;
+        let properties = HashMap::from([
+            ("org.freedesktop.Secret.Item.Label", Value::from(label)),
+            (
+                "org.freedesktop.Secret.Item.Attributes",
+                Value::from(attributes),
+            ),
+        ]);
+        let secret = (&session, Vec::<u8>::new(), Vec::<u8>::new(), CONTENT_TYPE);
+        let created: Result<(OwnedObjectPath, OwnedObjectPath), _> = bus_call(
+            bus,
+            collection.collection_path.as_str(),
+            COLLECTION,
+            "CreateItem",
+            &(properties, secret, true),
+        );
+        let _ = bus_call::<_, ()>(bus, session.as_str(), SESSION, "Close", &());
+        let (item, prompt) = created.map_err(|e| failure("write", e))?;
+        no_prompt(bus, &prompt)?;
+        connected
+            .service
+            .get_item_by_path(item)
+            .map_err(|e| failure("write", e))
+    }
+
+    /// Deletes `item` on the bus (a prompt refused, [`no_prompt`]).
+    fn delete_item(connected: &Connected, item: &Item<'_>) -> Result<(), StoreError> {
+        let prompt: OwnedObjectPath =
+            bus_call(&connected.bus, item.item_path.as_str(), ITEM, "Delete", &())
+                .map_err(|e| failure("delete", e))?;
+        no_prompt(&connected.bus, &prompt)
+    }
+
+    /// The `service` attribute of an entry or a filter: what comes before
+    /// the first `:`.
+    fn service_of(name: &str) -> &str {
+        name.split_once(':').map_or(name, |(service, _)| service)
+    }
+
+    /// An item and its attributes.
+    type Found<'a> = (HashMap<String, String>, Item<'a>);
+
+    /// The items found with `attributes` that are the app's: written with
+    /// [`APPLICATION`], or with no application at all (written before it
+    /// was set), those with it first. One in a locked collection refuses
+    /// the call.
+    fn ours<'a>(
+        service: &'a SecretService<'a>,
+        attributes: HashMap<&str, &str>,
+    ) -> Result<Vec<Found<'a>>, StoreError> {
+        let found = service
+            .search_items(attributes)
+            .map_err(|e| failure("look for", e))?;
+        let mut items = Vec::new();
+        for item in found.unlocked.into_iter().chain(found.locked) {
+            let written = item.get_attributes().map_err(|e| failure("read", e))?;
+            let by = written.get(APPLICATION_ATTRIBUTE).map(String::as_str);
+            if by.is_some_and(|by| by != APPLICATION) {
+                continue;
+            }
+            if item.is_locked().map_err(|e| failure("read", e))? {
+                return Err(StoreError(LOCKED.into()));
+            }
+            items.push((written, item));
+        }
+        items.sort_by_key(|(written, _)| !written.contains_key(APPLICATION_ATTRIBUTE));
+        Ok(items)
+    }
+
+    /// Every item of the app's named `target`, the one written with
+    /// [`APPLICATION`] first. More than one is left over from before the
+    /// attribute (an older version wrote the legacy one after this one):
+    /// the first is read, a write keeps only it, a delete removes them all.
+    fn items<'a>(
+        service: &'a SecretService<'a>,
+        target: &str,
+    ) -> Result<Vec<Found<'a>>, StoreError> {
+        let attributes = HashMap::from([("service", service_of(target)), ("username", target)]);
+        ours(service, attributes)
+    }
+
+    /// The name and secret of every item of the app's whose name matches
+    /// `filter` (`<service>:...*`), each name once.
+    fn matching(filter: &str, secrets: bool) -> Result<Vec<(String, Blob)>, StoreError> {
+        let start = filter.strip_suffix('*').unwrap_or(filter).to_owned();
+        let service_name = service_of(&start).to_owned();
+        call(move |connected| {
+            let attributes = HashMap::from([("service", service_name.as_str())]);
+            let mut found = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for (written, item) in ours(&connected.service, attributes)? {
+                let Some(name) = written.get("username") else {
+                    continue;
+                };
+                if !name.starts_with(&start) || !seen.insert(name.clone()) {
+                    continue;
+                }
+                let secret = if secrets {
+                    Blob::new(item.get_secret().map_err(|e| failure("read", e))?)
+                } else {
+                    Blob::default()
+                };
+                found.push((name.clone(), secret));
+            }
+            Ok(found)
+        })
+    }
+
+    pub fn list(filter: &str) -> Result<Vec<Blob>, StoreError> {
+        Ok(matching(filter, true)?
+            .into_iter()
+            .map(|(_, secret)| secret)
+            .collect())
+    }
+
+    pub fn targets(filter: &str) -> Result<Vec<String>, StoreError> {
+        Ok(matching(filter, false)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect())
+    }
+
+    fn read_with(service: &SecretService<'_>, target: &str) -> Result<Option<Blob>, StoreError> {
+        match items(service, target)?.into_iter().next() {
+            Some((_, item)) => Ok(Some(Blob::new(
+                item.get_secret().map_err(|e| failure("read", e))?,
+            ))),
+            None => Ok(None),
+        }
+    }
+
+    pub fn read(target: &str) -> Result<Option<Blob>, StoreError> {
+        let target = target.to_owned();
+        call(move |connected| read_with(&connected.service, &target))
+    }
+
+    /// Writes the item (the existing one, given the application attribute
+    /// if it had none, any other of the same name deleted; else a new one
+    /// in the default collection), then reads it back: a change not kept
+    /// is an error, never a save reported done.
+    pub fn write(
+        target: &str,
+        _username: &str,
+        kind: &EntryKind,
+        secret: &[u8],
+    ) -> Result<(), StoreError> {
+        let target = target.to_owned();
+        let label = format!("{target}: {}", kind.comment);
+        let noun = kind.noun;
+        let secret = Blob::new(secret.to_vec());
+        call(move |connected| {
+            let service = &connected.service;
+            let attributes = HashMap::from([
+                ("service", service_of(&target)),
+                ("username", target.as_str()),
+                (APPLICATION_ATTRIBUTE, APPLICATION),
+            ]);
+            let mut found = items(service, &target)?.into_iter();
+            match found.next() {
+                Some((written, item)) => {
+                    item.set_secret(&secret, CONTENT_TYPE)
+                        .map_err(|e| failure("write", e))?;
+                    if !written.contains_key(APPLICATION_ATTRIBUTE) {
+                        item.set_attributes(attributes)
+                            .map_err(|e| failure("write", e))?;
+                    }
+                    for (_, extra) in found {
+                        delete_item(connected, &extra)?;
+                    }
+                }
+                None => {
+                    let item = create_empty(connected, &label, attributes)?;
+                    if let Err(error) = item.set_secret(&secret, CONTENT_TYPE) {
+                        let _ = delete_item(connected, &item);
+                        return Err(failure("write", error));
+                    }
+                }
+            }
+            match read_with(service, &target)? {
+                Some(kept) if *kept == *secret => Ok(()),
+                _ => Err(StoreError(format!(
+                    "the Secret Service did not keep the change, so {noun} was not saved: try again"
+                ))),
+            }
+        })
+    }
+
+    /// Deletes every item of the app's named `target`, then looks for it:
+    /// one still there is an error.
+    pub fn delete(target: &str) -> Result<bool, StoreError> {
+        let target = target.to_owned();
+        call(move |connected| {
+            let found = items(&connected.service, &target)?;
+            if found.is_empty() {
+                return Ok(false);
+            }
+            for (_, item) in &found {
+                delete_item(connected, item)?;
+            }
+            match read_with(&connected.service, &target)? {
+                None => Ok(true),
+                Some(_) => Err(StoreError(
+                    "the Secret Service did not keep the change: the item is still there".into(),
+                )),
+            }
+        })
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod os {
     use super::{Blob, EntryKind, StoreError};
+
+    pub fn unavailable() -> Option<String> {
+        Some("this system's keychain is not supported yet".into())
+    }
+
+    pub fn look_for() {}
 
     fn unsupported() -> StoreError {
         StoreError("this system's keychain is not supported yet".into())

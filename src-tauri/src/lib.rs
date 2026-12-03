@@ -58,6 +58,7 @@ use enodix_core::paste::{
 };
 use enodix_core::platform::{ListedPlatform, PlatformDefinition, PlatformName};
 use enodix_core::preferences::{FontZoom, Preferences, Theme};
+use enodix_core::private;
 use enodix_core::quick::{
     quick_ssh_target, quick_telnet_target, QuickHost, QuickLogin, QuickSsh, QuickTelnet,
 };
@@ -927,7 +928,18 @@ fn workspace_folder_kind(path: PathBuf) -> Result<FolderKind, String> {
 /// other things ([`FolderKind::Other`]) is opened, and so written into,
 /// only once the user said yes (`confirmed`).
 #[tauri::command]
-fn workspace_open(
+async fn workspace_open(
+    app: AppHandle,
+    path: PathBuf,
+    confirmed: Option<bool>,
+) -> Result<WorkspaceView, String> {
+    off_app(app, move |app| {
+        workspace_open_now(app.clone(), app.state::<Shell>(), path, confirmed)
+    })
+    .await?
+}
+
+fn workspace_open_now(
     app: AppHandle,
     shell: State<'_, Shell>,
     path: PathBuf,
@@ -957,7 +969,14 @@ fn refuse_other_folder(root: &Path) -> Result<(), String> {
 
 /// Creates a new, empty workspace in the folder at `path` and opens it.
 #[tauri::command]
-fn workspace_create(
+async fn workspace_create(app: AppHandle, path: PathBuf) -> Result<WorkspaceView, String> {
+    off_app(app, move |app| {
+        workspace_create_now(app.clone(), app.state::<Shell>(), path)
+    })
+    .await?
+}
+
+fn workspace_create_now(
     app: AppHandle,
     shell: State<'_, Shell>,
     path: PathBuf,
@@ -991,7 +1010,14 @@ fn workspace_forget(shell: State<'_, Shell>, path: PathBuf) -> Result<Vec<KnownW
 
 /// Reopens the workspace that was open last, if there was one.
 #[tauri::command]
-fn workspace_restore(
+async fn workspace_restore(app: AppHandle) -> Result<Option<WorkspaceView>, String> {
+    off_app(app, move |app| {
+        workspace_restore_now(app.clone(), app.state::<Shell>())
+    })
+    .await?
+}
+
+fn workspace_restore_now(
     app: AppHandle,
     shell: State<'_, Shell>,
 ) -> Result<Option<WorkspaceView>, String> {
@@ -1210,6 +1236,19 @@ struct ProfilesView {
     /// Nothing can be stored until the vault is turned on: the system has
     /// no keychain the app can use (Linux).
     needs_vault: bool,
+    /// Why there is no keychain (on Linux, no Secret Service in this
+    /// session, #97), said plainly in the Credentials view; `None` when
+    /// there is one.
+    no_keychain: Option<String>,
+}
+
+/// Why the app keeps credentials without a keychain, if it does: the
+/// system's reason, or the smoke's `ENODIX_CREDENTIAL_STORE=none`.
+fn keychain_absence(store: &ActiveStore) -> Option<String> {
+    (!store.has_keychain()).then(|| {
+        KeychainStore::unavailable()
+            .unwrap_or_else(|| format!("{CREDENTIAL_STORE_VARIABLE}=none turns it off"))
+    })
 }
 
 /// Runs `action` on the open workspace's credential profiles and secrets
@@ -1230,6 +1269,7 @@ fn with_profiles<E: std::fmt::Display>(
         missing: profiles.missing().map_err(text)?,
         secrets: secrets.list().map_err(|error| error.to_string())?,
         needs_vault: shell.credentials.needs_vault(),
+        no_keychain: keychain_absence(&shell.credentials),
     })
 }
 
@@ -1240,6 +1280,15 @@ fn with_profiles<E: std::fmt::Display>(
 struct VaultFailure {
     kind: &'static str,
     message: String,
+}
+
+impl From<String> for VaultFailure {
+    fn from(message: String) -> Self {
+        Self {
+            kind: "failed",
+            message,
+        }
+    }
 }
 
 impl From<VaultError> for VaultFailure {
@@ -1298,14 +1347,47 @@ fn credential_agent_forget(agent: State<'_, AgentRequests>, id: u64) -> bool {
 /// Whether the system has a keychain the app keeps credentials in while
 /// the vault is off; without one (Linux) the vault is the only store.
 #[tauri::command]
-fn vault_keychain(shell: State<'_, Shell>) -> bool {
-    shell.credentials.has_keychain()
+async fn vault_keychain(app: AppHandle) -> Result<bool, String> {
+    off_main(app, |shell| shell.credentials.has_keychain()).await
+}
+
+/// Runs `work` with the shell on a thread of the blocking pool, never on
+/// the main thread: what reads or writes the keychain may wait for it (on
+/// Linux the Secret Service, at most a few seconds, #97), and the window
+/// must not freeze meanwhile.
+async fn off_main<T: Send + 'static>(
+    app: AppHandle,
+    work: impl FnOnce(&Shell) -> T + Send + 'static,
+) -> Result<T, String> {
+    off_app(app, move |app| work(&app.state::<Shell>())).await
+}
+
+/// Runs `work` with the app on a thread of the blocking pool, as
+/// [`off_main`]: every command that may reach the keychain (opening a
+/// workspace reads its profiles, an import lists them, a job plan resolves
+/// logins, the vault moves entries in and out) is an async command that
+/// runs its `<name>_now` this way, so the window never waits for the
+/// Secret Service (#97).
+async fn off_app<T: Send + 'static>(
+    app: AppHandle,
+    work: impl FnOnce(&AppHandle) -> T + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || work(&app))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// Unlocks the vault for as long as the app runs. The password is used for
 /// this call only.
 #[tauri::command]
-fn vault_unlock(
+async fn vault_unlock(app: AppHandle, password: String) -> Result<(), VaultFailure> {
+    off_app(app, move |app| {
+        vault_unlock_now(app.clone(), app.state::<Shell>(), password)
+    })
+    .await?
+}
+
+fn vault_unlock_now(
     app: AppHandle,
     shell: State<'_, Shell>,
     password: String,
@@ -1338,7 +1420,18 @@ fn vault_user_input(lock: State<'_, VaultLock>) {
 /// Turns the vault on, moving every workspace's profiles and secrets out of
 /// the keychain into it.
 #[tauri::command]
-fn vault_turn_on(
+async fn vault_turn_on(
+    app: AppHandle,
+    password: String,
+    repeated: String,
+) -> Result<VaultStatus, VaultFailure> {
+    off_app(app, move |app| {
+        vault_turn_on_now(app.state::<Shell>(), password, repeated)
+    })
+    .await?
+}
+
+fn vault_turn_on_now(
     shell: State<'_, Shell>,
     password: String,
     repeated: String,
@@ -1363,7 +1456,17 @@ fn vault_change_password(
 /// Turns the vault off (the master password asked again), moving
 /// everything back to the keychain.
 #[tauri::command]
-fn vault_turn_off(shell: State<'_, Shell>, password: String) -> Result<VaultStatus, VaultFailure> {
+async fn vault_turn_off(app: AppHandle, password: String) -> Result<VaultStatus, VaultFailure> {
+    off_app(app, move |app| {
+        vault_turn_off_now(app.state::<Shell>(), password)
+    })
+    .await?
+}
+
+fn vault_turn_off_now(
+    shell: State<'_, Shell>,
+    password: String,
+) -> Result<VaultStatus, VaultFailure> {
     shell.credentials.turn_off(&password)?;
     Ok(shell.credentials.status())
 }
@@ -1371,7 +1474,11 @@ fn vault_turn_off(shell: State<'_, Shell>, password: String) -> Result<VaultStat
 /// Deletes the locked vault and everything in it (the unlock screen's
 /// "Start over", after its confirmation).
 #[tauri::command]
-fn vault_start_over(shell: State<'_, Shell>) -> Result<VaultStatus, VaultFailure> {
+async fn vault_start_over(app: AppHandle) -> Result<VaultStatus, VaultFailure> {
+    off_app(app, move |app| vault_start_over_now(app.state::<Shell>())).await?
+}
+
+fn vault_start_over_now(shell: State<'_, Shell>) -> Result<VaultStatus, VaultFailure> {
     shell.credentials.start_over()?;
     Ok(shell.credentials.status())
 }
@@ -1404,20 +1511,26 @@ fn app_quit(app: AppHandle) {
 }
 
 #[tauri::command]
-fn profiles_list(shell: State<'_, Shell>) -> Result<ProfilesView, String> {
-    with_profiles(&shell, |_, _| Ok::<_, ProfileError>(()))
+async fn profiles_list(app: AppHandle) -> Result<ProfilesView, String> {
+    off_main(app, |shell| {
+        with_profiles(shell, |_, _| Ok::<_, ProfileError>(()))
+    })
+    .await?
 }
 
 /// Creates a profile (no `previous`) or changes the one called `previous`.
 #[tauri::command]
-fn profile_save(
-    shell: State<'_, Shell>,
+async fn profile_save(
+    app: AppHandle,
     previous: Option<String>,
     draft: ProfileDraft,
 ) -> Result<ProfilesView, String> {
-    with_profiles(&shell, |profiles, _| {
-        profiles.save(previous.as_deref(), &draft).map(drop)
+    off_main(app, move |shell| {
+        with_profiles(shell, |profiles, _| {
+            profiles.save(previous.as_deref(), &draft).map(drop)
+        })
     })
+    .await?
 }
 
 /// The keys of the SSH agent this computer runs, for a profile to pick its
@@ -1430,31 +1543,40 @@ async fn agent_keys() -> Result<Vec<enodix_core::session::AgentKey>, String> {
 }
 
 #[tauri::command]
-fn profile_delete(shell: State<'_, Shell>, name: String) -> Result<ProfilesView, String> {
-    with_profiles(&shell, |profiles, _| profiles.delete(&name))
+async fn profile_delete(app: AppHandle, name: String) -> Result<ProfilesView, String> {
+    off_main(app, move |shell| {
+        with_profiles(shell, |profiles, _| profiles.delete(&name))
+    })
+    .await?
 }
 
 /// Adds a named secret (`replace` false) or replaces the value of the one
 /// called `name`. The value is never sent back.
 #[tauri::command]
-fn secret_save(
-    shell: State<'_, Shell>,
+async fn secret_save(
+    app: AppHandle,
     name: String,
     value: String,
     replace: bool,
 ) -> Result<ProfilesView, String> {
-    with_profiles(&shell, |_, secrets| {
-        if replace {
-            secrets.replace(&name, &value)
-        } else {
-            secrets.add(&name, &value).map(drop)
-        }
+    off_main(app, move |shell| {
+        with_profiles(shell, |_, secrets| {
+            if replace {
+                secrets.replace(&name, &value)
+            } else {
+                secrets.add(&name, &value).map(drop)
+            }
+        })
     })
+    .await?
 }
 
 #[tauri::command]
-fn secret_delete(shell: State<'_, Shell>, name: String) -> Result<ProfilesView, String> {
-    with_profiles(&shell, |_, secrets| secrets.delete(&name))
+async fn secret_delete(app: AppHandle, name: String) -> Result<ProfilesView, String> {
+    off_main(app, move |shell| {
+        with_profiles(shell, |_, secrets| secrets.delete(&name))
+    })
+    .await?
 }
 
 /// How a host logs in, as the interface needs to know it.
@@ -1479,7 +1601,18 @@ enum LoginView {
 /// How the host `id` logs in over `protocol`, or over its own protocol
 /// setting if none is given.
 #[tauri::command]
-fn host_login(
+async fn host_login(
+    app: AppHandle,
+    id: HostId,
+    protocol: Option<Protocol>,
+) -> Result<LoginView, String> {
+    off_app(app, move |app| {
+        host_login_now(app.state::<Shell>(), id, protocol)
+    })
+    .await?
+}
+
+fn host_login_now(
     shell: State<'_, Shell>,
     id: HostId,
     protocol: Option<Protocol>,
@@ -1501,7 +1634,18 @@ fn host_login(
 /// open workspace's host `id` and its jump hosts: their stored logins go
 /// there from now on (#93). Refused if the workspace moved one since.
 #[tauri::command]
-fn login_address_accept(
+async fn login_address_accept(
+    app: AppHandle,
+    id: HostId,
+    changes: Vec<AddressChange>,
+) -> Result<(), String> {
+    off_app(app, move |app| {
+        login_address_accept_now(app.state::<Shell>(), id, changes)
+    })
+    .await?
+}
+
+fn login_address_accept_now(
     shell: State<'_, Shell>,
     id: HostId,
     changes: Vec<AddressChange>,
@@ -1994,7 +2138,27 @@ fn csv_import(
 
 /// What importing the CSV file read last would do; writes nothing.
 #[tauri::command]
-fn csv_import_preview(
+async fn csv_import_preview(
+    app: AppHandle,
+    mapping: Vec<ColumnTarget>,
+    target: String,
+    split_port: bool,
+    profiles: Vec<ProfileChoice>,
+) -> Result<ImportPreview, String> {
+    off_app(app, move |app| {
+        csv_import_preview_now(
+            app.state::<Shell>(),
+            app.state::<CsvFile>(),
+            mapping,
+            target,
+            split_port,
+            profiles,
+        )
+    })
+    .await?
+}
+
+fn csv_import_preview_now(
     shell: State<'_, Shell>,
     file: State<'_, CsvFile>,
     mapping: Vec<ColumnTarget>,
@@ -2033,7 +2197,29 @@ fn existing_profiles(shell: &Shell, workspace: &Workspace) -> Vec<ExistingProfil
 /// Imports the CSV file read last. Existing hosts are only written if
 /// listed in `replace` (the user confirmed them).
 #[tauri::command]
-fn csv_import_run(
+async fn csv_import_run(
+    app: AppHandle,
+    mapping: Vec<ColumnTarget>,
+    target: String,
+    split_port: bool,
+    profiles: Vec<ProfileChoice>,
+    replace: Vec<HostId>,
+) -> Result<Edited<ImportReport>, String> {
+    off_app(app, move |app| {
+        csv_import_run_now(
+            app.state::<Shell>(),
+            app.state::<CsvFile>(),
+            mapping,
+            target,
+            split_port,
+            profiles,
+            replace,
+        )
+    })
+    .await?
+}
+
+fn csv_import_run_now(
     shell: State<'_, Shell>,
     file: State<'_, CsvFile>,
     mapping: Vec<ColumnTarget>,
@@ -2077,7 +2263,25 @@ fn ssh_config_default_path() -> Option<PathBuf> {
 /// importing its hosts into `target` would do; writes nothing. With no
 /// `path`, the file read last is used again (the user named a profile).
 #[tauri::command]
-fn ssh_config_import_preview(
+async fn ssh_config_import_preview(
+    app: AppHandle,
+    path: Option<PathBuf>,
+    target: String,
+    profiles: Vec<ProfileChoice>,
+) -> Result<SshConfigPreview, String> {
+    off_app(app, move |app| {
+        ssh_config_import_preview_now(
+            app.state::<Shell>(),
+            app.state::<SshConfigFiles>(),
+            path,
+            target,
+            profiles,
+        )
+    })
+    .await?
+}
+
+fn ssh_config_import_preview_now(
     shell: State<'_, Shell>,
     files: State<'_, SshConfigFiles>,
     path: Option<PathBuf>,
@@ -2108,7 +2312,23 @@ fn ssh_config_import_preview(
 /// (the user confirmed them). The profiles the hosts name are made when
 /// their login is known (a key file or the agent).
 #[tauri::command]
-fn ssh_config_import_run(
+async fn ssh_config_import_run(
+    app: AppHandle,
+    profiles: Vec<ProfileChoice>,
+    replace: Vec<HostId>,
+) -> Result<Edited<ImportReport>, String> {
+    off_app(app, move |app| {
+        ssh_config_import_run_now(
+            app.state::<Shell>(),
+            app.state::<SshConfigFiles>(),
+            profiles,
+            replace,
+        )
+    })
+    .await?
+}
+
+fn ssh_config_import_run_now(
     shell: State<'_, Shell>,
     files: State<'_, SshConfigFiles>,
     profiles: Vec<ProfileChoice>,
@@ -2202,7 +2422,23 @@ fn session_import(
 /// What importing the sessions read last into `target` would do; writes
 /// nothing.
 #[tauri::command]
-fn session_import_preview(
+async fn session_import_preview(
+    app: AppHandle,
+    target: String,
+    profiles: Vec<ProfileChoice>,
+) -> Result<SessionPreview, String> {
+    off_app(app, move |app| {
+        session_import_preview_now(
+            app.state::<Shell>(),
+            app.state::<SessionFiles>(),
+            target,
+            profiles,
+        )
+    })
+    .await?
+}
+
+fn session_import_preview_now(
     shell: State<'_, Shell>,
     files: State<'_, SessionFiles>,
     target: String,
@@ -2219,7 +2455,25 @@ fn session_import_preview(
 /// Imports the sessions read last. Existing hosts are only written if
 /// listed in `replace` (the user confirmed them).
 #[tauri::command]
-fn session_import_run(
+async fn session_import_run(
+    app: AppHandle,
+    target: String,
+    profiles: Vec<ProfileChoice>,
+    replace: Vec<HostId>,
+) -> Result<Edited<ImportReport>, String> {
+    off_app(app, move |app| {
+        session_import_run_now(
+            app.state::<Shell>(),
+            app.state::<SessionFiles>(),
+            target,
+            profiles,
+            replace,
+        )
+    })
+    .await?
+}
+
+fn session_import_run_now(
     shell: State<'_, Shell>,
     files: State<'_, SessionFiles>,
     target: String,
@@ -2445,7 +2699,26 @@ fn keep_plan(
 /// the snippet variables still to ask for. Connects to nothing; kept for
 /// `job_start` under the id it carries.
 #[tauri::command]
-fn job_plan(
+async fn job_plan(
+    app: AppHandle,
+    target: JobTarget,
+    step: JobStep,
+    settings: Option<JobSettings>,
+) -> Result<ShownPlan, String> {
+    off_app(app, move |app| {
+        job_plan_now(
+            app.state::<Shell>(),
+            app.state::<JobPlans>(),
+            app.state::<SessionManager>(),
+            target,
+            step,
+            settings,
+        )
+    })
+    .await?
+}
+
+fn job_plan_now(
     shell: State<'_, Shell>,
     plans: State<'_, JobPlans>,
     manager: State<'_, SessionManager>,
@@ -2483,7 +2756,20 @@ struct PlannedAgain {
 /// Plans the kept run `run` again on its target, as the open workspace is
 /// now; kept for `job_start` like `job_plan`'s.
 #[tauri::command]
-fn job_run_again(
+async fn job_run_again(app: AppHandle, run: String) -> Result<PlannedAgain, String> {
+    off_app(app, move |app| {
+        job_run_again_now(
+            app.state::<Shell>(),
+            app.state::<Runs>(),
+            app.state::<JobPlans>(),
+            app.state::<SessionManager>(),
+            run,
+        )
+    })
+    .await?
+}
+
+fn job_run_again_now(
     shell: State<'_, Shell>,
     runs: State<'_, Runs>,
     plans: State<'_, JobPlans>,
@@ -2539,7 +2825,19 @@ fn saved_job_delete(shell: State<'_, Shell>, name: String) -> Result<Edited<()>,
 /// what is gone, if its step or target is); kept for `job_start` like
 /// `job_plan`'s.
 #[tauri::command]
-fn saved_job_plan(
+async fn saved_job_plan(app: AppHandle, name: String) -> Result<PlannedAgain, String> {
+    off_app(app, move |app| {
+        saved_job_plan_now(
+            app.state::<Shell>(),
+            app.state::<JobPlans>(),
+            app.state::<SessionManager>(),
+            name,
+        )
+    })
+    .await?
+}
+
+fn saved_job_plan_now(
     shell: State<'_, Shell>,
     plans: State<'_, JobPlans>,
     manager: State<'_, SessionManager>,
@@ -5498,7 +5796,16 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             // The app's identifier, defined once (`tauri.conf.json`): its
             // data folders and its keychain entries are named after it.
             let identifier = app.config().identifier.clone();
-            let keychain_wanted = credential_store.is_none() && KeychainStore::is_supported();
+            // The keychain is looked for beside the start (on Linux the
+            // Secret Service may take seconds to answer, #97); nothing
+            // here waits for it.
+            if credential_store.is_none() {
+                KeychainStore::look_for();
+            }
+            // Saved logins under a former identifier exist only in
+            // Credential Manager: the Linux keychain came after the rename
+            // (#185), so the move never waits for the Secret Service.
+            let keychain_wanted = credential_store.is_none() && cfg!(windows);
             let (data_folder, local_folder, log_folder, keychain_prefix, renamed) =
                 match data_folder {
                     Some(folder) => {
@@ -5572,6 +5879,29 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                         }
                     }
                 };
+            // Only this user may read the data folders (#97, Unix): made
+            // 0700 at every start, before anything is written in them.
+            let own_folders = [
+                data_folder.clone(),
+                local_folder.clone(),
+                log_folder.clone(),
+            ];
+            let own: Vec<&Path> = own_folders.iter().map(PathBuf::as_path).collect();
+            for (folder, error) in private::private_folders(&own) {
+                eprintln!("{} cannot be made private: {error}", folder.display());
+            }
+            // What an older version wrote with the system's default
+            // permissions is tightened once, beside the start: a large log
+            // tree is walked once, not at every start.
+            let record = local_folder.join(private::TIGHTENED_FILE);
+            std::thread::spawn(move || {
+                let own: Vec<&Path> = own_folders.iter().map(PathBuf::as_path).collect();
+                if let Some(done) = private::tighten_once(&own, &record) {
+                    for (path, error) in done.failed {
+                        eprintln!("{} cannot be made private: {error}", path.display());
+                    }
+                }
+            });
             // Before anything reads them: what an older version kept in
             // the roaming folder moves to the local one, once (#128).
             let mut settled = data_folders::settle(&data_folder, &local_folder);
@@ -5599,10 +5929,17 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                     // Entries are named after the app's identifier (the
                     // former one while the data is still under it), which
                     // stays put if the product is renamed.
-                    _ if KeychainStore::is_supported() => {
-                        ActiveStore::new(Box::new(KeychainStore::new(keychain_prefix)), vault)
-                    }
-                    _ => ActiveStore::without_keychain(vault),
+                    // Decided the first time it is needed, so that the window
+                    // never waits for the Secret Service (#97).
+                    _ => ActiveStore::deciding(
+                        move || {
+                            KeychainStore::is_supported().then(|| {
+                                Box::new(KeychainStore::new(keychain_prefix))
+                                    as Box<dyn enodix_core::credentials::CredentialStore>
+                            })
+                        },
+                        vault,
+                    ),
                 }
                 // Its record in the local folder, apart from the vault,
                 // which roams (#98).

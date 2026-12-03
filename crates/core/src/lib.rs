@@ -31,6 +31,7 @@ pub mod opener;
 pub mod paste;
 pub mod platform;
 pub mod preferences;
+pub mod private;
 mod process;
 pub mod python;
 pub mod quick;

@@ -14,6 +14,7 @@ export const profiles = $state({
     missing: [],
     secrets: [],
     needs_vault: false,
+    no_keychain: null,
   } as ProfilesView,
   /** Why the profiles could not be read, if they could not. */
   error: null as string | null,

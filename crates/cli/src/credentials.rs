@@ -165,9 +165,9 @@ pub fn clear_keychain(args: &[String]) -> Result<(), Failure> {
             "this runs for a script job, and removes no saved logins".into(),
         ));
     }
-    if !KeychainStore::is_supported() {
+    if let Some(reason) = KeychainStore::unavailable() {
         return print(&format!(
-            "{PRODUCT} keeps nothing in a keychain on this system: nothing removed\n"
+            "{PRODUCT} has no keychain here ({reason}): nothing removed\n"
         ));
     }
     let stores = keychains();
@@ -308,21 +308,31 @@ pub(crate) struct WithApproval<'a, T: serde::Serialize> {
 /// app has moved it), or `ENODIX_DATA_DIR`.
 pub(crate) fn data_folder() -> Result<PathBuf, Failure> {
     if let Some(folder) = std::env::var_os(DATA_DIR_VARIABLE) {
-        return Ok(PathBuf::from(folder));
+        return Ok(kept_private(PathBuf::from(folder)));
     }
     names()
-        .map(|(_, folder, _)| folder)
+        .map(|(_, folder, _)| kept_private(folder))
         .ok_or_else(|| Failure::Error("cannot tell where this user's data folder is".into()))
+}
+
+/// `folder`, made the user's alone (0700 on Unix, #97) if it is there, as
+/// the app makes it at every start: the binary may be the first to run
+/// after an upgrade. What it creates there is created private anyway.
+fn kept_private(folder: PathBuf) -> PathBuf {
+    if folder.is_dir() {
+        let _ = enodix_core::private::private_folder(&folder);
+    }
+    folder
 }
 
 /// The app's local data folder (where the vault's record is): as the app
 /// finds it, or `ENODIX_DATA_DIR`, which holds both.
 fn local_folder() -> Result<PathBuf, Failure> {
     if let Some(folder) = std::env::var_os(DATA_DIR_VARIABLE) {
-        return Ok(PathBuf::from(folder));
+        return Ok(kept_private(PathBuf::from(folder)));
     }
     names()
-        .map(|(_, _, folder)| folder)
+        .map(|(_, _, folder)| kept_private(folder))
         .ok_or_else(|| Failure::Error("cannot tell where this user's data folder is".into()))
 }
 
@@ -407,9 +417,10 @@ pub(crate) fn open_store() -> Result<Opened, Failure> {
     if vault_missing(&vault, &vault_record_file(&local_folder()?)) {
         return Err(vault_is_missing(&vault));
     }
-    if !KeychainStore::is_supported() {
+    // The same keychain the app uses, or none, for the same reason (#97).
+    if let Some(reason) = KeychainStore::unavailable() {
         return Err(Failure::Error(format!(
-            "no credentials are stored: on this system {PRODUCT} keeps them only in its vault, which is not turned on (Preferences, Security)"
+            "no credentials are stored: {PRODUCT} has no keychain here ({reason}), so it keeps them only in its vault, which is not turned on (Preferences, Security)"
         )));
     }
     Ok(Opened::Here(Box::new(keychain())))
