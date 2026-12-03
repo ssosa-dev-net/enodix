@@ -12613,7 +12613,8 @@ async function fileTransfers({
 
     // Unsaved text: the tab's close asks (Cancel keeps it), so does Close.
     await setEditorText("not saved\n");
-    await clickOn(`[data-tab-bar] [data-tab="${r1Tab}"] [data-tab-close]`);
+    const filesTabId = await tabIdOf(tabOf(r1));
+    await clickOn(`[data-tab-bar] [data-tab="${filesTabId}"] [data-tab-close]`);
     await until("the close question for unsaved text", () =>
       exists("[data-confirm-close][data-confirm-unsaved]"),
     );
