@@ -125,7 +125,7 @@ export interface PlannedHost {
    * How it is reached, as its settings say (#134): pre-flight marks a host
    * reached over telnet, whose login and commands go unencrypted.
    */
-  protocol?: "ssh" | "telnet" | "serial";
+  protocol?: "ssh" | "telnet" | "raw" | "serial";
   /**
    * For a host on a serial console: its port (#134). One job's host at a
    * time runs on a port, and a port open in a terminal fails the host.

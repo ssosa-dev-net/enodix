@@ -52,6 +52,7 @@ pub(super) async fn files_open(
     let (target, moves) = with_open_profiles(&shell, |profiles| {
         // Before the target, which keeps a key login's new address (#93):
         // the host-key card says it.
+        profiles.files_refusal(&host)?;
         let moves = profiles.address_changes(&host)?;
         let target = match credentials {
             Some(Prompted { username, password }) => {

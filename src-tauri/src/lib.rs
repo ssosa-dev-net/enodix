@@ -634,6 +634,9 @@ enum ConnectTarget {
     /// A host of the open workspace, by telnet (whatever its protocol
     /// setting): the device asks for the login in the terminal.
     Telnet { id: HostId },
+    /// A host of the open workspace, over raw TCP (whatever its protocol
+    /// setting; #133).
+    Raw { id: HostId },
     /// A host of the open workspace, on its serial console (whatever its
     /// protocol setting), with its serial settings.
     Serial { id: HostId },
@@ -1591,6 +1594,8 @@ enum LoginView {
     Prompt,
     /// Over telnet: connect at once; the device asks in the terminal.
     Telnet,
+    /// Over raw TCP (#133): connect at once; nothing is answered.
+    Raw,
     /// On its serial console: connect at once, as for telnet.
     Serial,
     /// The host or a jump host is at another address than its stored
@@ -1625,6 +1630,7 @@ fn host_login_now(
         HostLogin::NotSetUp { profile } => LoginView::NotSetUp { profile },
         HostLogin::Prompt => LoginView::Prompt,
         HostLogin::Telnet => LoginView::Telnet,
+        HostLogin::Raw => LoginView::Raw,
         HostLogin::Serial => LoginView::Serial,
         HostLogin::Moved(changes) => LoginView::Moved(changes),
     })
@@ -3568,6 +3574,15 @@ async fn session_open(
             &title,
             ticket.as_deref(),
         )?,
+        ConnectTarget::Raw { id } => host_made(
+            &shell,
+            &configs,
+            id,
+            HostWay::Raw,
+            &name,
+            &title,
+            ticket.as_deref(),
+        )?,
         ConnectTarget::Serial { id } => host_made(
             &shell,
             &configs,
@@ -3722,7 +3737,7 @@ fn host_options(
             &configs.1,
         )
         .map(|backup| Arc::new(backup) as Arc<dyn WhenConnected>),
-        Transport::Telnet | Transport::Serial | Transport::Local => None,
+        Transport::Telnet | Transport::Raw | Transport::Serial | Transport::Local => None,
     };
     // The host's port forwards (#21), over its SSH connection.
     let forwards = match session.target.transport() {
@@ -3730,7 +3745,7 @@ fn host_options(
             .resolve_host(host)
             .map(|host| host.port_forwards())
             .unwrap_or_default(),
-        Transport::Telnet | Transport::Serial | Transport::Local => Vec::new(),
+        Transport::Telnet | Transport::Raw | Transport::Serial | Transport::Local => Vec::new(),
     };
     OpenOptions {
         log: shell
@@ -3858,6 +3873,7 @@ fn log_ticket_needed(shell: State<'_, Shell>, target: ConnectTarget) -> bool {
         ConnectTarget::Local { .. } => false,
         ConnectTarget::Host { id, .. }
         | ConnectTarget::Telnet { id }
+        | ConnectTarget::Raw { id }
         | ConnectTarget::Serial { id }
         | ConnectTarget::SystemSsh { id } => guard
             .as_ref()

@@ -56,6 +56,8 @@ pub(super) const TERMINAL_TYPE: &str = "terminal_type";
 pub(super) const ENCODING: &str = "encoding";
 pub(super) const BACKSPACE: &str = "backspace";
 pub(super) const DELETE_KEY: &str = "delete_key";
+pub(super) const ENTER_SENDS: &str = "enter_sends";
+pub(super) const LOCAL_ECHO: &str = "local_echo";
 pub(super) const PLATFORM: &str = "platform";
 pub(super) const SERIAL: &str = "serial";
 pub(super) const WEB_LINKS: &str = "web_links";
@@ -247,6 +249,11 @@ pub struct Settings {
     pub backspace: Option<BackspaceKey>,
     /// What the Delete key sends (#100).
     pub delete_key: Option<DeleteKey>,
+    /// What Enter sends over telnet and raw TCP (#133); unset, `crlf` for
+    /// telnet and `cr` for raw.
+    pub enter_sends: Option<EnterSends>,
+    /// Whether telnet and raw sessions echo typed input themselves (#133).
+    pub local_echo: Option<LocalEcho>,
     /// The kind of device (`eos`, `srlinux`, ...), as written; any text.
     pub platform: Option<String>,
     /// Links set here, in file order; names are unique.
@@ -410,6 +417,7 @@ choice!(
     Protocol {
         Ssh = "ssh",
         Telnet = "telnet",
+        Raw = "raw",
         Serial = "serial",
     }
 );
@@ -518,6 +526,44 @@ impl Default for DeleteKey {
     }
 }
 
+choice!(
+    /// What Enter sends over telnet and raw TCP (#133): CR LF, the telnet
+    /// end of line and what the session always sent, or a bare CR (what
+    /// most raw console ports want).
+    EnterSends {
+        Crlf = "crlf",
+        Cr = "cr",
+    }
+);
+
+// The `choice!` macro defines the enum, so the default is written out.
+#[allow(clippy::derivable_impls)]
+impl Default for EnterSends {
+    fn default() -> Self {
+        Self::Crlf
+    }
+}
+
+choice!(
+    /// Whether telnet and raw sessions echo typed input on the terminal
+    /// themselves (#133): `auto` while the device has not offered to echo
+    /// (telnet's rule; a raw port does not negotiate and its device
+    /// echoes, so raw does not echo), `on` always, `off` never.
+    LocalEcho {
+        Auto = "auto",
+        On = "on",
+        Off = "off",
+    }
+);
+
+// The `choice!` macro defines the enum, so the default is written out.
+#[allow(clippy::derivable_impls)]
+impl Default for LocalEcho {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
 choice!(Parity {
     None = "none",
     Odd = "odd",
@@ -615,6 +661,10 @@ pub struct EffectiveSettings {
     pub backspace: Effective<BackspaceKey>,
     /// The `ESC [ 3 ~` sequence by default.
     pub delete_key: Effective<DeleteKey>,
+    /// CR LF by default.
+    pub enter_sends: Effective<EnterSends>,
+    /// `auto` by default.
+    pub local_echo: Effective<LocalEcho>,
     pub platform: Option<Effective<String>>,
     /// Merged by name: the order a name first appears, from the root down.
     pub web_links: Vec<Effective<WebLink>>,
@@ -763,6 +813,8 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         encoding: or_default(nearest(levels, |s| s.encoding), Encoding::default()),
         backspace: or_default(nearest(levels, |s| s.backspace), BackspaceKey::default()),
         delete_key: or_default(nearest(levels, |s| s.delete_key), DeleteKey::default()),
+        enter_sends: or_default(nearest(levels, |s| s.enter_sends), EnterSends::default()),
+        local_echo: or_default(nearest(levels, |s| s.local_echo), LocalEcho::default()),
         platform: nearest(levels, |s| s.platform.clone()),
         web_links,
         forwards,
@@ -851,6 +903,13 @@ pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, Str
             BackspaceKey::expected,
         )?,
         delete_key: read_choice(document, DELETE_KEY, DeleteKey::parse, DeleteKey::expected)?,
+        enter_sends: read_choice(
+            document,
+            ENTER_SENDS,
+            EnterSends::parse,
+            EnterSends::expected,
+        )?,
+        local_echo: read_choice(document, LOCAL_ECHO, LocalEcho::parse, LocalEcho::expected)?,
         // Read as host files always did: a number is its text, blank unset.
         platform: detail_text(document, PLATFORM)?,
         web_links: read_web_links(document)?,
@@ -1487,6 +1546,16 @@ pub(super) fn apply_settings(
         DELETE_KEY,
         text(current.delete_key.map(DeleteKey::as_str)),
         text(edit.delete_key.map(DeleteKey::as_str)),
+    );
+    update(
+        ENTER_SENDS,
+        text(current.enter_sends.map(EnterSends::as_str)),
+        text(edit.enter_sends.map(EnterSends::as_str)),
+    );
+    update(
+        LOCAL_ECHO,
+        text(current.local_echo.map(LocalEcho::as_str)),
+        text(edit.local_echo.map(LocalEcho::as_str)),
     );
     update(
         TERMINAL_TYPE,

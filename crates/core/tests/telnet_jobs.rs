@@ -234,6 +234,41 @@ async fn pre_flight_leaves_out_what_a_job_cannot_log_in_to() {
     assert_eq!(ran, [("answered.yaml", Some(Protocol::Telnet))]);
 }
 
+/// A raw TCP port has no login a job could answer (#133): the host is left
+/// out, and the reason says why.
+#[tokio::test]
+async fn pre_flight_leaves_out_a_raw_host_with_the_reason() {
+    let lab = Lab::new(&[
+        (
+            "port.yaml",
+            "address: 127.0.0.1
+port: 7001
+platform: ios
+protocol: raw
+answer_login: true
+credential_profile: lab
+"
+            .into(),
+        ),
+        (
+            "_snippets.yaml",
+            "Size: size
+"
+            .into(),
+        ),
+    ]);
+    let plan = lab.plan(&folder(""), &snippet("Size"));
+
+    assert!(plan.hosts.is_empty());
+    assert_eq!(plan.skipped.len(), 1);
+    assert_eq!(plan.skipped[0].reason, SkipReason::RawTcp);
+    assert!(
+        plan.skipped[0].message.contains("raw TCP"),
+        "{}",
+        plan.skipped[0].message
+    );
+}
+
 /// A key or agent profile has no password to answer the device's password
 /// question: the host is left out at plan time, not left to time out.
 #[tokio::test]

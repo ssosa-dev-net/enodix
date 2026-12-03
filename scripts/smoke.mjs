@@ -3650,8 +3650,16 @@ async function main() {
   ) {
     fail("the logging setting does not warn that logs can contain secrets");
   }
-  // The Backspace and Delete settings are among the connection settings.
-  for (const key of ["backspace", "delete_key", "log_actions"]) {
+  // The Backspace and Delete settings are among the connection settings, and
+  // so are the line options of telnet and raw TCP (#133), with the raw
+  // protocol among the protocols to choose.
+  for (const key of [
+    "backspace",
+    "delete_key",
+    "enter_sends",
+    "local_echo",
+    "log_actions",
+  ]) {
     if (
       !(await evaluate(
         `!!document.querySelector(${JSON.stringify(`${HOST_EDITOR} [data-setting=${key}]`)})`,
@@ -3659,6 +3667,13 @@ async function main() {
     ) {
       fail(`the host editor has no ${key} setting`);
     }
+  }
+  if (
+    !(await evaluate(
+      `!!document.querySelector(${JSON.stringify(`${HOST_EDITOR} [data-setting=protocol] option[value=raw]`)})`,
+    ))
+  ) {
+    fail("the host editor's protocol setting does not offer raw TCP");
   }
   await closeHostEditor(evaluate);
   if (!(await hostActionOffered(evaluate, "data-open-logs"))) {
@@ -7403,6 +7418,7 @@ async function puttyImport({ evaluate, fillForm, text, screenshot, step }) {
       "",
       key("pty-raw"),
       '"HostName"="192.0.2.91"',
+      '"PortNumber"=dword:00001b59',
       '"Protocol"="raw"',
       "",
     ].join("\r\n"),
@@ -7420,7 +7436,7 @@ async function puttyImport({ evaluate, fillForm, text, screenshot, step }) {
   const rows = await evaluate(
     `[...document.querySelectorAll("${dialog} [data-preview-host]")].map((row) => row.dataset.previewHost + ":" + row.dataset.outcome).join(" ")`,
   );
-  const expected = "pty-router:create pty-console:create pty-raw:skip";
+  const expected = "pty-router:create pty-console:create pty-raw:create";
   if (rows !== expected) fail(`the PuTTY preview rows ${json(rows)}`);
   if ((await text(dialog)).includes(secret))
     fail("the PuTTY preview shows the stored password");
@@ -7430,19 +7446,22 @@ async function puttyImport({ evaluate, fillForm, text, screenshot, step }) {
   const router = readFileSync(join(workspace, "pty-router.yaml"), "utf8");
   const wanted = `address: 192.0.2.90\nprotocol: ssh\nport: 2222\ncredential_profile: ptyops\nlegacy_crypto: true\nbackspace: control-h\n`;
   if (router !== wanted) fail(`pty-router.yaml holds ${json(router)}`);
-  if (existsSync(join(workspace, "pty-raw.yaml")))
-    fail("the raw session was imported");
+  // A raw session is a raw TCP host (#133).
+  const raw = readFileSync(join(workspace, "pty-raw.yaml"), "utf8");
+  if (raw !== `address: 192.0.2.91\nprotocol: raw\nport: 7001\n`)
+    fail(`pty-raw.yaml holds ${json(raw)}`);
   if ((await text(dialog)).includes(secret))
     fail("the PuTTY report shows the stored password");
   rmSync(join(workspace, "pty-router.yaml"));
   rmSync(join(workspace, "pty-console.yaml"));
+  rmSync(join(workspace, "pty-raw.yaml"));
   await clickOn(`${dialog} [data-session-import=close]`);
   await until(
     "the PuTTY import tab closed",
     async () => !(await exists(dialog)),
   );
   step(
-    "a PuTTY .reg export is previewed and imported with its port read as hexadecimal, an old cipher turning Legacy crypto on, a raw session listed, and its proxy password never read",
+    "a PuTTY .reg export is previewed and imported with its port read as hexadecimal, an old cipher turning Legacy crypto on, a raw session imported as a raw host, and its proxy password never read",
   );
 }
 
@@ -18621,6 +18640,38 @@ async function telnet({
   if (!(await exists(marker))) fail("the telnet session is not marked");
   step(
     "the side panel opened a telnet session to a host whose protocol is SSH",
+  );
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+
+  // A raw TCP session (#133), end to end against the telnet device's port:
+  // the bytes come as they are (its negotiation too, never answered), what
+  // is typed goes out as typed (Enter is a CR, which the terminal sends and
+  // the host's `enter_sends` makes CR LF), the device answers it.
+  writeFileSync(
+    hostFile,
+    `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: raw\nenter_sends: crlf\n`,
+  );
+  // The raw host offers SSH as another way (an SSH host does not).
+  await mouseClick(evaluate, hostRow);
+  await showDetails(evaluate);
+  await until("the SSH button for the raw host", () =>
+    exists(sidePanelButton("ssh")),
+  );
+  await doubleClick(hostRow);
+  await loginPrompt();
+  if (!(await exists(`${SHOWN_SESSION} [data-session-protocol=raw]`))) {
+    fail("the raw session's header does not say raw");
+  }
+  if ((await text(marker)).trim() !== "Unencrypted") {
+    fail(`the raw session is not marked unencrypted: "${await text(marker)}"`);
+  }
+  await type(`${USERNAME}\r`);
+  await until("the raw device's password prompt", async () =>
+    (await screen()).includes("Password:"),
+  );
+  step(
+    "a raw TCP session carried the device's bytes and what was typed, marked unencrypted",
   );
   await sessionAction(evaluate, "disconnect");
   await newConnection();

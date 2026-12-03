@@ -21,8 +21,8 @@
 //!   is left out.
 //!
 //! Read per session: `HostName` (`user@host` gives the username too),
-//! `PortNumber`, `Protocol` (`ssh`, `telnet` and `serial`; `raw` and
-//! `rlogin` are listed as not supported), `UserName`, `TerminalType`,
+//! `PortNumber`, `Protocol` (`ssh`, `telnet`, `raw` and `serial`;
+//! `rlogin` is listed as not supported), `UserName`, `TerminalType`,
 //! `BackspaceIsDelete`, the serial line (`SerialLine`, `SerialSpeed`,
 //! `SerialDataBits`, `SerialStopHalfbits`, `SerialParity`,
 //! `SerialFlowControl`), and the algorithm lists `Cipher`, `KEX` and
@@ -576,7 +576,7 @@ fn map_session(raw: &Raw, name: &str, folders: &[String]) -> Session {
         protocol
     };
     match protocol.as_str() {
-        "ssh" | "telnet" => {
+        "ssh" | "telnet" | "raw" => {
             let host = raw.text("HostName").unwrap_or_default();
             // PuTTY accepts `user@host` in the host name box.
             let (embedded, host) = match host.rsplit_once('@') {
@@ -715,7 +715,7 @@ fn map_session(raw: &Raw, name: &str, folders: &[String]) -> Session {
         }
         other => {
             session.unsupported = Some(format!(
-                "the PuTTY protocol {other} is not supported (only SSH, Telnet and Serial)"
+                "the PuTTY protocol {other} is not supported (only SSH, Telnet, Raw and Serial)"
             ));
             return finish(session, settings, left_out);
         }

@@ -196,6 +196,7 @@
         options: [
           ["ssh", "SSH"],
           ["telnet", "Telnet"],
+          ["raw", "Raw TCP (set the port)"],
           ["serial", "Serial"],
         ],
       },
@@ -659,6 +660,51 @@
       }),
       effective: (e) => e.delete_key,
       note: "What the Delete key sends. Applies to the next connection.",
+    },
+    {
+      key: "enter_sends",
+      label: "Enter sends",
+      input: {
+        kind: "choice",
+        options: [
+          ["crlf", "CR LF (telnet's end of line)"],
+          ["cr", "CR only"],
+        ],
+      },
+      own: (s) => s.enter_sends ?? "",
+      set: (s, v) => ({
+        ...s,
+        enter_sends: (v || null) as Settings["enter_sends"],
+      }),
+      effective: (e) => e.enter_sends,
+      note:
+        "What the Enter key sends over telnet and raw TCP. Unset: CR LF over " +
+        "telnet, CR only over raw (what most raw console ports want). " +
+        "Applies to the next connection.",
+    },
+    {
+      key: "local_echo",
+      label: "Local echo",
+      input: {
+        kind: "choice",
+        options: [
+          ["auto", "Automatic"],
+          ["on", "On"],
+          ["off", "Off"],
+        ],
+      },
+      own: (s) => s.local_echo ?? "",
+      set: (s, v) => ({
+        ...s,
+        local_echo: (v || null) as Settings["local_echo"],
+      }),
+      effective: (e) => e.local_echo,
+      note:
+        "Whether the session shows what you type itself, over telnet and raw " +
+        "TCP. Automatic: telnet does until the device offers to echo, raw " +
+        "never does (the device echoes). Turn it on for a raw port that " +
+        "does not echo, off for one that echoes while telnet shows it twice. " +
+        "Applies to the next connection.",
     },
     {
       key: "terminal_type",

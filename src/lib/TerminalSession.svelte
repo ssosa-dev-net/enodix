@@ -2322,8 +2322,8 @@
         class="marker unencrypted"
         data-unencrypted
         title={jumpHost
-          ? `Telnet: everything this session sends, passwords included, crosses the network unencrypted from the jump host ${jumpHost} to the device`
-          : "Everything this session sends, passwords included, crosses the network unencrypted (telnet)"}
+          ? `${session.transport === "raw" ? "Raw TCP" : "Telnet"}: everything this session sends, passwords included, crosses the network unencrypted from the jump host ${jumpHost} to the device`
+          : `Everything this session sends, passwords included, crosses the network unencrypted (${session.transport === "raw" ? "raw TCP" : "telnet"})`}
       >
         Unencrypted
       </span>

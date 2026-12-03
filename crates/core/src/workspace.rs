@@ -91,17 +91,18 @@ pub use search::{FieldMatch, FilterView, SearchHit, SearchResults};
 use settings::{
     apply_settings, settings_from_document, Level, AGENT_FORWARDING, ANSWER_LOGIN, ANTI_IDLE,
     ANTI_IDLE_SEND, AUTO_RECONNECT, BACKSPACE, BACKUP_ON_LOGIN, BUTTONS, CONNECT_TIMEOUT,
-    CREDENTIAL_PROFILE, DELETE_KEY, ENCODING, ENTER_ENABLE, ENVIRONMENT, FORWARDS, JUMP_HOST,
-    KEEPALIVE, KEEPALIVE_MAX, LEGACY_CRYPTO, LOGGING, LOG_ACTIONS, LOG_HEADER, LOG_KEEP_DAYS,
-    LOG_MAX_SIZE, LOG_RAW, LOG_ROTATE_DAILY, LOG_TIMESTAMPS, LOG_TIME_ZONE, PASTE_LINE_DELAY,
-    PASTE_WAIT_PROMPT, PLATFORM, PORT, PROTOCOL, SERIAL, TERMINAL_TYPE, VERIFY_UPLOADS, WEB_LINKS,
+    CREDENTIAL_PROFILE, DELETE_KEY, ENCODING, ENTER_ENABLE, ENTER_SENDS, ENVIRONMENT, FORWARDS,
+    JUMP_HOST, KEEPALIVE, KEEPALIVE_MAX, LEGACY_CRYPTO, LOCAL_ECHO, LOGGING, LOG_ACTIONS,
+    LOG_HEADER, LOG_KEEP_DAYS, LOG_MAX_SIZE, LOG_RAW, LOG_ROTATE_DAILY, LOG_TIMESTAMPS,
+    LOG_TIME_ZONE, PASTE_LINE_DELAY, PASTE_WAIT_PROMPT, PLATFORM, PORT, PROTOCOL, SERIAL,
+    TERMINAL_TYPE, VERIFY_UPLOADS, WEB_LINKS,
 };
 pub use settings::{
-    BackspaceKey, DeleteKey, Effective, EffectiveSerial, EffectiveSettings, Encoding, Environment,
-    FlowControl, ForwardSetting, Interval, LogTimeZone, Origin, Parity, Protocol, SerialSettings,
-    Settings, TerminalType, WebLink, DEFAULT_BAUD_RATE, DEFAULT_CONNECT_TIMEOUT_SECONDS,
-    DEFAULT_DATA_BITS, DEFAULT_STOP_BITS, FORWARD_OFF, MAX_ANTI_IDLE_SEND_BYTES,
-    MAX_CONNECT_TIMEOUT_SECONDS, MAX_INTERVAL_SECONDS, MAX_KEEPALIVE_MAX,
+    BackspaceKey, DeleteKey, Effective, EffectiveSerial, EffectiveSettings, Encoding, EnterSends,
+    Environment, FlowControl, ForwardSetting, Interval, LocalEcho, LogTimeZone, Origin, Parity,
+    Protocol, SerialSettings, Settings, TerminalType, WebLink, DEFAULT_BAUD_RATE,
+    DEFAULT_CONNECT_TIMEOUT_SECONDS, DEFAULT_DATA_BITS, DEFAULT_STOP_BITS, FORWARD_OFF,
+    MAX_ANTI_IDLE_SEND_BYTES, MAX_CONNECT_TIMEOUT_SECONDS, MAX_INTERVAL_SECONDS, MAX_KEEPALIVE_MAX,
 };
 pub use snippets::{ExpandError, Snippet, SNIPPETS_FILE};
 pub use watch::{Changes, WatchError, WatchOptions, WorkspaceWatcher};
@@ -130,7 +131,7 @@ const CUSTOM: &str = "custom";
 /// Where the app puts a built-in key that a host file does not have yet:
 /// right after the nearest key before it in this list that the file has.
 /// Keys the app does not know stay where they are.
-pub const HOST_KEY_ORDER: [&str; 51] = [
+pub const HOST_KEY_ORDER: [&str; 53] = [
     NAME,
     ADDRESS,
     PROTOCOL,
@@ -165,6 +166,8 @@ pub const HOST_KEY_ORDER: [&str; 51] = [
     ENCODING,
     BACKSPACE,
     DELETE_KEY,
+    ENTER_SENDS,
+    LOCAL_ECHO,
     SERIAL,
     VENDOR,
     PLATFORM,
@@ -185,7 +188,7 @@ pub const HOST_KEY_ORDER: [&str; 51] = [
 ];
 
 /// The same for a folder's settings file.
-pub const FOLDER_KEY_ORDER: [&str; 39] = [
+pub const FOLDER_KEY_ORDER: [&str; 41] = [
     DESCRIPTION,
     TAGS,
     PLATFORM,
@@ -221,6 +224,8 @@ pub const FOLDER_KEY_ORDER: [&str; 39] = [
     ENCODING,
     BACKSPACE,
     DELETE_KEY,
+    ENTER_SENDS,
+    LOCAL_ECHO,
     SERIAL,
     WEB_LINKS,
     FORWARDS,
@@ -528,7 +533,7 @@ impl ResolvedHost {
             .collect()
     }
 
-    /// The telnet target for this host: on the resolved port, or telnet's
+    /// The telnet target for this host (also the endpoint of a raw one, #133): on the resolved port, or telnet's
     /// default when nothing sets one, with its connect timeout. Its jump
     /// hosts are not looked at (connect through
     /// [`crate::credentials::Profiles::telnet_target`], which adds them).
@@ -540,6 +545,10 @@ impl ResolvedHost {
             anti_idle: self.anti_idle(),
             jump_hosts: Vec::new(),
             terminal_type: self.settings.terminal_type.value,
+            line: crate::session::LineOptions {
+                enter_sends: self.settings.enter_sends.value,
+                local_echo: self.settings.local_echo.value,
+            },
         }
     }
 

@@ -495,6 +495,8 @@ fn dropped_settings(settings: &Settings) -> Vec<&'static str> {
         ("encoding", settings.encoding.is_some()),
         ("backspace", settings.backspace.is_some()),
         ("delete_key", settings.delete_key.is_some()),
+        ("enter_sends", settings.enter_sends.is_some()),
+        ("local_echo", settings.local_echo.is_some()),
         ("web_links", !settings.web_links.is_empty()),
         ("forwards", !settings.forwards.is_empty()),
         ("buttons", !settings.buttons.is_empty()),

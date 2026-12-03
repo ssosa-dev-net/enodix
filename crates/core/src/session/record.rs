@@ -91,7 +91,7 @@ impl SessionRecord {
         let title = title.into();
         let address = &resolved.host.address;
         let jump_host = match transport {
-            Transport::Ssh | Transport::Telnet => resolved
+            Transport::Ssh | Transport::Telnet | Transport::Raw => resolved
                 .settings
                 .jump_host
                 .as_ref()
@@ -112,7 +112,8 @@ impl SessionRecord {
             keys: match transport {
                 // Only these announce the terminal type (#109).
                 Transport::Ssh | Transport::Telnet => KeyMap::of(&resolved.settings),
-                Transport::Serial | Transport::Local => {
+                // Raw TCP announces no terminal type either (#133).
+                Transport::Raw | Transport::Serial | Transport::Local => {
                     KeyMap::of(&resolved.settings).without_terminal()
                 }
             },

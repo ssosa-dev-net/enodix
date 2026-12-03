@@ -506,6 +506,7 @@ async fn telnet_anti_idle_without_a_string_sends_a_nop_the_device_does_not_show(
     let server = TestTelnetServer::start().await;
     let manager = support::manager();
     let target = TelnetTarget {
+        line: Default::default(),
         anti_idle: Some(AntiIdle {
             every: Duration::from_millis(300),
             send: None,
@@ -529,6 +530,7 @@ async fn telnet_anti_idle_with_a_string_types_it_except_in_the_multi_send_group(
     let mut windows = Windows::new();
     windows.share_group_with(manager.multi_send_sessions());
     let target = TelnetTarget {
+        line: Default::default(),
         anti_idle: typed_z(Duration::from_millis(200)),
         ..server.target()
     };

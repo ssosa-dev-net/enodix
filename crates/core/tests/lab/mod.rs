@@ -2220,6 +2220,7 @@ async fn telnet(
 ) -> Result<String, String> {
     let manager = run.manager();
     let target = SessionTarget::Telnet(TelnetTarget {
+        line: Default::default(),
         anti_idle: None,
         host: device
             .telnet_address
@@ -2259,6 +2260,7 @@ async fn telnet(
     let quiet_for = PROBE_EVERY * 4;
     let manager = run.manager();
     let target = SessionTarget::Telnet(TelnetTarget {
+        line: Default::default(),
         anti_idle: None,
         host: device
             .telnet_address
