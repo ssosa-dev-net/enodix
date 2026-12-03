@@ -9,8 +9,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use enodix_core::files::{
-    existing_locally, follow, Added, BrowserEvent, BrowserId, EntryKind, FileBrowsers, Listing,
-    ResumeOffer, Space, TransferId, TransferState, TransferWatch,
+    existing_locally, follow, Added, BrowserEvent, BrowserId, EntryKind, FileBrowsers, FolderPlan,
+    FolderRunId, FolderStarted, FolderSummary, Listing, PlanId, ResumeOffer, Space, TransferId,
+    TransferState, TransferWatch,
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::{HostKeyDecision, QuestionId};
@@ -195,6 +196,81 @@ pub(super) async fn files_download(
         .download(id, &folder, names, &into)
         .map_err(|error| error.to_string())?;
     Ok(forward(added, on_update))
+}
+
+/// Works out what uploading the local folder `local` into `folder` would
+/// do, moving nothing: the counts the user confirms (#165).
+#[tauri::command]
+pub(super) async fn files_plan_upload_folder(
+    files: State<'_, FileTabs>,
+    id: BrowserId,
+    folder: String,
+    local: PathBuf,
+) -> Result<FolderPlan, String> {
+    files
+        .browsers
+        .plan_upload_folder(id, &local, &folder)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Works out what downloading the folder `name` of `folder` into the local
+/// folder `into` would do, moving nothing (#165).
+#[tauri::command]
+pub(super) async fn files_plan_download_folder(
+    files: State<'_, FileTabs>,
+    id: BrowserId,
+    folder: String,
+    name: String,
+    into: PathBuf,
+) -> Result<FolderPlan, String> {
+    files
+        .browsers
+        .plan_download_folder(id, &folder, &name, &into)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Drops a folder plan the user did not confirm (#165).
+#[tauri::command]
+pub(super) fn files_discard_plan(files: State<'_, FileTabs>, plan: PlanId) {
+    files.browsers.discard_plan(plan);
+}
+
+/// Does what a confirmed folder plan said (#165): the transfers' states
+/// arrive on `on_update`.
+#[tauri::command]
+pub(super) async fn files_start_folder(
+    files: State<'_, FileTabs>,
+    plan: PlanId,
+    anyway: bool,
+    on_update: Channel<TransferUpdate>,
+) -> Result<FolderStarted, String> {
+    let (started, watches) = files
+        .browsers
+        .start_folder(plan, anyway)
+        .await
+        .map_err(|error| error.to_string())?;
+    let added = started.added.iter().cloned().zip(watches).collect();
+    Ok(FolderStarted {
+        added: forward(added, on_update),
+        ..started
+    })
+}
+
+/// Stops a started folder whole: what has not begun never starts (#165).
+#[tauri::command]
+pub(super) fn files_cancel_folder(files: State<'_, FileTabs>, run: FolderRunId) -> usize {
+    files.browsers.cancel_folder(run)
+}
+
+/// Waits for every file of a started folder and says how it went (#165).
+#[tauri::command]
+pub(super) async fn files_folder_summary(
+    files: State<'_, FileTabs>,
+    run: FolderRunId,
+) -> Result<Option<FolderSummary>, String> {
+    Ok(files.browsers.folder_summary(run).await)
 }
 
 /// Sends the local file `local` to the device path `remote`.

@@ -43,6 +43,7 @@
     answerFiles,
     baseName,
     cancelFiles,
+    cancelFolder,
     cancelTransfer,
     checkResume,
     closeFiles,
@@ -64,17 +65,34 @@
     sendFileAnyway,
     resumeTransferAnyway,
     folderSpace,
+    discardFolderPlan,
+    folderSummary,
+    planDownloadFolder,
+    planUploadFolder,
+    startFolder,
     sizeText,
     timeText,
     uploadFiles,
     type Added,
     type BrowserEvent,
+    type FolderPlan,
+    type Skipped,
     type Listing,
     type RemoteEntry,
     type Space,
     type TransferState,
     type TransferUpdate,
   } from "./files";
+  import {
+    ended as folderEnded,
+    finish as finishFolder,
+    left as folderLeft,
+    newFolderRun,
+    noteStarted,
+    noteState,
+    running as folderRunning,
+    type FolderRun,
+  } from "./folderRun";
   import { hostSafety, inventory } from "./inventory.svelte";
   import type {
     HostKeyDecision,
@@ -163,7 +181,20 @@
     run: () => void;
     /** More to say before the question's buttons. */
     detail?: string;
+    /** Asked even with nothing to replace (a folder: its counts). */
+    always?: boolean;
+    /** What a folder leaves out, and why. */
+    skipped?: Skipped[];
+    /** How many were left out in all (`skipped` holds the first few). */
+    skippedCount?: number;
+    /** A plan to drop when the answer is no. */
+    plan?: number;
   } | null>(null);
+  /** The last folder run (#165): one row for the whole folder, counted
+   * while it runs and summarised by the core when it ends. Its files are
+   * not listed one by one. */
+  let folderResult = $state<FolderRun | null>(null);
+  const FOLDER_SHOWN = 10;
   let nameInput = $state<HTMLInputElement>();
   let cancelButton = $state<HTMLButtonElement>();
   let transferCancel = $state<HTMLButtonElement>();
@@ -182,6 +213,8 @@
   }
 
   let transfers = $state<Row[]>([]);
+  /** The rows by transfer id, so an update finds its row at once. */
+  const rowById = new Map<number, Row>();
   /** States that arrived before their transfer was listed. */
   const early = new Map<number, TransferState>();
   /** The folder the last download went into. */
@@ -249,7 +282,10 @@
     const counted = host;
     setActiveTransfers(
       counted,
-      transfers.filter((row) => isActive(row.state)).length,
+      transfers.filter((row) => isActive(row.state)).length +
+        (folderResult && folderRunning(folderResult)
+          ? Math.max(1, folderLeft(folderResult))
+          : 0),
     );
     // A host renamed meanwhile leaves no count behind.
     return () => setActiveTransfers(counted, 0);
@@ -531,6 +567,7 @@
    * upload), or runs `run` when there is nothing to ask. */
   function askTransfer(question: NonNullable<typeof transferQuestion>) {
     const ask =
+      question.always ||
       question.replaced.length > 0 ||
       (question.kind === "upload" && production);
     if (!ask) return question.run();
@@ -547,6 +584,110 @@
     const question = transferQuestion;
     transferQuestion = null;
     if (go && question) question.run();
+    else if (question?.plan !== undefined)
+      void discardFolderPlan(question.plan);
+  }
+
+  const plural = (count: number, one: string, many = `${one}s`) =>
+    `${count} ${count === 1 ? one : many}`;
+
+  /** Asks about a folder planned by the core: its counts and total size
+   * first, what is left out, then yes. */
+  function askFolder(plan: FolderPlan) {
+    const up = plan.direction === "upload";
+    const short = plan.notEnoughSpace;
+    const parts = [
+      `${plural(plan.files, "file")} (${sizeText(plan.bytes)})`,
+      plan.folders > 0 ? plural(plan.folders, "folder") : null,
+    ].filter((part) => part !== null);
+    let detail = `${parts.join(" in ")} will be ${up ? "uploaded" : "downloaded"}. Files of the same name are replaced.`;
+    if (plan.note) detail += ` ${plan.note}.`;
+    if (short)
+      detail += ` The device says it has ${sizeText(short.free)} free, and the folder is ${sizeText(short.needed)}: it may not fit.`;
+    const verb = up ? "Upload" : "Download";
+    askTransfer({
+      kind: plan.direction,
+      title: `${verb} the folder ${plan.name} ${up ? "to" : "into"} ${plan.target}?`,
+      replaced: [],
+      where: "",
+      label: short ? `${verb} anyway` : verb,
+      detail,
+      always: true,
+      skipped: plan.skipped,
+      skippedCount: plan.skippedCount,
+      plan: plan.id,
+      run: () => void runFolder(plan, short !== null),
+    });
+  }
+
+  /** Starts a confirmed folder, then shows how it ended. The folder's
+   * files do not become rows: one summary row counts them, and the listing
+   * is read again a few seconds apart while it runs and once at the end,
+   * not at every file. */
+  async function runFolder(plan: FolderPlan, anyway: boolean) {
+    // One run at a time: its row is the one on screen.
+    if (folderRunning(folderResult)) {
+      void discardFolderPlan(plan.id);
+      return;
+    }
+    error = null;
+    const result: FolderRun = $state(newFolderRun(plan.name, plan.files));
+    folderResult = result;
+    const names = new Map<number, string>();
+    let refresh: ReturnType<typeof setTimeout> | null = null;
+    const update = (each: TransferUpdate) => {
+      if (!noteState(result, each.id, each.state, names)) return;
+      refresh ??= setTimeout(() => {
+        refresh = null;
+        void refreshListing();
+      }, 2000);
+    };
+    try {
+      const started = await startFolder(plan.id, anyway, update);
+      noteStarted(result, started, names);
+      try {
+        finishFolder(result, await folderSummary(started.run));
+      } catch (reason) {
+        // The row ends with what it counted; the reason is said too.
+        error = String(reason);
+        finishFolder(result, null);
+      }
+    } catch (reason) {
+      error = String(reason);
+      if (folderResult === result) folderResult = null;
+    }
+    if (refresh) clearTimeout(refresh);
+    void refreshListing();
+  }
+
+  async function chooseUploadFolder() {
+    const id = browser;
+    const folder =
+      phase.kind === "transferOnly" ? phase.folder : listing?.folder;
+    if (id === null || !folder) return;
+    const local = await chooseFolder(`Upload a folder to ${folder} on ${name}`);
+    if (!local) return;
+    error = null;
+    try {
+      askFolder(await planUploadFolder(id, folder, local));
+    } catch (reason) {
+      error = String(reason);
+    }
+  }
+
+  async function chooseDownloadFolder(entry: RemoteEntry) {
+    const id = browser;
+    const folder = listing?.folder;
+    if (id === null || folder === undefined) return;
+    const into = await chooseFolder(`Download the folder ${entry.name} into`);
+    if (!into) return;
+    downloadFolder = into;
+    error = null;
+    try {
+      askFolder(await planDownloadFolder(id, folder, entry.name, into));
+    } catch (reason) {
+      error = String(reason);
+    }
   }
 
   /** Lists transfers the core added, applying states that came first. */
@@ -555,11 +696,12 @@
       const state = early.get(each.id) ?? { kind: "waiting" };
       early.delete(each.id);
       transfers.push({ added: each, state, speed: null, sample: null });
+      rowById.set(each.id, transfers[transfers.length - 1]);
     }
   }
 
   function track(update: TransferUpdate) {
-    const row = transfers.find((row) => row.added.id === update.id);
+    const row = rowById.get(update.id);
     if (!row) {
       early.set(update.id, update.state);
       return;
@@ -573,6 +715,7 @@
     row.state = state;
     if (removing.delete(row.added.id) && state.kind === "cancelled") {
       transfers.splice(transfers.indexOf(row), 1);
+      rowById.delete(row.added.id);
       return;
     }
     if (isActive(was) && !isActive(state)) void refreshListing();
@@ -1007,6 +1150,15 @@
       <button
         type="button"
         class="text"
+        data-files-action="upload-folder"
+        title="Upload a whole folder into this folder"
+        disabled={phase.kind !== "connected" || folderRunning(folderResult)}
+        onclick={chooseUploadFolder}
+        ><Upload size={15} aria-hidden="true" />Upload folder</button
+      >
+      <button
+        type="button"
+        class="text"
         data-files-action="download"
         title={selected.length > 0
           ? "Download the selected files into a folder"
@@ -1041,6 +1193,92 @@
   {/if}
   {#if error}
     <p class="error" role="alert" data-files-error>{error}</p>
+  {/if}
+  {#if folderResult}
+    {@const result = folderResult}
+    {@const summary = result.summary}
+    {@const failed = summary?.failed ?? result.failures}
+    {@const failedCount = summary?.failedCount ?? result.failed}
+    {@const left = summary?.skipped ?? []}
+    {@const leftCount = summary?.skippedCount ?? 0}
+    {@const shownFailed = result.expanded
+      ? failed
+      : failed.slice(0, FOLDER_SHOWN)}
+    {@const shownLeft = result.expanded ? left : left.slice(0, FOLDER_SHOWN)}
+    <section
+      class="note folder-result"
+      data-files-folder-summary={summary ? "done" : "running"}
+    >
+      {#if summary}
+        <p data-files-folder-line>
+          Folder {result.name}: {plural(summary.done, "file")} done ({sizeText(
+            summary.bytes,
+          )}){failedCount > 0
+            ? `, ${failedCount} failed`
+            : ""}{summary.cancelled > 0
+            ? `, ${summary.cancelled} cancelled`
+            : ""}{leftCount > 0 ? `, ${leftCount} skipped` : ""}.
+        </p>
+      {:else}
+        <p data-files-folder-line>
+          Folder {result.name}: {folderEnded(result)} of {result.total} ended ({result.done}
+          done, {result.failed} failed, {folderLeft(result)} left)
+        </p>
+        <progress max={Math.max(1, result.total)} value={folderEnded(result)}
+        ></progress>
+        <button
+          type="button"
+          data-files-folder-action="cancel"
+          disabled={result.run === null}
+          title="Stop this folder: files not begun never start"
+          onclick={() => result.run !== null && void cancelFolder(result.run)}
+          >Cancel folder</button
+        >
+      {/if}
+      {#if shownFailed.length > 0}
+        <ul data-files-folder-failed>
+          {#each shownFailed as each, at (at)}
+            <li data-files-folder-failure={each.path}>
+              {each.path}: {each.reason}
+            </li>
+          {/each}
+          {#if failedCount > shownFailed.length}
+            <li data-files-folder-more>
+              and {failedCount - shownFailed.length} more
+            </li>
+          {/if}
+        </ul>
+      {/if}
+      {#if shownLeft.length > 0}
+        <ul data-files-folder-skipped>
+          {#each shownLeft as each, at (at)}
+            <li data-files-folder-skip={each.path}>
+              {each.path}: {each.reason}
+            </li>
+          {/each}
+          {#if leftCount > shownLeft.length}
+            <li data-files-folder-more>
+              and {leftCount - shownLeft.length} more
+            </li>
+          {/if}
+        </ul>
+      {/if}
+      {#if failed.length > FOLDER_SHOWN || left.length > FOLDER_SHOWN}
+        <button
+          type="button"
+          data-files-folder-action="expand"
+          onclick={() => (result.expanded = !result.expanded)}
+          >{result.expanded ? "Show fewer" : "Show more"}</button
+        >
+      {/if}
+      {#if summary}
+        <button
+          type="button"
+          data-files-folder-action="dismiss"
+          onclick={() => (folderResult = null)}>Dismiss</button
+        >
+      {/if}
+    </section>
   {/if}
 
   {#if phase.kind === "transferOnly"}
@@ -1092,6 +1330,13 @@
           />
         </label>
         <div class="actions">
+          <button
+            type="button"
+            data-files-action="send-folder"
+            title="Send the files directly inside a folder, one by one, into the folder shown above"
+            disabled={!phase.folder || folderRunning(folderResult)}
+            onclick={chooseUploadFolder}>Send folder files…</button
+          >
           <button
             type="submit"
             data-files-action="send"
@@ -1214,6 +1459,17 @@
               <td class="mono">{entry.permissions ?? ""}</td>
               <td class="actions">
                 <div>
+                  {#if entry.kind === "folder"}
+                    <button
+                      data-files-entry-action="download-folder"
+                      title="Download this folder and everything in it"
+                      disabled={busy ||
+                        phase.kind !== "connected" ||
+                        folderRunning(folderResult)}
+                      onclick={() => chooseDownloadFolder(entry)}
+                      >Download</button
+                    >
+                  {/if}
                   <button
                     data-files-entry-action="rename"
                     disabled={busy || phase.kind !== "connected"}
@@ -1575,6 +1831,24 @@
         <h3 id="files-transfer-title">{question.title}</h3>
         {#if question.detail}
           <p data-files-transfer-detail>{question.detail}</p>
+        {/if}
+        {#if question.skipped && question.skipped.length > 0}
+          <p data-files-folder-left-out>
+            {plural(question.skippedCount ?? question.skipped.length, "item")} left
+            out:
+          </p>
+          <ul class="replaced" data-files-folder-skipped>
+            {#each question.skipped.slice(0, 8) as each, at (at)}
+              <li data-files-folder-skip={each.path}>
+                {each.path}: {each.reason}
+              </li>
+            {/each}
+            {#if (question.skippedCount ?? question.skipped.length) > 8}
+              <li>
+                and {(question.skippedCount ?? question.skipped.length) - 8} more
+              </li>
+            {/if}
+          </ul>
         {/if}
         {#if asksProduction}
           <p data-files-transfer-production>{name} is a production host.</p>
@@ -1958,6 +2232,14 @@
 
   .hashes code {
     overflow-wrap: anywhere;
+    font-family: var(--font-mono);
+  }
+
+  .folder-result ul {
+    margin: var(--space-2) 0;
+    padding-left: var(--space-4);
+    max-height: 10rem;
+    overflow: auto;
     font-family: var(--font-mono);
   }
 

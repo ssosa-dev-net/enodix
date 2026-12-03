@@ -23,6 +23,12 @@ use std::time::Duration;
 use serde::Serialize;
 use tokio::sync::mpsc;
 
+mod folder;
+pub use folder::{
+    FolderFailure, FolderPlan, FolderRunId, FolderStarted, FolderSummary, PlanId, Skipped,
+    FOLDER_MAX_FILES, FOLDER_MAX_FOLDERS, SHOWN_MAX,
+};
+
 use super::sftp::{EntryKind, FileError, RemoteEntry, Sftp, Space, StartError};
 use super::transfer::{
     Connect, ConnectFailure, Connecting, Direction, Hashes, Link, Outcome, Partial, Presence,
@@ -111,6 +117,9 @@ pub enum BrowseError {
     /// A transfer cannot go on from where it stopped.
     #[error("{0}")]
     Resume(#[from] ResumeError),
+    /// A folder the device says it has no room for (#165).
+    #[error("the device has {free} bytes free and the folder is {needed} bytes: it may not fit. Nothing was sent")]
+    NoRoom { free: u64, needed: u64 },
 }
 
 enum Command {
@@ -364,6 +373,10 @@ pub struct FileBrowsers {
     transfers: Transfers,
     /// Every host given a transfer, for [`FileBrowsers::close_all`].
     hosts: Mutex<HashSet<String>>,
+    /// Folder plans waiting for a yes, and started folders (#165).
+    plans: Mutex<HashMap<u64, folder::StoredPlan>>,
+    runs: Mutex<HashMap<u64, folder::Run>>,
+    next_plan: AtomicU64,
 }
 
 impl FileBrowsers {
@@ -599,6 +612,18 @@ impl FileBrowsers {
         id: BrowserId,
         transfers: Vec<(String, Transfer)>,
     ) -> Result<Vec<(Added, TransferWatch)>, BrowseError> {
+        self.add_keeping(id, transfers, true)
+    }
+
+    /// As [`Self::add`]; `keep` says whether a failed or cancelled SFTP
+    /// transfer keeps its partial file to go on from (the tab's own do; a
+    /// folder's files do not).
+    fn add_keeping(
+        &self,
+        id: BrowserId,
+        transfers: Vec<(String, Transfer)>,
+        keep: bool,
+    ) -> Result<Vec<(Added, TransferWatch)>, BrowseError> {
         let (host, link, check) = self.link_checking(id)?;
         let scp = link.protocol() == Protocol::Scp;
         // A link the engine dropped (an SCP connection that failed) is
@@ -611,7 +636,7 @@ impl FileBrowsers {
             .into_iter()
             .map(|(name, transfer)| {
                 // The tab keeps a partial file to go on from (#164).
-                let transfer = transfer.keep_part(true);
+                let transfer = transfer.keep_part(keep);
                 let transfer = match transfer.direction {
                     Direction::Upload => transfer.checking(check.clone()),
                     Direction::Download => transfer,

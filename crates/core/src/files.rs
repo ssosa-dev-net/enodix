@@ -32,7 +32,9 @@ mod verify;
 pub use crate::session::connection::{ConnectError, FileConnection, Lost, Opening, OpeningEvent};
 pub use browser::{
     existing_locally, follow, join_path, parent_folder, resolve_path, Added, BrowseError,
-    BrowserEvent, BrowserId, FileBrowsers, Listing, NotEnoughSpace, TransferState,
+    BrowserEvent, BrowserId, FileBrowsers, FolderFailure, FolderPlan, FolderRunId, FolderStarted,
+    FolderSummary, Listing, NotEnoughSpace, PlanId, Skipped, TransferState, FOLDER_MAX_FILES,
+    FOLDER_MAX_FOLDERS, SHOWN_MAX,
 };
 pub use scp::{
     scp_path, Files, Protocol, RefusedPath, Scp, ScpError, UnsafePath, SCP_PATH_MAX, SCP_QUOTED,

@@ -41,6 +41,27 @@ hidden files included, each with its size, time and permissions.
   Explorer on the tab. They go into the folder shown.
 - Tick files and **Download** puts them in a folder you pick; the next
   download starts there.
+- **Upload folder** sends a whole folder, with everything in it, into the
+  folder shown (it goes to `<folder shown>/<its name>`); a folder's row has
+  **Download**, which brings the folder and everything in it into a folder
+  you pick. Nothing moves first: the tab asks with the number of files and
+  folders and their total size, what it will leave out and why (a link is
+  never followed, and a name from the device that cannot be one local file
+  is skipped), and the device's free space where it says it. Each file then
+  goes as any transfer does (same-name files are replaced, the checks of an
+  upload on the device and of the free space apply). The folder is one row,
+  not one row per file: it counts the files as they end, has **Cancel
+  folder** (files not begun never start, the running one stops), and the
+  listing is read again every few seconds, not at every file. A file that
+  fails does not stop the others: when all have ended the row says how many
+  went, how many failed (the first ones listed with their reasons, with the
+  count) and what was skipped. A single failed file of a folder cannot be
+  resumed; a folder that stopped partly sent starts over (the app keeps the
+  latest 64 ended transfers to resume, so a folder run is not one of
+  them). Names on the device that differ only in capital letters (`A.txt`
+  and `a.txt`) would be one file on Windows and macOS, so the second is
+  skipped; names that are not valid text are skipped; nothing is written
+  through a link or junction already in the folder you chose.
 - Above the listing the tab shows the **free space** of the folder shown
   ("16 MiB free of 64 MiB"), read again after each listing and each transfer.
   Only a device that offers OpenSSH's `statvfs` extension can say it; any
@@ -70,6 +91,10 @@ of the listing, and says why:
   (`flash:`) and gets the file's name once a file is chosen
   (`flash:image.bin`), until you type over it.
 - **Fetch a file**: the path on the device, typed, and the local folder.
+- **Send folder files…**: the files directly inside a local folder, one by
+  one, into the folder shown above. SCP cannot make a folder on the device,
+  so the folders inside are skipped (the confirmation lists them). A folder
+  cannot be fetched: SCP cannot list it.
 
 With SCP the app connects for each file and holds no connection in
 between: IOS-XE closes the connection after each transfer anyway, and an
@@ -411,6 +436,15 @@ Which device platforms and versions this was tried on is in the
   second copy (see above). Several files are checked one by one as each
   starts, not together: two files that each fit but not both fail the
   second when its turn comes. A file job does not check free space yet.
-- No whole folders, no editing in place, no change of
+- **Folders** (up to 20,000 files, 20,000 folders and 100,000 entries, 32
+  levels deep; the first 200 skipped entries and failures are listed, the
+  rest only counted): over SCP only the files
+  directly in a folder go, and a folder cannot be downloaded; links are
+  skipped, not followed; the free space check of an upload looks at the
+  folder's total once, then each file as it starts; there is no check of the
+  free space on this computer for a download; the folders are made before
+  the files, and a folder the device refuses to make fails the files under
+  it only. Folders are not synchronised yet.
+- No editing in place, no change of
   permissions, no fetching a file from many hosts.
   A Files tab lives in the main window only.

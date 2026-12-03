@@ -79,6 +79,10 @@ pub struct SftpQuirks {
     /// `statvfs@openssh.com` extension. `None` (the default) offers no
     /// extension, as a server that has none.
     space: Mutex<Option<(u64, u64)>>,
+    /// Names each listing holds besides its real files,
+    /// whatever they are (a hostile device's), with whether each is a
+    /// folder.
+    extra_entries: Mutex<Vec<(String, bool)>>,
 }
 
 impl Default for SftpQuirks {
@@ -94,6 +98,7 @@ impl Default for SftpQuirks {
             full_after: Mutex::new(None),
             throttle: Mutex::new(None),
             space: Mutex::new(None),
+            extra_entries: Mutex::new(Vec::new()),
         }
     }
 }
@@ -151,6 +156,16 @@ impl SftpQuirks {
     /// and in all, whatever the folder (read when a session starts).
     pub fn report_space(&self, free: u64, total: u64) {
         *self.space.lock().unwrap() = Some((free, total));
+    }
+
+    /// Every listing also holds an entry called `name`
+    /// (a file, or a folder with `folder`), whatever the name: a device
+    /// that lists names no file system would.
+    pub fn list_also(&self, name: &str, folder: bool) {
+        self.extra_entries
+            .lock()
+            .unwrap()
+            .push((name.to_owned(), folder));
     }
 
     /// From now on, each read and write is answered after `len / rate`
@@ -390,6 +405,16 @@ impl russh_sftp::server::Handler for FolderServer {
                 entry.file_name().to_string_lossy(),
                 attributes(&metadata),
             ));
+        }
+        {
+            for (name, is_folder) in self.quirks.extra_entries.lock().unwrap().iter() {
+                let attrs = FileAttributes {
+                    size: Some(5),
+                    permissions: Some(if *is_folder { 0o040755 } else { 0o100644 }),
+                    ..FileAttributes::default()
+                };
+                files.push(File::new(name.as_str(), attrs));
+            }
         }
         let handle = self.handle(Open::Folder(Some(files)));
         Ok(Handle { id, handle })

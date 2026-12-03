@@ -102,6 +102,98 @@ export const listFiles = (id: number, folder: string, path: string) =>
 export const folderSpace = (id: number, folder: string) =>
   invoke<Space | null>("files_space", { id, folder });
 
+/** Something in a folder that will not go, and why (#165). */
+export interface Skipped {
+  /** Its path inside the folder, with `/` between the parts. */
+  path: string;
+  reason: string;
+}
+
+/** A file or folder that did not go, and why. */
+export interface FolderFailure {
+  path: string;
+  reason: string;
+}
+
+/** What a folder transfer would do, worked out before anything moves. */
+export interface FolderPlan {
+  id: number;
+  direction: Direction;
+  name: string;
+  source: string;
+  target: string;
+  files: number;
+  /** Folders to make, the top one included (none over SCP). */
+  folders: number;
+  bytes: number;
+  skipped: Skipped[];
+  /** How many in all; `skipped` holds the first 200. */
+  skippedCount: number;
+  notEnoughSpace: NotEnoughSpace | null;
+  /** Said when the plan is not what is expected, as over SCP. */
+  note: string | null;
+}
+
+export interface FolderStarted {
+  run: number;
+  added: Added[];
+  failures: FolderFailure[];
+  /** How many in all; `failures` holds the first 200. */
+  failureCount: number;
+}
+
+export interface FolderSummary {
+  done: number;
+  bytes: number;
+  failed: FolderFailure[];
+  failedCount: number;
+  cancelled: number;
+  skipped: Skipped[];
+  skippedCount: number;
+}
+
+/** What uploading the local folder `local` into `folder` would do (#165). */
+export const planUploadFolder = (id: number, folder: string, local: string) =>
+  invoke<FolderPlan>("files_plan_upload_folder", { id, folder, local });
+
+/** What downloading the folder `name` of `folder` into `into` would do. */
+export const planDownloadFolder = (
+  id: number,
+  folder: string,
+  name: string,
+  into: string,
+) =>
+  invoke<FolderPlan>("files_plan_download_folder", {
+    id,
+    folder,
+    name,
+    into,
+  });
+
+export const discardFolderPlan = (plan: number) =>
+  invoke<void>("files_discard_plan", { plan });
+
+/** Does what a confirmed plan said; `anyway` goes on over the device's
+ * word that it has no room. */
+export const startFolder = (
+  plan: number,
+  anyway: boolean,
+  onupdate: (update: TransferUpdate) => void,
+) =>
+  invoke<FolderStarted>("files_start_folder", {
+    plan,
+    anyway,
+    onUpdate: updates(onupdate),
+  });
+
+/** Stops a started folder whole: what has not begun never starts. */
+export const cancelFolder = (run: number) =>
+  invoke<number>("files_cancel_folder", { run });
+
+/** Resolves when every file of the folder has ended. */
+export const folderSummary = (run: number) =>
+  invoke<FolderSummary | null>("files_folder_summary", { run });
+
 export const renameFile = (
   id: number,
   folder: string,
