@@ -100,7 +100,7 @@
     commandWindow,
     type CommandTarget,
   } from "./lib/commandWindow.svelte";
-  import { jumpHostOf } from "./lib/ways";
+  import { jumpHostOf, throughJumpHost } from "./lib/ways";
   import UnlockVault from "./lib/UnlockVault.svelte";
   import VaultUnlockCard from "./lib/VaultUnlockCard.svelte";
   import { followUserInput } from "./lib/userInput";
@@ -986,11 +986,7 @@
     session.restored = undefined;
     if (session.hostId && session.source.kind === "target") {
       const { target } = session.source;
-      if (
-        target.kind === "host" ||
-        target.kind === "telnet" ||
-        target.kind === "raw"
-      ) {
+      if (throughJumpHost(target)) {
         const hostId = session.hostId;
         resolveSettings({ kind: "host", id: hostId }).then(
           (settings) => {
@@ -2088,13 +2084,8 @@
           role: hostId ? hostRole(hostId) : null,
           profileLogin,
         };
-        // Serial never goes through one; SSH, telnet and raw do.
-        if (
-          hostId &&
-          (target.kind === "host" ||
-            target.kind === "telnet" ||
-            target.kind === "raw")
-        ) {
+        // Serial and a local shell never go through one (`throughJumpHost`).
+        if (hostId && throughJumpHost(target)) {
           resolveSettings({ kind: "host", id: hostId }).then(
             (settings) => {
               const jump = jumpHostOf(hostId, settings);

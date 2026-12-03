@@ -18763,13 +18763,17 @@ async function screensOf080({
       "the Insecure marker behind the jump host",
       async () => (await text(shown("[data-insecure]"))).trim() === "Insecure",
     );
-    if (
-      !(await exists(
-        shown('[data-session-jump-host="Lab/ancient-bastion.yaml"]'),
-      ))
-    ) {
-      fail("the system ssh tab does not say it goes through ancient-bastion");
-    }
+    // The header names the jump host once the host's settings are read
+    // (as for an SSH tab); it needs no working client.
+    await until(
+      "the system ssh tab saying it goes through ancient-bastion",
+      () =>
+        exists(shown('[data-session-jump-host="Lab/ancient-bastion.yaml"]')),
+    ).catch(async (error) =>
+      fail(
+        `${error.message}: the pane shows ${JSON.stringify((await text(".centre")).slice(0, 300))}`,
+      ),
+    );
     if (systemSshRuns()) {
       const behindCard = shown("[data-host-key=first-use]");
       await until(
