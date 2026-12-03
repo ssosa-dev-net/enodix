@@ -127,6 +127,11 @@ pub struct Transfer {
     /// How an upload is checked on the device once it is sent (#166).
     /// Nothing by default.
     pub check: UploadCheck,
+    /// The finished file gets its source's modification time (#167): set
+    /// over SFTP (`setstat` for an upload, the local file's time for a
+    /// download), asked with `scp -p` over SCP. Off by default here; the
+    /// Files tab's browsers turn it on.
+    pub keep_time: bool,
     /// The part to go on from (set by [`Transfers::resume`]): the
     /// temporary name on the device for an upload, the local `.part` path
     /// for a download.
@@ -145,6 +150,7 @@ impl Transfer {
             ignore_space: false,
             keep_part: false,
             check: UploadCheck::Off,
+            keep_time: false,
             resume: None,
         }
     }
@@ -154,6 +160,13 @@ impl Transfer {
     /// local file's hash.
     pub fn checking(mut self, check: UploadCheck) -> Self {
         self.check = check;
+        self
+    }
+
+    /// Gives the finished file its source's modification time
+    /// ([`Transfer::keep_time`]).
+    pub fn keeping_time(mut self, keep: bool) -> Self {
+        self.keep_time = keep;
         self
     }
 
@@ -198,6 +211,7 @@ impl Transfer {
             ignore_space: false,
             keep_part: false,
             check: UploadCheck::Off,
+            keep_time: false,
             resume: None,
         }
     }
@@ -244,6 +258,38 @@ pub struct Done {
     pub placed: Placed,
     /// What the check of the upload on the device said (#166).
     pub verification: Verification,
+    /// What became of the file's modification time (#167).
+    pub time: TimeKept,
+}
+
+/// What a transfer did about the file's modification time (#167).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimeKept {
+    /// It was not asked to keep it.
+    NotAsked,
+    /// The finished file has its source's time (to the second over SFTP).
+    Kept,
+    /// Over SCP, an upload sent the time (`scp -p`): the device does not
+    /// say whether it kept it.
+    Sent,
+    /// The file is in place with a time of its own: the reason.
+    NotKept { reason: String },
+}
+
+impl TimeKept {
+    /// What the user should be told, if anything.
+    pub fn note(&self) -> Option<String> {
+        match self {
+            Self::NotAsked | Self::Kept => None,
+            Self::Sent => Some(
+                "the file's modification time was sent to the device; SCP cannot say whether it kept it"
+                    .into(),
+            ),
+            Self::NotKept { reason } => Some(format!(
+                "the file's modification time was not kept: {reason}"
+            )),
+        }
+    }
 }
 
 /// How a transfer put the file at its name (#168).
@@ -1253,11 +1299,26 @@ async fn run(
             sftp_download(sftp, remote, local, transfer, &progress, cancel).await
         }
         (LinkInner::Scp(connect), Direction::Upload) => {
-            scp_upload(connect.as_ref(), local, remote, &progress, cancel).await
+            let keep = transfer.keep_time;
+            scp_upload(connect.as_ref(), local, remote, keep, &progress, cancel).await
         }
         (LinkInner::Scp(connect), Direction::Download) => {
-            scp_download(connect.as_ref(), remote, local, &progress, cancel).await
+            let keep = transfer.keep_time;
+            scp_download(connect.as_ref(), remote, local, keep, &progress, cancel).await
         }
+    };
+    // Over SFTP the time is set once the file is in place; over SCP the
+    // protocol carried it (an upload) or it is set from what came (a
+    // download), inside the functions above.
+    let outcome = match (outcome, &link.inner) {
+        (Outcome::Done(mut done), LinkInner::Sftp { sftp, .. }) if transfer.keep_time => {
+            done.time = match transfer.direction {
+                Direction::Upload => keep_time_up(sftp, local, remote).await,
+                Direction::Download => keep_time_down(sftp, remote, local).await,
+            };
+            Outcome::Done(done)
+        }
+        (outcome, _) => outcome,
     };
     match outcome {
         Outcome::Done(done) if transfer.direction == Direction::Upload => {
@@ -1267,6 +1328,66 @@ async fn run(
             verify_upload(link, &transfer.check, remote, done, checking).await
         }
         outcome => outcome,
+    }
+}
+
+/// Gives the uploaded `remote` the modification time of `local` (setstat).
+async fn keep_time_up(sftp: &Sftp, local: &Path, remote: &str) -> TimeKept {
+    let time = match tokio::fs::metadata(local)
+        .await
+        .and_then(|metadata| metadata.modified())
+    {
+        Ok(time) => time,
+        Err(error) => {
+            return TimeKept::NotKept {
+                reason: format!("the local file's time could not be read ({error})"),
+            }
+        }
+    };
+    match device_step(sftp, sftp.set_modified(remote, time)).await {
+        Ok(()) => TimeKept::Kept,
+        Err(error) => TimeKept::NotKept {
+            reason: format!("the device refused it ({error})"),
+        },
+    }
+}
+
+/// Gives the downloaded `local` the modification time `remote` has.
+async fn keep_time_down(sftp: &Sftp, remote: &str, local: &Path) -> TimeKept {
+    let time = match device_step(sftp, sftp.stat(remote)).await {
+        Ok(entry) => entry.modified,
+        Err(error) => {
+            return TimeKept::NotKept {
+                reason: format!("the device's answer was an error ({error})"),
+            }
+        }
+    };
+    match time {
+        Some(time) => set_local_time(local, time).await,
+        None => TimeKept::NotKept {
+            reason: "the device did not say the file's time".into(),
+        },
+    }
+}
+
+/// Sets the modification time of the local file `local`.
+async fn set_local_time(local: &Path, time: std::time::SystemTime) -> TimeKept {
+    let path = local.to_path_buf();
+    let set = tokio::task::spawn_blocking(move || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(time))
+    })
+    .await;
+    match set {
+        Ok(Ok(())) => TimeKept::Kept,
+        Ok(Err(error)) => TimeKept::NotKept {
+            reason: format!("this computer refused it ({error})"),
+        },
+        Err(error) => TimeKept::NotKept {
+            reason: error.to_string(),
+        },
     }
 }
 
@@ -2064,6 +2185,7 @@ async fn sftp_upload(
                     },
                     placed,
                     verification: Verification::Off,
+                    time: TimeKept::NotAsked,
                 }),
             }
         }
@@ -2238,6 +2360,7 @@ async fn sftp_download(
                     size: SizeCheck::NotChecked,
                     placed: Placed::Renamed,
                     verification: Verification::Off,
+                    time: TimeKept::NotAsked,
                 };
                 place_download(&part, local, done).await
             }
@@ -2332,6 +2455,7 @@ async fn checked_on_disk(local: &Path, announced: u64, received: u64) -> Outcome
         size: SizeCheck::Checked,
         placed: Placed::Renamed,
         verification: Verification::Off,
+        time: TimeKept::NotAsked,
     })
 }
 
@@ -2371,6 +2495,7 @@ async fn scp_upload(
     connect: &dyn Connect,
     local: &Path,
     remote: &str,
+    keep_time: bool,
     progress: &Progress<'_>,
     cancel: watch::Receiver<bool>,
 ) -> Outcome {
@@ -2386,10 +2511,11 @@ async fn scp_upload(
         Ok(file) => file,
         Err(error) => return failed(local_error("open", local, error)),
     };
-    let size = match file.metadata().await {
-        Ok(metadata) => metadata.len(),
+    let (size, modified) = match file.metadata().await {
+        Ok(metadata) => (metadata.len(), metadata.modified().ok()),
         Err(error) => return failed(local_error("read", local, error)),
     };
+    let modified = modified.filter(|_| keep_time);
     let connection = match scp_connection(connect, progress, cancel.clone()).await {
         None => {
             return Outcome::Cancelled {
@@ -2407,7 +2533,7 @@ async fn scp_upload(
         progress,
     };
     let sent = connection
-        .scp_send(remote, size, &mut source, cancelled(cancel))
+        .scp_send_timed(remote, size, &mut source, cancelled(cancel), modified)
         .await;
     let outcome = match sent {
         Ok(()) => Outcome::Done(Done {
@@ -2416,6 +2542,13 @@ async fn scp_upload(
             size: SizeCheck::NotChecked,
             placed: Placed::InPlace,
             verification: Verification::Off,
+            time: match (keep_time, modified) {
+                (false, _) => TimeKept::NotAsked,
+                (true, Some(_)) => TimeKept::Sent,
+                (true, None) => TimeKept::NotKept {
+                    reason: "the local file's time could not be read".into(),
+                },
+            },
         }),
         Err(ScpError::Cancelled) => Outcome::Cancelled {
             partial: Partial::MayRemainOnDevice,
@@ -2434,6 +2567,7 @@ async fn scp_download(
     connect: &dyn Connect,
     remote: &str,
     local: &Path,
+    keep_time: bool,
     progress: &Progress<'_>,
     cancel: watch::Receiver<bool>,
 ) -> Outcome {
@@ -2476,7 +2610,7 @@ async fn scp_download(
         done: 0,
         progress,
     };
-    let fetching = connection.scp_fetch_announcing(remote, &mut destination, |size| {
+    let fetching = connection.scp_fetch_announcing(remote, &mut destination, keep_time, |size| {
         progress.total(Some(size));
     });
     let fetched = tokio::select! {
@@ -2499,7 +2633,7 @@ async fn scp_download(
         None => Outcome::Cancelled {
             partial: partial().await,
         },
-        Some(Ok(bytes)) => {
+        Some(Ok((bytes, modified))) => {
             // An empty file has no first byte to create it.
             let made = if created {
                 Ok(())
@@ -2507,7 +2641,18 @@ async fn scp_download(
                 create_new(&part).await.map(drop)
             };
             match made {
-                Ok(()) => finish_download(&part, local, bytes, bytes).await,
+                Ok(()) => match finish_download(&part, local, bytes, bytes).await {
+                    Outcome::Done(mut done) if keep_time => {
+                        done.time = match modified {
+                            Some(time) => set_local_time(local, time).await,
+                            None => TimeKept::NotKept {
+                                reason: "the device did not send the file's time".into(),
+                            },
+                        };
+                        Outcome::Done(done)
+                    }
+                    other => other,
+                },
                 Err(error) => Outcome::Failed {
                     error: local_error("create", &part, error),
                     partial: Partial::Nothing,

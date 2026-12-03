@@ -336,6 +336,76 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   mtime only (a same-size change in the same second as the open is missed);
   no syntax highlighting, search or undo beyond the textarea's own; not
   run on Linux; the lane did not run the smoke test.
+- Permissions and keeping a file's time (#167, part 4). Permissions:
+  `files/browser/permissions.rs`, public as `files::Permissions { mode (0..=0o7777),
+  text, octal, owner, group, kind }` and `FileBrowsers::{permissions,
+  set_permissions}` (async). Both go by `(id, folder, name)` and refuse over SCP with
+  `FileError::TransferOnly { action: "change permissions" }` (the browser's
+  `Link::protocol` is Scp). `set_permissions` takes a mode above `0o7777` as
+  `BrowseError::BadMode` (a new variant), calls `Sftp::set_mode` (setstat,
+  permissions only, the file type bits never sent) and reads the file again, so
+  what comes back is what the device holds (a failed read-back is
+  `BrowseError::ChangedNotRead`: the change was made). The core gates no production
+  question for it, as for rename and delete: the tab asks (the dialog's own). `owner` and `group` are the
+  device's names, else its numbers (`Sftp::attributes`, new, `pub(crate)`):
+  SFTP v3 stat has only numbers, so they are numbers in practice; the test
+  server says 1000. Never changed. Shell: `files_permissions(id, folder, name)`,
+  `files_set_permissions(id, folder, name, mode)`, no lock. Interface:
+  `PermissionsDialog.svelte` (`data-files-permissions`, `data-environment`,
+  `-busy`, `-owner`, `-grid`, `-bit=<owner|group|others>-<read|write|execute>`,
+  `-octal`, `-text`, `-now`, `-invalid`, `-error`, `-production` (the second
+  question on a production host, Back focused), `-action=cancel|apply`); the
+  tab opens it from `[data-files-entry-action=permissions]` (all entries
+  but not while busy or lost), says `The permissions of X are now ...` in
+  `[data-files-notice]` and lists again; over SCP the tab shows
+  `[data-files-permissions-unavailable]` and no action. The dialog keeps the
+  setuid, setgid and sticky bits of the device's mode when the grid is used or
+  up to three digits are typed (four digits set the whole mode).
+  Keeping the time: `Transfer.keep_time` (builder `keeping_time`, off by
+  default so the file job and every other engine user are unchanged) and
+  `Done.time: TimeKept { NotAsked, Kept, Sent, NotKept { reason } }`
+  (`TransferState::Done.time` is `Some(note)` for NotKept and Sent: an SCP
+  upload with `-p` says "sent", it cannot check). `run()` after a
+  finished SFTP transfer: an upload `set_modified(remote, local mtime)`
+  (`keep_time_up`), a download `stat(remote)` then the local file's
+  `set_modified` (`keep_time_down`, `set_local_time`); both best effort, a
+  refusal is `NotKept` and the transfer still ends Done. Over SCP
+  `scp_send_timed` runs `scp -p -t` and sends `T<mtime> 0 <atime> 0` before the
+  `C` header, `scp_fetch_announcing(.., preserve, ..)` runs `scp -p -f` and
+  takes the mtime from the `T` line (returned with the size); `scp_command`
+  has a `preserve` flag, and without the preference the command line is
+  exactly what it was. The preferences are the browser's, not the workspace's or
+  the preferences file's, one per protocol: `FileBrowsers::{keep_times,
+  set_keep_times}` (SFTP, a `Slot` flag, on as a browser opens) and
+  `{keep_times_scp, set_keep_times_scp}` (off as it opens, because minimal
+  device `scp` servers may refuse or hang on `-p`; the default SCP command lines
+  are byte for byte `scp -t` and `scp -f`, `file_times.rs` asserts it). `add_with` picks the
+  flag by `link.protocol()` and applies it to every transfer
+  the browser adds except the editor's (`add_with(.., times: false)`: a
+  scratch file's time is meaningless). Folder runs and sync go through it
+  too (sync's own `stamp` stays, and sets the same time again). The tab holds
+  `keepTimes` (header checkbox `[data-files-keep-times]`) and `keepTimesScp`
+  (`[data-files-keep-times-scp]`, shown only over SCP) and tells each new
+  browser when they differ from the defaults (`files_set_keep_times`,
+  `files_set_keep_times_scp`), so they survive a reconnect; it is not saved between tabs. A mode is never carried: an
+  upload still keeps only the replaced file's mode (the engine's behaviour
+  before). Test support: the test SCP server takes a `-p` command (`ScpMode.preserve`,
+  `scp::preserves`), reads a `T` line before a header and sets the file's
+  time, and sends one before the header of a fetch. Tests: `tests/file_permissions.rs`
+  (the mode, owner and group, set and listed, a folder and the special
+  bits, a missing file, a bad mode and name, SCP, not connected: the
+  mode ones are `#[cfg(unix)]`, because the Windows test server cannot keep a
+  mode, and were not run on Linux by the lane), `tests/file_times.rs` (SFTP
+  both ways, off, SCP both ways, off sends no `-p`), `PermissionsDialog.test.ts`,
+  `FilesTabPermissions.test.ts`, the smoke's `fileTransfers` step after the editor
+  (not run by the lane). Known limits: mode only (no owner or group, no
+  recursion, no umask-style "apply to folder contents"); SFTP is whole seconds
+  and sets the access time with the modification time; a time before 1970 or
+  after 2106 is not set (SFTP) or sent (SCP); a device whose `scp` refuses `-p`
+  fails the transfer, which is why it is opt-in; an upload that replaces a file
+  and a device that cannot rename write in place first, so the time is set
+  at the end in both; the dialog does not list the special bits as boxes; the
+  production question of the dialog is its own, not the tab's `confirming`.
 - Free space on the device (#167, part 1 of the issue; its other six items
   are separate). `Sftp::space(folder) -> Result<Option<Space { free, total }>,
   FileError>` (public as `files::Space`, serialises) asks the OpenSSH

@@ -64,6 +64,35 @@ hidden files included, each with its size, time and permissions.
   before every Save. A permission denied or a full disk shows in the editor
   and your text stays. **Close** with unsaved text asks before it drops it,
   and so do closing the Files tab, quitting the app and switching workspace.
+- **Permissions…** on a row shows the file's or folder's mode as the
+  device says it: a grid of read, write and execute for the owner, the group
+  and others, and the same as four octal digits (`0644`), with the owner and
+  group above it. Owner and group are shown only; nothing here changes them.
+  Tick boxes or type the octal and **Set permissions** sends the new mode
+  (SFTP's `setstat`); the tab then says what the device holds, which is not
+  always what you asked (a file system that has no modes keeps its own), and
+  the listing's Permissions column is read again. The setuid, setgid and
+  sticky bits are kept as the device has them unless you type them into the
+  octal. A production host asks once more, Back first. A refusal (permission
+  denied, no such file) shows in the dialog, which stays open. Over SCP there
+  is no row and no action: the tab says that permissions cannot be changed
+  on a device that offers transfer only.
+- **Keep file times**, in the tab's header and on as it opens, gives each
+  finished SFTP transfer its source's modification time: an upload sets the
+  file's time on the device with `setstat`, and a download sets the local
+  file's time to the device's. SFTP keeps whole seconds. A device or a disk
+  that refuses leaves the file with the time of the transfer, and the
+  transfer's row says so. The choice is the tab's: it holds while the tab is
+  open and across a reconnect, and starts on again with the next tab. It
+  applies to the files of a folder upload or download as well, and not to the
+  editor's saves (which write a scratch file). It does not touch a file's
+  mode: an upload keeps the mode of the file it replaces, as before, and a
+  new file gets the device's default. Over SCP nothing is asked of the device
+  unless you tick **Send file times over SCP** (off as the tab opens): the
+  app then runs `scp -p`, an upload sends the time before the file and a
+  download takes the time the device sends. Some devices' `scp` refuse that
+  flag and the transfer then fails: leave it off for them. An SCP upload says
+  the time was sent, since SCP cannot say whether the device kept it.
 - **Local pane** shows a folder of this computer beside the device's
   listing, starting in your home folder. Its path box takes an absolute
   path or one from the folder shown; a folder's name opens it, and there
@@ -628,6 +657,18 @@ Which device platforms and versions this was tried on is in the
   says which of them a device answers over an exec channel, and a device
   that does not run its command shows Not verified with the device's words.
   NX-OS's was never tried on a device.
+- **Permissions are SFTP only, and only the mode.** The app does not change
+  an owner or group (SFTP v3 gives their numbers, rarely names, so the dialog
+  shows what the device says), and runs no `chmod` on a device that offers
+  SCP only. A device whose SFTP server refuses `setstat` says so in its own
+  words.
+- **Keeping a file's time over SCP is opt-in** (Send file times over SCP),
+  because it needs `scp -p`, which a minimal device `scp` may refuse or
+  hang on; with it off the commands sent are `scp -t` and `scp -f` as ever.
+  SFTP and SCP times are whole seconds, so a file's fractions are lost, and a
+  time before 1970 or after 2106 is not set. Typing up to three octal digits
+  in Permissions keeps the setuid, setgid and sticky bits the device has;
+  four digits set the whole mode.
 - **Free space is shown only where SFTP's `statvfs` extension answers.**
   Over SCP, on a device whose SFTP server lacks the extension (IOS-XE and
   Junos were not tried; an SCP-only device cannot be asked at all) the tab

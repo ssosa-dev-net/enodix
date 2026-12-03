@@ -190,7 +190,7 @@ fn unix_seconds<S: serde::Serializer>(
 }
 
 /// `mode`'s permission bits as `ls` shows them.
-fn permission_text(mode: u32) -> String {
+pub(crate) fn permission_text(mode: u32) -> String {
     let mut text = String::with_capacity(9);
     for shift in [6, 3, 0] {
         let bits = (mode >> shift) & 0o7;
@@ -495,6 +495,16 @@ impl Sftp {
                 shared.failed(error, path, || format!("read the details of {path}"))
             })?;
         Ok(RemoteEntry::new(last_part(path), &metadata))
+    }
+
+    /// What the device says of `path` (what a link points to), as it says
+    /// it: mode, owner and group, size and times.
+    pub(crate) async fn attributes(&self, path: &str) -> Result<Metadata, FileError> {
+        let shared = &self.shared;
+        shared
+            .guard(shared.session.metadata(path))
+            .await
+            .map_err(|error| shared.failed(error, path, || format!("read the details of {path}")))
     }
 
     /// Whether a rename went through on this connection.

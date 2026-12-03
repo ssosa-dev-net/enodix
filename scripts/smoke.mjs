@@ -42,6 +42,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
@@ -12771,6 +12772,104 @@ async function fileTransfers({
     await clickOn(`${tabOf(r1)} [data-files-action=refresh]`);
     step(
       "Edit opens a text file in an editor in place of the panes; Save writes it through a temporary name; a file changed on the device asks before Overwrite; closing with unsaved text asks (the tab's close and the editor's); a binary file is refused with the reason",
+    );
+
+    // Permissions (#167): Permissions… shows the mode the device says, as a
+    // grid and as octal, with owner and group; Set permissions sends the
+    // new mode and the tab says what the device holds. (The smoke server's
+    // file system may not keep a mode, so what it holds is not asserted.)
+    const permissions = `${tabOf(r1)} [data-files-permissions]`;
+    const permissionsOctal = `${permissions} [data-files-permissions-octal]`;
+    await clickOn(
+      `${tabOf(r1)} [data-files-entry="up1.cfg"] [data-files-entry-action=permissions]`,
+    );
+    await until("the permissions dialog", () => exists(permissionsOctal));
+    await until("the mode shown", async () =>
+      /^[0-7]{4}$/.test(
+        await evaluate(
+          `document.querySelector(${json(permissionsOctal)}).value`,
+        ),
+      ),
+    );
+    if (!(await exists(`${permissions} [data-files-permissions-grid]`)))
+      fail("the permissions dialog has no grid");
+    const ownerLine = await evaluate(
+      `document.querySelector(${json(`${permissions} [data-files-permissions-owner]`)}).textContent`,
+    );
+    if (!ownerLine.includes("not changed"))
+      fail(`the owner line says: ${ownerLine}`);
+    await evaluate(
+      `(() => { const a = document.querySelector(${json(permissionsOctal)}); a.value = "0600"; a.dispatchEvent(new Event("input", { bubbles: true })); })()`,
+    );
+    await until("Set permissions enabled", async () =>
+      evaluate(
+        `!document.querySelector(${json(`${permissions} [data-files-permissions-action=apply]`)}).disabled`,
+      ),
+    );
+    await screenshot("files-permissions");
+    await clickOn(`${permissions} [data-files-permissions-action=apply]`);
+    await until(
+      "the permissions dialog closed",
+      async () => !(await exists(permissions)),
+    );
+    const permissionsNotice = await until("the permissions notice", () =>
+      evaluate(
+        `document.querySelector(${json(`${tabOf(r1)} [data-files-notice]`)})?.textContent ?? null`,
+      ),
+    );
+    if (!permissionsNotice.includes("up1.cfg are now"))
+      fail(`the permissions notice says: ${permissionsNotice}`);
+    step(
+      "Permissions… on a file shows the device's mode as a grid and octal with owner and group (not changed); Set permissions sends the new mode and the tab says what the device holds",
+    );
+
+    // Keep file times (#167, on): an upload gives the file on the device
+    // its local modification time, and a download gives the local file the
+    // device's.
+    if (
+      !(await evaluate(
+        `document.querySelector(${json(`${tabOf(r1)} [data-files-keep-times]`)}).checked`,
+      ))
+    )
+      fail("Keep file times is not on as the tab opens");
+    const timedSeconds = Math.floor(Date.UTC(2021, 2, 4, 5, 6, 7) / 1000);
+    writeFileSync(localFile("timed.cfg"), "hostname timed\n");
+    utimesSync(localFile("timed.cfg"), timedSeconds, timedSeconds);
+    const timedBefore = (await transfers(r1)).length;
+    if (!(await answerDialogs([[localFile("timed.cfg")]])))
+      fail("the file dialog could not be answered");
+    await clickOn(`${tabOf(r1)} [data-files-action=upload]`);
+    await ended(r1, timedBefore, "done");
+    const remoteSeconds = Math.floor(
+      statSync(remote("xfer/timed.cfg")).mtimeMs / 1000,
+    );
+    if (remoteSeconds !== timedSeconds)
+      fail(
+        `the uploaded file has the time ${remoteSeconds}, not ${timedSeconds}`,
+      );
+    await until("timed.cfg listed", async () =>
+      (await names(r1)).includes("timed.cfg"),
+    );
+    const timedInto = join(userData, "transfers-timed");
+    mkdirSync(timedInto, { recursive: true });
+    const timedRemote = timedSeconds - 86400;
+    utimesSync(remote("xfer/timed.cfg"), timedRemote, timedRemote);
+    await answerDialogs([timedInto]);
+    await clickOn(`${tabOf(r1)} [data-files-select="timed.cfg"]`);
+    await clickOn(`${tabOf(r1)} [data-files-action=download]`);
+    await ended(r1, timedBefore + 1, "done");
+    const localSeconds = Math.floor(
+      statSync(join(timedInto, "timed.cfg")).mtimeMs / 1000,
+    );
+    if (localSeconds !== timedRemote)
+      fail(
+        `the downloaded file has the time ${localSeconds}, not ${timedRemote}`,
+      );
+    await clickOn(`${tabOf(r1)} [data-files-select="timed.cfg"]`);
+    rmSync(remote("xfer/timed.cfg"));
+    await clickOn(`${tabOf(r1)} [data-files-action=refresh]`);
+    step(
+      "Keep file times (on as the tab opens): an upload gives the file on the device its local modification time, and a download gives the local file the device's",
     );
 
     // A whole folder up and down (#165): its counts and total first, then

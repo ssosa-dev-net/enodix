@@ -23,6 +23,11 @@
 //! back through the same engine ([`FileBrowsers::edit_open`],
 //! [`FileBrowsers::edit_save`]).
 //!
+//! A file's permissions on the device are read and set over SFTP
+//! ([`FileBrowsers::permissions`], [`FileBrowsers::set_permissions`]); the
+//! browser's transfers keep the files' modification time
+//! ([`FileBrowsers::set_keep_times`], [`TimeKept`]).
+//!
 //! After an upload, the platform's checksum command can be run on the
 //! device and compared with the local file's hash ([`UploadCheck`],
 //! [`Verification`]).
@@ -44,9 +49,9 @@ pub use browser::{
     existing_locally, follow, join_path, parent_folder, resolve_path, Added, BrowseError,
     BrowserEvent, BrowserId, EditError, EditFormat, EditOpened, FileBrowsers, FileVersion,
     FolderFailure, FolderPlan, FolderRunId, FolderStarted, FolderSummary, LineEnding, Listing,
-    NotEnoughSpace, PlanId, SaveOptions, SaveOutcome, Side, Skipped, SyncDelete, SyncItem,
-    SyncMode, SyncPlan, SyncReason, TextEncoding, TransferState, EDIT_MAX_BYTES, FOLDER_MAX_FILES,
-    FOLDER_MAX_FOLDERS, SHOWN_MAX, VAULT_LOCKED_WHILE_LOGGING_IN,
+    NotEnoughSpace, Permissions, PlanId, SaveOptions, SaveOutcome, Side, Skipped, SyncDelete,
+    SyncItem, SyncMode, SyncPlan, SyncReason, TextEncoding, TransferState, EDIT_MAX_BYTES,
+    FOLDER_MAX_FILES, FOLDER_MAX_FOLDERS, SHOWN_MAX, VAULT_LOCKED_WHILE_LOGGING_IN,
 };
 pub use local::{
     list_local, local_roots, local_start, LocalEntry, LocalError, LocalListing, LOCAL_SHOWN_MAX,
@@ -60,8 +65,8 @@ pub use sftp::{
 pub(crate) use transfer::hash_file;
 pub use transfer::{
     Connect, ConnectFailure, Connecting, Direction, Done, Hashes, Link, Outcome, Partial, Placed,
-    Presence, ResumeError, ResumeKind, ResumeOffer, SizeCheck, Status, Transfer, TransferError,
-    TransferId, TransferWatch, Transfers, CANCEL_REMOVE_WAIT,
+    Presence, ResumeError, ResumeKind, ResumeOffer, SizeCheck, Status, TimeKept, Transfer,
+    TransferError, TransferId, TransferWatch, Transfers, CANCEL_REMOVE_WAIT,
 };
 pub use verify::{
     command_line, parse_checksum, Algorithm, ChecksumCommand, ChecksumMismatch, UploadCheck,

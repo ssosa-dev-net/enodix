@@ -295,6 +295,44 @@ export const deleteFile = (
 export const makeFolder = (id: number, folder: string, name: string) =>
   invoke<Listing>("files_make_folder", { id, folder, name });
 
+/** What a device says of a file's permissions (#167). */
+export interface Permissions {
+  /** The mode's bits, 0 to 0o7777. */
+  mode: number;
+  /** The nine bits as `ls` shows them: `rwxr-xr-x`. */
+  text: string;
+  /** Four octal digits: `0644`. */
+  octal: string;
+  /** The owner's name, or its number when the device gives no name. */
+  owner: string | null;
+  group: string | null;
+  kind: EntryKind;
+}
+
+/** The permissions of `name` in `folder`: refused over SCP, which has no
+ * SFTP, with the reason. */
+export const filePermissions = (id: number, folder: string, name: string) =>
+  invoke<Permissions>("files_permissions", { id, folder, name });
+
+/** Sets the mode of `name` in `folder` (0 to 0o7777); gives what the
+ * device holds afterwards. */
+export const setFilePermissions = (
+  id: number,
+  folder: string,
+  name: string,
+  mode: number,
+) => invoke<Permissions>("files_set_permissions", { id, folder, name, mode });
+
+/** Whether this browser's SFTP transfers keep the files' modification time
+ * (on as a browser opens). */
+export const setKeepTimes = (id: number, keep: boolean) =>
+  invoke<void>("files_set_keep_times", { id, keep });
+
+/** Whether this browser's SCP transfers send `-p` to keep the files' time
+ * (off as a browser opens: some devices refuse the flag). */
+export const setKeepTimesScp = (id: number, keep: boolean) =>
+  invoke<void>("files_set_keep_times_scp", { id, keep });
+
 /** `bytes` as a person reads it. */
 export function sizeText(bytes: number | null): string {
   if (bytes === null) return "";
@@ -371,6 +409,9 @@ export type TransferState =
       placed: string | null;
       /** What the check of the upload on the device said (#166). */
       verification: Verification;
+      /** Why the file's modification time was not kept, when it was asked
+       * to be and was not (#167). */
+      time: string | null;
     }
   | {
       kind: "failed";

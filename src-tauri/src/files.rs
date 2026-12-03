@@ -11,8 +11,8 @@ use std::time::Duration;
 use enodix_core::files::{
     existing_locally, follow, list_local, local_roots, local_start, Added, BrowserEvent, BrowserId,
     EditFormat, EditOpened, EntryKind, FileBrowsers, FileVersion, FolderPlan, FolderRunId,
-    FolderStarted, FolderSummary, Listing, LocalListing, PlanId, ResumeOffer, SaveOptions,
-    SaveOutcome, Space, SyncMode, SyncPlan, TransferId, TransferState, TransferWatch,
+    FolderStarted, FolderSummary, Listing, LocalListing, Permissions, PlanId, ResumeOffer,
+    SaveOptions, SaveOutcome, Space, SyncMode, SyncPlan, TransferId, TransferState, TransferWatch,
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::{HostKeyDecision, QuestionId};
@@ -559,6 +559,54 @@ pub(super) async fn files_rename(
         .rename(id, &folder, &from, &to)
         .await
         .map_err(|error| error.to_string())
+}
+
+/// The permissions of `name` in `folder` on the device (#167): its mode,
+/// owner and group. Over SCP it says there is no SFTP.
+#[tauri::command]
+pub(super) async fn files_permissions(
+    files: State<'_, FileTabs>,
+    id: BrowserId,
+    folder: String,
+    name: String,
+) -> Result<Permissions, String> {
+    files
+        .browsers
+        .permissions(id, &folder, &name)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Sets the mode of `name` in `folder` on the device (#167) and gives what
+/// the device holds afterwards.
+#[tauri::command]
+pub(super) async fn files_set_permissions(
+    files: State<'_, FileTabs>,
+    id: BrowserId,
+    folder: String,
+    name: String,
+    mode: u32,
+) -> Result<Permissions, String> {
+    files
+        .browsers
+        .set_permissions(id, &folder, &name, mode)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Whether the SFTP transfers this browser adds from now on keep the files'
+/// modification time (#167).
+#[tauri::command]
+pub(super) fn files_set_keep_times(files: State<'_, FileTabs>, id: BrowserId, keep: bool) {
+    files.browsers.set_keep_times(id, keep);
+}
+
+/// Whether the SCP transfers this browser adds from now on send `-p` to
+/// keep the files' modification time (#167). Off unless the user turned it
+/// on: a device's `scp` may refuse the flag.
+#[tauri::command]
+pub(super) fn files_set_keep_times_scp(files: State<'_, FileTabs>, id: BrowserId, keep: bool) {
+    files.browsers.set_keep_times_scp(id, keep);
 }
 
 #[tauri::command]

@@ -1408,7 +1408,12 @@ split-right|split-down|close-pane` (new tab and multi-send only where
   `[data-local-root]` (a drive list, only with more than one root),
   `[data-local-entry=name][data-kind]`, `[data-local-open=name]` (folders),
   `[data-local-select=name]` (files), `[data-local-empty]`,
-  `[data-local-error]`, `[data-local-unnamed]`. The editor, #167 part 3:
+  `[data-local-error]`, `[data-local-unnamed]`. Permissions and times, #167
+  part 4: `[data-files-entry-action=permissions]` opens `PermissionsDialog`
+  (its markers are in `files.md`), `[data-files-permissions-unavailable]` is the
+  SCP-only note, `[data-files-keep-times]` the header checkbox and
+  `[data-transfer-time]` a finished row's note when a time was not kept. The
+  editor, #167 part 3:
   `[data-files-entry-action=edit]` (files only) and
   `[data-files-action=edit-path]` (the SCP fetch form) set `editing`, and
   `FileEditor.svelte` replaces the panes (and, over SCP, the forms):

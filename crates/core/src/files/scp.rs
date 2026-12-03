@@ -30,7 +30,7 @@
 
 use std::borrow::Cow;
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -239,8 +239,13 @@ pub(crate) fn checked(path: &str, no_sftp: Option<NoSftp>) -> Result<Cow<'_, str
 }
 
 /// The command line that sends (`scp -t`) or fetches (`scp -f`) `path`.
-fn scp_command(sending: bool, path: &str) -> Result<String, ScpError> {
-    let flag = if sending { "-t" } else { "-f" };
+fn scp_command(sending: bool, preserve: bool, path: &str) -> Result<String, ScpError> {
+    let flag = match (sending, preserve) {
+        (true, false) => "-t",
+        (false, false) => "-f",
+        (true, true) => "-p -t",
+        (false, true) => "-p -f",
+    };
     let path = checked(path, None)?;
     Ok(format!("scp {flag} {path}"))
 }
@@ -439,10 +444,28 @@ impl FileConnection {
         &self,
         path: &str,
         size: u64,
-        mut source: impl AsyncRead + Unpin,
+        source: impl AsyncRead + Unpin,
         cancelled: impl Future<Output = ()>,
     ) -> Result<(), ScpError> {
-        let command = scp_command(true, path)?;
+        self.scp_send_timed(path, size, source, cancelled, None)
+            .await
+    }
+
+    /// [`Self::scp_send`], and the file on the device gets the modification
+    /// time `modified` (`scp -p`: a time line before the file's header).
+    /// Whole seconds; a time before 1970 is not sent.
+    pub async fn scp_send_timed(
+        &self,
+        path: &str,
+        size: u64,
+        mut source: impl AsyncRead + Unpin,
+        cancelled: impl Future<Output = ()>,
+        modified: Option<SystemTime>,
+    ) -> Result<(), ScpError> {
+        let seconds = modified
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|since| since.as_secs());
+        let command = scp_command(true, seconds.is_some(), path)?;
         let _channel = self.channel_permit().ok_or(ScpError::Busy)?;
         let (mut answers, write) = self.scp_channel(&command).await?;
         let timeout = answers.timeout;
@@ -450,6 +473,13 @@ impl FileConnection {
         let send = |bytes: Vec<u8>| put(write, timeout, bytes);
         let sending = async {
             answers.ack().await?;
+            if let Some(seconds) = seconds {
+                let times = format!("T{seconds} 0 {seconds} 0\n").into_bytes();
+                if send(times).await.is_err() {
+                    return Err(why_not_written(&mut answers).await);
+                }
+                answers.ack().await?;
+            }
             let header = format!("C0644 {size} {}\n", name_of(path)).into_bytes();
             if send(header).await.is_err() {
                 return Err(why_not_written(&mut answers).await);
@@ -499,18 +529,23 @@ impl FileConnection {
         path: &str,
         destination: impl AsyncWrite + Unpin,
     ) -> Result<u64, ScpError> {
-        self.scp_fetch_announcing(path, destination, |_| {}).await
+        let (size, _) = self
+            .scp_fetch_announcing(path, destination, false, |_| {})
+            .await?;
+        Ok(size)
     }
 
     /// [`Self::scp_fetch`], telling `announced` the size the header gives
-    /// before the data comes.
+    /// before the data comes. With `preserve` it asks for the file's time
+    /// (`scp -p`) and gives it, as the device says it (whole seconds).
     pub(crate) async fn scp_fetch_announcing(
         &self,
         path: &str,
         mut destination: impl AsyncWrite + Unpin,
+        preserve: bool,
         announced: impl FnOnce(u64),
-    ) -> Result<u64, ScpError> {
-        let command = scp_command(false, path)?;
+    ) -> Result<(u64, Option<SystemTime>), ScpError> {
+        let command = scp_command(false, preserve, path)?;
         let _channel = self.channel_permit().ok_or(ScpError::Busy)?;
         let (mut answers, write) = self.scp_channel(&command).await?;
         let timeout = answers.timeout;
@@ -518,6 +553,7 @@ impl FileConnection {
         if send(vec![0]).await.is_err() {
             return Err(why_not_written(&mut answers).await);
         }
+        let mut modified = None;
         let size = loop {
             match answers.byte().await? {
                 b'C' => {
@@ -528,9 +564,16 @@ impl FileConnection {
                         _ => return Err(refused(format!("C{header}"))),
                     }
                 }
-                // Times, which were not asked for: taken and passed.
+                // Times: kept when asked for, otherwise taken and passed.
                 b'T' => {
-                    answers.line().await?;
+                    let line = answers.line().await?;
+                    if preserve {
+                        modified = line
+                            .split_whitespace()
+                            .next()
+                            .and_then(|seconds| seconds.parse::<u64>().ok())
+                            .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds));
+                    }
                     if send(vec![0]).await.is_err() {
                         return Err(why_not_written(&mut answers).await);
                     }
@@ -582,7 +625,7 @@ impl FileConnection {
             let _ = write.eof().await;
         }
         answers.finish().await;
-        Ok(size)
+        Ok((size, modified))
     }
 
     /// SFTP on the connection, or, when the device has no SFTP
