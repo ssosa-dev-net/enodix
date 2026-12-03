@@ -333,6 +333,15 @@ export const setKeepTimes = (id: number, keep: boolean) =>
 export const setKeepTimesScp = (id: number, keep: boolean) =>
   invoke<void>("files_set_keep_times_scp", { id, keep });
 
+/** How many transfers this browser's host runs at once, 1 to 8 (3 as a
+ * browser opens). */
+export const setParallel = (id: number, count: number) =>
+  invoke<void>("files_set_parallel", { id, count });
+
+/** The default and the largest number of transfers a host runs at once. */
+export const PARALLEL_DEFAULT = 3;
+export const PARALLEL_MAX = 8;
+
 /** `bytes` as a person reads it. */
 export function sizeText(bytes: number | null): string {
   if (bytes === null) return "";

@@ -434,11 +434,14 @@ pub enum TransferError {
     /// Before an SFTP upload sends a byte, the device said it has less free
     /// room in the folder than the file needs (#167). Nothing was written;
     /// [`Transfer::ignore_space`] sends it anyway.
-    #[error("the device has {free} bytes free in {folder} and the file is {needed} bytes: it may not fit. Nothing was sent")]
+    #[error("the device has {free} bytes free in {folder}{} and the file is {needed} bytes: it may not fit. Nothing was sent", wanted(*in_flight))]
     NotEnoughSpace {
         folder: String,
         free: u64,
         needed: u64,
+        /// What the host's other uploads under way still need of `free`
+        /// (#167).
+        in_flight: u64,
     },
     /// The part to go on from is not what the other side holds (#164): the
     /// transfer did not start; the part was removed.
@@ -454,7 +457,25 @@ pub enum TransferError {
     Declined(String),
 }
 
+/// The words for what other transfers under way want of the free room.
+fn wanted(in_flight: u64) -> String {
+    match in_flight {
+        0 => String::new(),
+        n => format!(" ({n} of them wanted by other transfers under way)"),
+    }
+}
+
 impl TransferError {
+    /// Whether the device refused an extra channel or connection (#167):
+    /// the transfer could not even connect, or open its channel.
+    fn channel_refused(&self) -> bool {
+        matches!(
+            self,
+            Self::Connect(_)
+                | Self::Scp(super::scp::ScpError::Connection(_) | super::scp::ScpError::Connect(_))
+        )
+    }
+
     /// Whether the host's connection is gone: its waiting transfers then
     /// wait for a new link.
     fn connection_gone(&self) -> bool {
@@ -831,7 +852,15 @@ struct Host {
     /// does not drop a new one.
     generation: u64,
     waiting: VecDeque<Queued>,
-    running: Option<Running>,
+    running: Vec<Running>,
+    /// How many transfers run at once ([`PARALLEL_DEFAULT`] until set).
+    limit: Option<usize>,
+    /// Whether the user was told the device took fewer at once.
+    told: bool,
+    /// Said once when the device refuses an extra channel or connection.
+    notice: Option<Notice>,
+    /// What the running uploads still need of the device's room.
+    claims: Arc<Claims>,
     /// Counts the closings, so that a transfer that ends after its host was
     /// closed removes the part it kept instead of recording it.
     closes: u64,
@@ -843,8 +872,83 @@ struct Queued {
     status: watch::Sender<Status>,
 }
 
+/// How a host's tab is told something that ends nothing.
+type Notice = Arc<dyn Fn(String) + Send + Sync>;
+
+/// How many transfers a host runs at once unless told otherwise (#167).
+pub const PARALLEL_DEFAULT: usize = 3;
+/// The most a host may be told to run at once.
+pub const PARALLEL_MAX: usize = 8;
+
+impl Host {
+    fn limit(&self) -> usize {
+        self.limit.unwrap_or(PARALLEL_DEFAULT)
+    }
+}
+
+/// The room the running uploads of a host still need (#167), so that the
+/// free-space check of one counts the bytes of the others.
+#[derive(Default)]
+pub(super) struct Claims {
+    /// One check at a time, so that two uploads starting together do not
+    /// both see the same free room.
+    gate: tokio::sync::Mutex<()>,
+    list: Mutex<Vec<Claim>>,
+}
+
+struct Claim {
+    id: TransferId,
+    folder: String,
+    needed: u64,
+    /// Where the transfer's count of bytes started (a part gone on from).
+    had: u64,
+    done: u64,
+}
+
+impl Claims {
+    fn others(&self, id: TransferId, folder: &str) -> u64 {
+        let list = self.list.lock().unwrap();
+        list.iter()
+            .filter(|claim| claim.id != id && claim.folder == folder)
+            .map(|claim| {
+                claim
+                    .needed
+                    .saturating_sub(claim.done.saturating_sub(claim.had))
+            })
+            .sum()
+    }
+
+    fn set(&self, id: TransferId, folder: &str, needed: u64, had: u64) {
+        let mut list = self.list.lock().unwrap();
+        list.retain(|claim| claim.id != id);
+        list.push(Claim {
+            id,
+            folder: folder.to_owned(),
+            needed,
+            had,
+            done: had,
+        });
+    }
+
+    fn advance(&self, id: TransferId, done: u64) {
+        let mut list = self.list.lock().unwrap();
+        if let Some(claim) = list.iter_mut().find(|claim| claim.id == id) {
+            claim.done = done;
+        }
+    }
+
+    fn release(&self, id: TransferId) {
+        self.list.lock().unwrap().retain(|claim| claim.id != id);
+    }
+}
+
 struct Running {
     id: TransferId,
+    remote: String,
+    local: PathBuf,
+    direction: Direction,
+    /// Watches the status, to tell which transfers are connecting.
+    status: watch::Receiver<Status>,
     cancel: watch::Sender<bool>,
     /// Whether a stop keeps the partial file ([`Transfer::keep_part`]);
     /// closing the host clears it, so that nothing is left behind.
@@ -945,10 +1049,67 @@ impl Transfers {
             .unwrap_or_default()
     }
 
-    /// `host`'s running transfer.
+    /// `host`'s running transfer (the oldest, when several run).
     pub fn running(&self, host: &str) -> Option<TransferId> {
+        self.running_all(host).first().copied()
+    }
+
+    /// Every transfer `host` runs now, the oldest first.
+    pub fn running_all(&self, host: &str) -> Vec<TransferId> {
         let state = self.state.lock().unwrap();
-        state.hosts.get(host)?.running.as_ref().map(|r| r.id)
+        state
+            .hosts
+            .get(host)
+            .map(|host| host.running.iter().map(|r| r.id).collect())
+            .unwrap_or_default()
+    }
+
+    /// The transfers of `host` that are connecting now (over SCP, where a
+    /// question may be open).
+    pub fn connecting(&self, host: &str) -> Vec<TransferId> {
+        let state = self.state.lock().unwrap();
+        state
+            .hosts
+            .get(host)
+            .map(|host| {
+                host.running
+                    .iter()
+                    .filter(|r| matches!(*r.status.borrow(), Status::Connecting))
+                    .map(|r| r.id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// How many transfers `host` runs at once (#167).
+    pub fn parallel(&self, host: &str) -> usize {
+        let state = self.state.lock().unwrap();
+        state
+            .hosts
+            .get(host)
+            .map_or(PARALLEL_DEFAULT, |host| host.limit())
+    }
+
+    /// Sets how many transfers `host` runs at once, between 1 and
+    /// [`PARALLEL_MAX`] (the number is clamped), and starts waiting ones if
+    /// there is room now. Running transfers go on. A device that refused an
+    /// extra channel may have lowered it ([`Transfers::on_notice`]): this
+    /// sets it again.
+    pub fn set_parallel(&self, host: &str, count: usize) {
+        {
+            let mut state = self.state.lock().unwrap();
+            let entry = state.hosts.entry(host.to_owned()).or_default();
+            entry.limit = Some(count.clamp(1, PARALLEL_MAX));
+            entry.told = false;
+        }
+        self.pump(host);
+    }
+
+    /// Gives `host` what tells its tab, once, that the device took fewer
+    /// transfers at once than asked.
+    pub fn on_notice(&self, host: &str, notice: impl Fn(String) + Send + Sync + 'static) {
+        let mut state = self.state.lock().unwrap();
+        state.hosts.entry(host.to_owned()).or_default().notice = Some(Arc::new(notice));
     }
 
     /// Cancels a transfer: a waiting one leaves its list at once
@@ -967,7 +1128,7 @@ impl Transfers {
                     }));
                 return true;
             }
-            if let Some(running) = host.running.as_ref().filter(|r| r.id == id) {
+            if let Some(running) = host.running.iter().find(|r| r.id == id) {
                 running.cancel.send_replace(true);
                 return true;
             }
@@ -986,7 +1147,9 @@ impl Transfers {
             let link = entry.link.take();
             entry.generation += 1;
             entry.closes += 1;
-            if let Some(running) = entry.running.as_ref() {
+            entry.told = false;
+            entry.notice = None;
+            for running in &entry.running {
                 running.keep.store(false, Ordering::Release);
             }
             let ids: Vec<TransferId> = entry
@@ -1018,7 +1181,7 @@ impl Transfers {
         state
             .hosts
             .get(host)
-            .is_some_and(|entry| entry.running.is_some())
+            .is_some_and(|entry| !entry.running.is_empty())
             || state.discarding.get(host).is_some_and(|n| *n > 0)
     }
 
@@ -1179,49 +1342,117 @@ impl Transfers {
         Ok(self.add(&host, transfer))
     }
 
-    /// Starts `host`'s next transfer if none runs and it has a link.
+    /// Starts the waiting transfers of `host` while it runs fewer than its
+    /// limit and has a link.
     fn pump(&self, host: &str) {
+        while self.start_next(host) {}
+    }
+
+    /// Starts the first waiting transfer that may run now. A transfer to a
+    /// path another running one writes waits for it (the ones after it go
+    /// by); with a limit of 1 the order is strict.
+    fn start_next(&self, host: &str) -> bool {
         let mut state = self.state.lock().unwrap();
         let Some(entry) = state.hosts.get_mut(host) else {
-            return;
+            return false;
         };
-        if entry.running.is_some() || entry.waiting.is_empty() {
-            return;
+        if entry.running.len() >= entry.limit() || entry.waiting.is_empty() {
+            return false;
         }
         let Some(link) = entry.link.clone() else {
-            return;
+            return false;
         };
         if link.lost() {
             // The waiting ones wait for a new link.
             entry.link = None;
-            return;
+            return false;
         }
-        let queued = entry.waiting.pop_front().expect("not empty");
+        let Some(at) = entry.waiting.iter().position(|queued| {
+            !entry.running.iter().any(|running| {
+                running.remote == queued.transfer.remote
+                    || (running.direction == Direction::Download
+                        && queued.transfer.direction == Direction::Download
+                        && running.local == queued.transfer.local)
+            })
+        }) else {
+            return false;
+        };
+        let queued = entry.waiting.remove(at).expect("just found");
         let (cancel, cancelled) = watch::channel(false);
         let keep = Arc::new(AtomicBool::new(queued.transfer.keep_part));
-        entry.running = Some(Running {
+        entry.running.push(Running {
             id: queued.id,
+            remote: queued.transfer.remote.clone(),
+            local: queued.transfer.local.clone(),
+            direction: queued.transfer.direction,
+            status: queued.status.subscribe(),
             cancel,
             keep: keep.clone(),
         });
+        let claims = entry.claims.clone();
         let generation = entry.generation;
         let closes = entry.closes;
         let engine = self.clone();
         let host = host.to_owned();
         tokio::spawn(async move {
-            let outcome = run(&link, &queued.transfer, &queued.status, cancelled, keep).await;
+            let outcome = run(
+                &link,
+                &queued.transfer,
+                &queued.status,
+                cancelled,
+                keep,
+                (claims.clone(), queued.id),
+            )
+            .await;
+            claims.release(queued.id);
             let protocol = link.protocol();
             let gone = matches!(&outcome, Outcome::Failed { error, .. } if error.connection_gone());
+            let refused =
+                matches!(&outcome, Outcome::Failed { error, .. } if error.channel_refused());
             let mut leftovers: Vec<(Ended, Option<Link>)> = Vec::new();
             {
                 let mut state = engine.state.lock().unwrap();
                 let mut closed = false;
+                let mut others = 0;
                 if let Some(entry) = state.hosts.get_mut(&host) {
-                    entry.running = None;
+                    entry.running.retain(|running| running.id != queued.id);
+                    others = entry.running.len();
                     closed = entry.closes != closes;
-                    if gone && entry.generation == generation {
+                    // A refusal while others run keeps the link: it is the
+                    // device's limit, not a lost connection.
+                    if gone && !(refused && others > 0) && entry.generation == generation {
                         entry.link = None;
                     }
+                }
+                // The device took no extra channel or connection while
+                // others ran: it takes as many as run now, and this one
+                // waits its turn instead of failing.
+                if refused && !closed && others > 0 {
+                    let mut say: Option<(Notice, String)> = None;
+                    if let Some(entry) = state.hosts.get_mut(&host) {
+                        entry.limit = Some(others.min(entry.limit()));
+                        if !entry.told {
+                            entry.told = true;
+                            if let Some(notice) = entry.notice.clone() {
+                                let text = format!(
+                                    "The device does not take that many transfers at once: running {others} at a time"
+                                );
+                                say = Some((notice, text));
+                            }
+                        }
+                        queued.status.send_replace(Status::Waiting);
+                        entry.waiting.push_front(Queued {
+                            id: queued.id,
+                            transfer: queued.transfer,
+                            status: queued.status,
+                        });
+                    }
+                    drop(state);
+                    if let Some((notice, text)) = say {
+                        notice(text);
+                    }
+                    engine.pump(&host);
+                    return;
                 }
                 let part = match &outcome {
                     Outcome::Failed { partial, .. } | Outcome::Cancelled { partial } => {
@@ -1265,6 +1496,7 @@ impl Transfers {
             engine.discard(leftovers);
             engine.pump(&host);
         });
+        true
     }
 }
 
@@ -1282,11 +1514,13 @@ async fn run(
     status: &watch::Sender<Status>,
     cancel: watch::Receiver<bool>,
     keep: Arc<AtomicBool>,
+    claims: (Arc<Claims>, TransferId),
 ) -> Outcome {
     let progress = Progress {
         status,
         total: Mutex::new(None),
         keep,
+        claims,
     };
     let local = transfer.local.as_path();
     let remote = transfer.remote.as_str();
@@ -1396,6 +1630,7 @@ struct Progress<'a> {
     status: &'a watch::Sender<Status>,
     total: Mutex<Option<u64>>,
     keep: Arc<AtomicBool>,
+    claims: (Arc<Claims>, TransferId),
 }
 
 impl Progress<'_> {
@@ -1410,8 +1645,32 @@ impl Progress<'_> {
     }
 
     fn moved(&self, done: u64) {
+        self.claims.0.advance(self.claims.1, done);
         let total = *self.total.lock().unwrap();
         self.status.send_replace(Status::Running { done, total });
+    }
+
+    /// Asks the device whether `needed` more bytes fit in `folder`, counting
+    /// what the host's other running uploads still need, and keeps the
+    /// claim while this one runs. `Ok` where the device does not say.
+    /// `Err` has the free bytes and what the others need.
+    async fn room(
+        &self,
+        sftp: &Sftp,
+        folder: &str,
+        needed: u64,
+        had: u64,
+    ) -> Result<(), (u64, u64)> {
+        let (claims, id) = &self.claims;
+        let _gate = claims.gate.lock().await;
+        if let Ok(Some(free)) = device_step(sftp, sftp.free_bytes(folder)).await {
+            let others = claims.others(*id, folder);
+            if free < needed.saturating_add(others) {
+                return Err((free, others));
+            }
+        }
+        claims.set(*id, folder, needed, had);
+        Ok(())
     }
 
     fn connecting(&self) {
@@ -1963,21 +2222,20 @@ async fn sftp_upload(
     if old_mode.is_none() && !options.ignore_space {
         if let Some(needed) = total.map(|total| total.saturating_sub(had)) {
             let folder = remote_folder(remote);
-            if let Ok(Some(free)) = device_step(sftp, sftp.free_bytes(folder)).await {
-                if free < needed {
-                    // A part that was kept stays, to go on from.
-                    return Outcome::Failed {
-                        error: TransferError::NotEnoughSpace {
-                            folder: folder.to_owned(),
-                            free,
-                            needed,
-                        },
-                        partial: match &resumed {
-                            Some(part) => Partial::Kept { part: part.clone() },
-                            None => Partial::Nothing,
-                        },
-                    };
-                }
+            if let Err((free, in_flight)) = progress.room(sftp, folder, needed, had).await {
+                // A part that was kept stays, to go on from.
+                return Outcome::Failed {
+                    error: TransferError::NotEnoughSpace {
+                        folder: folder.to_owned(),
+                        free,
+                        needed,
+                        in_flight,
+                    },
+                    partial: match &resumed {
+                        Some(part) => Partial::Kept { part: part.clone() },
+                        None => Partial::Nothing,
+                    },
+                };
             }
         }
     }
@@ -1993,15 +2251,14 @@ async fn sftp_upload(
         // can tell.
         if let (Some(_), Some(size)) = (&old_mode, total) {
             let folder = remote_folder(remote);
-            if let Ok(Some(free)) = device_step(sftp, sftp.free_bytes(folder)).await {
-                if free < size {
-                    return failed(TransferError::NoRoomForCopy {
-                        path: remote.to_owned(),
-                        reason: format!(
-                            "the device has {free} bytes free beside {remote} and the file is {size} bytes"
-                        ),
-                    });
-                }
+            if let Err((free, in_flight)) = progress.room(sftp, folder, size, 0).await {
+                let others = wanted(in_flight);
+                return failed(TransferError::NoRoomForCopy {
+                    path: remote.to_owned(),
+                    reason: format!(
+                        "the device has {free} bytes free beside {remote}{others} and the file is {size} bytes"
+                    ),
+                });
             }
         }
         let first = free_remote_temp(sftp, remote).await;
@@ -2760,5 +3017,38 @@ impl AsyncWrite for Writing<'_, '_> {
             Some(file) => Pin::new(file).poll_shutdown(cx),
             None => Poll::Ready(Ok(())),
         }
+    }
+}
+
+#[cfg(test)]
+mod claims_tests {
+    use super::*;
+
+    #[test]
+    fn the_others_in_flight_are_summed_for_one_folder_and_shrink_as_they_write() {
+        let claims = Claims::default();
+        let (a, b, c) = (TransferId(1), TransferId(2), TransferId(3));
+        claims.set(a, "/flash", 400, 0);
+        claims.set(b, "/flash", 300, 0);
+        claims.set(c, "/other", 900, 0);
+        // What a sees of the rest: b's bytes, not c's (another folder), not
+        // its own.
+        assert_eq!(claims.others(a, "/flash"), 300);
+        assert_eq!(claims.others(c, "/flash"), 700);
+        claims.advance(b, 100);
+        assert_eq!(claims.others(a, "/flash"), 200);
+        claims.release(b);
+        assert_eq!(claims.others(a, "/flash"), 0);
+    }
+
+    #[test]
+    fn a_part_gone_on_from_counts_only_what_it_still_sends() {
+        let claims = Claims::default();
+        let (a, b) = (TransferId(1), TransferId(2));
+        // 500 bytes still to send, the count of bytes starting at 800.
+        claims.set(a, "/flash", 500, 800);
+        assert_eq!(claims.others(b, "/flash"), 500);
+        claims.advance(a, 1000);
+        assert_eq!(claims.others(b, "/flash"), 300);
     }
 }

@@ -48,6 +48,8 @@ async fn connected(
     let browsers = FileBrowsers::new();
     let (id, mut events) =
         browsers.open(HOST, server.target(), known_hosts(), Some("/".into()), None);
+    // These tests are about one transfer after another (#167).
+    browsers.set_parallel(id, 1);
     match next(&mut events).await {
         BrowserEvent::Connected { .. } => {}
         other => panic!("expected a listing, got {other:?}"),
@@ -435,6 +437,8 @@ async fn scp_only() -> (
         Some("/flash".into()),
         None,
     );
+    // These tests are about one transfer after another (#167).
+    browsers.set_parallel(id, 1);
     let hint = match next(&mut events).await {
         BrowserEvent::TransferOnly {
             reason,
@@ -598,6 +602,8 @@ async fn open_scp(
     decision: HostKeyDecision,
 ) -> (BrowserId, UnboundedReceiver<BrowserEvent>) {
     let (id, mut events) = browsers.open(HOST, target, known_hosts, None, None);
+    // These tests are about one transfer after another (#167).
+    browsers.set_parallel(id, 1);
     loop {
         match next(&mut events).await {
             BrowserEvent::HostKey { .. } => browsers.decide_host_key(id, decision),

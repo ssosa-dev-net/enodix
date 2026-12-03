@@ -1245,6 +1245,53 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   the lab devices (an IOS `flash:` folder's realpath and listing; a device
   without SFTP in the app; jump hosts in the Files tab), Linux.
 
+### Several transfers at once (#167, part 5)
+
+- Engine (`files/transfer.rs`): a `Host` runs up to `limit` transfers
+  (`PARALLEL_DEFAULT` 3, `PARALLEL_MAX` 8; `Transfers::{parallel,
+  set_parallel}`, clamped to 1..=8, `FileBrowsers::{parallel, set_parallel}`,
+  shell `files_set_parallel`). `Host.running` is a list; `pump` loops
+  `start_next`, which takes the first waiting transfer whose `remote`
+  (and, for two downloads, `local`) no running one holds: a limit of 1 is
+  strict order, a bigger one lets a later transfer go by one that waits for
+  its path. `running()` is the oldest; `running_all()`, `connecting()` (the
+  SCP ones that may have a question open: `FileBrowsers::close` cancels only
+  those) are new. Over SFTP the transfers share the tab's one `Sftp` (russh-sftp
+  takes concurrent requests; no extra channel). Over SCP each opens its own
+  connection through `Connect`; the tab's `Asking` takes its answers one at a
+  time.
+- Fall back: a transfer that fails with `TransferError::channel_refused`
+  (`Connect` or the SCP `Connection`/`Connect` errors, never `Declined`)
+  while another still runs is put back at the front as waiting, the host's
+  limit becomes the number running, and the `Transfers::on_notice` callback
+  (the browser sends `BrowserEvent::Notice`) is called once per host
+  (`told`; `set_parallel` and `close` clear it). With nothing else running
+  it fails as before. A transfer to a device that is only down could lower the
+  limit on its way to failing: accepted.
+- Free space: `Claims` (per host) holds each running upload's still-needed
+  bytes per folder; `Progress::room` asks `free_bytes` under a gate (one
+  check at a time) and fails when `free < needed + others`, then registers
+  the claim; `moved` advances it, `run`'s end releases it.
+  `TransferError::NotEnoughSpace` has `in_flight` (the UI's `NotEnoughSpace`
+  still gets `free` and `needed`); `NoRoomForCopy` says it in its reason.
+- Folder runs: the folders are made in `start_folder` before the files are
+  added, so no change; the files then run under the limit.
+- Tab: `parallel` state, the `At once` number box `[data-files-parallel]`
+  (1..8, clamped on change), told to each new browser when not 3. Not saved
+  between tabs. The quit and workspace-switch prompts already count every
+  active row (`setActiveTransfers`), so they count all running ones.
+- Tests: `tests/file_parallel.rs` (overlap, observed with the device holding
+  writes: three started, two waiting; raising the limit; a limit of 1 in
+  order; one path never twice; cancel one; refused extra connection with one
+  notice; a lone failure still fails), `claims_tests` in `transfer.rs` (the
+  sum: the test server answers one request at a time, so two uploads cannot
+  be held between their free-space check and their write), and
+  `FilesTabParallel.test.ts`. Existing suites that assert a waiting order set
+  `set_parallel(.., 1)`. Not verified: a real device that limits sessions
+  (the fall back is tested with a `Connect` that refuses); no smoke step (the
+  screen only gained a number box).
+
+
 - Security review (2026-11-22): a local file name from the device goes
   through `local_path(into, name)` in `files/browser.rs` (download, fetch,
   `existing_locally`): refused as `BadName` when it holds a character

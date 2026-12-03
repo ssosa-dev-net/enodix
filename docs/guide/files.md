@@ -288,8 +288,17 @@ in the two cases above.
 Below the listing (or the form) is the list of transfers: each one's
 direction, name, progress and speed.
 
-- One transfer runs at a time per host; the rest wait in order and can be
-  removed. A running one can be cancelled.
+- Up to three transfers run at once per host; the rest wait in order and can
+  be removed. A running one can be cancelled, and the others go on. The
+  **At once** box in the tab's header sets how many, from 1 to 8 (use 1
+  for a device that takes one at a time, or when the order of the files
+  matters). Two transfers to the same path on the device never run
+  together: the second waits for the first. A folder's folders are made
+  before any of its files go, and its files run side by side. Over SCP each
+  transfer opens its own connection; when the device refuses an extra one,
+  the tab runs fewer at once from then on, says so once, and no transfer
+  fails for it. The free-space check of an upload counts the bytes of the
+  uploads already under way to the same folder.
 - Transfers go on while another tab is shown. Closing the tab, closing the
   main window or switching workspace while one runs or waits asks first.
 - After a transfer the size is checked: a download against the size the

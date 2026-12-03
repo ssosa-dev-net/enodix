@@ -266,6 +266,8 @@ async fn a_cancelled_run_deletes_nothing_and_leaves_no_parts() {
     }
     write_aged(&remote.path().join("extra.txt"), b"extra", 100);
     let (server, browsers, id) = connected(remote.path()).await;
+    // The count of what never started needs one file at a time (#167).
+    browsers.set_parallel(id, 1);
     server.sftp_quirks().throttle(200_000);
     let plan = plan(&browsers, id, local.path(), SyncMode::Up, true).await;
     let (started, _) = browsers.start_sync(plan.id, false, true).await.unwrap();

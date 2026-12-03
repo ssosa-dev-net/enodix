@@ -84,6 +84,9 @@
     renameFile,
     setKeepTimes,
     setKeepTimesScp,
+    setParallel,
+    PARALLEL_DEFAULT,
+    PARALLEL_MAX,
     type Permissions,
     resumeTransfer,
     sendFile,
@@ -198,6 +201,9 @@
   /** SCP sends the time too (`scp -p`): off unless chosen, since some
    * devices refuse the flag. */
   let keepTimesScp = $state(false);
+  /** How many transfers to this host run at once (#167): 1 to 8, told to
+   * each browser the tab opens. */
+  let parallel = $state(PARALLEL_DEFAULT);
   /** The path of the file open in the editor (#167), if one is. */
   let editing = $state<string | null>(null);
 
@@ -426,6 +432,7 @@
         browser = id;
         if (!keepTimes) void setKeepTimes(id, false);
         if (keepTimesScp) void setKeepTimesScp(id, true);
+        if (parallel !== PARALLEL_DEFAULT) void setParallel(id, parallel);
       } else void closeFiles(id);
     } catch (reason) {
       if (mine === generation)
@@ -1206,6 +1213,29 @@
         }}
       />
       Keep file times
+    </label>
+    <label
+      class="keep-times"
+      title="How many transfers to this host run at once (1 to 8). Use 1 for a device that takes one at a time"
+    >
+      At once
+      <input
+        type="number"
+        name="files-parallel"
+        data-files-parallel
+        min="1"
+        max={PARALLEL_MAX}
+        value={parallel}
+        onchange={(event) => {
+          const typed = Math.round(Number(event.currentTarget.value));
+          parallel = Math.min(
+            PARALLEL_MAX,
+            Math.max(1, Number.isFinite(typed) ? typed : PARALLEL_DEFAULT),
+          );
+          event.currentTarget.value = String(parallel);
+          if (browser !== null) void setParallel(browser, parallel);
+        }}
+      />
     </label>
     {#if phase.kind === "transferOnly"}
       <label
