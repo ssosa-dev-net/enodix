@@ -7122,7 +7122,10 @@ async function recordSteps({ evaluate, screen, type, screenshot, step }) {
     json(draft.sends) !== json(["size", "term"])
   )
     fail(`the recorded draft is ${json(draft)}`);
-  if (draft.waits.some((wait) => !wait.includes("test-ssh")))
+  // The wait is the prompt as an escaped pattern (`test\-ssh\$`).
+  if (
+    draft.waits.some((wait) => !wait.replaceAll("\\", "").includes("test-ssh$"))
+  )
     fail(`the recorded waits are not the prompt seen: ${json(draft.waits)}`);
   if (existsSync(file)) fail("the recording wrote the snippets file");
   await screenshot("recorded-draft");
