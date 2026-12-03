@@ -105,19 +105,31 @@ over the session's D-Bus. Each profile and each named secret is one item in
 your default keyring (normally the login keyring, unlocked when you log
 in), with the same name as on Windows in its `username` attribute, the part
 before the first `:` (`<identifier>` or `<identifier>.secret`) in its
-`service` attribute, and the same JSON as its secret. Seahorse ("Passwords
-and Keys") lists them. The keyring protects them with your login password
+`service` attribute, `application` naming the app, and the same JSON as
+its secret. Seahorse ("Passwords and Keys") lists them. An item another
+program wrote with the same `service` and `username` but its own
+`application` is never read, changed or removed; an item written by an
+earlier version, without `application`, is read and gets it at its next
+write. The keyring protects them with your login password
 on the disk; while it is unlocked, any program running as you in the
 session can ask it for them, as on Windows.
 
-The app looks for the Secret Service once at start (waiting at most 5
-seconds for it to answer). If none answers (a headless or SSH session, WSL,
+The app starts looking for the Secret Service at start, beside the window
+(which never waits for it), and waits at most 5 seconds for an answer the
+first time credentials are needed. If none answers (a headless or SSH session, WSL,
 a desktop without a keyring) or it has no default keyring to write to, the
 app has no keychain: the Credentials view says so and why, and the vault is
 the only store. `enodix-cli` looks for it the same way, so
 run over SSH it may find no keychain where the app, on the desktop, has
-one: it then says so instead of reading nothing silently. If the keyring is
-locked, the desktop asks for its password when the app first reads it.
+one: it then says so instead of reading nothing silently.
+
+Nothing the app does asks the desktop for the keyring's password. While
+the default keyring is locked, every read and write of a profile or a
+secret is refused with "the keyring is locked: unlock it in your desktop":
+unlock it there (Seahorse, or log in again) and try again. Nothing is
+written meanwhile. Every call to the Secret Service is bounded (15 seconds
+at most), and the Credentials view makes them away from the window, so a
+Secret Service that hangs never freezes it.
 
 `enodix-cli clear-keychain` removes every entry named `<identifier>:*`
 or `<identifier>.secret:*` (on Linux, every item of those services), and
@@ -360,9 +372,15 @@ before anything is written in it, and the app creates what it writes there
 that may hold what a device said readable by you alone (0600) whatever
 your umask: session logs and their folders, job results, config versions
 and the notes beside them, `known_hosts` and its lock, the record of where
-logins went and of approvals. Session logs in a folder you chose in
+logins went and of approvals, the agent's approvals, preferences, the
+list of known workspaces, saved tab layouts and the Python environment's settings. Every
+folder the app makes in it is 0700. `enodix-cli` makes the data folder
+yours alone too when it uses it. Session logs in a folder you chose in
 Preferences are created 0600 too, in folders 0700; the folder itself is
-yours and left as it is.
+yours and left as it is. The git repository config backups can be
+committed to, in a folder you chose, follows your umask, as any repository
+you make does: the app writes its files and git its own with the system's
+default permissions.
 
 An upgrade from a version that wrote these with the system's default
 permissions (usually 0644 files in 0755 folders) tightens them once: at the

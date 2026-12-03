@@ -1313,8 +1313,21 @@ fn credential_agent_forget(agent: State<'_, AgentRequests>, id: u64) -> bool {
 /// Whether the system has a keychain the app keeps credentials in while
 /// the vault is off; without one (Linux) the vault is the only store.
 #[tauri::command]
-fn vault_keychain(shell: State<'_, Shell>) -> bool {
-    shell.credentials.has_keychain()
+async fn vault_keychain(app: AppHandle) -> Result<bool, String> {
+    off_main(app, |shell| shell.credentials.has_keychain()).await
+}
+
+/// Runs `work` with the shell on a thread of the blocking pool, never on
+/// the main thread: what reads or writes the keychain may wait for it (on
+/// Linux the Secret Service, at most a few seconds, #97), and the window
+/// must not freeze meanwhile.
+async fn off_main<T: Send + 'static>(
+    app: AppHandle,
+    work: impl FnOnce(&Shell) -> T + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || work(&app.state::<Shell>()))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// Unlocks the vault for as long as the app runs. The password is used for
@@ -1419,20 +1432,26 @@ fn app_quit(app: AppHandle) {
 }
 
 #[tauri::command]
-fn profiles_list(shell: State<'_, Shell>) -> Result<ProfilesView, String> {
-    with_profiles(&shell, |_, _| Ok::<_, ProfileError>(()))
+async fn profiles_list(app: AppHandle) -> Result<ProfilesView, String> {
+    off_main(app, |shell| {
+        with_profiles(shell, |_, _| Ok::<_, ProfileError>(()))
+    })
+    .await?
 }
 
 /// Creates a profile (no `previous`) or changes the one called `previous`.
 #[tauri::command]
-fn profile_save(
-    shell: State<'_, Shell>,
+async fn profile_save(
+    app: AppHandle,
     previous: Option<String>,
     draft: ProfileDraft,
 ) -> Result<ProfilesView, String> {
-    with_profiles(&shell, |profiles, _| {
-        profiles.save(previous.as_deref(), &draft).map(drop)
+    off_main(app, move |shell| {
+        with_profiles(shell, |profiles, _| {
+            profiles.save(previous.as_deref(), &draft).map(drop)
+        })
     })
+    .await?
 }
 
 /// The keys of the SSH agent this computer runs, for a profile to pick its
@@ -1445,31 +1464,40 @@ async fn agent_keys() -> Result<Vec<enodix_core::session::AgentKey>, String> {
 }
 
 #[tauri::command]
-fn profile_delete(shell: State<'_, Shell>, name: String) -> Result<ProfilesView, String> {
-    with_profiles(&shell, |profiles, _| profiles.delete(&name))
+async fn profile_delete(app: AppHandle, name: String) -> Result<ProfilesView, String> {
+    off_main(app, move |shell| {
+        with_profiles(shell, |profiles, _| profiles.delete(&name))
+    })
+    .await?
 }
 
 /// Adds a named secret (`replace` false) or replaces the value of the one
 /// called `name`. The value is never sent back.
 #[tauri::command]
-fn secret_save(
-    shell: State<'_, Shell>,
+async fn secret_save(
+    app: AppHandle,
     name: String,
     value: String,
     replace: bool,
 ) -> Result<ProfilesView, String> {
-    with_profiles(&shell, |_, secrets| {
-        if replace {
-            secrets.replace(&name, &value)
-        } else {
-            secrets.add(&name, &value).map(drop)
-        }
+    off_main(app, move |shell| {
+        with_profiles(shell, |_, secrets| {
+            if replace {
+                secrets.replace(&name, &value)
+            } else {
+                secrets.add(&name, &value).map(drop)
+            }
+        })
     })
+    .await?
 }
 
 #[tauri::command]
-fn secret_delete(shell: State<'_, Shell>, name: String) -> Result<ProfilesView, String> {
-    with_profiles(&shell, |_, secrets| secrets.delete(&name))
+async fn secret_delete(app: AppHandle, name: String) -> Result<ProfilesView, String> {
+    off_main(app, move |shell| {
+        with_profiles(shell, |_, secrets| secrets.delete(&name))
+    })
+    .await?
 }
 
 /// How a host logs in, as the interface needs to know it.
@@ -5513,7 +5541,16 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             // The app's identifier, defined once (`tauri.conf.json`): its
             // data folders and its keychain entries are named after it.
             let identifier = app.config().identifier.clone();
-            let keychain_wanted = credential_store.is_none() && KeychainStore::is_supported();
+            // The keychain is looked for beside the start (on Linux the
+            // Secret Service may take seconds to answer, #97); nothing
+            // here waits for it.
+            if credential_store.is_none() {
+                KeychainStore::look_for();
+            }
+            // Saved logins under a former identifier exist only in
+            // Credential Manager: the Linux keychain came after the rename
+            // (#185), so the move never waits for the Secret Service.
+            let keychain_wanted = credential_store.is_none() && cfg!(windows);
             let (data_folder, local_folder, log_folder, keychain_prefix, renamed) =
                 match data_folder {
                     Some(folder) => {
@@ -5637,10 +5674,17 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                     // Entries are named after the app's identifier (the
                     // former one while the data is still under it), which
                     // stays put if the product is renamed.
-                    _ if KeychainStore::is_supported() => {
-                        ActiveStore::new(Box::new(KeychainStore::new(keychain_prefix)), vault)
-                    }
-                    _ => ActiveStore::without_keychain(vault),
+                    // Decided the first time it is needed, so that the window
+                    // never waits for the Secret Service (#97).
+                    _ => ActiveStore::deciding(
+                        move || {
+                            KeychainStore::is_supported().then(|| {
+                                Box::new(KeychainStore::new(keychain_prefix))
+                                    as Box<dyn enodix_core::credentials::CredentialStore>
+                            })
+                        },
+                        vault,
+                    ),
                 }
                 // Its record in the local folder, apart from the vault,
                 // which roams (#98).

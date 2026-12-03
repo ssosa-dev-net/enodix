@@ -230,7 +230,9 @@ The core's integration tests and their support, the interface tests, the contain
   `KeychainStore::unavailable()`, or fails if `ENODIX_REQUIRE_KEYCHAIN` is
   set; CI's Linux job and `test:linux` with `gnome-keyring-daemon`
   installed run under `dbus-run-session` with a keyring unlocked by a
-  throwaway password, and set it; the size and sweep tests stay Windows
+  throwaway password, and set it, and `ENODIX_TEST_KEYRING_PASSWORD` for
+  `keychain_locked.rs`, which locks that keyring and unlocks it again by
+  replacing the daemon (the binary's only test); the size and sweep tests stay Windows
   only, the sweep is a no-op on Linux) writes real keychain entries
   under a random `enodix-test-<hex>` prefix and deletes them on drop
   (check leftovers with `cargo run -p enodix-core --example

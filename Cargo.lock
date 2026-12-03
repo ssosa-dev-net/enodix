@@ -1386,7 +1386,6 @@ dependencies = [
  "futures",
  "getrandom 0.3.4",
  "hmac",
- "keyring-core",
  "libc",
  "md5",
  "notify",
@@ -1415,7 +1414,7 @@ dependencies = [
  "url",
  "uuid",
  "windows-sys 0.61.2",
- "zbus-secret-service-keyring-store",
+ "zbus",
  "zeroize",
 ]
 
@@ -2709,15 +2708,6 @@ checksum = "0fbe853b403ae61a04233030ae8a79d94975281ed9770a1f9e246732b534b28d"
 dependencies = [
  "bitflags 2.13.2",
  "serde",
-]
-
-[[package]]
-name = "keyring-core"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "281c851dbae0de36d405299dd463126df4826dc32665c1314e931696b8cdee77"
-dependencies = [
- "log",
 ]
 
 [[package]]
@@ -7024,17 +7014,6 @@ dependencies = [
  "zbus_macros",
  "zbus_names",
  "zvariant",
-]
-
-[[package]]
-name = "zbus-secret-service-keyring-store"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74801d001b9e7729adb4f1825b67b398185fed424749aa3d8bacf70417137d9a"
-dependencies = [
- "keyring-core",
- "secret-service",
- "zbus",
 ]
 
 [[package]]

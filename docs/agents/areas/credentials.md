@@ -932,23 +932,36 @@ profile|secret]` (`[data-profile-action=delete]` /
 
 - The Linux keychain and files only you can read (#97).
   `KeychainStore` on Linux (`credentials/keychain.rs`, `mod os` for
-  `target_os = "linux"`): the Secret Service through `keyring-core` 1 +
-  `zbus-secret-service-keyring-store` 1 (feature `rt-async-io-crypto-rust`:
-  pure Rust, zbus 5 over async-io as tauri-plugin-opener already has it, no
-  libdbus or OpenSSL at build time; the keyring crate's v4 `keyring`
-  facade has no search, so the store crate is used directly, as its docs
-  advise) and `secret-service` 5 only for the probe. An entry is an item
+  `target_os = "linux"`): the Secret Service through `secret-service` 5
+  directly (feature `rt-async-io-crypto-rust`: pure Rust, zbus 5 over
+  async-io as tauri-plugin-opener already has it, no libdbus or OpenSSL at
+  build time). First built on `keyring-core` + its zbus store; the #97
+  review dropped them: that store unlocks with prompts (`unlock_all`,
+  `create_item` into a locked collection) that have no timeout, under a
+  process-wide mutex, which froze sync commands. An entry is an item
   in the default collection, attributes `service` = the name up to the
   first `:` (`<prefix>` / `<prefix>.secret`), `username` = the whole
-  Windows-style name (`<prefix>:<scope>:<lower name>`), label `<name>:
-  <comment>`, secret = the same JSON. A filter `X:...*` searches
+  Windows-style name (`<prefix>:<scope>:<lower name>`), `application` =
+  `CARGO_PKG_NAME` of the core (`enodix-core`), label `<name>:
+  <comment>`, secret = the same JSON. `ours()` skips an item whose
+  `application` is another's; `item()` prefers one with the attribute,
+  else a legacy one without it (several of one kind → error); a write to a
+  legacy item adds the attribute (migration). No prompts anywhere: each
+  call (`call()`, on a thread, waited `CALL_WAIT` = 15 s; the bus has
+  `method_timeout` 5 s so the thread ends) first checks
+  `get_default_collection().is_locked()` and refuses with `LOCKED` ("the
+  keyring is locked: unlock it in your desktop (Seahorse, ...) then try
+  again"); an app item found locked in another collection is refused the
+  same way. A filter `X:...*` searches
   `{service: X}` (exact: `<prefix>x` is another service) and keeps names
   starting with the text before `*`. Writes and deletes are read back
   (not kept → error), like Windows. `check_fits` is Windows only (no size
   bounds). `KeychainStore::unavailable() -> Option<String>` (`is_supported`
   = none): Windows `None`; Linux a probe made once per process
-  (`OnceLock`) on a thread of its own, waited for at most 5 s
-  (`ANSWER_WAIT`): `SecretService::connect` (no bus, no service →
+  (`OnceLock`) on a thread of its own, waited for at most 5 s + 1
+  (`ANSWER_WAIT`; every D-Bus call of it has that timeout, so no thread is
+  left running); `KeychainStore::look_for()` starts it without waiting
+  (the shell's `setup`, Linux): `SecretService::connect` (no bus, no service →
   "no Secret Service (GNOME Keyring, KWallet) answers in this session
   (<error>)") then `get_default_collection` (none, as in WSL with
   gnome-keyring but no login keyring → "the Secret Service has no default
@@ -962,9 +975,22 @@ profile|secret]` (`[data-profile-action=delete]` /
   is available here (<reason>), so profiles and secrets are kept only in
   the vault." whenever there is none (vault on or off);
   `[data-profiles-needs-vault]` now only says the vault is off and saving
-  offers to turn it on. Tests: `tests/keychain.rs` and the cli's three
+  offers to turn it on. The shell's default store is
+  `ActiveStore::deciding(decide, vault)`: `decide` (is_supported → a
+  `KeychainStore`) runs the first time the keychain is needed (a
+  `Keychain::Deciding` with a `OnceLock`), never in `setup`, so the window
+  never waits for the probe. `vault_keychain`, `profiles_list`,
+  `profile_save`, `profile_delete`, `secret_save`, `secret_delete` are
+  async commands over `off_main` (`spawn_blocking`), so a slow Secret
+  Service never holds the main thread. Tests: `tests/keychain.rs` and the cli's three
   keychain tests run on Linux against a real Secret Service
-  (`testing.md`); cli `with_the_app_closed_and_no_vault_it_points_to_the_vault`
+  (`testing.md`); `keychain.rs` `secret_service_items` (Linux): another
+  program's item of the same name is ignored, a legacy item is read and
+  gets the attribute; `tests/keychain_locked.rs` (Linux, only with
+  `ENODIX_TEST_KEYRING_PASSWORD`) locks the default collection
+  (`Collection::lock`) and checks every call refuses within 2 s with "the
+  keyring is locked" and writes nothing, then unlocks by replacing the
+  daemon (`$ENODIX_GNOME_KEYRING --replace --unlock`); cli `with_the_app_closed_and_no_vault_it_points_to_the_vault`
   and `clear_keychain_has_nothing_to_remove_without_a_keychain` run the
   binary with `DBUS_SESSION_BUS_ADDRESS` pointing nowhere
   (`run_without_keychain`); `CredentialsView.test.ts` (the note, and none
@@ -973,10 +999,10 @@ profile|secret]` (`[data-profile-action=delete]` /
   26.04) against gnome-keyring 50 extracted without root
   (`apt-get download` + `dpkg -x`, `LD_LIBRARY_PATH`) under
   `dbus-run-session`: all 18 keychain tests (4 processes at once
-  included) and the cli's 23. Not verified: KWallet, a locked login
-  keyring's unlock prompt on a real desktop, the app itself against a
-  Secret Service (WSLg has none), a Secret Service that hangs (the 5 s
-  bound).
+  included) and the cli's 23; after the review the 20 keychain tests and
+  the locked one. Not verified: KWallet, a real desktop's locked login
+  keyring, the app itself against a Secret Service (WSLg has none), a
+  Secret Service that hangs (the 5 s / 15 s bounds).
   Permissions (`crates/core/src/private.rs`, `enodix_core::private`, Unix
   only; nothing on Windows: the profile folders already keep other users
   out). `new_file(&mut OpenOptions)` (mode 0600 at creation), `write`
@@ -999,7 +1025,14 @@ profile|secret]` (`[data-profile-action=delete]` /
   and their folders, the unchanged note, `known_hosts` (and every
   `known_hosts::write_atomically` user: approvals, login places) and its
   lock; the vault's own `private` module now uses these (no following of
-  links). Not changed: exports, a git repository of config versions,
+  links); since the review also the agent's approvals
+  (`session/agent_approval.rs`), preferences, `app_state.rs`, the Python
+  environment's `python.yaml`, layouts (`layout/library.rs`) and the
+  agent's folder. `private::write` opens `O_NOFOLLOW` and chmods an
+  existing file with loose bits through the handle before writing. The
+  cli's `data_folder()` / `local_folder()` pass through `kept_private`
+  (0700 when the folder exists). Not changed: exports, a git repository
+  of config versions (follows the umask, as `trust.md` says),
   files a user downloads, the Python environment's own files (tightened by
   the upgrade walk only). Tests: `tests/private_files.rs` (`#![cfg(unix)]`):
   a session log, a job run, a config version and `known_hosts` are 0600 in

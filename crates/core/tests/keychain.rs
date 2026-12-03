@@ -1024,3 +1024,136 @@ fn saved_logins_alone_move_too() {
     assert_eq!(logins_of(&current.store), before);
     assert_eq!(former.store.count_all().unwrap(), RemovedEntries::default());
 }
+
+// The Secret Service's items carry the app's own attribute (#97 review):
+// an item of another program with the same name is not the app's, and an
+// item written before the attribute is still read, and gets it.
+
+#[cfg(target_os = "linux")]
+mod secret_service_items {
+    use std::collections::HashMap;
+
+    use secret_service::blocking::SecretService;
+    use secret_service::EncryptionType;
+
+    use super::*;
+
+    fn service() -> SecretService<'static> {
+        SecretService::connect(EncryptionType::Dh).unwrap()
+    }
+
+    /// Every item named `target` under `prefix`, with its attributes.
+    fn items(prefix: &str, target: &str) -> Vec<HashMap<String, String>> {
+        let service = service();
+        let found = service
+            .search_items(HashMap::from([("service", prefix), ("username", target)]))
+            .unwrap();
+        found
+            .unlocked
+            .iter()
+            .map(|item| item.get_attributes().unwrap())
+            .collect()
+    }
+
+    fn write_item(attributes: HashMap<&str, &str>, secret: &[u8]) {
+        let service = service();
+        service
+            .get_default_collection()
+            .unwrap()
+            .create_item("enodix test", attributes, secret, true, "text/plain")
+            .unwrap();
+    }
+
+    fn remove_items(prefix: &str, target: &str) {
+        let service = service();
+        let found = service
+            .search_items(HashMap::from([("service", prefix), ("username", target)]))
+            .unwrap();
+        for item in found.unlocked {
+            item.delete().unwrap();
+        }
+    }
+
+    #[test]
+    fn an_item_of_another_program_with_the_same_name_is_not_the_apps() {
+        if !keychain_here() {
+            return;
+        }
+        let keychain = TestKeychain::new();
+        let prefix = keychain.prefix.clone();
+        let target = format!("{prefix}:{SCOPE_A}:core");
+        let theirs = serde_json::json!({
+            "scope": SCOPE_A,
+            "profile": password_profile("core", "theirs"),
+        })
+        .to_string();
+        write_item(
+            HashMap::from([
+                ("service", prefix.as_str()),
+                ("username", target.as_str()),
+                ("application", "another-program"),
+            ]),
+            theirs.as_bytes(),
+        );
+
+        assert_eq!(keychain.store.get(SCOPE_A, "core").unwrap(), None);
+        assert!(keychain.store.list(SCOPE_A).unwrap().is_empty());
+        assert_eq!(
+            keychain.store.count_all().unwrap(),
+            RemovedEntries::default()
+        );
+
+        keychain
+            .store
+            .put(SCOPE_A, &password_profile("core", "ours"))
+            .unwrap();
+        assert_eq!(
+            keychain.store.get(SCOPE_A, "core").unwrap(),
+            Some(password_profile("core", "ours"))
+        );
+        let mut by: Vec<String> = items(&prefix, &target)
+            .iter()
+            .map(|attributes| attributes["application"].clone())
+            .collect();
+        by.sort();
+        assert_eq!(by, ["another-program", "enodix-core"]);
+        remove_items(&prefix, &target);
+    }
+
+    #[test]
+    fn an_item_written_before_the_apps_attribute_is_read_and_then_gets_it() {
+        if !keychain_here() {
+            return;
+        }
+        let keychain = TestKeychain::new();
+        let prefix = keychain.prefix.clone();
+        let target = format!("{prefix}:{SCOPE_A}:core");
+        let older = serde_json::json!({
+            "scope": SCOPE_A,
+            "profile": password_profile("core", "pw1"),
+        })
+        .to_string();
+        write_item(
+            HashMap::from([("service", prefix.as_str()), ("username", target.as_str())]),
+            older.as_bytes(),
+        );
+
+        assert_eq!(
+            keychain.store.get(SCOPE_A, "core").unwrap(),
+            Some(password_profile("core", "pw1"))
+        );
+        assert_eq!(keychain.store.list(SCOPE_A).unwrap().len(), 1);
+
+        keychain
+            .store
+            .put(SCOPE_A, &password_profile("core", "pw2"))
+            .unwrap();
+        let written = items(&prefix, &target);
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert_eq!(written[0]["application"], "enodix-core");
+        assert_eq!(
+            keychain.store.get(SCOPE_A, "core").unwrap(),
+            Some(password_profile("core", "pw2"))
+        );
+    }
+}
