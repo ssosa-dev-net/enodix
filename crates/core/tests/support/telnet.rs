@@ -18,6 +18,7 @@
 //! | `hex <x>`   | prints the bytes of `x` as received, in hex              |
 //! | `binary`    | prints the bytes `A`, `0xFF`, `B` and a new line         |
 //! | `flood`     | prints [`FLOOD_LINE`] without end until Ctrl+C           |
+//! | `pause <ms>` | prints nothing for `<ms>` milliseconds, then the prompt |
 //! | `terminal length 0` | prints nothing (paging off, for jobs, #134)      |
 //! | `show running-config` | prints [`TELNET_CONFIG`] (for config backups, #134) |
 //! | `exit`      | closes the connection                                    |
@@ -655,6 +656,10 @@ impl Device {
                 self.flood = Some(start_flood(self.output.clone()));
                 return Ok(true);
             }
+            pause if pause.starts_with(b"pause ") => {
+                tokio::time::sleep(pause_of(&String::from_utf8_lossy(pause))).await;
+                Vec::new()
+            }
             b"terminal length 0" => Vec::new(),
             b"show running-config" => TELNET_CONFIG.as_bytes().to_vec(),
             b"exit" => return Ok(false),
@@ -665,6 +670,16 @@ impl Device {
         self.send(reply).await?;
         Ok(true)
     }
+}
+
+/// How long `pause <ms>` pauses.
+pub fn pause_of(line: &str) -> Duration {
+    let ms = line
+        .trim()
+        .strip_prefix("pause ")
+        .and_then(|ms| ms.trim().parse().ok())
+        .unwrap_or(0);
+    Duration::from_millis(ms)
 }
 
 /// Sends [`FLOOD_LINE`] until the returned sender is dropped, then the

@@ -97,6 +97,7 @@ fn kept_snippet(
         workspace: workspace.id().map(str::to_string),
         target,
         plan,
+        logins_as_of: None,
     }
 }
 

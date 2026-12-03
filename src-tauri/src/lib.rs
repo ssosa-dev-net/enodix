@@ -2677,8 +2677,10 @@ fn keep_plan(
     target: JobTarget,
     plan: impl FnOnce(&Workspace, &Profiles<'_>) -> Result<JobPlan, String>,
 ) -> Result<ShownPlan, String> {
-    // A lock while it is worked out keeps nothing of it (#96).
+    // A lock while it is worked out keeps nothing of it (#96), and a lock
+    // between its start and the job plans' forgetting runs no host of it.
     let as_of = plans.lock().locks();
+    let logins_as_of = manager.logins_generation();
     let kept = {
         let guard = shell.workspace();
         let workspace = guard.as_ref().ok_or("no workspace is open")?;
@@ -2689,6 +2691,7 @@ fn keep_plan(
             workspace: workspace.id().map(str::to_string),
             plan,
             target,
+            logins_as_of: Some(logins_as_of),
         }
     };
     let plan = kept.plan.clone();
@@ -2978,6 +2981,7 @@ async fn job_start(
         // The lines the pre-flight showed: a plan that sends others is
         // refused (#158).
         previewed,
+        logins_as_of: planned.logins_as_of,
         ..JobOptions::default()
     };
     // A start that would be refused keeps no run.

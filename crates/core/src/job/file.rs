@@ -21,9 +21,10 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::time::Instant;
 
+use super::held::JobLogins;
 use super::{
     HostResult, HostState, JobEvent, JobPlan, JobReport, PlannedFile, PlannedHost, SentFile,
-    PROGRESS_EVERY,
+    HOST_VAULT_LOCKED, PROGRESS_EVERY,
 };
 use crate::approvals::Approvals;
 use crate::files::{
@@ -38,8 +39,10 @@ const CANNOT_TELL: &str =
     "this device cannot say whether the file is there; tick overwrite to send it anyway";
 
 /// Runs the planned file job, reporting on `events`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn(
     plan: JobPlan,
+    logins: Arc<JobLogins>,
     overwrite: bool,
     parallel: usize,
     known_hosts: KnownHosts,
@@ -69,8 +72,10 @@ pub(super) fn spawn(
     let tasks: Vec<_> = plan
         .hosts
         .into_iter()
-        .map(|host| {
+        .enumerate()
+        .map(|(index, host)| {
             let named = (host.id.clone(), host.name.clone());
+            let login = (logins.clone(), index);
             let sender = Sender {
                 id: host.id.clone(),
                 events: events.clone(),
@@ -84,7 +89,7 @@ pub(super) fn spawn(
             };
             (
                 named,
-                tokio::spawn(sender.run(host, room.clone(), cancel.clone())),
+                tokio::spawn(sender.run(host, login, room.clone(), cancel.clone())),
             )
         })
         .collect();
@@ -232,6 +237,7 @@ pub(super) struct Ready {
 /// output (`doing` is "sending" or "fetching"), or why the host fails.
 pub(super) async fn open_link(
     host: &PlannedHost,
+    logins: &JobLogins,
     known_hosts: &KnownHosts,
     doing: &str,
 ) -> Result<(Ready, String), HostState> {
@@ -243,6 +249,12 @@ pub(super) async fn open_link(
     let connection = FileConnection::open_unattended(target, known_hosts.clone())
         .await
         .map_err(|error| failed(error.to_string()))?;
+    // A lock while it logged in (#96): the connection is not the
+    // manager's, so nothing refused it; it is closed before it is used.
+    if logins.locked() {
+        connection.close().await;
+        return Err(failed(HOST_VAULT_LOCKED.into()));
+    }
     let files = connection
         .start_files(host.work.definition.as_ref())
         .await
@@ -348,7 +360,8 @@ pub(super) async fn close_connection(connection: Option<Arc<FileConnection>>) {
 impl Sender {
     async fn run(
         mut self,
-        host: PlannedHost,
+        mut host: PlannedHost,
+        (logins, index): (Arc<JobLogins>, usize),
         room: Arc<Semaphore>,
         mut cancel: watch::Receiver<bool>,
     ) -> HostResult {
@@ -368,9 +381,17 @@ impl Sender {
         let Some(permit) = permit else {
             return self.finish(host, HostState::Cancelled, None);
         };
+        // Its login, just before it connects: none after a lock (#96).
+        match logins.take(index) {
+            Some(work) => host.work = work,
+            None => {
+                let reason = HOST_VAULT_LOCKED.into();
+                return self.finish(host, HostState::Failed { reason }, None);
+            }
+        }
         self.state(HostState::Connecting);
         let ready = tokio::select! {
-            ready = self.connect(&host) => ready,
+            ready = self.connect(&host, &logins) => ready,
             () = cancelled(&mut cancel) => Err(HostState::Cancelled),
         };
         let (state, bytes) = match ready {
@@ -384,9 +405,13 @@ impl Sender {
 
     /// Connects, reaches the host's files and, without overwrite, looks
     /// whether the file is there; the host's final state if it ends here.
-    async fn connect(&mut self, host: &PlannedHost) -> Result<Ready, HostState> {
+    async fn connect(
+        &mut self,
+        host: &PlannedHost,
+        logins: &JobLogins,
+    ) -> Result<Ready, HostState> {
         let remote = remote(host);
-        let (ready, said) = open_link(host, &self.known_hosts, "sending").await?;
+        let (ready, said) = open_link(host, logins, &self.known_hosts, "sending").await?;
         self.line(&said);
         if self.overwrite {
             return Ok(ready);

@@ -17,12 +17,17 @@ use enodix_core::credentials::{
     CredentialProfile, CredentialStore, MemoryStore, Moment, ProfileAuth, Profiles, VaultError,
     VaultLocker, VaultStatus, MAX_IDLE_LOCK_MINUTES,
 };
+use enodix_core::job::{self, HostState, JobEvent, HOST_VAULT_LOCKED};
 use enodix_core::preferences::Preferences;
 use enodix_core::session::{
-    HostWay, OpenOptions, ReconnectRefused, Reconnection, SessionEvents, SessionId, SessionManager,
-    SessionState, SessionTarget, SshAuth, SshTarget, TerminalSize, TypedLogin,
+    HostWay, OpenOptions, OutputOptions, ReconnectRefused, Reconnection, SessionEvents, SessionId,
+    SessionManager, SessionState, SessionTarget, SshAuth, SshTarget, TerminalSize, TypedLogin,
 };
 use enodix_core::workspace::{HostId, Workspace};
+use support::jobs::{
+    approved, folder as jobs_folder, follow, host_at, profile as job_profile, snippet,
+    Lab as JobLab, Ran,
+};
 use support::{
     next_prompt, next_state, output_ending_with, TestSshServer, PASSWORD, PROMPT, USERNAME,
 };
@@ -867,4 +872,405 @@ async fn a_sync_deletes_nothing_after_a_lock() {
         "{summary:?}"
     );
     assert!(remote.path().join("extra.cfg").exists());
+}
+
+// A running job (#96, part 3): its hosts that have not connected yet lose
+// their logins at the lock and fail without connecting; the host running
+// finishes.
+
+/// Long enough for any of these jobs.
+const JOB_WITHIN: Duration = Duration::from_secs(60);
+
+/// Runs `plan` one host at a time and locks (as the vault does, through
+/// the session manager) once a host's output shows `pausing`: the host
+/// running then, whose id comes back with the run.
+async fn locked_mid_run(
+    manager: &SessionManager,
+    plan: job::JobPlan,
+    pausing: &str,
+) -> (Ran, HostId) {
+    let options = job::JobOptions {
+        parallel: 1,
+        command_timeout: Duration::from_secs(20),
+        ..approved(&plan)
+    };
+    let started = job::start(manager, plan, options).unwrap();
+    let mut shown: std::collections::HashMap<HostId, String> = Default::default();
+    let mut running = None;
+    let ran = follow(started, JOB_WITHIN, |_, event| {
+        if let JobEvent::Output { host, text } = event {
+            let seen = shown.entry(host.clone()).or_default();
+            seen.push_str(text);
+            if running.is_none() && seen.contains(pausing) {
+                manager.forget_logins();
+                running = Some(host.clone());
+            }
+        }
+    })
+    .await;
+    (ran, running.expect("a host paused"))
+}
+
+/// The host running at the lock finished; every other one failed without
+/// connecting, saying the vault was locked.
+fn only_the_running_host_ran(ran: &Ran, running: &HostId) {
+    assert_eq!(ran.report.hosts.len(), 2);
+    for host in &ran.report.hosts {
+        if host.id == *running {
+            assert_eq!(host.state, HostState::Done, "{}", host.output);
+            continue;
+        }
+        assert_eq!(ran.failure(host.id.as_str()), HOST_VAULT_LOCKED);
+        let states = &ran.states()[&host.id];
+        assert!(
+            !states.contains(&HostState::Connecting),
+            "{} connected: {states:?}",
+            host.id
+        );
+    }
+}
+
+/// The profile `lab` with `enable_secret`.
+fn enabling(enable_secret: &str) -> CredentialProfile {
+    CredentialProfile {
+        enable_secret: Some(enable_secret.into()),
+        ..job_profile("lab", USERNAME)
+    }
+}
+
+/// A host on the serial port `port` that answers its login from `lab`.
+fn console_host(port: &str) -> String {
+    format!(
+        "address: 192.0.2.10\nplatform: ios\nprotocol: serial\nserial:\n  port: {port}\nanswer_login: true\ncredential_profile: lab\n"
+    )
+}
+
+#[tokio::test]
+async fn a_lock_mid_job_stops_the_telnet_hosts_still_waiting() {
+    use support::telnet::{TestTelnetServer, ENABLE_SECRET};
+    let device = TestTelnetServer::start().await;
+    let telnet = host_at(
+        device.port(),
+        "ios",
+        "protocol: telnet\nanswer_login: true\n",
+    );
+    let lab = JobLab::new(&[
+        ("Site/t1.yaml", telnet.clone()),
+        ("Site/t2.yaml", telnet),
+        ("_snippets.yaml", "Pause: pause 1500\n".into()),
+    ]);
+    lab.put(enabling(ENABLE_SECRET));
+    let plan = lab.plan(&jobs_folder("Site"), &snippet("Pause"));
+    assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+
+    let (ran, running) = locked_mid_run(&support::manager(), plan, "pause 1500").await;
+
+    only_the_running_host_ran(&ran, &running);
+    assert_eq!(device.logins().len(), 1, "the waiting host never logged in");
+    assert_eq!(device.enables().len(), 1);
+}
+
+#[tokio::test]
+async fn a_lock_mid_job_stops_the_serial_hosts_still_waiting() {
+    use support::console::{TestConsole, ENABLE_SECRET};
+    use support::serial::VirtualSerialPorts;
+    let ports = VirtualSerialPorts::new();
+    let consoles = [
+        TestConsole::start(ports.add("COM3", "USB Serial Port")),
+        TestConsole::start(ports.add("COM4", "USB Serial Port")),
+    ];
+    let lab = JobLab::new(&[
+        ("Site/sw1.yaml", console_host("COM3")),
+        ("Site/sw2.yaml", console_host("COM4")),
+        ("_snippets.yaml", "Pause: pause 1500\n".into()),
+    ]);
+    lab.put(enabling(ENABLE_SECRET));
+    let plan = lab.plan(&jobs_folder("Site"), &snippet("Pause"));
+    assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+    let manager = SessionManager::with_serial_ports(
+        support::known_hosts(),
+        OutputOptions::default(),
+        Arc::new(ports.clone()),
+    );
+
+    let (ran, running) = locked_mid_run(&manager, plan, "pause 1500").await;
+
+    only_the_running_host_ran(&ran, &running);
+    let logins: Vec<usize> = consoles.iter().map(|c| c.logins().len()).collect();
+    let ran_on = usize::from(running.as_str() != "Site/sw1.yaml");
+    assert_eq!(logins[ran_on], 1, "{logins:?}");
+    assert_eq!(logins[1 - ran_on], 0, "the waiting host never logged in");
+    assert_eq!(consoles[ran_on].logouts(), 1, "the running host logged out");
+}
+
+#[tokio::test]
+async fn a_lock_mid_job_stops_the_ssh_hosts_still_waiting() {
+    let r1 = TestSshServer::start_device("r1").await;
+    let r2 = TestSshServer::start_device("r2").await;
+    let lab = JobLab::new(&[
+        ("Site/r1.yaml", host_at(r1.port(), "frr", "")),
+        ("Site/r2.yaml", host_at(r2.port(), "frr", "")),
+        ("_snippets.yaml", "Slow: slowly 150 abcdefghij\n".into()),
+    ]);
+    let plan = lab.plan(&jobs_folder("Site"), &snippet("Slow"));
+    assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+
+    let (ran, running) = locked_mid_run(&support::manager(), plan, "slowly 150").await;
+
+    only_the_running_host_ran(&ran, &running);
+    let (ran_on, waited) = if running.as_str() == "Site/r1.yaml" {
+        (&r1, &r2)
+    } else {
+        (&r2, &r1)
+    };
+    assert_eq!(ran_on.logins(), 1);
+    assert_eq!(waited.logins(), 0, "the waiting host never logged in");
+}
+
+/// The record of a job keeps no telnet or serial login answers: dropping
+/// a plan's logins drops them too (#96).
+#[test]
+fn a_plans_logins_include_its_consoles_login_answers() {
+    let lab = JobLab::new(&[
+        (
+            "t1.yaml",
+            host_at(9, "ios", "protocol: telnet\nanswer_login: true\n"),
+        ),
+        ("sw1.yaml", console_host("COM3")),
+        ("_snippets.yaml", "Size: size\n".into()),
+    ]);
+    let mut plan = lab.plan(&jobs_folder(""), &snippet("Size"));
+    assert_eq!(plan.hosts.len(), 2, "{:?}", plan.skipped);
+    for host in &plan.hosts {
+        let mut alone = plan.clone();
+        alone.hosts.retain(|other| other.id == host.id);
+        assert!(alone.holds_logins(), "{} holds its answers", host.id);
+    }
+    plan.forget_logins();
+    assert!(!plan.holds_logins());
+}
+
+/// A job planned before a lock and started after it (the lock had counted
+/// but not yet dropped the plans) connects to nothing (#96).
+#[tokio::test]
+async fn a_job_planned_before_a_lock_connects_to_nothing_after_it() {
+    use support::telnet::TestTelnetServer;
+    let device = TestTelnetServer::start().await;
+    let ssh = TestSshServer::start_device("r1").await;
+    let lab = JobLab::new(&[
+        (
+            "Site/t1.yaml",
+            host_at(
+                device.port(),
+                "ios",
+                "protocol: telnet\nanswer_login: true\n",
+            ),
+        ),
+        ("Site/r1.yaml", host_at(ssh.port(), "frr", "")),
+        ("_snippets.yaml", "Size: size\n".into()),
+    ]);
+    let manager = support::manager();
+    let as_of = manager.logins_generation();
+    let plan = lab.plan(&jobs_folder("Site"), &snippet("Size"));
+    assert_eq!(plan.hosts.len(), 2, "{:?}", plan.skipped);
+
+    manager.forget_logins();
+
+    let options = job::JobOptions {
+        logins_as_of: Some(as_of),
+        ..approved(&plan)
+    };
+    let started = job::start(&manager, plan, options).unwrap();
+    let ran = follow(started, JOB_WITHIN, |_, _| {}).await;
+    for host in &ran.report.hosts {
+        assert_eq!(ran.failure(host.id.as_str()), HOST_VAULT_LOCKED);
+    }
+    assert!(device.logins().is_empty());
+    assert_eq!(ssh.logins(), 0);
+}
+
+/// The same for a job that sends a file: the host never connects.
+#[tokio::test]
+async fn a_file_job_planned_before_a_lock_sends_nothing_after_it() {
+    let server = TestSshServer::start().await;
+    let remote = TempDir::new().unwrap();
+    fs::create_dir(remote.path().join("images")).unwrap();
+    server.serve_sftp(remote.path());
+    let lab = JobLab::new(&[
+        (
+            "_platforms.yaml",
+            "imaging:\n  prompt: '#'\n  file_folder: /images\n".into(),
+        ),
+        ("r1.yaml", host_at(server.port(), "imaging", "")),
+    ]);
+    let local = lab.folder("local").join("image.bin");
+    fs::write(&local, b"an image").unwrap();
+    let manager = support::manager();
+    let as_of = manager.logins_generation();
+    let plan = lab.plan(
+        &jobs_folder(""),
+        &job::JobStep::SendFile {
+            file: local.to_string_lossy().into_owned(),
+            destination: String::new(),
+            overwrite: false,
+        },
+    );
+    assert_eq!(plan.hosts.len(), 1, "{:?}", plan.skipped);
+
+    manager.forget_logins();
+
+    let options = job::JobOptions {
+        logins_as_of: Some(as_of),
+        ..approved(&plan)
+    };
+    let started = job::start(&manager, plan, options).unwrap();
+    let ran = follow(started, JOB_WITHIN, |_, _| {}).await;
+    assert_eq!(ran.failure("r1.yaml"), HOST_VAULT_LOCKED);
+    assert_eq!(server.logins(), 0);
+    assert!(!remote.path().join("images/image.bin").exists());
+}
+
+/// A file job's host whose login was under way at the lock: its
+/// connection is not the session manager's, so it is closed once logged
+/// in, and nothing is sent (#96).
+#[tokio::test]
+async fn a_file_job_logging_in_at_a_lock_sends_nothing() {
+    use support::{Misbehaviour, Stage};
+    let server = TestSshServer::start().await;
+    let remote = TempDir::new().unwrap();
+    fs::create_dir(remote.path().join("images")).unwrap();
+    server.serve_sftp(remote.path());
+    server.quirks().misbehave_at(
+        Stage::Login,
+        Misbehaviour::Pause(Duration::from_millis(1500)),
+    );
+    let lab = JobLab::new(&[
+        (
+            "_platforms.yaml",
+            "imaging:\n  prompt: '#'\n  file_folder: /images\n".into(),
+        ),
+        ("r1.yaml", host_at(server.port(), "imaging", "")),
+    ]);
+    let local = lab.folder("local").join("image.bin");
+    fs::write(&local, b"an image").unwrap();
+    let manager = support::manager();
+    let plan = lab.plan(
+        &jobs_folder(""),
+        &job::JobStep::SendFile {
+            file: local.to_string_lossy().into_owned(),
+            destination: String::new(),
+            overwrite: false,
+        },
+    );
+    assert_eq!(plan.hosts.len(), 1, "{:?}", plan.skipped);
+    let options = approved(&plan);
+    let started = job::start(&manager, plan, options).unwrap();
+    let ran = follow(started, JOB_WITHIN, |_, event| {
+        if let JobEvent::State {
+            state: HostState::Connecting,
+            ..
+        } = event
+        {
+            manager.forget_logins();
+        }
+    })
+    .await;
+    assert_eq!(ran.failure("r1.yaml"), HOST_VAULT_LOCKED);
+    assert!(!remote.path().join("images/image.bin").exists());
+}
+
+/// Plans fetching `/config.txt` from a test server into a folder, and
+/// starts it with `logins_as_of`, locking at `Connecting` if `at_login`.
+/// The run, and the folder fetched into.
+async fn fetch_with_a_lock(at_login: bool) -> (Ran, TempDir) {
+    use support::{Misbehaviour, Stage};
+    let server = TestSshServer::start().await;
+    let remote = TempDir::new().unwrap();
+    fs::write(remote.path().join("config.txt"), b"hostname r1").unwrap();
+    server.serve_sftp(remote.path());
+    if at_login {
+        server.quirks().misbehave_at(
+            Stage::Login,
+            Misbehaviour::Pause(Duration::from_millis(1500)),
+        );
+    }
+    let lab = JobLab::new(&[(
+        "r1.yaml",
+        format!(
+            "address: 127.0.0.1\nport: {}\ncredential_profile: lab\n",
+            server.port()
+        ),
+    )]);
+    let into = TempDir::new().unwrap();
+    let manager = support::manager();
+    let as_of = manager.logins_generation();
+    let plan = lab.plan(
+        &jobs_folder(""),
+        &job::JobStep::FetchFile {
+            path: "/config.txt".into(),
+            folder: into.path().to_string_lossy().into_owned(),
+            overwrite: false,
+        },
+    );
+    assert_eq!(plan.hosts.len(), 1, "{:?}", plan.skipped);
+    if !at_login {
+        manager.forget_logins();
+    }
+    let options = job::JobOptions {
+        logins_as_of: Some(as_of),
+        ..approved(&plan)
+    };
+    let started = job::start(&manager, plan, options).unwrap();
+    let ran = follow(started, JOB_WITHIN, |_, event| {
+        if let JobEvent::State {
+            state: HostState::Connecting,
+            ..
+        } = event
+        {
+            if at_login {
+                manager.forget_logins();
+            }
+        }
+    })
+    .await;
+    (ran, into)
+}
+
+/// Nothing is fetched to the folder (only a folder per host may be there).
+fn fetched_nothing(into: &TempDir) {
+    for entry in walk(into.path()) {
+        assert!(entry.is_dir(), "{} was fetched", entry.display());
+    }
+}
+
+fn walk(folder: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(walk(&path));
+        }
+        found.push(path);
+    }
+    found
+}
+
+/// A fetch job planned before a lock and started after it connects to
+/// nothing (#96).
+#[tokio::test]
+async fn a_fetch_job_planned_before_a_lock_fetches_nothing_after_it() {
+    let (ran, into) = fetch_with_a_lock(false).await;
+    assert_eq!(ran.failure("r1.yaml"), HOST_VAULT_LOCKED);
+    let states = &ran.states()[&HostId::new("r1.yaml")];
+    assert!(!states.contains(&HostState::Connecting), "{states:?}");
+    fetched_nothing(&into);
+}
+
+/// A fetch job's host whose login was under way at the lock: its
+/// connection is closed once logged in, and nothing is fetched (#96).
+#[tokio::test]
+async fn a_fetch_job_logging_in_at_a_lock_fetches_nothing() {
+    let (ran, into) = fetch_with_a_lock(true).await;
+    assert_eq!(ran.failure("r1.yaml"), HOST_VAULT_LOCKED);
+    fetched_nothing(&into);
 }

@@ -31,8 +31,9 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, watch, Semaphore};
 
 use super::file::{await_outcome, cancelled, close_connection, failed, open_link, Tick};
-use super::PlannedHost;
+use super::held::JobLogins;
 use super::{FetchedFile, HostResult, HostState, JobEvent, JobPlan, JobReport, PlanError};
+use super::{PlannedHost, HOST_VAULT_LOCKED};
 use crate::files::{hash_file, Outcome, Partial, Transfer, Transfers};
 use crate::known_hosts::KnownHosts;
 use crate::workspace::HostId;
@@ -251,6 +252,7 @@ fn land(work: &FetchWork, name: &str, overwrite: bool) -> Result<Landing, String
 /// Runs the planned fetch job, reporting on `events`.
 pub(super) fn spawn(
     plan: JobPlan,
+    logins: Arc<JobLogins>,
     overwrite: bool,
     parallel: usize,
     known_hosts: KnownHosts,
@@ -268,8 +270,10 @@ pub(super) fn spawn(
     let tasks: Vec<_> = plan
         .hosts
         .into_iter()
-        .map(|host| {
+        .enumerate()
+        .map(|(index, host)| {
             let named = (host.id.clone(), host.name.clone());
+            let login = (logins.clone(), index);
             let fetcher = Fetcher {
                 id: host.id.clone(),
                 events: events.clone(),
@@ -280,7 +284,7 @@ pub(super) fn spawn(
             };
             (
                 named,
-                tokio::spawn(fetcher.run(host, room.clone(), cancel.clone())),
+                tokio::spawn(fetcher.run(host, login, room.clone(), cancel.clone())),
             )
         })
         .collect();
@@ -325,7 +329,8 @@ struct Fetcher {
 impl Fetcher {
     async fn run(
         mut self,
-        host: PlannedHost,
+        mut host: PlannedHost,
+        (logins, index): (Arc<JobLogins>, usize),
         room: Arc<Semaphore>,
         mut cancel: watch::Receiver<bool>,
     ) -> HostResult {
@@ -336,9 +341,14 @@ impl Fetcher {
         let Some(permit) = permit else {
             return self.finish(host, HostState::Cancelled, None);
         };
+        // Its login, just before it connects: none after a lock (#96).
+        match logins.take(index) {
+            Some(work) => host.work = work,
+            None => return self.finish(host, failed(HOST_VAULT_LOCKED.into()), None),
+        }
         self.state(HostState::Connecting);
         let opened = tokio::select! {
-            opened = open_link(&host, &self.known_hosts, "fetching") => opened,
+            opened = open_link(&host, &logins, &self.known_hosts, "fetching") => opened,
             () = cancelled(&mut cancel) => Err(HostState::Cancelled),
         };
         let (state, fetched) = match opened {
