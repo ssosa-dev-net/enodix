@@ -924,8 +924,6 @@ pub(super) struct Claims {
     /// both see the same free room.
     gate: tokio::sync::Mutex<()>,
     list: Mutex<Vec<Claim>>,
-    /// How many transfers of the host run now.
-    active: std::sync::atomic::AtomicUsize,
 }
 
 struct Claim {
@@ -1436,7 +1434,6 @@ impl Transfers {
             keep: keep.clone(),
         });
         let claims = entry.claims.clone();
-        claims.active.fetch_add(1, Ordering::AcqRel);
         let generation = entry.generation;
         let closes = entry.closes;
         let engine = self.clone();
@@ -1446,13 +1443,12 @@ impl Transfers {
                 &link,
                 &queued.transfer,
                 &queued.status,
-                (cancel, cancelled),
+                cancelled,
                 keep,
                 (claims.clone(), queued.id),
             )
             .await;
             claims.release(queued.id);
-            claims.active.fetch_sub(1, Ordering::AcqRel);
             let protocol = link.protocol();
             let gone = matches!(&outcome, Outcome::Failed { error, .. } if error.connection_gone());
             let refused =
@@ -1584,7 +1580,7 @@ async fn run(
     link: &Link,
     transfer: &Transfer,
     status: &watch::Sender<Status>,
-    (stop, cancel): (Arc<watch::Sender<bool>>, watch::Receiver<bool>),
+    cancel: watch::Receiver<bool>,
     keep: Arc<AtomicBool>,
     claims: (Arc<Claims>, TransferId),
 ) -> Outcome {
@@ -1593,37 +1589,10 @@ async fn run(
         total: Mutex::new(None),
         keep,
         claims,
-        touched: Mutex::new(std::time::Instant::now()),
     };
     let local = transfer.local.as_path();
     let remote = transfer.remote.as_str();
     let checking = cancel.clone();
-    // Over SFTP the connection's stall rule counts every byte the device
-    // sends, the other transfers' too, so a transfer the device never
-    // answers would never stall while the others move. While others run, a
-    // transfer that makes no progress for four stall limits is stopped
-    // here (#167); the limit is long because a transfer waiting for the
-    // answers to its last writes shows no progress, and shares the link.
-    let stalled = AtomicBool::new(false);
-    let idle_limit = match &link.inner {
-        LinkInner::Sftp { sftp, .. } => Some(sftp.stall_limit() * 4),
-        LinkInner::Scp(_) => None,
-    };
-    let watchdog = async {
-        let Some(limit) = idle_limit else {
-            return std::future::pending::<()>().await;
-        };
-        let tick = (limit / 20).clamp(Duration::from_millis(5), Duration::from_millis(250));
-        loop {
-            tokio::time::sleep(tick).await;
-            let others = progress.claims.0.active.load(Ordering::Acquire) > 1;
-            if others && progress.idle() >= limit {
-                stalled.store(true, Ordering::Release);
-                stop.send_replace(true);
-                return std::future::pending::<()>().await;
-            }
-        }
-    };
     let transferring = async {
         match (&link.inner, transfer.direction) {
             (LinkInner::Sftp { sftp, .. }, Direction::Upload) => {
@@ -1642,19 +1611,7 @@ async fn run(
             }
         }
     };
-    let outcome = tokio::select! {
-        outcome = transferring => outcome,
-        () = watchdog => unreachable!("the watchdog never ends"),
-    };
-    let outcome = match outcome {
-        Outcome::Cancelled { partial } if stalled.load(Ordering::Acquire) => Outcome::Failed {
-            error: TransferError::Stalled {
-                after: idle_limit.unwrap_or_default(),
-            },
-            partial,
-        },
-        outcome => outcome,
-    };
+    let outcome = transferring.await;
     // Over SFTP the time is set once the file is in place; over SCP the
     // protocol carried it (an upload) or it is set from what came (a
     // download), inside the functions above.
@@ -1745,33 +1702,20 @@ struct Progress<'a> {
     total: Mutex<Option<u64>>,
     keep: Arc<AtomicBool>,
     claims: (Arc<Claims>, TransferId),
-    /// When the transfer last moved: the clock of its own stall rule.
-    touched: Mutex<std::time::Instant>,
 }
 
 impl Progress<'_> {
-    fn touch(&self) {
-        *self.touched.lock().unwrap() = std::time::Instant::now();
-    }
-
-    /// How long the transfer has made no progress.
-    fn idle(&self) -> Duration {
-        self.touched.lock().unwrap().elapsed()
-    }
-
     /// Whether a stop now keeps the partial file.
     fn keeping(&self) -> bool {
         self.keep.load(Ordering::Acquire)
     }
 
     fn total(&self, total: Option<u64>) {
-        self.touch();
         *self.total.lock().unwrap() = total;
         self.moved(0);
     }
 
     fn moved(&self, done: u64) {
-        self.touch();
         self.claims.0.advance(self.claims.1, done);
         let total = *self.total.lock().unwrap();
         self.status.send_replace(Status::Running { done, total });
@@ -1801,13 +1745,11 @@ impl Progress<'_> {
     }
 
     fn connecting(&self) {
-        self.touch();
         self.status.send_replace(Status::Connecting);
     }
 
     /// Only an upload with a check shows as being checked.
     fn verifying(&self) {
-        self.touch();
         self.status.send_replace(Status::Verifying);
     }
 }

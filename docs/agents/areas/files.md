@@ -1278,10 +1278,11 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   codes are asked one after another); the box raises it, with a note.
 - Same path: `same_local` compares local paths without case on Windows; a
   download's local file excludes any other transfer of that file. The stall
-  rule of SFTP is still the connection's (bytes from any transfer), so
-  `run` adds a watchdog per transfer: no `moved`, `total`, `connecting` or
-  `verifying` for twice the stall limit stops it (the cancel path) and it
-  fails as `Stalled` with its partial file dealt with.
+  rule of SFTP stays the connection's (bytes from any transfer): a stuck
+  request waits until the other transfers have finished and then hits the
+  shared stall limit. There is no per-transfer clock (one was tried and
+  failed healthy transfers: a slow close or flush, the rename steps, a slow
+  open).
 - Free space: `Claims` (per host) holds each running upload's still-needed
   bytes per folder; `Progress::room` asks `free_bytes` under a gate (one
   check at a time) and fails when `free < needed + others`, then registers
@@ -1306,9 +1307,8 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   once in `file_tab_transfers.rs`. The SFTP suites that assert a waiting
   order set `set_parallel(.., 1)`; the SCP ones keep the default 1. The
   smoke sets the box to 1 for its waiting step and back to 3. Not verified: a real device that limits sessions
-  (the fall back is tested with a `Connect` that refuses; the per-transfer
-  watchdog has no test: the test server answers one request at a time, so a
-  transfer cannot be stuck while the others move).
+  (the fall back is tested with a `Connect` that refuses; the shared stall rule
+  is tested in `transfers.rs`).
 
 
 - Security review (2026-11-22): a local file name from the device goes
