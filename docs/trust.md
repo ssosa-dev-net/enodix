@@ -40,6 +40,10 @@ name](#the-move-from-the-former-name).
   the engine with that sign-in off, and the connection has not been seen
   since; what that rests on, and what is still open, is under "The
   window" below.
+- It listens on the network only while you run its TFTP server, which
+  you start by hand for one folder, on one address, for a limited time,
+  and which answers only the devices of your open sessions unless you say
+  otherwise. Nothing in a workspace or a job can start it.
 - There is no telemetry, no account, no cloud service and no crash
   reporting.
 - The app trusts every program that runs under your Windows account, as an
@@ -694,6 +698,7 @@ with other text, at most 1024 bytes at once).
 | A tunnel for a script                  | A script, through `enodix-cli tunnel`                                | Listens on `127.0.0.1`; reaches the device through the jump hosts |
 | A system ssh tab behind jump hosts     | You, with **Open with the system ssh**                                | Each jump host in turn; a port on `127.0.0.1` that takes one connection, to the device through the last one |
 | A port forward                         | You, by opening a session to a host that sets `forwards`             | Listens on `127.0.0.1` (or `::1`) only; reaches what the device reaches |
+| The TFTP server                        | You, with **Start** in its panel                                      | Listens on the address you chose (UDP, port 69 by default), for 30 minutes unless you say otherwise, at most 2 hours; answers only the open sessions' devices unless you tick **Answer any address** |
 | The Python setup                       | You, after confirming its list                                        | The package index, only for libraries you ticked               |
 | A web link, a release's page           | You, with a click                                                     | Your web browser opens it, not the app                         |
 | The SSH agent                          | You, with a profile that uses it                                      | The agent on this computer (a pipe, not the network)           |
@@ -784,6 +789,71 @@ the device until a program connects; then the device opens the connection, as
 computer can connect to its port**, and reach through the device whatever the
 device can reach. A workspace from someone else can set forwards: read it
 first (below).
+
+### The TFTP server
+
+The one port the app can open to the network (#137), for devices that can
+only fetch a file over TFTP or send one with `copy running-config tftp:`
+([Files on a device](guide/files.md#a-tftp-server-for-devices-that-fetch-files)).
+It is off until you start it with **Start** in its panel, which only the
+palette's **TFTP server** and the status line open: no workspace file, job,
+script or `enodix-cli` command can start one, and no setting names it. It
+then:
+
+- listens on one address you chose among this computer's (UDP; port 69
+  unless you change it), serving one folder. On Windows the port is bound
+  exclusively (`SO_EXCLUSIVEADDRUSE`): no other program can bind it beside
+  the server and take its requests;
+- stops by itself after its time limit (30 minutes unless you change it,
+  2 hours at most), or when you click **Stop** in the status line, where it
+  shows for as long as it listens, in every window; quitting the app
+  stops it too, and removes the uploads going on;
+- answers only the addresses of the devices of the sessions open in the
+  app (their names resolved, looked at again every 2 seconds) unless you
+  tick **Answer any address**. Any other address gets no reply at all,
+  so the server does not show itself to it. Such requests are counted
+  apart (they use none of the allowed addresses' share of the limits
+  below) and the first of each 10 seconds is logged;
+- is read only unless you tick **Let devices send files**. Then a file is
+  only ever created, in the folder or a folder in it that exists, never
+  replacing one (`name (2)`), at most 64 MB each and 1 GB and 200 files
+  in all for one server, and only if the disk has room for it (its
+  announced size, or 64 MB, and 16 MB more). An upload is written as
+  `<name>.enodix-partial` and given its name only once whole; it is
+  removed if the upload fails, the server stops or the app quits. The
+  server removes only the partial files it is writing, which it records,
+  through the folder it holds open; one left by a run that was killed is
+  listed in the log when a server next starts, never deleted (a file of
+  yours may end the same way). Nothing else of the folder is touched;
+- refuses any name that would leave the folder (`..`, an absolute path, a
+  drive, `\\server`, a stream after `:`, a link or junction on the way),
+  that Windows keeps for a device (`CON`, `NUL`, `COM1`), or that holds a
+  character that shows as nothing or turns the text around, on every
+  system alike. The check is made on what is opened, not on a path looked
+  at beforehand: on Windows each folder on the way and the file are opened
+  as themselves, never followed (a reparse point, so a link or junction,
+  is refused), the folders stay open so that none can be swapped
+  meanwhile, and the final path of each handle must be inside the folder;
+  on Unix each folder is opened from the one before it and the file from
+  its folder, none through a symbolic link;
+- carries at most 16 transfers at once and 4 from one address, drops
+  requests past 30 per address in 10 seconds (and past 100 a second in
+  all) unanswered, gives up a device that stops answering after a minute
+  at most and any transfer after an hour, holds one block per transfer
+  (8192 bytes at most) and keeps the last 500 lines of its log;
+- logs every request in its panel (but those from addresses not allowed,
+  above): the address and port, the file, and what came of it. The log
+  is kept in memory only, and goes with the app.
+
+TFTP has no login and no encryption: anyone on the network path sees the
+files it carries, and an address can be forged on a network that does not
+prevent it, so a device that answers to an allowed address can fetch
+what the folder holds while the server runs. Serve a folder that holds
+only what the devices need, and stop the server when they have it.
+
+The app adds no firewall rule. The first time it listens on an address
+of the network, Windows Firewall may ask whether to let enodix use it;
+the server works only on the kinds of network you allow.
 
 ### The window
 
@@ -977,9 +1047,12 @@ check imports nothing before it has taken that folder off Python's path.
 - It never uploads your inventory, your logins, session output or
   configs. Device output leaves the computer only if you copy it, or a
   script of yours sends it.
-- It opens no port reachable from the network. The only listening sockets
-  are the credential agent's pipe (your account only), a script's tunnel
-  ports, the port forwards of open sessions and the one-connection port of a
+- It opens no port reachable from the network unless you start the TFTP
+  server, and then only that one, on the address you chose, until you stop
+  it or its time limit ends (see [The TFTP server](#the-tftp-server));
+  nothing else can start it. The other listening sockets are the
+  credential agent's pipe (your account only), a script's tunnel ports,
+  the port forwards of open sessions and the one-connection port of a
   system ssh tab behind jump hosts (all on `127.0.0.1`; a forward may use
   `::1`).
 - It does not forward X11 to devices, nor ports from a device back to this
@@ -1087,6 +1160,13 @@ check imports nothing before it has taken that folder off Python's path.
   gives it, so a name that could leave the folder you chose (`..\`, a
   drive, `\\server`) or that Windows cannot hold is refused: rename it on
   the device first.
+- **The TFTP server while it runs.** TFTP has no login and no
+  encryption. Whoever can send from an allowed address (or any address,
+  if you ticked it), forged or not, can fetch every file of the served
+  folder, and, if you let devices send files, add files to it (never
+  replace one; at most 1 GB and 200 files); anyone on the path sees what
+  is carried. Serve only what
+  the devices need, and stop it when they have it.
 - **Tunnel and forward ports.** While a script's tunnel runs, or a
   session's port forward is open, anyone on this computer can use its ports
   (see above). A system ssh tab behind jump hosts listens for one

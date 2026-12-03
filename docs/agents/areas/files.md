@@ -1126,3 +1126,128 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   `Component::Normal`. A Unix device can list a name with a backslash,
   which on Windows would leave the folder or name a share. Test:
   `file_tab_transfers.rs` `names_that_cannot_be_files_are_refused_before_anything_is_added`.
+
+## TFTP server (#137, part 1 of the epic: TFTP; FTP and SFTP to follow)
+
+- Core: `src/serve.rs` (`Peers::{Any, Only, OpenSessions(SessionManager)}`,
+  `PEERS_REFRESH` 2 s, `AllowedPeers`), `src/serve/tftp.rs`
+  (`TftpServer::start(TftpOptions) -> Result<_, TftpStartError>`,
+  `address()`, `status() -> TftpStatus`, `changes()` (a `watch` of a
+  revision), `listening()`, `stop()` (returns once the port is closed and
+  every transfer ended, devices told with an error packet), `stopped()`;
+  dropping it stops it), `src/serve/names.rs` (request name to path:
+  `parts` refuses empty, >255 bytes, control chars, a leading `/` or `\`,
+  any `:`, `..`, `.`/empty parts, Windows specials
+  (`workspace::forbidden_in_file_names`, `is_device_name`), a trailing dot
+  or space, more than 8 folders; `walk` refuses a symlink or any reparse
+  point (junction) on the way; the opened file is canonicalized again and
+  must start with the canonical root; uploads `create_new`, `name (n).ext`
+  up to 99, only into existing folders), `src/serve/addresses.rs`
+  (`machine_addresses()` via `GetAdaptersAddresses` (windows-sys
+  `Win32_NetworkManagement_IpHelper`/`Ndis`, added features, no new crate)
+  or `getifaddrs`, IPv6 link-local dropped, loopback last;
+  `address_facing(ip)` connects a UDP socket (sends nothing) and reads its
+  local address; `resolve_host`). `SessionManager::device_hosts()`: the
+  open SSH/telnet/raw/system ssh sessions' device hosts (not jump hosts).
+- Limits (constants in `tftp.rs`): time limit default 30 min, max 2 h
+  (cut); upload default and shell's cap 64 MiB (`MAX_UPLOAD` 1 GiB for the
+  API); 16 transfers, 4 per address (more: error 0 "busy"; an upload
+  gives its per-address place back once its last ACK is sent, before the
+  dally for a repeat; a request finding the cap full yields a few times
+  first, so transfers whose last ACK already came end; `Link::hear`
+  listens at once: awaiting a plain interval's first tick, which tokio
+  rounds up to the next ms, left a transfer deaf and failed back-to-back
+  fetches busy on Linux); 30 requests
+  per address per 10 s and 100/s in all (more: dropped unanswered, counted
+  in `dropped`, one log line per address per window); blksize up to 8192
+  (8..65464 accepted, answered capped), timeout option 1..10 s (else not
+  acknowledged), tsize answered on read, checked against the cap on write;
+  5 retries; log 500 lines. A request from an address not allowed gets no
+  reply (logged). `netascii` served as octet; `mail` refused (error 4).
+  Each transfer has its own socket on the server's address, connected to
+  the device (others' packets never seen). The main socket's receive
+  errors (Windows' `WSAECONNRESET` after an error reply to a closed port,
+  an oversized datagram) are skipped; 100 in a row end it as `Failed`.
+- Shell: `src-tauri/src/tftp.rs` (`TftpServers`, one at a time, the last
+  kept stopped for its log): `tftp_offer` (addresses, `suggested`: facing
+  an open session's device and not loopback, else the first non-loopback;
+  `devices`; defaults), `tftp_start {folder, address, port, minutes,
+  allowWrite, anyAddress}` (refused while one listens; `anyAddress` false
+  = `Peers::OpenSessions`), `tftp_status`, `tftp_stop`; event
+  `tftp-changed` at most every 250 ms while it runs, and once after.
+  Nothing else calls `TftpServer::start`: not workspaces, jobs, scripts or
+  `enodix-cli`.
+- Interface: `lib/tftp.svelte.ts` (store, `followTftp`, `refreshTftp`),
+  `lib/TftpPanel.svelte` (`[data-dialog=tftp]`; form `[data-tftp-form]`
+  with `tftp-folder`, `[data-tftp-browse]`, `tftp-address` (select),
+  `tftp-port`, `tftp-minutes`, `tftp-any-address`, `tftp-allow-write`,
+  `[data-tftp-loopback]`, `[data-tftp-devices]`, `[data-tftp-start]`,
+  `[data-tftp-error]`; running `[data-tftp-running=<a:p>]`,
+  `[data-tftp-peers]`, `[data-tftp-left]`, `[data-tftp-panel-stop]`;
+  `[data-tftp-ended=timeUp|stopped|failed]`; log `[data-tftp-log]`, rows
+  `[data-tftp-log-row=<file>][data-tftp-outcome=inProgress|sent|received|refused|failed]`
+  newest first; `[data-tftp-close]`), `lib/TftpStatusItem.svelte` in
+  `StatusLine` (`window.md`). Palette `tftp-server` ("TFTP server"), App's
+  `tftpPanel`.
+- Tests: `tests/tftp_server.rs` (20: fetch, whole blocks, empty file,
+  subfolder, options, uploads refused by default, never replacing, into
+  existing folders only, size cap announced and not, names outside and
+  device names, junction/symlink, address not allowed, open sessions
+  followed (telnet test device), time limit and its cap, stop ends a
+  transfer, a silent device given up and its upload removed, per-address
+  cap, flood rate, bad packets, missing folder and taken port, machine
+  addresses), `serve::names` unit test, `src-tauri/src/tests/tftp.rs`,
+  `src/lib/TftpPanel.test.ts`, smoke `tftpServer` (127.0.0.1:22740 with
+  any address, fetch, a `..` name refused, both in the log, Stop in the
+  status line, then no reply).
+- Verified: the core, shell and interface tests on Windows. Not verified:
+  the smoke part (not run in this change), a real device (IOS `copy
+  tftp:`), Linux (port 69 needs `CAP_NET_BIND_SERVICE`; the error says to
+  pick a port above 1023), the Windows Firewall prompt on a real network
+  address, IPv6 in use.
+- Known limits: names resolved for `OpenSessions` are each given 2 s; a
+  device behind a jump host is allowed by its address, which may not be
+  where its packets come from (NAT): tick "any address" then. The log is in
+  memory only.
+- Review fixes (Opus review of the first commit): uploads are capped in
+  all per server (`max_total_upload` 1 GiB, `max_upload_files` 200; a
+  `Share` of the totals is taken per upload and given back if it fails)
+  and need the disk's room (`names::free_space`: `GetDiskFreeSpaceExW` /
+  `statvfs`; the announced or largest size, capped by what is left, plus
+  `FREE_SPACE_MARGIN` 16 MiB). Opening is by handle (`names::platform`):
+  Windows opens each folder with `FILE_FLAG_OPEN_REPARSE_POINT |
+  BACKUP_SEMANTICS` and share read/write only (no delete: not renamed or
+  swapped while held), refuses reparse points, and checks
+  `GetFinalPathNameByHandleW` against the canonical root for the last
+  folder, the opened file and each created file; Unix walks with
+  `openat(.., O_NOFOLLOW)` from the root's descriptor (`ELOOP`, or a
+  `fstatat` that finds a link, is `Link`), and creates, renames
+  (`renameat`) and removes (`unlinkat`) by the folder's descriptor. An
+  upload is `<name>.enodix-partial` (numbered too), renamed when whole
+  onto a free name it first creates empty (`create_new`, so only that
+  file of ours is replaced); `Upload`'s drop removes the part. Names
+  ending in `.enodix-partial` are refused for reading and writing;
+  only the server's own partials are removed: `names::Partials` records
+  each (with its held `Arc<Folder>`) until finished or dropped, and
+  `TftpServer::remove_partials()` deletes them through those folders (on
+  Windows the part is opened with `FILE_SHARE_DELETE` so it goes while
+  open). At start `find_partials` (no links followed, depth 8, 100k
+  entries, 20 listed) only lists leftovers: `partials_left` in the status
+  and one log line "left from an earlier run"; never deleted (a user's
+  file may end so; test `partial_files_found_at_start_are_reported_never_deleted_nor_served`).
+  The shell stops the server in `end_with_the_app` (`tftp::stop_on_exit`,
+  3 s at most), then calls `remove_partials`. `tftp_start` resolves the
+  open sessions' names (`Peers::resolve`, giving `Peers::Resolved`) before
+  taking its lock. Addresses
+  not allowed are checked before the rates (`not_allowed`, one log line
+  per `RATE_WINDOW`); `MAX_TIMEOUT_SECONDS` is 10 (a silent device is
+  given up within 60 s) and `MAX_TRANSFER_TIME` 60 min caps a slot;
+  the main socket is bound through socket2 with `SO_EXCLUSIVEADDRUSE` on
+  Windows (`session::exclusive_address_use`); `TftpServers` is a tokio
+  mutex held from the check to the start (shell test
+  `two_starts_at_once_give_one_server`); logged names lose
+  `platform::invisible` characters and requests with them are refused.
+  Tests added: totals, partials at start, an upload onto a link (file
+  symlink when the account may make one; junction in the middle always),
+  not-allowed counting, the exclusive bind (Windows). A swap of a folder
+  for a junction mid-transfer is not tested (no deterministic way).

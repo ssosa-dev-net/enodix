@@ -17,6 +17,7 @@ mod app;
 mod layouts;
 mod paste;
 mod sessions;
+mod tftp;
 mod updater;
 mod vault_lock;
 mod workspace_lock;

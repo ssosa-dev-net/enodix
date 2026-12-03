@@ -3,6 +3,7 @@
   import LockOpen from "@lucide/svelte/icons/lock-open";
   import KeyRound from "@lucide/svelte/icons/key-round";
   import GroupStatus from "./GroupStatus.svelte";
+  import TftpStatusItem from "./TftpStatusItem.svelte";
   import type { LayoutEdit } from "./layout";
   import type { VaultStatus } from "./vault";
 
@@ -19,6 +20,9 @@
     onlock?: () => void;
     /** Asks for the master password of the locked vault (#96). */
     onunlock?: () => void;
+    /** Opens the TFTP panel (#137); without it the server's item only
+     * shows (with its Stop button). */
+    ontftp?: () => void;
   }
 
   let {
@@ -28,6 +32,7 @@
     onedit,
     onlock,
     onunlock,
+    ontftp,
   }: Props = $props();
 
   const VAULT_TEXT: Record<VaultStatus, string> = {
@@ -83,6 +88,7 @@
       {onedit}
     />
   {/if}
+  <TftpStatusItem onopen={ontftp} />
   <span class="spacer"></span>
   {#if session}
     <span class="item name" data-status-session>{session.name}</span>

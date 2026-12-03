@@ -116,6 +116,7 @@ pub mod serial;
 pub mod sftp;
 pub mod tcp;
 pub mod telnet;
+pub mod tftp;
 pub mod tls;
 pub mod workspaces;
 pub mod zmodem;

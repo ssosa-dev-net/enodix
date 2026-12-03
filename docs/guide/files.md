@@ -458,6 +458,72 @@ file named for its own hash is not mistaken for it.
 - A file job's pre-flight lists, for each host, the command that will run,
   that the check is off, or why the upload cannot be checked.
 
+## A TFTP server for devices that fetch files
+
+Some devices can only fetch a file themselves (`copy tftp: flash:`, a
+boot loader, ROMMON), or send one with `copy running-config tftp:`. For
+them the app can run a TFTP server for a while. **TFTP server** in the
+palette (Ctrl+K) opens its panel:
+
+- **Folder**: the one folder it serves. Nothing outside it is read or
+  written.
+- **Address**: where it listens. The panel offers this computer's
+  addresses, the one facing an open session's device first (marked
+  "faces a device"). 127.0.0.1 is only for programs on this computer: a
+  device never reaches it.
+- **Port**: 69, TFTP's own, unless you change it.
+- **Minutes**: how long it listens, 30 unless you change it, at most 120.
+  It stops by itself then.
+- **Answer any address**: off by default. Off, it answers only the
+  devices of the sessions open in the app (SSH, telnet, raw TCP, system
+  ssh), and a device whose session opens while it runs; a closed
+  session's device is no longer answered. Any other address gets no reply
+  at all.
+- **Let devices send files**: off by default, so it is read only. On, a
+  device can send a file into the folder (or a folder in it that exists);
+  a file already there is never replaced: the upload is saved as
+  `name (2).ext`, then `name (3).ext`, and the log says which. An upload is
+  limited to 64 MB, and the uploads to one server to 1 GB and 200 files
+  in all; one is refused if the disk lacks the room. While it comes in it
+  is `<name>.enodix-partial`, renamed once whole; one that does not
+  complete is removed, also when the server stops or the app quits. Only
+  the server's own partial files are ever removed: one left by an app that
+  was killed is named in the log and the panel when a server next starts
+  on the folder, and left for you to delete.
+
+While it listens, the status line shows **TFTP address:port · n min** with
+**Stop**, in every window, and the panel shows where it listens, whom it
+answers and when it stops, and the log: every request with the time, the
+address it came from, the file, and what came of it (sent, saved as,
+refused and why, failed and why). The log of the last server stays in the
+panel until the next one starts. Only one server runs at a time.
+
+Windows may ask, the first time, whether to let enodix use the network.
+TFTP works only if you allow it for the kind of network the device is on;
+the app adds no firewall rule of its own. On Linux, port 69 needs
+privileges: choose a port above 1023 and point the device at it.
+
+What a device cannot do:
+
+- Fetch or write a file outside the folder: a name with `..`, an absolute
+  path, a drive (`C:`), a network path (`\\server`), a stream (`a:b`), a
+  link or junction, or a name Windows keeps for a device (`CON`, `NUL`,
+  `COM1`) is refused, and logged.
+- Replace a file, or send more than 64 MB (1 GB and 200 files in all).
+- Keep the server busy: at most 16 transfers at once and 4 from one
+  address; an address that sends more than 30 requests in 10 seconds is
+  ignored for the rest of them, and the panel counts what was ignored. A
+  device that stops answering is given up within a minute, and any
+  transfer after an hour. Requests from addresses not allowed are only
+  counted, and the first of each 10 seconds logged.
+
+Nothing else starts a server: no workspace file, job or script can.
+
+Text mode (`netascii`) is served as the file is on disk; the server
+changes no line ends. Block size (up to 8192 bytes), transfer size and
+timeout options are answered (RFC 2347 to 2349; a timeout of at most 10
+seconds).
+
 ## Where files belong
 
 Each platform definition can name the folder where files belong on that
@@ -479,8 +545,10 @@ Which device platforms and versions this was tried on is in the
 
 ## Trust
 
-- The app listens on nothing for this. No file server is started; every
-  file moves over an SSH connection the app opens to the device.
+- The Files tab and file jobs listen on nothing. No file server is
+  started for them; every file moves over an SSH connection the app opens
+  to the device. The TFTP server (above) is the one exception, and only
+  while you run it.
 - Every file connection is one you started: opening a Files tab, sending
   or fetching a file in it, or starting a file job. Nothing connects in
   the background, and a tab that is closed has no connection.

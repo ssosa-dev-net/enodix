@@ -1,0 +1,758 @@
+//! The file a device names in a request, opened inside the served folder,
+//! or the reason it is refused (#137). The device side is hostile: a name
+//! that could leave the folder (`..`, an absolute path, a drive,
+//! `\\server`, a link or junction), that names a device rather than a file
+//! (`CON`, `NUL`, `COM1`), or that Windows would read as something else (a
+//! stream after `:`, a trailing dot or space) is refused, on every system
+//! alike.
+//!
+//! The checks are made on what is opened, not on a path looked at first
+//! (which a link swapped in meanwhile would defeat):
+//!
+//! - on Windows each folder on the way is opened as itself, not followed
+//!   (`FILE_FLAG_OPEN_REPARSE_POINT`), refused if it is a reparse point
+//!   (a link or junction), and held open without letting it be renamed or
+//!   deleted until the file is opened; the file is opened the same way,
+//!   and the final path of every handle (`GetFinalPathNameByHandleW`) must
+//!   be inside the folder;
+//! - on Unix each folder is opened from the one before (`openat`) with
+//!   `O_NOFOLLOW`, and so is the file, so no part can be a symbolic link.
+//!
+//! An upload is written as `<name>.enodix-partial` and renamed to a free
+//! name (never replacing a file) once whole. The server records the
+//! partial files it writes and removes them, through their held folder,
+//! if the upload fails, the server stops or the app quits. One left by a
+//! run that was killed is only listed when a server starts, never
+//! removed: a file of the user's may have the same ending.
+
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crate::platform::invisible;
+use crate::workspace::{forbidden_in_file_names, is_device_name};
+
+/// The longest file name a request may give, in bytes.
+pub(crate) const MAX_NAME: usize = 255;
+
+/// The most folders deep a name may go below the served folder.
+const MAX_DEPTH: usize = 8;
+
+/// The most `name (n)` tried for an upload whose name is taken.
+const MAX_COPIES: u32 = 99;
+
+/// What an upload is called until it is whole.
+pub(crate) const PARTIAL_SUFFIX: &str = ".enodix-partial";
+
+/// The most entries looked at when listing partial files at start.
+const MAX_CLEANING_ENTRIES: usize = 100_000;
+
+/// Why a requested name is not served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NameRefusal {
+    /// Not a name this server takes (empty, too long, a character or part
+    /// that is not allowed); the reason says which.
+    Invalid(&'static str),
+    /// It would leave the folder.
+    Outside,
+    /// It goes through a link or junction.
+    Link,
+    /// No such file (a read), or no such folder (an upload).
+    NotFound,
+    /// A folder, or something else that is not a plain file.
+    NotAFile,
+    /// Every `name (n)` up to [`MAX_COPIES`] is taken.
+    Taken,
+    /// The disk has too little room for the upload.
+    NoSpace { free: u64, needed: u64 },
+    /// The system refused (permissions, say).
+    Io(String),
+}
+
+impl NameRefusal {
+    pub(crate) fn reason(&self) -> String {
+        match self {
+            Self::Invalid(why) => format!("not a name it serves: {why}"),
+            Self::Outside => "outside the served folder".into(),
+            Self::Link => "goes through a link or junction".into(),
+            Self::NotFound => "no such file".into(),
+            Self::NotAFile => "not a file".into(),
+            Self::Taken => "every copy of that name is taken".into(),
+            Self::NoSpace { free, needed } => {
+                format!("not enough free space: {free} bytes free, {needed} needed")
+            }
+            Self::Io(error) => error.clone(),
+        }
+    }
+
+    fn of(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::NotFound => Self::NotFound,
+            _ => Self::Io(error.to_string()),
+        }
+    }
+}
+
+/// The parts of a requested name, each checked.
+fn parts(name: &str) -> Result<Vec<&str>, NameRefusal> {
+    if name.is_empty() {
+        return Err(NameRefusal::Invalid("empty"));
+    }
+    if name.len() > MAX_NAME {
+        return Err(NameRefusal::Invalid("too long"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(NameRefusal::Invalid("a control character"));
+    }
+    if name.chars().any(invisible) {
+        return Err(NameRefusal::Invalid(
+            "a character that shows as nothing or turns the text around",
+        ));
+    }
+    if name.starts_with(['/', '\\']) {
+        return Err(NameRefusal::Outside);
+    }
+    if name.contains(':') {
+        // A drive (`C:`), or a stream of a file on NTFS (`a.txt:hidden`).
+        return Err(NameRefusal::Outside);
+    }
+    let parts: Vec<&str> = name.split(['/', '\\']).collect();
+    if parts.len() > MAX_DEPTH + 1 {
+        return Err(NameRefusal::Invalid("too many folders deep"));
+    }
+    for part in &parts {
+        if *part == ".." {
+            return Err(NameRefusal::Outside);
+        }
+        if part.is_empty() || *part == "." {
+            return Err(NameRefusal::Invalid("an empty part"));
+        }
+        if part.chars().any(forbidden_in_file_names) {
+            return Err(NameRefusal::Invalid("a character Windows does not allow"));
+        }
+        if part.ends_with(['.', ' ']) {
+            return Err(NameRefusal::Invalid("a part that ends in a dot or a space"));
+        }
+        if is_device_name(part) {
+            return Err(NameRefusal::Invalid("a name Windows keeps for a device"));
+        }
+        if part.to_ascii_lowercase().ends_with(PARTIAL_SUFFIX) {
+            return Err(NameRefusal::Invalid("an upload that is not whole yet"));
+        }
+    }
+    Ok(parts)
+}
+
+/// `name`, or `stem (n).ext` past the first.
+fn numbered(name: &str, copy: u32) -> String {
+    if copy == 1 {
+        return name.to_string();
+    }
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => format!("{} ({copy}){}", &name[..dot], &name[dot..]),
+        _ => format!("{name} ({copy})"),
+    }
+}
+
+/// Opens the file `name` of the folder `root` (canonical) for reading:
+/// the file and its size.
+pub(crate) fn open_for_reading(root: &Path, name: &str) -> Result<(File, u64), NameRefusal> {
+    let parts = parts(name)?;
+    let (last, folders) = parts.split_last().ok_or(NameRefusal::Invalid("empty"))?;
+    let folder = platform::open_folder(root, folders)?;
+    let file = platform::open_file(root, &folder, last)?;
+    let metadata = file.metadata().map_err(NameRefusal::of)?;
+    if !metadata.is_file() {
+        return Err(NameRefusal::NotAFile);
+    }
+    Ok((file, metadata.len()))
+}
+
+/// The partial uploads this server is writing now, each with its folder
+/// held: what the app removes when it quits ([`Partials::remove_all`]),
+/// through those folders, whatever the transfers are doing. Nothing else
+/// in the folder is ever deleted.
+#[derive(Clone, Default)]
+pub(crate) struct Partials(Arc<Mutex<Vec<Partial>>>);
+
+/// A partial upload being written: its number, its folder, its name.
+type Partial = (u64, Arc<platform::Folder>, String);
+
+impl Partials {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Partial>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn add(&self, folder: &Arc<platform::Folder>, part: &str) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.lock().push((id, folder.clone(), part.to_string()));
+        id
+    }
+
+    fn forget(&self, id: u64) {
+        self.lock().retain(|(each, _, _)| *each != id);
+    }
+
+    /// Removes every partial upload of this server: the number removed.
+    pub(crate) fn remove_all(&self) -> usize {
+        let partials = std::mem::take(&mut *self.lock());
+        partials
+            .iter()
+            .filter(|(_, folder, part)| platform::remove(folder, part))
+            .count()
+    }
+}
+
+/// An upload being written: `<name>.enodix-partial` in its folder, until
+/// [`Upload::finish`] gives it its name. Dropped before, it is removed.
+pub(crate) struct Upload {
+    folder: Arc<platform::Folder>,
+    /// The folders below the served one, for the name it is saved as.
+    prefix: Vec<String>,
+    wanted: String,
+    part: String,
+    file: Option<File>,
+    finished: bool,
+    partials: Partials,
+    /// Its entry in `partials`.
+    id: u64,
+}
+
+/// Starts an upload named `name` in the folder `root` (canonical), if the
+/// disk has `needed` bytes free: a new partial file, never an existing one,
+/// recorded in `partials` until it is whole or removed.
+pub(crate) fn begin_upload(
+    root: &Path,
+    name: &str,
+    needed: u64,
+    partials: &Partials,
+) -> Result<Upload, NameRefusal> {
+    let parts = parts(name)?;
+    let (last, folders) = parts.split_last().ok_or(NameRefusal::Invalid("empty"))?;
+    let folder = Arc::new(platform::open_folder(root, folders)?);
+    if let Some(free) = free_space(folder.path()) {
+        if free < needed {
+            return Err(NameRefusal::NoSpace { free, needed });
+        }
+    }
+    for copy in 1..=MAX_COPIES {
+        let part = format!("{}{PARTIAL_SUFFIX}", numbered(last, copy));
+        if part.len() > MAX_NAME + PARTIAL_SUFFIX.len() + 8 {
+            return Err(NameRefusal::Invalid("too long"));
+        }
+        match platform::create_new(root, &folder, &part) {
+            Ok(file) => {
+                let id = partials.add(&folder, &part);
+                return Ok(Upload {
+                    folder,
+                    prefix: folders.iter().map(|f| f.to_string()).collect(),
+                    wanted: last.to_string(),
+                    part,
+                    file: Some(file),
+                    finished: false,
+                    partials: partials.clone(),
+                    id,
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(NameRefusal::Io(error.to_string())),
+        }
+    }
+    Err(NameRefusal::Taken)
+}
+
+impl Upload {
+    pub(crate) fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        match self.file.as_mut() {
+            Some(file) => file.write_all(data),
+            None => Err(io::Error::other("the upload is closed")),
+        }
+    }
+
+    /// The whole file gets its name: the one asked for, or `name (n)` if
+    /// that is taken (an existing file is never replaced). The name it was
+    /// saved as, relative to the served folder, with `/`.
+    pub(crate) fn finish(mut self, root: &Path) -> Result<String, NameRefusal> {
+        if let Some(file) = self.file.take() {
+            file.sync_all().map_err(NameRefusal::of)?;
+        }
+        for copy in 1..=MAX_COPIES {
+            let name = numbered(&self.wanted, copy);
+            if name.len() > MAX_NAME {
+                return Err(NameRefusal::Invalid("too long"));
+            }
+            // Taken first, so that nothing else can be replaced: the
+            // rename then replaces only this empty file of ours.
+            match platform::create_new(root, &self.folder, &name) {
+                Ok(reserved) => drop(reserved),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(NameRefusal::Io(error.to_string())),
+            }
+            if let Err(error) = platform::rename(&self.folder, &self.part, &name) {
+                let _ = platform::remove(&self.folder, &name);
+                return Err(NameRefusal::Io(error.to_string()));
+            }
+            self.finished = true;
+            self.partials.forget(self.id);
+            let mut saved = self.prefix.clone();
+            saved.push(name);
+            return Ok(saved.join("/"));
+        }
+        Err(NameRefusal::Taken)
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        if !self.finished {
+            drop(self.file.take());
+            let _ = platform::remove(&self.folder, &self.part);
+            self.partials.forget(self.id);
+        }
+    }
+}
+
+/// The partial uploads (`*.enodix-partial`) found in `root` and its
+/// folders (never following a link), relative to `root` with `/`: at most
+/// `most`. Only listed, never removed: a file of the user's may end so.
+pub(crate) fn find_partials(root: &Path, most: usize) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut looked = 0;
+    let mut folders = vec![(root.to_path_buf(), 0usize)];
+    while let Some((folder, depth)) = folders.pop() {
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            looked += 1;
+            if looked > MAX_CLEANING_ENTRIES || found.len() >= most {
+                return found;
+            }
+            let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() || platform::is_reparse_point(&metadata) {
+                continue;
+            }
+            if metadata.is_dir() {
+                if depth < MAX_DEPTH {
+                    folders.push((entry.path(), depth + 1));
+                }
+            } else if metadata.is_file()
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .ends_with(PARTIAL_SUFFIX)
+            {
+                if let Ok(relative) = entry.path().strip_prefix(root) {
+                    let parts: Vec<String> = relative
+                        .components()
+                        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                        .collect();
+                    found.push(parts.join("/"));
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The bytes free for this user on the disk of `path`; `None` if the
+/// system does not say.
+pub(crate) fn free_space(path: &Path) -> Option<u64> {
+    platform::free_space(path)
+}
+
+/// A name as asked, fit for the log: control characters shown as `?`,
+/// characters that show as nothing or turn the text around left out, cut
+/// at [`MAX_NAME`] characters.
+pub(crate) fn printable(name: &str) -> String {
+    name.chars()
+        .filter(|c| !invisible(*c))
+        .take(MAX_NAME)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+#[cfg(windows)]
+mod platform {
+    use std::fs::{File, Metadata, OpenOptions};
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use std::path::{Path, PathBuf};
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetFinalPathNameByHandleW, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, VOLUME_NAME_DOS,
+    };
+
+    use super::NameRefusal;
+
+    /// A folder below the served one, and every folder on the way held
+    /// open: none can be renamed, deleted or swapped for a junction while
+    /// it is.
+    pub(super) struct Folder {
+        path: PathBuf,
+        _held: Vec<File>,
+    }
+
+    impl Folder {
+        pub(super) fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    pub(super) fn is_reparse_point(metadata: &Metadata) -> bool {
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+
+    /// The handle's path as the system resolves it.
+    fn final_path(file: &File) -> io::Result<PathBuf> {
+        let mut buffer = vec![0u16; 512];
+        loop {
+            // SAFETY: a valid handle and a buffer of the length given.
+            let length = unsafe {
+                GetFinalPathNameByHandleW(
+                    file.as_raw_handle(),
+                    buffer.as_mut_ptr(),
+                    buffer.len() as u32,
+                    FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+                )
+            } as usize;
+            if length == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if length < buffer.len() {
+                return Ok(PathBuf::from(String::from_utf16_lossy(&buffer[..length])));
+            }
+            buffer = vec![0u16; length + 1];
+        }
+    }
+
+    /// `file` is inside `root` as the system resolves it.
+    fn check_inside(root: &Path, file: &File) -> Result<(), NameRefusal> {
+        let real = final_path(file).map_err(NameRefusal::of)?;
+        if real.starts_with(root) {
+            Ok(())
+        } else {
+            Err(NameRefusal::Outside)
+        }
+    }
+
+    fn open_dir(path: &Path) -> Result<File, NameRefusal> {
+        let dir = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(NameRefusal::of)?;
+        let metadata = dir.metadata().map_err(NameRefusal::of)?;
+        if is_reparse_point(&metadata) {
+            return Err(NameRefusal::Link);
+        }
+        if !metadata.is_dir() {
+            return Err(NameRefusal::NotFound);
+        }
+        Ok(dir)
+    }
+
+    pub(super) fn open_folder(root: &Path, folders: &[&str]) -> Result<Folder, NameRefusal> {
+        let mut path = root.to_path_buf();
+        let mut held = vec![open_dir(&path)?];
+        for folder in folders {
+            path.push(folder);
+            held.push(open_dir(&path)?);
+        }
+        if let Some(last) = held.last() {
+            check_inside(root, last)?;
+        }
+        Ok(Folder { path, _held: held })
+    }
+
+    pub(super) fn open_file(root: &Path, folder: &Folder, name: &str) -> Result<File, NameRefusal> {
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(folder.path.join(name))
+            .map_err(NameRefusal::of)?;
+        let metadata = file.metadata().map_err(NameRefusal::of)?;
+        if is_reparse_point(&metadata) {
+            return Err(NameRefusal::Link);
+        }
+        check_inside(root, &file)?;
+        Ok(file)
+    }
+
+    pub(super) fn create_new(root: &Path, folder: &Folder, name: &str) -> io::Result<File> {
+        let path = folder.path.join(name);
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            // Deletable while open: the app's exit removes a partial
+            // upload whose transfer has not ended yet.
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)?;
+        if check_inside(root, &file).is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(io::Error::other("outside the served folder"));
+        }
+        Ok(file)
+    }
+
+    pub(super) fn rename(folder: &Folder, from: &str, to: &str) -> io::Result<()> {
+        std::fs::rename(folder.path.join(from), folder.path.join(to))
+    }
+
+    /// Removes `name` from the folder, which is held open, so that the
+    /// path still names it.
+    pub(super) fn remove(folder: &Folder, name: &str) -> bool {
+        std::fs::remove_file(folder.path.join(name)).is_ok()
+    }
+
+    pub(super) fn free_space(path: &Path) -> Option<u64> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut free = 0u64;
+        // SAFETY: a NUL-ended path and a pointer to a u64; the totals are
+        // not asked for.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(free)
+    }
+}
+
+#[cfg(unix)]
+mod platform {
+    use std::ffi::CString;
+    use std::fs::{File, Metadata};
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::path::{Path, PathBuf};
+
+    use super::NameRefusal;
+
+    /// A folder below the served one, opened from the one before it,
+    /// never through a link.
+    pub(super) struct Folder {
+        path: PathBuf,
+        dir: File,
+    }
+
+    impl Folder {
+        pub(super) fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    pub(super) fn is_reparse_point(_metadata: &Metadata) -> bool {
+        false
+    }
+
+    fn c_name(name: &str) -> io::Result<CString> {
+        CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+    }
+
+    fn openat(dir: &File, name: &str, flags: libc::c_int, mode: libc::c_uint) -> io::Result<File> {
+        let name = c_name(name)?;
+        // SAFETY: a valid folder descriptor and a NUL-ended name; the
+        // descriptor returned is ours alone.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                mode,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just opened and nothing else owns it.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    /// Whether `name` in `dir` is a symbolic link.
+    fn is_link(dir: &File, name: &str) -> bool {
+        let Ok(c) = c_name(name) else { return false };
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid descriptor, a NUL-ended name and a stat buffer.
+        let result = unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                c.as_ptr(),
+                &mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        result == 0 && (stat.st_mode & libc::S_IFMT) == libc::S_IFLNK
+    }
+
+    fn refusal(dir: &File, name: &str, error: io::Error) -> NameRefusal {
+        if error.raw_os_error() == Some(libc::ELOOP) || is_link(dir, name) {
+            return NameRefusal::Link;
+        }
+        match error.raw_os_error() {
+            Some(libc::ENOTDIR) => NameRefusal::NotFound,
+            _ => NameRefusal::of(error),
+        }
+    }
+
+    pub(super) fn open_folder(root: &Path, folders: &[&str]) -> Result<Folder, NameRefusal> {
+        let root_c = CString::new(root.as_os_str().as_bytes())
+            .map_err(|_| NameRefusal::Invalid("the folder's path"))?;
+        // SAFETY: a NUL-ended path; the descriptor returned is ours alone.
+        let fd = unsafe {
+            libc::open(
+                root_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(NameRefusal::of(io::Error::last_os_error()));
+        }
+        // SAFETY: just opened, owned by nothing else.
+        let mut dir = unsafe { File::from_raw_fd(fd) };
+        let mut path = root.to_path_buf();
+        for folder in folders {
+            let next = openat(&dir, folder, libc::O_RDONLY | libc::O_DIRECTORY, 0)
+                .map_err(|error| refusal(&dir, folder, error))?;
+            path.push(folder);
+            dir = next;
+        }
+        Ok(Folder { path, dir })
+    }
+
+    pub(super) fn open_file(
+        _root: &Path,
+        folder: &Folder,
+        name: &str,
+    ) -> Result<File, NameRefusal> {
+        // Not blocking on a named pipe: anything but a plain file is
+        // refused once open.
+        openat(&folder.dir, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)
+            .map_err(|error| refusal(&folder.dir, name, error))
+    }
+
+    pub(super) fn create_new(_root: &Path, folder: &Folder, name: &str) -> io::Result<File> {
+        openat(
+            &folder.dir,
+            name,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            0o644,
+        )
+    }
+
+    pub(super) fn rename(folder: &Folder, from: &str, to: &str) -> io::Result<()> {
+        let (from, to) = (c_name(from)?, c_name(to)?);
+        let fd = folder.dir.as_raw_fd();
+        // SAFETY: a valid folder descriptor and NUL-ended names.
+        if unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove(folder: &Folder, name: &str) -> bool {
+        let Ok(name) = c_name(name) else {
+            return false;
+        };
+        // SAFETY: a valid folder descriptor and a NUL-ended name.
+        unsafe { libc::unlinkat(folder.dir.as_raw_fd(), name.as_ptr(), 0) == 0 }
+    }
+
+    pub(super) fn free_space(path: &Path) -> Option<u64> {
+        let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: a NUL-ended path and a statvfs buffer.
+        if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
+            return None;
+        }
+        Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_that_leave_the_folder_or_name_a_device_are_refused() {
+        for name in [
+            "../a",
+            "a/../../b",
+            "..\\a",
+            "/etc/passwd",
+            "\\a",
+            "\\\\server\\share\\a",
+            "C:\\Windows\\win.ini",
+            "C:a",
+            "a.txt:stream",
+        ] {
+            assert_eq!(parts(name), Err(NameRefusal::Outside), "{name}");
+        }
+        for name in [
+            "",
+            "CON",
+            "nul.txt",
+            "com1",
+            "Lpt9.cfg",
+            "a/aux",
+            "a.",
+            "a ",
+            "a//b",
+            "./a",
+            "a\u{1}",
+            "a?",
+            "a*",
+            "a\u{202E}gpj.exe",
+            "a\u{200B}b",
+            "r1.cfg.enodix-partial",
+            "R1.CFG.ENODIX-PARTIAL",
+        ] {
+            assert!(
+                matches!(parts(name), Err(NameRefusal::Invalid(_))),
+                "{name:?}"
+            );
+        }
+        assert_eq!(parts("configs/r1.cfg"), Ok(vec!["configs", "r1.cfg"]));
+        assert_eq!(parts("c2900.bin"), Ok(vec!["c2900.bin"]));
+        assert_eq!(parts("console.cfg"), Ok(vec!["console.cfg"]));
+    }
+
+    #[test]
+    fn the_log_shows_no_character_that_hides_or_turns_the_text() {
+        assert_eq!(printable("evil\u{202E}gpj.exe"), "evilgpj.exe");
+        assert_eq!(printable("a\u{200B}\u{2066}b\u{1}"), "ab?");
+    }
+
+    #[test]
+    fn copies_are_numbered_before_the_extension() {
+        assert_eq!(numbered("r1.cfg", 1), "r1.cfg");
+        assert_eq!(numbered("r1.cfg", 2), "r1 (2).cfg");
+        assert_eq!(numbered("startup", 3), "startup (3)");
+        assert_eq!(numbered(".hidden", 2), ".hidden (2)");
+    }
+
+    #[test]
+    fn the_free_space_of_a_folder_is_known() {
+        let folder = std::env::temp_dir();
+        assert!(free_space(&folder).is_some_and(|free| free > 0));
+    }
+}

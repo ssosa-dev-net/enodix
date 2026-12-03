@@ -377,7 +377,11 @@ vault]` and JobTab's `[data-job-python-preferences]` call
   edge and the header's tint; the tab keeps its own markers. The
   multi-send bar is gone (the marker plus a line under the header).
   The status line also carries the multi-send item and its list (#117,
-  `GroupStatus.svelte`; `terminal.md`, "Impossible to miss"), and, in the
+  `GroupStatus.svelte`; `terminal.md`, "Impossible to miss"), the TFTP
+  server while it listens (#137, `TftpStatusItem.svelte`, in every window:
+  `[data-status-tftp=<address:port>]` "TFTP a:p · n min", a button that
+  opens the TFTP panel when given `ontftp` (App), and `[data-tftp-stop]`;
+  `files.md`, "TFTP server"), and, in the
   main window only (#96, given `onlock`/`onunlock`), `[data-vault-lock]`
   "Lock" beside an unlocked vault and `[data-vault-unlock]` "Unlock"
   beside a locked one. The palette has `vault-lock` / `vault-unlock`
