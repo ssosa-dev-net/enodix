@@ -227,3 +227,18 @@ secret <ws> <name>` prints `NamedSecret`, both pretty JSON, exit 1 with
   with no terminal refused, the command line. Not verified: a real
   scheduled task, cron or systemd timer (the guide's examples were not
   run); a run while the app is open and asks for the logins.
+- `run` / `backup` follow-ups (#159 review): `--plan` (dry run: hosts with
+  `lines` and `guarded`, skipped, `digest` = `JobPlan::review_digest`,
+  exit 0; nothing connected or kept, logins read) and `--expect-digest <d>`
+  (refused, exit 1, both digests on stderr, when it differs; with `--plan`
+  the plan is printed with `expected` and exit 1). `--confirm-guarded`
+  without `--expect-digest` (outside `--plan`) is exit 2. With `--json`
+  every failure before the summary prints `{format: 1, error}` on stdout
+  (`with_json_errors`, usage errors after the switches are read too). A
+  `GitOutcome::Failed` makes `ok` false and exit 1 ("the git store
+  failed"). The run itself is `job::run_unattended` with
+  `tokio::signal::ctrl_c` as its stop (tokio `signal` feature). JSON field
+  names are written out with `#[serde(rename)]`, and
+  `the_json_summary_s_fields_are_a_contract` checks every field set and
+  the core values (`kind` tags). Not verified: Ctrl+C through the binary
+  (the core test stops `run_unattended` with a timer).

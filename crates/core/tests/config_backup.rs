@@ -1528,3 +1528,45 @@ fn a_utc_name_outranks_an_old_local_name_of_the_same_second() {
         }
     );
 }
+
+/// Two stores on one folder (the app and the headless binary, #159) saving
+/// the same host in the same second, from many threads at once: every
+/// configuration is kept as a version of its own, none written over.
+#[test]
+fn two_stores_saving_one_host_at_once_keep_every_version() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("configs");
+    let at = || Utc.with_ymd_and_hms(2027, 6, 4, 12, 0, 0).unwrap();
+    let stores = [
+        ConfigStore::new(&root).with_clock(at),
+        ConfigStore::new(&root).with_clock(at),
+    ];
+    let host = HostId::new("Site/r1.yaml");
+    let texts: Vec<String> = (0..16).map(|n| format!("hostname r1\n! {n}\n")).collect();
+    std::thread::scope(|scope| {
+        for (n, text) in texts.iter().enumerate() {
+            let store = &stores[n % 2];
+            let host = &host;
+            scope.spawn(move || store.save("ws", host, text, None).unwrap());
+        }
+    });
+    let versions = stores[0].versions("ws", &host).unwrap();
+    assert_eq!(versions.len(), texts.len());
+    let mut kept: Vec<String> = versions
+        .iter()
+        .map(|version| stores[1].read("ws", &host, &version.id).unwrap())
+        .collect();
+    kept.sort();
+    let mut expected = texts.clone();
+    expected.sort();
+    assert_eq!(kept, expected);
+    // No temporary file is left.
+    let folder = root.join("ws").join("Site").join("r1");
+    let left: Vec<_> = fs::read_dir(&folder)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}

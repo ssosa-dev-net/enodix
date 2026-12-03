@@ -405,9 +405,201 @@ fn guarded_lines_are_sent_only_with_their_switch() {
     assert_eq!(device.received("clear ip bgp *"), 0);
     assert!(setup.runs().is_empty());
 
+    // The yes to guarded lines is only taken for a plan someone looked at.
     let output = setup.run("run", &["Reset", "--confirm-guarded"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("--expect-digest"),
+        "{}",
+        stderr(&output)
+    );
+
+    // The dry run: what would be sent, guarded lines marked, its digest;
+    // nothing connected to, nothing kept.
+    let output = setup.run("run", &["Reset", "--plan", "--confirm-guarded", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let plan = json(&output);
+    assert_eq!(
+        fields(&plan),
+        [
+            "digest",
+            "format",
+            "hosts",
+            "job",
+            "skipped",
+            "step",
+            "target",
+            "workspace"
+        ]
+    );
+    let host = entry(&plan, "hosts", "Site/r1.yaml");
+    assert_eq!(fields(host), ["address", "guarded", "id", "lines", "name"]);
+    assert_eq!(host["guarded"][0], "clear ip bgp *");
+    assert!(host["lines"]
+        .as_array()
+        .unwrap()
+        .contains(&Value::from("clear ip bgp *")));
+    let digest = plan["digest"].as_str().unwrap().to_string();
+    assert_eq!(device.logins(), 0);
+    assert!(setup.runs().is_empty());
+    let text = stdout(&setup.run("run", &["Reset", "--plan", "--confirm-guarded"]));
+    assert!(text.contains("> clear ip bgp *  (guarded)"), "{text}");
+    assert!(
+        text.contains(&format!("--expect-digest {digest}")),
+        "{text}"
+    );
+
+    let output = setup.run(
+        "run",
+        &["Reset", "--confirm-guarded", "--expect-digest", &digest],
+    );
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(device.received("clear ip bgp *"), 1);
+
+    // A teammate edits the snippet: the scheduled line no longer runs it.
+    fs::write(
+        setup.workspace.join("_snippets.yaml"),
+        "Reset: reload
+",
+    )
+    .unwrap();
+    let output = setup.run(
+        "run",
+        &[
+            "Reset",
+            "--confirm-guarded",
+            "--expect-digest",
+            &digest,
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let said = stderr(&output);
+    assert!(
+        said.contains(&format!("expected digest {digest}, now ")),
+        "{said}"
+    );
+    assert_eq!(fields(&json(&output)), ["error", "format"]);
+    assert_eq!(device.received("reload"), 0);
+    assert_eq!(setup.runs().len(), 1);
+}
+
+/// The names of a JSON object's fields, sorted.
+fn fields(value: &Value) -> Vec<&str> {
+    let mut fields: Vec<&str> = value
+        .as_object()
+        .unwrap_or_else(|| panic!("not an object: {value:#}"))
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    fields
+}
+
+/// The JSON's field names and the core values in it are a contract (the
+/// Python bridge and scripts read them): a rename in the core breaks this.
+#[test]
+fn the_json_summary_s_fields_are_a_contract() {
+    let device = Device::start("r1");
+    let setup = Setup::new(&[
+        ("Site/r1.yaml", host(&device, "")),
+        (
+            "Site/p1.yaml",
+            host(
+                &device,
+                "environment: production
+",
+            ),
+        ),
+    ]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    let _app = setup.serve();
+
+    let output = setup.run("backup", &["--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let summary = json(&output);
+    assert_eq!(
+        fields(&summary),
+        [
+            "digest",
+            "format",
+            "hosts",
+            "job",
+            "ok",
+            "run",
+            "skipped",
+            "step",
+            "target",
+            "workspace"
+        ]
+    );
+    assert_eq!(fields(&summary["workspace"]), ["id", "root"]);
+    assert_eq!(summary["step"], serde_json::json!({"kind": "configBackup"}));
+    assert_eq!(
+        summary["target"],
+        serde_json::json!({"kind": "folder", "path": ""})
+    );
+    let host = entry(&summary, "hosts", "Site/r1.yaml");
+    assert_eq!(fields(host), ["backup", "id", "name", "state"]);
+    assert_eq!(host["state"], serde_json::json!({"kind": "done"}));
+    assert_eq!(fields(&host["backup"]), ["kind", "version"]);
+    assert_eq!(host["backup"]["kind"], "saved");
+    let skipped = entry(&summary, "skipped", "Site/p1.yaml");
+    assert_eq!(fields(skipped), ["id", "message", "name", "reason"]);
+    assert_eq!(skipped["reason"], serde_json::json!({"kind": "production"}));
+
+    // A failure before the summary is JSON too, with the same exit status.
+    let output = setup.run("backup", &["--folder", "Nowhere", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let error = json(&output);
+    assert_eq!(fields(&error), ["error", "format"]);
+    assert!(error["error"].as_str().unwrap().contains("Nowhere"));
+    let output = setup.run("backup", &["--json", "extra"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(fields(&json(&output)), ["error", "format"]);
+}
+
+/// A git store that cannot be used fails the run's exit status, though
+/// every configuration was kept.
+#[test]
+fn a_git_store_that_fails_makes_the_exit_status_1() {
+    let device = Device::start("r1");
+    let setup = Setup::new(&[("Site/r1.yaml", host(&device, ""))]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    // A file where the repository should be: never a usable repository.
+    let not_a_folder = setup.data.join("not-a-folder");
+    fs::write(
+        &not_a_folder,
+        "a file
+",
+    )
+    .unwrap();
+    fs::write(
+        setup.data.join("preferences.yaml"),
+        format!(
+            "config_git_repository: '{}'
+",
+            not_a_folder.display()
+        ),
+    )
+    .unwrap();
+    let _app = setup.serve();
+
+    let output = setup.run("backup", &["--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let summary = json(&output);
+    assert_eq!(summary["ok"], false);
+    assert_eq!(summary["git"]["kind"], "failed", "{summary:#}");
+    assert_eq!(
+        entry(&summary, "hosts", "Site/r1.yaml")["state"]["kind"],
+        "done"
+    );
+    assert!(
+        stderr(&output).contains("the git store failed"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(setup.versions("Site/r1.yaml"), 1);
 }
 
 #[test]

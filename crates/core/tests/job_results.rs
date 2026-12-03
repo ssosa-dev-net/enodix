@@ -1553,3 +1553,80 @@ fn the_days_list_holds_the_runs_started_that_day_with_their_operator() {
     // Not the day before.
     assert!(activity.day("2001-02-03").unwrap().is_empty());
 }
+
+/// A run recorded by another process (the headless binary, #159) counts as
+/// running in this one: listed among the running runs, never deleted or
+/// exported half written. Played with a second store on the same folder,
+/// which shares nothing in memory with the first. Once its recorder is
+/// gone (the run ended, or the process was killed) it is an ordinary run.
+#[test]
+fn a_run_another_process_records_counts_as_running() {
+    let temp = TempDir::new().unwrap();
+    let (workspace, _store, planned) = site(&temp);
+    let ws = id(&workspace);
+    let recording = RunStore::new(temp.path().join("jobs"));
+    let recorder = recording.begin(ws, &folder("Site"), &planned).unwrap();
+    let run = recorder.id().to_string();
+
+    let elsewhere = RunStore::new(temp.path().join("jobs"));
+    assert_eq!(elsewhere.running(ws), std::slice::from_ref(&run));
+    assert!(matches!(
+        elsewhere.delete(ws, &run),
+        Err(ResultsError::Running(_))
+    ));
+    let to = temp.path().join("exported");
+    fs::create_dir_all(&to).unwrap();
+    assert!(matches!(
+        elsewhere.export(ws, &run, &to),
+        Err(ResultsError::Running(_))
+    ));
+
+    drop(recorder);
+    assert!(elsewhere.running(ws).is_empty());
+    elsewhere.delete(ws, &run).unwrap();
+}
+
+/// An unattended run stopped where it was started (Ctrl+C in the headless
+/// binary, #159) cancels its hosts, and its kept run says so.
+#[tokio::test]
+async fn an_unattended_run_stopped_is_kept_as_interrupted() {
+    let r1 = TestSshServer::start_device("r1").await;
+    let temp = TempDir::new().unwrap();
+    let workspace = workspace(
+        &temp,
+        &[
+            ("Site/_folder.yaml", "credential_profile: lab\n".into()),
+            ("Site/r1.yaml", host(r1.port())),
+            ("_snippets.yaml", "wait: hang\n".into()),
+        ],
+    );
+    let store = store(&workspace);
+    let runs = RunStore::new(temp.path().join("jobs"));
+    let planned = plan(&workspace, &store, &folder("Site"), &snippet("wait"));
+    let outcome = tokio::time::timeout(
+        WAIT * 3,
+        job::run_unattended(
+            &support::manager(),
+            &runs,
+            id(&workspace),
+            &folder("Site"),
+            planned,
+            JobOptions::default(),
+            tokio::time::sleep(std::time::Duration::from_secs(2)),
+        ),
+    )
+    .await
+    .expect("the run ended")
+    .unwrap();
+    assert_eq!(outcome.report.hosts[0].state, HostState::Cancelled);
+    let kept = runs.run(id(&workspace), &outcome.run).unwrap();
+    assert!(kept.ended());
+    assert_eq!(kept.cancel_reason.as_deref(), Some(job::INTERRUPTED));
+    assert!(runs.running(id(&workspace)).is_empty());
+    assert!(!runs
+        .root()
+        .join(id(&workspace))
+        .join(&outcome.run)
+        .join(job::results::RUNNING_FILE)
+        .exists());
+}

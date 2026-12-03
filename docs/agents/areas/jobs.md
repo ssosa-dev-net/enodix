@@ -1594,3 +1594,25 @@ NewLiveJob { id, workspace (root), run, label, target, plan })`,
   headless (refused by the cli: they need the app's Python setup and
   credential agent for the job token), schedules kept in the app, Ctrl+C
   in the cli (the run is then listed as interrupted, as after a crash).
+- Review (#159 follow-ups): `plan_unattended(ws, profiles, target, step,
+  settings, allowed)` leaves production hosts out before `plan` (target
+  narrowed to `Hosts` of the others) so their logins are never read; the
+  guard is checked after planning (it needs the lines), so a guarded host's
+  login is read and wiped with it. `plan_saved_within` takes `&Unattended`
+  and goes through it. `JobPlan::review_digest()`: unkeyed SHA-256 (unlike
+  `digest`, keyed per process) over the step without secret answers, the
+  file's name/size/mtime, and per running host id, address, `lines`
+  (shown: secrets hidden), error and pager patterns. `run_unattended(manager,
+  runs, ws, target, plan, options, stop)`: `check`, `RunStore::begin`,
+  `start`, every event recorded, `GitStore` kept; `stop` completing →
+  `cancelled_because(INTERRUPTED)` + cancel. `RunStore`: `RUNNING_FILE`
+  (`.running.lock`) in each run folder, created and `try_lock`ed by
+  `begin`, unlocked and removed by `release`; `running()`, `refuse_running`
+  (delete, export) and the secret-answer clean-up also count a run whose
+  file another handle holds locked (`recorded_elsewhere`), so the app sees
+  a cli run as running. A killed process leaves the file unlocked: the run
+  is interrupted, as before. Tests: `tests/unattended_jobs.rs`
+  (`a_production_host_left_out_has_no_login_read`,
+  `the_review_digest_names_what_would_be_sent`), `tests/job_results.rs`
+  (`a_run_another_process_records_counts_as_running`,
+  `an_unattended_run_stopped_is_kept_as_interrupted`).

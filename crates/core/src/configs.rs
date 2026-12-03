@@ -533,21 +533,21 @@ impl ConfigStore {
         }
         crate::private::make_folders(&folder).map_err(io_error(&folder))?;
         let stamp = stamp_of(now);
-        let version = (1..)
-            .map(|n| match n {
-                1 => stamp.clone(),
-                n => format!("{stamp}_{n}"),
-            })
-            .find(|name| !version_path(&folder, name).exists())
-            .expect("an unused name is found");
-        let path = version_path(&folder, &version);
-        // Written whole, then named, so that a version is never read half
-        // written.
-        let temporary = folder.join(format!(".{version}.{VERSION_EXTENSION}.tmp"));
+        // Written whole under a name of its own (another process, such as
+        // the headless binary, may save the same host now: #159), then
+        // given the first version name nobody has, claimed so that it is
+        // never taken twice: a version is never read half written, and two
+        // saves in the same second never overwrite one another.
+        let temporary = folder.join(format!(
+            ".{stamp}.{}.{}.{VERSION_EXTENSION}.tmp",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         // Only the user can read a device's configuration (#97).
-        crate::private::write(&temporary, text)
-            .and_then(|()| fs::rename(&temporary, &path))
-            .map_err(io_error(&path))?;
+        crate::private::write(&temporary, text).map_err(io_error(&temporary))?;
+        let claimed = claim_version(&folder, &stamp, &temporary);
+        let _ = fs::remove_file(&temporary);
+        let version = claimed?;
         match fs::remove_file(folder.join(UNCHANGED_NOTE)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => {
                 return Err(io_error(&folder.join(UNCHANGED_NOTE))(error))
@@ -1127,4 +1127,43 @@ fn is_plain_name(name: &str) -> bool {
         && !name
             .chars()
             .any(|c| matches!(c, '/' | '\\' | ':') || c.is_control())
+}
+
+/// Tells the temporary files of the saves of this process apart.
+static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Gives the written `temporary` file the first version name from `stamp`
+/// (`stamp`, `stamp_2`, ...) that no file has, without ever replacing one
+/// (another process may claim names at the same time): a hard link, which
+/// fails on a name that exists. Where the file system has no hard links,
+/// the name is claimed by creating it (`create_new`) and the text renamed
+/// over the claim. The version's id.
+fn claim_version(folder: &Path, stamp: &str, temporary: &Path) -> Result<String, ConfigError> {
+    for n in 1.. {
+        let version = match n {
+            1 => stamp.to_string(),
+            n => format!("{stamp}_{n}"),
+        };
+        let path = version_path(folder, &version);
+        match fs::hard_link(temporary, &path) {
+            Ok(()) => return Ok(version),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {}
+        }
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => {
+                return fs::copy(temporary, folder.join(format!(".{version}.claimed.tmp")))
+                    .and_then(|_| fs::rename(folder.join(format!(".{version}.claimed.tmp")), &path))
+                    .map(|()| version)
+                    .map_err(io_error(&path));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io_error(&path)(error)),
+        }
+    }
+    unreachable!("an unused name is found")
 }

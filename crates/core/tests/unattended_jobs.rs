@@ -82,7 +82,13 @@ impl Lab {
     }
 
     fn saved(&self, name: &str, limit: Limit) -> Result<(JobTarget, JobPlan), UnattendedError> {
-        job::plan_saved_within(&self.workspace, &self.profiles(), name, &limit)
+        // Everything allowed: the tests leave hosts out themselves.
+        let all = Unattended {
+            production: true,
+            guarded: true,
+            guard_outside_production: true,
+        };
+        job::plan_saved_within(&self.workspace, &self.profiles(), name, &limit, &all)
     }
 }
 
@@ -289,4 +295,132 @@ fn a_config_backup_on_a_limit_plans_like_the_app_s() {
         skipped(&plan),
         [("Site/Core/p1.yaml".to_string(), SkipReason::Production)]
     );
+}
+
+/// The production hosts are left out before planning, so their logins are
+/// never read: one whose profile is not even stored here is skipped as
+/// production, not for its profile.
+#[test]
+fn a_production_host_left_out_has_no_login_read() {
+    let lab = Lab::new();
+    fs::write(
+        lab.workspace.root().join("Site/Core/p1.yaml"),
+        "address: 192.0.2.1
+platform: frr
+credential_profile: nowhere
+environment: production
+",
+    )
+    .unwrap();
+    let workspace = Workspace::open(lab.workspace.root()).unwrap();
+    let profiles = Profiles::new(&lab.store, &workspace);
+    let target = JobTarget::Folder {
+        path: "Site".into(),
+    };
+    let plan = job::plan_unattended(
+        &workspace,
+        &profiles,
+        &target,
+        &JobStep::ConfigBackup,
+        None,
+        &Unattended::default(),
+    )
+    .unwrap();
+    assert_eq!(ids(&plan), ["Site/r1.yaml", "Site/r2.yaml"]);
+    assert_eq!(
+        skipped(&plan),
+        [("Site/Core/p1.yaml".to_string(), SkipReason::Production)]
+    );
+    // Allowed, its profile is looked for (and is not there).
+    let plan = job::plan_unattended(
+        &workspace,
+        &profiles,
+        &target,
+        &JobStep::ConfigBackup,
+        None,
+        &Unattended {
+            production: true,
+            ..Unattended::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        skipped(&plan)[0].1,
+        SkipReason::ProfileNotSetUp { .. }
+    ));
+}
+
+/// The review digest is the same for the same plan in any process (it is
+/// not keyed), changes with what would be sent or where, and holds no
+/// secret: a secret-looking answer does not change it.
+#[test]
+fn the_review_digest_names_what_would_be_sent() {
+    let lab = Lab::new();
+    let all = Unattended {
+        production: true,
+        guarded: true,
+        guard_outside_production: true,
+    };
+    let digest = |workspace: &Workspace, step: &JobStep| {
+        job::plan_unattended(
+            workspace,
+            &Profiles::new(&lab.store, workspace),
+            &JobTarget::Folder {
+                path: "Site".into(),
+            },
+            step,
+            None,
+            &all,
+        )
+        .unwrap()
+        .review_digest()
+    };
+    let hello = JobStep::Snippet {
+        name: "Hello".into(),
+        answers: Default::default(),
+        carry_on: false,
+    };
+    let first = digest(&lab.workspace, &hello);
+    assert_eq!(first.len(), 64);
+    assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(digest(&lab.workspace, &hello), first);
+    assert_ne!(digest(&lab.workspace, &JobStep::ConfigBackup), first);
+
+    // A teammate changes the snippet.
+    fs::write(
+        lab.workspace.root().join("_snippets.yaml"),
+        "Hello: reload
+Reset: clear ip bgp *
+Secret: \"echo {{password}}\"
+",
+    )
+    .unwrap();
+    let changed = Workspace::open(lab.workspace.root()).unwrap();
+    assert_ne!(digest(&changed, &hello), first);
+
+    // A secret answer is hidden: another one gives the same digest.
+    let secret = |answer: &str| JobStep::Snippet {
+        name: "Secret".into(),
+        answers: [("password".to_string(), answer.to_string())].into(),
+        carry_on: false,
+    };
+    assert_eq!(
+        digest(&changed, &secret("one")),
+        digest(&changed, &secret("two"))
+    );
+
+    // Fewer hosts: another digest.
+    let fewer = job::plan_unattended(
+        &changed,
+        &Profiles::new(&lab.store, &changed),
+        &JobTarget::Folder {
+            path: "Site/Core".into(),
+        },
+        &hello,
+        None,
+        &all,
+    )
+    .unwrap()
+    .review_digest();
+    assert_ne!(fewer, digest(&changed, &hello));
 }

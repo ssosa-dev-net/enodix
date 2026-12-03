@@ -39,9 +39,9 @@ Usage:
                 [--nautobot] [--site <slug>...] [--role <slug>...] [--tag <slug>...]
                 [--status <name>...] [--folder <path>] [--ca-file <pem file>] [--update]
   {NAME} run <workspace folder> <saved job> [--folder <path> | --filter <name> | --host <id>...]
-                [--production] [--confirm-guarded] [--json]
+                [--production] [--plan] [--expect-digest <digest> [--confirm-guarded]] [--json]
   {NAME} backup <workspace folder> [--folder <path> | --filter <name> | --host <id>...]
-                [--production] [--confirm-guarded] [--json]
+                [--production] [--plan] [--expect-digest <digest> [--confirm-guarded]] [--json]
   {NAME} clear-keychain --yes
   {NAME} --approval-from-stdin <command> <arguments>
   {NAME} --help | --version
@@ -96,9 +96,14 @@ backup      backs up the configuration of the hosts in the limit (all of
             its config history, and print a summary (--json: as JSON). Nobody
             is asked anything: production hosts are left out unless
             --production is given, and hosts the command guard would ask about
-            unless --confirm-guarded is; a host whose key {PRODUCT} has not
-            trusted, or whose key changed, fails with the reason. Exit status 1
-            when a host failed or nothing could run.
+            unless --confirm-guarded is, which is only taken with
+            --expect-digest; a host whose key {PRODUCT} has not trusted, or
+            whose key changed, fails with the reason. --plan only shows what
+            would run (each host's lines) and the plan's digest, connecting to
+            nothing; --expect-digest <digest> refuses a run whose plan has
+            another (a snippet, the job or the hosts changed): give it to every
+            scheduled run. Exit status 1 when a host failed, nothing could run,
+            the git store failed or the digest differs.
 clear-keychain
             removes every credential profile and named secret {PRODUCT}
             keeps in the system keychain, of every workspace, and says how

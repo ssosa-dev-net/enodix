@@ -183,7 +183,10 @@ decided up front:
   `--production`.
 - **Guarded commands** (see [Jobs](jobs.md)): a host whose lines the
   command guard would ask about is left out unless you add
-  `--confirm-guarded`. A production host with guarded lines needs both.
+  `--confirm-guarded`, which is only taken together with `--expect-digest`
+  (below): the yes is for the lines you looked at, never for whatever a
+  snippet says later. A production host with guarded lines needs
+  `--production` too.
 - **Host keys**: only the keys the app trusts are accepted. A host the app
   has never connected to, or whose key changed, fails with the reason;
   connect to it once from the app to trust its key. Nothing is ever added
@@ -198,40 +201,71 @@ decided up front:
 - A snippet with steps is refused, as in a job from the app, and so is a
   job whose snippet needs a value nobody filled in.
 
+### Look first: `--plan` and `--expect-digest`
+
+`--plan` is a dry run: it prints each host that would run with every line
+it would be sent (guarded ones marked), the hosts left out and why, and the
+plan's **digest**, and connects to nothing (it reads the logins, to know who
+can run). The digest names exactly what would be done: the step, the hosts
+and their addresses, every line, and for a file job the file's name, size
+and time. It is the same from one run to the next until something changes.
+
+```powershell
+enodix-cli run C:\Work\inventory "Reset BGP" --plan --confirm-guarded
+enodix-cli run C:\Work\inventory "Reset BGP" --confirm-guarded --expect-digest 3f9a...c1
+```
+
+With `--expect-digest <digest>` the run is refused (exit 1, nothing sent,
+both digests printed) when its plan has another digest: a teammate changed
+the snippet or the saved job in the shared workspace, a host was added to
+the folder, a host's platform changed. Look at it again with `--plan` and
+take the new digest if it is what you want. Give `--expect-digest` to every
+scheduled run, so that a change made in the workspace is never sent unseen
+at night; the price is that a host added to a backed-up folder stops the
+backup until you take the new digest.
+
+### What it prints
+
 It prints a summary: each host done (for a backup, the version saved or
 "unchanged since"), failed with the reason, or skipped with why. `--json`
-prints the same as one JSON document (`format`, `run`, `hosts` with their
-`state` and `backup`, `skipped` with their `reason`, `ok`). It exits with 0
-when every host that ran finished, and with 1 when one failed (the others
-still run), when nothing could run, or when the job could not start; hosts
-left out do not change it. The whole output of each host is in the kept
-run, in the app.
+prints the same as one JSON document (`format`, `digest`, `run`, `hosts`
+with their `state` and `backup`, `skipped` with their `reason`, `git`,
+`ok`); a failure before the summary is printed as `{"format": 1, "error":
+...}`. It exits with 0 when every host that ran finished, and with 1 when
+one failed (the others still run), when the git store could not take the
+backup, when nothing could run, when the digest differs, or when the job
+could not start; hosts left out do not change it. The whole output of each
+host is in the kept run, in the app, which shows the run as running while
+it runs (it cannot be deleted there meanwhile). Ctrl+C stops it: the hosts
+not finished are cancelled and the kept run says it was interrupted.
 
 ### On a schedule
 
-On Windows, make a task in **Task Scheduler** that runs every night at
-02:00, as you, while you are logged on (so the keychain is yours):
+Take the digest first, with `--plan` and the same command line, then
+schedule the run with `--expect-digest`. On Windows, make a task in
+**Task Scheduler** that runs every night at 02:00, as you, while you are
+logged on (so the keychain is yours):
 
 ```powershell
-schtasks /Create /TN "enodix nightly backup" /SC DAILY /ST 02:00 /TR "\"%LOCALAPPDATA%\enodix\enodix-cli.exe\" backup C:\Work\inventory --folder Europe"
+schtasks /Create /TN "enodix nightly backup" /SC DAILY /ST 02:00 /TR "\"%LOCALAPPDATA%\enodix\enodix-cli.exe\" backup C:\Work\inventory --folder Europe --expect-digest <digest>"
 ```
 
 or with PowerShell:
 
 ```powershell
 $action = New-ScheduledTaskAction -Execute "$env:LOCALAPPDATA\enodix\enodix-cli.exe" `
-  -Argument 'backup C:\Work\inventory --json'
+  -Argument 'backup C:\Work\inventory --json --expect-digest <digest>'
 $trigger = New-ScheduledTaskTrigger -Daily -At 2am
 Register-ScheduledTask -TaskName 'enodix nightly backup' -Action $action -Trigger $trigger
 ```
 
 The task's last result is the exit status: 0 when every host was backed
-up, 1 when one was not.
+up, 1 when one was not or the plan changed.
 
 On Linux, with **cron** (`crontab -e`):
 
 ```
-0 2 * * * /usr/bin/enodix-cli backup "$HOME/inventory" >> "$HOME/enodix-backup.log" 2>&1
+0 2 * * * /usr/bin/enodix-cli backup "$HOME/inventory" --expect-digest <digest> >> "$HOME/enodix-backup.log" 2>&1
 ```
 
 or a **systemd** user timer. `~/.config/systemd/user/enodix-backup.service`:
@@ -242,7 +276,7 @@ Description=enodix config backup
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/enodix-cli backup %h/inventory
+ExecStart=/usr/bin/enodix-cli backup %h/inventory --expect-digest <digest>
 ```
 
 and `~/.config/systemd/user/enodix-backup.timer`:

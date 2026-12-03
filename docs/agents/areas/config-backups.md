@@ -505,3 +505,11 @@ left: [(HostId, String)] }`, under the save lock, gives each host whose
   `a_backup_keeps_its_run_and_the_versions_where_the_app_lists_them`,
   core `tests/data_folders.rs` `located_names_where_the_data_is_and_moves_nothing`.
   Not verified: the git store from the cli (same code path as the app's).
+- Saves from two processes (#159 follow-up): `ConfigStore::save` writes the
+  text to a temporary file named with the pid and a counter, then claims
+  the first free version name with `fs::hard_link` (fails on an existing
+  name: next `_n`); where hard links fail for another reason, `create_new`
+  claims the name and a copy is renamed over the claim. The in-process
+  lock stays. Two saves comparing with the same latest version may both
+  save (no version lost). Test: `tests/config_backup.rs`
+  `two_stores_saving_one_host_at_once_keep_every_version`.

@@ -8,10 +8,17 @@
 //!   `inventory` and `tunnel` take it) is the target of a config backup
 //!   ([`target_of`]) and narrows a saved job to those of its hosts it names
 //!   ([`plan_saved_within`]); a limit that leaves none of them is refused.
-//! - [`JobPlan::unattended`] leaves out, with the reason, the production
-//!   hosts unless the run was told to include them, and the hosts whose
-//!   lines the command guard would ask about (#120) unless it was told to
-//!   send them. A host left out is skipped as in pre-flight, never failed.
+//! - [`plan_unattended`] leaves out, with the reason, the production hosts
+//!   unless the run was told to include them (before their logins are
+//!   read), and the hosts whose lines the command guard would ask about
+//!   (#120) unless it was told to send them ([`JobPlan::unattended`]). A
+//!   host left out is skipped as in pre-flight, never failed.
+//! - [`JobPlan::review_digest`] names exactly what the run would send
+//!   (hosts, lines, the step), the same from one process to the next: a
+//!   dry run shows it, and a scheduled run can refuse to send anything
+//!   else (the yes to guarded lines is only ever given for one digest).
+//! - [`run_unattended`] keeps the run where the app keeps its runs, and
+//!   records it as interrupted when stopped (Ctrl+C).
 //!
 //! Everything else is the job's own rule, as in the app: an untrusted or
 //! changed host key or a login question fails the host with the reason
@@ -21,14 +28,24 @@
 //! approved on this computer refuses the start.
 
 use std::collections::HashSet;
+use std::future::Future;
 
+use crate::configs::GitOutcome;
 use crate::credentials::Profiles;
 use crate::guard;
 use crate::inventory::{self, ExportError, Limit};
+use crate::session::SessionManager;
 use crate::workspace::{Environment, HostId, Workspace};
 
-use super::{plan, saved_job_problem, target_hosts, JobPlan, JobTarget, PlanError};
-use super::{SkipReason, SkippedHost};
+use super::results::{ResultsError, RunStore};
+use super::{
+    check, plan, saved_job_problem, start, target_hosts, JobEvent, JobOptions, JobPlan, JobReport,
+    JobSettings, JobStep, JobTarget, PlanError, SkipReason, SkippedHost, StartError,
+};
+
+/// Why a run stopped by the user (Ctrl+C) was cancelled, as its kept run
+/// says.
+pub const INTERRUPTED: &str = "the run was interrupted (Ctrl+C) where it was started";
 
 /// What a run with nobody to ask may do that the app would ask about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -92,16 +109,65 @@ pub fn target_of(workspace: &Workspace, limit: &Limit) -> Result<JobTarget, Expo
     })
 }
 
-/// [`super::plan_saved`] within `limit`: the saved job called `name` on
-/// its own target ([`Limit::All`]) or on those of its hosts that `limit`
-/// also names, in the job's order (the target then lists them), with its
-/// answers and settings. Refused as `plan_saved` refuses, for a limit the
-/// workspace lacks, and for one that leaves none of its hosts.
+/// The pre-flight list of `step` on `target` for a run with nobody to ask,
+/// with `settings` (a saved job's) applied: the production hosts are left
+/// out first unless `allowed.production`, so their logins are never read,
+/// then the plan of the others goes through [`JobPlan::unattended`].
+pub fn plan_unattended(
+    workspace: &Workspace,
+    profiles: &Profiles<'_>,
+    target: &JobTarget,
+    step: &JobStep,
+    settings: Option<&JobSettings>,
+    allowed: &Unattended,
+) -> Result<JobPlan, PlanError> {
+    let mut left_out = Vec::new();
+    let planned_target = if allowed.production {
+        target.clone()
+    } else {
+        let mut ids = Vec::new();
+        for id in target_hosts(workspace, target)? {
+            let production = workspace.resolve_host(&id).filter(|host| {
+                host.settings.environment.as_ref().map(|e| e.value) == Some(Environment::Production)
+            });
+            match production {
+                Some(host) => left_out.push(SkippedHost {
+                    id,
+                    name: host.host.name.clone(),
+                    message: SkipReason::Production.to_string(),
+                    reason: SkipReason::Production,
+                }),
+                None => ids.push(id),
+            }
+        }
+        if left_out.is_empty() {
+            target.clone()
+        } else {
+            JobTarget::Hosts { ids }
+        }
+    };
+    let mut planned = plan(workspace, profiles, &planned_target, step)?;
+    if let Some(settings) = settings {
+        planned = planned.with_settings(settings)?;
+    }
+    let mut planned = planned.unattended(allowed);
+    planned.skipped.extend(left_out);
+    Ok(planned)
+}
+
+/// [`super::plan_saved`] within `limit`, with nobody to ask
+/// ([`plan_unattended`]): the saved job called `name` on its own target
+/// ([`Limit::All`]) or on those of its hosts that `limit` also names, in
+/// the job's order (the target then lists them), with its answers and
+/// settings. Refused as `plan_saved` refuses, for a limit the workspace
+/// lacks, and for one that leaves none of its hosts. The target, for the
+/// kept run, and the plan.
 pub fn plan_saved_within(
     workspace: &Workspace,
     profiles: &Profiles<'_>,
     name: &str,
     limit: &Limit,
+    allowed: &Unattended,
 ) -> Result<(JobTarget, JobPlan), UnattendedError> {
     let job = workspace
         .saved_job(name)
@@ -126,9 +192,14 @@ pub fn plan_saved_within(
             JobTarget::Hosts { ids }
         }
     };
-    let planned = plan(workspace, profiles, &target, &job.step)?
-        .with_settings(&job.settings)
-        .map_err(UnattendedError::Plan)?;
+    let planned = plan_unattended(
+        workspace,
+        profiles,
+        &target,
+        &job.step,
+        Some(&job.settings),
+        allowed,
+    )?;
     Ok((target, planned))
 }
 
@@ -138,7 +209,8 @@ impl JobPlan {
     /// production hosts unless `allowed.production`, and the hosts whose
     /// lines the command guard would ask about unless `allowed.guarded`
     /// (on a production host always, elsewhere as the user's preference
-    /// says). A production host with guarded lines needs both.
+    /// says). A production host with guarded lines needs both. The logins
+    /// of the hosts left out are dropped (wiped) with them.
     pub fn unattended(mut self, allowed: &Unattended) -> Self {
         let mut kept = Vec::with_capacity(self.hosts.len());
         for host in std::mem::take(&mut self.hosts) {
@@ -177,4 +249,134 @@ impl JobPlan {
         self.production.retain(|id| running.contains(id));
         self
     }
+
+    /// What identifies what the run would do, the same in every process
+    /// (unlike [`Self::digest`], which is keyed per process): the step
+    /// (without secret-looking answers), and for each host that runs, in
+    /// order, its id and address, every line as pre-flight shows it
+    /// (secrets hidden), its error patterns and pager pattern; for a file
+    /// job the file's name, size and modification time. A SHA-256, in hex.
+    /// A teammate's change to the snippet, the saved job, a host's
+    /// platform or the hosts in the target gives another one. No secret
+    /// goes into it.
+    pub fn review_digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        let mut field = |text: &str| {
+            hash.update((text.len() as u64).to_le_bytes());
+            hash.update(text.as_bytes());
+        };
+        field("enodix review digest 1");
+        let step = crate::workspace::without_secret_answers(&self.step);
+        field(&serde_json::to_string(&step).expect("a step serialises"));
+        if let Some(file) = &self.file {
+            field(&file.name);
+            field(&file.size.to_string());
+            let modified = file
+                .modified
+                .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or_else(|| "\0none".to_string(), |at| at.as_nanos().to_string());
+            field(&modified);
+        }
+        for host in &self.hosts {
+            field("\0host");
+            field(&host.id.to_string());
+            field(&host.address);
+            for line in &host.lines {
+                field(line.kind.tag());
+                field(&line.text);
+            }
+            field(host.work.error_patterns.as_deref().unwrap_or("\0none"));
+            field(host.work.pace.pager.as_deref().unwrap_or("\0none"));
+        }
+        hash.finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+}
+
+/// Why an unattended run did not start.
+#[derive(Debug, thiserror::Error)]
+pub enum UnattendedRunError {
+    /// The start was refused (nothing kept).
+    #[error(transparent)]
+    Refused(#[from] StartError),
+    /// The run could not be kept, so it did not start.
+    #[error("the run cannot be kept, so it did not start: {0}")]
+    NotKept(#[from] ResultsError),
+}
+
+/// What an unattended run did.
+#[derive(Debug)]
+pub struct UnattendedOutcome {
+    /// The kept run's id.
+    pub run: String,
+    pub report: JobReport,
+    /// For a config backup with a git store: what was committed.
+    pub git: Option<GitOutcome>,
+    /// Some of the run could not be kept: the first error.
+    pub unkept: Option<String>,
+}
+
+/// Runs `plan` (for `target`, in the workspace `workspace`, by its id) as
+/// the app runs a started job: checked first (a refused start keeps no
+/// run), kept in `runs` from its start, every event recorded. When `stop`
+/// completes (Ctrl+C), the job is cancelled and its kept run says it was
+/// [`INTERRUPTED`].
+pub async fn run_unattended(
+    manager: &SessionManager,
+    runs: &RunStore,
+    workspace: &str,
+    target: &JobTarget,
+    plan: JobPlan,
+    options: JobOptions,
+    stop: impl Future<Output = ()>,
+) -> Result<UnattendedOutcome, UnattendedRunError> {
+    check(&plan, &options)?;
+    let mut recorder = runs.begin(workspace, target, &plan)?;
+    let mut job = start(manager, plan, options)?;
+    let run = recorder.id().to_string();
+    let mut unkept = None;
+    let mut git = None;
+    let mut stopped = false;
+    tokio::pin!(stop);
+    loop {
+        let event = tokio::select! {
+            event = job.next() => event,
+            () = &mut stop, if !stopped => {
+                stopped = true;
+                recorder.cancelled_because(INTERRUPTED);
+                job.cancel();
+                continue;
+            }
+        };
+        let Some(event) = event else {
+            break;
+        };
+        if let Err(error) = recorder.record(&event) {
+            unkept.get_or_insert_with(|| error.to_string());
+        }
+        match event {
+            JobEvent::GitStore { outcome } => git = Some(outcome),
+            JobEvent::Finished(report) => {
+                return Ok(UnattendedOutcome {
+                    run,
+                    report,
+                    git,
+                    unkept,
+                })
+            }
+            _ => {}
+        }
+    }
+    Ok(UnattendedOutcome {
+        run,
+        report: JobReport {
+            hosts: Vec::new(),
+            file: None,
+        },
+        git,
+        unkept: Some(unkept.unwrap_or_else(|| "the job ended without a report".into())),
+    })
 }
