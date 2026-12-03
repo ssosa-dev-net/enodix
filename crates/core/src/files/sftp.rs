@@ -554,6 +554,29 @@ impl Sftp {
             })
     }
 
+    /// Sets the modification time of `path` (its access time too: the
+    /// protocol sets both together), to the second.
+    pub(crate) async fn set_modified(&self, path: &str, time: SystemTime) -> Result<(), FileError> {
+        let shared = &self.shared;
+        let seconds = time
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|since| u32::try_from(since.as_secs()).ok())
+            .ok_or_else(|| FileError::Refused {
+                action: format!("set the time of {path}"),
+                message: "that time cannot be set".into(),
+            })?;
+        let metadata = Metadata {
+            atime: Some(seconds),
+            mtime: Some(seconds),
+            ..Metadata::default()
+        };
+        shared
+            .guard(shared.session.set_metadata(path, metadata))
+            .await
+            .map_err(|error| shared.failed(error, path, || format!("set the time of {path}")))
+    }
+
     /// Whether `path` exists (for telling what a bare failure meant).
     async fn exists(&self, path: &str) -> bool {
         self.shared

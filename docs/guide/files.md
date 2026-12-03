@@ -62,6 +62,41 @@ hidden files included, each with its size, time and permissions.
   and `a.txt`) would be one file on Windows and macOS, so the second is
   skipped; names that are not valid text are skipped; nothing is written
   through a link or junction already in the folder you chose.
+- **Synchronise…** compares a local folder you pick with the folder shown
+  (both must exist; it needs SFTP, not SCP) and brings them level. You choose
+  the direction first:
+  - **Mirror up** makes the device's folder match the local one: new files
+    and files that differ go up.
+  - **Mirror down** makes the local folder match the device's.
+  - **Both ways** copies what is on one side only to the other and, for a
+    file on both that differs, the newer one. It never deletes. A file whose
+    size differs but whose time is the same on both sides is left alone and
+    listed, because nothing says which is right.
+
+  A file counts as the same when its size is and its time is within two
+  seconds (devices keep whole seconds, and some disks two). A mirror
+  overwrites a file that differs even when the target's is the newer one; the
+  list says so for those ("the other side is newer"). Before anything moves
+  the dialog lists what would be copied each way with the sizes, the folders
+  that would be made, what is the same, and what is left alone and why (links
+  are never followed, copied or deleted; names that differ only in capital
+  letters, names that cannot be local files and a file on one side where
+  the other has a folder are left alone).
+
+  **Deleting is off.** A mirror leaves files that exist only on its target
+  where they are and says how many. Tick "Also list what a mirror would
+  delete" to see them (both ways cannot delete); even then the dialog's
+  "Yes, delete these as well" box is unticked, and the copy button only
+  deletes when it is ticked ("Copy and delete"). Deleting happens last, only
+  when every copy went through (one failed or cancelled copy holds all
+  deletions back, and the summary says so), and each file only if it is
+  still as it was when compared; a folder is removed only when it is empty.
+  Deleted files are gone: there is no bin. Files copied keep the time of the
+  file they came from, so comparing again right after finds nothing to do (a
+  device that refuses to set times makes the next run copy those files
+  again). The run is one row, like a folder's, with Cancel folder and a
+  summary that counts the deletions. Cancel stops the copies and deletes
+  nothing.
 - Above the listing the tab shows the **free space** of the folder shown
   ("16 MiB free of 64 MiB"), read again after each listing and each transfer.
   Only a device that offers OpenSSH's `statvfs` extension can say it; any
@@ -449,7 +484,8 @@ Which device platforms and versions this was tried on is in the
   folder's total once, then each file as it starts; there is no check of the
   free space on this computer for a download; the folders are made before
   the files, and a folder the device refuses to make fails the files under
-  it only. Folders are not synchronised yet.
+  it only. A synchronisation is a snapshot too: it compares first and acts
+  on that.
 - No editing in place, no change of
   permissions, no fetching a file from many hosts.
   A Files tab lives in the main window only.

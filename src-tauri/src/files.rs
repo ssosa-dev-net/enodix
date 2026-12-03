@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use enodix_core::files::{
     existing_locally, follow, Added, BrowserEvent, BrowserId, EntryKind, FileBrowsers, FolderPlan,
-    FolderRunId, FolderStarted, FolderSummary, Listing, PlanId, ResumeOffer, Space, TransferId,
-    TransferState, TransferWatch,
+    FolderRunId, FolderStarted, FolderSummary, Listing, PlanId, ResumeOffer, Space, SyncMode,
+    SyncPlan, TransferId, TransferState, TransferWatch,
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::{HostKeyDecision, QuestionId};
@@ -274,6 +274,46 @@ pub(super) async fn files_folder_summary(
     run: FolderRunId,
 ) -> Result<Option<FolderSummary>, String> {
     Ok(files.browsers.folder_summary(run).await)
+}
+
+/// Compares the local folder `local` with the device's `folder` and says
+/// what would be copied and deleted, moving nothing (#165).
+#[tauri::command]
+pub(super) async fn files_plan_sync(
+    files: State<'_, FileTabs>,
+    id: BrowserId,
+    folder: String,
+    local: PathBuf,
+    mode: SyncMode,
+    delete: bool,
+) -> Result<SyncPlan, String> {
+    files
+        .browsers
+        .plan_sync(id, &local, &folder, mode, delete)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Does what a confirmed comparison said (#165); `delete` is the separate
+/// yes to its deletions. The copies' states arrive on `on_update`.
+#[tauri::command]
+pub(super) async fn files_start_sync(
+    files: State<'_, FileTabs>,
+    plan: PlanId,
+    anyway: bool,
+    delete: bool,
+    on_update: Channel<TransferUpdate>,
+) -> Result<FolderStarted, String> {
+    let (started, watches) = files
+        .browsers
+        .start_sync(plan, anyway, delete)
+        .await
+        .map_err(|error| error.to_string())?;
+    let added = started.added.iter().cloned().zip(watches).collect();
+    Ok(FolderStarted {
+        added: forward(added, on_update),
+        ..started
+    })
 }
 
 /// Sends the local file `local` to the device path `remote`.

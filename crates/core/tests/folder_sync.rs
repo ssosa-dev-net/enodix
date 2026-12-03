@@ -1,0 +1,510 @@
+//! Synchronise (#165, part 2) through `enodix_core::files::FileBrowsers`,
+//! against the test SSH server: the differences shown before anything
+//! moves, a mirror either way, both ways with the newer winning, deletion
+//! only on a yes of its own and only after every copy went through, and the
+//! safety rules of whole folders (links, case, cancel, no kept parts).
+
+mod support;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+use enodix_core::files::{
+    BrowseError, BrowserEvent, BrowserId, FileBrowsers, FolderRunId, FolderSummary, Side, SyncMode,
+    SyncPlan, SyncReason,
+};
+use support::{known_hosts, TestSshServer, WAIT};
+use tempfile::TempDir;
+
+const HOST: &str = "r1";
+
+async fn connected(remote: &Path) -> (TestSshServer, FileBrowsers, BrowserId) {
+    let server = TestSshServer::start().await;
+    server.serve_sftp(remote);
+    let browsers = FileBrowsers::new();
+    let (id, mut events) =
+        browsers.open(HOST, server.target(), known_hosts(), Some("/".into()), None);
+    let event = tokio::time::timeout(WAIT, events.recv())
+        .await
+        .expect("an event in time")
+        .expect("an event");
+    assert!(matches!(event, BrowserEvent::Connected { .. }), "{event:?}");
+    (server, browsers, id)
+}
+
+/// Every file under `root` by its path with `/`, with its bytes.
+fn tree(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+    fn walk(base: &Path, folder: &Path, out: &mut BTreeMap<String, Option<Vec<u8>>>) {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            let rel = path
+                .strip_prefix(base)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if path.is_dir() {
+                out.insert(format!("{rel}/"), None);
+                walk(base, &path, out);
+            } else {
+                out.insert(rel, Some(fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// Writes `bytes` to `path` with the modification time `age` seconds ago.
+fn write_aged(path: &Path, bytes: &[u8], age: u64) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, bytes).unwrap();
+    let time = SystemTime::now() - Duration::from_secs(age);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+}
+
+fn names(items: &[enodix_core::files::SyncItem]) -> Vec<&str> {
+    let mut names: Vec<_> = items.iter().map(|item| item.path.as_str()).collect();
+    names.sort();
+    names
+}
+
+async fn finish(browsers: &FileBrowsers, run: FolderRunId) -> FolderSummary {
+    tokio::time::timeout(WAIT, browsers.folder_summary(run))
+        .await
+        .expect("the run ends in time")
+        .expect("a summary")
+}
+
+/// Local and remote folders to compare: both hold `same.txt`; here only
+/// `new.txt` and `sub/deep.txt`; `changed.txt` differs in size; `extra.txt`
+/// and `old/gone.txt` are on the device only.
+fn lay_out(local: &Path, remote: &Path) {
+    write_aged(&local.join("same.txt"), b"same", 5000);
+    write_aged(&remote.join("same.txt"), b"same", 5000);
+    write_aged(&local.join("new.txt"), b"brand new", 100);
+    write_aged(&local.join("sub/deep.txt"), b"deep", 100);
+    write_aged(&local.join("changed.txt"), b"longer now", 100);
+    write_aged(&remote.join("changed.txt"), b"short", 5000);
+    write_aged(&remote.join("extra.txt"), b"extra", 100);
+    write_aged(&remote.join("old/gone.txt"), b"gone", 100);
+}
+
+async fn plan(
+    browsers: &FileBrowsers,
+    id: BrowserId,
+    local: &Path,
+    mode: SyncMode,
+    delete: bool,
+) -> SyncPlan {
+    browsers
+        .plan_sync(id, local, "/", mode, delete)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_differences_are_shown_before_anything_moves_and_a_second_run_finds_none() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    lay_out(local.path(), remote.path());
+    let (_server, browsers, id) = connected(remote.path()).await;
+    let before = (tree(local.path()), tree(remote.path()));
+
+    let plan = plan(&browsers, id, local.path(), SyncMode::Up, false).await;
+    assert_eq!(names(&plan.up), ["changed.txt", "new.txt", "sub/deep.txt"]);
+    assert_eq!(plan.up_count, 3);
+    assert_eq!(plan.up_bytes, 10 + 9 + 4);
+    let reason = |name: &str| plan.up.iter().find(|i| i.path == name).unwrap().reason;
+    assert_eq!(reason("changed.txt"), SyncReason::Size);
+    assert_eq!(reason("new.txt"), SyncReason::New);
+    assert_eq!(plan.down_count, 0);
+    assert_eq!(plan.same, 1);
+    assert_eq!(plan.folders_up, 1);
+    // Deletion is off: what is only on the device is counted, not listed.
+    assert!(plan.deletes.is_empty());
+    assert_eq!(plan.extra, 2);
+    // Nothing moved by planning.
+    assert_eq!((tree(local.path()), tree(remote.path())), before);
+
+    let (started, _) = browsers.start_sync(plan.id, false, false).await.unwrap();
+    assert_eq!(started.added.len(), 3);
+    let summary = finish(&browsers, started.run).await;
+    assert_eq!((summary.done, summary.deleted), (3, 0));
+    assert!(summary.failed.is_empty());
+
+    let remote_tree = tree(remote.path());
+    assert_eq!(remote_tree["new.txt"], Some(b"brand new".to_vec()));
+    assert_eq!(remote_tree["sub/deep.txt"], Some(b"deep".to_vec()));
+    assert_eq!(remote_tree["changed.txt"], Some(b"longer now".to_vec()));
+    // Not deleted: deletion was off.
+    assert!(remote_tree.contains_key("extra.txt"));
+    assert!(remote_tree.contains_key("old/gone.txt"));
+    assert!(!remote_tree.keys().any(|name| name.contains(".part")));
+
+    // The copies carry their source's time, so nothing differs now.
+    let again = self::plan(&browsers, id, local.path(), SyncMode::Up, false).await;
+    assert_eq!((again.up_count, again.down_count), (0, 0), "{again:?}");
+    assert_eq!(again.same, 4);
+}
+
+#[tokio::test]
+async fn nothing_is_deleted_without_a_yes_of_its_own() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    lay_out(local.path(), remote.path());
+    let (_server, browsers, id) = connected(remote.path()).await;
+
+    let plan = plan(&browsers, id, local.path(), SyncMode::Up, true).await;
+    let mut gone: Vec<_> = plan
+        .deletes
+        .iter()
+        .map(|d| (d.path.as_str(), d.side, d.folder))
+        .collect();
+    gone.sort_by_key(|g| g.0);
+    assert_eq!(
+        gone,
+        [
+            ("extra.txt", Side::Remote, false),
+            ("old", Side::Remote, true),
+            ("old/gone.txt", Side::Remote, false),
+        ]
+    );
+    assert_eq!(plan.delete_count, 3);
+    assert_eq!(plan.delete_bytes, 5 + 4);
+    assert_eq!(tree(remote.path()).len(), 5);
+
+    // Yes to the copies, no to the deletions.
+    let (started, _) = browsers.start_sync(plan.id, false, false).await.unwrap();
+    let summary = finish(&browsers, started.run).await;
+    assert_eq!((summary.done, summary.deleted), (3, 0));
+    assert!(tree(remote.path()).contains_key("extra.txt"));
+    assert!(tree(remote.path()).contains_key("old/gone.txt"));
+
+    // A plan made without deleting cannot be started with it.
+    let plain = self::plan(&browsers, id, local.path(), SyncMode::Up, false).await;
+    assert!(matches!(
+        browsers.start_sync(plain.id, false, true).await,
+        Err(BrowseError::BadName { .. })
+    ));
+    browsers.discard_plan(plain.id);
+
+    // The separate yes.
+    let again = self::plan(&browsers, id, local.path(), SyncMode::Up, true).await;
+    assert_eq!(again.up_count, 0);
+    let (started, _) = browsers.start_sync(again.id, false, true).await.unwrap();
+    let summary = finish(&browsers, started.run).await;
+    assert_eq!(summary.deleted, 3, "{summary:?}");
+    assert!(summary.failed.is_empty());
+    assert_eq!(tree(remote.path()), tree(local.path()));
+}
+
+#[tokio::test]
+async fn a_file_that_changed_since_the_plan_is_kept_not_deleted() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    lay_out(local.path(), remote.path());
+    let (_server, browsers, id) = connected(remote.path()).await;
+    let plan = plan(&browsers, id, local.path(), SyncMode::Up, true).await;
+    // Someone writes to the device's file after the plan.
+    fs::write(remote.path().join("extra.txt"), b"extra, and more").unwrap();
+
+    let (started, _) = browsers.start_sync(plan.id, false, true).await.unwrap();
+    let summary = finish(&browsers, started.run).await;
+    assert!(
+        summary
+            .failed
+            .iter()
+            .any(|f| f.path == "extra.txt" && f.reason.contains("changed")),
+        "{summary:?}"
+    );
+    assert!(remote.path().join("extra.txt").exists());
+    // Its folder was not touched either: it is still there with the file
+    // that could be deleted gone only if it was still as planned.
+    assert_eq!(summary.deleted, 2, "{summary:?}");
+}
+
+#[tokio::test]
+async fn deletion_waits_for_every_copy_and_is_held_when_one_fails() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    lay_out(local.path(), remote.path());
+    let (_server, browsers, id) = connected(remote.path()).await;
+    let plan = plan(&browsers, id, local.path(), SyncMode::Up, true).await;
+    // A file to send is gone by the time of the yes.
+    fs::remove_file(local.path().join("new.txt")).unwrap();
+
+    let (started, _) = browsers.start_sync(plan.id, false, true).await.unwrap();
+    let summary = finish(&browsers, started.run).await;
+    assert_eq!(summary.done, 2);
+    assert_eq!(summary.failed.len(), 1);
+    assert_eq!(summary.deleted, 0);
+    assert!(summary.deletes_held.is_some(), "{summary:?}");
+    assert!(remote.path().join("extra.txt").exists());
+    assert!(remote.path().join("old/gone.txt").exists());
+}
+
+#[tokio::test]
+async fn a_cancelled_run_deletes_nothing_and_leaves_no_parts() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    for n in 0..6 {
+        write_aged(
+            &local.path().join(format!("f{n}.bin")),
+            &[1u8; 400_000],
+            100,
+        );
+    }
+    write_aged(&remote.path().join("extra.txt"), b"extra", 100);
+    let (server, browsers, id) = connected(remote.path()).await;
+    server.sftp_quirks().throttle(200_000);
+    let plan = plan(&browsers, id, local.path(), SyncMode::Up, true).await;
+    let (started, _) = browsers.start_sync(plan.id, false, true).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(browsers.cancel_folder(started.run) >= 5);
+    let summary = finish(&browsers, started.run).await;
+    assert!(summary.cancelled >= 5, "{summary:?}");
+    assert_eq!(summary.deleted, 0);
+    assert!(summary.deletes_held.is_some());
+    assert!(remote.path().join("extra.txt").exists());
+    assert!(!tree(remote.path()).keys().any(|n| n.contains(".part")));
+}
+
+#[tokio::test]
+async fn a_mirror_down_copies_and_deletes_on_this_side_and_warns_of_a_newer_target() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    write_aged(&remote.path().join("a.txt"), b"from device", 100);
+    write_aged(&remote.path().join("dir/b.txt"), b"bee", 100);
+    // The same size, but a newer file here: a mirror still overwrites it.
+    write_aged(&remote.path().join("c.txt"), b"1111", 1000);
+    write_aged(&local.path().join("c.txt"), b"2222", 10);
+    write_aged(&local.path().join("only-here.txt"), b"mine", 100);
+    write_aged(&local.path().join("localdir/x.txt"), b"x", 100);
+    let (_server, browsers, id) = connected(remote.path()).await;
+
+    let plan = plan(&browsers, id, local.path(), SyncMode::Down, true).await;
+    assert_eq!(names(&plan.down), ["a.txt", "c.txt", "dir/b.txt"]);
+    assert_eq!(plan.up_count, 0);
+    assert_eq!(plan.folders_down, 1);
+    let c = plan.down.iter().find(|i| i.path == "c.txt").unwrap();
+    assert_eq!(c.reason, SyncReason::TargetNewer);
+    assert!(plan.deletes.iter().all(|d| d.side == Side::Local));
+    assert_eq!(plan.delete_count, 3);
+
+    let (started, _) = browsers.start_sync(plan.id, false, true).await.unwrap();
+    let summary = finish(&browsers, started.run).await;
+    assert_eq!((summary.done, summary.deleted), (3, 3), "{summary:?}");
+    assert_eq!(tree(local.path()), tree(remote.path()));
+    // Nothing on the device changed.
+    assert_eq!(tree(remote.path()).len(), 4);
+}
+
+#[tokio::test]
+async fn both_ways_the_newer_wins_new_files_cross_and_nothing_is_deleted() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    write_aged(&local.path().join("newer-here.txt"), b"local v2", 10);
+    write_aged(&remote.path().join("newer-here.txt"), b"remote v1", 1000);
+    write_aged(&local.path().join("newer-there.txt"), b"local v1", 1000);
+    write_aged(&remote.path().join("newer-there.txt"), b"remote v2", 10);
+    write_aged(&local.path().join("only-here.txt"), b"here", 100);
+    write_aged(&remote.path().join("only-there/x.txt"), b"there", 100);
+    // Different in size, the same time: nobody knows which is right.
+    write_aged(&local.path().join("tie.txt"), b"aaa", 500);
+    write_aged(&remote.path().join("tie.txt"), b"bbbbbb", 500);
+    let (_server, browsers, id) = connected(remote.path()).await;
+
+    assert!(matches!(
+        browsers
+            .plan_sync(id, local.path(), "/", SyncMode::Both, true)
+            .await,
+        Err(BrowseError::BadName { .. })
+    ));
+    let plan = plan(&browsers, id, local.path(), SyncMode::Both, false).await;
+    assert_eq!(names(&plan.up), ["newer-here.txt", "only-here.txt"]);
+    assert_eq!(names(&plan.down), ["newer-there.txt", "only-there/x.txt"]);
+    assert!(plan.deletes.is_empty());
+    assert_eq!(plan.skipped.len(), 1);
+    assert_eq!(plan.skipped[0].path, "tie.txt");
+
+    let (started, _) = browsers.start_sync(plan.id, false, false).await.unwrap();
+    let summary = finish(&browsers, started.run).await;
+    assert_eq!(summary.done, 4, "{summary:?}");
+    let (l, r) = (tree(local.path()), tree(remote.path()));
+    assert_eq!(l["newer-here.txt"], Some(b"local v2".to_vec()));
+    assert_eq!(r["newer-here.txt"], Some(b"local v2".to_vec()));
+    assert_eq!(l["newer-there.txt"], Some(b"remote v2".to_vec()));
+    assert_eq!(l["only-there/x.txt"], Some(b"there".to_vec()));
+    assert_eq!(r["only-here.txt"], Some(b"here".to_vec()));
+    // The tie is untouched on both sides.
+    assert_eq!(l["tie.txt"], Some(b"aaa".to_vec()));
+    assert_eq!(r["tie.txt"], Some(b"bbbbbb".to_vec()));
+    // And it settles: only the tie is left to say.
+    let again = self::plan(&browsers, id, local.path(), SyncMode::Both, false).await;
+    assert_eq!((again.up_count, again.down_count), (0, 0), "{again:?}");
+}
+
+#[cfg(any(unix, windows))]
+fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link.to_string_lossy().replace('/', "\\"))
+            .arg(target.to_string_lossy().replace('/', "\\"))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_link_is_never_followed_written_through_copied_or_deleted() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    write_aged(&outside.path().join("precious.txt"), b"keep", 100);
+    // `sub` is a folder on the device and a link here; `linked` is only a
+    // link here.
+    write_aged(&remote.path().join("sub/a.txt"), b"a", 100);
+    link_dir(outside.path(), &local.path().join("sub"));
+    link_dir(outside.path(), &local.path().join("linked"));
+    let (_server, browsers, id) = connected(remote.path()).await;
+
+    let plan = plan(&browsers, id, local.path(), SyncMode::Down, true).await;
+    assert_eq!(plan.down_count, 0);
+    assert!(plan.deletes.is_empty());
+    let skipped: Vec<_> = plan.skipped.iter().map(|s| s.path.as_str()).collect();
+    assert!(
+        skipped.contains(&"sub") && skipped.contains(&"linked"),
+        "{skipped:?}"
+    );
+    let (started, _) = browsers.start_sync(plan.id, false, true).await.unwrap();
+    let summary = finish(&browsers, started.run).await;
+    assert_eq!((summary.done, summary.deleted), (0, 0));
+    assert_eq!(
+        tree(outside.path()).keys().collect::<Vec<_>>(),
+        ["precious.txt"]
+    );
+    assert!(local.path().join("linked").exists());
+}
+
+#[tokio::test]
+async fn a_folder_that_became_a_link_after_the_plan_is_not_written_through() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    write_aged(&remote.path().join("sub/a.txt"), b"a", 100);
+    write_aged(&remote.path().join("sub/deeper/b.txt"), b"b", 100);
+    write_aged(&local.path().join("sub/keep.txt"), b"k", 100);
+    let (_server, browsers, id) = connected(remote.path()).await;
+    let plan = plan(&browsers, id, local.path(), SyncMode::Down, false).await;
+    assert_eq!(plan.down_count, 2);
+    fs::remove_dir_all(local.path().join("sub")).unwrap();
+    link_dir(outside.path(), &local.path().join("sub"));
+
+    let (started, _) = browsers.start_sync(plan.id, false, false).await.unwrap();
+    let summary = finish(&browsers, started.run).await;
+    assert_eq!(summary.done, 0, "{summary:?}");
+    assert!(summary.failed.iter().all(|f| f.reason.contains("link")));
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn names_that_differ_only_in_case_are_left_alone_on_both_sides() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    write_aged(&local.path().join("Notes.txt"), b"upper", 100);
+    write_aged(&remote.path().join("notes.txt"), b"lower", 100);
+    write_aged(&local.path().join("fine.txt"), b"fine", 100);
+    let (_server, browsers, id) = connected(remote.path()).await;
+    let plan = plan(&browsers, id, local.path(), SyncMode::Up, true).await;
+    assert_eq!(names(&plan.up), ["fine.txt"]);
+    assert!(plan.deletes.is_empty());
+    let mut skipped: Vec<_> = plan.skipped.iter().map(|s| s.path.as_str()).collect();
+    skipped.sort();
+    assert_eq!(skipped, ["Notes.txt", "notes.txt"]);
+    assert!(plan.skipped[0].reason.contains("capital"));
+}
+
+#[tokio::test]
+async fn a_device_name_that_cannot_be_a_local_file_is_skipped_not_written() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    write_aged(&remote.path().join("CON"), b"device name", 100);
+    write_aged(&remote.path().join("ok.txt"), b"ok", 100);
+    let (_server, browsers, id) = connected(remote.path()).await;
+    let plan = plan(&browsers, id, local.path(), SyncMode::Down, false).await;
+    assert_eq!(names(&plan.down), ["ok.txt"]);
+    assert_eq!(plan.skipped.len(), 1);
+    assert_eq!(plan.skipped[0].path, "CON");
+}
+
+#[tokio::test]
+async fn a_plan_is_used_once_and_over_scp_nothing_is_compared() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    write_aged(&local.path().join("a.txt"), b"a", 100);
+    let (_server, browsers, id) = connected(remote.path()).await;
+    let plan = plan(&browsers, id, local.path(), SyncMode::Up, false).await;
+    browsers.start_sync(plan.id, false, false).await.unwrap();
+    assert!(matches!(
+        browsers.start_sync(plan.id, false, false).await,
+        Err(BrowseError::BadName { .. })
+    ));
+
+    let scp_remote = TempDir::new().unwrap();
+    let server = TestSshServer::start().await;
+    server.serve_scp(scp_remote.path());
+    let scp = FileBrowsers::new();
+    let (id, mut events) = scp.open(HOST, server.target(), known_hosts(), Some("/".into()), None);
+    let event = tokio::time::timeout(WAIT, events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(event, BrowserEvent::TransferOnly { .. }));
+    assert!(scp
+        .plan_sync(id, local.path(), "/", SyncMode::Up, false)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn a_device_with_no_room_for_the_copies_asks_first() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    write_aged(&local.path().join("big.bin"), &[3u8; 50_000], 100);
+    let server = TestSshServer::start().await;
+    server.serve_sftp(remote.path());
+    server.sftp_quirks().report_space(1_000, 1_000_000);
+    let browsers = FileBrowsers::new();
+    let (id, mut events) =
+        browsers.open(HOST, server.target(), known_hosts(), Some("/".into()), None);
+    let event = tokio::time::timeout(WAIT, events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(event, BrowserEvent::Connected { .. }));
+    let plan = plan(&browsers, id, local.path(), SyncMode::Up, false).await;
+    let space = plan.not_enough_space.expect("a warning");
+    assert_eq!((space.free, space.needed), (1_000, 50_000));
+    assert!(matches!(
+        browsers.start_sync(plan.id, false, false).await,
+        Err(BrowseError::NoRoom { .. })
+    ));
+    // Kept: the user may say yes anyway.
+    let (started, _) = browsers.start_sync(plan.id, true, false).await.unwrap();
+    assert_eq!(finish(&browsers, started.run).await.done, 1);
+}

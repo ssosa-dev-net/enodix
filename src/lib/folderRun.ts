@@ -14,6 +14,8 @@ const FAILURES_KEPT = 200;
 
 export interface FolderRun {
   name: string;
+  /** A folder sent or fetched, or a synchronisation. */
+  kind: "folder" | "sync";
   /** The core's id for the run, once started. */
   run: number | null;
   /** Files and folders to go, as far as known. */
@@ -31,9 +33,14 @@ export interface FolderRun {
   counted: Set<number>;
 }
 
-export function newFolderRun(name: string, total: number): FolderRun {
+export function newFolderRun(
+  name: string,
+  total: number,
+  kind: "folder" | "sync" = "folder",
+): FolderRun {
   return {
     name,
+    kind,
     run: null,
     total,
     done: 0,
@@ -119,6 +126,8 @@ export function ownSummary(run: FolderRun): FolderSummary {
     cancelled: run.cancelled,
     skipped: [],
     skippedCount: 0,
+    deleted: 0,
+    deletesHeld: null,
   };
 }
 

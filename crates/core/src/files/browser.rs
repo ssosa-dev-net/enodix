@@ -24,10 +24,12 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 
 mod folder;
+mod sync;
 pub use folder::{
     FolderFailure, FolderPlan, FolderRunId, FolderStarted, FolderSummary, PlanId, Skipped,
     FOLDER_MAX_FILES, FOLDER_MAX_FOLDERS, SHOWN_MAX,
 };
+pub use sync::{Side, SyncDelete, SyncItem, SyncMode, SyncPlan, SyncReason};
 
 use super::sftp::{EntryKind, FileError, RemoteEntry, Sftp, Space, StartError};
 use super::transfer::{
@@ -375,6 +377,7 @@ pub struct FileBrowsers {
     hosts: Mutex<HashSet<String>>,
     /// Folder plans waiting for a yes, and started folders (#165).
     plans: Mutex<HashMap<u64, folder::StoredPlan>>,
+    syncs: Mutex<HashMap<u64, sync::StoredSync>>,
     runs: Mutex<HashMap<u64, folder::Run>>,
     next_plan: AtomicU64,
     /// How many times the logins were dropped ([`Self::forget_logins`]):

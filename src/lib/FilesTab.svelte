@@ -24,6 +24,7 @@
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import ArrowDown from "@lucide/svelte/icons/arrow-down";
   import ArrowUp from "@lucide/svelte/icons/arrow-up";
+  import FolderSync from "@lucide/svelte/icons/folder-sync";
   import Download from "@lucide/svelte/icons/download";
   import FileIcon from "@lucide/svelte/icons/file";
   import Folder from "@lucide/svelte/icons/folder";
@@ -31,6 +32,7 @@
   import Link from "@lucide/svelte/icons/link";
   import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import Upload from "@lucide/svelte/icons/upload";
+  import SyncDialog from "./SyncDialog.svelte";
   import CopyButton from "./CopyButton.svelte";
   import HostKeyCheck from "./HostKeyCheck.svelte";
   import LoginQuestions from "./LoginQuestions.svelte";
@@ -73,12 +75,15 @@
     planDownloadFolder,
     planUploadFolder,
     startFolder,
+    startSync,
     sizeText,
     timeText,
     uploadFiles,
     type Added,
     type BrowserEvent,
     type FolderPlan,
+    type FolderStarted,
+    type SyncPlan,
     type Skipped,
     type Listing,
     type RemoteEntry,
@@ -202,6 +207,8 @@
    * not listed one by one. */
   let folderResult = $state<FolderRun | null>(null);
   const FOLDER_SHOWN = 10;
+  /** Synchronise… is open (#165, part 2). */
+  let syncing = $state(false);
   let nameInput = $state<HTMLInputElement>();
   let cancelButton = $state<HTMLButtonElement>();
   let transferCancel = $state<HTMLButtonElement>();
@@ -649,13 +656,39 @@
    * is read again a few seconds apart while it runs and once at the end,
    * not at every file. */
   async function runFolder(plan: FolderPlan, anyway: boolean) {
+    await runStarted(plan.name, plan.files, plan.id, "folder", (update) =>
+      startFolder(plan.id, anyway, update),
+    );
+  }
+
+  /** Starts a confirmed synchronisation: the same row and summary as a
+   * folder's, with the deletions only when they were said yes to. */
+  async function runSync(plan: SyncPlan, anyway: boolean, del: boolean) {
+    syncing = false;
+    const total = plan.upCount + plan.downCount;
+    await runStarted(
+      plan.local.split(/[/\\]/).filter(Boolean).pop() ?? plan.local,
+      total,
+      plan.id,
+      "sync",
+      (update) => startSync(plan.id, anyway, del, update),
+    );
+  }
+
+  async function runStarted(
+    label: string,
+    total: number,
+    plan: number,
+    kind: "folder" | "sync",
+    start: (update: (each: TransferUpdate) => void) => Promise<FolderStarted>,
+  ) {
     // One run at a time: its row is the one on screen.
     if (folderRunning(folderResult)) {
-      void discardFolderPlan(plan.id);
+      void discardFolderPlan(plan);
       return;
     }
     error = null;
-    const result: FolderRun = $state(newFolderRun(plan.name, plan.files));
+    const result: FolderRun = $state(newFolderRun(label, total, kind));
     folderResult = result;
     const names = new Map<number, string>();
     let refresh: ReturnType<typeof setTimeout> | null = null;
@@ -667,7 +700,7 @@
       }, 2000);
     };
     try {
-      const started = await startFolder(plan.id, anyway, update);
+      const started = await start(update);
       noteStarted(result, started, names);
       try {
         finishFolder(result, await folderSummary(started.run));
@@ -1183,6 +1216,15 @@
       <button
         type="button"
         class="text"
+        data-files-action="sync"
+        title="Compare a local folder with this folder and bring them level"
+        disabled={phase.kind !== "connected" || folderRunning(folderResult)}
+        onclick={() => (syncing = true)}
+        ><FolderSync size={15} aria-hidden="true" />Synchronise…</button
+      >
+      <button
+        type="button"
+        class="text"
         data-files-action="download"
         title={selected.length > 0
           ? "Download the selected files into a folder"
@@ -1256,9 +1298,12 @@
     >
       {#if summary}
         <p data-files-folder-line>
-          Folder {result.name}: {plural(summary.done, "file")} done ({sizeText(
+          {result.kind === "sync" ? "Synchronise" : "Folder"}
+          {result.name}: {plural(summary.done, "file")} done ({sizeText(
             summary.bytes,
-          )}){failedCount > 0
+          )}){summary.deleted > 0
+            ? `, ${plural(summary.deleted, "item")} deleted`
+            : ""}{failedCount > 0
             ? `, ${failedCount} failed`
             : ""}{summary.cancelled > 0
             ? `, ${summary.cancelled} cancelled`
@@ -1266,7 +1311,8 @@
         </p>
       {:else}
         <p data-files-folder-line>
-          Folder {result.name}: {folderEnded(result)} of {result.total} ended ({result.done}
+          {result.kind === "sync" ? "Synchronise" : "Folder"}
+          {result.name}: {folderEnded(result)} of {result.total} ended ({result.done}
           done, {result.failed} failed, {folderLeft(result)} left)
         </p>
         <progress max={Math.max(1, result.total)} value={folderEnded(result)}
@@ -1279,6 +1325,9 @@
           onclick={() => result.run !== null && void cancelFolder(result.run)}
           >Cancel folder</button
         >
+      {/if}
+      {#if summary?.deletesHeld}
+        <p data-files-folder-held>{summary.deletesHeld}</p>
       {/if}
       {#if shownFailed.length > 0}
         <ul data-files-folder-failed>
@@ -1858,6 +1907,20 @@
         </div>
       </div>
     </div>
+  {/if}
+  {#if syncing && browser !== null}
+    <SyncDialog
+      id={browser}
+      folder={listing?.folder ?? "/"}
+      {name}
+      {production}
+      choose={() =>
+        chooseFolder(
+          `Synchronise a folder with ${listing?.folder ?? ""} on ${name}`,
+        )}
+      onstart={(plan, anyway, del) => void runSync(plan, anyway, del)}
+      onclose={() => (syncing = false)}
+    />
   {/if}
   {#if transferQuestion}
     {@const question = transferQuestion}

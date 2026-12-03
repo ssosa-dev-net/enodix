@@ -150,6 +150,10 @@ export interface FolderSummary {
   cancelled: number;
   skipped: Skipped[];
   skippedCount: number;
+  /** A synchronisation's deletions made (files and folders). */
+  deleted: number;
+  /** Why deletions that were said yes to were held back. */
+  deletesHeld: string | null;
 }
 
 /** What uploading the local folder `local` into `folder` would do (#165). */
@@ -183,6 +187,84 @@ export const startFolder = (
   invoke<FolderStarted>("files_start_folder", {
     plan,
     anyway,
+    onUpdate: updates(onupdate),
+  });
+
+/** Which way a synchronisation goes (#165): up and down make one side match
+ * the other; both copies what is missing and the newer file. */
+export type SyncMode = "up" | "down" | "both";
+
+export type SyncReason = "new" | "size" | "newer" | "targetNewer";
+
+export interface SyncItem {
+  path: string;
+  size: number;
+  reason: SyncReason;
+}
+
+export interface SyncDelete {
+  path: string;
+  side: "local" | "remote";
+  folder: boolean;
+  size: number;
+}
+
+/** What a synchronisation would do; the lists hold the first 200 and the
+ * counts are all. */
+export interface SyncPlan {
+  id: number;
+  mode: SyncMode;
+  /** Whether the plan holds deletions. */
+  delete: boolean;
+  local: string;
+  remote: string;
+  up: SyncItem[];
+  upCount: number;
+  upBytes: number;
+  down: SyncItem[];
+  downCount: number;
+  downBytes: number;
+  foldersUp: number;
+  foldersDown: number;
+  deletes: SyncDelete[];
+  deleteCount: number;
+  deleteBytes: number;
+  same: number;
+  /** Only on the target and left there, as deleting is off. */
+  extra: number;
+  skipped: Skipped[];
+  skippedCount: number;
+  notEnoughSpace: NotEnoughSpace | null;
+}
+
+/** Compares the local folder with the device's `folder`, moving nothing. */
+export const planSync = (
+  id: number,
+  folder: string,
+  local: string,
+  mode: SyncMode,
+  del: boolean,
+) =>
+  invoke<SyncPlan>("files_plan_sync", {
+    id,
+    folder,
+    local,
+    mode,
+    delete: del,
+  });
+
+/** Does what a confirmed comparison said. `del` is the separate yes to its
+ * deletions; without it only the copies are made. */
+export const startSync = (
+  plan: number,
+  anyway: boolean,
+  del: boolean,
+  onupdate: (update: TransferUpdate) => void,
+) =>
+  invoke<FolderStarted>("files_start_sync", {
+    plan,
+    anyway,
+    delete: del,
     onUpdate: updates(onupdate),
   });
 

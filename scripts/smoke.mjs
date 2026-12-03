@@ -12017,6 +12017,90 @@ async function fileTransfers({
       "Upload folder asks with the counts and total size first, sends every file and says how it ended; a folder's Download brings it down the same way",
     );
 
+    // Synchronise… (#165, part 2): the differences first, the copy and the
+    // deletion each with a yes of their own.
+    const syncLocal = join(userData, "sync-local");
+    mkdirSync(syncLocal, { recursive: true });
+    writeFileSync(join(syncLocal, "a.txt"), "alpha two\n");
+    writeFileSync(join(syncLocal, "new.txt"), "fresh\n");
+    const syncDialog = `${tabOf(r1)} [data-files-sync]`;
+    const syncText = (selector) =>
+      evaluate(
+        `document.querySelector(${json(`${syncDialog} ${selector}`)})?.textContent.replace(/\\s+/g, " ").trim() ?? ""`,
+      );
+    await clickOn(`${tabOf(r1)} [data-files-open="tree"]`);
+    await listed(r1, "/xfer/tree");
+    await answerDialogs([syncLocal]);
+    await clickOn(`${tabOf(r1)} [data-files-action=sync]`);
+    await until("the comparison", () =>
+      exists(`${syncDialog} [data-files-sync-plan]`),
+    );
+    const syncSummary = await syncText("[data-files-sync-summary]");
+    if (!syncSummary.includes("To the device: 2 files (16 B)"))
+      fail(`the comparison says: ${syncSummary}`);
+    if (
+      !(await exists(`${syncDialog} [data-files-sync-item="new.txt"]`)) ||
+      !(await exists(`${syncDialog} [data-files-sync-item="a.txt"]`))
+    )
+      fail("the comparison does not list the files to copy");
+    if (
+      readFileSync(remote("xfer/tree/a.txt"), "utf8") !== "alpha\n" ||
+      existsSync(remote("xfer/tree/new.txt"))
+    )
+      fail("the synchronisation moved before the question was answered");
+    await screenshot("files-sync-question");
+    await clickOn(`${syncDialog} [data-files-sync-with-deletes]`);
+    await until("what a mirror would delete", () =>
+      exists(`${syncDialog} [data-files-sync-delete="sub/b.txt"]`),
+    );
+    if (
+      await evaluate(
+        `document.querySelector(${json(`${syncDialog} [data-files-sync-yes-delete]`)}).checked`,
+      )
+    )
+      fail("the deletion's yes was ticked by itself");
+    await clickOn(`${syncDialog} [data-files-sync-action=confirm]`);
+    await until("the synchronisation's summary", () => exists(folderSummary));
+    if (
+      readFileSync(remote("xfer/tree/a.txt"), "utf8") !== "alpha two\n" ||
+      readFileSync(remote("xfer/tree/new.txt"), "utf8") !== "fresh\n"
+    )
+      fail("the synchronisation did not copy");
+    if (!existsSync(remote("xfer/tree/sub/b.txt")))
+      fail("a file was deleted without its own yes");
+    await clickOn(`${tabOf(r1)} [data-files-folder-action=dismiss]`);
+    await answerDialogs([syncLocal]);
+    await clickOn(`${tabOf(r1)} [data-files-action=sync]`);
+    await until("the second comparison", () =>
+      exists(`${syncDialog} [data-files-sync-plan]`),
+    );
+    await clickOn(`${syncDialog} [data-files-sync-with-deletes]`);
+    await until("the deletions listed", () =>
+      exists(`${syncDialog} [data-files-sync-yes-delete]`),
+    );
+    await clickOn(`${syncDialog} [data-files-sync-yes-delete]`);
+    if (
+      (await evaluate(
+        `document.querySelector(${json(`${syncDialog} [data-files-sync-action=confirm]`)}).textContent.trim()`,
+      )) !== "Copy and delete"
+    )
+      fail("the button does not say it deletes");
+    await clickOn(`${syncDialog} [data-files-sync-action=confirm]`);
+    await until("the second summary", () => exists(folderSummary));
+    const deletedLine = await evaluate(
+      `document.querySelector(${json(folderSummary)}).textContent.replace(/\\s+/g, " ")`,
+    );
+    if (!deletedLine.includes("deleted"))
+      fail(`the summary does not say what was deleted: ${deletedLine}`);
+    if (existsSync(remote("xfer/tree/sub/b.txt")))
+      fail("the file was not deleted after its yes");
+    await clickOn(`${tabOf(r1)} [data-files-folder-action=dismiss]`);
+    await clickOn(`${tabOf(r1)} [data-files-action=up]`);
+    await listed(r1, "/xfer");
+    step(
+      "Synchronise… compares a folder by size and time, lists what would be copied and deleted before anything moves, copies on its yes and deletes only on a yes of its own",
+    );
+
     // Production: an upload asks first, Cancel focused.
     await openFiles(prod);
     await listed(prod, "/xfer");

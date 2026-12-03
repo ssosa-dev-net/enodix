@@ -167,7 +167,9 @@ it, and the terminals in tabs and split panes.
   session's menu or its tab's menu. It lives in the main window only: from
   a session window it opens there, and the main window comes forward. It is
   not offered for telnet or serial hosts, quick connections or local shells; asking
-  again shows the open tab. [Files on a device](files.md) covers both: what
+  again shows the open tab. Its toolbar holds Upload, Upload folder,
+  Synchronise… (a dialog over the tab that compares a local folder with the
+  folder shown) and Download. [Files on a device](files.md) covers both: what
   each platform needs, transfers and the limits.
 - **Real windows**: a job run and a host's config history can open in a
   window of their own ("Open in window") and dock back. Closing the main
