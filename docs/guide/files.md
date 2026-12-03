@@ -8,7 +8,8 @@ knows which hosts are production.
 ![The Files tab on a device, with its listing and transfers](../images/files.png)
 
 There are two ways in: the **Files tab** of one host, and **Send file…**,
-a job that sends one file to many hosts. Both work over SSH only (not
+a job that sends one file to many hosts, and **Fetch file…**, its
+counterpart. They work over SSH only (not
 telnet, not serial, not a quick connection).
 
 ## The Files tab
@@ -330,6 +331,52 @@ The kept run records the file's name, size, MD5 and SHA-256, the
 destination and what happened on each host. A file job cannot be saved as
 a job (it names a file on this computer); "Run again" works.
 
+## Fetch a file from many hosts
+
+**Fetch file…** sits beside Send file…, in the same places, and takes the
+same targets. It brings one named file from each host, for a tech-support
+bundle or a crash file. It opens a job tab:
+
+1. The path of the file on the devices (`/var/tmp/tech.tgz`, or
+   `flash:crash.txt`), a folder on this computer (Browse…) and **Replace**.
+   The path may use the host variables snippets use, such as
+   `/flash/{{name}}-tech.tgz`; a host without a value for one is skipped.
+2. The list beforehand: where each host's file comes from and the folder it
+   goes into, and the hosts that will be skipped with the reason (the same
+   as for Send file…: not SSH, no stored profile, a jump host that needs a
+   typed login). Production hosts are confirmed once. Nothing is made on
+   this computer before the start.
+3. The run: three hosts at once unless changed, each over a file connection
+   of its own (SFTP, or SCP where the device has no SFTP), through its jump
+   hosts. Each host shows Fetching with its progress, Fetched or Failed. A
+   host without the file fails with the device's own message and the others
+   go on.
+
+Where a file lands:
+
+- In `<folder>/<host name>/`, under the name it has on the device. The
+  folder is made when the host is reached, and taken away again if the
+  host gave nothing.
+- A host name that is not a plain folder name is made one: a `/`, `\`,
+  `:` or another character Windows refuses becomes `_`, a name left empty
+  or made of dots becomes `host`, a trailing dot or space goes, and a name
+  Windows keeps for devices (`CON`, `NUL.txt`, `COM1`) gets a `_` in front.
+  Two hosts whose folder names are the same ignoring case (`edge` in one
+  folder and `EDGE` in another) get `edge` and `edge (2)`, in the order
+  of the list, so that one never writes into the other's folder.
+- Nothing is written through a link: a host folder that is a symbolic link
+  or a junction fails that host with the reason. The folder you choose is
+  yours to point wherever you like.
+- A file already there is never replaced without asking. Without
+  **Replace**, the new file gets a numbered name (`tech (2).tgz`,
+  `tech (3).tgz`) and the host's output says so; with it, the file is
+  replaced. Running the job again therefore keeps every earlier fetch.
+
+The kept run records the path, the folder, and for each host the path it
+was saved at, its size and its MD5 and SHA-256 (read from the saved file).
+A fetch job cannot be saved as a job (it names a folder on this computer);
+"Run again" works.
+
 ## Checking an upload on the device
 
 After an upload (the Files tab, and each host of a file job) the app runs
@@ -498,5 +545,4 @@ Which device platforms and versions this was tried on is in the
   it only. A synchronisation is a snapshot too: it compares first and acts
   on that.
 - No editing in place, no change of
-  permissions, no fetching a file from many hosts.
-  A Files tab lives in the main window only.
+  permissions. A Files tab lives in the main window only.

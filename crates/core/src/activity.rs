@@ -350,6 +350,7 @@ fn run_entry(run: &StoredRun) -> ActivityEntry {
         JobStep::Script { path } => format!("script {path}"),
         JobStep::Enrich => "fill in from devices".to_string(),
         JobStep::SendFile { file, .. } => format!("send file {file}"),
+        JobStep::FetchFile { path, .. } => format!("fetch file {path}"),
     };
     let target = match &run.target {
         JobTarget::Folder { path } if path.is_empty() => "all hosts".to_string(),

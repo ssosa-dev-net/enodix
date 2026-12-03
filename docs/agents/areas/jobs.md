@@ -928,6 +928,89 @@ NewLiveJob { id, workspace (root), run, label, target, plan })`,
   there" still compares the planned size). Since #110 a job's hosts can
   also be a selection of several in the tree (`window.md`, "Several hosts
   selected").
+- The fetch job (#165, `src/job/fetch.rs`; the counterpart of the file
+  job, which shares its connection and progress code). `JobStep::FetchFile
+  { path, folder, overwrite }` (serde `fetchFile`; `path` on the device,
+  host variables allowed and filled as the send job's destination, so a
+  missing one is `SkipReason::DestinationVariables`; `folder` local).
+  `plan` checks `path` is not empty (`PlanError::NoFetchPath`) and the
+  folder is not empty or a file (`PlanError::LocalFolder`); a folder that
+  does not exist yet is fine (the run makes it); `default_parallel` is
+  `DEFAULT_FILE_PARALLEL`. Per host (`fetch_runnable`, shares `file_login`
+  with `file_runnable`: `NotSsh` for telnet, raw and serial, `NoProfile`,
+  `ProfileNotSetUp`, `JumpChain`, `JumpHostNeedsLogin`), then
+  `SkipReason::NoFetchFile` when the filled path names no file (its last
+  part after `/`, `\` or `:` is empty, `.` or `..`). `HostWork.fetch:
+  Option<FetchWork { remote, folder, dir }>`; `remote` (the send job's
+  field) stays `None`, so no upload check is shown for a fetch.
+  `PlannedHost.fetch_from` (the remote path) and `fetch_into`
+  (`<folder>/<dir>`, shown in pre-flight); `RunHost.destination` of a kept
+  run holds `fetch_from`. No platform definition is used for a destination,
+  so a fetch has no `platform_in_use` and needs no approval; it still gets
+  `JobPlan::check_host_keys`, production confirmation and the same
+  `check` at the start. Folder names: `assign_folders` runs after the
+  hosts are listed and gives each host `folder_name(name)` (public as
+  `job::fetch_folder_name`: `/ \ : * ? " < > |` and control characters to
+  `_`, trailing dots and spaces dropped, empty or dots-only to `host`,
+  Windows device names prefixed `_`), and a name already taken ignoring case
+  and Unicode form (`names::folded`) becomes `name (2)`, `name (3)`, in plan
+  order. The file's own name is made safe the same way (`safe_component`,
+  fallback `file`). Run (`fetch::spawn`, from `job::start`; one `Transfers`
+  engine, a `Semaphore` for the parallel limit, `file::open_link` and
+  `file::await_outcome`, extracted from the send job so both share them):
+  connect, then `land` (blocking): `create_dir_all(folder)`, the host
+  folder from `symlink_metadata`: a symbolic link or junction fails the
+  host ("is a link, and nothing is written through a link"), a file fails
+  it, absent is created (and removed again if the host fetched nothing);
+  then the file's path: without overwrite `free_name` (`name (2).ext` ...
+  whatever is at the name, a link included, counts as taken), with overwrite
+  the name itself (the engine's `.part` file is renamed over it, which
+  replaces a link at the name and never writes through it). The download is
+  `Transfer::download`; a missing file fails with the engine's error, the
+  device's message. On `Done` the saved file is hashed (`hash_file`, the
+  engine does not hash downloads) into `HostResult.fetched: Option<
+  FetchedFile { path, size, hashes }>` (and `bytes`); `RunHost.fetched`,
+  `LiveJob.fetched`. `JobReport.file` stays `None`. Saved jobs refuse it
+  ("fetching a file cannot be saved as a job (it names a folder on this
+  computer)"). Choice made: an existing local file is never replaced
+  silently (`reserve` takes the name by `create_new`, so two jobs into one
+  folder cannot pick one; the engine renames over our empty file; a failed
+  host gives the name back); the SFTP download stops with `SizeDiffers` as
+  soon as more bytes arrive than `stat` announced (test quirk
+  `understate_sizes`); the swap of a host folder for a link between the check
+  and the write is not guarded (a hostile local user, documented); no question in pre-flight, a numbered name instead (so a re-run
+  keeps every fetch), with a Replace box for the other wish. Interface:
+  `openFetchFile(target, label)` (draft kind `fetch`), from
+  `[data-folder-fetch-file]`, `[data-host-fetch-file]`,
+  `[data-filter-fetch-file]` and the tree menus' `fetch-file` entry (after
+  `send-file`). Job tab step `file` shows `[data-job-fetch-form]` (inputs
+  `job-fetch-path`, `job-fetch-folder`, checkbox `job-fetch-overwrite`,
+  `[data-job=browse-folder]`, `[data-job-fetch-note]`); pre-flight
+  `[data-job-fetch-path]`, `[data-job-fetch-folder]`, each host's details
+  "From ..." and "Into ..."; running: Fetching / Fetched,
+  `[data-job-sending]`, `[data-job-bytes]`, `[data-job-fetched=<path>]`.
+  Run tab: `[data-run-fetch=<path>]` with `[data-run-fetch-path]`,
+  `[data-run-fetch-folder]`, `[data-run-fetch-overwrite=yes|no]`; hosts
+  `[data-run-fetched=<path>]` and `[data-run-fetched-sha256]`. Tests:
+  `tests/fetch_jobs.rs` (two hosts' files byte for byte into their own
+  folders with a variable in the path, size and checksums against
+  `md5`/`sha2`, states, nothing made by pre-flight, the kept run, run again,
+  saving refused; a host without the file failing with the device's message
+  beside one that went on, no empty folder left; three runs giving `tech
+  (2).tgz` and `tech (3).tgz` with the first file untouched, then overwrite;
+  `edge` and `EDGE` in two folders; the folder-name table; a junction (a
+  symbolic link on Unix) in place of a host folder, nothing written through
+  it; an SCP-only device; telnet skipped, production listed, a nameless
+  path, a missing variable, an empty path, an empty folder, a folder that is
+  a file); `JobTab.test.ts` (the form, the plan sent, the pre-flight text).
+  Smoke: `fileJob` ends with the fetch job from the Staging folder's panel
+  (pre-flight's sources, folders, skip, production and 3 at once, the
+  folder not made; both Fetched and the files on disk byte for byte; the
+  run tab's folder, paths and SHA-256, the save refusal; run again leaving
+  `stage (2).bin`). Not verified: the smoke steps were not run on this
+  machine (memory); the lab (a real tech-support bundle over a jump host);
+  a file over 2 GiB; a cancel in the middle of a fetch (the engine's cancel
+  is the send job's, tested there); Linux.
 - The upload's check in a file job (#166; engine and rules in `files.md`).
   `HostWork.upload_check` (`UploadCheck::of(definition, verify_uploads)`) and
   `HostWork.listed` (the host's `ListedPlatform`) are set by `file_runnable`

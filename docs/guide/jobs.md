@@ -32,8 +32,9 @@ The hosts are one of:
 ## Start a job
 
 Right-click a folder or a host in the Hosts view, or open its details
-sheet, and choose **Run snippet…**, **Run script…**, **Send file…** or
-**Back up configs**. A saved filter has the same four buttons beside it.
+sheet, and choose **Run snippet…**, **Run script…**, **Send file…**,
+**Fetch file…** or **Back up configs**. A saved filter has the same
+buttons beside it.
 With several hosts selected, the context menu offers only the jobs, each on
 exactly those hosts.
 
@@ -458,6 +459,30 @@ with a pre-flight that shows the file's name and size and where it lands on
 each host. Three hosts receive at once unless you change it. It is covered,
 with the Files tab, in [Files on a device](files.md).
 
+## Fetch a file
+
+**Fetch file…** brings one named file from each device into
+`<folder>/<host>/` on your computer, over SSH, for tech-support bundles and
+crash files. The pre-flight shows where each file comes from and the folder
+it goes into. A file already there is never replaced: the new one gets a
+numbered name unless you tick **Replace**. A host without the file fails with
+the device's message and the others go on. It is covered in
+[Files on a device](files.md#fetch-a-file-from-many-hosts).
+
+Two things to know about the folders:
+
+- A second host whose folder name is the same as an earlier one's (ignoring
+  case, or after the name was made safe) gets `name (2)`, `name (3)`, given
+  out in the order of the pre-flight list. Add or reorder hosts and a later
+  run may use a different folder for a name that clashes, so do not rely on
+  the number.
+- The check that a host folder is not a link is made just before the file is
+  written, not atomically. Someone with write access to the folder you
+  chose, running on this computer, could swap the host folder for a link in
+  that moment. Nothing guards against such a local user; choose a folder
+  only you can write to. Two fetches into one folder at once never take the
+  same file name: a name is taken by creating it empty before the download.
+
 ## Limits
 
 - Snippet jobs and config backups run over SSH, over telnet and on serial
@@ -472,5 +497,6 @@ with the Files tab, in [Files on a device](files.md).
   so does one that keeps printing for 30 minutes on a single command.
   Output beyond 32 MiB per device is read but not kept.
 - Kept runs are not encrypted and are never pruned.
-- A saved job takes a snippet or a script, never a config backup or a file.
+- A saved job takes a snippet or a script, never a config backup, a file
+  send or a file fetch.
 - A script job needs a Python interpreter set in Preferences.

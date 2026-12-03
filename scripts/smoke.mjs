@@ -191,6 +191,7 @@ const HOST_MENU_OF = {
   "data-host-run-snippet": "run",
   "data-host-run-script": "run",
   "data-host-send-file": "run",
+  "data-host-fetch-file": "run",
   "data-host-back-up": "run",
   "data-host-enrich": "run",
   "data-host-move": "more",
@@ -1187,6 +1188,7 @@ async function sidePanels({
       "data-host-run-snippet",
       "data-host-run-script",
       "data-host-send-file",
+      "data-host-fetch-file",
       "data-host-back-up",
       "data-host-enrich",
     ])
@@ -12899,6 +12901,148 @@ async function fileJob({ evaluate, fillForm, screenshot, step }) {
     await clickOn(`${JOB_TAB} [data-job=dismiss]`);
     await until("the job tab closed", async () => !(await exists(JOB_TAB)));
     await clickOn("[data-selection-clear]");
+
+    // The fetch job (#165), a fourth file kind: the file each host sent
+    // above, fetched back into a folder of this computer, one folder per
+    // host, and again into numbered names.
+    const fetchedInto = join(localFolder, "fetched");
+    const landed = (host, name) => join(fetchedInto, host, name);
+    await clickOn(folderRow);
+    await showDetails(evaluate);
+    await until("the Staging folder's Fetch file button", () =>
+      exists(".side [data-folder-fetch-file]"),
+    );
+    await clickOn(".side [data-folder-fetch-file]");
+    await until("the fetch tab", () => atStep("file"));
+    if (!(await exists(`${JOB_TAB} [data-job-fetch-form]`)))
+      fail("Fetch file… opened the send form");
+    await fillForm(
+      { "job-fetch-path": "/stage/stage.bin", "job-fetch-folder": fetchedInto },
+      `${JOB_TAB} form`,
+    );
+    await until("the fetch pre-flight", () => atStep("preflight"));
+    const fetchPlan = await evaluate(`(() => {
+      const d = document.querySelector(${json(JOB_TAB)});
+      return {
+        runs: [...d.querySelectorAll("[data-job-host]")].map((r) => r.dataset.jobHost),
+        details: Object.fromEntries([...d.querySelectorAll("[data-job-host]")].map(
+          (r) => [r.dataset.jobHost, r.querySelector(".details")?.textContent ?? ""])),
+        skipped: Object.fromEntries([...d.querySelectorAll("[data-job-skipped]")].map(
+          (r) => [r.dataset.jobSkipped, r.dataset.skipReason])),
+        production: d.querySelector("[data-job-production-names]")?.textContent ?? "",
+        parallel: d.querySelector("[name=job-parallel]")?.value ?? "",
+        startDisabled: d.querySelector("[data-job=start]").disabled,
+      };
+    })()`);
+    if (json(fetchPlan.runs) !== json([prod, r1]))
+      fail(`the fetch job would fetch from ${json(fetchPlan.runs)}`);
+    for (const [host, name] of [
+      [prod, "stage-prod"],
+      [r1, "stage-r1"],
+    ]) {
+      const text = fetchPlan.details[host];
+      if (
+        !text.includes("From /stage/stage.bin") ||
+        !text.includes(`Into ${join(fetchedInto, name)}`)
+      )
+        fail(`pre-flight shows ${host} as ${json(text)}`);
+    }
+    if (json(fetchPlan.skipped) !== json({ [telnet]: "notSsh" }))
+      fail(`the fetch job skips ${json(fetchPlan.skipped)}`);
+    if (
+      fetchPlan.production !== "stage-prod" ||
+      !fetchPlan.startDisabled ||
+      fetchPlan.parallel !== "3"
+    )
+      fail(`the fetch pre-flight is ${json(fetchPlan)}`);
+    if (existsSync(fetchedInto)) fail("pre-flight made the folder");
+    await screenshot("fetch-job-preflight");
+    step(
+      "Fetch file… on a folder plans each host's source and its own folder, skips the telnet host, asks for production once and starts at 3 hosts at once; pre-flight writes nothing",
+    );
+
+    await confirmAndStart();
+    await finished();
+    const got = await results();
+    for (const host of [r1, prod]) {
+      if (got[host]?.state !== "done") fail(`${host} ended ${json(got[host])}`);
+    }
+    for (const [host, name] of [
+      ["stage-r1", "stage"],
+      ["stage-prod", "stage-prod"],
+    ]) {
+      if (!readFileSync(landed(host, "stage.bin")).equals(bytes))
+        fail(`${name}'s file did not land in ${host}/ byte for byte`);
+    }
+    const fetchedShown = await evaluate(
+      `[...document.querySelectorAll(${json(`${JOB_TAB} [data-job-fetched]`)})].map((e) => e.dataset.jobFetched).sort()`,
+    );
+    if (
+      json(fetchedShown) !==
+      json([landed("stage-prod", "stage.bin"), landed("stage-r1", "stage.bin")])
+    )
+      fail(`the running job shows the files as ${json(fetchedShown)}`);
+    await screenshot("fetch-job-fetched");
+    step(
+      "the fetch job brings the file into <folder>/<host>/ for each host, byte for byte, and each ends Fetched with the path shown",
+    );
+
+    // The kept run: the folder, and each host's file with its checksum.
+    await clickOn(`${JOB_TAB} [data-job=view]`);
+    await until("the fetch run's tab", () =>
+      exists(`${RUN_TAB} [data-run-fetch]`),
+    );
+    const fetchedRun = await evaluate(`(() => {
+      const d = document.querySelector(${json(RUN_TAB)});
+      return {
+        folder: d.querySelector("[data-run-fetch-folder]")?.textContent.trim() ?? "",
+        hosts: Object.fromEntries([...d.querySelectorAll("[data-run-host]")].map(
+          (r) => [r.dataset.runHost, {
+            state: r.dataset.hostState,
+            path: r.querySelector("[data-run-fetched]")?.dataset.runFetched ?? "",
+            sha256: r.querySelector("[data-run-fetched-sha256]")?.textContent.trim() ?? "",
+          }])),
+        saveTitle: d.querySelector("[data-save-job=open]")?.title ?? "",
+      };
+    })()`);
+    if (fetchedRun.folder !== fetchedInto)
+      fail(`the run keeps the folder ${fetchedRun.folder}`);
+    for (const [host, name] of [
+      [r1, "stage-r1"],
+      [prod, "stage-prod"],
+    ]) {
+      const entry = fetchedRun.hosts[host];
+      if (
+        entry?.state !== "done" ||
+        entry.path !== landed(name, "stage.bin") ||
+        !entry.sha256.endsWith(hash("sha256"))
+      )
+        fail(`the run keeps ${host} as ${json(entry)}`);
+    }
+    if (!fetchedRun.saveTitle.includes("cannot be saved"))
+      fail(`the fetch run can be saved as a job: ${fetchedRun.saveTitle}`);
+    await screenshot("fetch-job-run");
+    step(
+      "its kept run shows the folder and, for each host, the saved path and SHA-256; saving it as a job is refused with the reason",
+    );
+
+    // Run again: nothing already there is replaced.
+    await clickOn(`${RUN_TAB} [data-run-action=again]`);
+    await until("the fetch run again's pre-flight", () => atStep("preflight"));
+    await confirmAndStart();
+    await finished();
+    for (const host of ["stage-r1", "stage-prod"]) {
+      if (!readFileSync(landed(host, "stage (2).bin")).equals(bytes))
+        fail(`run again did not leave ${host}/stage (2).bin`);
+      if (!readFileSync(landed(host, "stage.bin")).equals(bytes))
+        fail(`run again changed ${host}/stage.bin`);
+    }
+    step(
+      "run again keeps the files already there and saves the new ones as stage (2).bin",
+    );
+    await clickOn(`${JOB_TAB} [data-job=close]`);
+    await until("the job tab closed", async () => !(await exists(JOB_TAB)));
+    await closeTabOf(evaluate, RUN_TAB);
   } finally {
     if (savedPlatforms === null) rmSync(platformsFile, { force: true });
     else writeFileSync(platformsFile, savedPlatforms);
@@ -12917,7 +13061,7 @@ const ALT = 1;
  * (jobs-r1 trusted with its profile, jobs-odd of an unknown platform,
  * jobs-telnet): Ctrl+click and Shift+click with the mouse, the count and
  * its clear button, Escape, the details sheet closing, the context menu's
- * five job entries and nothing else, a snippet job on exactly the
+ * six job entries and nothing else, a snippet job on exactly the
  * selected hosts that runs (and is not saveable), a right-click outside
  * the selection, Ctrl on a folder, a drag, Shift+click under the filter
  * field, and selected hosts deleted on disk leaving the selection.
@@ -13041,7 +13185,7 @@ async function hostSelection({
       "Ctrl+click added hosts to the selection and took one out; the Hosts view counted them and the details sheet closed",
     );
 
-    // The menu on a selected row: the five job entries, nothing else.
+    // The menu on a selected row: the six job entries, nothing else.
     await clickOn(row(r1), { button: "right" });
     await until("the selection's menu", () =>
       exists(`${menu}[data-menu-hosts="2"]`),
@@ -13054,6 +13198,7 @@ async function hostSelection({
         "run-snippet",
         "run-script",
         "send-file",
+        "fetch-file",
         "back-up",
         "enrich",
         "edit-setting",
@@ -13066,7 +13211,7 @@ async function hostSelection({
       fail("the right-click changed the selection");
     await screenshot("host-selection-menu");
     step(
-      "the context menu on a selected row offered Connect, the five jobs, Edit setting, Move to and Delete",
+      "the context menu on a selected row offered Connect, the six jobs, Edit setting, Move to and Delete",
     );
 
     // Edit setting, Move to and Delete on the selection (#147): each asks

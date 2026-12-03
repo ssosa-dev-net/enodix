@@ -171,6 +171,7 @@ describe("the menu of a selection of several hosts", () => {
       "run-snippet",
       "run-script",
       "send-file",
+      "fetch-file",
       "back-up",
       "enrich",
       "edit-setting",

@@ -170,6 +170,11 @@ export function openSendFile(target: JobTarget, label: string) {
   openJobTab({ kind: "file", target, label, planned: null });
 }
 
+/** Opens a job tab fetching a file from each of `target`'s hosts. */
+export function openFetchFile(target: JobTarget, label: string) {
+  openJobTab({ kind: "fetch", target, label, planned: null });
+}
+
 /** Opens a job tab backing up the configs of `target`'s hosts. */
 export function openBackup(target: JobTarget, label: string) {
   openJobTab({ kind: "backup", target, label, planned: null });

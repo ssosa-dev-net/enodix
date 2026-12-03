@@ -27,7 +27,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use super::{HostState, JobEvent, JobPlan, JobStep, JobTarget, SentFile, SCRIPT_OUTPUT};
+use super::{
+    FetchedFile, HostState, JobEvent, JobPlan, JobStep, JobTarget, SentFile, SCRIPT_OUTPUT,
+};
 use crate::configs::SaveOutcome;
 use crate::diff::{diff_lines, DiffLine};
 use crate::enrich::{CollectedFacts, ENRICH_TITLE};
@@ -151,6 +153,10 @@ pub struct RunHost {
     /// For sending a file: the bytes sent, once it went through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
+    /// For fetching a file: what was fetched, where it was saved, with its
+    /// size and checksums.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched: Option<FetchedFile>,
     /// When the host started (left waiting), RFC 3339 in local time (#153).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<String>,
@@ -389,6 +395,7 @@ impl RunStore {
             exit_status: None,
             destination: None,
             bytes: None,
+            fetched: None,
             started: None,
             ended: None,
             sent_digest: None,
@@ -417,7 +424,7 @@ impl RunStore {
                 plan.hosts
                     .iter()
                     .map(|host| RunHost {
-                        destination: host.destination.clone(),
+                        destination: host.destination.clone().or_else(|| host.fetch_from.clone()),
                         sent_digest: host.sent_digest(missing),
                         ..run_host(&host.id, &host.name, &host.address)
                     })
@@ -918,6 +925,7 @@ impl RunRecorder {
                     entry.backup.clone_from(&result.backup);
                     entry.exit_status = result.exit_status;
                     entry.bytes = result.bytes;
+                    entry.fetched.clone_from(&result.fetched);
                     if result.facts.is_some() {
                         self.run.facts.clone_from(&result.facts);
                     }

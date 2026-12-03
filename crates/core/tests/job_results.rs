@@ -119,6 +119,7 @@ fn record_finished(recorder: &mut RunRecorder, plan: &JobPlan, outputs: &[&str])
             exit_status: None,
             facts: None,
             bytes: None,
+            fetched: None,
         });
     }
     recorder

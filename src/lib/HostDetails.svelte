@@ -3,6 +3,7 @@
   import Archive from "@lucide/svelte/icons/archive";
   import ExternalLink from "@lucide/svelte/icons/external-link";
   import FileCode from "@lucide/svelte/icons/file-code";
+  import FileDown from "@lucide/svelte/icons/file-down";
   import FileUp from "@lucide/svelte/icons/file-up";
   import FolderInput from "@lucide/svelte/icons/folder-input";
   import FolderOpen from "@lucide/svelte/icons/folder-open";
@@ -37,6 +38,7 @@
     openFiles,
     openJob,
     openScript,
+    openFetchFile,
     openSendFile,
     remove,
     renameTo,
@@ -160,6 +162,14 @@
       title: "Send a file from this computer to this host, as a job",
       attributes: { "data-host-send-file": "" },
       run: () => openSendFile(target, host.name),
+    },
+    {
+      label: "Fetch file…",
+      icon: FileDown,
+      title:
+        "Fetch a named file from this host into a folder on this computer, as a job",
+      attributes: { "data-host-fetch-file": "" },
+      run: () => openFetchFile(target, host.name),
     },
     {
       label: "Back up config",

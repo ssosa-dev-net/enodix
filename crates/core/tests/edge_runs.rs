@@ -43,6 +43,7 @@ fn report(plan: &JobPlan, output: &str) -> JobReport {
                 exit_status: None,
                 facts: None,
                 bytes: None,
+                fetched: None,
             })
             .collect(),
         file: None,

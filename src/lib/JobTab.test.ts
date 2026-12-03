@@ -651,3 +651,66 @@ test("a host waiting for its serial port says which (#134)", () => {
     ),
   ).toBe("Waiting for COM3");
 });
+
+test("a fetch job asks for the path and folder, plans them, and shows where each host's file goes", async () => {
+  const step: JobStep = {
+    kind: "fetchFile",
+    path: "/flash/{{name}}-tech.tgz",
+    folder: "C:/bundles",
+    overwrite: false,
+  };
+  const plan = {
+    ...planned(1, step, true),
+    defaultParallel: 3,
+  } as ShownPlan;
+  plan.hosts = [
+    {
+      ...plan.hosts[0],
+      platformInUse: undefined,
+      destination: undefined,
+      fetchFrom: "/flash/r1-tech.tgz",
+      fetchInto: "C:/bundles/r1",
+    } as never,
+  ];
+  shell.answer("job_plan", () => plan);
+  const subject = addDraft({
+    kind: "fetch",
+    target: { kind: "folder", path: "" },
+    label: "lab",
+    planned: null,
+  });
+  component = mount(JobTab, {
+    target: document.body.appendChild(document.createElement("div")),
+    props: { subject, onclose: () => {} },
+  });
+  await settle();
+
+  const next = document.querySelector<HTMLButtonElement>(
+    "[data-job-fetch-form] [data-job=plan]",
+  )!;
+  expect(next.disabled).toBe(true);
+  const type = (name: string, value: string) => {
+    const input = document.querySelector<HTMLInputElement>(`[name=${name}]`)!;
+    input.value = value;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  type("job-fetch-path", step.kind === "fetchFile" ? step.path : "");
+  type("job-fetch-folder", "C:/bundles");
+  await settle();
+  expect(next.disabled).toBe(false);
+  next.click();
+  await settle();
+
+  expect(shell.called("job_plan")[0]?.args).toMatchObject({ step });
+  expect(
+    document.querySelector("[data-job-fetch-path]")?.textContent,
+  ).toContain("/flash/{{name}}-tech.tgz");
+  const details = document.querySelector("[data-job-host='r1.yaml'] .details")!;
+  expect(details.textContent).toContain("From /flash/r1-tech.tgz");
+  expect(details.textContent).toContain("Into C:/bundles/r1");
+  expect(
+    document
+      .querySelector<HTMLButtonElement>("[data-job=start]")!
+      .textContent!.replace(/\s+/g, " "),
+  ).toContain("Fetch from 1 host");
+});

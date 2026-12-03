@@ -379,6 +379,12 @@ pub(super) fn clean(job: &SavedJob) -> Result<SavedJob, String> {
                 "sending a file cannot be saved as a job (it names a file on this computer)".into(),
             );
         }
+        JobStep::FetchFile { .. } => {
+            return Err(
+                "fetching a file cannot be saved as a job (it names a folder on this computer)"
+                    .into(),
+            );
+        }
     };
     let target =
         match &job.target {
@@ -440,7 +446,10 @@ fn to_value(job: &SavedJob) -> Value {
             definition.insert(SCRIPT.into(), path.as_str().into());
         }
         // Refused by `clean`.
-        JobStep::ConfigBackup | JobStep::Enrich | JobStep::SendFile { .. } => {}
+        JobStep::ConfigBackup
+        | JobStep::Enrich
+        | JobStep::SendFile { .. }
+        | JobStep::FetchFile { .. } => {}
     }
     for (key, value) in [
         (QUIET_TIMEOUT, job.settings.quiet_timeout),

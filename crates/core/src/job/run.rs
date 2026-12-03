@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 use super::script::{self, ScriptOptions};
 use super::{
-    file, BackupWork, Console, EnableSecret, JobPlan, JobStep, PlannedHost, TimeoutSource,
+    fetch, file, BackupWork, Console, EnableSecret, JobPlan, JobStep, PlannedHost, TimeoutSource,
 };
 use crate::approvals::Approvals;
 use crate::configs::{ConfigStore, GitOutcome, SaveOutcome};
@@ -223,6 +223,22 @@ pub struct HostResult {
     /// For a file job: the bytes sent to the host (`None` when nothing
     /// went through).
     pub bytes: Option<u64>,
+    /// For a fetch job: the file that was fetched (`None` when nothing
+    /// was).
+    pub fetched: Option<FetchedFile>,
+}
+
+/// The file a fetch job brought from a host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchedFile {
+    /// Where it was saved, the whole path.
+    pub path: String,
+    /// Its size in bytes.
+    pub size: u64,
+    /// Its MD5 and SHA-256, read from the saved file (`None` if it could
+    /// not be read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hashes: Option<Hashes>,
 }
 
 /// Why a plan cannot start.
@@ -385,6 +401,20 @@ pub fn start(
             cancel: JobCanceller(Arc::new(cancel_tx)),
         });
     }
+    if let JobStep::FetchFile { overwrite, .. } = plan.step {
+        fetch::spawn(
+            plan,
+            overwrite,
+            options.parallel,
+            manager.known_hosts(),
+            events_tx,
+            cancel,
+        );
+        return Ok(Job {
+            events,
+            cancel: JobCanceller(Arc::new(cancel_tx)),
+        });
+    }
     let room = Arc::new(Semaphore::new(options.parallel));
     let configs = match (&options.configs, &plan.workspace) {
         (Some(store), Some(workspace)) => Some((store.clone(), workspace.clone())),
@@ -435,6 +465,7 @@ pub fn start(
                     exit_status: None,
                     facts: None,
                     bytes: None,
+                    fetched: None,
                 }
             });
             hosts.push(result);
@@ -842,6 +873,7 @@ impl HostRunner {
             exit_status: None,
             facts: None,
             bytes: None,
+            fetched: None,
         }
     }
 

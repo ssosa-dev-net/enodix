@@ -77,8 +77,8 @@ it, and the terminals in tabs and split panes.
   Hosts view says how many are selected, with a button to clear them;
   Escape in the tree clears them too. The context menu on one of them
   offers Connect (a tab for each host; more than 5 ask first, production
-  hosts ask again), the jobs (Run snippet…, Run script…, Send file…, Back
-  up configs, Fill in from devices), each on exactly those hosts, and
+  hosts ask again), the jobs (Run snippet…, Run script…, Send file…, Fetch
+  file…, Back up configs, Fill in from devices), each on exactly those hosts, and
   Edit setting… (one setting written to each, the files that will change
   listed first), Move to… and Delete… (which names the count). A folder's
   menu has Connect to all hosts. A plain
@@ -160,6 +160,10 @@ it, and the terminals in tabs and split panes.
   and Run script (a folder's or host's details sheet, the tree's context
   menu, a saved filter's actions) and opens a job tab with a pre-flight
   list and a per-host result.
+- **Fetch a file from many hosts**: **Fetch file…** sits beside Send file…
+  in the same places and opens a job tab that asks for the path on the
+  devices and a folder on this computer, then shows a pre-flight list and a
+  per-host result; each host's file goes into a folder of its name.
 - **Send file… / Receive file…** in a connected serial session's menu move a
   file over the console line with XMODEM or YMODEM; a bar under its terminal
   shows the progress and has Cancel ([Sessions](sessions.md#files-over-the-console-line)).

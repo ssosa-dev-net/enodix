@@ -7,6 +7,7 @@
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import Cpu from "@lucide/svelte/icons/cpu";
   import FileCode from "@lucide/svelte/icons/file-code";
+  import FileDown from "@lucide/svelte/icons/file-down";
   import FileUp from "@lucide/svelte/icons/file-up";
   import Play from "@lucide/svelte/icons/play";
   import Plus from "@lucide/svelte/icons/plus";
@@ -38,6 +39,7 @@
     openCsvImport,
     openJob,
     openScript,
+    openFetchFile,
     openSendFile,
     openNornirImport,
     openSessionImport,
@@ -305,6 +307,11 @@
     openSendFile({ kind: "filter", name }, `the hosts of ${name}`);
   }
 
+  /** Fetches a file from the hosts the saved filter `name` shows. */
+  function fetchFileFromFilter(name: string) {
+    openFetchFile({ kind: "filter", name }, `the hosts of ${name}`);
+  }
+
   /** Backs up the configs of the hosts the saved filter `name` shows. */
   function backUpFilter(name: string) {
     openBackup({ kind: "filter", name }, `the hosts of ${name}`);
@@ -365,6 +372,11 @@
         action: () => openSendFile(target, label),
       },
       {
+        id: "fetch-file",
+        label: "Fetch file…",
+        action: () => openFetchFile(target, label),
+      },
+      {
         id: "back-up",
         label: "Back up configs",
         action: () => openBackup(target, label),
@@ -418,6 +430,11 @@
           id: "send-file",
           label: "Send file…",
           action: () => openSendFile(target, name),
+        },
+        {
+          id: "fetch-file",
+          label: "Fetch file…",
+          action: () => openFetchFile(target, name),
         },
         {
           id: "back-up",
@@ -516,6 +533,11 @@
         id: "send-file",
         label: "Send file…",
         action: () => openSendFile(target, label),
+      },
+      {
+        id: "fetch-file",
+        label: "Fetch file…",
+        action: () => openFetchFile(target, label),
       },
       {
         id: "back-up",
@@ -693,6 +715,14 @@
             title="Send a file from this computer to the hosts this filter shows, as a job"
             disabled={!inventory.filterView?.hosts.size}
             onclick={() => sendFileToFilter(name)}
+          />
+          <IconButton
+            icon={FileDown}
+            data-filter-fetch-file
+            label="Fetch file"
+            title="Fetch a named file from the hosts this filter shows into a folder on this computer, as a job"
+            disabled={!inventory.filterView?.hosts.size}
+            onclick={() => fetchFileFromFilter(name)}
           />
           <IconButton
             icon={Archive}

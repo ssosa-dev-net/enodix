@@ -46,7 +46,13 @@ export type JobStep =
    * allowed), keeping its name. Without `overwrite`, a file of that name
    * and size is "already there" and another size fails.
    */
-  | { kind: "sendFile"; file: string; destination: string; overwrite: boolean };
+  | { kind: "sendFile"; file: string; destination: string; overwrite: boolean }
+  /**
+   * Fetches the file at `path` on each host (host variables allowed) into
+   * `<folder>/<host>/`, keeping its name. A file already there is never
+   * replaced: the new one gets a numbered name, unless `overwrite`.
+   */
+  | { kind: "fetchFile"; path: string; folder: string; overwrite: boolean };
 
 /**
  * The host id a script job's one output (and state) goes under: no host
@@ -67,6 +73,7 @@ export function stepTitle(step: JobStep): string {
   if (step.kind === "script") return `Script ${step.path}`;
   if (step.kind === "enrich") return "Fill in from devices";
   if (step.kind === "sendFile") return `Send ${fileName(step.file)}`;
+  if (step.kind === "fetchFile") return `Fetch ${fileName(step.path)}`;
   return "Config backup";
 }
 
@@ -137,6 +144,10 @@ export interface PlannedHost {
   platform: string;
   /** For sending a file: the path it gets on the host. */
   destination?: string;
+  /** For fetching a file: the path it is fetched from on the host. */
+  fetchFrom?: string;
+  /** For fetching a file: the folder on this computer it goes into. */
+  fetchInto?: string;
   /**
    * For a job that sends the definition's commands (a snippet, a config
    * backup) or a file into its file folder: the definition, and whether it
@@ -369,6 +380,16 @@ export interface HostResult {
   exit_status: number | null;
   /** For a file job: the bytes sent, once the file went through. */
   bytes: number | null;
+  /** For a fetch job: what was fetched. */
+  fetched?: FetchedFile | null;
+}
+
+/** The file a fetch job brought from a host. */
+export interface FetchedFile {
+  /** Where it was saved. */
+  path: string;
+  size: number;
+  hashes?: { md5: string; sha256: string };
 }
 
 /** What writing a backup run to the git store did (#163). */
@@ -479,6 +500,8 @@ export interface RunHost {
   destination?: string;
   /** For a file job: the bytes sent, once the file went through. */
   bytes?: number;
+  /** For a fetch job: what was fetched, where, with its checksums. */
+  fetched?: FetchedFile;
 }
 
 /** A kept run, as its description says. */
@@ -712,6 +735,9 @@ export function unsaveable(step: JobStep, target: JobTarget): string | null {
   }
   if (step.kind === "sendFile") {
     return "Sending a file cannot be saved as a job: it names a file on this computer.";
+  }
+  if (step.kind === "fetchFile") {
+    return "Fetching a file cannot be saved as a job: it names a folder on this computer.";
   }
   if (target.kind === "hosts" && target.ids.length !== 1) {
     return "Only a job on a folder, a saved filter or one host can be saved.";

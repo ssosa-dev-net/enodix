@@ -65,6 +65,7 @@
 //! listed newest first, searched, compared line by line, exported, deleted,
 //! and planned again on the same target with [`plan_again`].
 
+mod fetch;
 mod file;
 mod kept;
 mod live;
@@ -84,6 +85,7 @@ use crate::approvals::Approvals;
 use crate::configs::Retention;
 use crate::credentials::{HostLogin, ProfileError, Profiles};
 use crate::files::{Algorithm, UploadCheck};
+
 use crate::guard::{CommandGuard, GuardHit};
 use crate::known_hosts::KnownHosts;
 use crate::platform::{ListedPlatform, PlatformDefinition, PlatformInUse};
@@ -96,6 +98,7 @@ use crate::workspace::{
     ScriptError, Workspace,
 };
 
+pub use fetch::folder_name as fetch_folder_name;
 pub use kept::{GuardAnswer, KeptPlan, KeptPlans, PlanId, PlanRefused, MAX_KEPT_PLANS};
 pub use live::{LiveJob, LiveJobs, NewLiveJob};
 pub use login::{
@@ -103,11 +106,11 @@ pub use login::{
     NotAsking, SessionLogin, BACKUP_VAULT_LOCKED,
 };
 pub use run::{
-    check, console_left_logged_in, console_may_be_logged_in, output_cut, start, HostResult,
-    HostState, Job, JobCanceller, JobEvent, JobOptions, JobReport, SentFile, StartError,
-    DEFAULT_COMMAND_LIMIT, DEFAULT_COMMAND_TIMEOUT, DEFAULT_OUTPUT_LIMIT, DEFAULT_PARALLEL,
-    HIDDEN_SECRET, JOB_TERMINAL_SIZE, MAX_PARALLEL, PROGRESS_EVERY, PROMPT_CHANGE_SETTLE,
-    PROMPT_DOUBT_SETTLE, PROMPT_SETTLE,
+    check, console_left_logged_in, console_may_be_logged_in, output_cut, start, FetchedFile,
+    HostResult, HostState, Job, JobCanceller, JobEvent, JobOptions, JobReport, SentFile,
+    StartError, DEFAULT_COMMAND_LIMIT, DEFAULT_COMMAND_TIMEOUT, DEFAULT_OUTPUT_LIMIT,
+    DEFAULT_PARALLEL, HIDDEN_SECRET, JOB_TERMINAL_SIZE, MAX_PARALLEL, PROGRESS_EVERY,
+    PROMPT_CHANGE_SETTLE, PROMPT_DOUBT_SETTLE, PROMPT_SETTLE,
 };
 /// The reasons an unattended file connection gives for a refused question.
 pub(crate) use run::{host_key_refused, login_question_refused};
@@ -170,6 +173,19 @@ pub enum JobStep {
         file: String,
         #[serde(default)]
         destination: String,
+        #[serde(default)]
+        overwrite: bool,
+    },
+    /// Fetches the file at `path` on each host (host variables such as
+    /// `{{name}}` may be used in it) into `<folder>/<host>/`, through the
+    /// transfer engine over an unattended file connection of its own: for
+    /// tech-support bundles and crash files. The file keeps the name it
+    /// has on the device. A file already there is never replaced: the new
+    /// one gets a numbered name (`name (2).ext`), unless `overwrite` says
+    /// to replace it.
+    FetchFile {
+        path: String,
+        folder: String,
         #[serde(default)]
         overwrite: bool,
     },
@@ -278,11 +294,13 @@ impl JobPlan {
     /// of range.
     pub fn with_settings(mut self, settings: &JobSettings) -> Result<Self, PlanError> {
         settings.check().map_err(PlanError::Settings)?;
-        self.default_parallel = settings.parallel.unwrap_or(if self.file.is_some() {
-            DEFAULT_FILE_PARALLEL
-        } else {
-            DEFAULT_PARALLEL
-        });
+        self.default_parallel = settings.parallel.unwrap_or(
+            if self.file.is_some() || matches!(self.step, JobStep::FetchFile { .. }) {
+                DEFAULT_FILE_PARALLEL
+            } else {
+                DEFAULT_PARALLEL
+            },
+        );
         for host in &mut self.hosts {
             if host.timeouts.is_some() {
                 host.timeouts = Some(HostTimeouts::resolve(&host.work.pace, settings));
@@ -499,6 +517,13 @@ pub struct PlannedHost {
     /// For sending a file: the path it gets on the host.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
+    /// For fetching a file: the path it is fetched from on the host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fetch_from: Option<String>,
+    /// For fetching a file: the local folder the host's file goes into
+    /// (`<folder>/<host>`), the host's name made safe as a folder name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fetch_into: Option<String>,
     /// For sending a file: whether the upload is checked on the device
     /// afterwards, and with which command (#166). Set again by
     /// [`JobPlan::check_platforms`], which knows what is approved.
@@ -954,6 +979,8 @@ struct HostWork {
     napalm_driver: Option<&'static str>,
     /// For sending a file: the path the file gets on the host.
     remote: Option<String>,
+    /// For fetching a file: where it comes from and goes.
+    fetch: Option<fetch::FetchWork>,
     /// For sending a file: the host's platform definition, if one applies
     /// (for the SCP hint after a fall back).
     definition: Option<PlatformDefinition>,
@@ -1183,6 +1210,9 @@ pub enum SkipReason {
     /// no file folder.
     #[error("{}", no_destination(.platform))]
     NoDestination { platform: Option<String> },
+    /// Fetching a file whose path (variables filled in) names no file.
+    #[error("the path {path:?} to fetch names no file")]
+    NoFetchFile { path: String },
     /// Sending a file, and the destination uses host variables the host
     /// has no value for.
     #[error("the destination uses {}, which it has no value for", braced(.names))]
@@ -1279,6 +1309,12 @@ pub enum PlanError {
     /// Sending a file that cannot be read here.
     #[error("the file {path} cannot be sent: {reason}")]
     LocalFile { path: String, reason: String },
+    /// Fetching files into a folder that cannot be used.
+    #[error("files cannot be fetched into {path}: {reason}")]
+    LocalFolder { path: String, reason: String },
+    /// Fetching a file with no path typed.
+    #[error("it names no file to fetch")]
+    NoFetchPath,
     /// A job setting out of range (#157).
     #[error("{0}")]
     Settings(String),
@@ -1341,6 +1377,10 @@ fn plan_hosts(
         JobStep::SendFile { file, .. } => Some(local_file(file)?),
         _ => None,
     };
+    let fetch_folder = match step {
+        JobStep::FetchFile { path, folder, .. } => Some(fetch::planned_folder(path, folder)?),
+        _ => None,
+    };
 
     let mut plan = JobPlan {
         step: step.clone(),
@@ -1350,7 +1390,7 @@ fn plan_hosts(
         missing_variables: Vec::new(),
         workspace: workspace.id().map(str::to_string),
         script,
-        default_parallel: if file.is_some() {
+        default_parallel: if file.is_some() || fetch_folder.is_some() {
             DEFAULT_FILE_PARALLEL
         } else {
             DEFAULT_PARALLEL
@@ -1375,6 +1415,10 @@ fn plan_hosts(
             JobStep::SendFile { destination, .. } => {
                 let name = plan.file.as_ref().map_or("", |file| file.name.as_str());
                 file_runnable(workspace, profiles, &host, destination, name)
+            }
+            JobStep::FetchFile { path, .. } => {
+                let folder = fetch_folder.as_deref().expect("a fetch plans its folder");
+                fetch_runnable(workspace, profiles, &host, path, folder)
             }
             _ => runnable(workspace, profiles, &host, step),
         };
@@ -1405,6 +1449,8 @@ fn plan_hosts(
                     platform_in_use: work.platform.clone(),
                     platform_warning: None,
                     destination: work.remote.clone(),
+                    fetch_from: work.fetch.as_ref().map(|fetch| fetch.remote.clone()),
+                    fetch_into: None,
                     verification: upload_verification(&work, None),
                     host_keys: None,
                     lines: Vec::new(),
@@ -1437,6 +1483,9 @@ fn plan_hosts(
 
     if let Some(script) = &mut plan.script {
         script.profiles = script_profiles(workspace, &plan.hosts);
+    }
+    if let Some(folder) = &fetch_folder {
+        fetch::assign_folders(folder, &mut plan.hosts);
     }
 
     let JobStep::Snippet { name, answers, .. } = step else {
@@ -1624,7 +1673,8 @@ fn runnable(
         JobStep::Snippet { .. }
         | JobStep::Script { .. }
         | JobStep::Enrich
-        | JobStep::SendFile { .. } => None,
+        | JobStep::SendFile { .. }
+        | JobStep::FetchFile { .. } => None,
         JobStep::ConfigBackup => Some(BackupWork {
             command: given(&definition.show_config).ok_or_else(|| SkipReason::NoShowConfig {
                 platform: definition.name.clone(),
@@ -1718,6 +1768,7 @@ fn runnable(
         backup,
         napalm_driver: None,
         remote: None,
+        fetch: None,
         definition: None,
         upload_check: UploadCheck::Off,
         listed: None,
@@ -1816,6 +1867,7 @@ fn script_runnable(
         backup: None,
         napalm_driver: None,
         remote: None,
+        fetch: None,
         definition: None,
         upload_check: UploadCheck::Off,
         listed: None,
@@ -1883,6 +1935,7 @@ fn enrich_runnable(
         backup: None,
         napalm_driver: Some(driver),
         remote: None,
+        fetch: None,
         definition: None,
         upload_check: UploadCheck::Off,
         listed: None,
@@ -1916,19 +1969,10 @@ fn local_file(path: &str) -> Result<PlannedFile, PlanError> {
     })
 }
 
-/// How `host` takes part in sending the file `name` (its target and the
-/// path the file gets) and its platform as written (`""` if none), or why
-/// it cannot: it is not reached over SSH, has no stored profile, sits
-/// behind a jump host that would ask for a login, or has no destination
-/// (none typed and no file folder, or a typed one using a variable it has
-/// no value for).
-fn file_runnable(
-    workspace: &Workspace,
-    profiles: &Profiles<'_>,
-    host: &ResolvedHost,
-    destination: &str,
-    name: &str,
-) -> Result<(HostWork, String), SkipReason> {
+/// The credential profile a file job logs in to `host` with, or why it
+/// cannot: it is not reached over SSH, has no stored profile, or sits
+/// behind a jump host that would ask for a login.
+fn file_login(profiles: &Profiles<'_>, host: &ResolvedHost) -> Result<String, SkipReason> {
     let id = &host.host.id;
     let protocol = host.settings.protocol.value;
     if protocol != Protocol::Ssh {
@@ -1948,6 +1992,85 @@ fn file_runnable(
             jump_host: jump.name.clone(),
         });
     }
+    Ok(profile)
+}
+
+/// How `host` takes part in fetching the file `path` (host variables
+/// filled in) into the local folder `folder`: its target and where the file
+/// comes from, or why it cannot (as for sending a file; or the path uses a
+/// variable the host has no value for, or names no file).
+fn fetch_runnable(
+    workspace: &Workspace,
+    profiles: &Profiles<'_>,
+    host: &ResolvedHost,
+    path: &str,
+    folder: &std::path::Path,
+) -> Result<(HostWork, String), SkipReason> {
+    let id = &host.host.id;
+    let profile = file_login(profiles, host)?;
+    let remote = Template::parse(path.trim())
+        .fill(&host.variables())
+        .map_err(|missing| SkipReason::DestinationVariables {
+            names: missing.names,
+        })?;
+    let remote = remote.trim().to_string();
+    if fetch::file_name(&remote).is_none() {
+        return Err(SkipReason::NoFetchFile { path: remote });
+    }
+    let listed = workspace.host_platform_listed(id);
+    let definition = listed.map(|listed| listed.definition.clone());
+    let platform = host.settings.platform.as_ref().map(|p| p.value.clone());
+    let target = profiles.profile_target(id).map_err(skip)?;
+    if let Some(key_file) = crate::session::key_needing_passphrase(&target) {
+        return Err(SkipReason::KeyNeedsPassphrase {
+            key_file: key_file.display().to_string(),
+        });
+    }
+    let work = HostWork {
+        keys: KeyPlace::of(&target),
+        target: Some(target),
+        profile: Some(profile),
+        enable_secret: None,
+        prompt: String::new(),
+        privilege_command: None,
+        privilege_prompt: None,
+        disable_paging: None,
+        lines: Vec::new(),
+        shown_lines: Vec::new(),
+        error_patterns: None,
+        pace: Pace::default(),
+        backup: None,
+        napalm_driver: None,
+        remote: None,
+        fetch: Some(fetch::FetchWork {
+            remote,
+            folder: folder.to_path_buf(),
+            dir: String::new(),
+        }),
+        upload_check: UploadCheck::Off,
+        listed: None,
+        definition,
+        platform: None,
+        console: None,
+    };
+    Ok((work, platform.unwrap_or_default()))
+}
+
+/// How `host` takes part in sending the file `name` (its target and the
+/// path the file gets) and its platform as written (`""` if none), or why
+/// it cannot: it is not reached over SSH, has no stored profile, sits
+/// behind a jump host that would ask for a login, or has no destination
+/// (none typed and no file folder, or a typed one using a variable it has
+/// no value for).
+fn file_runnable(
+    workspace: &Workspace,
+    profiles: &Profiles<'_>,
+    host: &ResolvedHost,
+    destination: &str,
+    name: &str,
+) -> Result<(HostWork, String), SkipReason> {
+    let id = &host.host.id;
+    let profile = file_login(profiles, host)?;
     let listed = workspace.host_platform_listed(id);
     let definition = listed.map(|listed| listed.definition.clone());
     let platform = host.settings.platform.as_ref().map(|p| p.value.clone());
@@ -2004,6 +2127,7 @@ fn file_runnable(
         backup: None,
         napalm_driver: None,
         remote: Some(crate::files::join_path(&folder, name)),
+        fetch: None,
         upload_check: UploadCheck::of(definition.as_ref(), host.settings.verify_uploads.value),
         listed: listed.cloned(),
         definition,

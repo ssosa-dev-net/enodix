@@ -394,8 +394,8 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   alone); a folder run cannot be resumed file by file; not tried on a lab
   device; over SCP the
   folders inside are skipped, never made.
-- Synchronise (#165, part 2; part 3, one file from many hosts, is still
-  open), `crates/core/src/files/browser/sync.rs`, public as
+- Synchronise (#165, part 2; part 3, one file from many hosts, is `jobs.md`
+  (the fetch job)), `crates/core/src/files/browser/sync.rs`, public as
   `enodix_core::files::{SyncMode, SyncPlan, SyncItem, SyncDelete, SyncReason,
   Side}`. It builds on part 1 and reuses its `Walk`, `PlannedFolder`, `Run`,
   `FolderStarted`, `folder_summary`, `cancel_folder`, `make_local`,
