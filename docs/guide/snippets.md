@@ -70,8 +70,8 @@ front of you, over SSH, telnet or a serial console alike.
 
 ![The Snippets view, with a snippet marked Steps](../images/snippet-steps.png)
 
-Steps are written in `_snippets.yaml` (the editor shows them but does not
-edit them):
+Steps are written in the snippet's editor tab (see "Write and edit
+snippets" below) or in `_snippets.yaml`; the file looks like this:
 
 ```yaml
 Save the configuration:
@@ -266,8 +266,35 @@ The editor has:
 - a **Variables** list beside the text, showing the variables it finds as
   you type, and a short **How variables work** note.
 
+A snippet with text can become a snippet with steps: **Run as steps
+instead** turns each line of the text into a step. A snippet with steps shows
+its steps in place of the text:
+
+- **Add step**, **Up**, **Down** and **Remove** change the list. Each step has
+  the line to **Send** (empty: it only waits), what it **waits for** (the
+  prompt, a pattern, or nothing), when it **runs** (always, or if or unless
+  the last output showed a pattern), its own **Timeout**, and the values it
+  **keeps** from the device's output.
+- **Answers** (a question and the line that answers it), **Stop at**
+  patterns and the snippet's **Timeout** are below the steps.
+- The editor checks the steps as you type, with the same rules that refuse
+  them when the snippet is run, and shows each problem beside its field: a
+  pattern that is not a valid regular expression, a `{{name}}` used before
+  a step keeps it, a step that neither sends nor waits, a timeout out of
+  range. **Save** stays off while any problem is left.
+- An answer is stored as written in the file, so never write a password in
+  one. Write a variable such as `{{password}}`: you are asked for it, hidden
+  as you type, when the steps run, and it is never saved.
+- Running the steps is unchanged: from the Snippets view, a button or a job,
+  you still see what they will do first, and always on production hosts you
+  are asked to confirm. The editor cannot run them.
+- Unsaved edits to steps count like any unsaved change: closing the tab,
+  quitting or opening another workspace asks first.
+
 **Save** (or Ctrl+S) writes the snippet to the workspace. Closing the tab
-with unsaved changes asks first. A snippet needs a name and some text.
+with unsaved changes asks first. A snippet needs a name and some text or steps. Saving rewrites
+`_snippets.yaml` in the app's own layout: the other snippets stay, but
+comments in the file do not.
 
 Snippets are stored in `_snippets.yaml` at the workspace root. You can edit
 the file by hand, too:
@@ -292,8 +319,7 @@ A snippet written badly is left out and reported as a problem on the file.
   **Paste line delay (ms)** on the host, or give the snippet steps.
 - Variables are plain text substitution. Steps can keep a value and run a
   step if or unless a pattern showed, but there is no loop, no jump to
-  another step and no condition on a kept value. Steps are written in
-  `_snippets.yaml`, not in the editor.
+  another step and no condition on a kept value.
 - Steps wait for the prompt, so a device that pages long output
   (`--More--`) waits there: start with `terminal length 0` (or your
   platform's command) as a step.

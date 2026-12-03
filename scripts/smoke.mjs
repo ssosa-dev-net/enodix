@@ -6696,6 +6696,76 @@ async function snippets({
   if (fileText() !== savedText) fail("Discard changed the snippets file");
   step("closing a snippet tab with unsaved text asked first");
 
+  // The steps are written in the editor (#162): a text becomes steps, a
+  // step with a bad pattern shows the core's problem beside the field and
+  // cannot be saved, and fixed it is written to the snippets file beside
+  // the other snippets. Nothing is run from here.
+  const setField = (selector, value) =>
+    evaluate(`(() => {
+      const element = document.querySelector(${json(selector)});
+      if (!element) throw new Error("no field " + ${json(selector)});
+      element.value = ${json(value)};
+      element.dispatchEvent(new Event(element.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+    })()`);
+  const stepField = (at, field) =>
+    `[data-view=snippet] [data-step="${at}"] [data-step-field=${field}]`;
+  await clickOn("[data-snippet-new]");
+  await until("the snippet editor tab", () => exists(inTab));
+  await setField("#snippet-name", "Smoke steps");
+  await setField("#snippet-text", "show clock");
+  await clickOn("[data-snippet-use-steps]");
+  await until("the steps editor", () =>
+    exists("[data-view=snippet] [data-steps-editor]"),
+  );
+  if (await exists("[data-view=snippet] textarea"))
+    fail("the text is still there beside the steps");
+  await clickOn("[data-view=snippet] [data-step-add]");
+  await until("a second step", () => exists(stepField(1, "send")));
+  await setField(stepField(1, "send"), "echo ready");
+  await setField(stepField(1, "wait"), "for");
+  await until("the pattern field", () => exists(stepField(1, "waitPattern")));
+  await setField(stepField(1, "waitPattern"), "/[unclosed/");
+  await until("the core's problem beside the field", () =>
+    exists('[data-view=snippet] [data-step="1"] [data-step-problem="wait:1"]'),
+  );
+  if (
+    !(await evaluate(
+      `document.querySelector("[data-view=snippet] [data-snippet-save]").disabled`,
+    ))
+  )
+    fail("Save is on with a step the core refuses");
+  step("a step with a bad pattern showed its problem and could not be saved");
+  await setField(stepField(1, "waitPattern"), "/ready/");
+  await setField(stepField(1, "timeout"), "7");
+  await until(
+    "the problem gone",
+    async () => !(await exists("[data-view=snippet] [data-step-problem]")),
+  );
+  await clickOn("[data-view=snippet] [data-snippet-save]");
+  await until("the steps in the snippets file", () => {
+    const written = fileText();
+    return (
+      written.includes("Smoke steps:") &&
+      written.includes("- show clock") &&
+      written.includes("wait: /ready/") &&
+      written.includes("timeout: 7") &&
+      written.includes("Smoke check:") &&
+      !written.includes("unclosed")
+    );
+  });
+  step("steps added in the snippet editor were checked and saved to the file");
+  // Back as it was for what follows.
+  await clickOn("[data-snippet-cancel]");
+  await until(
+    "the steps editor tab closed",
+    async () => !(await exists(inTab)),
+  );
+  writeFileSync(file, savedText);
+  await until(
+    "the steps snippet gone from the panel",
+    async () => !(await exists('[data-snippet="Smoke steps"]')),
+  );
+
   // The filter narrows the list as the user types (the core matches every
   // word in the name, group or text), keeping the groups.
   const saved = fileText();

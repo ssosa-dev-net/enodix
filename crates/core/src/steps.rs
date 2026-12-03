@@ -252,6 +252,56 @@ pub struct Steps {
     pub timeout_secs: u32,
 }
 
+/// Where in a snippet's steps a problem is (#162), for the editor to show
+/// it beside the field. Steps and captures count from 0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum StepField {
+    /// The steps as a whole.
+    Steps,
+    /// The snippet's own timeout.
+    SnippetTimeout,
+    /// The line a step sends (or, with none, that it has nothing to do).
+    Send {
+        step: usize,
+    },
+    Wait {
+        step: usize,
+    },
+    Timeout {
+        step: usize,
+    },
+    Condition {
+        step: usize,
+    },
+    /// The pattern of a value a step keeps.
+    Capture {
+        step: usize,
+        index: usize,
+    },
+    /// The name of a value a step keeps.
+    CaptureName {
+        step: usize,
+        index: usize,
+    },
+    AnswerWhen {
+        index: usize,
+    },
+    AnswerSend {
+        index: usize,
+    },
+    Stop {
+        index: usize,
+    },
+}
+
+/// One reason steps cannot run as written, and the field it is about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StepProblem {
+    pub field: StepField,
+    pub message: String,
+}
+
 fn default_timeout() -> u32 {
     DEFAULT_WAIT_TIMEOUT_SECS
 }
@@ -392,6 +442,135 @@ impl Steps {
             }
         }
         None
+    }
+
+    /// Every reason these steps cannot run as written, each with the field
+    /// it is about (#162, the steps editor): the same rules as
+    /// [`Self::problem`], which tells only the first. Empty exactly when
+    /// the steps can be saved.
+    pub fn check(&self) -> Vec<StepProblem> {
+        let mut found: Vec<StepProblem> = Vec::new();
+        let mut add = |field: StepField, message: String| {
+            found.push(StepProblem { field, message });
+        };
+        let timeout = |seconds: u32| {
+            (!(1..=MAX_WAIT_TIMEOUT_SECS).contains(&seconds)).then(|| {
+                format!(
+                    "a timeout must be from 1 to {MAX_WAIT_TIMEOUT_SECS} seconds, not {seconds}"
+                )
+            })
+        };
+        if self.steps.is_empty() {
+            add(StepField::Steps, "it has no steps".into());
+        }
+        if let Some(message) = timeout(self.timeout_secs) {
+            add(StepField::SnippetTimeout, message);
+        }
+        for (step_at, step) in self.steps.iter().enumerate() {
+            if step.send.is_none() && step.wait == Wait::Nothing {
+                add(
+                    StepField::Send { step: step_at },
+                    "it neither sends a line nor waits".into(),
+                );
+            }
+            if let Wait::For(pattern) = &step.wait {
+                if let Err(message) = Pattern::new(pattern) {
+                    add(StepField::Wait { step: step_at }, message);
+                }
+            }
+            if let Some(message) = step.timeout_secs.and_then(timeout) {
+                add(StepField::Timeout { step: step_at }, message);
+            }
+            if let Some(condition) = &step.condition {
+                let field = StepField::Condition { step: step_at };
+                if step_at == 0 {
+                    add(
+                        field.clone(),
+                        "no step ran before it, so there is no output to test".into(),
+                    );
+                } else if self.steps[..step_at]
+                    .iter()
+                    .all(|other| other.wait == Wait::Nothing)
+                {
+                    add(
+                        field.clone(),
+                        "no step before it waits for output, so there is none to test".into(),
+                    );
+                }
+                if let Err(message) = Pattern::new(condition.pattern()) {
+                    add(field, message);
+                }
+            }
+            if !step.capture.is_empty() && step.wait == Wait::Nothing {
+                add(
+                    StepField::Capture {
+                        step: step_at,
+                        index: 0,
+                    },
+                    "it waits for nothing, so it has no output to keep a value from".into(),
+                );
+            }
+            for (index, capture) in step.capture.iter().enumerate() {
+                let name = capture.name.trim();
+                if name.is_empty() || name.contains(['{', '}', '\n', '\r']) {
+                    add(
+                        StepField::CaptureName {
+                            step: step_at,
+                            index,
+                        },
+                        format!("{:?} cannot be the name of a variable", capture.name),
+                    );
+                }
+                if let Err(message) = Pattern::new(&capture.pattern) {
+                    add(
+                        StepField::Capture {
+                            step: step_at,
+                            index,
+                        },
+                        message,
+                    );
+                }
+            }
+            if let Some(line) = &step.send {
+                for name in Template::parse(line).variables() {
+                    let keeper = self
+                        .steps
+                        .iter()
+                        .position(|other| other.keeps(&name))
+                        .filter(|&keeper| keeper >= step_at);
+                    if let Some(keeper) = keeper {
+                        add(
+                            StepField::Send { step: step_at },
+                            format!(
+                                "{{{{{name}}}}} is kept by step {} only after this one",
+                                keeper + 1
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        for (index, answer) in self.answers.iter().enumerate() {
+            if let Err(message) = Pattern::new(&answer.when) {
+                add(StepField::AnswerWhen { index }, message);
+            }
+            for name in Template::parse(&answer.send).variables() {
+                if self.keeps(&name) {
+                    add(
+                        StepField::AnswerSend { index },
+                        format!(
+                            "{{{{{name}}}}} is a value a step keeps; only the lines of later steps can use it"
+                        ),
+                    );
+                }
+            }
+        }
+        for (index, stop) in self.stops.iter().enumerate() {
+            if let Err(message) = Pattern::new(stop) {
+                add(StepField::Stop { index }, message);
+            }
+        }
+        found
     }
 
     /// Whether a step keeps a value called `name` (#162).

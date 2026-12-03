@@ -14,7 +14,9 @@
     unregisterSnippet,
   } from "./snippetDrafts.svelte";
   import { variablesOf } from "./snippets.svelte";
-  import { stepsText } from "./steps";
+  import { checkSteps, type StepProblem } from "./steps";
+  import StepsEditor from "./StepsEditor.svelte";
+  import { fromText, toDraft, toSteps, type DraftSteps } from "./stepsDraft";
   import { openView } from "./views";
 
   interface Props {
@@ -41,9 +43,21 @@
     group: original?.group ?? "",
     text: original?.text ?? "",
   });
-  /** A snippet's steps (#23) are written in the snippets file: shown here,
-   * and kept as they are when its name or group is saved. */
-  const steps = untrack(() => original?.steps ?? null);
+  /** A snippet's steps (#23, written here: #162); null: it has a text. */
+  let stepsDraft = $state<DraftSteps | null>(
+    untrack(() => (original?.steps ? toDraft(original.steps) : null)),
+  );
+  const stepsNow = $derived(stepsDraft ? toSteps(stepsDraft) : null);
+  const stepsJson = $derived(stepsNow ? JSON.stringify(stepsNow) : "");
+  /** The steps as last saved (or opened). */
+  let savedSteps = $state(
+    untrack(() =>
+      original?.steps ? JSON.stringify(toSteps(toDraft(original.steps))) : "",
+    ),
+  );
+  /** What the core finds wrong with the steps as written. */
+  let problems = $state<StepProblem[]>([]);
+  let checks = 0;
   /** What was last saved, to tell whether there is anything to save. */
   let savedAs = $state({ ...draft });
   let previous = $state<string | null>(untrack(() => original?.name ?? null));
@@ -57,16 +71,27 @@
   const changed = $derived(
     draft.name !== savedAs.name ||
       draft.group !== savedAs.group ||
-      draft.text !== savedAs.text,
+      draft.text !== savedAs.text ||
+      stepsJson !== savedSteps,
   );
   const lines = $derived(draft.text.split(/\r\n|\n|\r/).length);
   const variables = $derived(
-    steps
+    stepsNow
       ? variablesOf(
           [
-            ...steps.steps.map((step) => step.send ?? ""),
-            ...steps.answers.map((answer) => answer.send),
+            ...stepsNow.steps.map((step) => step.send ?? ""),
+            ...stepsNow.answers.map((answer) => answer.send),
           ].join("\n"),
+        ).filter(
+          // The values the steps keep themselves are not asked for.
+          (name) =>
+            !stepsNow.steps.some((step) =>
+              (step.capture ?? []).some(
+                (capture) =>
+                  capture.name.trim().toLowerCase() ===
+                  name.trim().toLowerCase(),
+              ),
+            ),
         )
       : variablesOf(draft.text),
   );
@@ -84,6 +109,29 @@
     nameInput?.focus();
   });
 
+  // The core checks the steps as they are written; only the latest answer
+  // counts.
+  $effect(() => {
+    const written = stepsNow;
+    if (!written) {
+      problems = [];
+      return;
+    }
+    const mine = ++checks;
+    checkSteps(written).then(
+      (found) => {
+        if (mine === checks) problems = found ?? [];
+      },
+      () => {},
+    );
+  });
+
+  /** Writes plain text as steps, one line each. */
+  function useSteps() {
+    stepsDraft = fromText(draft.text);
+    draft.text = "";
+  }
+
   function syncGutter() {
     if (gutter && area) gutter.scrollTop = area.scrollTop;
   }
@@ -99,13 +147,25 @@
     saving = true;
     // What is sent: typing while it saves stays unsaved.
     const sent = { ...draft };
+    const sentSteps = stepsNow;
+    const sentJson = stepsJson;
     try {
+      if (sentSteps) {
+        // Asked again, so that what is refused is what the core says now.
+        const found = await checkSteps(sentSteps);
+        if (found.length > 0) {
+          problems = found;
+          error = `the steps have ${found.length === 1 ? "a problem" : `${found.length} problems`}: ${found[0].message}`;
+          return false;
+        }
+      }
       await saveSnippet(previous, {
         name: sent.name,
         group: sent.group.trim() === "" ? null : sent.group,
-        ...(steps ? { text: "", steps } : { text: sent.text }),
+        ...(sentSteps ? { text: "", steps: sentSteps } : { text: sent.text }),
       });
       error = null;
+      savedSteps = sentJson;
       const renamed = sent.name !== previous;
       previous = sent.name;
       savedAs = sent;
@@ -154,6 +214,7 @@
   data-view="snippet"
   data-snippet-editor={previous ?? ""}
   data-unsaved={changed || undefined}
+  data-steps-problems={problems.length || undefined}
   {onkeydown}
 >
   {#if missing}
@@ -186,7 +247,9 @@
           variant="primary"
           type="submit"
           data-snippet-save
-          disabled={saving || (!changed && previous !== null)}
+          disabled={saving ||
+            (!changed && previous !== null) ||
+            problems.length > 0}
           title="Write the snippet to the workspace (Ctrl+S)">Save</Button
         >
       </div>
@@ -219,17 +282,15 @@
           </datalist>
         </div>
         <div class="split">
-          {#if steps}
+          {#if stepsDraft}
             <div class="text" data-snippet-steps-text>
               <span class="label">Steps</span>
               <p class="note">
                 This snippet runs step by step on the open session, waiting for
-                the device. Its steps are written in the workspace's <code
-                  >_snippets.yaml</code
-                >: change them there. Here you can rename it or change its
-                group.
+                the device. Running it still shows what it will do first, and
+                asks first on production.
               </p>
-              <pre class="steps">{stepsText(steps)}</pre>
+              <StepsEditor bind:draft={stepsDraft} {problems} />
             </div>
           {:else}
             <div class="text">
@@ -250,6 +311,14 @@
                   bind:this={area}
                   bind:value={draft.text}
                   onscroll={syncGutter}></textarea>
+              </div>
+              <div>
+                <Button
+                  size="compact"
+                  data-snippet-use-steps
+                  title="Send each line in turn, waiting for the device, with questions answered and conditions"
+                  onclick={useSteps}>Run as steps instead</Button
+                >
               </div>
             </div>
           {/if}
@@ -380,21 +449,6 @@
     margin: 0;
     max-width: 60ch;
     font-size: var(--text-sm);
-  }
-
-  .steps {
-    flex: 1;
-    margin: 0;
-    min-height: 12rem;
-    padding: var(--space-2);
-    overflow: auto;
-    background: var(--input);
-    border: 1px solid var(--control-border);
-    border-radius: var(--radius-md);
-    font-family: var(--font-mono);
-    font-size: var(--text-sm);
-    line-height: 1.5;
-    white-space: pre;
   }
 
   .editor {

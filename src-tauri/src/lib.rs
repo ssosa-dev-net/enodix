@@ -6485,6 +6485,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             steps::steps_preview,
             steps::steps_start,
             steps::steps_stop,
+            steps::steps_check,
             paste_wait::paste_wait_begin,
             paste_wait::paste_wait_line,
             paste_wait::paste_wait_end,
