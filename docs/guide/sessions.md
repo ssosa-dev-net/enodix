@@ -620,9 +620,12 @@ connection, named after its start time (`2026-11-23_09-15-02.log`) unless you
 chose another name (below). Quick connections go to
 `quick connect/<address or port>/`. **Open log folder**, on a host's details
 sheet or its context menu, opens its folder. The system's own `ssh` tab
-(**Insecure**, see [Legacy crypto](legacy-crypto.md)) is logged the same way,
-as a connection to its host: what its terminal shows, never what you type
-while the device does not echo it.
+(**Insecure**, see [Legacy crypto](legacy-crypto.md)) is logged the same way
+when the host's logging is on, as a connection to its host: in the host's
+folder, named by the same template, with the same timestamps and notes of
+confirmed pastes and snippet steps. It holds what its terminal shows, never
+the password you type at the client's own prompt (the client does not echo
+it).
 
 ### Where the logs go and what the files are called
 
@@ -673,7 +676,9 @@ secrets. [Trust](../trust.md) lists where every file is kept.
 Each log starts with a few `#` lines that say what it is: the host's name and
 id, its address and port, the protocol, the jump hosts, the user name on the
 device, your operating system user and the computer's name, the app and its
-version, and the start time with its zone. It ends with the end time and why
+version, and the start time with its zone. A system ssh tab's log says
+`Protocol: system ssh` and has a `Client:` line naming the system's ssh client
+and saying it is insecure. It ends with the end time and why
 the session ended: closed by you (or when the app quit), closed by the device, or lost. Never a
 password or a key. A reconnection starts a new file with its own header. If
 the disk is too slow and the end of a log is given up when the session closes,

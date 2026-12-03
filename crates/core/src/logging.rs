@@ -228,9 +228,6 @@ pub struct SessionLog {
     label: String,
     /// What the user answered when asked for the `{ticket}`, if asked.
     ticket: Option<String>,
-    /// The protocol and address to write instead of the target's own (a
-    /// session through the system's `ssh` is a local program to the core).
-    describe: Option<(String, String)>,
     /// The operating system user and computer name the header gives
     /// instead of this computer's own (tests).
     machine: Option<(String, String)>,
@@ -361,7 +358,6 @@ impl SessionLog {
             template: LogNameTemplate::default(),
             label: String::new(),
             ticket: None,
-            describe: None,
             machine: None,
             rotate_daily: true,
             max_size: Some(u64::from(DEFAULT_LOG_MAX_SIZE_MIB) << 20),
@@ -472,16 +468,6 @@ impl SessionLog {
     /// before the session opens.
     pub fn uses_ticket(&self) -> bool {
         self.template.uses_ticket()
-    }
-
-    /// The same log, saying in its header (and giving the file name's
-    /// `{protocol}` and `{address}`) `protocol` and `address` instead of
-    /// the target's own: for a session whose target is a local program
-    /// that is really a connection (the system's `ssh`).
-    #[must_use]
-    pub fn describing(mut self, protocol: &str, address: &str) -> Self {
-        self.describe = Some((one_line(protocol), one_line(address)));
-        self
     }
 
     #[must_use]
@@ -1304,6 +1290,9 @@ pub(crate) struct LogDetails {
     /// The user name the device login uses (SSH); telnet and serial log in
     /// in the terminal, so there is none.
     username: Option<String>,
+    /// The program that made the connection, when it is not the app's own
+    /// SSH: the system's ssh client, which is insecure.
+    client: Option<String>,
 }
 
 impl LogDetails {
@@ -1319,6 +1308,7 @@ impl LogDetails {
                 })
                 .collect()
         };
+        let mut client = None;
         let (protocol, address, bare, jump_hosts, username) = match target {
             SessionTarget::Ssh(ssh) => (
                 "SSH",
@@ -1348,25 +1338,28 @@ impl LogDetails {
                 Vec::new(),
                 None,
             ),
-            SessionTarget::SystemSsh(system) => (
-                "system ssh",
-                format!("{}:{}", system.host.host, system.host.port),
-                system.host.host.clone(),
-                Vec::new(),
-                system.host.username.clone(),
-            ),
-        };
-        let (protocol, address, bare) = match &log.describe {
-            Some((protocol, address)) => (protocol.clone(), address.clone(), address.clone()),
-            None => (protocol.to_owned(), address, bare),
+            SessionTarget::SystemSsh(system) => {
+                client = Some(format!(
+                    "the system's ssh client ({}), outdated algorithms allowed: insecure",
+                    system.program
+                ));
+                (
+                    "system ssh",
+                    format!("{}:{}", system.host.host, system.host.port),
+                    system.host.host.clone(),
+                    Vec::new(),
+                    system.host.username.clone(),
+                )
+            }
         };
         Self {
             host: log.host.clone(),
-            protocol,
+            protocol: protocol.to_owned(),
             address: one_line(&address),
             bare_address: bare,
             jump_hosts,
             username: username.map(|name| one_line(&name)),
+            client: client.map(|client| one_line(&client)),
         }
     }
 }
@@ -1412,6 +1405,9 @@ fn header(
     }
     lines.push(format!("# Address: {}", details.address));
     lines.push(format!("# Protocol: {}", details.protocol));
+    if let Some(client) = &details.client {
+        lines.push(format!("# Client: {client}"));
+    }
     if !details.jump_hosts.is_empty() {
         lines.push(format!("# Jump hosts: {}", details.jump_hosts.join(" > ")));
     }

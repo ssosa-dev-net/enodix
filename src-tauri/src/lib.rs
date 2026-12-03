@@ -3237,15 +3237,13 @@ async fn session_open(
                 .unwrap_or_else(|| SessionRecord::new(&name, &title))
                 .insecure(SYSTEM_SSH_WARNING);
             // Logged like any session (#129, #151): what the terminal shows.
-            // Its address and protocol are the host's, not the program's.
+            // The target gives the header the host's address and port, the
+            // protocol "system ssh" and the client it runs.
             let options = OpenOptions {
                 log: shell
                     .log_folder(Some(workspace))
                     .host_log(workspace, &id)
-                    .map(|log| {
-                        log.describing("system ssh", &host.host)
-                            .with_ticket(ticket.as_deref())
-                    }),
+                    .map(|log| log.with_ticket(ticket.as_deref())),
                 ..OpenOptions::default()
             };
             (Made::Quick(target), options, record)
