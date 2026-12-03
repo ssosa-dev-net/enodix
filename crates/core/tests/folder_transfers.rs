@@ -444,3 +444,137 @@ async fn a_plan_is_used_once_and_only_the_core_decides_what_is_in_it() {
         Err(BrowseError::BadName { .. })
     ));
 }
+
+#[tokio::test]
+async fn names_that_differ_only_in_case_are_skipped_so_they_cannot_overwrite_each_other() {
+    let remote = TempDir::new().unwrap();
+    let into = TempDir::new().unwrap();
+    let top = remote.path().join("top");
+    fs::create_dir_all(&top).unwrap();
+    fs::write(top.join("ok.txt"), b"fine").unwrap();
+    let (server, browsers, id) = connected(remote.path()).await;
+    // The device lists two files and a folder and a file of one name.
+    server.sftp_quirks().list_also("A.txt", false);
+    server.sftp_quirks().list_also("a.txt", false);
+    server.sftp_quirks().list_also("X", false);
+    server.sftp_quirks().list_also("x", true);
+
+    let plan = browsers
+        .plan_download_folder(id, "/", "top", into.path())
+        .await
+        .unwrap();
+    let skipped: Vec<_> = plan.skipped.iter().map(|s| s.path.as_str()).collect();
+    assert_eq!(skipped, ["top/a.txt", "top/x"], "{:?}", plan.skipped);
+    assert!(plan.skipped[0].reason.contains("capital letters"));
+    assert_eq!(plan.skipped_count, 2);
+}
+
+#[tokio::test]
+async fn what_is_shown_of_a_big_skip_list_is_capped_with_the_count() {
+    let remote = TempDir::new().unwrap();
+    let into = TempDir::new().unwrap();
+    fs::create_dir_all(remote.path().join("top")).unwrap();
+    let (server, browsers, id) = connected(remote.path()).await;
+    for n in 0..300 {
+        server.sftp_quirks().list_also(&format!("bad:{n}"), false);
+    }
+    let plan = browsers
+        .plan_download_folder(id, "/", "top", into.path())
+        .await
+        .unwrap();
+    assert_eq!(plan.skipped.len(), enodix_core::files::SHOWN_MAX);
+    assert_eq!(plan.skipped_count, 300);
+}
+
+#[tokio::test]
+async fn a_started_folder_can_be_cancelled_whole() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    let top = local.path().join("top");
+    fs::create_dir_all(&top).unwrap();
+    for n in 0..8 {
+        fs::write(top.join(format!("f{n}.bin")), vec![1u8; 400_000]).unwrap();
+    }
+    let (server, browsers, id) = connected(remote.path()).await;
+    server.sftp_quirks().throttle(200_000);
+    let plan = browsers.plan_upload_folder(id, &top, "/").await.unwrap();
+    let (started, _) = browsers.start_folder(plan.id, false).await.unwrap();
+    assert_eq!(started.added.len(), 8);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(browsers.cancel_folder(started.run) >= 7);
+    let summary = summary(&browsers, started.run).await;
+    assert!(summary.cancelled >= 7, "{summary:?}");
+    assert!(summary.done <= 1, "{summary:?}");
+    // Nothing queued ever started: at most the running file left a part
+    // (a tab keeps it to resume from).
+    let left = tree(&remote.path().join("top"));
+    assert!(left.len() <= 1, "{:?}", left.keys());
+    // A finished run is nothing to cancel.
+    assert_eq!(browsers.cancel_folder(started.run), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn nothing_is_written_through_a_link_in_the_chosen_folder() {
+    let remote = TempDir::new().unwrap();
+    sample(remote.path());
+    let outside = TempDir::new().unwrap();
+    let into = TempDir::new().unwrap();
+    // `top/sub` already exists here as a link to somewhere else.
+    fs::create_dir(into.path().join("top")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), into.path().join("top/sub")).unwrap();
+    let (_server, browsers, id) = connected(remote.path()).await;
+    let plan = browsers
+        .plan_download_folder(id, "/", "top", into.path())
+        .await
+        .unwrap();
+    let (started, _) = browsers.start_folder(plan.id, false).await.unwrap();
+    let summary = summary(&browsers, started.run).await;
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    assert_eq!(summary.done, 2, "{summary:?}");
+    assert!(summary
+        .failed
+        .iter()
+        .any(|failed| failed.path == "top/sub" && failed.reason.contains("link")));
+    assert!(into.path().join("top/a.txt").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_that_became_a_link_after_the_plan_is_not_followed_up() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    let top = sample(local.path());
+    let outside = TempDir::new().unwrap();
+    fs::write(outside.path().join("secret.txt"), b"secret").unwrap();
+    let (_server, browsers, id) = connected(remote.path()).await;
+    let plan = browsers.plan_upload_folder(id, &top, "/").await.unwrap();
+    // After the yes was asked for: `sub` is swapped for a link.
+    fs::remove_dir_all(top.join("sub")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), top.join("sub")).unwrap();
+    let (started, _) = browsers.start_folder(plan.id, false).await.unwrap();
+    summary(&browsers, started.run).await;
+    assert!(!remote.path().join("top/sub").exists());
+    assert!(!remote.path().join("top/sub/secret.txt").exists());
+    assert!(remote.path().join("top/a.txt").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn names_that_are_not_text_are_skipped_each_with_its_own_path() {
+    use std::os::unix::ffi::OsStrExt;
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    let top = local.path().join("top");
+    fs::create_dir_all(&top).unwrap();
+    fs::write(top.join("ok.txt"), b"fine").unwrap();
+    for bytes in [&b"bad\xff1"[..], &b"bad\xff2"[..]] {
+        fs::write(top.join(std::ffi::OsStr::from_bytes(bytes)), b"x").unwrap();
+    }
+    let (_server, browsers, id) = connected(remote.path()).await;
+    let plan = browsers.plan_upload_folder(id, &top, "/").await.unwrap();
+    assert_eq!(plan.files, 1);
+    assert_eq!(plan.skipped.len(), 2);
+    assert_ne!(plan.skipped[0].path, plan.skipped[1].path);
+    assert!(plan.skipped[0].reason.contains("not valid text"));
+}

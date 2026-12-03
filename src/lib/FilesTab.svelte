@@ -43,6 +43,7 @@
     answerFiles,
     baseName,
     cancelFiles,
+    cancelFolder,
     cancelTransfer,
     checkResume,
     closeFiles,
@@ -74,7 +75,6 @@
     uploadFiles,
     type Added,
     type BrowserEvent,
-    type FolderFailure,
     type FolderPlan,
     type FolderSummary,
     type Skipped,
@@ -176,15 +176,29 @@
     always?: boolean;
     /** What a folder leaves out, and why. */
     skipped?: Skipped[];
+    /** How many were left out in all (`skipped` holds the first few). */
+    skippedCount?: number;
     /** A plan to drop when the answer is no. */
     plan?: number;
   } | null>(null);
-  /** How the last folder ended, file by file (#165). */
-  let folderResult = $state<{
+  /** The last folder run (#165): one row for the whole folder, counted
+   * while it runs and summarised by the core when it ends. Its files are
+   * not listed one by one. */
+  interface FolderRun {
     name: string;
+    run: number | null;
+    total: number;
+    done: number;
+    failed: number;
+    cancelled: number;
+    /** The first failures seen while it ran. */
+    failures: { id: number; path: string; reason: string }[];
     summary: FolderSummary | null;
-    early: FolderFailure[];
-  } | null>(null);
+    /** Failures and skipped entries listed beyond the first few. */
+    expanded: boolean;
+  }
+  let folderResult = $state<FolderRun | null>(null);
+  const FOLDER_SHOWN = 10;
   let nameInput = $state<HTMLInputElement>();
   let cancelButton = $state<HTMLButtonElement>();
   let transferCancel = $state<HTMLButtonElement>();
@@ -203,6 +217,8 @@
   }
 
   let transfers = $state<Row[]>([]);
+  /** The rows by transfer id, so an update finds its row at once. */
+  const rowById = new Map<number, Row>();
   /** States that arrived before their transfer was listed. */
   const early = new Map<number, TransferState>();
   /** The folder the last download went into. */
@@ -270,7 +286,16 @@
     const counted = host;
     setActiveTransfers(
       counted,
-      transfers.filter((row) => isActive(row.state)).length,
+      transfers.filter((row) => isActive(row.state)).length +
+        (folderResult && !folderResult.summary
+          ? Math.max(
+              1,
+              folderResult.total -
+                folderResult.done -
+                folderResult.failed -
+                folderResult.cancelled,
+            )
+          : 0),
     );
     // A host renamed meanwhile leaves no count behind.
     return () => setActiveTransfers(counted, 0);
@@ -599,30 +624,71 @@
       detail,
       always: true,
       skipped: plan.skipped,
+      skippedCount: plan.skippedCount,
       plan: plan.id,
       run: () => void runFolder(plan, short !== null),
     });
   }
 
-  /** Starts a confirmed folder, then shows how it ended. */
+  /** Starts a confirmed folder, then shows how it ended. The folder's
+   * files do not become rows: one summary row counts them, and the listing
+   * is read again a few seconds apart while it runs and once at the end,
+   * not at every file. */
   async function runFolder(plan: FolderPlan, anyway: boolean) {
     error = null;
-    folderResult = null;
+    const result: FolderRun = $state({
+      name: plan.name,
+      run: null,
+      total: plan.files,
+      done: 0,
+      failed: 0,
+      cancelled: 0,
+      failures: [],
+      summary: null,
+      expanded: false,
+    });
+    folderResult = result;
+    const ended = new Set<number>();
+    const names = new Map<number, string>();
+    let refresh: ReturnType<typeof setTimeout> | null = null;
+    const update = (each: TransferUpdate) => {
+      const state = each.state;
+      if (isActive(state) || ended.has(each.id)) return;
+      ended.add(each.id);
+      if (state.kind === "done") result.done += 1;
+      else if (state.kind === "cancelled") result.cancelled += 1;
+      else {
+        result.failed += 1;
+        if (result.failures.length < 200)
+          result.failures.push({
+            id: each.id,
+            path: names.get(each.id) ?? "",
+            reason: "reason" in state ? state.reason : "it did not go",
+          });
+      }
+      refresh ??= setTimeout(() => {
+        refresh = null;
+        void refreshListing();
+      }, 2000);
+    };
     try {
-      const started = await startFolder(plan.id, anyway, track);
-      list(started.added);
-      const result = {
-        name: plan.name,
-        summary: null as FolderSummary | null,
-        early: started.failures,
-      };
-      folderResult = result;
+      const started = await startFolder(plan.id, anyway, update);
+      result.run = started.run;
+      result.total = started.added.length;
+      for (const each of started.added) names.set(each.id, each.name);
+      for (const each of result.failures)
+        if (!each.path) each.path = names.get(each.id) ?? "";
+      result.failed += started.failureCount;
+      for (const each of started.failures)
+        result.failures.push({ id: -1, ...each });
       const summary = await folderSummary(started.run);
-      if (folderResult === result) folderResult = { ...result, summary };
-      void refreshListing();
+      result.summary = summary;
     } catch (reason) {
       error = String(reason);
+      if (folderResult === result) folderResult = null;
     }
+    if (refresh) clearTimeout(refresh);
+    void refreshListing();
   }
 
   async function chooseUploadFolder() {
@@ -661,11 +727,12 @@
       const state = early.get(each.id) ?? { kind: "waiting" };
       early.delete(each.id);
       transfers.push({ added: each, state, speed: null, sample: null });
+      rowById.set(each.id, transfers[transfers.length - 1]);
     }
   }
 
   function track(update: TransferUpdate) {
-    const row = transfers.find((row) => row.added.id === update.id);
+    const row = rowById.get(update.id);
     if (!row) {
       early.set(update.id, update.state);
       return;
@@ -679,6 +746,7 @@
     row.state = state;
     if (removing.delete(row.added.id) && state.kind === "cancelled") {
       transfers.splice(transfers.indexOf(row), 1);
+      rowById.delete(row.added.id);
       return;
     }
     if (isActive(was) && !isActive(state)) void refreshListing();
@@ -1159,47 +1227,94 @@
   {/if}
   {#if folderResult}
     {@const result = folderResult}
-    {@const failed = [...result.early, ...(result.summary?.failed ?? [])]}
-    {@const left = result.summary?.skipped ?? []}
+    {@const summary = result.summary}
+    {@const failed = summary?.failed ?? result.failures}
+    {@const failedCount = summary?.failedCount ?? result.failed}
+    {@const left = summary?.skipped ?? []}
+    {@const leftCount = summary?.skippedCount ?? 0}
+    {@const shownFailed = result.expanded
+      ? failed
+      : failed.slice(0, FOLDER_SHOWN)}
+    {@const shownLeft = result.expanded ? left : left.slice(0, FOLDER_SHOWN)}
     <section
       class="note folder-result"
-      data-files-folder-summary={result.summary ? "done" : "running"}
+      data-files-folder-summary={summary ? "done" : "running"}
     >
-      {#if result.summary}
+      {#if summary}
         <p data-files-folder-line>
-          Folder {result.name}: {plural(result.summary.done, "file")} done ({sizeText(
-            result.summary.bytes,
-          )}){failed.length > 0 ? `, ${failed.length} failed` : ""}{result
-            .summary.cancelled > 0
-            ? `, ${result.summary.cancelled} cancelled`
-            : ""}{left.length > 0 ? `, ${left.length} skipped` : ""}.
+          Folder {result.name}: {plural(summary.done, "file")} done ({sizeText(
+            summary.bytes,
+          )}){failedCount > 0
+            ? `, ${failedCount} failed`
+            : ""}{summary.cancelled > 0
+            ? `, ${summary.cancelled} cancelled`
+            : ""}{leftCount > 0 ? `, ${leftCount} skipped` : ""}.
         </p>
       {:else}
-        <p data-files-folder-line>Folder {result.name}: transferring…</p>
+        <p data-files-folder-line>
+          Folder {result.name}: {result.done + result.failed + result.cancelled} of
+          {plural(result.total, "file")} ended ({result.done} done, {result.failed}
+          failed, {Math.max(
+            0,
+            result.total - result.done - result.failed - result.cancelled,
+          )} left)
+        </p>
+        <progress
+          max={Math.max(1, result.total)}
+          value={result.done + result.failed + result.cancelled}
+        ></progress>
+        <button
+          type="button"
+          data-files-folder-action="cancel"
+          disabled={result.run === null}
+          title="Stop this folder: files not begun never start"
+          onclick={() => result.run !== null && void cancelFolder(result.run)}
+          >Cancel folder</button
+        >
       {/if}
-      {#if failed.length > 0}
+      {#if shownFailed.length > 0}
         <ul data-files-folder-failed>
-          {#each failed as each (each.path)}
+          {#each shownFailed as each, at (at)}
             <li data-files-folder-failure={each.path}>
               {each.path}: {each.reason}
             </li>
           {/each}
+          {#if failedCount > shownFailed.length}
+            <li data-files-folder-more>
+              and {failedCount - shownFailed.length} more
+            </li>
+          {/if}
         </ul>
       {/if}
-      {#if left.length > 0}
+      {#if shownLeft.length > 0}
         <ul data-files-folder-skipped>
-          {#each left as each (each.path)}
+          {#each shownLeft as each, at (at)}
             <li data-files-folder-skip={each.path}>
               {each.path}: {each.reason}
             </li>
           {/each}
+          {#if leftCount > shownLeft.length}
+            <li data-files-folder-more>
+              and {leftCount - shownLeft.length} more
+            </li>
+          {/if}
         </ul>
       {/if}
-      <button
-        type="button"
-        data-files-folder-action="dismiss"
-        onclick={() => (folderResult = null)}>Dismiss</button
-      >
+      {#if failed.length > FOLDER_SHOWN || left.length > FOLDER_SHOWN}
+        <button
+          type="button"
+          data-files-folder-action="expand"
+          onclick={() => (result.expanded = !result.expanded)}
+          >{result.expanded ? "Show fewer" : "Show more"}</button
+        >
+      {/if}
+      {#if summary}
+        <button
+          type="button"
+          data-files-folder-action="dismiss"
+          onclick={() => (folderResult = null)}>Dismiss</button
+        >
+      {/if}
     </section>
   {/if}
 
@@ -1754,16 +1869,19 @@
         {/if}
         {#if question.skipped && question.skipped.length > 0}
           <p data-files-folder-left-out>
-            {plural(question.skipped.length, "item")} left out:
+            {plural(question.skippedCount ?? question.skipped.length, "item")} left
+            out:
           </p>
           <ul class="replaced" data-files-folder-skipped>
-            {#each question.skipped.slice(0, 8) as each (each.path)}
+            {#each question.skipped.slice(0, 8) as each, at (at)}
               <li data-files-folder-skip={each.path}>
                 {each.path}: {each.reason}
               </li>
             {/each}
-            {#if question.skipped.length > 8}
-              <li>and {question.skipped.length - 8} more</li>
+            {#if (question.skippedCount ?? question.skipped.length) > 8}
+              <li>
+                and {(question.skippedCount ?? question.skipped.length) - 8} more
+              </li>
             {/if}
           </ul>
         {/if}

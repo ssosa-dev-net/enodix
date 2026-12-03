@@ -258,6 +258,12 @@ pub(super) async fn files_start_folder(
     })
 }
 
+/// Stops a started folder whole: what has not begun never starts (#165).
+#[tauri::command]
+pub(super) fn files_cancel_folder(files: State<'_, FileTabs>, run: FolderRunId) -> usize {
+    files.browsers.cancel_folder(run)
+}
+
 /// Waits for every file of a started folder and says how it went (#165).
 #[tauri::command]
 pub(super) async fn files_folder_summary(

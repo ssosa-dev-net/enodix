@@ -127,6 +127,8 @@ export interface FolderPlan {
   folders: number;
   bytes: number;
   skipped: Skipped[];
+  /** How many in all; `skipped` holds the first 200. */
+  skippedCount: number;
   notEnoughSpace: NotEnoughSpace | null;
   /** Said when the plan is not what is expected, as over SCP. */
   note: string | null;
@@ -136,14 +138,18 @@ export interface FolderStarted {
   run: number;
   added: Added[];
   failures: FolderFailure[];
+  /** How many in all; `failures` holds the first 200. */
+  failureCount: number;
 }
 
 export interface FolderSummary {
   done: number;
   bytes: number;
   failed: FolderFailure[];
+  failedCount: number;
   cancelled: number;
   skipped: Skipped[];
+  skippedCount: number;
 }
 
 /** What uploading the local folder `local` into `folder` would do (#165). */
@@ -179,6 +185,10 @@ export const startFolder = (
     anyway,
     onUpdate: updates(onupdate),
   });
+
+/** Stops a started folder whole: what has not begun never starts. */
+export const cancelFolder = (run: number) =>
+  invoke<number>("files_cancel_folder", { run });
 
 /** Resolves when every file of the folder has ended. */
 export const folderSummary = (run: number) =>

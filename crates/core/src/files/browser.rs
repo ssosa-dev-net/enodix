@@ -26,7 +26,7 @@ use tokio::sync::mpsc;
 mod folder;
 pub use folder::{
     FolderFailure, FolderPlan, FolderRunId, FolderStarted, FolderSummary, PlanId, Skipped,
-    FOLDER_MAX_FILES,
+    FOLDER_MAX_FILES, FOLDER_MAX_FOLDERS, SHOWN_MAX,
 };
 
 use super::sftp::{EntryKind, FileError, RemoteEntry, Sftp, Space, StartError};

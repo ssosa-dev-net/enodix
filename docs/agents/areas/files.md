@@ -353,8 +353,29 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   used once), with the test server's `sftp_quirks().list_also(name,
   folder)` (a listing that holds any name); the smoke's `fileTransfers`
   step (up and down with the question's counts, not run for this ticket).
-  Known limits: a plan is a snapshot (a file changed since fails alone); a
-  folder of many files adds that many rows; the links test does not run
+  Review changes: the tab shows a folder run as **one row**
+  (`FolderRun` in `FilesTab.svelte`; its files are not in `transfers`;
+  `data-files-folder-summary=running` with a count, a progress bar and
+  `data-files-folder-action=cancel`, then `done`; `expand` shows beyond the
+  first 10) and reads the listing at most every 2 s while it runs and once at
+  the end; ordinary rows are looked up through `rowById`.
+  `cancel_folder(run)` (shell `files_cancel_folder`) cancels the run's
+  transfers last first, so the queue is empty before the running one stops;
+  `folder_summary` no longer removes the run until it ends (so a cancel
+  works meanwhile). Caps: `FOLDER_MAX_FOLDERS` 20,000, 100,000 entries
+  looked at, `SHOWN_MAX` 200 skipped entries and failures kept, with
+  `skipped_count`, `failure_count`, `failed_count`. A download's names that
+  differ only in case (`to_lowercase`, per folder, the first in name order is
+  kept) are `Skipped`; a local name that is not text is skipped under a path
+  made with its `Debug` form so keys stay unique. Links: `make_local` checks
+  each folder with `symlink_metadata` (`is_link`: a symbolic link, and on
+  Windows any reparse point such as a junction) and refuses to write
+  through one; an upload re-checks at start that each planned folder and
+  file is not a link now. Tests (the last three are Unix only and were not run on
+  Windows): case, the skip cap, cancelling a run, a link in the chosen
+  folder, a folder swapped for a link after the plan, names that are not
+  text. Known limits: a plan is a snapshot (a file changed since fails alone); a
+  folder run cannot be resumed file by file; the links test does not run
   on Windows (no symlinks there); not tried on a lab device; over SCP the
   folders inside are skipped, never made.
 - Shell (`src-tauri/src/files.rs`, managed `FileTabs { browsers,
