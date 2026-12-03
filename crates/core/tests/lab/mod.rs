@@ -2221,6 +2221,7 @@ async fn telnet(
     let manager = run.manager();
     let target = SessionTarget::Telnet(TelnetTarget {
         line: Default::default(),
+        tls: None,
         anti_idle: None,
         host: device
             .telnet_address
@@ -2261,6 +2262,7 @@ async fn telnet(
     let manager = run.manager();
     let target = SessionTarget::Telnet(TelnetTarget {
         line: Default::default(),
+        tls: None,
         anti_idle: None,
         host: device
             .telnet_address

@@ -58,6 +58,8 @@ pub(super) const BACKSPACE: &str = "backspace";
 pub(super) const DELETE_KEY: &str = "delete_key";
 pub(super) const ENTER_SENDS: &str = "enter_sends";
 pub(super) const LOCAL_ECHO: &str = "local_echo";
+pub(super) const TELNET_TLS: &str = "telnet_tls";
+pub(super) const TLS_CA_FILE: &str = "tls_ca_file";
 pub(super) const PLATFORM: &str = "platform";
 pub(super) const SERIAL: &str = "serial";
 pub(super) const WEB_LINKS: &str = "web_links";
@@ -254,6 +256,13 @@ pub struct Settings {
     pub enter_sends: Option<EnterSends>,
     /// Whether telnet and raw sessions echo typed input themselves (#133).
     pub local_echo: Option<LocalEcho>,
+    /// Whether telnet runs over TLS (#133); off unless set. Its default
+    /// port is then 992.
+    pub telnet_tls: Option<bool>,
+    /// A file of the certificate authorities a telnet session over TLS
+    /// checks the device's certificate against, instead of the system's
+    /// (#133): a path, relative to the workspace folder unless absolute.
+    pub tls_ca_file: Option<String>,
     /// The kind of device (`eos`, `srlinux`, ...), as written; any text.
     pub platform: Option<String>,
     /// Links set here, in file order; names are unique.
@@ -665,6 +674,10 @@ pub struct EffectiveSettings {
     pub enter_sends: Effective<EnterSends>,
     /// `auto` by default.
     pub local_echo: Effective<LocalEcho>,
+    /// Off by default.
+    pub telnet_tls: Effective<bool>,
+    /// `None`: the system's certificate authorities.
+    pub tls_ca_file: Option<Effective<String>>,
     pub platform: Option<Effective<String>>,
     /// Merged by name: the order a name first appears, from the root down.
     pub web_links: Vec<Effective<WebLink>>,
@@ -815,6 +828,8 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         delete_key: or_default(nearest(levels, |s| s.delete_key), DeleteKey::default()),
         enter_sends: or_default(nearest(levels, |s| s.enter_sends), EnterSends::default()),
         local_echo: or_default(nearest(levels, |s| s.local_echo), LocalEcho::default()),
+        telnet_tls: or_default(nearest(levels, |s| s.telnet_tls), false),
+        tls_ca_file: nearest(levels, |s| s.tls_ca_file.clone()),
         platform: nearest(levels, |s| s.platform.clone()),
         web_links,
         forwards,
@@ -911,6 +926,8 @@ pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, Str
         )?,
         local_echo: read_choice(document, LOCAL_ECHO, LocalEcho::parse, LocalEcho::expected)?,
         // Read as host files always did: a number is its text, blank unset.
+        telnet_tls: read_flag(document, TELNET_TLS)?,
+        tls_ca_file: detail_text(document, TLS_CA_FILE)?,
         platform: detail_text(document, PLATFORM)?,
         web_links: read_web_links(document)?,
         forwards: read_forwards(document)?,
@@ -1384,6 +1401,7 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
         credential_profile: normalize(edit.credential_profile.as_deref()),
         jump_host: normalize(edit.jump_host.as_deref()),
         platform: normalize(edit.platform.as_deref()),
+        tls_ca_file: normalize(edit.tls_ca_file.as_deref()),
         anti_idle_send: edit.anti_idle_send.clone().filter(|text| !text.is_empty()),
         web_links,
         forwards,
@@ -1466,6 +1484,7 @@ pub(super) fn apply_settings(
         ),
         (JUMP_HOST, &current.jump_host, &edit.jump_host),
         (PLATFORM, &current.platform, &edit.platform),
+        (TLS_CA_FILE, &current.tls_ca_file, &edit.tls_ca_file),
     ] {
         update(
             key,
@@ -1475,6 +1494,7 @@ pub(super) fn apply_settings(
     }
     for (key, old, new) in [
         (LEGACY_CRYPTO, current.legacy_crypto, edit.legacy_crypto),
+        (TELNET_TLS, current.telnet_tls, edit.telnet_tls),
         (
             AGENT_FORWARDING,
             current.agent_forwarding,

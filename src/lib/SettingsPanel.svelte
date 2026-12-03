@@ -707,6 +707,35 @@
         "Applies to the next connection.",
     },
     {
+      key: "telnet_tls",
+      label: "Telnet over TLS",
+      input: { kind: "choice", options: ON_OFF },
+      own: (s) => flag(s.telnet_tls),
+      set: (s, v) => ({ ...s, telnet_tls: toFlag(v) }),
+      effective: (e) => e.telnet_tls,
+      note:
+        "Telnet inside TLS 1.2 or newer, as console servers offer it (port " +
+        "992 unless the Port setting says). The device's certificate must " +
+        "be for its address and signed by an authority this computer " +
+        "trusts, or by the CA file's; a self-signed one is shown with its " +
+        "fingerprint for you to trust, and a trusted one that changes is " +
+        "refused. Applies to the next connection.",
+    },
+    {
+      key: "tls_ca_file",
+      label: "TLS CA file",
+      input: { kind: "text" },
+      own: (s) => s.tls_ca_file ?? "",
+      set: (s, v) => ({ ...s, tls_ca_file: toText(v) }),
+      effective: (e) => e.tls_ca_file,
+      unset: "the system's authorities",
+      note:
+        "A PEM file of the certificate authorities that sign the devices' " +
+        "certificates, for telnet over TLS: then only they are trusted, " +
+        "instead of this computer's. A path relative to the workspace " +
+        "folder, or a full one.",
+    },
+    {
       key: "terminal_type",
       label: "Terminal type",
       input: {

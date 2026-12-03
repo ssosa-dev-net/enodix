@@ -348,6 +348,7 @@ impl client::Handler for Client {
             moved: None,
             unvouched: false,
             cannot_remember: crate::known_hosts::not_rememberable(&self.host).map(Into::into),
+            tls: None,
         };
         let changed = question.changed();
         let decision = self.asker.lock().await.ask(question).await;
@@ -1972,11 +1973,10 @@ pub(crate) struct JumpConnections {
 pub(super) async fn open_jump_chain(
     jump_hosts: &[JumpHost],
     known_hosts: &KnownHosts,
-    asker: HostKeyAsker,
+    asker: &Arc<Mutex<HostKeyAsker>>,
     mut prompter: Prompter,
 ) -> Result<JumpConnections, OpenError> {
-    let asker = Arc::new(Mutex::new(asker));
-    let (connections, _) = connect_jumps(jump_hosts, known_hosts, &asker, &mut prompter).await?;
+    let (connections, _) = connect_jumps(jump_hosts, known_hosts, asker, &mut prompter).await?;
     Ok(JumpConnections {
         names: jump_hosts.iter().map(|jump| jump.name.clone()).collect(),
         connections,

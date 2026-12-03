@@ -43,7 +43,7 @@ use crate::names;
 use crate::platform::{ListedPlatform, PlatformDefinition, PlatformName, PlatformSource};
 use crate::session::{
     AntiIdle, Keepalive, SerialParameters, SerialTarget, SshAuth, SshTarget, TelnetTarget,
-    DEFAULT_SSH_PORT, DEFAULT_TELNET_PORT,
+    TelnetTls, DEFAULT_SSH_PORT, DEFAULT_TELNET_PORT, DEFAULT_TELNET_TLS_PORT,
 };
 use crate::template::{MissingVariables, Variables};
 
@@ -95,7 +95,7 @@ use settings::{
     JUMP_HOST, KEEPALIVE, KEEPALIVE_MAX, LEGACY_CRYPTO, LOCAL_ECHO, LOGGING, LOG_ACTIONS,
     LOG_HEADER, LOG_KEEP_DAYS, LOG_MAX_SIZE, LOG_RAW, LOG_ROTATE_DAILY, LOG_TIMESTAMPS,
     LOG_TIME_ZONE, PASTE_LINE_DELAY, PASTE_WAIT_PROMPT, PLATFORM, PORT, PROTOCOL, SERIAL,
-    TERMINAL_TYPE, VERIFY_UPLOADS, WEB_LINKS,
+    TELNET_TLS, TERMINAL_TYPE, TLS_CA_FILE, VERIFY_UPLOADS, WEB_LINKS,
 };
 pub use settings::{
     BackspaceKey, DeleteKey, Effective, EffectiveSerial, EffectiveSettings, Encoding, EnterSends,
@@ -131,7 +131,7 @@ const CUSTOM: &str = "custom";
 /// Where the app puts a built-in key that a host file does not have yet:
 /// right after the nearest key before it in this list that the file has.
 /// Keys the app does not know stay where they are.
-pub const HOST_KEY_ORDER: [&str; 53] = [
+pub const HOST_KEY_ORDER: [&str; 55] = [
     NAME,
     ADDRESS,
     PROTOCOL,
@@ -168,6 +168,8 @@ pub const HOST_KEY_ORDER: [&str; 53] = [
     DELETE_KEY,
     ENTER_SENDS,
     LOCAL_ECHO,
+    TELNET_TLS,
+    TLS_CA_FILE,
     SERIAL,
     VENDOR,
     PLATFORM,
@@ -188,7 +190,7 @@ pub const HOST_KEY_ORDER: [&str; 53] = [
 ];
 
 /// The same for a folder's settings file.
-pub const FOLDER_KEY_ORDER: [&str; 41] = [
+pub const FOLDER_KEY_ORDER: [&str; 43] = [
     DESCRIPTION,
     TAGS,
     PLATFORM,
@@ -226,6 +228,8 @@ pub const FOLDER_KEY_ORDER: [&str; 41] = [
     DELETE_KEY,
     ENTER_SENDS,
     LOCAL_ECHO,
+    TELNET_TLS,
+    TLS_CA_FILE,
     SERIAL,
     WEB_LINKS,
     FORWARDS,
@@ -533,14 +537,24 @@ impl ResolvedHost {
             .collect()
     }
 
-    /// The telnet target for this host (also the endpoint of a raw one, #133): on the resolved port, or telnet's
-    /// default when nothing sets one, with its connect timeout. Its jump
-    /// hosts are not looked at (connect through
-    /// [`crate::credentials::Profiles::telnet_target`], which adds them).
+    /// The telnet target for this host (also the endpoint of a raw one,
+    /// #133): on the resolved port, or telnet's default when nothing sets
+    /// one (992 over TLS), with its connect timeout and, if `telnet_tls`
+    /// is on, TLS with the CA file as written. Its jump hosts are not
+    /// looked at, nor a relative CA file resolved (connect through
+    /// [`crate::credentials::Profiles::telnet_target`], which does both).
     pub fn telnet_target(&self) -> TelnetTarget {
+        let tls = self.settings.telnet_tls.value.then(|| TelnetTls {
+            ca_file: self
+                .settings
+                .tls_ca_file
+                .as_ref()
+                .map(|file| std::path::PathBuf::from(&file.value)),
+        });
         TelnetTarget {
             host: self.host.address.clone(),
-            port: self.port_or(DEFAULT_TELNET_PORT),
+            port: self.telnet_port(),
+            tls,
             connect_timeout: self.connect_timeout(),
             anti_idle: self.anti_idle(),
             jump_hosts: Vec::new(),
@@ -569,6 +583,16 @@ impl ResolvedHost {
     }
 
     /// The resolved port, or `default` (the protocol's) if nothing sets one.
+    /// The port telnet reaches the host on: the one set, else telnet's
+    /// default, 992 over TLS (#133).
+    pub fn telnet_port(&self) -> u16 {
+        self.port_or(if self.settings.telnet_tls.value {
+            DEFAULT_TELNET_TLS_PORT
+        } else {
+            DEFAULT_TELNET_PORT
+        })
+    }
+
     pub(crate) fn port_or(&self, default: u16) -> u16 {
         self.settings
             .port

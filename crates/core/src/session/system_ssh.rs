@@ -831,6 +831,7 @@ async fn prepare(
                     unvouched: !authorities.is_empty(),
                     cannot_remember: crate::known_hosts::not_rememberable(&host.host)
                         .map(Into::into),
+                    tls: None,
                 };
                 let decision = tokio::select! {
                     decision = asker.ask(question) => decision,

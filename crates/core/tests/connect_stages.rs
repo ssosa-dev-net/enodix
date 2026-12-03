@@ -230,6 +230,7 @@ async fn a_telnet_device_that_gets_no_tcp_connection_says_so() {
     let port = UnansweringPort::start().await;
     let target = SessionTarget::Telnet(TelnetTarget {
         line: Default::default(),
+        tls: None,
         anti_idle: None,
         host: "127.0.0.1".into(),
         port: port.port(),

@@ -2581,8 +2581,7 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
 
 ## Raw TCP sessions and line options (#133, part 1)
 
-Part 1 of #133. Part 2 (telnet over TLS, `telnet_tls`, the per-host
-certificate acceptance) is not done.
+Part 1 of #133. Part 2 (telnet over TLS) is the next section.
 
 - **Types.** `Protocol::Raw` (`protocol: raw`), `Transport::Raw`,
   `SessionTarget::Raw(TelnetTarget)`: the same endpoint struct as telnet
@@ -2653,3 +2652,81 @@ certificate acceptance) is not done.
   the telnet device's port (its bytes shown as they come, the username
   typed with a bare CR, the password question back, marked Unencrypted);
   written, not run in this lane.
+
+## Telnet over TLS (#133, part 2)
+
+- **Format.** Host or folder settings `telnet_tls: true` (`Settings::
+  telnet_tls`, `read_flag`, off by default) and `tls_ca_file: <path>`
+  (`detail_text`, inherited; `EffectiveSettings::tls_ca_file`). Only for
+  `protocol: telnet` (and the side panel's telnet way): `Profiles::
+  raw_target` clears it. `ResolvedHost::telnet_port` is the one place the
+  default port is chosen (992, `DEFAULT_TELNET_TLS_PORT`, with TLS; 23
+  without), used by `telnet_target`, the login places (`credentials.rs`),
+  the inventory export and `origin.rs`. `ResolvedHost::telnet_target` sets
+  `TelnetTarget::tls: Option<TelnetTls { ca_file }>` with the path as
+  written; `Profiles::telnet_target` joins a relative one to the workspace
+  root. Every `TelnetTarget` literal now names `tls`.
+- **Transport.** `session/tls.rs`; `telnet::connect` opens the jump chain
+  once (`ssh::open_jump_chain` now takes the asker shared,
+  `Arc<tokio::sync::Mutex<HostKeyAsker>>`), then `open` gives a boxed stream
+  (TCP with keepalive, or the forwarded channel) and `tls::handshake` wraps
+  it (tokio-rustls, `ring` provider, `with_protocol_versions([TLS13,
+  TLS12])`, `ServerName` from the target's host: through a jump host, the
+  device's own name). The telnet state machine then runs unchanged over
+  the TLS halves. Handshake timeout: the connect timeout,
+  `ConnectStage::Tls`.
+- **Trust.** `tls::Trust::of`: roots from `rustls-native-certs` (every
+  connection, on a blocking thread) or from the CA file only (PEM, else one
+  DER; none readable: `OpenError::Tls("cannot use the CA file ...")`), plus
+  the remembered fingerprint (not with a CA file). The custom
+  `ServerCertVerifier` asks `WebPkiServerVerifier` first (chain, dates,
+  name), then accepts a certificate whose SHA-256 is remembered or trusted
+  once; signatures through `rustls::crypto::verify_tls1x_signature`. A
+  refusal is noted (certificate, intermediates, error) and judged after the
+  handshake fails: CA file named, refused (`OpenError::Tls`); a remembered
+  one differs, `OpenError::CertificateChanged { host, port, stored,
+  presented }` (advice names `[host]:port` and `known_certificates`); the
+  certificate or an intermediate issued by a root the store holds
+  (`leads_to_authority`, issuer bytes compared with `rustls-webpki`'s
+  `EndEntityCert::issuer`), refused with the reason (wrong name, expired,
+  ...); otherwise a `HostKeyQuestion` with `tls: Some(why)`, `key.algorithm`
+  `TLS certificate`, fingerprint `SHA256:AB:..` (upper-case hex, colon
+  separated). An expired self-signed certificate is offered too, its date
+  in `why`. After a yes the session connects again (same jump chain) with
+  that fingerprint accepted; a different certificate the second time is
+  refused. Cancel: `OpenError::CertificateNotTrusted`. A handshake that
+  fails before any certificate: `ServerDoesNotSupportTls12Or13` and
+  friends, "does not offer TLS 1.2 or newer"; `InvalidMessage`, "does not
+  answer in TLS (a plain telnet port?)".
+- **Storage.** `known_hosts/certificates.rs`: `KnownHosts::
+  trusted_certificate`, `remember_certificate`, `certificates_file`; file
+  `known_certificates` (`CERTIFICATES_FILE_NAME`) beside `known_hosts`,
+  lines `[host]:port SHA256:..`, comments kept, its own `.lock` and the same
+  locking and atomic write as `known_hosts` (`SaveLock`, `read`,
+  `write_atomically` reused). A line for the host that cannot be read is an
+  error. In memory for `KnownHosts::in_memory`. No forget command: the
+  advice says which line to remove.
+- **Everything else.** `SessionTarget::encrypted()` is true for telnet over
+  TLS (no Unencrypted marker); `PlannedHost::tls` keeps job pre-flight from
+  marking it; a job cancels the certificate question with
+  `host_key_refused`'s certificate wording. `HostKeyCheck.svelte` draws the
+  certificate variant (`data-tls-certificate`, `data-tls-reason`, the
+  fingerprint in `data-fingerprint=presented`); the settings panel has
+  `telnet_tls` and `tls_ca_file` rows. Not done: quick connect has no TLS
+  form, the inventory export and the Python bridge do not carry
+  `telnet_tls` (their port is right), raw TCP over TLS, revocation (no CRL
+  or OCSP), client certificates.
+- **Tests.** `tests/telnet_tls.rs` (chain through an intermediate to a CA
+  file read from the workspace, port 992 and raw never TLS, wrong name,
+  self-signed then Cancel, Trust and remember then no question, Trust once
+  asked again, expired self-signed asked with its date, changed refused
+  with its advice, a CA file trusts only its own, unreadable and empty CA
+  files, TLS 1.1 refused, a plain telnet port, through a jump host with the
+  device's name checked, the `known_certificates` file);
+  `known_hosts::certificates` unit test (fingerprint form);
+  `HostKeyCheck.test.ts` (the certificate card). Support:
+  `tests/support/tls.rs` (rcgen at run time), `TestTelnetServer::start_tls`
+  / `start_tls_on` and `handshakes()`. Smoke: the example server's
+  `--telnet-tls` (22731, self-signed), the host editor's two rows, the
+  card, Trust and remember, the session connected and not marked
+  Unencrypted, the `known_certificates` line, no card the second time.

@@ -31,6 +31,7 @@ mod ssh;
 mod system_ssh;
 mod tcp;
 mod telnet;
+mod tls;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -125,13 +126,15 @@ pub enum SessionTarget {
 
 impl SessionTarget {
     /// Whether the session's traffic is safe from eavesdroppers on the
-    /// network: SSH encrypts it; telnet and raw TCP send everything,
-    /// passwords included, in the clear. A serial line does not cross a network, so
-    /// it counts as safe, and so does a local shell.
+    /// network: SSH encrypts it, and telnet over TLS (#133); plain telnet
+    /// and raw TCP send everything, passwords included, in the clear. A
+    /// serial line does not cross a network, so it counts as safe, and so
+    /// does a local shell.
     pub fn encrypted(&self) -> bool {
         match self {
             Self::Ssh(_) | Self::Serial(_) | Self::Local(_) | Self::SystemSsh(_) => true,
-            Self::Telnet(_) | Self::Raw(_) => false,
+            Self::Telnet(target) => target.tls.is_some(),
+            Self::Raw(_) => false,
         }
     }
 
@@ -360,7 +363,25 @@ pub struct TelnetTarget {
     pub terminal_type: TerminalType,
     /// What Enter sends and whether typed input is echoed (#133).
     pub line: LineOptions,
+    /// Telnet over TLS (#133): `None` is plain telnet. A raw session
+    /// ([`SessionTarget::Raw`]) never uses it.
+    pub tls: Option<TelnetTls>,
 }
+
+/// How a telnet session over TLS checks the device's certificate (#133):
+/// see the `tls` module. TLS 1.2 or newer, the host name checked.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TelnetTls {
+    /// A file of the certificate authorities (PEM, or one DER certificate)
+    /// to check the device's certificate against, instead of the system's;
+    /// then nothing else is trusted for it and the user is never asked.
+    /// `None`: the system's trusted authorities, and a certificate the
+    /// user trusted for the host and port.
+    pub ca_file: Option<PathBuf>,
+}
+
+/// The port telnet over TLS uses when nothing sets one (`telnets`).
+pub const DEFAULT_TELNET_TLS_PORT: u16 = 992;
 
 /// The line options of a telnet or raw session (#133).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -658,6 +679,13 @@ pub struct HostKeyQuestion {
     /// connection.
     #[serde(rename = "cannotRemember")]
     pub cannot_remember: Option<Box<str>>,
+    /// The question is about a telnet session's TLS certificate (#133),
+    /// not an SSH host key: why no trusted authority vouches for it. The
+    /// key is then the certificate (algorithm `TLS certificate`) and its
+    /// SHA-256 fingerprint; [`HostKeyDecision::TrustAndRemember`] keeps it
+    /// in the trusted certificates. Never about a changed one: that is
+    /// refused ([`OpenError::CertificateChanged`]).
+    pub tls: Option<Box<str>>,
 }
 
 impl HostKeyQuestion {
@@ -830,6 +858,28 @@ pub enum OpenError {
          of the connection"
     )]
     HostKeySignature,
+    /// The user did not trust the TLS certificate of a telnet session's
+    /// device (#133).
+    #[error("the device's TLS certificate was not trusted")]
+    CertificateNotTrusted,
+    /// The device's TLS certificate is not the one the user trusted for
+    /// this host and port, and no trusted authority vouches for the new
+    /// one (#133): refused, never asked about.
+    #[error(
+        "the device's TLS certificate has changed since it was trusted ({presented} now, \
+         {stored} before); the connection was refused"
+    )]
+    CertificateChanged {
+        host: String,
+        port: u16,
+        stored: String,
+        presented: String,
+    },
+    /// Telnet over TLS could not be set up (#133): the device's
+    /// certificate is not valid, a CA file cannot be read, the device
+    /// offers no TLS 1.2 or newer, or the handshake failed.
+    #[error("TLS: {0}")]
+    Tls(String),
     /// The trusted host keys could not be read, or the key could not be
     /// saved.
     #[error("{0}")]
@@ -908,6 +958,10 @@ pub enum ConnectStage {
     /// request for the subsystem `name` (`sftp`).
     #[error("logged in, but the request for the {name} subsystem got no answer")]
     Subsystem { name: String },
+    /// Connected over TCP, but the TLS handshake of telnet over TLS did
+    /// not finish (#133).
+    #[error("connected, but the TLS handshake did not finish")]
+    Tls,
 }
 
 /// Why logging in with an SSH agent did not work.
@@ -992,6 +1046,13 @@ impl OpenError {
                 it offers SHA-2) is refused the same way, with Legacy crypto on or off, as \
                 OpenSSH refuses it, and needs updating."
                 .into(),
+            Self::CertificateChanged { host, port, .. } => format!(
+                "If the device was given a new certificate, check its fingerprint with the \
+                 device, remove the line for {} from the trusted certificates file ({} in the \
+                 app's data folder), then connect again and trust it.",
+                crate::known_hosts::certificate_entry_name(host, *port),
+                crate::known_hosts::CERTIFICATES_FILE_NAME,
+            ),
             Self::JumpHost { name, error } => {
                 return error.advice().map(|advice| {
                     let mut chars = advice.chars();
@@ -1035,6 +1096,10 @@ impl ConnectStage {
             Self::Channel | Self::Shell | Self::Subsystem { .. } => "The device accepted the \
                 login but went no further: it may be busy, or out of sessions for this user. Try \
                 again, or a longer Connect timeout."
+                .into(),
+            Self::Tls => "Check the Port setting: what answers there may not speak TLS (a plain \
+                telnet port, say), or the device is slow to compute the handshake: try a longer \
+                Connect timeout."
                 .into(),
         }
     }
@@ -3125,7 +3190,14 @@ pub(crate) async fn open_jump_chain_unattended(
         ids,
         moves: Arc::from([]),
     };
-    let error = match ssh::open_jump_chain(jump_hosts, known_hosts, asker, prompter).await {
+    let error = match ssh::open_jump_chain(
+        jump_hosts,
+        known_hosts,
+        &Arc::new(tokio::sync::Mutex::new(asker)),
+        prompter,
+    )
+    .await
+    {
         Ok(chain) => return Ok(chain),
         Err(error) => error,
     };

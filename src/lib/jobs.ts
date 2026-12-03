@@ -126,6 +126,8 @@ export interface PlannedHost {
    * reached over telnet, whose login and commands go unencrypted.
    */
   protocol?: "ssh" | "telnet" | "raw" | "serial";
+  /** Telnet runs over TLS for it (#133): encrypted, not marked. */
+  tls?: boolean;
   /**
    * For a host on a serial console: its port (#134). One job's host at a
    * time runs on a port, and a port open in a terminal fails the host.

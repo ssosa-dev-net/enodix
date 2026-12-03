@@ -490,6 +490,10 @@ pub struct PlannedHost {
     /// in or file job (the script picks its own way; files go over SSH).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol: Option<Protocol>,
+    /// Telnet runs over TLS for it (#133): encrypted, so pre-flight does
+    /// not mark it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tls: bool,
     /// For a host a snippet or config backup reaches on a serial console:
     /// its port (#134). Pre-flight names it: one job's host at a time runs
     /// on a port, and a port open in a terminal fails the host.
@@ -1475,6 +1479,8 @@ fn plan_hosts(
                     address: host.host.address.clone(),
                     protocol: matches!(step, JobStep::Snippet { .. } | JobStep::ConfigBackup)
                         .then_some(host.settings.protocol.value),
+                    tls: host.settings.protocol.value == Protocol::Telnet
+                        && host.settings.telnet_tls.value,
                     serial_port: work
                         .console
                         .as_ref()

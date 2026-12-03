@@ -252,6 +252,10 @@ export interface HostKeyQuestion {
   /** Why the key cannot be remembered for this host name, if it cannot:
    * only "Trust once" is offered (#129). */
   cannotRemember?: string | null;
+  /** The question is about a telnet session's TLS certificate (#133), not
+   * an SSH host key: why no trusted authority vouches for it. The key is
+   * then the certificate and its SHA-256 fingerprint. */
+  tls?: string | null;
 }
 
 export type HostKeyDecision = "trustAndRemember" | "trustOnce" | "cancel";

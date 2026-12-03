@@ -444,7 +444,16 @@ The core's integration tests and their support, the interface tests, the contain
   far; the idle keepalive test in `edge_ssh.rs` reads them to see that
   keepalives went out and were answered, #74).
   The proxy also stands in front of the telnet test device
-  (`LinkProxy::start(port)`, #133). `support/telnet.rs` answers `DO
+  (`LinkProxy::start(port)`, #133). `TestTelnetServer::start_tls(acceptor)`
+  serves the same device over TLS (#133 part 2) and counts the handshakes
+  that finished (`handshakes()`: a refused certificate never finishes one);
+  `support/tls.rs` makes its certificates with rcgen at run time (an
+  `Authority`, its `intermediate`, `device(names, chain)`, `self_signed`,
+  `self_signed_expired`, `Identity::acceptor` and `fingerprint`) and the
+  bytes of a TLS 1.1 server hello for a `RawDevice`; nothing is trusted by
+  the system, a test names the authority's PEM as the CA file. The shell's
+  tests include this support too, so `src-tauri` has `rcgen`, `rustls` and
+  `tokio-rustls` as dev-dependencies. `support/telnet.rs` answers `DO
   TIMING-MARK` with `WILL TIMING-MARK` in order (as IOS and BSD telnetd
   do) and counts them (`TestTelnetServer::probes()`), keeps every login
   attempt (`logins()`, #131) and can show a banner given in pieces
@@ -602,7 +611,9 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   `lab_enrichment` and `lab_tunnel_ports` were NOT CHECKED (no Python with
   NAPALM, ncclient and requests on this PC).
 - `examples/test_ssh_server.rs` — the same server standalone, for trying the app
-  by hand; `--telnet <port>` also runs the telnet test device; `--sftp
+  by hand; `--telnet <port>` also runs the telnet test device and
+  `--telnet-tls <port>` the same over TLS with a self-signed certificate
+  (its fingerprint printed; the smoke's 22731, #133); `--sftp
 <folder>` serves the folder over SFTP (the first and `--device` servers);
   `--scp-only <port> <folder>` runs a server with the same login that
   has no SFTP the way IOS-XE has none (`close_sftp_and_hang_up`, since

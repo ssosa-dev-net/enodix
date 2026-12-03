@@ -56,10 +56,10 @@ use super::anti_idle::AntiIdleTimer;
 use super::login_answer;
 use super::ssh::{self, JumpConnections};
 use super::{
-    tcp, CloseReason, Command, EnterSends, LineOptions, Link, LocalEcho, OpenError, SessionEvent,
-    SessionState, TelnetTarget, TerminalSize, TerminalType,
+    tcp, tls, CloseReason, Command, EnterSends, HostKeyDecision, LineOptions, Link, LocalEcho,
+    OpenError, SessionEvent, SessionState, TelnetTarget, TerminalSize, TerminalType,
 };
-use crate::known_hosts::KnownHosts;
+use crate::known_hosts::{CertificateFingerprint, KnownHosts};
 
 /// The device's side of the connection: a TCP socket, or a channel the
 /// last jump host forwards.
@@ -326,27 +326,100 @@ pub(super) async fn run(
 
 /// Opens the connection to the device: directly, or through the jump hosts
 /// (whose host keys and logins are checked and asked as for SSH), the last
-/// of which opens it. The jump connections are kept while it is in use.
+/// of which opens it; over TLS if the target says so ([`tls`]). The jump
+/// connections are kept while it is in use.
 async fn connect(
     target: &TelnetTarget,
     known_hosts: &KnownHosts,
     prompter: super::Prompter,
     asker: super::HostKeyAsker,
 ) -> Result<(Reader, Writer, Option<JumpConnections>), OpenError> {
-    if target.jump_hosts.is_empty() {
+    let asker = Arc::new(tokio::sync::Mutex::new(asker));
+    let jumps = if target.jump_hosts.is_empty() {
+        None
+    } else {
+        Some(ssh::open_jump_chain(&target.jump_hosts, known_hosts, &asker, prompter).await?)
+    };
+    let Some(options) = &target.tls else {
+        let (reader, writer) = tokio::io::split(open(target, jumps.as_ref()).await?);
+        return Ok((Box::new(reader), Box::new(writer), jumps));
+    };
+    let trust = tls::Trust::of(options, known_hosts, &target.host, target.port).await?;
+    let stream = open(target, jumps.as_ref()).await?;
+    let question = match tls::handshake(
+        stream,
+        &target.host,
+        target.port,
+        &trust,
+        None,
+        target.connect_timeout,
+    )
+    .await
+    {
+        Ok(stream) => return Ok(split(stream, jumps)),
+        Err(tls::Failure::Failed(error)) => return Err(error),
+        Err(tls::Failure::Untrusted(question)) => question,
+    };
+    // A certificate no trusted authority vouches for: the user's to trust.
+    let presented = CertificateFingerprint::parse(&question.key.fingerprint)
+        .ok_or_else(|| OpenError::Tls("the certificate's fingerprint cannot be read".into()))?;
+    let decision = asker.lock().await.ask(*question).await;
+    match decision {
+        Some(HostKeyDecision::TrustAndRemember) => known_hosts
+            .remember_certificate(&target.host, target.port, &presented)
+            .map_err(|error| OpenError::KnownHosts(error.to_string()))?,
+        Some(HostKeyDecision::TrustOnce) => {}
+        Some(HostKeyDecision::Cancel) | None => return Err(OpenError::CertificateNotTrusted),
+    }
+    // The refused handshake ended that connection: a new one, accepting
+    // exactly the certificate the user saw.
+    let stream = open(target, jumps.as_ref()).await?;
+    match tls::handshake(
+        stream,
+        &target.host,
+        target.port,
+        &trust,
+        Some(&presented),
+        target.connect_timeout,
+    )
+    .await
+    {
+        Ok(stream) => Ok(split(stream, jumps)),
+        Err(tls::Failure::Failed(error)) => Err(error),
+        Err(tls::Failure::Untrusted(again)) => Err(OpenError::Tls(format!(
+            "the device presented another certificate ({}) when connected again than the one \
+             trusted ({presented}); the connection was refused",
+            again.key.fingerprint
+        ))),
+    }
+}
+
+/// The TLS connection's two halves, with the jump connections it uses.
+fn split(
+    stream: tls::TlsStream,
+    jumps: Option<JumpConnections>,
+) -> (Reader, Writer, Option<JumpConnections>) {
+    let (reader, writer) = tokio::io::split(stream);
+    (Box::new(reader), Box::new(writer), jumps)
+}
+
+/// A byte stream to the device: a TCP connection, or the channel the last
+/// of `jumps` opens to it.
+async fn open(
+    target: &TelnetTarget,
+    jumps: Option<&JumpConnections>,
+) -> Result<tls::BoxedStream, OpenError> {
+    let Some(jumps) = jumps else {
         let socket = tcp::connect(&target.host, target.port, target.connect_timeout).await?;
         // Keystrokes go out at once: `tcp::connect` turned Nagle off.
         // For a link that drops packets, if the probe cannot be used.
         let _ = tcp::keep_alive(&socket, target.connect_timeout);
-        let (reader, writer) = socket.into_split();
-        return Ok((Box::new(reader), Box::new(writer), None));
-    }
-    let jumps = ssh::open_jump_chain(&target.jump_hosts, known_hosts, asker, prompter).await?;
+        return Ok(Box::new(socket));
+    };
     let channel = jumps
         .forward(&target.host, target.port, target.connect_timeout)
         .await?;
-    let (reader, writer) = tokio::io::split(channel.into_stream());
-    Ok((Box::new(reader), Box::new(writer), Some(jumps)))
+    Ok(Box::new(channel.into_stream()))
 }
 
 /// How long the end of a forwarded channel waits for a jump connection to

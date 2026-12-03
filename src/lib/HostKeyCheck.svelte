@@ -13,6 +13,8 @@
   let { question, ready, ondecide }: Props = $props();
 
   const changed = $derived(question.stored.length > 0);
+  /** A telnet session's TLS certificate (#133), not an SSH host key. */
+  const certificate = $derived(question.tls ?? null);
   const rememberable = $derived(!question.cannotRemember);
   const where = $derived(`${question.host}:${question.port}`);
   let card: HTMLElement;
@@ -41,10 +43,30 @@
     class:changed
     bind:this={card}
     role={changed ? "alert" : "dialog"}
-    aria-label={changed ? "Host key changed" : "Unknown host key"}
+    aria-label={changed
+      ? "Host key changed"
+      : certificate
+        ? "Untrusted TLS certificate"
+        : "Unknown host key"}
     data-host-key={changed ? "changed" : "first-use"}
+    data-tls-certificate={certificate ? "" : undefined}
   >
-    {#if changed}
+    {#if certificate}
+      <h2>Untrusted certificate for {where}</h2>
+      <p data-tls-reason>
+        The device's TLS certificate is not vouched for by any certificate
+        authority this computer trusts: {certificate}. Check its fingerprint
+        with the device before trusting it. A certificate trusted here is
+        accepted for this host and port only, and a different one later is
+        refused.
+      </p>
+      <dl>
+        <dt>Certificate SHA-256 fingerprint</dt>
+        <dd>
+          <code data-fingerprint="presented">{question.key.fingerprint}</code>
+        </dd>
+      </dl>
+    {:else if changed}
       <h2>Warning: the host key of {where} has changed</h2>
       <p>
         The device presents a different key from the one trusted before. Someone

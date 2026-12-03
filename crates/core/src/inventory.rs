@@ -21,7 +21,7 @@ use serde::{Serialize, Serializer};
 
 use crate::import::is_secret_name;
 use crate::names;
-use crate::session::{DEFAULT_SSH_PORT, DEFAULT_TELNET_PORT};
+use crate::session::DEFAULT_SSH_PORT;
 use crate::workspace::{
     CustomField, Encoding, Environment, FlowControl, Folder, HostId, Interval, LogTimeZone, Parity,
     Problem, Protocol, ResolvedHost, TerminalType, Workspace,
@@ -466,7 +466,7 @@ fn exported_settings(resolved: &ResolvedHost) -> ExportedSettings {
         protocol,
         port: match protocol {
             Protocol::Ssh => Some(resolved.port_or(DEFAULT_SSH_PORT)),
-            Protocol::Telnet => Some(resolved.port_or(DEFAULT_TELNET_PORT)),
+            Protocol::Telnet => Some(resolved.telnet_port()),
             Protocol::Raw | Protocol::Serial => settings.port.as_ref().map(|port| port.value),
         },
         credential_profile: settings

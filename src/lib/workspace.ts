@@ -163,6 +163,10 @@ export interface Settings {
   enter_sends: EnterSends | null;
   /** Whether telnet and raw sessions echo typed input themselves. */
   local_echo: LocalEcho | null;
+  /** Whether telnet runs over TLS (#133). */
+  telnet_tls: boolean | null;
+  /** The CA file telnet over TLS checks certificates against (#133). */
+  tls_ca_file: string | null;
   /** The kind of device (`eos`, `srlinux`, ...); any text. */
   platform: string | null;
   web_links: WebLink[];
@@ -255,6 +259,10 @@ export interface EffectiveSettings {
   enter_sends: Effective<EnterSends>;
   /** `auto` by default. */
   local_echo: Effective<LocalEcho>;
+  /** Off by default. */
+  telnet_tls: Effective<boolean>;
+  /** `null`: the system's certificate authorities. */
+  tls_ca_file: Effective<string> | null;
   platform: Effective<string> | null;
   web_links: Effective<WebLink>[];
   forwards: Effective<ForwardSetting>[];

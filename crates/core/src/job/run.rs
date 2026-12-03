@@ -2091,6 +2091,12 @@ fn span(duration: Duration) -> String {
 /// Why a host whose key was not trusted failed.
 pub(crate) fn host_key_refused(question: &HostKeyQuestion) -> String {
     let at = format!("{} port {}", question.host, question.port);
+    if let Some(why) = &question.tls {
+        return format!(
+            "the TLS certificate of {at} is not trusted ({}: {why}); a job never trusts a certificate: connect once in a terminal to check and trust it",
+            question.key.fingerprint
+        );
+    }
     if question.changed() {
         format!(
             "the host key of {at} has changed since it was trusted ({}); a job never accepts a changed key: connect in a terminal to check it",

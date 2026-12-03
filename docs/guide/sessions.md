@@ -1010,6 +1010,41 @@ set on a folder like the others:
 
 Both apply to the next connection.
 
+## Telnet over TLS
+
+Console servers often offer telnet inside TLS (`telnets`, port 992). Turn on
+**Telnet over TLS** (`telnet_tls: true`) on the host, or on its folder, and
+keep its protocol telnet. The default port is then 992; set the **Port** if
+the console server uses another. Telnet then runs as usual inside the
+encrypted connection, so the header no longer says **Unencrypted**, and it
+goes through the host's SSH jump host like plain telnet (the TLS connection
+runs inside the SSH channel to the device).
+
+The device's certificate is checked before anything is sent:
+
+- It must be signed by a certificate authority this computer trusts and be
+  for the host's address as the workspace writes it (a name, or an IP
+  address the certificate lists). Only TLS 1.2 and 1.3 are used.
+- **TLS CA file** (`tls_ca_file`) names a PEM file of your own certificate
+  authorities, for console servers whose certificates a private authority
+  signs: only those authorities are trusted for the host then. A relative
+  path is read from the workspace folder, so the file can live in the
+  workspace beside the hosts.
+- A self-signed certificate, or one from an authority you did not name,
+  shows a card over the pane: **Untrusted certificate for** the host and
+  port, why it is not trusted, and its SHA-256 fingerprint. Compare the
+  fingerprint with the device's (on the console server, or with
+  `openssl x509 -noout -fingerprint -sha256`). **Trust and remember** keeps
+  it for that host and port; **Trust once** connects this time only;
+  **Cancel** does not connect.
+- A remembered certificate that changes is refused: the session ends with
+  both fingerprints. If the device was given a new certificate, check it,
+  remove the host's line from the `known_certificates` file in the app's
+  data folder, and connect again.
+- Anything else wrong with a certificate an authority signed (another name,
+  expired) refuses the connection with the reason. There is no switch to
+  ignore certificate errors. See [Trust](../trust.md#telnet-over-tls).
+
 ## Old equipment
 
 Devices that speak only old SSH algorithms need the **Legacy crypto**

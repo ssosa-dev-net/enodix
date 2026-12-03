@@ -147,6 +147,7 @@ impl RawDevice {
     pub fn telnet_target(&self) -> TelnetTarget {
         TelnetTarget {
             line: Default::default(),
+            tls: None,
             anti_idle: None,
             host: "127.0.0.1".into(),
             port: self.port,

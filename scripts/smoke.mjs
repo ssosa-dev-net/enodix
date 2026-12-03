@@ -87,6 +87,8 @@ const UNSUPPORTED_PORT = 22728;
 // A device whose group exchange sends a 1024-bit group (#83), refused even
 // with legacy crypto on.
 const SMALL_GROUP_PORT = 22730;
+// The test telnet device over TLS, with a self-signed certificate (#133).
+const TELNET_TLS_PORT = 22731;
 // Where a workspace host's local port forward listens (the test's own).
 const FORWARD_PORT = 22729;
 const DEVTOOLS_PORT = 9333;
@@ -1823,6 +1825,8 @@ function startServer() {
       String(OLD_DEVICE_PORT),
       "--telnet",
       String(TELNET_PORT),
+      "--telnet-tls",
+      String(TELNET_TLS_PORT),
       "--device",
       String(DEVICE_PORT),
       "--sftp",
@@ -3663,6 +3667,8 @@ async function main() {
     "delete_key",
     "enter_sends",
     "local_echo",
+    "telnet_tls",
+    "tls_ca_file",
     "log_actions",
   ]) {
     if (
@@ -19055,6 +19061,72 @@ async function telnet({
   );
   step(
     "a raw TCP session carried the device's bytes and what was typed, marked unencrypted",
+  );
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+
+  // Telnet over TLS (#133), against the test device's self-signed
+  // certificate: the card shows it as a certificate with its SHA-256
+  // fingerprint; trusted and remembered, the session connects, encrypted,
+  // the fingerprint is kept in the data folder's own file, and the next
+  // connection asks nothing.
+  const certificates = join(appData, "known_certificates");
+  writeFileSync(
+    hostFile,
+    `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_TLS_PORT}\nprotocol: telnet\ntelnet_tls: true\n`,
+  );
+  await mouseClick(evaluate, hostRow);
+  await showDetails(evaluate);
+  // The file was read again: the host editor shows the switch on.
+  await openHostEditor(evaluate);
+  await until("the telnet_tls setting in the host editor", () =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(`${HOST_EDITOR} [name=setting-telnet_tls]`)})?.value === "on"`,
+    ),
+  );
+  await closeHostEditor(evaluate);
+  await doubleClick(hostRow);
+  const certificateCard = `${SHOWN_SESSION} [data-tls-certificate]`;
+  await until("the TLS certificate card", () => exists(certificateCard));
+  const fingerprint = (
+    await text(`${certificateCard} [data-fingerprint=presented]`)
+  ).trim();
+  if (!/^SHA256:([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(fingerprint)) {
+    fail(`the certificate card shows the fingerprint "${fingerprint}"`);
+  }
+  if (
+    !(await text(`${certificateCard} [data-tls-reason]`)).includes(
+      "self-signed",
+    )
+  ) {
+    fail(
+      "the certificate card does not say why the certificate is not trusted",
+    );
+  }
+  await screenshot("telnet-tls-certificate");
+  await mouseClick(
+    evaluate,
+    `${certificateCard} [data-decision=trustAndRemember]`,
+  );
+  await loginPrompt();
+  if (await exists(marker)) {
+    fail("the telnet session over TLS is marked unencrypted");
+  }
+  const remembered = await until("the remembered certificate", () =>
+    existsSync(certificates) ? readFileSync(certificates, "utf8") : null,
+  );
+  if (!remembered.includes(`[127.0.0.1]:${TELNET_TLS_PORT} ${fingerprint}`)) {
+    fail(`the certificates file holds "${remembered}"`);
+  }
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+  await doubleClick(hostRow);
+  await loginPrompt();
+  if (await exists(certificateCard)) {
+    fail("a remembered certificate was asked about again");
+  }
+  step(
+    "a telnet session over TLS showed the self-signed certificate, trusted it once asked, and connected encrypted",
   );
   await sessionAction(evaluate, "disconnect");
   await newConnection();

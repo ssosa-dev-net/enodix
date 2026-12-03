@@ -967,6 +967,12 @@ impl<'a> Profiles<'a> {
     pub fn telnet_target(&self, id: &HostId) -> Result<TelnetTarget, ProfileError> {
         let mut target = self.resolve(id)?.telnet_target();
         target.jump_hosts = self.jump_hosts(id)?;
+        // A CA file is relative to the workspace folder (#133).
+        if let Some(file) = target.tls.as_mut().and_then(|tls| tls.ca_file.as_mut()) {
+            if file.is_relative() {
+                *file = self.workspace.root().join(&*file);
+            }
+        }
         Ok(target)
     }
 
@@ -995,6 +1001,8 @@ impl<'a> Profiles<'a> {
         }
         let host = self.resolve(id)?;
         let mut target = self.telnet_target(id)?;
+        // Raw TCP is never over TLS (#133).
+        target.tls = None;
         // Raw consoles want a bare CR: the default, unless a level says.
         if host.settings.enter_sends.origin == crate::workspace::Origin::Default {
             target.line.enter_sends = crate::workspace::EnterSends::Cr;
@@ -1230,10 +1238,7 @@ impl<'a> Profiles<'a> {
                 LoginWay::Ssh => {
                     LoginPlace::new(host.host.address.trim(), host.port_or(DEFAULT_SSH_PORT))
                 }
-                LoginWay::Telnet => LoginPlace::new(
-                    host.host.address.trim(),
-                    host.port_or(crate::session::DEFAULT_TELNET_PORT),
-                ),
+                LoginWay::Telnet => LoginPlace::new(host.host.address.trim(), host.telnet_port()),
                 // The console is wherever the host's serial port leads.
                 LoginWay::Serial => match &host.settings.serial.port {
                     Some(port) => LoginPlace::new(port.value.trim(), 0),

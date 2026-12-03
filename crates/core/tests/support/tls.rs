@@ -1,0 +1,160 @@
+//! Certificates for the TLS telnet device (#133), made at run time with
+//! rcgen: a test certificate authority, device certificates it signs
+//! (through an intermediate authority, if asked), and self-signed ones.
+//! Nothing here is trusted by the system: a test trusts the authority by
+//! naming its PEM file as the host's CA file, or not at all.
+//!
+//! [`TestTelnetServer::start_tls`](super::telnet::TestTelnetServer::start_tls)
+//! serves the scripted telnet device over TLS with an [`Identity`].
+//! [`tls_1_1_server_hello`] is what a device that speaks nothing newer than
+//! TLS 1.1 answers a client hello with, for a
+//! [`RawDevice`](super::raw::RawDevice) to send.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio_rustls::TlsAcceptor;
+
+/// The names a device certificate is for by default: the loopback
+/// address the test servers listen on, and `localhost`.
+pub const DEVICE_NAMES: [&str; 2] = ["127.0.0.1", "localhost"];
+
+/// A certificate authority that signs device certificates.
+pub struct Authority {
+    issuer: CertifiedIssuer<'static, KeyPair>,
+}
+
+impl Authority {
+    /// A root authority called `name`.
+    pub fn new(name: &str) -> Self {
+        let issuer = CertifiedIssuer::self_signed(authority_params(name), key())
+            .expect("the authority's certificate");
+        Self { issuer }
+    }
+
+    /// An intermediate authority called `name`, signed by this one.
+    pub fn intermediate(&self, name: &str) -> Self {
+        let issuer = CertifiedIssuer::signed_by(authority_params(name), key(), &self.issuer)
+            .expect("the intermediate's certificate");
+        Self { issuer }
+    }
+
+    /// Its certificate, PEM.
+    pub fn pem(&self) -> String {
+        self.issuer.pem()
+    }
+
+    pub fn der(&self) -> CertificateDer<'static> {
+        self.issuer.der().clone()
+    }
+
+    /// Writes its certificate to `file` (PEM): a CA file.
+    pub fn write_to(&self, file: &Path) {
+        std::fs::write(file, self.pem()).expect("the CA file");
+    }
+
+    /// A device certificate for `names`, signed by this authority; the
+    /// chain the device sends ends with `chain` (intermediates).
+    pub fn device(&self, names: &[&str], chain: &[&Authority]) -> Identity {
+        let key = key();
+        let mut params = CertificateParams::new(owned(names)).expect("the device's names");
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "test telnet device");
+        let certificate = params
+            .signed_by(&key, &self.issuer)
+            .expect("the device's certificate");
+        let mut certificates = vec![certificate.der().clone()];
+        certificates.extend(chain.iter().map(|authority| authority.der()));
+        Identity { certificates, key }
+    }
+}
+
+/// A self-signed device certificate for `names`.
+pub fn self_signed(names: &[&str]) -> Identity {
+    self_signed_until(names, false)
+}
+
+/// A self-signed device certificate for `names` that expired at the end
+/// of 2020-01-01.
+pub fn self_signed_expired(names: &[&str]) -> Identity {
+    self_signed_until(names, true)
+}
+
+fn self_signed_until(names: &[&str], expired: bool) -> Identity {
+    let key = key();
+    let mut params = CertificateParams::new(owned(names)).expect("the device's names");
+    if expired {
+        params.not_before = rcgen::date_time_ymd(2019, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2020, 1, 1);
+    }
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "self-signed telnet device");
+    let certificate = params.self_signed(&key).expect("the certificate");
+    Identity {
+        certificates: vec![certificate.der().clone()],
+        key,
+    }
+}
+
+/// What a TLS device presents: its certificate (first), the
+/// intermediates after it, and its key.
+pub struct Identity {
+    certificates: Vec<CertificateDer<'static>>,
+    key: KeyPair,
+}
+
+impl Identity {
+    /// A TLS server with this identity: TLS 1.2 and 1.3, as rustls offers.
+    pub fn acceptor(&self) -> TlsAcceptor {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key.serialize_der()));
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("the protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(self.certificates.clone(), key)
+            .expect("the server's certificate");
+        TlsAcceptor::from(Arc::new(config))
+    }
+
+    /// Its certificate's SHA-256 fingerprint as the app shows it:
+    /// `SHA256:` and upper-case hexadecimal bytes, colon separated.
+    pub fn fingerprint(&self) -> String {
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(&self.certificates[0]);
+        let hex: Vec<String> = digest.iter().map(|byte| format!("{byte:02X}")).collect();
+        format!("SHA256:{}", hex.join(":"))
+    }
+}
+
+fn authority_params(name: &str) -> CertificateParams {
+    let mut params = CertificateParams::new(Vec::<String>::new()).expect("no names");
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.distinguished_name.push(DnType::CommonName, name);
+    params
+}
+
+fn key() -> KeyPair {
+    KeyPair::generate().expect("a key")
+}
+
+fn owned(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+/// A TLS 1.1 server hello (`TLS_RSA_WITH_AES_128_CBC_SHA`, no extensions):
+/// what a device that speaks nothing newer answers a client hello with.
+pub fn tls_1_1_server_hello() -> Vec<u8> {
+    let mut hello = vec![
+        0x16, 0x03, 0x02, 0x00, 0x2a, // a handshake record, TLS 1.1, 42 bytes
+        0x02, 0x00, 0x00, 0x26, // server hello, 38 bytes
+        0x03, 0x02, // TLS 1.1
+    ];
+    hello.extend_from_slice(&[0x5a; 32]); // random
+    hello.extend_from_slice(&[0x00, 0x00, 0x2f, 0x00]); // no session id, cipher, no compression
+    hello
+}

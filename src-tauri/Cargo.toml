@@ -37,6 +37,10 @@ russh-sftp = { workspace = true }
 sha2 = "0.11"
 # `closed_port` in the core's test support (#186).
 socket2 = { version = "0.6.5", features = ["all"] }
+# The TLS telnet device and its certificates in the core's test support (#133).
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tempfile = "3"
 # Reading the shell's own source for the workspace lock check.
 syn = { version = "2", features = ["full", "visit"] }
