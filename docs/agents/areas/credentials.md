@@ -532,8 +532,10 @@ vault-new-repeat`, `[data-vault=change-confirm]`),
   hibernation, logind's real signals (ROADMAP, "Not verified yet"). Known limits
   (in `docs/trust.md`): the copy of a target an open connection's task
   holds is let go when it ends, not overwritten; a job running at the lock
-  finishes its hosts, queued ones included (`HostWork` wipes its target on
-  drop, no sooner: decided, not an oversight); `enodix-cli tunnel` chains
+  finishes the hosts it has connected to, and its hosts still waiting lose
+  their logins and fail with `job::HOST_VAULT_LOCKED` (part 3: the job's
+  `JobLogins` is held by `SessionManager::hold_logins`; jobs.md, "Vault
+  lock and a running job"); `enodix-cli tunnel` chains
   are another process and keep what they read from the agent.
 - Credential agent (#49, `src/credentials/agent.rs`).
   `AgentEndpoint::for_data_folder(dir)`: Windows

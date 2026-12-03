@@ -164,7 +164,7 @@ impl SessionTarget {
 
     /// The logins it holds, overwritten in memory where they are: every
     /// password and key passphrase, the jump hosts' too.
-    fn wipe(&mut self) {
+    pub(crate) fn wipe(&mut self) {
         for auth in self.logins() {
             auth.wipe();
         }
@@ -213,6 +213,30 @@ impl SshTarget {
         for jump in &mut self.jump_hosts {
             jump.auth.wipe();
         }
+    }
+}
+
+impl TelnetTarget {
+    /// Its jump hosts' passwords and key passphrases dropped, wiped
+    /// (#96), as [`SessionTarget::forget_secrets`] does.
+    pub(crate) fn forget_secrets(&mut self) {
+        for jump in &mut self.jump_hosts {
+            jump.auth.forget_secret();
+        }
+    }
+
+    /// Whether a jump host holds a password or a key passphrase.
+    pub(crate) fn holds_secret(&self) -> bool {
+        self.jump_hosts.iter().any(|jump| {
+            matches!(
+                jump.auth,
+                SshAuth::Password(_)
+                    | SshAuth::PrivateKey {
+                        passphrase: Some(_),
+                        ..
+                    }
+            )
+        })
     }
 }
 
@@ -1218,6 +1242,18 @@ struct Inner {
     /// The serial ports jobs hold (#134), by name: one job's host at a
     /// time on each ([`SessionManager::claim_serial_port`]).
     serial_claims: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// What else holds logins worked out for sessions to come, dropped
+    /// with the sessions' ([`SessionManager::hold_logins`], #96): the
+    /// running jobs' hosts that have not connected yet.
+    held_logins: Mutex<Vec<std::sync::Weak<dyn HeldLogins>>>,
+}
+
+/// Logins worked out for sessions not opened yet, kept outside the
+/// manager (a running job's hosts waiting for their turn), that a lock of
+/// the vault drops with the sessions' ([`SessionManager::hold_logins`]).
+pub(crate) trait HeldLogins: Send + Sync {
+    /// Wipes and drops the logins (#96: the vault was locked).
+    fn forget_logins(&self);
 }
 
 /// How long nothing typed in the multi-send group ends the line being
@@ -1389,6 +1425,7 @@ impl SessionManager {
                 multi_send: MultiSendSessions::default(),
                 step_runs: SessionSet::default(),
                 serial_claims: Mutex::default(),
+                held_logins: Mutex::default(),
             }),
         }
     }
@@ -1557,12 +1594,15 @@ impl SessionManager {
     /// [`Self::open_host`] for a job's session to a serial console whose
     /// port the job holds ([`Self::claim_serial_port`], #134): the one
     /// session that may open a port a job holds.
-    pub(crate) fn open_host_claimed(
+    ///
+    /// Refused as [`Self::open_host_as_of`] is.
+    pub(crate) fn open_host_claimed_as_of(
         &self,
         session: HostSession,
         size: TerminalSize,
         options: OpenOptions,
-    ) -> (SessionId, SessionEvents) {
+        as_of: u64,
+    ) -> Result<(SessionId, SessionEvents), SessionError> {
         self.add(
             session.target,
             options,
@@ -1570,10 +1610,9 @@ impl SessionManager {
             None,
             None,
             size,
-            None,
+            Some(as_of),
             true,
         )
-        .expect("unchecked")
     }
 
     /// How the session `id` (open or closed, until it is discarded) was
@@ -1939,7 +1978,7 @@ impl SessionManager {
     pub fn forget_logins(&self) -> usize {
         let mut sessions = self.inner.sessions();
         self.inner.logins_forgotten.fetch_add(1, Ordering::SeqCst);
-        sessions
+        let held = sessions
             .values_mut()
             .map(|entry| {
                 let held = entry.target.holds_secret()
@@ -1959,7 +1998,41 @@ impl SessionManager {
                 held
             })
             .filter(|held| *held)
-            .count()
+            .count();
+        drop(sessions);
+        // After the count went up, so that what is held and read after
+        // this point sees the lock ([`Self::hold_logins`]).
+        let others: Vec<_> = std::mem::take(
+            &mut *self
+                .inner
+                .held_logins
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for logins in others.iter().filter_map(std::sync::Weak::upgrade) {
+            logins.forget_logins();
+        }
+        held
+    }
+
+    /// Keeps `logins` to drop at the next [`Self::forget_logins`] (#96),
+    /// as long as it is around. Whether the logins were dropped since
+    /// `as_of` ([`Self::logins_generation`], read before they were worked
+    /// out): then the caller drops them itself, as a lock in between
+    /// missed them.
+    pub(crate) fn hold_logins(&self, logins: std::sync::Weak<dyn HeldLogins>, as_of: u64) -> bool {
+        {
+            let mut held = self
+                .inner
+                .held_logins
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            held.retain(|kept| kept.strong_count() > 0);
+            held.push(logins);
+        }
+        // Read after it is held: a lock that took the list before has
+        // counted already.
+        self.logins_generation() != as_of
     }
 
     /// Starts the transport of the session `id` described by `entry`; a

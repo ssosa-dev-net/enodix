@@ -26,6 +26,11 @@ pub struct KeptPlan {
     pub workspace: Option<String>,
     pub target: JobTarget,
     pub plan: JobPlan,
+    /// [`crate::session::SessionManager::logins_generation`] read before
+    /// the plan was worked out: its job's
+    /// [`JobOptions::logins_as_of`](super::JobOptions::logins_as_of)
+    /// (#96).
+    pub logins_as_of: Option<u64>,
 }
 
 /// Why a kept plan may not start.

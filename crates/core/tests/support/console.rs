@@ -13,6 +13,7 @@
 //! | `show running-config` | prints [`CONSOLE_CONFIG`]                      |
 //! | `configure terminal`  | enters configuration mode: `Switch(config)#`, which `exit` or `end` leaves |
 //! | `hang`                | prints `working...` and no prompt              |
+//! | `pause <ms>`          | prints nothing for `<ms>` milliseconds, then the prompt |
 //! | `exit`, `logout`      | logs out: prints [`LOGGED_OUT`], then waits for Enter again |
 //! | other                 | prints an IOS error line                       |
 //!
@@ -182,10 +183,24 @@ fn serve_open(mut stream: TcpStream, open: usize, seen: &Mutex<Seen>, stop: &Ato
                 b'\r' => {
                     let text = String::from_utf8_lossy(&line).into_owned();
                     line.clear();
-                    let reply = {
+                    let mut reply = {
                         let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
                         answer(&mut seen, open, &text)
                     };
+                    // The echo at once, the prompt after the pause.
+                    if text.trim().starts_with("pause ") {
+                        let echoed = reply
+                            .find(
+                                "
+",
+                            )
+                            .map_or(0, |at| at + 2);
+                        if stream.write_all(&reply.as_bytes()[..echoed]).is_err() {
+                            return;
+                        }
+                        reply.drain(..echoed);
+                        std::thread::sleep(super::telnet::pause_of(&text));
+                    }
                     if stream.write_all(reply.as_bytes()).is_err() {
                         return;
                     }
@@ -264,6 +279,7 @@ fn answer(seen: &mut Seen, open: usize, line: &str) -> String {
                     String::new()
                 }
                 "hang" => return format!("{echo}working..."),
+                pause if pause.starts_with("pause ") => String::new(),
                 "show clock" => format!("{CLOCK}\r\n"),
                 "show running-config" => CONSOLE_CONFIG.into(),
                 "exit" | "logout" => {

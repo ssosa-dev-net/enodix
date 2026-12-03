@@ -192,7 +192,7 @@ impl HostOrigin {
     /// dropped): a reconnect
     /// as made answers nothing, one worked out again reads the profile.
     /// Whether they held a password.
-    pub(super) fn forget_login_answers(&mut self) -> bool {
+    pub(crate) fn forget_login_answers(&mut self) -> bool {
         self.login_answers
             .take()
             .is_some_and(|answers| answers.has_password() || answers.has_enable_secret())

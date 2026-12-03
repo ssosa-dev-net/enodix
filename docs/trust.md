@@ -311,13 +311,19 @@ or off.
   A session, job plan or Files tab whose login was being read when the
   lock came is refused rather than kept, and a backup on login waiting
   for your answer does not run: it says the vault is locked. The record of a started job,
-  kept to show it until its tab closes, never holds its logins.
+  kept to show it until its tab closes, never holds its logins. A job
+  running when the vault is locked keeps going on the hosts it has
+  connected to; the logins of its hosts still waiting their turn (passwords,
+  key passphrases, enable secrets, telnet and serial login answers) are
+  wiped, and those hosts fail without connecting, saying the vault was
+  locked: run the job again once it is unlocked.
 - **What locking does not reach:**
   - A connection that is open holds the login it logged in with until it
     ends; that copy is let go then, not overwritten.
-  - A job running when the vault is locked finishes its hosts with the
-    logins it was given at its start, including those still waiting their
-    turn; only runs started after the lock need the vault.
+  - A job running when the vault is locked finishes the hosts it has
+    already connected to, with the logins they connected with (an enable
+    secret they have still to type included); those copies are let go
+    when each host ends.
   - `enodix-cli tunnel` chains run in their own process: a chain opened
     before the lock keeps the logins it read from the credential agent
     until it ends. Only new requests are refused.

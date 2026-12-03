@@ -67,6 +67,7 @@
 
 mod fetch;
 mod file;
+mod held;
 mod kept;
 mod live;
 mod login;
@@ -99,6 +100,7 @@ use crate::workspace::{
 };
 
 pub use fetch::folder_name as fetch_folder_name;
+pub use held::HOST_VAULT_LOCKED;
 pub use kept::{GuardAnswer, KeptPlan, KeptPlans, PlanId, PlanRefused, MAX_KEPT_PLANS};
 pub use live::{LiveJob, LiveJobs, NewLiveJob};
 pub use login::{
@@ -672,30 +674,23 @@ impl PlannedHost {
 impl JobPlan {
     /// The logins its hosts would run with dropped, wiped from memory
     /// (#96): each host's target (its password or key passphrase, its jump
-    /// hosts' too), its enable secret, and the lines it would send (the
+    /// hosts' too), its enable secret, a telnet or serial console's login
+    /// answers (and a telnet one's jump hosts' logins), and the lines it
+    /// would send (the
     /// answers to secret-looking variables among them). What is left
     /// shows the job (names, addresses, what was shown before the start)
     /// and cannot run it: for the record of a job that has started.
     pub fn forget_logins(&mut self) {
-        use zeroize::Zeroize;
         for host in &mut self.hosts {
-            if let Some(mut target) = host.work.target.take() {
-                target.wipe();
-            }
-            host.work.enable_secret = None;
-            for line in &mut host.work.lines {
-                line.zeroize();
-            }
-            host.work.lines.clear();
+            host.work.forget_logins();
         }
     }
 
-    /// Whether any host still holds a login to run with (a target or an
-    /// enable secret): see [`Self::forget_logins`].
+    /// Whether any host still holds a login to run with (a target, an
+    /// enable secret, a telnet or serial console's login answers): see
+    /// [`Self::forget_logins`].
     pub fn holds_logins(&self) -> bool {
-        self.hosts
-            .iter()
-            .any(|host| host.work.target.is_some() || host.work.enable_secret.is_some())
+        self.hosts.iter().any(|host| host.work.holds_logins())
     }
 
     /// Fills in each host's [`PlannedHost::lines`] and
@@ -1036,6 +1031,21 @@ impl Console {
         }
     }
 
+    /// Its login answers dropped (wiped as they go), and a telnet
+    /// console's jump hosts' logins (#96).
+    fn forget_logins(&mut self) {
+        self.origin.forget_login_answers();
+        if let ConsoleTarget::Telnet(telnet) = &mut self.target {
+            telnet.forget_secrets();
+        }
+    }
+
+    /// Whether it holds login answers, or a jump host's login.
+    fn holds_logins(&self) -> bool {
+        self.origin.login_answers().is_some()
+            || matches!(&self.target, ConsoleTarget::Telnet(telnet) if telnet.holds_secret())
+    }
+
     /// The session's target.
     fn session_target(&self) -> SessionTarget {
         match &self.target {
@@ -1101,6 +1111,31 @@ struct EnableSecret(String);
 impl std::fmt::Debug for EnableSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("EnableSecret(<hidden>)")
+    }
+}
+
+impl HostWork {
+    /// The logins it holds dropped, wiped: see [`JobPlan::forget_logins`].
+    fn forget_logins(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(mut target) = self.target.take() {
+            target.wipe();
+        }
+        self.enable_secret = None;
+        for line in &mut self.lines {
+            line.zeroize();
+        }
+        self.lines.clear();
+        if let Some(console) = &mut self.console {
+            console.forget_logins();
+        }
+    }
+
+    /// Whether it still holds a login: see [`JobPlan::holds_logins`].
+    fn holds_logins(&self) -> bool {
+        self.target.is_some()
+            || self.enable_secret.is_some()
+            || self.console.as_ref().is_some_and(Console::holds_logins)
     }
 }
 

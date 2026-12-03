@@ -259,8 +259,9 @@ again if you typed it. **Unlock** in the status line (or **Unlock the vault**
 in the palette) types the master password again.
 
 What a lock does not reach: an open connection keeps the login it logged in
-with until it ends; a job already running finishes its hosts with the logins
-it started with; an `enodix-cli tunnel` chain runs in its own process and
+with until it ends; a job already running finishes the hosts it has
+connected to (the hosts still waiting their turn lose their logins and fail,
+saying the vault was locked: run the job again after unlocking); an `enodix-cli tunnel` chain runs in its own process and
 keeps what it read until it ends. A computer that loses power, or sleeps
 without telling the app, does not lock the vault first.
 

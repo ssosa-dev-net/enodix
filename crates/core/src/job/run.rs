@@ -10,8 +10,10 @@ use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::time::Instant;
 
 use super::script::{self, ScriptOptions};
+use super::HOST_VAULT_LOCKED;
 use super::{
-    fetch, file, BackupWork, Console, EnableSecret, JobPlan, JobStep, PlannedHost, TimeoutSource,
+    fetch, file, held::JobLogins, BackupWork, Console, EnableSecret, JobPlan, JobStep, PlannedHost,
+    TimeoutSource,
 };
 use crate::approvals::Approvals;
 use crate::configs::{ConfigStore, GitOutcome, SaveOutcome};
@@ -98,6 +100,11 @@ pub struct JobOptions {
     /// ([`StartError::Changed`], #158). `None`: not checked (headless runs
     /// show nothing first).
     pub previewed: Option<String>,
+    /// [`SessionManager::logins_generation`] read before the plan was
+    /// worked out (#96): if the vault was locked since, no host connects
+    /// ([`super::HOST_VAULT_LOCKED`]). `None`: read when the job starts
+    /// (for a plan worked out just before, as the headless binary does).
+    pub logins_as_of: Option<u64>,
 }
 
 impl Default for JobOptions {
@@ -111,6 +118,7 @@ impl Default for JobOptions {
             script: None,
             approvals: Approvals::in_memory(),
             previewed: None,
+            logins_as_of: None,
         }
     }
 }
@@ -366,6 +374,10 @@ pub fn start(
     options: JobOptions,
 ) -> Result<Job, StartError> {
     check(&plan, &options)?;
+    let mut plan = plan;
+    let as_of = options
+        .logins_as_of
+        .unwrap_or_else(|| manager.logins_generation());
     let (events_tx, events) = mpsc::unbounded_channel();
     let (cancel_tx, cancel) = watch::channel(false);
     if let Some(script) = options.script.as_ref().filter(|_| plan.step.runs_script()) {
@@ -386,9 +398,12 @@ pub fn start(
             cancel: JobCanceller(Arc::new(cancel_tx)),
         });
     }
+    // The hosts' logins wait where a lock wipes them, until each connects.
+    let logins = JobLogins::hold(manager, as_of, &mut plan.hosts);
     if let JobStep::SendFile { overwrite, .. } = plan.step {
         file::spawn(
             plan,
+            logins,
             overwrite,
             options.parallel,
             manager.known_hosts(),
@@ -404,6 +419,7 @@ pub fn start(
     if let JobStep::FetchFile { overwrite, .. } = plan.step {
         fetch::spawn(
             plan,
+            logins,
             overwrite,
             options.parallel,
             manager.known_hosts(),
@@ -431,18 +447,21 @@ pub fn start(
     let tasks: Vec<_> = plan
         .hosts
         .into_iter()
-        .map(|host| {
+        .enumerate()
+        .map(|(index, host)| {
             let named = (host.id.clone(), host.name.clone());
-            let runner = HostRunner::new(
+            let mut runner = HostRunner::new(
                 manager,
                 events_tx.clone(),
                 &host.id,
                 options.clone(),
                 configs.clone(),
             );
+            runner.logins_as_of = Some(logins.as_of());
+            let login = (logins.clone(), index);
             (
                 named,
-                tokio::spawn(runner.run(host, room.clone(), cancel.clone())),
+                tokio::spawn(runner.run(host, login, room.clone(), cancel.clone())),
             )
         })
         .collect();
@@ -542,6 +561,10 @@ struct HostRunner {
     /// until the first prompt: what a device that echoes it shows is kept
     /// as [`HIDDEN_SECRET`].
     login_secret: Option<EnableSecret>,
+    /// The generation its sessions are opened as of (#96,
+    /// [`SessionManager::open_with_as_of`]): a lock since then refuses
+    /// them. `None`: not checked (a backup on login, which checks itself).
+    logins_as_of: Option<u64>,
 }
 
 /// How long a pager line must stay the last thing shown before it is
@@ -784,12 +807,14 @@ impl HostRunner {
             last_sent: String::new(),
             answered_login: false,
             login_secret: None,
+            logins_as_of: None,
         }
     }
 
     async fn run(
         mut self,
-        host: PlannedHost,
+        mut host: PlannedHost,
+        (logins, index): (Arc<JobLogins>, usize),
         room: Arc<Semaphore>,
         mut cancel: watch::Receiver<bool>,
     ) -> HostResult {
@@ -838,6 +863,12 @@ impl HostRunner {
                     if self.manager.serial_port_session(port).is_some() {
                         return failed(port_open_elsewhere(port));
                     }
+                }
+                // Its login, just before it connects: none after a lock
+                // (#96).
+                match logins.take(index) {
+                    Some(work) => host.work = work,
+                    None => return failed(HOST_VAULT_LOCKED.into()),
                 }
                 self.drive(&host, &mut session, Open::Connect).await
             } => state,
@@ -1379,14 +1410,21 @@ impl HostRunner {
         let connect = |runner: &Self, target: &SshTarget| {
             // A job never forwards the agent (#26) and never types anti-idle
             // text (#111): only a terminal the user works in does.
-            let target = SshTarget {
+            let target = SessionTarget::Ssh(SshTarget {
                 agent_forwarding: false,
                 anti_idle: None,
                 ..target.clone()
-            };
-            runner
-                .manager
-                .open(SessionTarget::Ssh(target), JOB_TERMINAL_SIZE)
+            });
+            match runner.logins_as_of {
+                Some(as_of) => runner.manager.open_with_as_of(
+                    target,
+                    JOB_TERMINAL_SIZE,
+                    OpenOptions::default(),
+                    as_of,
+                ),
+                None => Ok(runner.manager.open(target, JOB_TERMINAL_SIZE)),
+            }
+            .map_err(|_| HOST_VAULT_LOCKED.to_string())
         };
         let Open::Channel { of } = open else {
             if let Some(console) = &host.work.console {
@@ -1398,18 +1436,25 @@ impl HostRunner {
                     login: super::SessionLogin::Typed,
                     note: None,
                 };
-                // A serial console's port is the job's (claimed in `run`).
+                // A serial console's port is the job's (claimed in `run`);
+                // a lock since the plan refuses the session (#96).
+                let as_of = self
+                    .logins_as_of
+                    .unwrap_or_else(|| self.manager.logins_generation());
                 let open = if console.serial_port().is_some() {
-                    SessionManager::open_host_claimed
+                    SessionManager::open_host_claimed_as_of
                 } else {
-                    SessionManager::open_host
+                    SessionManager::open_host_as_of
                 };
-                let (id, events) = session.insert(open(
+                let opened = open(
                     &self.manager,
                     opened,
                     JOB_TERMINAL_SIZE,
                     OpenOptions::default(),
-                ));
+                    as_of,
+                )
+                .map_err(|_| HOST_VAULT_LOCKED.to_string())?;
+                let (id, events) = session.insert(opened);
                 let id = *id;
                 self.connect(id, events).await?;
                 // A console says nothing until it is woken with Enter, which
@@ -1424,7 +1469,7 @@ impl HostRunner {
             let Some(target) = &host.work.target else {
                 return Err("there is nothing to connect it with".into());
             };
-            let (id, events) = session.insert(connect(self, target));
+            let (id, events) = session.insert(connect(self, target)?);
             return self.connect(*id, events).await;
         };
         let (id, mut events) = self
@@ -1448,7 +1493,7 @@ impl HostRunner {
                 "the device refused a second channel ({refused}), and the login was typed or asked for, so a second connection would have to ask for it again"
             ));
         };
-        let (id, events) = session.insert(connect(self, target));
+        let (id, events) = session.insert(connect(self, target)?);
         self.connect(*id, events)
             .await
             .map_err(|reason| format!("the device refused a second channel ({refused}), and a second connection failed: {reason}"))

@@ -394,15 +394,70 @@ confirmedProduction, parallel?, label }` checks `ready` before and after
   hook: `forget_for_lock()` clears the plans and remembers their ids
   (bounded), so `ready` on one says `PlanRefused::VaultLocked` ("the vault
   was locked, and this pre-flight's logins with it: plan the job again")
-  rather than `Gone`. A job already running is not touched: it finishes
-  its hosts, queued ones included (`HostWork` wipes its target on drop).
-  A plan worked out while a lock comes is not kept: `KeptPlans::locks()`
+  rather than `Gone`. A job already running: see "Vault lock and a
+  running job" below. A plan worked out while a lock comes is not kept: `KeptPlans::locks()`
   read before planning, `keep_as_of(kept, as_of)` refuses with
   `VaultLocked` (the shell's `keep_plan`). `LiveJobs::start` drops the
-  record's logins (`JobPlan::forget_logins`: each host's target, enable
-  secret and lines, wiped; `holds_logins()` says if any is left), so a
+  record's logins (`JobPlan::forget_logins` → `HostWork::forget_logins`:
+  each host's target, enable secret and lines, a telnet or serial
+  console's login answers and a telnet one's jump hosts' secrets
+  (`Console::forget_logins`), wiped; `holds_logins()` says if any is
+  left, consoles included), so a
   job's record holds no password however long its tab stays open
-  (`tests/kept_plans.rs`). So the production question is enforced by the shell for the plan
+  (`tests/kept_plans.rs`).
+- Vault lock and a running job (#96 part 3, `src/job/held.rs`). Decided:
+  hosts that have connected keep running (as open terminals do, with
+  their task's copy of the enable secret and lines; the session entry's
+  copies, the target and the origin's login answers, are wiped by
+  `SessionManager::forget_logins` as for any session); hosts that have
+  not connected lose every login and fail without connecting, with
+  `HOST_VAULT_LOCKED` ("the vault was locked before this host connected,
+  and its login with it: nothing was sent to it; unlock the vault and run
+  the job again"). Not waiting for an unlock: simplest, and consistent
+  with part 1 (kept plans refused with `VaultLocked`, Files tab SCP
+  transfers failed at once). How: `job::start` (snippet, config backup
+  and file jobs; not script jobs, whose logins come from the credential
+  agent, which answers locked) moves each host's `HostWork` into
+  `JobLogins::hold(manager, as_of, &mut hosts)` (one `Mutex<Slot>` per
+  host: `Waiting(HostWork)` / `Taken` / `Forgotten`) and leaves the
+  host's task a copy with `forget_logins()` applied (platform, console
+  port, prompt, logout command kept). `JobLogins` implements the
+  crate-private `session::HeldLogins` and is registered with
+  `SessionManager::hold_logins(Weak, as_of)`; `forget_logins()` there
+  counts the generation, wipes the sessions, releases the sessions' lock,
+  then wipes every held slot (`Waiting` → `forget_logins` → `Forgotten`).
+  The host takes its work with `JobLogins::take(index)` after its port
+  claim and its place among `parallel`, just before connecting
+  (`HostRunner::run`, `file::Sender::run`). Races: `as_of` is
+  `JobOptions::logins_as_of` (new; the shell's `keep_plan` reads
+  `manager.logins_generation()` before planning into
+  `KeptPlan::logins_as_of`, `job_start` passes it on) or the generation
+  at `start` when `None` (the cli). `hold_logins` returns whether the
+  generation moved since `as_of` (read after registering), and `hold`
+  then wipes at once; `take` compares the generation under the slot's
+  mutex, which covers a lock that has counted but not reached the slots
+  yet; the session is opened with `open_with_as_of` /
+  `open_host_as_of` / `open_host_claimed_as_of` (was
+  `open_host_claimed`, now refused as the others) so a lock between the
+  take and the open refuses it (`SessionError::VaultLocked` →
+  `HOST_VAULT_LOCKED`) and wipes the target. `HostRunner::logins_as_of`
+  is `None` for a backup on login (`back_up_on_login`), which checks
+  the lock itself. File jobs open `FileConnection::open_unattended`
+  outside the manager, so a lock between their take and the connection
+  is not refused: that host counts as started. Tests
+  (`tests/vault_lock.rs`): two hosts at `parallel: 1`, the lock
+  (`manager.forget_logins()`) when a host's output shows its pausing
+  command (telnet and console `pause <ms>`, new in
+  `support/telnet.rs` and `support/console.rs`; SSH `slowly`): that host
+  ends `Done`, the other fails with `HOST_VAULT_LOCKED` without a
+  `Connecting` state and its device saw no login (telnet, serial, SSH);
+  `a_job_planned_before_a_lock_connects_to_nothing_after_it` and the file
+  job's (`logins_as_of` from before the lock); and
+  `a_plans_logins_include_its_consoles_login_answers`. A mutation that
+  stops the wiping fails the mid-run and file tests. Not tested: a lock
+  landing exactly between `take` and the open (the `as_of` open check is
+  covered by the planned-before test with the wiping disabled).
+  So the production question is enforced by the shell for the plan
   started, not only by the Start button. Interface: `ShownPlan`
   (`jobs.ts`), `startJob(plan, confirmedProduction, parallel, label)`,
   `forgetPlan`; `JobDraft.shown` (the plan its pre-flight shows;
@@ -1465,17 +1520,10 @@ NewLiveJob { id, workspace (root), run, label, target, plan })`,
   line then adds the may-be note too ("after "exit" it showed ..."). Notes
   go through `HostRunner::note` (the partial line flushed first).
 - Secrets: as telnet (login password masked until the first prompt, the
-  session discarded at the end). Vault lock (#96 part 1, `be881779`) gap,
-  not fixed here (#96 part 2): `JobPlan::forget_logins` wipes
-  `work.target`, `enable_secret` and `lines` but not `work.console`, whose
-  `origin.login_answers` hold the profile's password; `holds_logins` does
-  not look at it either. So a live job's record (`LiveJobs::start` calls
-  `forget_logins`) keeps a telnet or serial host's login answers until the
-  record is dropped, and a lock does not wipe them; a running host's own
-  copy (`HostRunner`'s plan) lives until the host ends. Kept plans
-  (`KeptPlans::forget_for_lock`) drop whole plans, whose `LoginAnswers`
-  wipe on drop, so pre-flights are covered. The manager's copy (the
-  session's origin) is wiped by `SessionManager::forget_logins`.
+  session discarded at the end). Vault lock: `JobPlan::forget_logins` and
+  `holds_logins` cover `work.console` (its login answers), so a live
+  job's record keeps none; a lock wipes the answers of hosts still
+  waiting (fixed in #96 part 3: "Vault lock and a running job" above).
 - Interface: `JobTab.svelte` pre-flight row `[data-job-serial=<port>]`
   ("serial console on P: one host at a time ..."), then
   `[data-job-logout]` (`logs out at the end with "exit"`, from
