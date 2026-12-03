@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use super::{HostState, JobEvent, JobPlan, JobTarget, SentFile};
+use super::{FetchedFile, HostState, JobEvent, JobPlan, JobTarget, SentFile};
 use crate::configs::{GitOutcome, SaveOutcome};
 use crate::workspace::HostId;
 
@@ -53,6 +53,8 @@ pub struct LiveJob {
     pub progress: BTreeMap<HostId, (u64, Option<u64>)>,
     /// A file job's bytes sent per host, once its file went through.
     pub bytes: BTreeMap<HostId, u64>,
+    /// A fetch job's file per host, once it was fetched.
+    pub fetched: BTreeMap<HostId, FetchedFile>,
     /// A file job's file, once it ended (with its hashes).
     pub file: Option<SentFile>,
     /// Whether its last event (the report) has come.
@@ -77,6 +79,7 @@ impl LiveJob {
             exits: BTreeMap::new(),
             progress: BTreeMap::new(),
             bytes: BTreeMap::new(),
+            fetched: BTreeMap::new(),
             file: None,
             finished: false,
             events: 0,
@@ -114,6 +117,9 @@ impl LiveJob {
                     }
                     if let Some(bytes) = result.bytes {
                         self.bytes.insert(result.id.clone(), bytes);
+                    }
+                    if let Some(fetched) = &result.fetched {
+                        self.fetched.insert(result.id.clone(), fetched.clone());
                     }
                 }
                 self.file.clone_from(&report.file);

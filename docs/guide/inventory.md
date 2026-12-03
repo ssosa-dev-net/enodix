@@ -382,7 +382,7 @@ See [sessions.md](sessions.md) and [multi-send.md](multi-send.md) for how this p
 
 ### Selecting several hosts
 
-Click a host, then **Ctrl+click** (or **Cmd+click**) to add or remove hosts, or **Shift+click** to select a range. Right-click the selection for jobs on exactly those hosts: **Run snippet…**, **Run script…**, **Send file…**, **Back up configs** and **Fill in from devices…**. **Escape** ends the selection. Dragging a host moves only that host and ends the selection.
+Click a host, then **Ctrl+click** (or **Cmd+click**) to add or remove hosts, or **Shift+click** to select a range. Right-click the selection for jobs on exactly those hosts: **Run snippet…**, **Run script…**, **Send file…**, **Fetch file…**, **Back up configs** and **Fill in from devices…**. **Escape** ends the selection. Dragging a host moves only that host and ends the selection.
 
 The same menu acts on the hosts themselves:
 

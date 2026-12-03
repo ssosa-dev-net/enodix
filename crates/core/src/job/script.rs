@@ -240,6 +240,7 @@ impl Runner {
                 exit_status,
                 facts,
                 bytes: None,
+                fetched: None,
             }],
             file: None,
         };

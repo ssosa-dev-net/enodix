@@ -1,0 +1,490 @@
+//! Running a fetch job (#165): one named file fetched from each host into
+//! `<folder>/<host>/`, through the transfer engine, at most
+//! [`super::JobOptions::parallel`] hosts at once, each over an unattended
+//! file connection of its own (SFTP, or SCP with the engine's connection
+//! per transfer). For tech-support bundles and crash files.
+//!
+//! Where a file lands:
+//!
+//! - the host's folder is its name made safe as one folder name
+//!   ([`safe_component`]): no separator, no `..`, no character Windows
+//!   refuses, no Windows device name, no trailing dot or space. Two hosts
+//!   whose folder names are one name ignoring case (or that were made
+//!   equal by that) get `name`, `name (2)` and so on, in plan order, so
+//!   that no host's file lands in another's folder;
+//! - the file keeps the name it has on the device, made safe the same way;
+//! - nothing is written through a link: a host folder that is a link (a
+//!   symbolic link, a junction) or not a folder fails the host, and a file
+//!   is only ever created new or renamed over, never opened for writing at
+//!   its name (the engine writes a `.part` file of its own and renames it);
+//! - a file already there is never replaced silently. Without overwrite
+//!   the new file gets a numbered name (`name (2).ext`) and the output says
+//!   so; with overwrite it replaces the old one, as the Files tab does.
+//!
+//! A host without the file fails with the device's message; the others go
+//! on. The host folder is made only once the host is reached, and removed
+//! again if the fetch left nothing in it that was not there before.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use tokio::sync::{mpsc, watch, Semaphore};
+
+use super::file::{await_outcome, cancelled, close_connection, failed, open_link, Tick};
+use super::PlannedHost;
+use super::{FetchedFile, HostResult, HostState, JobEvent, JobPlan, JobReport, PlanError};
+use crate::files::{hash_file, Outcome, Partial, Transfer, Transfers};
+use crate::known_hosts::KnownHosts;
+use crate::workspace::HostId;
+
+/// Where and what a host fetches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FetchWork {
+    /// The path on the device, host variables filled in.
+    pub(super) remote: String,
+    /// The folder the job fetches into.
+    pub(super) folder: PathBuf,
+    /// The host's folder in it: its name made safe, and unique among the
+    /// job's hosts (set by [`assign_folders`]).
+    pub(super) dir: String,
+}
+
+/// The local folder of a fetch job, or why it cannot be used. It may
+/// not exist yet: the run makes it.
+pub(super) fn planned_folder(path: &str, folder: &str) -> Result<PathBuf, PlanError> {
+    if path.trim().is_empty() {
+        return Err(PlanError::NoFetchPath);
+    }
+    let refused = |reason: &str| PlanError::LocalFolder {
+        path: folder.to_string(),
+        reason: reason.to_string(),
+    };
+    let folder = folder.trim();
+    if folder.is_empty() {
+        return Err(refused("no folder was chosen"));
+    }
+    let full = PathBuf::from(folder);
+    match std::fs::metadata(&full) {
+        Ok(metadata) if !metadata.is_dir() => Err(refused("it is not a folder")),
+        Ok(_) => Ok(full),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(full),
+        Err(error) => Err(refused(&error.to_string())),
+    }
+}
+
+/// The folder name a host named `name` gets in a fetch job's folder, before
+/// it is made unique among the job's hosts ([`safe_component`]).
+pub fn folder_name(name: &str) -> String {
+    safe_component(name, "host")
+}
+
+/// Gives each of the planned `hosts` its own folder in `folder`.
+pub(super) fn assign_folders(folder: &Path, hosts: &mut [PlannedHost]) {
+    let mut taken: Vec<String> = Vec::new();
+    for host in hosts {
+        let base = folder_name(&host.name);
+        let mut dir = base.clone();
+        let mut count = 1u32;
+        while taken.contains(&crate::names::folded(&dir)) {
+            count += 1;
+            dir = format!("{base} ({count})");
+        }
+        taken.push(crate::names::folded(&dir));
+        host.fetch_into = Some(folder.join(&dir).display().to_string());
+        if let Some(work) = &mut host.work.fetch {
+            work.dir = dir;
+        }
+    }
+}
+
+/// The name the file at `path` on a device has: its last part, split at
+/// `/`, `\` or `:` (`flash:crash.txt`); `None` if there is none.
+pub(super) fn file_name(path: &str) -> Option<String> {
+    let name = path
+        .rsplit(['/', '\\', ':'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    (!name.is_empty() && name != "." && name != "..").then(|| name.to_string())
+}
+
+/// `given` made safe as one file or folder name here, on every system:
+/// separators and the characters Windows refuses (and control characters)
+/// become `_`, a trailing dot or space (Windows drops it) goes, a name left
+/// empty (or `.` and `..`) becomes `fallback`, and a name Windows keeps for
+/// devices, with any extension (`NUL.txt`), gets a `_` in front.
+pub(crate) fn safe_component(given: &str, fallback: &str) -> String {
+    let cleaned: String = given
+        .trim()
+        .chars()
+        .map(|char| {
+            if char.is_control() || "/\\<>:\"|?*".contains(char) {
+                '_'
+            } else {
+                char
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_end_matches(['.', ' ']).to_string();
+    if cleaned.is_empty() {
+        return fallback.to_string();
+    }
+    let stem = cleaned.split('.').next().unwrap_or_default().trim_end();
+    let reserved = matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || matches!(
+        stem.as_bytes(),
+        [a, b, c, b'1'..=b'9']
+            if [a, b, c].map(u8::to_ascii_uppercase) == *b"COM"
+                || [a, b, c].map(u8::to_ascii_uppercase) == *b"LPT"
+    );
+    if reserved {
+        format!("_{cleaned}")
+    } else {
+        cleaned
+    }
+}
+
+/// `name` in `folder`, or `stem (2).ext` and so on if something (anything,
+/// a link included) is at that name.
+fn free_name(folder: &Path, name: &str) -> PathBuf {
+    let (stem, extension) = match name.rfind('.') {
+        Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
+        _ => (name, ""),
+    };
+    let mut count = 1u32;
+    loop {
+        let candidate = if count == 1 {
+            name.to_string()
+        } else {
+            format!("{stem} ({count}){extension}")
+        };
+        let path = folder.join(candidate);
+        if std::fs::symlink_metadata(&path).is_err() {
+            return path;
+        }
+        count += 1;
+    }
+}
+
+/// The host's folder, made if it is not there, and where the file goes in
+/// it; why not if it cannot be used.
+struct Landing {
+    /// The host's folder.
+    dir: PathBuf,
+    /// Whether this run made it.
+    made: bool,
+    /// The file's path.
+    file: PathBuf,
+    /// Whether another file of its name was there and it got another name.
+    renamed: bool,
+}
+
+fn land(work: &FetchWork, name: &str, overwrite: bool) -> Result<Landing, String> {
+    std::fs::create_dir_all(&work.folder).map_err(|error| {
+        format!(
+            "the folder {} cannot be made: {error}",
+            work.folder.display()
+        )
+    })?;
+    let dir = work.folder.join(&work.dir);
+    let made = match std::fs::symlink_metadata(&dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(format!(
+                "{} is a link, and nothing is written through a link: nothing was fetched",
+                dir.display()
+            ))
+        }
+        Ok(metadata) if metadata.is_dir() => false,
+        Ok(_) => {
+            return Err(format!(
+                "{} is not a folder: nothing was fetched",
+                dir.display()
+            ))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(&dir)
+                .map_err(|error| format!("the folder {} cannot be made: {error}", dir.display()))?;
+            true
+        }
+        Err(error) => return Err(format!("{} cannot be read: {error}", dir.display())),
+    };
+    let wanted = dir.join(name);
+    let (file, renamed) = if overwrite {
+        (wanted, false)
+    } else {
+        let free = free_name(&dir, name);
+        let renamed = free != wanted;
+        (free, renamed)
+    };
+    Ok(Landing {
+        dir,
+        made,
+        file,
+        renamed,
+    })
+}
+
+/// Runs the planned fetch job, reporting on `events`.
+pub(super) fn spawn(
+    plan: JobPlan,
+    overwrite: bool,
+    parallel: usize,
+    known_hosts: KnownHosts,
+    events: mpsc::UnboundedSender<JobEvent>,
+    cancel: watch::Receiver<bool>,
+) {
+    for host in &plan.hosts {
+        let _ = events.send(JobEvent::State {
+            host: host.id.clone(),
+            state: HostState::Waiting,
+        });
+    }
+    let room = Arc::new(Semaphore::new(parallel));
+    let transfers = Transfers::new();
+    let tasks: Vec<_> = plan
+        .hosts
+        .into_iter()
+        .map(|host| {
+            let named = (host.id.clone(), host.name.clone());
+            let fetcher = Fetcher {
+                id: host.id.clone(),
+                events: events.clone(),
+                transfers: transfers.clone(),
+                known_hosts: known_hosts.clone(),
+                overwrite,
+                output: String::new(),
+            };
+            (
+                named,
+                tokio::spawn(fetcher.run(host, room.clone(), cancel.clone())),
+            )
+        })
+        .collect();
+    tokio::spawn(async move {
+        let mut hosts = Vec::with_capacity(tasks.len());
+        for ((id, name), task) in tasks {
+            let result = task.await.unwrap_or_else(|error| {
+                let state = failed(format!("the job stopped on this host: {error}"));
+                let _ = events.send(JobEvent::State {
+                    host: id.clone(),
+                    state: state.clone(),
+                });
+                HostResult {
+                    id,
+                    name,
+                    state,
+                    output: String::new(),
+                    backup: None,
+                    exit_status: None,
+                    facts: None,
+                    bytes: None,
+                    fetched: None,
+                }
+            });
+            hosts.push(result);
+        }
+        let _ = events.send(JobEvent::Finished(JobReport { hosts, file: None }));
+    });
+}
+
+/// Fetches the file from one host.
+struct Fetcher {
+    id: HostId,
+    events: mpsc::UnboundedSender<JobEvent>,
+    transfers: Transfers,
+    known_hosts: KnownHosts,
+    overwrite: bool,
+    /// What happened, for the user: the host's output.
+    output: String,
+}
+
+impl Fetcher {
+    async fn run(
+        mut self,
+        host: PlannedHost,
+        room: Arc<Semaphore>,
+        mut cancel: watch::Receiver<bool>,
+    ) -> HostResult {
+        let permit = tokio::select! {
+            permit = room.acquire_owned() => permit.ok(),
+            () = cancelled(&mut cancel) => None,
+        };
+        let Some(permit) = permit else {
+            return self.finish(host, HostState::Cancelled, None);
+        };
+        self.state(HostState::Connecting);
+        let opened = tokio::select! {
+            opened = open_link(&host, &self.known_hosts, "fetching") => opened,
+            () = cancelled(&mut cancel) => Err(HostState::Cancelled),
+        };
+        let (state, fetched) = match opened {
+            Ok((ready, said)) => {
+                self.line(&said);
+                self.fetch(&host, ready, &mut cancel).await
+            }
+            Err(state) => (state, None),
+        };
+        let result = self.finish(host, state, fetched);
+        drop(permit);
+        result
+    }
+
+    /// Fetches the file; the final state and what was fetched.
+    async fn fetch(
+        &mut self,
+        host: &PlannedHost,
+        ready: super::file::Ready,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> (HostState, Option<FetchedFile>) {
+        let work = host
+            .work
+            .fetch
+            .clone()
+            .expect("a fetch job plans each host's file");
+        let name = safe_component(&file_name(&work.remote).unwrap_or_default(), "file");
+        let landing = {
+            let (work, name, overwrite) = (work.clone(), name.clone(), self.overwrite);
+            tokio::task::spawn_blocking(move || land(&work, &name, overwrite)).await
+        };
+        let landing = match landing {
+            Ok(Ok(landing)) => landing,
+            Ok(Err(reason)) => {
+                close_connection(ready.connection).await;
+                return (failed(reason), None);
+            }
+            Err(error) => {
+                close_connection(ready.connection).await;
+                return (failed(format!("the local folder failed: {error}")), None);
+            }
+        };
+        if landing.renamed {
+            self.line(&format!(
+                "{name} is already in {}: the new file is saved as {}.",
+                landing.dir.display(),
+                landing
+                    .file
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ));
+        } else if self.overwrite && std::fs::symlink_metadata(&landing.file).is_ok() {
+            self.line(&format!(
+                "{} is replaced with the new file.",
+                landing.file.display()
+            ));
+        }
+        self.state(HostState::Running);
+        self.line(&format!(
+            "Fetching {} to {}.",
+            work.remote,
+            landing.file.display()
+        ));
+        let key = host.id.as_str();
+        self.transfers.connect(key, ready.link);
+        let (id, watch) = self
+            .transfers
+            .add(key, Transfer::download(&work.remote, &landing.file));
+        let transfers = self.transfers.clone();
+        let outcome = await_outcome(&transfers, id, watch, cancel, |tick| {
+            if let Tick::Progress { done, total } = tick {
+                let _ = self.events.send(JobEvent::Progress {
+                    host: self.id.clone(),
+                    done,
+                    total,
+                });
+            }
+        })
+        .await;
+        self.transfers.close(key);
+        close_connection(ready.connection).await;
+        let result = match outcome {
+            Outcome::Done(done) => {
+                self.line(&format!("Fetched {} bytes; {}.", done.bytes, done.size));
+                let path = landing.file.clone();
+                let hashes = tokio::task::spawn_blocking(move || hash_file(&path))
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                match &hashes {
+                    Some(hashes) => self.line(&format!(
+                        "Saved as {}: SHA-256 {}, MD5 {}.",
+                        landing.file.display(),
+                        hashes.sha256,
+                        hashes.md5
+                    )),
+                    None => self.line(&format!(
+                        "Saved as {}; its checksum could not be read.",
+                        landing.file.display()
+                    )),
+                }
+                (
+                    HostState::Done,
+                    Some(FetchedFile {
+                        path: landing.file.display().to_string(),
+                        size: done.bytes,
+                        hashes,
+                    }),
+                )
+            }
+            Outcome::Failed { error, partial } => {
+                let reason = match partial {
+                    Partial::Nothing => error.to_string(),
+                    partial => format!("{error}; {partial}"),
+                };
+                (failed(reason), None)
+            }
+            Outcome::Cancelled { partial } => {
+                self.line(&format!("Cancelled: {partial}."));
+                (HostState::Cancelled, None)
+            }
+        };
+        if result.1.is_none() && landing.made {
+            // Nothing was fetched into the folder this run made: not left
+            // behind empty (it fails if anything is in it).
+            let _ = std::fs::remove_dir(&landing.dir);
+        }
+        result
+    }
+
+    fn finish(
+        mut self,
+        host: PlannedHost,
+        state: HostState,
+        fetched: Option<FetchedFile>,
+    ) -> HostResult {
+        if let HostState::Failed { reason } = &state {
+            self.line(&format!("Failed: {reason}"));
+        }
+        self.state(state.clone());
+        HostResult {
+            id: host.id,
+            name: host.name,
+            state,
+            output: self.output,
+            backup: None,
+            exit_status: None,
+            facts: None,
+            bytes: fetched.as_ref().map(|fetched| fetched.size),
+            fetched,
+        }
+    }
+
+    /// One line of the host's output.
+    fn line(&mut self, text: &str) {
+        let text = format!("{text}\n");
+        self.output.push_str(&text);
+        let _ = self.events.send(JobEvent::Output {
+            host: self.id.clone(),
+            text,
+        });
+    }
+
+    fn state(&self, state: HostState) {
+        let _ = self.events.send(JobEvent::State {
+            host: self.id.clone(),
+            state,
+        });
+    }
+}

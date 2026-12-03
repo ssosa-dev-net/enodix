@@ -21,6 +21,7 @@ import {
   type JobTarget,
   type GitOutcome,
   type SaveOutcome,
+  type FetchedFile,
   type SentFile,
   type ShownPlan,
 } from "./jobs";
@@ -48,6 +49,8 @@ export interface LiveJob {
   progress: Record<string, [number, number | null]>;
   /** A file job's bytes sent per host, once its file went through. */
   bytes: Record<string, number>;
+  /** A fetch job's file per host, once it was fetched. */
+  fetched: Record<string, FetchedFile>;
   /** A file job's file, once it ended (with its hashes). */
   file: SentFile | null;
   finished: boolean;
@@ -119,6 +122,7 @@ function apply(job: LiveJob, event: JobEvent) {
       if (host.backup) job.backups[host.id] = host.backup;
       if (host.exit_status !== null) job.exits[host.id] = host.exit_status;
       if (host.bytes !== null) job.bytes[host.id] = host.bytes;
+      if (host.fetched) job.fetched[host.id] = host.fetched;
     }
     job.file = event.file ?? null;
     job.finished = true;
@@ -224,6 +228,7 @@ export async function launchJob(
       exits: {},
       progress: {},
       bytes: {},
+      fetched: {},
       file: null,
       finished: false,
       events: 0,

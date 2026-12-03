@@ -671,7 +671,7 @@ reconnect|new-connection|multi-send|end-group|send-break]`, Escape/outside click
   `[data-selection-clear]`. No arrow keys in the tree, so no Shift+Arrow.
   Smoke: `mouseAt`'s `modifiers` (`CTRL` 2, `SHIFT` 8); `hostSelection`
   (after `savedJobs`, on the Jobs folder) checks Ctrl+click add and take
-  out, the count, the sheet closing, the menu's five entries, a snippet
+  out, the count, the sheet closing, the menu's six entries, a snippet
   job on two (pre-flight exactly those, one skipped, not saveable, runs),
   the clear button, a Shift range, Escape, a right-click outside, Ctrl on
   a folder, a drag, a Shift range under the filter field, selected hosts
@@ -680,7 +680,7 @@ reconnect|new-connection|multi-send|end-group|send-break]`, Escape/outside click
   (no macOS build), the keyboard (Tab to a row then Escape aside).
 - Acting on several hosts (#147, the menu and its dialogs; the core is
   `bulk.rs`, see `workspace.md`). `severalEntries` is now `connect-all`,
-  the five jobs, `edit-setting`, `move`, `delete`; a folder's menu gets
+  the jobs (six since #165: `fetch-file` after `send-file`), `edit-setting`, `move`, `delete`; a folder's menu gets
   `connect-all` ("Connect to all hosts") after `details`. All the logic is
   in `inventory.svelte.ts`: `connectHosts(selection, open)` asks the shell
   for the plan (`hosts_connect_plan`), opens nothing for an empty one (an

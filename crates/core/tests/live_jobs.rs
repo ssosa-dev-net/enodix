@@ -78,6 +78,7 @@ fn result(id: &str, state: HostState, output: &str) -> HostResult {
         exit_status: None,
         facts: None,
         bytes: None,
+        fetched: None,
     }
 }
 

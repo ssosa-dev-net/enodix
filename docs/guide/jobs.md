@@ -32,8 +32,9 @@ The hosts are one of:
 ## Start a job
 
 Right-click a folder or a host in the Hosts view, or open its details
-sheet, and choose **Run snippet…**, **Run script…**, **Send file…** or
-**Back up configs**. A saved filter has the same four buttons beside it.
+sheet, and choose **Run snippet…**, **Run script…**, **Send file…**,
+**Fetch file…** or **Back up configs**. A saved filter has the same
+buttons beside it.
 With several hosts selected, the context menu offers only the jobs, each on
 exactly those hosts.
 
@@ -458,6 +459,16 @@ with a pre-flight that shows the file's name and size and where it lands on
 each host. Three hosts receive at once unless you change it. It is covered,
 with the Files tab, in [Files on a device](files.md).
 
+## Fetch a file
+
+**Fetch file…** brings one named file from each device into
+`<folder>/<host>/` on your computer, over SSH, for tech-support bundles and
+crash files. The pre-flight shows where each file comes from and the folder
+it goes into. A file already there is never replaced: the new one gets a
+numbered name unless you tick **Replace**. A host without the file fails with
+the device's message and the others go on. It is covered in
+[Files on a device](files.md#fetch-a-file-from-many-hosts).
+
 ## Limits
 
 - Snippet jobs and config backups run over SSH, over telnet and on serial
@@ -472,5 +483,6 @@ with the Files tab, in [Files on a device](files.md).
   so does one that keeps printing for 30 minutes on a single command.
   Output beyond 32 MiB per device is read but not kept.
 - Kept runs are not encrypted and are never pruned.
-- A saved job takes a snippet or a script, never a config backup or a file.
+- A saved job takes a snippet or a script, never a config backup, a file
+  send or a file fetch.
 - A script job needs a Python interpreter set in Preferences.
