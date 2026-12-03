@@ -6,6 +6,7 @@ import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import SnippetEditor from "./SnippetEditor.svelte";
 import { inventory } from "./inventory.svelte";
+import { addRecorded, recordedOf } from "./recordedSnippets";
 import { snippetsWithUnsaved } from "./snippetDrafts.svelte";
 import type { StepProblem } from "./steps";
 import type { WorkspaceView } from "./workspace";
@@ -263,5 +264,98 @@ describe("the steps of a snippet", () => {
       ).toContain("could not be checked"),
     );
     expect(saveButton().disabled).toBe(true);
+  });
+});
+
+// "Record…" on a session (#162): its steps open here as a new snippet.
+describe("a recording's steps", () => {
+  const RECORDED = {
+    steps: [
+      {
+        send: "show version",
+        wait: { kind: "for" as const, pattern: String.raw`/(?m)^r1\#[ \t]*$/` },
+        timeoutSecs: null,
+        condition: null,
+        capture: [],
+      },
+      {
+        send: "enable",
+        wait: { kind: "prompt" as const },
+        timeoutSecs: null,
+        condition: null,
+        capture: [],
+      },
+    ],
+    answers: [{ when: "Password:", send: "{{password}}" }],
+    stops: [],
+    timeoutSecs: 30,
+  };
+
+  test("show as a new snippet, unsaved, saved only on Save", async () => {
+    const key = addRecorded({ steps: RECORDED, notes: [] });
+    show(key, 21);
+    expect(document.querySelector("[data-snippet-recorded]")).not.toBeNull();
+    expect(document.querySelector("[data-snippet-recorded-notes]")).toBeNull();
+    expect((sendField(0) as HTMLInputElement).value).toBe("show version");
+    expect((sendField(1) as HTMLInputElement).value).toBe("enable");
+    expect(
+      document.querySelector<HTMLInputElement>(
+        '[data-answer="0"] [data-answer-field=send]',
+      )?.value,
+    ).toBe("{{password}}");
+    expect(
+      document
+        .querySelector("[data-snippet-editor]")
+        ?.getAttribute("data-unsaved"),
+    ).not.toBeNull();
+    expect(snippetsWithUnsaved()).toContain(21);
+    expect(shell.called("snippet_save")).toHaveLength(0);
+
+    type(document.querySelector("#snippet-name")!, "Recorded");
+    await vi.waitFor(() => expect(saveButton().disabled).toBe(false));
+    click("[data-snippet-save]");
+    await vi.waitFor(() =>
+      expect(shell.called("snippet_save")).toHaveLength(1),
+    );
+    const sent = shell.called("snippet_save")[0].args as {
+      previous: string | null;
+      snippet: { name: string; text: string; steps: unknown };
+    };
+    expect(sent.previous).toBeNull();
+    expect(sent.snippet.name).toBe("Recorded");
+    expect(sent.snippet.text).toBe("");
+    expect(sent.snippet.steps).toEqual(RECORDED);
+    // Saved: no copy is kept beside the workspace.
+    expect(recordedOf(key)).toBeNull();
+  });
+
+  test("say what was masked or dropped", () => {
+    const masked =
+      "Step 1: a value after a word such as secret, password, key or community was recorded as {{secret}}, not as typed. Check the line.";
+    const key = addRecorded({ steps: RECORDED, notes: [masked] });
+    show(key, 24);
+    const notes = document.querySelector("[data-snippet-recorded-notes]");
+    expect(notes?.textContent).toContain(masked);
+  });
+
+  test("closed unsaved are let go", () => {
+    const key = addRecorded({ steps: RECORDED, notes: [] });
+    show(key, 22);
+    if (component) unmount(component);
+    component = null;
+    expect(recordedOf(key)).toBeNull();
+  });
+
+  test("that are gone say so", () => {
+    show("recorded:999", 23);
+    expect(document.querySelector("[data-snippet-form]")).toBeNull();
+    expect(document.body.textContent).toContain("closed without being saved");
+  });
+
+  test("never stand for a saved snippet of the same name", () => {
+    const key = addRecorded({ steps: RECORDED, notes: [] });
+    expect(key).not.toBe("recorded:999");
+    show("recorded:999", 25);
+    expect(recordedOf(key)).not.toBeNull();
   });
 });

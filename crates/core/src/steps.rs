@@ -50,6 +50,14 @@
 //! cleaned to fit: what goes to the device is what was kept, or nothing.
 //! The preview shows each line with its `{{name}}`, each condition and each
 //! value kept, and the digest covers them all.
+//!
+//! "Record…" on a session turns what the user types there, and the
+//! prompts the device shows, into steps for a new snippet
+//! ([`Recordings`], #162).
+
+mod record;
+
+pub use record::{RecordError, Recorded, Recordings};
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

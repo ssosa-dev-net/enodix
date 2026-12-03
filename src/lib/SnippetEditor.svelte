@@ -2,9 +2,10 @@
   // The snippet editor tab (#10, item 8): a snippet's name, group and text
   // with room to read it, at least 80 columns without wrapping, line
   // numbers, and the variables found in the text listed beside it.
-  // Subject: the snippet's name; null for a new snippet. Saved, a new (or
-  // renamed) snippet's tab moves to the snippet's name, so a tab is never
-  // about a name that is gone.
+  // Subject: the snippet's name; null for a new snippet; a recording's key
+  // (`recorded:<n>`, #162) for a new snippet holding the steps a session's
+  // recording made. Saved, a new (or renamed) snippet's tab moves to the
+  // snippet's name, so a tab is never about a name that is gone.
   import { onDestroy, untrack } from "svelte";
   import Button from "./Button.svelte";
   import { inventory, saveSnippet } from "./inventory.svelte";
@@ -14,6 +15,12 @@
     unregisterSnippet,
   } from "./snippetDrafts.svelte";
   import { variablesOf } from "./snippets.svelte";
+  import {
+    forgetRecorded,
+    isRecorded,
+    looksRecorded,
+    recordedOf,
+  } from "./recordedSnippets";
   import { checkSteps, type StepProblem } from "./steps";
   import StepsEditor from "./StepsEditor.svelte";
   import { fromText, toDraft, toSteps, type DraftSteps } from "./stepsDraft";
@@ -29,8 +36,12 @@
 
   let { tab, subject, onclose }: Props = $props();
 
+  /** The key of the recording this tab shows (#162), if it does. */
+  const recordKey = untrack(() => (isRecorded(subject) ? subject : null));
+  /** What a recording made, for a new snippet. */
+  const recorded = recordKey === null ? null : recordedOf(recordKey);
   const original = untrack(() =>
-    subject === null
+    subject === null || recorded !== null
       ? null
       : ((inventory.workspace?.snippets ?? []).find(
           (s) => s.name === subject,
@@ -45,7 +56,10 @@
   });
   /** A snippet's steps (#23, written here: #162); null: it has a text. */
   let stepsDraft = $state<DraftSteps | null>(
-    untrack(() => (original?.steps ? toDraft(original.steps) : null)),
+    untrack(() => {
+      const steps = recorded?.steps ?? original?.steps;
+      return steps ? toDraft(steps) : null;
+    }),
   );
   const stepsNow = $derived(stepsDraft ? toSteps(stepsDraft) : null);
   const stepsJson = $derived(stepsNow ? JSON.stringify(stepsNow) : "");
@@ -67,7 +81,9 @@
   let area = $state<HTMLTextAreaElement>();
   let gutter = $state<HTMLElement>();
 
-  const missing = $derived(subject !== null && original === null);
+  const missing = $derived(
+    subject !== null && original === null && recorded === null,
+  );
   const changed = $derived(
     draft.name !== savedAs.name ||
       draft.group !== savedAs.group ||
@@ -175,6 +191,8 @@
       });
       error = null;
       savedSteps = sentJson;
+      // Saved: the workspace has the steps now.
+      if (recordKey !== null) forgetRecorded(recordKey);
       const renamed = sent.name !== previous;
       previous = sent.name;
       savedAs = sent;
@@ -202,7 +220,11 @@
       error: () => error,
     });
   });
-  onDestroy(() => unregisterSnippet(tab));
+  onDestroy(() => {
+    unregisterSnippet(tab);
+    // The tab is gone: so are the recorded steps it was not saved with.
+    if (recordKey !== null) forgetRecorded(recordKey);
+  });
 
   function onkeydown(event: KeyboardEvent) {
     if (
@@ -228,7 +250,9 @@
 >
   {#if missing}
     <p class="empty">
-      This snippet is no longer in the workspace.
+      {looksRecorded(subject)
+        ? "This recording was closed without being saved, so its steps are gone."
+        : "This snippet is no longer in the workspace."}
       <Button size="compact" onclick={onclose}>Close tab</Button>
     </p>
   {:else}
@@ -294,6 +318,23 @@
           {#if stepsDraft}
             <div class="text" data-snippet-steps-text>
               <span class="label">Steps</span>
+              {#if recorded}
+                <p class="note recorded" data-snippet-recorded>
+                  Recorded from a session: each line typed is a step, waiting
+                  for the prompt seen after it. Check the waits (loosen one to
+                  the platform's prompt if it names the device), and fill in the
+                  answers given as {"{{password}}"} or {"{{secret}}"}: what was
+                  typed without echo was never recorded. Nothing is saved until
+                  you save.
+                </p>
+                {#if recorded.notes.length > 0}
+                  <ul class="note recorded-notes" data-snippet-recorded-notes>
+                    {#each recorded.notes as note, index (index)}
+                      <li data-snippet-recorded-note={index}>{note}</li>
+                    {/each}
+                  </ul>
+                {/if}
+              {/if}
               <p class="note">
                 This snippet runs step by step on the open session, waiting for
                 the device. Running it still shows what it will do first, and

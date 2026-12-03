@@ -4,6 +4,7 @@
 
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { GuardHit } from "./paste";
+import type { Recorded } from "./recordedSnippets";
 import type { Environment, SnippetSteps } from "./workspace";
 
 /** What the steps of a snippet will do on a session, or what to ask. */
@@ -171,4 +172,24 @@ export function fieldKey(field: StepField): string {
   if ("step" in field) parts.push(field.step);
   if ("index" in field) parts.push(field.index);
   return parts.join(":");
+}
+
+/**
+ * Starts recording the session `id` (#162): what is typed there, and the
+ * prompts the device shows, become steps. Recording only watches: what is
+ * sent does not change.
+ */
+export function recordStart(id: number) {
+  return invoke<void>("session_record_start", { id });
+}
+
+/** Stops recording the session `id`: the steps recorded and the notes
+ * about them (null: it was not being recorded). Nothing is saved. */
+export function recordStop(id: number) {
+  return invoke<Recorded | null>("session_record_stop", { id });
+}
+
+/** Drops the recording of the session `id` and what it held. */
+export function recordDiscard(id: number) {
+  return invoke<boolean>("session_record_discard", { id });
 }

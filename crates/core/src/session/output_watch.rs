@@ -68,6 +68,42 @@ impl OutputWatch {
     pub fn take_now(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.shared.lock().pending)
     }
+
+    /// Whether the connection has ended and everything read before was
+    /// taken.
+    pub fn is_over(&self) -> bool {
+        let state = self.shared.lock();
+        state.closed && state.pending.is_empty()
+    }
+
+    /// Something to wait on for this watch's output without taking it
+    /// (#162: a recording takes its output under a lock of its own, from a
+    /// task and from the input that comes, whichever is first).
+    pub fn signal(&self) -> OutputSignal {
+        OutputSignal {
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+/// Raised when output (or the end) comes to a watch: see
+/// [`OutputWatch::signal`]. A raise with nobody waiting is kept for the
+/// next wait.
+pub struct OutputSignal {
+    shared: Arc<Shared>,
+}
+
+impl OutputSignal {
+    /// Waits until output (or the end) came since the last wait.
+    pub async fn changed(&self) {
+        self.shared.changed.notified().await;
+    }
+}
+
+impl std::fmt::Debug for OutputSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutputSignal").finish_non_exhaustive()
+    }
 }
 
 impl std::fmt::Debug for OutputWatch {

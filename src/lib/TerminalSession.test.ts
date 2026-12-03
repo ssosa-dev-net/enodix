@@ -132,6 +132,7 @@ async function openTab(
     onactivity?: () => void;
     nextKeyArmed?: boolean;
     transport?: string;
+    onrecorded?: (steps: unknown) => void;
   } = {},
 ) {
   const open = pending<unknown>();
@@ -170,6 +171,7 @@ async function openTab(
         return props.nextKeyArmed ?? false;
       },
       ondismiss: () => {},
+      onrecorded: props.onrecorded,
     },
   });
   flushSync();
@@ -3006,5 +3008,112 @@ describe("a ZMODEM offer (#135)", () => {
     expect(
       shell.calls.filter((call) => call.command === "session_zmodem_refuse"),
     ).toEqual([]);
+  });
+});
+
+// "Record…" on a session (#162): the header says it records, with Stop and
+// Discard; Stop hands the core's steps to the window. Recording changes
+// nothing that is sent: the core only watches.
+describe("recording a session", () => {
+  const STEPS = {
+    steps: [
+      {
+        send: "show version",
+        wait: { kind: "prompt" },
+        timeoutSecs: null,
+        condition: null,
+        capture: [],
+      },
+    ],
+    answers: [],
+    stops: [],
+    timeoutSecs: 30,
+  };
+  const MADE = { steps: STEPS, notes: [] };
+  const action = (tab: Awaited<ReturnType<typeof openTab>>, id: string) =>
+    tab.terminal.actions().find((each) => each.id === id);
+  const marker = () => document.querySelector("[data-recording]");
+
+  test("is not offered without a place for its steps", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    expect(action(tab, "record")).toBeUndefined();
+  });
+
+  test("shows in the header while it records, and Stop hands over its steps", async () => {
+    const recorded = vi.fn();
+    shell.answer("session_record_stop", () => MADE);
+    const tab = await openTab({ onrecorded: recorded });
+    // Not before the session is connected.
+    expect(action(tab, "record")).toBeUndefined();
+    await tab.connect();
+    expect(marker()).toBeNull();
+
+    action(tab, "record")!.run();
+    await settle();
+    expect(shell.called("session_record_start")).toEqual([
+      { command: "session_record_start", args: { id: ID } },
+    ]);
+    expect(marker()?.textContent).toContain("Recording");
+    expect(action(tab, "record")).toBeUndefined();
+    expect(action(tab, "record-stop")).toBeDefined();
+    // It cannot move to another window while it records.
+    expect(tab.terminal.moveRefusal()).toContain("recorded");
+
+    // Typing goes to the session as ever: recording sends nothing itself.
+    const before = sent().length;
+    document.querySelector<HTMLButtonElement>("[data-recording-stop]")!.click();
+    await settle();
+    expect(sent()).toHaveLength(before);
+    expect(shell.called("session_record_stop")).toHaveLength(1);
+    expect(recorded).toHaveBeenCalledWith(MADE);
+    expect(marker()).toBeNull();
+    expect(action(tab, "record")).toBeDefined();
+  });
+
+  test("Discard keeps nothing and opens nothing", async () => {
+    const recorded = vi.fn();
+    shell.answer("session_record_discard", () => true);
+    const tab = await openTab({ onrecorded: recorded });
+    await tab.connect();
+    action(tab, "record")!.run();
+    await settle();
+    document
+      .querySelector<HTMLButtonElement>("[data-recording-discard]")!
+      .click();
+    await settle();
+    expect(shell.called("session_record_discard")).toEqual([
+      { command: "session_record_discard", args: { id: ID } },
+    ]);
+    expect(shell.called("session_record_stop")).toHaveLength(0);
+    expect(recorded).not.toHaveBeenCalled();
+    expect(marker()).toBeNull();
+  });
+
+  test("a recording with no line opens nothing", async () => {
+    const recorded = vi.fn();
+    shell.answer("session_record_stop", () => ({
+      steps: { ...STEPS, steps: [] },
+      notes: [],
+    }));
+    const tab = await openTab({ onrecorded: recorded });
+    await tab.connect();
+    action(tab, "record")!.run();
+    await settle();
+    action(tab, "record-stop")!.run();
+    await settle();
+    expect(recorded).not.toHaveBeenCalled();
+    expect(marker()).toBeNull();
+  });
+
+  test("a recording the core refuses does not show as one", async () => {
+    shell.answer("session_record_start", () => {
+      throw new Error("the session is not connected");
+    });
+    const tab = await openTab({ onrecorded: () => {} });
+    await tab.connect();
+    action(tab, "record")!.run();
+    await settle();
+    expect(marker()).toBeNull();
   });
 });

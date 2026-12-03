@@ -74,7 +74,14 @@
     type TransferStatus,
   } from "./modem";
   import { sizeText } from "./files";
-  import { startSteps, stepsPreview, stopSteps } from "./steps";
+  import {
+    recordDiscard,
+    recordStart,
+    recordStop,
+    startSteps,
+    stepsPreview,
+    stopSteps,
+  } from "./steps";
   import {
     ENVIRONMENT_NAMES,
     approvePaste,
@@ -122,6 +129,7 @@
   import { groupView } from "./groupState.svelte";
   import type { TabId } from "./layout";
   import type { Environment, PasteSafety, Role } from "./workspace";
+  import type { Recorded } from "./recordedSnippets";
 
   interface Props {
     source: SessionSource;
@@ -225,6 +233,11 @@
      * window (`markRawKey`), which this terminal then leaves to xterm.js.
      */
     nextKeyArmed?: boolean;
+    /**
+     * Shows the steps a recording of this session made (#162), as a new
+     * unsaved snippet. Without it "Record…" is not offered.
+     */
+    onrecorded?: (recorded: Recorded) => void;
   }
 
   let {
@@ -258,6 +271,7 @@
     moves = [],
     windowQuestion = null,
     nextKeyArmed = false,
+    onrecorded,
   }: Props = $props();
 
   /** Written first in a terminal whose earlier output is lost (#84). */
@@ -299,6 +313,7 @@
       return "Not while a question about the session is open";
     // Its events come to this window only.
     if (stepsRun) return "Not while a snippet's steps run on it";
+    if (recording) return "Not while it is being recorded";
     if (transferRunning) return "Not while a file transfer runs on it";
     if (windowQuestion) return windowQuestion;
     if (movePending) return "Already moving once its input is sent";
@@ -909,6 +924,15 @@
     backupNoticeDismissed = false;
     backupNotKept = null;
     markReconnect();
+    if (recording) {
+      // A recording reads the connection it started on: it cannot follow
+      // this one, and stops here rather than record blind.
+      recording = false;
+      void recordDiscard(reconnecting.id);
+      noteReconnect(
+        "--- the recording was discarded: it stops at a reconnect ---",
+      );
+    }
     const requested = currentSize();
     reconnecting.reconnect(requested, automatic, confirmed).then(
       (note) => {
@@ -957,6 +981,53 @@
         };
       },
     );
+  }
+
+  /** Whether "Record…" records this session now (#162). */
+  let recording = $state(false);
+  /** Set while Stop or Discard waits for the core. */
+  let recordBusy = $state(false);
+
+  /** Starts recording what is typed here and the prompts seen (#162). */
+  async function startRecording() {
+    if (!session || recording || recordBusy) return;
+    recordBusy = true;
+    try {
+      await recordStart(session.id);
+      recording = true;
+    } catch (error) {
+      noteReconnect(`--- not recording: ${error} ---`);
+    } finally {
+      recordBusy = false;
+    }
+  }
+
+  /** Stops the recording: its steps open as a new, unsaved snippet. */
+  async function stopRecording() {
+    if (!session || !recording || recordBusy) return;
+    recordBusy = true;
+    try {
+      const made = await recordStop(session.id);
+      recording = false;
+      if (made && made.steps.steps.length > 0) onrecorded?.(made);
+      else noteReconnect("--- the recording stopped: nothing was typed ---");
+    } catch (error) {
+      noteReconnect(`--- the recording could not be stopped: ${error} ---`);
+    } finally {
+      recordBusy = false;
+    }
+  }
+
+  /** Drops the recording and everything it held. */
+  async function discardRecording() {
+    if (!session || !recording || recordBusy) return;
+    recordBusy = true;
+    try {
+      await recordDiscard(session.id);
+    } finally {
+      recording = false;
+      recordBusy = false;
+    }
   }
 
   /**
@@ -1298,6 +1369,46 @@
         },
       },
     );
+    if (onrecorded && session && (recording || status.state === "connected")) {
+      if (recording) {
+        list.push(
+          {
+            id: "record-stop",
+            label: "Stop recording",
+            title:
+              "Stop, and open what was recorded as a new snippet with steps, unsaved",
+            disabled: recordBusy,
+            run: () => {
+              void stopRecording();
+              back();
+            },
+          },
+          {
+            id: "record-discard",
+            label: "Discard recording",
+            title: "Stop, and keep nothing of what was recorded",
+            disabled: recordBusy,
+            run: () => {
+              void discardRecording();
+              back();
+            },
+          },
+        );
+      } else {
+        list.push({
+          id: "record",
+          label: "Record…",
+          title:
+            "Record the lines you type here and the prompts the device shows, as the steps of a new snippet (passwords are never recorded)",
+          disabled: recordBusy,
+          attributes: { "data-record-start": "" },
+          run: () => {
+            void startRecording();
+            back();
+          },
+        });
+      }
+    }
     if (status.state === "closed") {
       list.push(
         {
@@ -2476,6 +2587,38 @@
               : "Not backed up"}
       </span>
     {/if}
+    {#if recording}
+      <span
+        class="marker recording"
+        data-recording
+        title="Recording what you type here and the prompts the device shows: Stop opens it as a new snippet with steps, unsaved. Passwords are never recorded."
+      >
+        <span class="recording-dot" aria-hidden="true"></span>
+        Recording
+        <button
+          type="button"
+          class="record-action"
+          data-recording-stop
+          disabled={recordBusy}
+          onmousedown={(event) => event.preventDefault()}
+          onclick={() => {
+            void stopRecording();
+            xterm?.focus();
+          }}>Stop</button
+        >
+        <button
+          type="button"
+          class="record-action"
+          data-recording-discard
+          disabled={recordBusy}
+          onmousedown={(event) => event.preventDefault()}
+          onclick={() => {
+            void discardRecording();
+            xterm?.focus();
+          }}>Discard</button
+        >
+      </span>
+    {/if}
     <ForwardsMarker sessionId={session?.id ?? null} />
     {#if logFailure}
       <span
@@ -3156,6 +3299,34 @@
     border: 1px solid currentColor;
     border-radius: var(--radius-full);
     cursor: help;
+  }
+
+  .marker.recording {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    color: var(--danger);
+  }
+
+  .recording-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: var(--radius-full);
+    background: var(--danger-fill);
+  }
+
+  .record-action {
+    padding: 0 var(--space-1);
+    border: none;
+    border-radius: var(--radius-sm);
+    background: none;
+    color: var(--text);
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .record-action:hover:not(:disabled) {
+    background: var(--selected);
   }
 
   .environment {
