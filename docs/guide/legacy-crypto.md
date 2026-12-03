@@ -138,9 +138,9 @@ In order of preference:
      **Trust once** lets the client connect with that key alone;
      with **Cancel** the client never connects. A host enodix trusts only
      through a certificate authority, that presents a plain key rather
-     than a certificate, is asked about the same way (the card says the
-     device presented a plain key, or a certificate your authorities do
-     not vouch for). If the key cannot be fetched
+     than a certificate, is asked about the same way, with a warning that
+     the device did not present a certificate your authority signed;
+     Cancel has the focus. If the key cannot be fetched
      (the device cannot be reached, or the client cannot agree on
      algorithms with it) nothing is asked: the client runs with no key for
      the host, so it stops and its own message says why. A device that
@@ -161,7 +161,10 @@ In order of preference:
    - the host's address and port, and the credential profile's username;
    - the profile's key file when the profile logs in with one (`-i`, with
      `IdentitiesOnly`, so only that key is offered; you type its
-     passphrase in the terminal). With no key file, the client offers its
+     passphrase in the terminal). A relative path is taken from enodix's
+     own working folder, as for an SSH session. A path with `${` in it
+     ends the tab before the client starts, with a message: the client
+     would read it as a variable. Move or rename that key file. With no key file, the client offers its
      default keys (`~/.ssh/id_*`) and your SSH agent's, as it would
      anyway;
    - enodix's host keys, as above.

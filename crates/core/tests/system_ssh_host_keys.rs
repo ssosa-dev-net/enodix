@@ -492,7 +492,9 @@ async fn a_plain_key_from_a_host_trusted_through_an_authority_is_asked_about() {
     let (manager, id, mut events) = open(known_hosts, client.target(Some(&key))).await;
     let question = next_host_key_question(&mut events).await;
     assert_eq!(question.key, HostKey::of(&key));
-    assert!(question.certificate.is_some(), "{question:?}");
+    // Its own warning, not the one for a certificate that was refused.
+    assert!(question.unvouched, "{question:?}");
+    assert_eq!(question.certificate, None);
     assert_eq!(
         client.fetch_file(),
         format!("@cert-authority 10.0.0.7 {}\n", openssh(&authority))
@@ -508,6 +510,36 @@ async fn a_plain_key_from_a_host_trusted_through_an_authority_is_asked_about() {
             format!("@cert-authority 10.0.0.7 {}", openssh(&authority)),
         ]
     );
+}
+
+/// A host name a key cannot be remembered for (a comma would make it two
+/// hosts in the file): the card says so and offers Trust once, which
+/// works; the client looks the key up by the fixed alias.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_host_name_that_cannot_be_remembered_is_trusted_once() {
+    let client = stand_in::StandIn::new();
+    let key = new_key();
+    let mut target = client.target(Some(&key));
+    target.host.host = "r1,core1".into();
+    let known_hosts = KnownHosts::in_memory();
+    let (manager, id, mut events) = open(known_hosts.clone(), target).await;
+    let question = next_host_key_question(&mut events).await;
+    let reason = question.cannot_remember.as_deref().unwrap_or_default();
+    assert!(reason.contains("r1,core1"), "{question:?}");
+    manager
+        .decide_host_key_question(id, question.id, HostKeyDecision::TrustOnce)
+        .unwrap();
+    let given = stand_in::given(&mut events).await;
+    assert_eq!(
+        given.lines,
+        [format!(
+            "{} {}",
+            enodix_core::session::FALLBACK_HOST_KEY_ALIAS,
+            openssh(&key)
+        )]
+    );
+    assert!(given.args.ends_with("-- r1,core1"), "{}", given.args);
 }
 
 /// A device that never finishes the key exchange does not hold the tab:
@@ -597,6 +629,33 @@ async fn answered_until_closed(
 
 /// Folders a crash left behind go at the next start; one a session holds,
 /// one too new, and anything else in the folder stay.
+/// A key file whose path has `${` (the client would read a variable
+/// there) ends the tab before any client starts: left out, the client
+/// would offer its default keys and the agent's instead.
+#[tokio::test]
+async fn a_key_file_the_client_would_misread_ends_the_tab_before_it_starts() {
+    let missing = TempDir::new().unwrap();
+    let target = system_ssh_target(
+        missing.path().join("no-such-ssh").to_str(),
+        &SystemSshHost {
+            identity_file: Some(missing.path().join("${HOME}").join("id_rsa")),
+            ..host_at("10.0.0.7", 22)
+        },
+        Vec::new(),
+        &ClientAlgorithms::default(),
+    );
+    let (_manager, _id, mut events) = open(KnownHosts::in_memory(), target).await;
+    let (output, reason) = output_until_closed(&mut events, Duration::from_secs(10)).await;
+    match reason {
+        CloseReason::Failed(OpenError::Connect(message)) => {
+            assert!(message.contains("${"), "{message}");
+            assert!(message.contains("key file"), "{message}");
+        }
+        other => panic!("expected the key file refused, got {other:?}"),
+    }
+    assert!(output.is_empty());
+}
+
 #[test]
 fn folders_left_by_a_crash_are_swept_but_not_one_in_use() {
     use enodix_core::session::{sweep_stale, PRIVATE_FOLDER_LOCK, PRIVATE_FOLDER_PREFIX};

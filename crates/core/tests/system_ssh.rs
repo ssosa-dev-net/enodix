@@ -227,16 +227,53 @@ fn the_profiles_key_file_is_the_only_identity_offered() {
         .args
         .join(" ")
     };
-    let line = with("/home/o'brien/keys/100%/id_rsa");
+    let (given, passed) = if cfg!(windows) {
+        (
+            r"C:\Users\o'brien\keys\100%\id_rsa",
+            r"C:\Users\o'brien\keys\100%%\id_rsa",
+        )
+    } else {
+        (
+            "/home/o'brien/keys/100%/id_rsa",
+            "/home/o'brien/keys/100%%/id_rsa",
+        )
+    };
+    let line = with(given);
     assert!(
-        line.contains("-i /home/o'brien/keys/100%%/id_rsa -o IdentitiesOnly=yes"),
+        line.contains(&format!("-i {passed} -o IdentitiesOnly=yes")),
         "{line}"
     );
+    // A path with `${` is never given to the client (the session ends
+    // before it starts: `system_ssh_host_keys.rs`).
     let line = with("/home/${USER}/id_rsa");
     assert!(
         !line.contains("-i ") && !line.contains("IdentitiesOnly"),
         "{line}"
     );
+}
+
+/// The client starts in the private folder, so a relative key file from
+/// the profile is made absolute against the app's working directory, the
+/// one an SSH session reads it from.
+#[test]
+fn a_relative_key_file_is_given_against_the_apps_working_directory() {
+    let target = system_ssh_target(
+        None,
+        &SystemSshHost {
+            identity_file: Some(Path::new("keys").join("id_rsa")),
+            ..host(Some("admin"))
+        },
+        Vec::new(),
+        &current_client(),
+    );
+    let expected = std::env::current_dir().unwrap().join("keys").join("id_rsa");
+    assert_eq!(
+        target.host.identity_file.as_deref(),
+        Some(expected.as_path())
+    );
+    let args = command(&target).args;
+    let at = args.iter().position(|arg| arg == "-i").expect("no -i");
+    assert_eq!(Path::new(&args[at + 1]), expected);
 }
 
 /// What fetches the device's key tries no login and uses no agent or

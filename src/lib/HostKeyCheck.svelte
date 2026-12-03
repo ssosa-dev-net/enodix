@@ -13,19 +13,23 @@
   let { question, ready, ondecide }: Props = $props();
 
   const changed = $derived(question.stored.length > 0);
+  const rememberable = $derived(!question.cannotRemember);
   const where = $derived(`${question.host}:${question.port}`);
   let card: HTMLElement;
 
-  // The terminal has focus; take it once the buttons work. On a changed key
-  // the safe choice, Cancel, has it, so Enter never accepts a changed key
-  // by accident.
+  // The terminal has focus; take it once the buttons work. On a changed key,
+  // or a plain key where a certificate was expected, the safe choice,
+  // Cancel, has it, so Enter never accepts such a key by accident.
   let focused = false;
   $effect(() => {
     if (!ready || focused) return;
     focused = true;
-    const selector = changed
-      ? "[data-decision=cancel]"
-      : "[data-decision=trustAndRemember]";
+    const selector =
+      changed || question.unvouched
+        ? "[data-decision=cancel]"
+        : rememberable
+          ? "[data-decision=trustAndRemember]"
+          : "[data-decision=trustOnce]";
     // After the buttons are enabled in the DOM.
     tick().then(() => card.querySelector<HTMLButtonElement>(selector)?.focus());
   });
@@ -82,6 +86,19 @@
         Connect only if you know why the address changed.
       </p>
     {/if}
+    {#if question.unvouched}
+      <p class="certificate" data-host-key-unvouched>
+        This host is trusted through a certificate authority, but the device did
+        not present a host certificate that authority signed: it presented a
+        plain key, or a certificate signed by another authority. Connect only if
+        you know why it does not use its certificate.
+      </p>
+    {/if}
+    {#if question.cannotRemember}
+      <p data-host-key-not-rememberable>
+        This key can be trusted for this connection only: {question.cannotRemember}.
+      </p>
+    {/if}
     {#if question.certificate}
       <p class="certificate" data-host-certificate>
         The device also presented a host certificate, which was not accepted:
@@ -103,14 +120,16 @@
       >
         {changed ? "Connect once" : "Trust once"}
       </button>
-      <button
-        data-decision="trustAndRemember"
-        class:danger={changed}
-        disabled={!ready}
-        onclick={() => ondecide("trustAndRemember")}
-      >
-        {changed ? "Replace the stored key" : "Trust and remember"}
-      </button>
+      {#if rememberable}
+        <button
+          data-decision="trustAndRemember"
+          class:danger={changed}
+          disabled={!ready}
+          onclick={() => ondecide("trustAndRemember")}
+        >
+          {changed ? "Replace the stored key" : "Trust and remember"}
+        </button>
+      {/if}
     </div>
   </section>
 </div>

@@ -1649,9 +1649,13 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   private folder, then runs `local::run` with
   `SystemSshTarget::command(folder)`. `SystemSshHost` gained
   `identity_file` (`Profiles::system_ssh_host`: the profile's
-  `ProfileAuth::PrivateKey` key file; never its passphrase); the host is
-  trimmed once, in `system_ssh_target`, so the alias and `-- host` are the
-  same string. The design, chosen as the simplest that leaves the system
+  `ProfileAuth::PrivateKey` key file; never its passphrase), made absolute
+  in `system_ssh_target` (`std::path::absolute`, the app's working
+  directory, as an SSH session reads it; the client's is the private
+  folder); a path with `${` fails the tab in `prepare` before any client
+  runs (`Connect`), since leaving `-i` out would offer the default keys
+  and the agent's. The host is trimmed once, in `system_ssh_target`, so
+  the alias and `-- host` are the same string. The design, chosen as the simplest that leaves the system
   client nothing to trust but the app's list:
   - Both commands run with the private folder as the client's working
     directory (`LocalTarget::folder`) and name their files relative to it
@@ -1711,8 +1715,14 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
     session's strict client verifies it. A fetched key `revoked` names
     fails the tab without a question. Otherwise `HostKeyQuestion { stored:
     [] }` goes through `link.askers()` like an SSH session's (the card is
-    the same), with `certificate` set to an explanation when authorities
-    exist (a CA-trusted host presenting a plain key):
+    the same). A CA-trusted host presenting a plain key (or a certificate
+    they do not vouch for) sets `HostKeyQuestion::unvouched` (its own
+    warning on the card, `data-host-key-unvouched`, Cancel focused;
+    `certificate` stays `None`). A host name `known_hosts::not_rememberable`
+    refuses (`r1,core1`) sets `cannot_remember` (serialised
+    `cannotRemember`): the card drops "Trust and remember"
+    (`data-host-key-not-rememberable`); an SSH session's question sets it
+    the same way:
     `TrustAndRemember` → `KnownHosts::remember`, `TrustOnce` → only into
     the file, `Cancel` → `HostKeyNotTrusted` and the session's client
     never starts. Nothing fetched (unreachable, no common algorithm, a
@@ -1758,7 +1768,11 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   refused (no output at all), a fetched key revoked (no question), a known
   host given its key, authority and revocation with no fetch, a host whose
   only key is revoked, nothing fetched, a CA-trusted host's plain key
-  asked with `certificate` set, a hanging device failing in under 25 s;
+  asked with `unvouched`, `r1,core1` asked with `cannot_remember` and
+  trusted once under the fallback alias, a hanging device failing in
+  under 25 s; a `${` key file failing the tab before any client;
+  `system_ssh.rs` also checks a relative key file made absolute;
+  `HostKeyCheck.test.ts` the card's two cases;
   everywhere, folders left by a crash swept but not one in use; with a
   real `ssh` (skipped with a message where none is installed) the fetch
   of the in-process server's key then Cancel, its key revoked, a wrong

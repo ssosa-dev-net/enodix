@@ -345,6 +345,8 @@ impl client::Handler for Client {
             stored,
             certificate,
             moved: None,
+            unvouched: false,
+            cannot_remember: crate::known_hosts::not_rememberable(&self.host).map(Into::into),
         };
         let changed = question.changed();
         let decision = self.asker.lock().await.ask(question).await;

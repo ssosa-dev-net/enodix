@@ -588,6 +588,16 @@ pub struct HostKeyQuestion {
     /// The host was at another address when its stored profile last logged
     /// in on this computer (#93): "r1 was 10.0.0.1 and is now 203.0.113.9".
     pub moved: Option<Box<str>>,
+    /// The host is trusted only through certificate authorities, and the
+    /// device presented a plain key, or a certificate none of them vouches
+    /// for, instead of one they signed (the system ssh tab, #129).
+    pub unvouched: bool,
+    /// Why the key cannot be remembered for this host, if it cannot
+    /// ([`crate::known_hosts::not_rememberable`]): only "Trust once" is
+    /// offered, and [`HostKeyDecision::TrustAndRemember`] fails the
+    /// connection.
+    #[serde(rename = "cannotRemember")]
+    pub cannot_remember: Option<Box<str>>,
 }
 
 impl HostKeyQuestion {

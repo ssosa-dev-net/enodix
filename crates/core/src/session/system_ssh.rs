@@ -202,6 +202,13 @@ pub fn system_ssh_target(
         program: program.unwrap_or(SYSTEM_SSH_PROGRAM).into(),
         host: SystemSshHost {
             host: host.host.trim().to_owned(),
+            // The client runs in the private folder: a relative key file
+            // is taken against the app's own working directory, as an SSH
+            // session reads it.
+            identity_file: host
+                .identity_file
+                .as_ref()
+                .map(|file| std::path::absolute(file).unwrap_or_else(|_| file.clone())),
             ..host.clone()
         },
         environment,
@@ -379,7 +386,8 @@ fn push_option(args: &mut Vec<String>, option: &str, value: &str) {
 /// The key file as the argument of `-i`, which the client does not split
 /// but expands: `%` is doubled (`%%` is a `%`). A path with `${`, which the
 /// client would take for a variable and cannot be told not to, is not
-/// passed: the client then offers its default identities.
+/// passed, and the session ends before the client starts (`prepare`): the
+/// client would otherwise offer its default identities.
 fn identity_argument(path: &Path) -> Option<String> {
     let text = path.to_string_lossy();
     (!text.contains("${")).then(|| text.replace('%', "%%"))
@@ -518,6 +526,16 @@ async fn prepare(
 ) -> Result<(PrivateFolder, LocalTarget), CloseReason> {
     let failed = |reason: String| CloseReason::Failed(OpenError::KnownHosts(reason));
     let host = &target.host;
+    if let Some(file) = &host.identity_file {
+        if identity_argument(file).is_none() {
+            // Left out, the client would offer its default keys and the
+            // agent's instead of the profile's: not what the user chose.
+            return Err(CloseReason::Failed(OpenError::Connect(format!(
+                "the credential profile's key file {} has \"${{\" in its path, which the system's ssh client reads as a variable: move or rename the key file",
+                file.display()
+            ))));
+        }
+    }
     let alias = host_key_alias(&host.host);
     let read = |error: crate::known_hosts::KnownHostsError| failed(error.to_string());
     let mut trusted = known_hosts.trusted(&host.host, host.port).map_err(read)?;
@@ -592,11 +610,14 @@ async fn prepare(
                     port: host.port,
                     key: HostKey::of(&key),
                     stored: Vec::new(),
-                    certificate: (!authorities.is_empty()).then(|| {
-                        "the device presented a plain key, or a certificate the trusted authorities do not vouch for"
-                            .into()
-                    }),
+                    // The fetch writes a certificate's key only when the
+                    // authorities do not vouch for it; which of the two the
+                    // device presented is not known here.
+                    certificate: None,
                     moved: None,
+                    unvouched: !authorities.is_empty(),
+                    cannot_remember: crate::known_hosts::not_rememberable(&host.host)
+                        .map(Into::into),
                 };
                 let decision = tokio::select! {
                     decision = asker.ask(question) => decision,
