@@ -56,6 +56,7 @@ fn host_at(host: &str, port: u16) -> SystemSshHost {
         port,
         username: Some("admin".into()),
         identity_file: None,
+        jumps: None,
     }
 }
 
@@ -730,6 +731,7 @@ async fn an_old_devices_key_is_asked_about_and_then_accepted_by_the_installed_cl
             port: device.port(),
             username: Some("admin".into()),
             identity_file: Some(keys.path().join("no_such_key")),
+            jumps: None,
         },
         vec![(
             "SSH_AUTH_SOCK".into(),

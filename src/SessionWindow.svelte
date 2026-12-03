@@ -1103,6 +1103,13 @@
                   if (await ask(tab, { kind: "passwordLogin", reason }))
                     closeNow(tab);
                 }}
+            onsystemssh={record.host === null
+              ? undefined
+              : async () => {
+                  // The main window opens the system ssh tab (#129); this
+                  // failed tab goes.
+                  if (await ask(tab, { kind: "systemSsh" })) closeNow(tab);
+                }}
             moves={movesOf(tab)}
             windowQuestion={windowQuestionOf(tab)}
           />

@@ -318,7 +318,10 @@ export type MainRequest =
   | { kind: "passwordLogin"; reason: string }
   | { kind: "connect" }
   /** Open the host's Files tab, which lives in the main window (#103). */
-  | { kind: "files" };
+  | { kind: "files" }
+  /** Open the host with the system's ssh client, in the main window
+   * (#129): the app's SSH could not negotiate with the device. */
+  | { kind: "systemSsh" };
 
 /** Asks the main window to do `request` for the session of this session
  * window's tab `tab`; the main window comes forward. */

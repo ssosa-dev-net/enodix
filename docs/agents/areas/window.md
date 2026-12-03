@@ -1038,7 +1038,7 @@ split-right|split-down|close-pane` (new tab and multi-send only where
   }` to that window and focuses it; `session_snippet_expand { id, name,
   answers }` (lib.rs) fills a snippet from the record's `host_in` the open
   workspace; `main_window_request { tab, request }` (session windows;
-  `request` `{kind: details}` or `{kind: passwordLogin, reason}`; refused
+  `request` `{kind: details}` or `{kind: passwordLogin, reason}`, and since #129 `{kind: systemSsh}` (the main window opens the system ssh tab; the asking window closes its failed tab, `sessions.md`); refused
   unless the record's `host_in` the open workspace, so the asking tab
   stays) emits `main-window-request` (the request, the session's record
   and that host) to main and focuses it. `Windows::session_of(window,

@@ -91,9 +91,9 @@ pub use serial::{
 pub(crate) use ssh::JumpConnections;
 pub use system_ssh::{
     ask_client_algorithms, filter_known_algorithms, host_key_alias, legacy_options, sweep_stale,
-    system_ssh_target, ClientAlgorithms, SystemSshHost, SystemSshTarget, FALLBACK_HOST_KEY_ALIAS,
-    KNOWN_HOSTS_FILE, NO_IDENTITY_FILE, PRIVATE_FOLDER_LOCK, PRIVATE_FOLDER_PREFIX, SCANNED_FILE,
-    SYSTEM_SSH_PROGRAM, SYSTEM_SSH_WARNING,
+    system_ssh_target, ClientAlgorithms, SystemSshHost, SystemSshJumps, SystemSshTarget,
+    FALLBACK_HOST_KEY_ALIAS, KNOWN_HOSTS_FILE, NO_IDENTITY_FILE, PRIVATE_FOLDER_LOCK,
+    PRIVATE_FOLDER_PREFIX, SCANNED_FILE, SYSTEM_SSH_PROGRAM, SYSTEM_SSH_WARNING,
 };
 
 /// Identifies one session within its [`SessionManager`].

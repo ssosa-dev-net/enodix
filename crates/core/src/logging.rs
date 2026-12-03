@@ -1357,7 +1357,11 @@ impl LogDetails {
                     "system ssh",
                     format!("{}:{}", system.host.host, system.host.port),
                     system.host.host.clone(),
-                    Vec::new(),
+                    system
+                        .host
+                        .jumps
+                        .as_ref()
+                        .map_or_else(Vec::new, |via| jumps(&via.jump_hosts)),
                     system.host.username.clone(),
                 )
             }

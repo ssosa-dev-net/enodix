@@ -958,7 +958,9 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   the client's environment and clears none), so the step checks that the
   tab opens in place, marked Insecure, checks the host-key card (#129) only
   when `ssh -V` runs (`systemSshRuns`, else a SKIPPED note), and `leaveShown` leaves it by Disconnect or, once it has
-  ended, by its own New connection; writable: `out/`.
+  ended, by its own New connection (the same for the stand-in behind a jump
+  host and `systemSshFromSessionWindow`, #129 part 3, `sessions.md`);
+  writable: `out/`.
   The logon command (`sandbox-inside.ps1`, run as `WDAGUtilityAccount`, an
   administrator, elevated, no UAC) copies the app and the server to
   `C:\enodix` (the smoke writes beside the app), puts the fixture keys at

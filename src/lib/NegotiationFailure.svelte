@@ -76,7 +76,9 @@
       {/each}
     </dl>
     <div class="actions">
-      {#if onsystemssh && failure.unsupported}
+      <!-- Not for a jump host: the system ssh goes through the app's own
+           connections to the jump hosts (#129), which fail the same way. -->
+      {#if onsystemssh && failure.unsupported && !failure.jumpHost}
         <button
           data-system-ssh
           title="Opens a local shell running the system's ssh with the outdated algorithms allowed. The app checks its host key, and logs it as any session."

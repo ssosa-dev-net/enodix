@@ -440,6 +440,10 @@ pub(super) enum MainRequest {
     Connect,
     /// Open its host's Files tab (#103), which lives in the main window.
     Files,
+    /// Open its host with the system's ssh client (#129): the app's SSH
+    /// could not negotiate with the device. The tab opens in the main
+    /// window; the asking window closes its own.
+    SystemSsh,
 }
 
 /// A request, with the session's record, as the main window is told it.

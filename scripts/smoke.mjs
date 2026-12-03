@@ -3986,6 +3986,7 @@ async function main() {
   await crashedSessionWindow({ evaluate, devtools, step });
 
   await hungSessionWindow({ evaluate, devtools, step });
+  await systemSshFromSessionWindow({ evaluate, devtools, step });
 
   await webLinks({ evaluate, text, screenshot, step });
 
@@ -9194,6 +9195,143 @@ async function hungSessionWindow({ evaluate, devtools, step }) {
   );
   step(
     "a session window's page hung for good: Bring them here took its session into the main window, connected, saying earlier output was lost, and taking typing; the hung window closed",
+  );
+}
+
+/**
+ * "Open with the system ssh" in a session window too (#129): a tab that
+ * failed against the stand-in that offers only algorithms the app lacks
+ * is moved to a window of its own, where its card offers the button. The
+ * main window opens the system ssh tab, and the window's own tab goes (its
+ * last: the window closes). After hungSessionWindow, so that the session
+ * windows sessionWindows names by label are not shifted.
+ */
+async function systemSshFromSessionWindow({ evaluate, devtools, step }) {
+  // At the workspace's root: the Lab folder of the earlier parts is gone by
+  // now. Removed again however the step ends.
+  const file = join(workspace, "ancient-win.yaml");
+  writeFileSync(
+    file,
+    `name: ancient-win\naddress: 127.0.0.1\nport: ${UNSUPPORTED_PORT}\ncredential_profile: agent-login\n`,
+  );
+  try {
+    await systemSshFromSessionWindowSteps({ evaluate, devtools, step });
+  } finally {
+    rmSync(file, { force: true });
+  }
+}
+
+async function systemSshFromSessionWindowSteps({ evaluate, devtools, step }) {
+  const json = (value) => JSON.stringify(value);
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const known = new Set((await tabsIn(evaluate)).map((each) => each.id));
+  await pressIn(devtools, "k", "KeyK", 75, 2);
+  await until("the palette", () => exists("input[name=palette-query]"));
+  await paletteChoose(evaluate, "ancient-win", '[data-hit="ancient-win.yaml"]');
+  const failed = await until("ancient-win failed", async () =>
+    (await tabsIn(evaluate)).find(
+      (each) =>
+        !known.has(each.id) &&
+        each.name === "ancient-win" &&
+        each.state === "disconnected",
+    ),
+  );
+  const failedSlot = `.slot[data-tab="${failed.id}"]`;
+  await mouseClick(evaluate, `[data-tab-bar] [data-tab="${failed.id}"]`);
+  await until("ancient-win shown with its card", () =>
+    exists(
+      `${failedSlot}[data-active] [data-negotiation-failure=unsupported] [data-system-ssh]`,
+    ),
+  );
+  const before = new Set(await sessionWindowLabels());
+  await sessionAction(evaluate, "open-in-window", SHOWN_SESSION);
+  const label = await until("the new session window", async () =>
+    (await sessionWindowLabels()).find((each) => !before.has(each)),
+  );
+  const window = await connectWindow(label);
+  const button = "[data-negotiation-failure=unsupported] [data-system-ssh]";
+  await until("the card's system ssh button in the session window", () =>
+    window.evaluate(`!!document.querySelector(${json(button)})`),
+  );
+  if (!systemSshOnPath()) {
+    console.log(
+      "SKIPPED: no ssh client on the PATH, so the system ssh is not opened from a session window",
+    );
+    await closeWithButton(window.evaluate);
+    window.devtools.close();
+    await until(
+      "the session window closed",
+      async () => !(await windowOpen(label)),
+    );
+    return;
+  }
+  const inMain = new Set((await tabsIn(evaluate)).map((each) => each.id));
+  await mouseClick(window.evaluate, button, { mayClose: true });
+  window.devtools.close();
+  await until(
+    "the session window closed with its last tab",
+    async () => !(await windowOpen(label)),
+  );
+  const opened = await until(
+    "the system ssh tab in the main window",
+    async () =>
+      (await tabsIn(evaluate)).find(
+        (each) => !inMain.has(each.id) && each.name === "ancient-win",
+      ),
+  ).catch(async (error) =>
+    fail(
+      `${error.message}: the main window shows ${json(await tabsIn(evaluate))}`,
+    ),
+  );
+  const slot = `.slot[data-tab="${opened.id}"]`;
+  await mouseClick(evaluate, `[data-tab-bar] [data-tab="${opened.id}"]`);
+  await until("the system ssh tab shown", () => exists(`${slot}[data-active]`));
+  await until("the system ssh tab marked Insecure", async () =>
+    evaluate(
+      `document.querySelector(${json(`${slot} [data-insecure]`)})?.textContent.trim() === "Insecure"`,
+    ),
+  );
+  if (!(await exists(`${slot} [data-session-protocol=local]`)))
+    fail("the tab opened from the session window is not the system ssh tab");
+  if (systemSshRuns()) {
+    // The client fetched the stand-in's key: no to it ends the tab.
+    await until(
+      "the stand-in's host key asked about",
+      () =>
+        exists(
+          `${slot} [data-host-key=first-use] [data-decision=cancel]:not(:disabled)`,
+        ),
+      30_000,
+    );
+    await mouseClick(evaluate, `${slot} [data-decision=cancel]`);
+  } else {
+    console.log(
+      "SKIPPED: the ssh client on the PATH does not run here (ssh -V fails), so its host-key card is not checked from a session window",
+    );
+    // Ended by hand if the client has not ended by itself.
+    const state = (await tabsIn(evaluate)).find(
+      (each) => each.id === opened.id,
+    )?.state;
+    if (state !== "disconnected")
+      await sessionAction(evaluate, "disconnect", SHOWN_SESSION).catch(
+        () => {},
+      );
+  }
+  await until(
+    "the system ssh tab ended",
+    async () =>
+      (await tabsIn(evaluate)).find((each) => each.id === opened.id)?.state ===
+      "disconnected",
+    30_000,
+  );
+  await mouseClick(
+    evaluate,
+    `[data-tab-bar] [data-tab="${opened.id}"] [data-tab-close]`,
+  );
+  await until("the system ssh tab closed", async () => !(await exists(slot)));
+  step(
+    "a tab that failed for unsupported algorithms, moved to a session window, offered Open with the system ssh there: the main window opened the system ssh tab, marked Insecure, and the session window closed with its last tab",
   );
 }
 
@@ -18594,6 +18732,119 @@ async function screensOf080({
     "ancient-sw gone from the tree",
     async () => !(await exists(ancientRow)),
   );
+
+  // ---- The same stand-in behind a jump host (#129): no longer refused.
+  // The app connects the jump host (the test server, with the agent
+  // profile) itself and tunnels the client to the device through it; the
+  // stand-in's key is asked about through the tunnel, and Cancel keeps the
+  // client from connecting.
+  const ancientBastion = await labHost("ancient-bastion");
+  const behind = join(workspace, "Lab", "ancient-behind.yaml");
+  writeFileSync(
+    behind,
+    `name: ancient-behind\naddress: 127.0.0.1\nport: ${UNSUPPORTED_PORT}\ncredential_profile: agent-login\njump_host: Lab/ancient-bastion.yaml\n`,
+  );
+  const behindRow = 'nav [data-host="Lab/ancient-behind.yaml"]';
+  await until("ancient-behind in the tree", () => exists(behindRow));
+  await doubleClick(behindRow);
+  await until(
+    "the unsupported failure behind the jump host",
+    async () =>
+      (await exists(`${card} [data-system-ssh]`)) ||
+      Promise.reject(
+        new Error(
+          `the pane shows ${JSON.stringify((await text(".centre")).slice(0, 300))}`,
+        ),
+      ),
+    30_000,
+  );
+  if (systemSshOnPath()) {
+    await mouseClick(evaluate, `${card} [data-system-ssh]`);
+    await until(
+      "the system ssh tab behind the jump host",
+      async () =>
+        (await exists(shown("[data-session-protocol=local]"))) ||
+        Promise.reject(
+          new Error(
+            `the pane shows ${JSON.stringify((await text(".centre")).slice(0, 300))}`,
+          ),
+        ),
+      45_000,
+    );
+    await until(
+      "the Insecure marker behind the jump host",
+      async () => (await text(shown("[data-insecure]"))).trim() === "Insecure",
+    );
+    // The header names the jump host once the host's settings are read
+    // (as for an SSH tab); it needs no working client.
+    await until(
+      "the system ssh tab saying it goes through ancient-bastion",
+      () =>
+        exists(shown('[data-session-jump-host="Lab/ancient-bastion.yaml"]')),
+    ).catch(async (error) =>
+      fail(
+        `${error.message}: the pane shows ${JSON.stringify((await text(".centre")).slice(0, 300))}`,
+      ),
+    );
+    if (systemSshRuns()) {
+      const behindCard = shown("[data-host-key=first-use]");
+      await until(
+        "the stand-in's host key asked about through the jump host",
+        async () =>
+          (await exists(
+            `${behindCard} [data-decision=cancel]:not(:disabled)`,
+          )) ||
+          Promise.reject(
+            new Error(
+              `the pane shows ${JSON.stringify((await text(".centre")).slice(0, 300))}`,
+            ),
+          ),
+        30_000,
+      );
+      const asked = await text(behindCard);
+      if (!asked.includes("ssh-rsa") || !asked.includes("SHA256:")) {
+        fail(
+          `the host-key card behind the jump host lacks the type or fingerprint: ${asked}`,
+        );
+      }
+      await screenshot("system-ssh-jump-host");
+      await mouseClick(evaluate, `${behindCard} [data-decision=cancel]`);
+      await until(
+        "the refused key said in the system ssh tab behind the jump host",
+        async () =>
+          `${await status()} ${await text(".centre")}`.includes(
+            "host key was not trusted",
+          ) ||
+          Promise.reject(
+            new Error(`the status says ${JSON.stringify(await status())}`),
+          ),
+      );
+      step(
+        "a host behind a jump host opened with the system ssh: the app went through the jump host, the tab said so and was marked Insecure, the device's key was asked about through the tunnel, and Cancel kept the client from connecting",
+      );
+    } else {
+      await screenshot("system-ssh-jump-host");
+      step(
+        "a host behind a jump host opened with the system ssh, marked Insecure and saying it goes through the jump host",
+      );
+      console.log(
+        "SKIPPED: the ssh client on the PATH does not run here (ssh -V fails), so the key fetched through the jump host is not checked",
+      );
+    }
+    await leaveShown();
+  } else {
+    console.log(
+      "SKIPPED: no ssh client on the PATH, so the system ssh is not opened through a jump host",
+    );
+    await clickButton(evaluate, "New connection", card);
+    await until("the connect view", () => exists(".slot.connect"));
+  }
+  rmSync(behind);
+  await until(
+    "ancient-behind gone from the tree",
+    async () => !(await exists(behindRow)),
+  );
+  await removeHost(ancientBastion);
 
   // ---- A group exchange whose group is too small (#83): the card names
   // the size the device sent, and offers the system's ssh client.

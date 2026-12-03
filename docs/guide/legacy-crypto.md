@@ -115,10 +115,10 @@ In order of preference:
    with the outdated algorithms allowed, and the header shows an
    **Insecure** marker. This is not an enodix SSH session: enodix does
    not use the credential profile's password (you type it in the
-   terminal; only the profile's username and key file are passed) or go through jump
-   hosts (a host behind one is refused). It is as insecure as the
-   algorithms the device forces on it. The button is in the main
-   window's tabs, not in a session window. The tab is logged like any
+   terminal; only the profile's username and key file are passed). It is
+   as insecure as the algorithms the device forces on it. The button is
+   in a session window's tabs too: there it opens the tab in the main
+   window, and the failed tab in the session window closes. The tab is logged like any
    session when the host's logging is on (see
    [Session logs](sessions.md#session-logs)): the log's header says
    `Protocol: system ssh` and names the client as insecure, and the password
@@ -177,6 +177,33 @@ In order of preference:
    on `PubkeyAcceptedAlgorithms +ssh-dss` for the host; that no longer
    applies, so such a key is not offered. Use a password, an RSA key, or
    a session started by hand.
+
+   **A host behind jump hosts is reached through them.** The computer's
+   `ssh` does not connect to the jump hosts: enodix does, with its own SSH,
+   exactly as for an SSH session through them. Each jump host's key is
+   checked against enodix's list (a new one is asked about in the tab, a
+   revoked one is refused), and each logs in with its own credential
+   profile, or asks for its login in the tab. enodix then opens a tunnel:
+   a new port on `127.0.0.1` that takes one connection, which the last
+   jump host carries to the device; the port stays held, accepting nothing
+   else, until that connection ends. The client connects to that port and
+   checks the device's key (by the device's name, not by `127.0.0.1`), as
+   above. Only the leg from the last jump host to the device uses the
+   outdated algorithms. A jump host that cannot reach the device ends the
+   tab with a message that names it, before the client starts, and the
+   tab's header names the jump host as for an SSH session. The log's
+   header lists the jump hosts.
+
+   The tunnel's port is reachable from your computer only, but by any
+   program on it, of your account or another, for the moment between
+   opening and the client's connection: a program that connected first
+   would get the one connection to the device instead (it skips the jump
+   hosts' logins, not the device's), and the tab's client would then be
+   refused and say so. enodix does not yet check that the connection comes
+   from your own account, which matters on a computer others log in to. The port and the jump hosts' connections close when
+   the tab's session ends. When the jump host itself is the one that
+   offers only unsupported algorithms, the button is not offered: enodix
+   connects the jump hosts itself, and would fail the same way.
 
    The keys are written for each session into a new folder in your
    temporary folder that only your account can open, and removed when

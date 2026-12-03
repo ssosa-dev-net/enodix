@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::session::{
     AgentKeyChoice, JumpHost, KeyOwner, SerialTarget, SshAgent, SshAuth, SshTarget, SystemSshHost,
-    TelnetTarget, DEFAULT_SSH_PORT,
+    SystemSshJumps, TelnetTarget, DEFAULT_SSH_PORT,
 };
 use crate::workspace::{Folder, HostId, JumpChainError, Protocol, ResolvedHost, Workspace};
 
@@ -1006,16 +1006,18 @@ impl<'a> Profiles<'a> {
     /// port (SSH's default when nothing sets one) and the username of its
     /// credential profile, if it has a usable one, with the profile's key
     /// file if it logs in with one (#129). Never a secret: the client asks
-    /// for the password or passphrase itself. Jump hosts are not followed,
-    /// so a host that has one is refused rather than reached around it.
+    /// for the password or passphrase itself. A host behind jump hosts has
+    /// them (as [`Self::jump_hosts`]: each logs in with its own profile),
+    /// which the app connects itself and tunnels the client through.
     pub fn system_ssh_host(&self, id: &HostId) -> Result<SystemSshHost, ProfileError> {
         let host = self.resolve(id)?;
-        if let Some(jump) = self.workspace.jump_chain(&host)?.last() {
-            return Err(ProfileError::Invalid(format!(
-                "{id} is reached through the jump host {}: the system's ssh client would skip it",
-                jump.host.id
-            )));
-        }
+        let jump_hosts = self.jump_hosts(id)?;
+        let jumps = (!jump_hosts.is_empty()).then(|| SystemSshJumps {
+            jump_hosts,
+            connect_timeout: std::time::Duration::from_secs(
+                host.settings.connect_timeout.value.into(),
+            ),
+        });
         let profile = match host.settings.credential_profile.as_ref() {
             Some(named) => self.profile(&named.value)?,
             None => None,
@@ -1031,6 +1033,7 @@ impl<'a> Profiles<'a> {
                 .map(|profile| profile.username.clone())
                 .filter(|name| !name.is_empty()),
             identity_file,
+            jumps,
         })
     }
 

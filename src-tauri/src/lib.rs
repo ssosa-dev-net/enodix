@@ -3552,12 +3552,23 @@ async fn session_open(
                 .system_ssh_host(&id)
                 .map_err(|error| error.to_string())?;
             // Its host key is checked against the app's (#129), asked over
-            // the pane as for an SSH session when there is none yet.
+            // the pane as for an SSH session when there is none yet. A host
+            // behind jump hosts is reached through a tunnel the session
+            // opens over them, with the app's own SSH.
+            let jump_host = host
+                .jumps
+                .as_ref()
+                .and_then(|jumps| jumps.jump_hosts.last())
+                .map(|jump| jump.name.clone());
             let target =
                 SessionTarget::SystemSsh(system_ssh_target(None, &host, environment, &client));
-            let record = SessionRecord::for_host(workspace, &id, Transport::Local, &name, &title)
-                .unwrap_or_else(|| SessionRecord::new(&name, &title))
-                .insecure(SYSTEM_SSH_WARNING);
+            let mut record =
+                SessionRecord::for_host(workspace, &id, Transport::Local, &name, &title)
+                    .unwrap_or_else(|| SessionRecord::new(&name, &title))
+                    .insecure(SYSTEM_SSH_WARNING);
+            // The header says which jump host it goes through, as an SSH
+            // session's does.
+            record.jump_host = jump_host;
             // Logged like any session (#129, #151): what the terminal shows.
             // The target gives the header the host's address and port, the
             // protocol "system ssh" and the client it runs.
