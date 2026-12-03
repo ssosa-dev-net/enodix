@@ -9207,22 +9207,28 @@ async function hungSessionWindow({ evaluate, devtools, step }) {
  * windows sessionWindows names by label are not shifted.
  */
 async function systemSshFromSessionWindow({ evaluate, devtools, step }) {
-  const json = (value) => JSON.stringify(value);
-  const exists = (selector) =>
-    evaluate(`!!document.querySelector(${json(selector)})`);
-  const file = join(workspace, "Lab", "ancient-win.yaml");
+  // At the workspace's root: the Lab folder of the earlier parts is gone by
+  // now. Removed again however the step ends.
+  const file = join(workspace, "ancient-win.yaml");
   writeFileSync(
     file,
     `name: ancient-win\naddress: 127.0.0.1\nport: ${UNSUPPORTED_PORT}\ncredential_profile: agent-login\n`,
   );
+  try {
+    await systemSshFromSessionWindowSteps({ evaluate, devtools, step });
+  } finally {
+    rmSync(file, { force: true });
+  }
+}
+
+async function systemSshFromSessionWindowSteps({ evaluate, devtools, step }) {
+  const json = (value) => JSON.stringify(value);
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
   const known = new Set((await tabsIn(evaluate)).map((each) => each.id));
   await pressIn(devtools, "k", "KeyK", 75, 2);
   await until("the palette", () => exists("input[name=palette-query]"));
-  await paletteChoose(
-    evaluate,
-    "ancient-win",
-    '[data-hit="Lab/ancient-win.yaml"]',
-  );
+  await paletteChoose(evaluate, "ancient-win", '[data-hit="ancient-win.yaml"]');
   const failed = await until("ancient-win failed", async () =>
     (await tabsIn(evaluate)).find(
       (each) =>
@@ -9258,7 +9264,6 @@ async function systemSshFromSessionWindow({ evaluate, devtools, step }) {
       "the session window closed",
       async () => !(await windowOpen(label)),
     );
-    rmSync(file);
     return;
   }
   const inMain = new Set((await tabsIn(evaluate)).map((each) => each.id));
@@ -9304,6 +9309,14 @@ async function systemSshFromSessionWindow({ evaluate, devtools, step }) {
     console.log(
       "SKIPPED: the ssh client on the PATH does not run here (ssh -V fails), so its host-key card is not checked from a session window",
     );
+    // Ended by hand if the client has not ended by itself.
+    const state = (await tabsIn(evaluate)).find(
+      (each) => each.id === opened.id,
+    )?.state;
+    if (state !== "disconnected")
+      await sessionAction(evaluate, "disconnect", SHOWN_SESSION).catch(
+        () => {},
+      );
   }
   await until(
     "the system ssh tab ended",
@@ -9317,7 +9330,6 @@ async function systemSshFromSessionWindow({ evaluate, devtools, step }) {
     `[data-tab-bar] [data-tab="${opened.id}"] [data-tab-close]`,
   );
   await until("the system ssh tab closed", async () => !(await exists(slot)));
-  rmSync(file);
   step(
     "a tab that failed for unsupported algorithms, moved to a session window, offered Open with the system ssh there: the main window opened the system ssh tab, marked Insecure, and the session window closed with its last tab",
   );
