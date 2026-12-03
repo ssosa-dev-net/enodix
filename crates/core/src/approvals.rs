@@ -144,6 +144,20 @@ pub struct ProxyCommandKey {
     #[serde(default)]
     pub sha256: String,
     pub args: Vec<String>,
+    /// The existing files its arguments name (a script an interpreter
+    /// runs), each with the hash of its bytes, in argument order: a file
+    /// changed since asks again.
+    #[serde(default)]
+    pub files: Vec<ArgumentFile>,
+}
+
+/// A file a proxy command's argument names, as an approval covers it: its
+/// real path (symbolic links followed) and the SHA-256 of its bytes (as
+/// [`ProxyCommandKey::sha256`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgumentFile {
+    pub path: String,
+    pub sha256: String,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]

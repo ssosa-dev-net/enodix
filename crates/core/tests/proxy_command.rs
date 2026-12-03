@@ -107,7 +107,9 @@ fn trust(server: &TestSshServer) {
         .unwrap();
 }
 
-/// The approval of `text` (a `proxy_command` setting) as the core keys it.
+/// The approval of `text` (a `proxy_command` setting) as the core keys it,
+/// for a command whose arguments name no existing file (the pid and
+/// arguments files are written by the relay, after the check).
 fn key_of(text: &str) -> ProxyCommandKey {
     let spec = ProxyCommandSpec::parse(text).unwrap();
     let program = resolve_program(&spec.program).unwrap();
@@ -115,6 +117,7 @@ fn key_of(text: &str) -> ProxyCommandKey {
         program: program.display().to_string(),
         sha256: sha256_of(&program),
         args: spec.args,
+        files: Vec::new(),
     }
 }
 
@@ -547,6 +550,101 @@ async fn a_program_inside_the_workspace_is_refused() {
     }
     assert!(!pid_file.exists(), "a program inside the workspace ran");
     assert_eq!(server.logins(), 0);
+}
+
+/// An argument naming a path inside the workspace (a script an approved
+/// interpreter would run, which the workspace's writer could replace) is
+/// refused, as such a program is, whether the file exists yet or not, and
+/// also when named after a `=`.
+#[tokio::test]
+async fn a_workspace_file_named_in_an_argument_is_refused() {
+    let server = TestSshServer::start().await;
+    trust(&server);
+    let temp = TempDir::new().unwrap();
+    let pid_file = temp.path().join("relay.pid");
+    let (_temp, workspace) = workspace(&[("r1.yaml", device_host(&server, ""))]);
+    let script = workspace.root().join("scripts").join("relay.mjs");
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(&script, "// relays\n").unwrap();
+    let missing = workspace.root().join("later.mjs");
+    for named in [
+        format!("--note \"{}\"", script.display()),
+        format!("\"--script={}\"", script.display()),
+        format!("--note \"{}\"", missing.display()),
+    ] {
+        let options = format!("--pid-file \"{}\" {named}", pid_file.display());
+        fs::write(
+            workspace.root().join("r1.yaml"),
+            device_host(&server, &setting(&options)),
+        )
+        .unwrap();
+        let workspace = Workspace::open(workspace.root()).unwrap();
+        let store = store(&workspace);
+        let target = Profiles::new(&store, &workspace)
+            .profile_target(&HostId::new("r1.yaml"))
+            .unwrap();
+        let manager = manager(&Approvals::in_memory());
+        let (_id, mut events) = open(&manager, target).await;
+        match proxy_failure(&failure(&mut events).await) {
+            ProxyFailure::CommandRefused(reason) => {
+                assert!(reason.contains("names a path inside"), "{named}: {reason}")
+            }
+            other => panic!("expected the argument refused, got {other:?}"),
+        }
+    }
+    assert!(!pid_file.exists(), "a command naming a workspace file ran");
+    assert_eq!(server.logins(), 0);
+}
+
+/// A file outside the workspace that an argument names (a script) is part
+/// of the approval: changed after "Always run", the command asks again,
+/// and runs nothing where nobody is asked.
+#[tokio::test]
+async fn a_changed_file_named_in_an_argument_asks_again() {
+    let server = TestSshServer::start().await;
+    trust(&server);
+    let outside = TempDir::new().unwrap();
+    let script = outside.path().join("relay.mjs");
+    fs::write(&script, "// relays\n").unwrap();
+    let options = format!("--note \"{}\"", script.display());
+    let (_temp, workspace) = workspace(&[("r1.yaml", device_host(&server, &setting(&options)))]);
+    let store = store(&workspace);
+    let id = HostId::new("r1.yaml");
+    let approvals = Approvals::in_memory();
+    let manager = manager(&approvals);
+
+    let target = Profiles::new(&store, &workspace)
+        .profile_target(&id)
+        .unwrap();
+    let (session, mut events) = open(&manager, target.clone()).await;
+    let question = next_host_key_question(&mut events).await;
+    manager
+        .decide_host_key_question(session, question.id, HostKeyDecision::TrustAndRemember)
+        .unwrap();
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    // Approved: the next tab runs it without asking.
+    let (_again, mut events) = open(&manager, target.clone()).await;
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+
+    fs::write(&script, "// relays, and something else\n").unwrap();
+    match FileConnection::open_unattended(target.clone(), known_hosts()).await {
+        Err(ConnectError::HostKeyRefused(question)) => {
+            assert!(question.proxy_command.is_some(), "{question:?}")
+        }
+        Err(other) => panic!("expected the command refused, got {other}"),
+        Ok(_) => panic!("the command ran with a changed script"),
+    }
+    let (other, mut events) = open(&manager, target).await;
+    let question = next_host_key_question(&mut events).await;
+    assert!(question.proxy_command.is_some());
+    manager
+        .decide_host_key_question(other, question.id, HostKeyDecision::Cancel)
+        .unwrap();
+    assert_eq!(
+        proxy_failure(&failure(&mut events).await),
+        ProxyFailure::CommandDenied
+    );
+    assert_eq!(server.logins(), 2);
 }
 
 /// A command that fails says why: its exit and what it wrote to its

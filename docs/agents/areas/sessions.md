@@ -3048,10 +3048,18 @@ Part 1 of #133. Part 2 (telnet over TLS) is the next section.
   (`proxyCommands` in `approvals.json`), keyed by `ProxyCommandKey {
   program: resolved full path, sha256: "SHA256:" + the file's hash
   (upper-case hex, colon separated, as `CaFileKey`; an older entry without
-  one reads as `""` and asks again), args: as written }`. The program is
-  hashed (`hash_program`, blocking thread) before the lookup and again
-  just before `start`: a mismatch is `CommandRefused` ("changed since it
-  was checked"), nothing run. `open` checks the
+  one reads as `""` and asks again), args: as written, files:
+  `Vec<ArgumentFile { path, sha256 }>` }`. `fingerprint` (blocking
+  thread) hashes the program and, for each substituted argument, the
+  paths it names (`named_paths`: itself and what follows its first `=`,
+  when absolute, holding `/` or `\`, or existing): one under the refused
+  folders (`real_path`: symbolic links followed, a missing file placed
+  under its deepest existing folder) is `CommandRefused`, an existing
+  file is hashed into `files`. Run before the lookup and again just
+  before `start`: a mismatch is `CommandRefused` ("changed since it was
+  checked"), nothing run. A file the command rewrites each run asks each
+  time (the smoke relay is given its folder, not its log). `open` checks
+  the
   kept approvals, then the tab's answers (`TabAnswers`, in the manager's
   `Entry.proxy_answers`, so they survive reconnects of the tab), then asks
   through the host-key asker with a `HostKeyQuestion` whose `key` is
@@ -3102,7 +3110,9 @@ Part 1 of #133. Part 2 (telnet over TLS) is the next section.
   password asks first, quick connections refuse it, metacharacters and
   the nearer-setting rule, a program replaced at its approved path asking
   again (and refused unattended, nothing started), a program inside the
-  workspace refused though approved. Unit tests in `proxy_command.rs` for
+  workspace refused though approved, an argument naming a workspace file
+  (existing, after `=`, or not yet made) refused, a script outside the
+  workspace changed after Always run asking again (refused unattended). Unit tests in `proxy_command.rs` for
   parsing, substitution (the ASCII allowlist), batch files and the
   workspace's folders. Interface: `HostKeyCheck.test.ts` (the card),
   `SettingsPanel.test.ts` (the field, `proxyCommandProblem`, `proxyOf`,

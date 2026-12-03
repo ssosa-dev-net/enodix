@@ -20313,7 +20313,9 @@ async function telnet({
   // Through a proxy command (#127): a relay run by this Node, asked about
   // first with its exact program and arguments, Cancel focused. Cancel
   // runs nothing; Always run carries the session and is kept; a changed
-  // command asks again.
+  // command asks again. The relay is given its folder, not its log: a
+  // file an argument names is part of the approval, and the log changes
+  // with each run.
   const relayFolder = mkdtempSync(join(osTmpdir(), "enodix-smoke-relay-"));
   const relayScript = join(relayFolder, "relay.mjs");
   const relayLog = join(relayFolder, "started.log");
@@ -20322,8 +20324,9 @@ async function telnet({
     [
       'import { connect } from "node:net";',
       'import { appendFileSync } from "node:fs";',
-      "const [log, host, port] = process.argv.slice(2);",
-      "appendFileSync(log, `${process.pid} ${host}:${port}\\n`);",
+      'import { join } from "node:path";',
+      "const [folder, host, port] = process.argv.slice(2);",
+      'appendFileSync(join(folder, "started.log"), `${process.pid} ${host}:${port}\\n`);',
       "const socket = connect(Number(port), host, () => {",
       "  process.stdin.pipe(socket);",
       "  socket.pipe(process.stdout);",
@@ -20337,7 +20340,7 @@ async function telnet({
     ].join("\n"),
   );
   const relayCommand = (extra) =>
-    `"${process.execPath}" "${relayScript}" "${relayLog}"${extra} %h %p`;
+    `"${process.execPath}" "${relayScript}" "${relayFolder}"${extra} %h %p`;
   const relayHost = (extra) =>
     `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: telnet\nproxy_command: '${relayCommand(extra)}'\n`;
   const relayStarts = () =>
@@ -20359,7 +20362,12 @@ async function telnet({
     const args = await evaluate(
       `[...document.querySelectorAll(${JSON.stringify(`${commandCard} [data-proxy-command-arg]`)})].map((arg) => arg.textContent)`,
     );
-    const expected = [relayScript, relayLog, "127.0.0.1", String(TELNET_PORT)];
+    const expected = [
+      relayScript,
+      relayFolder,
+      "127.0.0.1",
+      String(TELNET_PORT),
+    ];
     if (
       JSON.stringify(args.filter((arg) => arg !== "--again")) !==
       JSON.stringify(expected)

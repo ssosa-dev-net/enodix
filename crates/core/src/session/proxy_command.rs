@@ -44,7 +44,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::process::{ChildStdin, ChildStdout};
 
 use crate::approvals::Approvals;
-pub use crate::approvals::ProxyCommandKey;
+pub use crate::approvals::{ArgumentFile, ProxyCommandKey};
 
 use super::{HostKeyAsker, HostKeyDecision, HostKeyQuestion, OpenError, ProxyFailure, QuestionId};
 
@@ -370,26 +370,119 @@ fn refuse_program(program: &Path, refused: &[PathBuf]) -> Result<(), String> {
                 extension.eq_ignore_ascii_case("bat") || extension.eq_ignore_ascii_case("cmd")
             })
     };
-    let real = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
+    let real = real_path(program);
     if batch(program) || batch(&real) {
         return Err(format!(
             "the program {} is a batch file, which Windows runs through cmd.exe, a shell: name the program it starts instead",
             program.display()
         ));
     }
-    for folder in refused {
-        let Ok(folder) = std::fs::canonicalize(folder) else {
-            continue;
-        };
-        if real.starts_with(&folder) {
-            return Err(format!(
-                "the program {} is inside a folder the workspace holds or names ({}), where whoever writes the workspace could replace it: install it elsewhere",
-                program.display(),
-                folder.display()
-            ));
-        }
+    if let Some(folder) = inside(&real, refused) {
+        return Err(format!(
+            "the program {} is inside a folder the workspace holds or names ({}), where whoever writes the workspace could replace it: install it elsewhere",
+            program.display(),
+            folder.display()
+        ));
     }
     Ok(())
+}
+
+/// `path` with symbolic links followed and `..` resolved: its real path
+/// when it exists, else its deepest existing folder's real path with the
+/// rest put back (so a file not made yet is placed where it would be).
+fn real_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|folder| folder.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let Ok(real) = std::fs::canonicalize(&absolute) {
+        return real;
+    }
+    let mut rest = Vec::new();
+    let mut at = absolute.as_path();
+    while let Some(parent) = at.parent() {
+        if let Some(name) = at.file_name() {
+            rest.push(name.to_owned());
+        }
+        if let Ok(real) = std::fs::canonicalize(parent) {
+            let mut real = real;
+            for name in rest.iter().rev() {
+                real.push(name);
+            }
+            return real;
+        }
+        at = parent;
+    }
+    absolute
+}
+
+/// The first of `folders` (real paths compared) that `real` is in.
+fn inside(real: &Path, folders: &[PathBuf]) -> Option<PathBuf> {
+    folders
+        .iter()
+        .filter_map(|folder| std::fs::canonicalize(folder).ok())
+        .find(|folder| real.starts_with(folder))
+}
+
+/// The paths an argument may name: itself, and what follows its first `=`
+/// (`--script=C:\x\relay.js`), each when it looks like a path (absolute,
+/// or holding a `/` or `\`) or names something that exists.
+fn named_paths(arg: &str) -> Vec<&str> {
+    let looks_like_path = |text: &str| {
+        !text.is_empty()
+            && (Path::new(text).is_absolute()
+                || text.contains(['/', '\\'])
+                || Path::new(text).exists())
+    };
+    let mut paths = Vec::new();
+    if looks_like_path(arg) {
+        paths.push(arg);
+    }
+    if let Some((_, value)) = arg.split_once('=') {
+        if looks_like_path(value) {
+            paths.push(value);
+        }
+    }
+    paths
+}
+
+/// What an approval covers of a command's program and of the files its
+/// arguments name: the program's hash, and each existing file an argument
+/// names with its hash (a script an interpreter runs, a configuration).
+/// Refused: an argument naming a path (existing or not) inside the
+/// workspace's folders, whose writer could replace what it names.
+fn fingerprint(
+    program: &Path,
+    argv: &[String],
+    refused: &[PathBuf],
+) -> Result<(String, Vec<ArgumentFile>), String> {
+    let sha256 = program_hash(program)
+        .map_err(|error| format!("the program could not be read to check it: {error}"))?;
+    let mut files = Vec::new();
+    for arg in argv {
+        for named in named_paths(arg) {
+            let real = real_path(Path::new(named));
+            if let Some(folder) = inside(&real, refused) {
+                return Err(format!(
+                    "the argument {named} names a path inside a folder the workspace holds or names ({}), where whoever writes the workspace could replace it: keep what the command reads elsewhere",
+                    folder.display()
+                ));
+            }
+            if real.is_file() {
+                let sha256 = program_hash(&real).map_err(|error| {
+                    format!("the file {named} could not be read to check it: {error}")
+                })?;
+                files.push(ArgumentFile {
+                    path: real.display().to_string(),
+                    sha256,
+                });
+            }
+        }
+    }
+    Ok((sha256, files))
 }
 
 /// `SHA256:` and the hash of the file at `path`, upper-case hexadecimal,
@@ -415,13 +508,18 @@ fn program_hash(path: &Path) -> io::Result<String> {
     Ok(format!("SHA256:{}", hex.join(":")))
 }
 
-/// [`program_hash`] on a blocking thread.
-async fn hash_program(path: &Path) -> Result<String, String> {
-    let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || program_hash(&path))
+/// [`fingerprint`] on a blocking thread.
+async fn fingerprint_of(
+    program: &Path,
+    argv: &[String],
+    refused: &[PathBuf],
+) -> Result<(String, Vec<ArgumentFile>), String> {
+    let program = program.to_path_buf();
+    let argv = argv.to_vec();
+    let refused = refused.to_vec();
+    tokio::task::spawn_blocking(move || fingerprint(&program, &argv, &refused))
         .await
         .map_err(|error| error.to_string())?
-        .map_err(|error| format!("the program could not be read to check it: {error}"))
 }
 
 /// A proxy command as the user is asked about it, with
@@ -792,13 +890,14 @@ pub(crate) async fn open(
     let argv = spec
         .substitute(host, port, user)
         .map_err(|reason| failed(ProxyFailure::CommandRefused(reason)))?;
-    let sha256 = hash_program(&program)
+    let (sha256, files) = fingerprint_of(&program, &argv, &command.refused_folders)
         .await
-        .map_err(|reason| failed(ProxyFailure::CommandNotStarted(reason)))?;
+        .map_err(|reason| failed(ProxyFailure::CommandRefused(reason)))?;
     let key = ProxyCommandKey {
         program: program.display().to_string(),
         sha256,
         args: spec.args.clone(),
+        files,
     };
     if !command.approvals.proxy_command_approved(&key) {
         let answered = command
@@ -869,14 +968,15 @@ pub(crate) async fn open(
             }
         }
     }
-    // Hashed again just before it starts: a program replaced while the
-    // user was asked (or since the approval was looked up) never runs.
-    let now = hash_program(&program)
+    // Hashed again just before it starts: a program (or a file its
+    // arguments name) replaced while the user was asked, or since the
+    // approval was looked up, never runs.
+    let now = fingerprint_of(&program, &argv, &command.refused_folders)
         .await
-        .map_err(|reason| failed(ProxyFailure::CommandNotStarted(reason)))?;
-    if now != key.sha256 {
+        .map_err(|reason| failed(ProxyFailure::CommandRefused(reason)))?;
+    if now != (key.sha256.clone(), key.files.clone()) {
         return Err(failed(ProxyFailure::CommandRefused(format!(
-            "the program {} changed since it was checked, so it was not run: open the host again to be asked about it as it is now",
+            "the program {} or a file its arguments name changed since it was checked, so it was not run: open the host again to be asked about it as it is now",
             key.program
         ))));
     }

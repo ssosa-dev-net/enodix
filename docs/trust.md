@@ -765,18 +765,26 @@ anything. So:
   uses it; **Run once** and **Cancel** hold for the tab only (a refusal,
   like agent forwarding's, is not asked again in that tab). The approval
   covers the resolved program, the hash of its bytes and the arguments as
-  written (`%h`, `%p`, `%r` and all): a change to any of them (another
-  file put at the same path included), or the same name found elsewhere on
-  the `PATH`, asks again. The program is hashed again just before it
-  starts, and one that changed meanwhile is not run. Nothing is started
-  before the answer.
-- **Never a program the workspace could replace.** A program inside the
+  written (`%h`, `%p`, `%r` and all), and every existing file an argument
+  names (a script an interpreter runs, such as `node relay.mjs`; also a
+  path after `=`, as in `--script=...`), each with the hash of its bytes:
+  a change to any of them (another file put at the same path, an edited
+  script), or the same name found elsewhere on the `PATH`, asks again.
+  The program and those files are hashed again just before it starts, and
+  a command one of whose files changed meanwhile is not run. Nothing is
+  started before the answer. A file the command itself writes each time
+  (a log named in its arguments) therefore asks each time: name its
+  folder instead.
+- **Never a file the workspace could replace.** A program inside the
   workspace's folder, or the log folder it suggests, is refused, approved
   or not (symbolic links followed): whoever writes the workspace could
-  swap it. So is a batch file (`.bat`, `.cmd`, by its path or found
-  through `PATHEXT`): Windows runs it through `cmd.exe`, a shell. The
-  approval does not cover what the program itself reads, such as a script
-  named in its arguments: keep those out of the workspace too.
+  swap it. So is an argument that names a path there, whether the file
+  exists yet or not (an interpreter's script, a configuration): the
+  approved interpreter would run whatever the workspace puts there. So is
+  a batch file (`.bat`, `.cmd`, by its path or found through `PATHEXT`):
+  Windows runs it through `cmd.exe`, a shell. An argument counts as a
+  path when it is absolute, holds a `/` or `\`, or names something that
+  exists.
 - **Nobody is asked where nobody watches.** A job, a config backup, a
   script's tunnel and `enodix-cli` (`run`, `tunnel`) use this computer's
   **Always run** approvals: they run only a command approved so, and

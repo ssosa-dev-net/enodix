@@ -845,8 +845,11 @@ arguments itself, so `|`, `&`, `;`, `<`, `>`, `(`, `)`, `$`, a backquote,
 quotes (`"C:\Program Files\relay\relay.exe" %h %p`); there are no escapes,
 so a Windows path's backslashes stay as written. The program is a full path
 or a bare name found on the `PATH` (never the current folder); a program
-inside the workspace's folder (or its suggested log folder) and a batch file
-(`.bat`, `.cmd`, which run through `cmd.exe`) are refused. A value put in
+inside the workspace's folder (or its suggested log folder), an argument
+naming a path there (a script for an interpreter), and a batch file
+(`.bat`, `.cmd`, which run through `cmd.exe`) are refused. A file outside
+the workspace that an argument names is part of the approval: changed, it
+asks again. A value put in
 for `%h`, `%p` or `%r` must be plain ASCII (a host: letters, digits and
 `. _ : [ ] -`; a port: digits; a user: letters, digits and `. _ @ -`) and
 must not start an argument with `-`; any other is refused rather than
