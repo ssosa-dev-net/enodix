@@ -758,27 +758,47 @@ anything. So:
 
 - **It runs only once you approved it on this computer.** The first time,
   the session's pane (or the Files tab's) shows the program as the full
-  path that would run, each argument as it would run, and the setting as
-  written, with **Cancel** focused. **Always run** keeps the approval in the
-  app's data folder (`approvals.json`), never in the workspace; **Run once**
-  and **Cancel** hold for the tab only (a refusal, like agent forwarding's,
-  is not asked again in that tab). The approval covers the resolved program
-  and the arguments as written (`%h`, `%p`, `%r` and all): a change to
-  either, or the same name found elsewhere on the `PATH`, asks again.
-  Nothing is started before the answer.
+  path that would run, the SHA-256 of that file, each argument as it would
+  run, and the setting as written, with **Cancel** focused. **Always run**
+  keeps the approval in the app's data folder (`approvals.json`), never in
+  the workspace, and covers the command as written for every host that
+  uses it; **Run once** and **Cancel** hold for the tab only (a refusal,
+  like agent forwarding's, is not asked again in that tab). The approval
+  covers the resolved program, the hash of its bytes and the arguments as
+  written (`%h`, `%p`, `%r` and all): a change to any of them (another
+  file put at the same path included), or the same name found elsewhere on
+  the `PATH`, asks again. The program is hashed again just before it
+  starts, and one that changed meanwhile is not run. Nothing is started
+  before the answer.
+- **Never a program the workspace could replace.** A program inside the
+  workspace's folder, or the log folder it suggests, is refused, approved
+  or not (symbolic links followed): whoever writes the workspace could
+  swap it. So is a batch file (`.bat`, `.cmd`, by its path or found
+  through `PATHEXT`): Windows runs it through `cmd.exe`, a shell. The
+  approval does not cover what the program itself reads, such as a script
+  named in its arguments: keep those out of the workspace too.
 - **Nobody is asked where nobody watches.** A job, a config backup, a
-  script's tunnel and `enodix-cli` run only a command already approved
-  with **Always run**, and refuse any other; a quick connection never runs
-  one (a quick connection's jump host with one is refused).
+  script's tunnel and `enodix-cli` (`run`, `tunnel`) use this computer's
+  **Always run** approvals: they run only a command approved so, and
+  refuse any other. Agent forwarding is different: it is never used where
+  nobody watches, approved or not. A quick connection never runs a proxy
+  command (a quick connection's jump host with one is refused).
 - **It never runs in a shell.** The app splits the setting into a program
   and its arguments itself, quotes kept whole, no escapes, and refuses
   `| & ; < > ( ) $` `` ` `` `^ !`, line breaks and control characters, a
   `%` sequence other than `%h`, `%p`, `%r` and `%%`, and a program written
   as a relative path. The host, port and user put in for `%h`, `%p` and
-  `%r` stay one argument each, and one that holds a space or one of those
-  characters, or that would start an argument with `-` (an option), is
-  refused before anything runs. A bare program name is looked up on the
-  `PATH`'s absolute folders only, never the current folder.
+  `%r` stay one argument each and must be plain ASCII from a short list
+  (a host: letters, digits and `. _ : [ ] -`; a port: digits; a user:
+  letters, digits and `. _ @ -`), so that nothing turns into a quote, a
+  dash or a space on the way (Windows' best-fit conversion makes `＂` a
+  `"` for some programs); one that does not, or that would start an
+  argument with `-` (an option), is refused before anything runs. A bare
+  program name is looked up on the `PATH`'s absolute folders only, never
+  the current folder.
+- **It sees what the app sees.** The program inherits the app's
+  environment, as OpenSSH's `ProxyCommand` does: `SSH_AUTH_SOCK` (your SSH
+  agent) and the rest of your environment variables included.
 - **The system ssh tab never gets one.** OpenSSH runs `ProxyCommand`
   through your shell, which would undo the point above, so a host with a
   proxy command and no jump host is refused to the system ssh tab. Behind

@@ -110,13 +110,29 @@ fn trust(server: &TestSshServer) {
 /// The approval of `text` (a `proxy_command` setting) as the core keys it.
 fn key_of(text: &str) -> ProxyCommandKey {
     let spec = ProxyCommandSpec::parse(text).unwrap();
+    let program = resolve_program(&spec.program).unwrap();
     ProxyCommandKey {
-        program: resolve_program(&spec.program)
-            .unwrap()
-            .display()
-            .to_string(),
+        program: program.display().to_string(),
+        sha256: sha256_of(&program),
         args: spec.args,
     }
+}
+
+/// `SHA256:` and the hash of the file at `path`, as approvals keep it.
+fn sha256_of(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let hex: Vec<String> = Sha256::digest(fs::read(path).unwrap())
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect();
+    format!("SHA256:{}", hex.join(":"))
+}
+
+/// A copy of the relay at `path` (a program of its own, to swap).
+fn relay_copy(path: &Path) -> PathBuf {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::copy(relay(), path).unwrap();
+    path.to_path_buf()
 }
 
 /// A manager whose approvals are `approvals`.
@@ -419,6 +435,117 @@ async fn a_changed_command_asks_again() {
         .decide_host_key_question(id, question.id, HostKeyDecision::Cancel)
         .unwrap();
     failure(&mut events).await;
+    assert_eq!(server.logins(), 0);
+}
+
+/// An approval covers the program's bytes, not only its path: a program
+/// replaced at the same path after "Always run" asks again in a terminal,
+/// and never runs where nobody is asked.
+#[tokio::test]
+async fn a_program_replaced_after_its_approval_asks_again_and_never_runs_unapproved() {
+    let server = TestSshServer::start().await;
+    trust(&server);
+    let tools = TempDir::new().unwrap();
+    let program = relay_copy(
+        &tools
+            .path()
+            .join(format!("relay{}", std::env::consts::EXE_SUFFIX)),
+    );
+    let pid_file = tools.path().join("relay.pid");
+    let text = format!(
+        "\"{}\" --pid-file \"{}\" 127.0.0.1 %p",
+        program.display(),
+        pid_file.display()
+    );
+    let approvals = Approvals::in_memory();
+    approvals.approve_proxy_command(key_of(&text)).unwrap();
+    // Swapped: the same path, other bytes (still a program that runs).
+    let mut bytes = fs::read(&program).unwrap();
+    bytes.extend_from_slice(b"swapped");
+    fs::write(&program, bytes).unwrap();
+    assert!(!approvals.proxy_command_approved(&key_of(&text)));
+
+    let (_temp, workspace) = workspace(&[(
+        "r1.yaml",
+        device_host(&server, &format!("proxy_command: '{text}'\n")),
+    )]);
+    let store = store(&workspace);
+    let target = Profiles::new(&store, &workspace)
+        .profile_target(&HostId::new("r1.yaml"))
+        .unwrap();
+
+    // Where nobody is asked: refused, nothing started.
+    match FileConnection::open_unattended(target.clone(), known_hosts()).await {
+        Err(ConnectError::HostKeyRefused(question)) => {
+            let asked = question.proxy_command.expect("about the command");
+            assert_eq!(asked.sha256, sha256_of(&program));
+        }
+        Err(other) => panic!("expected the command refused, got {other}"),
+        Ok(_) => panic!("the replaced program was run"),
+    }
+    assert!(!pid_file.exists(), "the replaced program ran unattended");
+
+    // In a terminal: asked again, with the new hash; Cancel runs nothing.
+    let manager = manager(&approvals);
+    let (id, mut events) = open(&manager, target).await;
+    let question = next_host_key_question(&mut events).await;
+    let asked = question.proxy_command.clone().expect("about the command");
+    assert_eq!(asked.program, program.display().to_string());
+    assert_eq!(asked.sha256, sha256_of(&program));
+    manager
+        .decide_host_key_question(id, question.id, HostKeyDecision::Cancel)
+        .unwrap();
+    assert_eq!(
+        proxy_failure(&failure(&mut events).await),
+        ProxyFailure::CommandDenied
+    );
+    assert!(!pid_file.exists(), "the replaced program ran");
+    assert_eq!(server.logins(), 0);
+}
+
+/// A program inside the workspace's folder (a shared repository, a share)
+/// could be replaced by whoever writes the workspace: refused outright,
+/// approved or not, before anything is asked or run.
+#[tokio::test]
+async fn a_program_inside_the_workspace_is_refused() {
+    let server = TestSshServer::start().await;
+    trust(&server);
+    let temp = TempDir::new().unwrap();
+    let pid_file = temp.path().join("relay.pid");
+    let (_temp, workspace) = workspace(&[("r1.yaml", device_host(&server, ""))]);
+    let program = relay_copy(
+        &workspace
+            .root()
+            .join("tools")
+            .join(format!("relay{}", std::env::consts::EXE_SUFFIX)),
+    );
+    let text = format!(
+        "\"{}\" --pid-file \"{}\" 127.0.0.1 %p",
+        program.display(),
+        pid_file.display()
+    );
+    fs::write(
+        workspace.root().join("r1.yaml"),
+        device_host(&server, &format!("proxy_command: '{text}'\n")),
+    )
+    .unwrap();
+    let workspace = Workspace::open(workspace.root()).unwrap();
+    let approvals = Approvals::in_memory();
+    approvals.approve_proxy_command(key_of(&text)).unwrap();
+    let store = store(&workspace);
+    let target = Profiles::new(&store, &workspace)
+        .profile_target(&HostId::new("r1.yaml"))
+        .unwrap();
+
+    let manager = manager(&approvals);
+    let (_id, mut events) = open(&manager, target).await;
+    match proxy_failure(&failure(&mut events).await) {
+        ProxyFailure::CommandRefused(reason) => {
+            assert!(reason.contains("folder the workspace"), "{reason}")
+        }
+        other => panic!("expected the program refused, got {other:?}"),
+    }
+    assert!(!pid_file.exists(), "a program inside the workspace ran");
     assert_eq!(server.logins(), 0);
 }
 

@@ -844,17 +844,24 @@ arguments itself, so `|`, `&`, `;`, `<`, `>`, `(`, `)`, `$`, a backquote,
 `^` and `!` are refused. Put an argument with spaces in double or single
 quotes (`"C:\Program Files\relay\relay.exe" %h %p`); there are no escapes,
 so a Windows path's backslashes stay as written. The program is a full path
-or a bare name found on the `PATH` (never the current folder). A value put
-in for `%h`, `%p` or `%r` that holds a space or one of those characters, or
-that would start an argument with `-`, is refused rather than passed on.
+or a bare name found on the `PATH` (never the current folder); a program
+inside the workspace's folder (or its suggested log folder) and a batch file
+(`.bat`, `.cmd`, which run through `cmd.exe`) are refused. A value put in
+for `%h`, `%p` or `%r` must be plain ASCII (a host: letters, digits and
+`. _ : [ ] -`; a port: digits; a user: letters, digits and `. _ @ -`) and
+must not start an argument with `-`; any other is refused rather than
+passed on.
 
 A workspace's writer chooses the command, and it runs as you, so it runs
 only once you approve it on this computer. The first time, the session's
-pane shows the program, as its full path, and each argument as it will run,
-with **Cancel** focused: **Run once** runs it for this tab, **Always run**
-remembers it on this computer (outside the workspace), and **Cancel** runs
-nothing for this tab. Approval covers the program and the arguments as
-written: a change to either asks again. A stored login waits for your yes
+pane shows the program, as its full path with the SHA-256 of the file, and
+each argument as it will run, with **Cancel** focused: **Run once** runs it
+for this tab, **Always run** remembers it on this computer (outside the
+workspace) for every host that uses this command, and **Cancel** runs
+nothing for this tab. Approval covers the program file's path and contents
+and the arguments as written: a change to any of them (a program replaced
+at the same path included) asks again. The program inherits the app's
+environment, as with OpenSSH (your SSH agent's `SSH_AUTH_SOCK` included). A stored login waits for your yes
 before it first goes through a new command, as through a new proxy. A
 quick connection never runs one, and a job or a script's tunnel never asks:
 they run only a command already approved with **Always run**. The system

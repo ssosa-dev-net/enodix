@@ -274,6 +274,9 @@ export interface ProxyCommandQuestion {
   command: string;
   /** The program that would run: its full path. */
   program: string;
+  /** `SHA256:` and the hash of the program's bytes (an approval covers
+   * them with the path). */
+  sha256: string;
   /** Its arguments as written (what an approval covers). */
   args: string[];
   /** Its arguments as they would run now (`%h`, `%p`, `%r` replaced). */

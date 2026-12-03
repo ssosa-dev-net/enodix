@@ -840,6 +840,17 @@ impl Workspace {
         &self.root
     }
 
+    /// The folders whoever writes this workspace may write to: its own,
+    /// and the log folder it suggests (relative to its own when written
+    /// so). A proxy command's program is refused there (#127).
+    pub(crate) fn folders_it_controls(&self) -> Vec<PathBuf> {
+        let mut folders = vec![self.root.clone()];
+        if let Some(log_folder) = self.suggested_log_folder() {
+            folders.push(self.root.join(log_folder));
+        }
+        folders
+    }
+
     /// What a credential store keeps this workspace's profiles under: its
     /// identifier ([`Self::id`]), so that they follow the workspace when its
     /// folder moves; until it has one, the folder's full path

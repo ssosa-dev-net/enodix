@@ -3017,11 +3017,19 @@ Part 1 of #133. Part 2 (telnet over TLS) is the next section.
   anywhere, an unclosed quote, `%` in the program, a relative path with a
   separator, a `%` other than `%h %p %r %%`; `PROXY_COMMAND_RULE`).
   `substitute(host, port, user)` keeps each `%x` inside its own argument
-  and refuses an empty value, one with whitespace, control, `REFUSED`,
-  quotes or `%`, and one that starts an argument with `-`. `%r` is `None`
-  in a tunnel with no jump host (refused there if used).
-  `resolve_program`: an absolute path as is, else the `PATH`'s absolute
-  folders (with `PATHEXT` on Windows), never the current folder.
+  and allows only plain ASCII from a list (`allowed_in`: a host
+  `[A-Za-z0-9._:\[\]-]`, a port digits, a user `[A-Za-z0-9._@-]`), so no
+  fullwidth quote or dash reaches a program that Windows' best-fit
+  conversion would turn into `"` or `-` ("WorstFit"; unit test with
+  U+FF02, U+FF0D, U+2212); an empty value and one that starts an argument
+  with `-` are refused. `%r` is `None` in a tunnel with no jump host
+  (refused there if used). `resolve_program`: an absolute path as is,
+  else the `PATH`'s absolute folders (with `PATHEXT` on Windows), never
+  the current folder. `refuse_program` (after resolving, symbolic links
+  followed): a `.bat` or `.cmd` (run through `cmd.exe`), and a program
+  under `ProxyCommand.refused_folders`, which `Profiles::proxy_of` sets to
+  `Workspace::folders_it_controls()` (the root and the suggested
+  `log_folder`).
 - **Types.** `Proxy` is an enum: `Server { address, login }` or
   `Command(ProxyCommand { spec, approvals, answers })` (`PartialEq` on the
   spec only); `Proxy::address()`, `login()`, `login_mut()`, `as_command()`,
@@ -3038,13 +3046,18 @@ Part 1 of #133. Part 2 (telnet over TLS) is the next section.
   host's command hides a folder's proxy. `EffectiveSettings.proxy_command`.
 - **Approval.** `Approvals::proxy_command_approved` / `approve_proxy_command`
   (`proxyCommands` in `approvals.json`), keyed by `ProxyCommandKey {
-  program: resolved full path, args: as written }`. `open` checks the
+  program: resolved full path, sha256: "SHA256:" + the file's hash
+  (upper-case hex, colon separated, as `CaFileKey`; an older entry without
+  one reads as `""` and asks again), args: as written }`. The program is
+  hashed (`hash_program`, blocking thread) before the lookup and again
+  just before `start`: a mismatch is `CommandRefused` ("changed since it
+  was checked"), nothing run. `open` checks the
   kept approvals, then the tab's answers (`TabAnswers`, in the manager's
   `Entry.proxy_answers`, so they survive reconnects of the tab), then asks
   through the host-key asker with a `HostKeyQuestion` whose `key` is
   `{ algorithm: "proxy command", fingerprint: program }` and
-  `proxy_command: Some(ProxyCommandQuestion { command, program, args,
-  argv })`: `TrustOnce` runs it for the tab, `TrustAndRemember` approves
+  `proxy_command: Some(ProxyCommandQuestion { command, program, sha256,
+  args, argv })`: `TrustOnce` runs it for the tab, `TrustAndRemember` approves
   it, `Cancel` is kept as a refusal for the tab (`CommandDenied`). No
   asker, or no answer: `CommandNotApproved`. The manager's `start` gives
   the target's command the manager's approvals and the entry's answers;
@@ -3087,12 +3100,17 @@ Part 1 of #133. Part 2 (telnet over TLS) is the next section.
   stderr in the error, ended with the session (`--linger`) and at the
   connect timeout, a tunnel through it, a changed command before a saved
   password asks first, quick connections refuse it, metacharacters and
-  the nearer-setting rule. Unit tests in `proxy_command.rs` for parsing
-  and substitution. Interface: `HostKeyCheck.test.ts` (the card),
+  the nearer-setting rule, a program replaced at its approved path asking
+  again (and refused unattended, nothing started), a program inside the
+  workspace refused though approved. Unit tests in `proxy_command.rs` for
+  parsing, substitution (the ASCII allowlist), batch files and the
+  workspace's folders. Interface: `HostKeyCheck.test.ts` (the card),
   `SettingsPanel.test.ts` (the field, `proxyCommandProblem`, `proxyOf`,
   `addressChangeText`).
 - **Markers.** The card: `[data-proxy-command]` on the host-key card
-  (aria-label "Proxy command"), `[data-proxy-command-program]`,
+  (aria-label "Proxy command"), `[data-proxy-command-scope]` (Always run
+  covers the command for every host, unattended uses included),
+  `[data-proxy-command-program]`, `[data-proxy-command-sha256]`,
   `[data-proxy-command-args]` (an `ol`, or "none"),
   `[data-proxy-command-arg]` each argument as it will run,
   `[data-proxy-command-setting]` the setting as written; buttons

@@ -984,7 +984,9 @@ impl<'a> Profiles<'a> {
             // computer, in these approvals (a terminal session uses its
             // manager's). It has no login.
             Some(ProxyRoute::Command(spec)) => {
-                let command = crate::session::ProxyCommand::new(spec);
+                // Never a program the workspace's writer could replace.
+                let command = crate::session::ProxyCommand::new(spec)
+                    .refusing_folders(self.workspace.folders_it_controls());
                 return Ok(Some(Proxy::Command(match &self.approvals {
                     Some(approvals) => command.with_approvals(approvals.clone()),
                     None => command,

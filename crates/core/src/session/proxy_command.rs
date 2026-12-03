@@ -6,8 +6,11 @@
 //! A workspace is shared, so a command it names is a program whoever
 //! writes the workspace has this computer run. It runs only once the user
 //! has approved that exact command on this computer: the program's full
-//! path (a bare name found on the `PATH` first) and its arguments as
-//! written ([`ProxyCommandKey`]). "Always" is kept in `approvals.json`, in
+//! path (a bare name found on the `PATH` first), the hash of its bytes
+//! (checked again just before it starts) and its arguments as written
+//! ([`ProxyCommandKey`]). A program inside the workspace's folder, or a
+//! folder the workspace names, is refused, as is a batch file (`cmd.exe`
+//! would run it). "Always" is kept in `approvals.json`, in
 //! the per-user data folder, never in the workspace; "once" and "do not
 //! run" are kept for the tab, as agent forwarding's answers are
 //! ([`TabAnswers`]). Nobody to ask (a script's tunnel, a headless job)
@@ -156,8 +159,9 @@ impl ProxyCommandSpec {
     /// The arguments with `%h`, `%p` and `%r` replaced by `host`, `port`
     /// and `user` (and `%%` by `%`), each staying the one argument it was
     /// in. A value that could be read as something else is refused: one
-    /// holding a space, a control character or a character a shell treats
-    /// specially, or one that starts an argument with `-` (an option).
+    /// holding anything but ASCII letters, digits and the punctuation of
+    /// an address (`. _ : [ ] -`), a port (digits) or a username
+    /// (`. _ @ -`), or one that starts an argument with `-` (an option).
     pub fn substitute(
         &self,
         host: &str,
@@ -171,13 +175,15 @@ impl ProxyCommandSpec {
                     "the proxy command uses {what}, which is empty here"
                 ));
             }
-            if value
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || REFUSED.contains(&c) || c == '%')
-            {
+            // Plain ASCII only, from a list: anything else could become a
+            // quote, a dash or a space on the way to the program (Windows
+            // turns a fullwidth quote or dash into an ASCII one for a
+            // program that reads its arguments in the ANSI code page).
+            if !value.chars().all(|c| allowed_in(what, c)) {
                 return Err(format!(
-                    "the {what} `{}` cannot be given to the proxy command safely",
-                    shown(value)
+                    "the {what} `{}` cannot be given to the proxy command safely: {}",
+                    shown(value),
+                    allowed_text(what)
                 ));
             }
             if at_start && value.starts_with('-') {
@@ -213,6 +219,30 @@ impl ProxyCommandSpec {
                 Ok(out)
             })
             .collect()
+    }
+}
+
+/// Whether `c` may be in the value `%h` (`host`), `%p` (`port`) or `%r`
+/// (`user`) puts in a proxy command: ASCII letters and digits, and only
+/// the punctuation an address, a port or a username needs.
+fn allowed_in(what: &str, c: char) -> bool {
+    match what {
+        "host" => c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '[' | ']' | '-'),
+        "port" => c.is_ascii_digit(),
+        _ => c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '@' | '-'),
+    }
+}
+
+/// What [`allowed_in`] allows, in words.
+fn allowed_text(what: &str) -> &'static str {
+    match what {
+        "host" => {
+            "a host given to a proxy command is made of ASCII letters, digits and . _ : [ ] - only"
+        }
+        "port" => "a port is digits only",
+        _ => {
+            "a username given to a proxy command is made of ASCII letters, digits and . _ @ - only"
+        }
     }
 }
 
@@ -289,6 +319,10 @@ pub struct ProxyCommand {
     pub(crate) approvals: Approvals,
     /// The tab's answers ([`TabAnswers`]).
     pub(crate) answers: TabAnswers,
+    /// Folders a program must not be in: the workspace's, and those it
+    /// names ([`Self::refusing_folders`]). Whoever writes the workspace
+    /// could replace a program there after it was approved.
+    pub(crate) refused_folders: Vec<PathBuf>,
 }
 
 impl PartialEq for ProxyCommand {
@@ -306,6 +340,7 @@ impl ProxyCommand {
             spec,
             approvals: Approvals::in_memory(),
             answers: TabAnswers::default(),
+            refused_folders: Vec::new(),
         }
     }
 
@@ -314,6 +349,79 @@ impl ProxyCommand {
         self.approvals = approvals;
         self
     }
+
+    /// The same command, refused if its program is in one of `folders`
+    /// (or below): the workspace's folder and the folders it names.
+    pub fn refusing_folders(mut self, folders: Vec<PathBuf>) -> Self {
+        self.refused_folders = folders;
+        self
+    }
+}
+
+/// Why `program` (a full path) may not run: a batch file (`.bat`, `.cmd`,
+/// which Windows runs through `cmd.exe`, a shell), or a program in one of
+/// `refused` (the workspace's folders). Both compared after symbolic links
+/// are followed.
+fn refuse_program(program: &Path, refused: &[PathBuf]) -> Result<(), String> {
+    let batch = |path: &Path| {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("bat") || extension.eq_ignore_ascii_case("cmd")
+            })
+    };
+    let real = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
+    if batch(program) || batch(&real) {
+        return Err(format!(
+            "the program {} is a batch file, which Windows runs through cmd.exe, a shell: name the program it starts instead",
+            program.display()
+        ));
+    }
+    for folder in refused {
+        let Ok(folder) = std::fs::canonicalize(folder) else {
+            continue;
+        };
+        if real.starts_with(&folder) {
+            return Err(format!(
+                "the program {} is inside a folder the workspace holds or names ({}), where whoever writes the workspace could replace it: install it elsewhere",
+                program.display(),
+                folder.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `SHA256:` and the hash of the file at `path`, upper-case hexadecimal,
+/// colon separated (as a CA file's).
+fn program_hash(path: &Path) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+    }
+    let hex: Vec<String> = hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect();
+    Ok(format!("SHA256:{}", hex.join(":")))
+}
+
+/// [`program_hash`] on a blocking thread.
+async fn hash_program(path: &Path) -> Result<String, String> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || program_hash(&path))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("the program could not be read to check it: {error}"))
 }
 
 /// A proxy command as the user is asked about it, with
@@ -327,6 +435,9 @@ pub struct ProxyCommandQuestion {
     pub command: String,
     /// The program that would run: its full path.
     pub program: String,
+    /// `SHA256:` and the hash of the program's bytes (what an approval
+    /// covers with the path).
+    pub sha256: String,
     /// Its arguments as written (what an approval covers).
     pub args: Vec<String>,
     /// Its arguments as they would run now, `%h`, `%p` and `%r` replaced.
@@ -676,11 +787,17 @@ pub(crate) async fn open(
     let spec = &command.spec;
     let program = resolve_program(&spec.program)
         .map_err(|reason| failed(ProxyFailure::CommandNotStarted(reason)))?;
+    refuse_program(&program, &command.refused_folders)
+        .map_err(|reason| failed(ProxyFailure::CommandRefused(reason)))?;
     let argv = spec
         .substitute(host, port, user)
         .map_err(|reason| failed(ProxyFailure::CommandRefused(reason)))?;
+    let sha256 = hash_program(&program)
+        .await
+        .map_err(|reason| failed(ProxyFailure::CommandNotStarted(reason)))?;
     let key = ProxyCommandKey {
         program: program.display().to_string(),
+        sha256,
         args: spec.args.clone(),
     };
     if !command.approvals.proxy_command_approved(&key) {
@@ -716,6 +833,7 @@ pub(crate) async fn open(
                     proxy_command: Some(Box::new(ProxyCommandQuestion {
                         command: spec.to_string(),
                         program: key.program.clone(),
+                        sha256: key.sha256.clone(),
                         args: spec.args.clone(),
                         argv: argv.clone(),
                     })),
@@ -750,6 +868,17 @@ pub(crate) async fn open(
                 }
             }
         }
+    }
+    // Hashed again just before it starts: a program replaced while the
+    // user was asked (or since the approval was looked up) never runs.
+    let now = hash_program(&program)
+        .await
+        .map_err(|reason| failed(ProxyFailure::CommandNotStarted(reason)))?;
+    if now != key.sha256 {
+        return Err(failed(ProxyFailure::CommandRefused(format!(
+            "the program {} changed since it was checked, so it was not run: open the host again to be asked about it as it is now",
+            key.program
+        ))));
     }
     let mut stream = start(&program, &argv)
         .await
@@ -943,5 +1072,96 @@ mod tests {
         // Not at the start of an argument, a - is only text.
         let spec = ProxyCommandSpec::parse("relay x%h").unwrap();
         assert_eq!(spec.substitute("-r1", 22, None).unwrap(), ["x-r1"]);
+    }
+
+    /// Characters Windows' best-fit conversion turns into a quote or a
+    /// dash for a program reading its arguments in the ANSI code page
+    /// (fullwidth quotation mark U+FF02, fullwidth hyphen-minus U+FF0D,
+    /// minus sign U+2212) never reach the program: only plain ASCII from a
+    /// list is put in.
+    #[test]
+    fn values_outside_plain_ascii_are_refused() {
+        let spec = ProxyCommandSpec::parse("ssh -W %h:%p bastion -l %r").unwrap();
+        for host in [
+            "\u{FF02}-oProxyCommand=calc",
+            "\u{FF0D}oProxyCommand=calc",
+            "\u{2212}oProxyCommand=calc",
+            "r1\u{FF02}",
+            "r\u{e9}1",
+            "r1/x",
+            "r1\\x",
+            "r1=x",
+        ] {
+            let refused = spec.substitute(host, 22, Some("admin")).unwrap_err();
+            assert!(refused.contains("ASCII letters"), "{host}: {refused}");
+        }
+        for user in [
+            "\u{FF02}admin",
+            "\u{FF0D}l",
+            "\u{2212}l",
+            "ad min",
+            "ad:min",
+            "ad\\min",
+        ] {
+            assert!(
+                spec.substitute("r1", 22, Some(user)).is_err(),
+                "{user} was let through"
+            );
+        }
+        // What an address, a port and a username are made of passes.
+        assert_eq!(
+            spec.substitute("[2001:db8::1]", 830, Some("ops.admin@corp_1-x"))
+                .unwrap(),
+            [
+                "-W",
+                "[2001:db8::1]:830",
+                "bastion",
+                "-l",
+                "ops.admin@corp_1-x"
+            ]
+        );
+        assert!(spec.substitute("r1.example-2_x", 22, Some("a")).is_ok());
+        // A leading - is still refused, whatever it is made of.
+        assert!(spec.substitute("-r1", 22, Some("a")).is_err());
+    }
+
+    /// A batch file runs through `cmd.exe` (a shell) on Windows: refused,
+    /// whatever its case, here by its full path (a name found through
+    /// `PATHEXT` is refused the same way, once resolved).
+    #[test]
+    fn batch_files_are_refused() {
+        let temp = tempfile::TempDir::new().unwrap();
+        for name in ["relay.bat", "relay.CMD", "relay.Cmd"] {
+            let path = temp.path().join(name);
+            std::fs::write(&path, "@echo off\n").unwrap();
+            let refused = refuse_program(&path, &[]).unwrap_err();
+            assert!(refused.contains("cmd.exe"), "{refused}");
+        }
+        let program = temp.path().join("relay.exe");
+        std::fs::write(&program, "x").unwrap();
+        assert!(refuse_program(&program, &[]).is_ok());
+    }
+
+    /// A program in a folder the workspace holds or names is refused, also
+    /// when reached through another spelling of the folder.
+    #[test]
+    fn programs_in_the_workspace_are_refused() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let workspace = temp.path().join("ws");
+        let tools = workspace.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let program = tools.join("relay.exe");
+        std::fs::write(&program, "x").unwrap();
+        let refused = refuse_program(&program, std::slice::from_ref(&workspace)).unwrap_err();
+        assert!(refused.contains("workspace"), "{refused}");
+        let roundabout = workspace
+            .join("tools")
+            .join("..")
+            .join("tools")
+            .join("relay.exe");
+        assert!(refuse_program(&roundabout, std::slice::from_ref(&workspace)).is_err());
+        let outside = temp.path().join("relay.exe");
+        std::fs::write(&outside, "x").unwrap();
+        assert!(refuse_program(&outside, &[workspace]).is_ok());
     }
 }

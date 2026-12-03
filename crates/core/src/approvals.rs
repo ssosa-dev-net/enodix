@@ -27,9 +27,10 @@
 //!
 //! A fifth: a proxy command a host's settings name (`proxy_command`, #127),
 //! because it is a program this computer runs, with the arguments the
-//! workspace writes ([`ProxyCommandKey`]: the program's full path and the
-//! arguments as written, so another program, a changed argument, or the
-//! same name found elsewhere on the `PATH` asks again).
+//! workspace writes ([`ProxyCommandKey`]: the program's full path, the hash
+//! of its bytes and the arguments as written, so another program, a
+//! program replaced at the same path, a changed argument, or the same name
+//! found elsewhere on the `PATH` asks again).
 //!
 //! Neither is used until the user has said so on this computer. A
 //! definition is approved by its [digest](PlatformDefinition::digest), so
@@ -130,12 +131,18 @@ pub struct CaFileKey {
 }
 
 /// A proxy command the user approved (#127): this very program (its full
-/// path, as found when approved) with these very arguments, as the setting
-/// writes them (`%h`, `%p` and `%r` not yet replaced), so that any change
-/// to either asks again.
+/// path, as found when approved, and the SHA-256 of its bytes) with these
+/// very arguments, as the setting writes them (`%h`, `%p` and `%r` not yet
+/// replaced), so that any change to any of them (another program at the
+/// same path included) asks again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyCommandKey {
     pub program: String,
+    /// `SHA256:` and the hash of the program file's bytes, upper-case
+    /// hexadecimal, colon separated. An entry kept without one reads as
+    /// `""`, which matches no program, so it asks again.
+    #[serde(default)]
+    pub sha256: String,
     pub args: Vec<String>,
 }
 

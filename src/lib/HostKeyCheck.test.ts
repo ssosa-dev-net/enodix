@@ -155,6 +155,7 @@ const proxyCommand: HostKeyQuestion = {
   proxyCommand: {
     command: "ssh -W %h:%p bastion",
     program: "/usr/bin/ssh",
+    sha256: "SHA256:AB:CD",
     args: ["-W", "%h:%p", "bastion"],
     argv: ["-W", "10.0.0.7:22", "bastion"],
   },
@@ -177,6 +178,15 @@ test("a proxy command is asked about with its exact program and arguments, and C
   expect(
     target.querySelector("[data-proxy-command-setting]")?.textContent,
   ).toBe("ssh -W %h:%p bastion");
+  expect(target.querySelector("[data-proxy-command-sha256]")?.textContent).toBe(
+    "SHA256:AB:CD",
+  );
+  // What Always run covers is said before it is chosen.
+  expect(
+    target
+      .querySelector("[data-proxy-command-scope]")
+      ?.textContent?.replace(/\s+/g, " "),
+  ).toContain("for every host it is used on");
   // Not a host key's or a certificate's wording.
   expect(target.querySelector("[data-fingerprint]")).toBeNull();
   expect(target.querySelector("[data-ca-file]")).toBeNull();
@@ -194,6 +204,7 @@ test("a proxy command with no arguments says so, and Cancel runs nothing (#127)"
     proxyCommand: {
       command: "/opt/relay",
       program: "/opt/relay",
+      sha256: "SHA256:01:02",
       args: [],
       argv: [],
     },

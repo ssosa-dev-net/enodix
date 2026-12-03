@@ -68,11 +68,17 @@
         on this computer that carries the connection. It runs as you, with your
         files and your network, so whoever wrote the workspace chooses what it
         does. Run it only if you know this program and these arguments. A change
-        to either asks again.
+        to either, or to the program file, asks again.
+      </p>
+      <p data-proxy-command-scope>
+        Always run approves this command as written, for every host it is used
+        on, also where nobody is asked (jobs, script tunnels, enodix-cli).
       </p>
       <dl>
         <dt>Program</dt>
         <dd><code data-proxy-command-program>{command.program}</code></dd>
+        <dt>Program SHA-256</dt>
+        <dd><code data-proxy-command-sha256>{command.sha256}</code></dd>
         <dt>Arguments</dt>
         <dd>
           {#if command.argv.length === 0}
