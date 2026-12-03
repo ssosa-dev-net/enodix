@@ -53,6 +53,8 @@ A host is skipped when:
 - it is reached over telnet or on a serial console and does not answer its
   login from its credential profile (see [Telnet hosts](#telnet-hosts) and
   [Serial consoles](#serial-consoles)): a job cannot type a login;
+- it is reached over raw TCP: it has no login a job could answer, and a send
+  file or fill-in job needs SSH;
 - it is reached over telnet or serial, and the job sends a file or fills in
   from devices: those run over SSH only;
 - it has no platform, or its platform has no usable definition, so enodix

@@ -767,6 +767,26 @@ async fn a_telnet_host_with_a_jump_host_connects_through_it() {
     );
 }
 
+/// A raw TCP port goes through the jump host like telnet does (#133).
+#[tokio::test]
+async fn a_raw_host_with_a_jump_host_connects_through_it() {
+    let bastion = TestSshServer::start().await;
+    let device = TestTelnetServer::start().await;
+    let (_temp, workspace) = telnet_behind_bastion(bastion.port(), device.port());
+    let store = store(&workspace, &[password_profile("bastion", PASSWORD)]);
+
+    let target = Profiles::new(&store, &workspace)
+        .raw_target(&HostId::new("Site/console.yaml"))
+        .unwrap();
+    let manager = support::manager();
+    let (_id, mut events) = manager.open(SessionTarget::Raw(target), SIZE);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    // Bytes as they are: the device's own login prompt, through the bastion.
+    output_ending_with(&mut events, USERNAME_PROMPT).await;
+    assert_eq!(bastion.forwarded(), 1);
+}
+
 #[tokio::test]
 async fn a_telnet_device_the_jump_host_cannot_reach_is_reported() {
     let bastion = TestSshServer::start().await;

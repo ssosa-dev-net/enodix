@@ -239,6 +239,12 @@ def _close_all() -> None:
 TELNET_REASON = "it is reached over telnet through a jump host, and only SSH is tunnelled"
 
 
+def no_chain_reason(host: Mapping[str, Any]) -> str:
+    """:data:`TELNET_REASON`, naming raw TCP for a raw host (#133)."""
+    settings = host.get("settings") or {}
+    return TELNET_REASON.replace("telnet", "raw TCP") if settings.get("protocol") == "raw" else TELNET_REASON
+
+
 def behind(host: Mapping[str, Any]) -> bool:
     """Whether the exported host is reached through jump hosts (a broken
     chain included)."""
@@ -246,10 +252,10 @@ def behind(host: Mapping[str, Any]) -> bool:
 
 
 def _behind_any(host: Mapping[str, Any]) -> bool:
-    """:func:`behind`, or a telnet host with a jump host (the export gives
-    those no chain: only SSH is tunnelled)."""
+    """:func:`behind`, or a telnet or raw host with a jump host (the export
+    gives those no chain: only SSH is tunnelled)."""
     settings = host.get("settings") or {}
-    return behind(host) or (settings.get("protocol") == "telnet" and bool(settings.get("jump_host")))
+    return behind(host) or (settings.get("protocol") in ("telnet", "raw") and bool(settings.get("jump_host")))
 
 
 def answer(
@@ -268,7 +274,7 @@ def answer(
             raise Unreachable(f"{name} is a serial host: it has no network address")
         return Endpoint(host["address"], port)
     if tunnel is None:
-        why = missing if behind(host) else TELNET_REASON
+        why = missing if behind(host) else no_chain_reason(host)
         raise Unreachable(f"{name} is behind jump hosts and not tunnelled: {why}")
     if "error" in tunnel:
         raise Unreachable(f"{name} is behind jump hosts and not tunnelled: {tunnel['error']}")

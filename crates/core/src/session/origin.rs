@@ -82,6 +82,8 @@ pub enum HostWay {
     Ssh { typed: Option<TypedLogin> },
     /// By telnet, whatever the host's protocol setting.
     Telnet,
+    /// Over raw TCP (#133), whatever the host's protocol setting.
+    Raw,
     /// On the host's serial console, whatever its protocol setting.
     Serial,
 }
@@ -132,6 +134,7 @@ enum OriginLogin {
         beside: Option<String>,
     },
     Telnet,
+    Raw,
     Serial,
 }
 
@@ -200,6 +203,7 @@ impl HostOrigin {
         match self.login {
             OriginLogin::Profile { .. } | OriginLogin::Typed { .. } => Transport::Ssh,
             OriginLogin::Telnet => Transport::Telnet,
+            OriginLogin::Raw => Transport::Raw,
             OriginLogin::Serial => Transport::Serial,
         }
     }
@@ -286,6 +290,7 @@ fn transport_name(transport: &Transport) -> &'static str {
     match transport {
         Transport::Ssh => "an SSH",
         Transport::Telnet => "a telnet",
+        Transport::Raw => "a raw TCP",
         Transport::Serial => "a serial",
         Transport::Local => "a local",
     }
@@ -432,6 +437,7 @@ impl Reconnection {
             OriginLogin::Telnet => profiles
                 .host_session(id, HostWay::Telnet)
                 .map_err(unusable)?,
+            OriginLogin::Raw => profiles.host_session(id, HostWay::Raw).map_err(unusable)?,
             OriginLogin::Serial => profiles
                 .host_session(id, HostWay::Serial)
                 .map_err(unusable)?,
@@ -551,7 +557,8 @@ impl Reconnection {
 /// The way a login over `transport` goes, for saying a change of place.
 fn way_of(transport: Transport) -> LoginWay {
     match transport {
-        Transport::Telnet => LoginWay::Telnet,
+        // Raw sends no stored password; this only names the place.
+        Transport::Telnet | Transport::Raw => LoginWay::Telnet,
         Transport::Serial => LoginWay::Serial,
         Transport::Ssh | Transport::Local => LoginWay::Ssh,
     }
@@ -563,6 +570,7 @@ fn carries(protocol: Protocol, transport: Transport) -> bool {
         (protocol, transport),
         (Protocol::Ssh, Transport::Ssh)
             | (Protocol::Telnet, Transport::Telnet)
+            | (Protocol::Raw, Transport::Raw)
             | (Protocol::Serial, Transport::Serial)
     )
 }
@@ -586,7 +594,7 @@ impl Profiles<'_> {
         // key and agent logins (#93): the host-key card says them.
         let moves = match way {
             HostWay::Serial => Vec::new(),
-            HostWay::Ssh { .. } | HostWay::Telnet => self.address_changes(id)?,
+            HostWay::Ssh { .. } | HostWay::Telnet | HostWay::Raw => self.address_changes(id)?,
         };
         let mut login_answers = None;
         let (target, login, session_login) = match way {
@@ -618,6 +626,16 @@ impl Profiles<'_> {
                 (
                     SessionTarget::Telnet(target),
                     OriginLogin::Telnet,
+                    SessionLogin::Typed,
+                )
+            }
+            HostWay::Raw => {
+                // No login answers: raw TCP has no login of its own, and
+                // the device's prompts are the user's to answer.
+                let target = self.raw_target(id)?;
+                (
+                    SessionTarget::Raw(target),
+                    OriginLogin::Raw,
                     SessionLogin::Typed,
                 )
             }
@@ -713,7 +731,7 @@ impl Profiles<'_> {
     fn reached(&self, host: &ResolvedHost, transport: Transport) -> Vec<Reached> {
         let port = match transport {
             Transport::Serial | Transport::Local => return Vec::new(),
-            Transport::Telnet => DEFAULT_TELNET_PORT,
+            Transport::Telnet | Transport::Raw => DEFAULT_TELNET_PORT,
             Transport::Ssh => DEFAULT_SSH_PORT,
         };
         let one = |host: &ResolvedHost, port: u16, jump_host: bool| Reached {

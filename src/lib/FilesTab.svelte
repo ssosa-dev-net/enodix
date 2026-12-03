@@ -107,7 +107,7 @@
     HostKeyQuestion,
     LoginPrompt,
   } from "./session";
-  import { findHost } from "./workspace";
+  import { findHost, resolveSettings } from "./workspace";
 
   interface Props {
     /** The host whose files are shown. */
@@ -316,11 +316,28 @@
     return () => setActiveTransfers(counted, 0);
   });
 
+  const RAW_FILES_REASON =
+    "This host is reached over raw TCP, and files go over SSH (SFTP or SCP): " +
+    "a raw port does not speak it. Set the host's protocol to SSH, with its SSH port, to use files.";
+
   /** Connects as the host logs in, starting in `folder` (else where the
    * host's platform puts files). A typed login is kept for reconnects. */
   async function start(folder: string | null) {
     if (typed) return open(typed, folder);
     phase = { kind: "starting" };
+    // A raw TCP port speaks neither SFTP nor SCP (#133): say so at once,
+    // rather than ask for a login that cannot be used.
+    try {
+      if (
+        (await resolveSettings({ kind: "host", id: host })).protocol.value ===
+        "raw"
+      ) {
+        phase = { kind: "failed", reason: RAW_FILES_REASON };
+        return;
+      }
+    } catch {
+      // The connection says more if the host is unusable.
+    }
     let login;
     try {
       login = await hostLogin(host, "ssh");

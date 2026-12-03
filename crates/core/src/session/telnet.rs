@@ -56,8 +56,8 @@ use super::anti_idle::AntiIdleTimer;
 use super::login_answer;
 use super::ssh::{self, JumpConnections};
 use super::{
-    tcp, CloseReason, Command, Link, OpenError, SessionEvent, SessionState, TelnetTarget,
-    TerminalSize, TerminalType,
+    tcp, CloseReason, Command, EnterSends, LineOptions, Link, LocalEcho, OpenError, SessionEvent,
+    SessionState, TelnetTarget, TerminalSize, TerminalType,
 };
 use crate::known_hosts::KnownHosts;
 
@@ -123,9 +123,12 @@ const PROBES_UNANSWERED: u32 = 2;
 /// before the session stops asking it.
 const PROBES_BEFORE_ANSWER: u32 = 3;
 
-/// Runs one telnet session over `link` until it ends.
+/// Runs one telnet session over `link` until it ends; `raw`: a raw TCP
+/// session (#133), which carries the bytes as they are, with no
+/// negotiation, no telnet probes and no BREAK.
 pub(super) async fn run(
     target: TelnetTarget,
+    raw: bool,
     known_hosts: KnownHosts,
     link: &mut Link,
 ) -> CloseReason {
@@ -152,7 +155,7 @@ pub(super) async fn run(
         });
     };
 
-    let mut telnet = Telnet::new(link.size, target.terminal_type);
+    let mut telnet = Telnet::new(link.size, target.terminal_type, target.line, raw);
     send(telnet.opening());
     link.state(SessionState::Connected);
 
@@ -186,6 +189,7 @@ pub(super) async fn run(
             () = AntiIdleTimer::tick(&mut idle) => {
                 let plan = &idle.as_ref().expect("a tick came from the timer").plan;
                 match &plan.send {
+                    None if raw => {}
                     None => send(vec![IAC, NOP]),
                     // Typed into the device (never echoed on the terminal):
                     // never into a group member.
@@ -261,7 +265,8 @@ pub(super) async fn run(
                     }
                 }
                 // After the input written before it, as on a serial line.
-                Command::Break => send(vec![IAC, BRK]),
+                Command::Break if !raw => send(vec![IAC, BRK]),
+                Command::Break => {}
                 // Nothing asks for these over telnet.
                 Command::Answer(_)
                 | Command::HostKey(_)
@@ -550,10 +555,14 @@ struct Telnet {
     /// telnet, so a probe is a telnet command to it, not bytes for a
     /// console.
     speaks_telnet: bool,
+    /// What Enter sends and whether input is echoed (#133).
+    line: LineOptions,
+    /// A raw TCP connection (#133): no telnet at all.
+    raw: bool,
 }
 
 impl Telnet {
-    fn new(size: TerminalSize, term: TerminalType) -> Self {
+    fn new(size: TerminalSize, term: TerminalType, line: LineOptions, raw: bool) -> Self {
         Self {
             parse: Parse::Data,
             sub: Vec::new(),
@@ -568,6 +577,8 @@ impl Telnet {
             after_carriage_return: false,
             refused: [[0; 256]; 2],
             speaks_telnet: false,
+            line,
+            raw,
         }
     }
 
@@ -575,6 +586,9 @@ impl Telnet {
     /// window size and the terminal type, and to suppress go-ahead (as
     /// telnet clients do, for devices that wait to be offered these).
     fn opening(&mut self) -> Vec<u8> {
+        if self.raw {
+            return Vec::new();
+        }
         self.window_size = Agreement::Asked;
         self.terminal_type = Agreement::Asked;
         self.device_suppress_go_ahead = Agreement::Asked;
@@ -595,6 +609,10 @@ impl Telnet {
     /// answers the commands.
     fn receive(&mut self, bytes: &[u8]) -> Received {
         let mut received = Received::default();
+        if self.raw {
+            received.data.extend_from_slice(bytes);
+            return received;
+        }
         for &byte in bytes {
             self.receive_byte(byte, &mut received);
         }
@@ -763,20 +781,29 @@ impl Telnet {
     fn input(&mut self, bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let mut encoded = Vec::with_capacity(bytes.len() + 2);
         let mut echo = Vec::new();
-        let local_echo = self.device_echo != Agreement::On;
+        let local_echo = match self.line.local_echo {
+            LocalEcho::On => true,
+            LocalEcho::Off => false,
+            // A raw port does not negotiate: its device echoes (a console
+            // does), so only `on` makes the session do it.
+            LocalEcho::Auto => !self.raw && self.device_echo != Agreement::On,
+        };
         for &byte in bytes {
             let after_carriage_return = std::mem::take(&mut self.after_carriage_return);
             match byte {
                 b'\n' if after_carriage_return => {}
                 b'\r' => {
-                    encoded.extend_from_slice(b"\r\n");
+                    match self.line.enter_sends {
+                        EnterSends::Crlf => encoded.extend_from_slice(b"\r\n"),
+                        EnterSends::Cr => encoded.push(b'\r'),
+                    }
                     self.after_carriage_return = true;
                     self.in_escape = Escape::None;
                     if local_echo {
                         echo.extend_from_slice(b"\r\n");
                     }
                 }
-                IAC => {
+                IAC if !self.raw => {
                     encoded.extend_from_slice(&[IAC, IAC]);
                     if local_echo {
                         echo.push(byte);

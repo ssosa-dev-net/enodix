@@ -114,6 +114,7 @@ pub fn quick_telnet_target(
     quick: QuickTelnet,
 ) -> Result<TelnetTarget, ProfileError> {
     Ok(TelnetTarget {
+        line: Default::default(),
         host: quick.host,
         port: quick.port,
         connect_timeout: DEFAULT_CONNECT_TIMEOUT,

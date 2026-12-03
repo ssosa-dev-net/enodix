@@ -900,6 +900,8 @@
         return { kind: "host", host: target.id, protocol: "own", name };
       case "telnet":
         return { kind: "host", host: target.id, protocol: "telnet", name };
+      case "raw":
+        return { kind: "host", host: target.id, protocol: "raw", name };
       case "serial":
         return { kind: "host", host: target.id, protocol: "serial", name };
       case "local":
@@ -984,7 +986,11 @@
     session.restored = undefined;
     if (session.hostId && session.source.kind === "target") {
       const { target } = session.source;
-      if (target.kind === "host" || target.kind === "telnet") {
+      if (
+        target.kind === "host" ||
+        target.kind === "telnet" ||
+        target.kind === "raw"
+      ) {
         const hostId = session.hostId;
         resolveSettings({ kind: "host", id: hostId }).then(
           (settings) => {
@@ -1006,9 +1012,11 @@
       const target: ConnectTarget =
         saved.protocol === "telnet"
           ? { kind: "telnet", id: saved.host }
-          : saved.protocol === "serial"
-            ? { kind: "serial", id: saved.host }
-            : { kind: "host", id: saved.host, credentials: null };
+          : saved.protocol === "raw"
+            ? { kind: "raw", id: saved.host }
+            : saved.protocol === "serial"
+              ? { kind: "serial", id: saved.host }
+              : { kind: "host", id: saved.host, credentials: null };
       const host = inventory.workspace
         ? findHost(inventory.workspace.tree, saved.host)
         : null;
@@ -2080,8 +2088,13 @@
           role: hostId ? hostRole(hostId) : null,
           profileLogin,
         };
-        // Serial never goes through one; SSH and telnet do.
-        if (hostId && (target.kind === "host" || target.kind === "telnet")) {
+        // Serial never goes through one; SSH, telnet and raw do.
+        if (
+          hostId &&
+          (target.kind === "host" ||
+            target.kind === "telnet" ||
+            target.kind === "raw")
+        ) {
           resolveSettings({ kind: "host", id: hostId }).then(
             (settings) => {
               const jump = jumpHostOf(hostId, settings);

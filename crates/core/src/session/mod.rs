@@ -44,7 +44,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::known_hosts::{HostKey, KnownHosts};
 use crate::logging::{LogDetails, LogFailure, LogNotes, LogReporter, Logger, SessionLog};
-pub use crate::workspace::{Encoding, TerminalType};
+pub use crate::workspace::{Encoding, EnterSends, LocalEcho, TerminalType};
 pub use agent::{list_agent_keys, AgentKey};
 pub use agent_approval::{
     AgentApprovals, AgentForwardingDecision, AgentForwardingKey, AgentForwardingQuestion,
@@ -112,6 +112,10 @@ pub struct TerminalSize {
 pub enum SessionTarget {
     Ssh(SshTarget),
     Telnet(TelnetTarget),
+    /// A raw TCP port (#133): the same endpoint as telnet's, with the
+    /// bytes carried as they are, no negotiation. `terminal_type` is
+    /// not used.
+    Raw(TelnetTarget),
     Serial(SerialTarget),
     Local(LocalTarget),
     /// The system's ssh client in a local pseudo terminal (#27), its host
@@ -121,13 +125,13 @@ pub enum SessionTarget {
 
 impl SessionTarget {
     /// Whether the session's traffic is safe from eavesdroppers on the
-    /// network: SSH encrypts it; telnet sends everything, passwords
-    /// included, in the clear. A serial line does not cross a network, so
+    /// network: SSH encrypts it; telnet and raw TCP send everything,
+    /// passwords included, in the clear. A serial line does not cross a network, so
     /// it counts as safe, and so does a local shell.
     pub fn encrypted(&self) -> bool {
         match self {
             Self::Ssh(_) | Self::Serial(_) | Self::Local(_) | Self::SystemSsh(_) => true,
-            Self::Telnet(_) => false,
+            Self::Telnet(_) | Self::Raw(_) => false,
         }
     }
 
@@ -138,7 +142,11 @@ impl SessionTarget {
     pub fn agent_forwarding(&self) -> bool {
         match self {
             Self::Ssh(target) => target.agent_forwarding,
-            Self::Telnet(_) | Self::Serial(_) | Self::Local(_) | Self::SystemSsh(_) => false,
+            Self::Telnet(_)
+            | Self::Raw(_)
+            | Self::Serial(_)
+            | Self::Local(_)
+            | Self::SystemSsh(_) => false,
         }
     }
 
@@ -147,6 +155,7 @@ impl SessionTarget {
         match self {
             Self::Ssh(_) => Transport::Ssh,
             Self::Telnet(_) => Transport::Telnet,
+            Self::Raw(_) => Transport::Raw,
             Self::Serial(_) => Transport::Serial,
             // A program on this computer, as a local shell is.
             Self::Local(_) | Self::SystemSsh(_) => Transport::Local,
@@ -187,7 +196,7 @@ impl SessionTarget {
     fn logins(&mut self) -> Vec<&mut SshAuth> {
         let (auth, jumps) = match self {
             Self::Ssh(target) => (Some(&mut target.auth), &mut target.jump_hosts),
-            Self::Telnet(target) => (None, &mut target.jump_hosts),
+            Self::Telnet(target) | Self::Raw(target) => (None, &mut target.jump_hosts),
             Self::Serial(_) | Self::Local(_) | Self::SystemSsh(_) => return Vec::new(),
         };
         auth.into_iter()
@@ -239,6 +248,8 @@ impl SshAuth {
 pub enum Transport {
     Ssh,
     Telnet,
+    /// A raw TCP connection (#133).
+    Raw,
     Serial,
     /// A shell on this computer (#22), not a device.
     Local,
@@ -304,8 +315,9 @@ pub struct SshTarget {
     pub terminal_type: TerminalType,
 }
 
-/// A telnet server. Telnet has no login of its own: the device asks for
-/// one in its output, and the user answers in the terminal.
+/// A telnet server (or, in [`SessionTarget::Raw`], a raw TCP port).
+/// Telnet has no login of its own: the device asks for one in its output,
+/// and the user answers in the terminal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TelnetTarget {
     pub host: String,
@@ -322,6 +334,15 @@ pub struct TelnetTarget {
     pub jump_hosts: Vec<JumpHost>,
     /// The terminal type answered to the device's request (RFC 1091).
     pub terminal_type: TerminalType,
+    /// What Enter sends and whether typed input is echoed (#133).
+    pub line: LineOptions,
+}
+
+/// The line options of a telnet or raw session (#133).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LineOptions {
+    pub enter_sends: crate::workspace::EnterSends,
+    pub local_echo: crate::workspace::LocalEcho,
 }
 
 /// An SSH host a session tunnels through, with its own login. Its host
@@ -2099,7 +2120,12 @@ impl SessionManager {
                     agent_live.store(target.agent_forwarding, Ordering::Release);
                     ssh::run(target, known_hosts, &mut link).await
                 }
-                SessionTarget::Telnet(target) => telnet::run(target, known_hosts, &mut link).await,
+                SessionTarget::Telnet(target) => {
+                    telnet::run(target, false, known_hosts, &mut link).await
+                }
+                SessionTarget::Raw(target) => {
+                    telnet::run(target, true, known_hosts, &mut link).await
+                }
                 SessionTarget::Serial(target) if held_by_job => {
                     CloseReason::Failed(OpenError::SerialPort {
                         reason: port_held_by_job(target.port.trim()),

@@ -3650,8 +3650,16 @@ async function main() {
   ) {
     fail("the logging setting does not warn that logs can contain secrets");
   }
-  // The Backspace and Delete settings are among the connection settings.
-  for (const key of ["backspace", "delete_key", "log_actions"]) {
+  // The Backspace and Delete settings are among the connection settings, and
+  // so are the line options of telnet and raw TCP (#133), with the raw
+  // protocol among the protocols to choose.
+  for (const key of [
+    "backspace",
+    "delete_key",
+    "enter_sends",
+    "local_echo",
+    "log_actions",
+  ]) {
     if (
       !(await evaluate(
         `!!document.querySelector(${JSON.stringify(`${HOST_EDITOR} [data-setting=${key}]`)})`,
@@ -3659,6 +3667,13 @@ async function main() {
     ) {
       fail(`the host editor has no ${key} setting`);
     }
+  }
+  if (
+    !(await evaluate(
+      `!!document.querySelector(${JSON.stringify(`${HOST_EDITOR} [data-setting=protocol] option[value=raw]`)})`,
+    ))
+  ) {
+    fail("the host editor's protocol setting does not offer raw TCP");
   }
   await closeHostEditor(evaluate);
   if (!(await hostActionOffered(evaluate, "data-open-logs"))) {

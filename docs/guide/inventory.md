@@ -99,7 +99,7 @@ These keys can be written in a host file or in a `_folder.yaml`, and the nearest
 
 | Key | Values | Default |
 | --- | --- | --- |
-| `protocol` | `ssh`, `telnet` or `serial`: what a plain **Connect** uses | `ssh` |
+| `protocol` | `ssh`, `telnet`, `raw` or `serial`: what a plain **Connect** uses. `raw` is a TCP connection that carries bytes as they are, with no negotiation and no login answers (see [Sessions](sessions.md#raw-tcp-and-line-options)); it has no default port | `ssh` |
 | `port` | 1 to 65535 | the protocol's own port |
 | `credential_profile` | The name of a profile in the **Credentials** view. Never a secret. | none: the login is asked at each connection |
 | `jump_host` | The id of another host (see [Jump hosts](#jump-hosts)) | none: direct |
@@ -109,6 +109,8 @@ These keys can be written in a host file or in a `_folder.yaml`, and the nearest
 | `enter_enable` | `true` or `false`: after a login `answer_login` answered, telnet and serial sessions send the platform's privilege command at the first user-mode prompt and answer its password question with the profile's enable secret, once (see [Sessions](sessions.md)) | `false` |
 | `connect_timeout` | Seconds to wait for the device, 1 to 3600 | 15 |
 | `keepalive` | Seconds of silence from the device before an SSH session asks whether the link still answers, 1 to 86400, or `off` for none (a link that goes silent is then never noticed). Telnet checks its link by itself | one per `connect_timeout` |
+| `enter_sends` | `crlf` or `cr`: what Enter sends over telnet and raw TCP (see [Sessions](sessions.md#raw-tcp-and-line-options)) | `crlf` |
+| `local_echo` | `auto`, `on` or `off`: whether telnet and raw sessions show typed input themselves; `auto` echoes over telnet until the device offers to, and never over raw | `auto` |
 | `keepalive_max` | How many keepalives in a row may go unanswered before the session is lost, 1 to 100 | 2 |
 | `anti_idle` | Seconds without you typing or pasting after which the session sends the device something, so that one that logs you out after a while without input does not: 1 to 86400, or `off` (`false` also reads as off). SSH and telnet only: a serial line ignores it. Jobs and config backups never send it. Without `anti_idle_send` it sends nothing the device shows (an SSH request that asks for no answer, a telnet NOP) | `off` |
 | `anti_idle_send` | Text typed into the device at each `anti_idle` interval, exactly as if you typed it (`"\r"` presses Enter, so it runs whatever is on the command line: choose something harmless, such as a space). It is never sent to a session in the multi-send group or while a snippet's steps run. At most 256 bytes | nothing |

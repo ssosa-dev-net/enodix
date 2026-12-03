@@ -121,7 +121,7 @@ it, and the terminals in tabs and split panes.
   pre-flight that is no longer current (another workspace was opened, or
   many jobs were planned since) refuses to start and offers Plan again.
   In a snippet or backup job, a host reached over telnet is marked
-  **telnet (unencrypted)** in its
+  **telnet (unencrypted)** (or **raw TCP (unencrypted)**) in its
   row; a host on a serial console names its port and whether the job logs
   out of the console at the end. Pre-flight also warns of a host whose host key the app has not trusted
   yet, the device's or a jump host's on the way (every kind of job;

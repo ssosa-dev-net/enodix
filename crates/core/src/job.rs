@@ -1155,6 +1155,11 @@ pub enum SkipReason {
     /// device asks for the login in its output, and a job cannot type it.
     #[error("it is reached {} and does not answer the device's login questions from its credential profile (the Answer the login setting is off), and a job cannot type a login", reached(*.protocol))]
     NoLoginAnswers { protocol: Protocol },
+    /// A snippet or config backup, and the host is reached over raw TCP
+    /// (#133): it has no login a job could answer, and no prompt to
+    /// recognise without one.
+    #[error("it is reached over raw TCP, which has no login a job can answer, and jobs do not run over raw TCP")]
+    RawTcp,
     /// A snippet or config backup over telnet or on a serial console, and
     /// the host's credential profile logs in with a key or the agent
     /// (#134): it has no password to answer the device's password question
@@ -1663,6 +1668,7 @@ fn runnable(
         Protocol::Ssh => None,
         Protocol::Telnet if host.settings.answer_login.value => Some(HostWay::Telnet),
         Protocol::Serial if host.settings.answer_login.value => Some(HostWay::Serial),
+        Protocol::Raw => return Err(SkipReason::RawTcp),
         Protocol::Telnet | Protocol::Serial => return Err(SkipReason::NoLoginAnswers { protocol }),
     };
     let listed = workspace
@@ -1702,7 +1708,7 @@ fn runnable(
                 }
             }
         }
-        HostLogin::Prompt | HostLogin::Telnet | HostLogin::Serial => {
+        HostLogin::Prompt | HostLogin::Telnet | HostLogin::Raw | HostLogin::Serial => {
             return Err(SkipReason::NoProfile)
         }
     };
@@ -1908,7 +1914,7 @@ fn enrich_runnable(
         HostLogin::Profile { profile, .. } => profile,
         HostLogin::NotSetUp { profile } => return Err(SkipReason::ProfileNotSetUp { profile }),
         HostLogin::Moved(changes) => return Err(SkipReason::address_changed(&changes)),
-        HostLogin::Prompt | HostLogin::Telnet | HostLogin::Serial => {
+        HostLogin::Prompt | HostLogin::Telnet | HostLogin::Raw | HostLogin::Serial => {
             return Err(SkipReason::NoProfile)
         }
     };
@@ -1982,7 +1988,7 @@ fn file_login(profiles: &Profiles<'_>, host: &ResolvedHost) -> Result<String, Sk
         HostLogin::Profile { profile, .. } => profile,
         HostLogin::NotSetUp { profile } => return Err(SkipReason::ProfileNotSetUp { profile }),
         HostLogin::Moved(changes) => return Err(SkipReason::address_changed(&changes)),
-        HostLogin::Prompt | HostLogin::Telnet | HostLogin::Serial => {
+        HostLogin::Prompt | HostLogin::Telnet | HostLogin::Raw | HostLogin::Serial => {
             return Err(SkipReason::NoProfile)
         }
     };
@@ -2155,7 +2161,7 @@ fn tunnelled(
     }
     match workspace.jump_chain(host) {
         Ok(chain) if chain.is_empty() => return Ok(Vec::new()),
-        _ if protocol == Protocol::Telnet => {
+        _ if matches!(protocol, Protocol::Telnet | Protocol::Raw) => {
             return Err(SkipReason::TelnetBehindJumpHost {
                 jump_host: host
                     .settings

@@ -467,7 +467,7 @@ fn exported_settings(resolved: &ResolvedHost) -> ExportedSettings {
         port: match protocol {
             Protocol::Ssh => Some(resolved.port_or(DEFAULT_SSH_PORT)),
             Protocol::Telnet => Some(resolved.port_or(DEFAULT_TELNET_PORT)),
-            Protocol::Serial => settings.port.as_ref().map(|port| port.value),
+            Protocol::Raw | Protocol::Serial => settings.port.as_ref().map(|port| port.value),
         },
         credential_profile: settings
             .credential_profile

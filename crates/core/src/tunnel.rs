@@ -149,9 +149,10 @@ pub fn plan(
         };
         let planned = match workspace.jump_chain(&host) {
             Ok(chain) if chain.is_empty() => continue,
-            _ if protocol == Protocol::Telnet => refused(
-                "it is reached over telnet through a jump host, and only SSH is tunnelled".into(),
-            ),
+            _ if matches!(protocol, Protocol::Telnet | Protocol::Raw) => refused(format!(
+                "it is reached over {} through a jump host, and only SSH is tunnelled",
+                protocol.as_str()
+            )),
             Err(error) => refused(format!("its jump hosts cannot be used: {error}")),
             Ok(_) => match request(profiles, known_hosts, &host) {
                 Ok(mut request) => {

@@ -78,7 +78,7 @@ export function serialPorts(): Promise<SerialPortInfo[]> {
 }
 
 /** A shell on this computer is the one session that is not a device. */
-export type Transport = "ssh" | "telnet" | "serial" | "local";
+export type Transport = "ssh" | "telnet" | "raw" | "serial" | "local";
 
 /** A shell this computer can open as a local session. */
 export interface LocalShell {
@@ -109,6 +109,8 @@ export type ConnectTarget =
     }
   /** A host of the open workspace by telnet, whatever its protocol. */
   | { kind: "telnet"; id: string }
+  /** A host of the open workspace over raw TCP, whatever its protocol. */
+  | { kind: "raw"; id: string }
   /** A host of the open workspace on its serial console. */
   | { kind: "serial"; id: string }
   /** Any serial port, without an inventory host. */

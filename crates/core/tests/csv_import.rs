@@ -1165,7 +1165,7 @@ fn a_value_the_app_would_refuse_fails_its_row_only() {
     );
     assert_eq!(
         reason("pr"),
-        "column protocol: `protocol` must be one of ssh, telnet, serial"
+        "column protocol: `protocol` must be one of ssh, telnet, raw, serial"
     );
     assert!(
         reason("env").starts_with("column environment: "),

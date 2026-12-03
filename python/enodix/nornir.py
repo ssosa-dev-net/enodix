@@ -125,7 +125,7 @@ from nornir.core.inventory import (
 
 from . import Folder, EnodixError, Tunnels, credentials, inventory, tunnels
 from ._tunnel import (
-    TELNET_REASON,
+    no_chain_reason,
     Unreachable,
     _behind_any,
     answer,
@@ -351,7 +351,7 @@ def build_inventory(
     for exported_host in exported["hosts"]:
         tunnel = dict(tunnelled.get(exported_host["id"]) or {})
         # Why a host behind jump hosts with no tunnel entry has none.
-        missing = TELNET_REASON if _telnet_behind(exported_host) else tunnel_failure or "it is not tunnelled"
+        missing = no_chain_reason(exported_host) if _telnet_behind(exported_host) else tunnel_failure or "it is not tunnelled"
         if _behind_any(exported_host) and not tunnel:
             tunnel = {"error": missing}
         ports = _ports(exported_host, tunnel_ports, tunnelled.get(exported_host["id"]), missing)

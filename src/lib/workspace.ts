@@ -13,13 +13,17 @@ export interface CustomField {
   value: string;
 }
 
-export type Protocol = "ssh" | "telnet" | "serial";
+export type Protocol = "ssh" | "telnet" | "raw" | "serial";
 export type Environment = "production" | "staging" | "lab";
 
 /** What the Backspace key sends (#100). */
 export type BackspaceKey = "delete" | "control-h";
 /** What the Delete key sends (#100). */
 export type DeleteKey = "vt220" | "delete" | "control-h";
+/** What Enter sends over telnet and raw TCP (#133). */
+export type EnterSends = "crlf" | "cr";
+/** Whether telnet and raw sessions echo typed input themselves (#133). */
+export type LocalEcho = "auto" | "on" | "off";
 /** The zone of the times in a session log's lines (#150). */
 export type LogTimeZone = "local" | "offset" | "utc";
 /** How a device's bytes stand for characters. */
@@ -155,6 +159,10 @@ export interface Settings {
   backspace: BackspaceKey | null;
   /** What the Delete key sends. */
   delete_key: DeleteKey | null;
+  /** What Enter sends over telnet and raw TCP. */
+  enter_sends: EnterSends | null;
+  /** Whether telnet and raw sessions echo typed input themselves. */
+  local_echo: LocalEcho | null;
   /** The kind of device (`eos`, `srlinux`, ...); any text. */
   platform: string | null;
   web_links: WebLink[];
@@ -243,6 +251,10 @@ export interface EffectiveSettings {
   backspace: Effective<BackspaceKey>;
   /** `vt220` (`ESC [ 3 ~`) by default. */
   delete_key: Effective<DeleteKey>;
+  /** `crlf` by default. */
+  enter_sends: Effective<EnterSends>;
+  /** `auto` by default. */
+  local_echo: Effective<LocalEcho>;
   platform: Effective<string> | null;
   web_links: Effective<WebLink>[];
   forwards: Effective<ForwardSetting>[];

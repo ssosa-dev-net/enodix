@@ -14,7 +14,7 @@ export interface HostConnection {
 }
 
 /**
- * How `host` connects, given its `login`: over telnet or serial at once
+ * How `host` connects, given its `login`: over telnet, raw TCP or serial at once
  * (the device asks for the login in the terminal), over SSH at once with
  * its credential profile. Null when its credentials must be asked first
  * (or its profile set up), which only the main window does.
@@ -28,6 +28,12 @@ export function hostConnection(
       return {
         target: { kind: "telnet", id: host.id },
         title: `${host.name} (telnet)`,
+        username: null,
+      };
+    case "raw":
+      return {
+        target: { kind: "raw", id: host.id },
+        title: `${host.name} (raw)`,
         username: null,
       };
     case "serial":

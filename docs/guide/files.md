@@ -9,8 +9,9 @@ knows which hosts are production.
 
 There are two ways in: the **Files tab** of one host, and **Send file…**,
 a job that sends one file to many hosts, and **Fetch file…**, its
-counterpart. They work over SSH only (not
-telnet, not serial, not a quick connection).
+counterpart. They work over SSH only (not telnet, not raw TCP, not serial,
+not a quick connection). The Files tab of a raw host says so rather than ask
+for a login.
 
 ## The Files tab
 

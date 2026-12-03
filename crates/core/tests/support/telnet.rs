@@ -219,6 +219,7 @@ impl TestTelnetServer {
     /// A target for this server.
     pub fn target(&self) -> TelnetTarget {
         TelnetTarget {
+            line: Default::default(),
             anti_idle: None,
             host: "127.0.0.1".into(),
             port: self.port,

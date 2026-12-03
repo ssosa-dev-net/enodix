@@ -47,6 +47,8 @@ pub enum SavedProtocol {
     Own,
     /// Telnet, whatever the host's protocol.
     Telnet,
+    /// Raw TCP, whatever the host's protocol (#133).
+    Raw,
     /// Its serial console.
     Serial,
 }

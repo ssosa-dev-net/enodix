@@ -8,6 +8,7 @@ import type { EffectiveSettings, Protocol } from "./workspace";
 export const PROTOCOL_NAMES: Record<Protocol, string> = {
   ssh: "SSH",
   telnet: "Telnet",
+  raw: "Raw TCP",
   serial: "Serial",
 };
 

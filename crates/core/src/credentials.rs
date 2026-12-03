@@ -545,6 +545,9 @@ pub enum HostLogin {
     /// nothing is asked before connecting. Connect with
     /// [`Profiles::telnet_target`].
     Telnet,
+    /// Over raw TCP (#133): as telnet, and the session answers nothing.
+    /// Connect with [`Profiles::raw_target`].
+    Raw,
     /// Over its serial console: like telnet, the device asks for any login
     /// in the terminal. Connect with [`Profiles::serial_target`].
     Serial,
@@ -866,6 +869,9 @@ impl<'a> Profiles<'a> {
             Protocol::Ssh => Some(LoginWay::Ssh),
             Protocol::Telnet => answers.then_some(LoginWay::Telnet),
             Protocol::Serial => answers.then_some(LoginWay::Serial),
+            // Raw TCP answers nothing (#133): the jump hosts' own logins
+            // are all that is kept an eye on.
+            Protocol::Raw => None,
         };
         let waiting = self.waiting(host, own, protocol != Protocol::Serial)?;
         if !waiting.is_empty() {
@@ -876,6 +882,7 @@ impl<'a> Profiles<'a> {
         }
         match protocol {
             Protocol::Telnet => return Ok(HostLogin::Telnet),
+            Protocol::Raw => return Ok(HostLogin::Raw),
             Protocol::Serial => return Ok(HostLogin::Serial),
             Protocol::Ssh => {}
         }
@@ -929,7 +936,7 @@ impl<'a> Profiles<'a> {
             HostLogin::Profile { target, .. } => target,
             HostLogin::NotSetUp { profile } => return Err(ProfileError::NotSetUp(profile)),
             HostLogin::Moved(changes) => return Err(ProfileError::AddressChanged(changes)),
-            HostLogin::Prompt | HostLogin::Telnet | HostLogin::Serial => {
+            HostLogin::Prompt | HostLogin::Telnet | HostLogin::Raw | HostLogin::Serial => {
                 return Err(ProfileError::Invalid(format!(
                     "{id} has no credential profile"
                 )))
@@ -961,6 +968,32 @@ impl<'a> Profiles<'a> {
         let mut target = self.resolve(id)?.telnet_target();
         target.jump_hosts = self.jump_hosts(id)?;
         Ok(target)
+    }
+
+    /// Why the host `id` has no Files tab, if it has none: it is reached
+    /// over raw TCP (#133), which speaks neither SFTP nor SCP.
+    pub fn files_refusal(&self, id: &HostId) -> Result<(), ProfileError> {
+        let host = self.resolve(id)?;
+        if host.settings.protocol.value == Protocol::Raw {
+            return Err(ProfileError::Invalid(format!(
+                "{id} is reached over raw TCP, and files go over SSH: a raw port does not                  speak SFTP or SCP"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The target for reaching the host `id` over raw TCP (#133), whatever
+    /// protocol its settings name, through its jump hosts like
+    /// [`Self::telnet_target`]. Raw has no default port: a host that sets
+    /// none is refused.
+    pub fn raw_target(&self, id: &HostId) -> Result<TelnetTarget, ProfileError> {
+        let host = self.resolve(id)?;
+        if host.settings.port.is_none() {
+            return Err(ProfileError::Invalid(format!(
+                "{id} has no port: a raw TCP connection has no default one"
+            )));
+        }
+        self.telnet_target(id)
     }
 
     /// The host `id` for the system's ssh client (#27): its address, its

@@ -75,6 +75,8 @@ export type HostLogin =
   | { kind: "prompt" }
   /** Over telnet: connect at once; the device asks in the terminal. */
   | { kind: "telnet" }
+  /** Over raw TCP: connect at once; nothing is answered. */
+  | { kind: "raw" }
   /** On its serial console: connect at once, as for telnet. */
   | { kind: "serial" }
   /** The host (or a jump host on the way) is at another address than its

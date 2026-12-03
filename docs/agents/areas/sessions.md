@@ -2336,3 +2336,70 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   banner holding a whole sentence with `Password:`; ceos1's password is
   its username, so only the log's line shape was checked there, not the
   password's absence (`docs/dev/containerlab.md`).
+
+## Raw TCP sessions and line options (#133, part 1)
+
+Part 1 of #133. Part 2 (telnet over TLS, `telnet_tls`, the per-host
+certificate acceptance) is not done.
+
+- **Types.** `Protocol::Raw` (`protocol: raw`), `Transport::Raw`,
+  `SessionTarget::Raw(TelnetTarget)`: the same endpoint struct as telnet
+  (host, port, connect timeout, anti-idle, jump hosts); `terminal_type`
+  is ignored. `TelnetTarget::line: LineOptions { enter_sends, local_echo }`
+  holds the two new settings (`EnterSends` `crlf` | `cr`, `LocalEcho`
+  `auto` | `on` | `off`; inherited like any setting, `workspace.md`).
+  `HostWay::Raw`, `OriginLogin::Raw`, `HostLogin::Raw`,
+  `SavedProtocol::Raw`, `Profiles::raw_target` (refuses a host with no
+  port: raw has no default), `Profiles::files_refusal`.
+- **Transport.** `telnet::run(target, raw, ..)` serves both: with `raw` the
+  `Telnet` state machine does nothing but pass bytes. `opening()` is empty,
+  `receive` returns the bytes untouched (no IAC, no CR NUL), `input`
+  neither doubles `0xFF` nor does anything else but the Enter and echo
+  rules; no timing-mark probes (`speaks_telnet` stays false), no anti-idle
+  NOP (anti-idle with a string still types it), BREAK is refused
+  (`send_break`: `BreakUnsupported`; the menu does not offer it). The TCP
+  keepalive on the socket stays. Flow control is the telnet path's: read
+  only while the consumer is less than a window behind.
+- **Enter and echo.** `enter_sends` decides what a typed or pasted CR goes
+  out as (`crlf`: CR LF, as before; `cr`: CR), over telnet and raw; a LF
+  right after a CR is still swallowed. Local echo: `on` always, `off`
+  never, `auto`: telnet's rule (until the device says `WILL ECHO`) and,
+  raw, never (a raw port does not negotiate, and a console echoes: this
+  was chosen because the issue's complaint is the doubling on raw ports).
+  The echo of Enter is CR LF in every mode.
+- **Jump hosts.** A raw host goes through its SSH jump hosts exactly as a
+  telnet one (shared `connect`, `Profiles::telnet_target` adds the chain):
+  it cost nothing. Scripts and tunnels refuse a raw host behind a jump host
+  like a telnet one (`tunnel.rs`, `job.rs`, `python/enodix/_tunnel.py`).
+- **No login answers.** Chosen: a raw host answers nothing, whatever
+  `answer_login` says. Reusing the telnet watch was possible
+  (`login_answers`) but the platform patterns and the address-change
+  bookkeeping (`LoginWay`) are per way, and a raw port is often not a login
+  at all; `HostLogin::Raw` is reported like telnet's (connect at once,
+  nothing asked) and `login_over` keeps the jump hosts' address checks only.
+- **Jobs and Files.** `SkipReason::RawTcp` for a snippet or backup job,
+  `SkipReason::NotSsh` (naming `raw`) for send-file and fill-in jobs, the
+  tunnel refusal for scripts behind a jump host. The Files tab: `FilesTab`
+  says why before asking for a login (a `resolveSettings` check, with a
+  reason text), and the shell's `files_open` calls
+  `Profiles::files_refusal`. Not checked: scripts that reach a raw host
+  directly (as for telnet, the Python side gets its address and port).
+  Backup on login runs only over SSH, so it never applies. Quick connect has
+  no raw form (part 1 leaves it out).
+- **Unencrypted marking.** `SessionTarget::encrypted()` is false for raw,
+  so the header's `Unencrypted` marker (its wording names raw TCP or
+  telnet, and the jump host leg) and the job pre-flight's marker apply.
+- **Interface.** The shell's `ConnectTarget::Raw { id }` and
+  `LoginView::Raw` (`{ kind: "raw" }`), `hostConnection` ("name (raw)"), the
+  saved layouts' `raw`, the settings panel's `Raw TCP` protocol choice and
+  its `enter_sends` / `local_echo` rows (`data-setting`). The "Connect by"
+  entries do not include raw: set the protocol instead.
+- **Tests.** `tests/raw_session.rs` (against `support::raw::RawDevice`, an
+  in-process TCP device that records what it receives: bytes as they are
+  both ways, no IAC and nothing sent before typing, CR versus CR LF, local
+  echo on, off and the raw default, both settings over telnet,
+  inheritance, no login answered with `answer_login` on, Files refusal,
+  no break, close by the device), `tests/telnet_jobs.rs` (the skip reason),
+  `tests/jump_hosts.rs` (raw through the bastion). Smoke: the host
+  editor has `enter_sends`, `local_echo` and the raw protocol choice
+  (written, not run in this lane).

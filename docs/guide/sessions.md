@@ -12,7 +12,7 @@ and jump hosts.
 
 Open the **Hosts** view (Ctrl+Shift+H) and double-click a host, or select it
 and press Enter. The host connects with its own protocol (its **Default
-protocol** setting: SSH, telnet or serial) and opens in a new tab.
+protocol** setting: SSH, telnet, raw TCP or serial) and opens in a new tab.
 
 - **Another protocol.** The tree's context menu and the host's details sheet
   also offer **Connect by SSH**, **Connect by Telnet** or **Connect by
@@ -924,6 +924,38 @@ never to a jump host, and only for terminal sessions: jobs, file
 connections, the back up on login and script tunnels do not forward it,
 even to a host you always forward to. A quick connection never does.
 
+## Raw TCP and line options
+
+Set a host's **Default protocol** to **Raw TCP** (`protocol: raw`) for a
+terminal server's raw port, or any device that speaks plain bytes on a TCP
+port. A raw session carries the bytes as they are in both directions: it
+negotiates nothing (no telnet options, no window size or terminal type, no
+timing probes) and a `0xFF` byte is just a byte. There is no default port, so
+set the host's **Port**; a raw host without one cannot connect. Everything
+crosses the network in the clear, so the header says **Unencrypted**, as for
+telnet. A raw session goes through the host's SSH jump host like a telnet one
+does: only the leg from the jump host to the device is in the clear.
+
+A raw host takes no login answers: the device's prompts are yours to answer,
+whatever **Answer the login** says. It has no break (Send break is not
+offered), and jobs and the Files tab leave it alone (see
+[Jobs](jobs.md) and [Files](files.md)).
+
+Two settings, for telnet and raw hosts, are in the host editor and can be
+set on a folder like the others:
+
+- **Enter sends** (`enter_sends`): `crlf` (the default, as telnet always sent
+  it) or `cr`. Most raw console ports want `cr`. A CR LF typed or pasted
+  right after each other still counts as one Enter.
+- **Local echo** (`local_echo`): `auto` (the default), `on` or `off`. Whether
+  the session shows what you type itself. `auto` is telnet's rule (it echoes
+  until the device offers to echo, which also masks a password) and, on a raw
+  host, never echoes: a raw port does not negotiate, and its device echoes.
+  Turn it `on` for a raw port that does not echo, and `off` for a telnet device
+  that echoes without saying so, if you see everything twice.
+
+Both apply to the next connection.
+
 ## Old equipment
 
 Devices that speak only old SSH algorithms need the **Legacy crypto**
@@ -976,7 +1008,7 @@ and a serial line send what the terminal does, the keypad included. The Backspac
   settings: they come from a host, so use **Save as host...** and edit it.
   A duplicate of a quick session cannot be saved as a host, nor can one
   while no workspace is open.
-- Telnet sends everything, passwords included, in the clear. Behind a jump
+- Telnet and raw TCP send everything, passwords included, in the clear. Behind a jump
   host it goes through the jump host's SSH connection, so only the leg from
   the jump host to the device is in the clear; the **Unencrypted** marker
   stays on. Snippet jobs and config backups reach telnet hosts behind a

@@ -1327,6 +1327,13 @@ impl LogDetails {
                 jumps(&telnet.jump_hosts),
                 None,
             ),
+            SessionTarget::Raw(raw) => (
+                "raw TCP",
+                format!("{}:{}", raw.host, raw.port),
+                raw.host.clone(),
+                jumps(&raw.jump_hosts),
+                None,
+            ),
             SessionTarget::Serial(serial) => (
                 "serial",
                 format!("{} ({} baud)", serial.port, serial.parameters.baud_rate),
