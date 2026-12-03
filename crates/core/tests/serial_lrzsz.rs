@@ -1,4 +1,5 @@
-//! XMODEM and YMODEM against lrzsz (`sx`, `rx`, `sb`, `rb`), the
+//! XMODEM, YMODEM and ZMODEM against lrzsz (`sx`, `rx`, `sb`, `rb`, `sz`,
+//! `rz`), the
 //! implementation most devices' boot loaders were tested with, through the
 //! system's serial driver (the app opens a pseudo terminal, a relay carries
 //! its bytes to lrzsz's standard input and output; see `Pair`, #47, #75).
@@ -173,7 +174,26 @@ async fn transfer(
     program: &str,
     args: &[&str],
 ) -> TransferState {
-    transfer_stopped(folder, protocol, action, program, args, Stop::Nobody).await
+    transfer_stopped(folder, protocol, action, program, args, Stop::Nobody, false).await
+}
+
+/// [`transfer`], a ZMODEM receive that goes on with a file cut short.
+async fn transfer_resuming(
+    folder: &Path,
+    action: TransferAction,
+    program: &str,
+    args: &[&str],
+) -> TransferState {
+    transfer_stopped(
+        folder,
+        ModemProtocol::Zmodem,
+        action,
+        program,
+        args,
+        Stop::Nobody,
+        true,
+    )
+    .await
 }
 
 /// [`transfer`], stopped by `stop` after a few blocks.
@@ -184,6 +204,7 @@ async fn transfer_stopped(
     program: &str,
     args: &[&str],
     stop: Stop,
+    resume: bool,
 ) -> TransferState {
     let pair = Pair::new();
     let manager = SessionManager::new(known_hosts());
@@ -214,6 +235,7 @@ async fn transfer_stopped(
                 protocol,
                 action,
                 timeouts: TransferTimeouts::default(),
+                resume,
             },
         )
         .await
@@ -392,6 +414,7 @@ async fn a_cancel_from_either_side_ends_a_receive_and_leaves_no_file() {
             "sx",
             &["-k", "long.bin"],
             stop,
+            false,
         )
         .await;
         assert_eq!(state, TransferState::Cancelled { by_device });
@@ -414,6 +437,7 @@ async fn a_cancel_from_either_side_ends_a_send() {
             "rx",
             &["-c", "received.bin"],
             stop,
+            false,
         )
         .await;
         assert_eq!(state, TransferState::Cancelled { by_device });
@@ -624,4 +648,93 @@ async fn xmodem_cuts_the_end_of_file_bytes_of_the_last_block_only() {
         assert_eq!(&got[..100], head.as_slice(), "{tail}");
         assert!(got[100..].iter().all(|byte| *byte == 0x1A), "{tail}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs lrzsz"]
+async fn zmodem_receives_what_lrzsz_sz_sends() {
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path();
+    let data = image();
+    fs::write(folder.join("image.bin"), &data).unwrap();
+    fs::write(folder.join("notes.txt"), b"hello\n").unwrap();
+    fs::write(folder.join("empty.bin"), b"").unwrap();
+
+    // CRC-32 and the subpackets `sz` chooses, then its 8 KiB ones.
+    for (index, args) in [
+        &["image.bin", "notes.txt", "empty.bin"][..],
+        &["-8", "image.bin"][..],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let inbox = folder.join(format!("inbox{index}"));
+        fs::create_dir(&inbox).unwrap();
+        let state = transfer(
+            folder,
+            ModemProtocol::Zmodem,
+            TransferAction::Receive(inbox.clone()),
+            "sz",
+            args,
+        )
+        .await;
+        assert_eq!(state, TransferState::Done, "{args:?}");
+        assert_eq!(fs::read(inbox.join("image.bin")).unwrap(), data, "{args:?}");
+        if index == 0 {
+            assert_eq!(fs::read(inbox.join("notes.txt")).unwrap(), b"hello\n");
+            assert_eq!(fs::read(inbox.join("empty.bin")).unwrap(), b"");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs lrzsz"]
+async fn zmodem_sends_what_lrzsz_rz_receives() {
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path();
+    let data = image();
+    let image = folder.join("image.bin");
+    let notes = folder.join("notes.txt");
+    let empty = folder.join("empty.bin");
+    fs::write(&image, &data).unwrap();
+    fs::write(&notes, b"hello\n").unwrap();
+    fs::write(&empty, b"").unwrap();
+    let outbox = folder.join("outbox");
+    fs::create_dir(&outbox).unwrap();
+    let state = transfer(
+        &outbox,
+        ModemProtocol::Zmodem,
+        TransferAction::Send(vec![image, notes, empty]),
+        "rz",
+        &[],
+    )
+    .await;
+    assert_eq!(state, TransferState::Done);
+    assert_eq!(fs::read(outbox.join("image.bin")).unwrap(), data);
+    assert_eq!(fs::read(outbox.join("notes.txt")).unwrap(), b"hello\n");
+    assert_eq!(fs::read(outbox.join("empty.bin")).unwrap(), b"");
+}
+
+/// A receive cut short goes on from its part file: the app asks `sz` for
+/// the rest with ZRPOS, and `sz` seeks there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs lrzsz"]
+async fn zmodem_resumes_a_receive_from_lrzsz_sz() {
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path();
+    let data = image();
+    fs::write(folder.join("image.bin"), &data).unwrap();
+    let inbox = folder.join("inbox");
+    fs::create_dir(&inbox).unwrap();
+    fs::write(inbox.join(".image.bin.part"), &data[..30_000]).unwrap();
+    let state = transfer_resuming(
+        folder,
+        TransferAction::Receive(inbox.clone()),
+        "sz",
+        &["image.bin"],
+    )
+    .await;
+    assert_eq!(state, TransferState::Done);
+    assert_eq!(fs::read(inbox.join("image.bin")).unwrap(), data);
+    assert!(!inbox.join(".image.bin.part").exists());
 }

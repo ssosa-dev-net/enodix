@@ -1,14 +1,17 @@
-// XMODEM and YMODEM transfers on a serial session (#47). The core runs the
-// protocol over the session's line (`enodix_core::session::modem`); this
-// starts and cancels one, and follows its progress, which the shell tells
-// every window as `session-transfer` events (each window keeps those of
-// the sessions it shows).
+// XMODEM and YMODEM transfers on a serial session (#47), ZMODEM on a serial
+// or SSH session (#135). The core runs the protocol over the session's line
+// (`enodix_core::session::modem`); this starts and cancels one, and follows
+// its progress, which the shell tells every window as `session-transfer`
+// events (each window keeps those of the sessions it shows). A device's
+// `sz` or `rz` starting comes as a `session-zmodem-offer`: only an offer,
+// which the user takes up or turns down.
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 
-export type ModemProtocol = "xmodem" | "xmodemCrc" | "xmodem1k" | "ymodem";
+export type ModemProtocol =
+  "xmodem" | "xmodemCrc" | "xmodem1k" | "ymodem" | "zmodem";
 
 /** The protocols, as the transfer form offers them. */
 export const MODEM_PROTOCOLS: {
@@ -36,7 +39,24 @@ export const MODEM_PROTOCOLS: {
     name: "YMODEM",
     hint: "Sends each file's name and size; several files at once",
   },
+  {
+    id: "zmodem",
+    name: "ZMODEM",
+    hint: "What sz and rz speak: names, sizes, several files, and it resumes",
+  },
 ];
+
+/** The protocols a session of this transport speaks: all of them on a
+ * console line, ZMODEM alone over SSH. */
+export function protocolsFor(transport: string): ModemProtocol[] {
+  if (transport === "serial") return MODEM_PROTOCOLS.map((p) => p.id);
+  if (transport === "ssh") return ["zmodem"];
+  return [];
+}
+
+/** Whether the protocol sends several files, each with its name. */
+export const sendsNames = (protocol: ModemProtocol) =>
+  protocol === "ymodem" || protocol === "zmodem";
 
 export const protocolName = (id: ModemProtocol) =>
   MODEM_PROTOCOLS.find((protocol) => protocol.id === id)?.name ?? id;
@@ -68,6 +88,10 @@ export interface TransferStatus {
   retries: number;
   /** The files written, receiving. */
   saved: string[];
+  /** ZMODEM: files refused or skipped, each as `name: why`. */
+  skipped: string[];
+  /** ZMODEM receiving with resume: part files kept to go on with. */
+  kept: string[];
 }
 
 export const transferEnded = (status: TransferStatus) =>
@@ -79,16 +103,37 @@ export function startTransfer(
   id: number,
   protocol: ModemProtocol,
   action: TransferAction,
+  resume = false,
 ): Promise<void> {
   return invoke("session_transfer_start", {
     id,
-    request: { protocol, action },
+    request: { protocol, action, resume },
   });
 }
 
 /** Stops the transfer running on the session `id`. */
 export function cancelTransfer(id: number): Promise<void> {
   return invoke("session_transfer_cancel", { id });
+}
+
+/** Turns down the ZMODEM transfer the session `id` offered: the device's
+ * `sz` or `rz` is told to stop. */
+export function refuseZmodem(id: number): Promise<void> {
+  return invoke("session_zmodem_refuse", { id });
+}
+
+/** Calls `handler` each time the device on the session `id` starts `sz`
+ * (the app would receive) or `rz` (it would send). */
+export function followZmodemOffers(
+  id: number,
+  handler: (direction: "send" | "receive") => void,
+): Promise<UnlistenFn> {
+  return listen<{ id: number; direction: "send" | "receive" }>(
+    "session-zmodem-offer",
+    (event) => {
+      if (event.payload.id === id) handler(event.payload.direction);
+    },
+  );
 }
 
 /** Calls `handler` with each status of the transfers on the session `id`. */
@@ -104,7 +149,7 @@ export function followTransfers(
   );
 }
 
-/** Asks for the files to send: one, or several for YMODEM. */
+/** Asks for the files to send: one, or several for YMODEM and ZMODEM. */
 export async function pickFilesToSend(several: boolean): Promise<string[]> {
   const picked = await open({
     title: several ? "Files to send" : "File to send",
@@ -115,11 +160,11 @@ export async function pickFilesToSend(several: boolean): Promise<string[]> {
 }
 
 /** Asks where to receive into: a file for XMODEM (it sends no name), a
- * folder for YMODEM. */
+ * folder for YMODEM and ZMODEM. */
 export async function pickReceiveTarget(
   protocol: ModemProtocol,
 ): Promise<string | null> {
-  if (protocol === "ymodem") {
+  if (sendsNames(protocol)) {
     const folder = await open({
       directory: true,
       title: "Folder to receive the files into",

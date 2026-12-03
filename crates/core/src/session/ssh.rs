@@ -25,6 +25,7 @@ use super::algorithms::{self, AlgorithmKind, NegotiationFailure};
 use super::anti_idle::AntiIdleTimer;
 use super::connection::Lost;
 use super::forward;
+use super::modem;
 use super::recording::{FirstBytes, Recording};
 use super::tcp;
 use super::PASSPHRASE_ATTEMPTS;
@@ -745,7 +746,16 @@ async fn pump(
     // An anti-idle string waiting for its turn: it goes after what the user
     // wrote, and whether it may go is asked right before (#111).
     let mut idle_text: Option<Vec<u8>> = None;
-    loop {
+    // A ZMODEM transfer (#135): while it runs, the shell's output is its,
+    // and what the user types waits in `held`.
+    let mut transfer: Option<Box<modem::Transfer>> = None;
+    let mut held: Vec<super::Input> = Vec::new();
+    // A device's `sz` or `rz` starting, offered to the user.
+    let mut offers = modem::OfferWatch::default();
+    let ended = loop {
+        let deadline = transfer
+            .as_ref()
+            .map(|transfer| tokio::time::Instant::from_std(transfer.deadline()));
         if sending.is_none() {
             let next = unsent.pop_front().or_else(|| {
                 idle_text
@@ -779,7 +789,7 @@ async fn pump(
         tokio::select! {
             sent = finish(&mut sending) => {
                 if sent.is_err() {
-                    return Ended::There(CloseReason::ConnectionLost);
+                    break Ended::There(CloseReason::ConnectionLost);
                 }
             }
             () = finish(&mut opening) => {}
@@ -794,15 +804,18 @@ async fn pump(
                             // global request in russh 0.65.4 (see
                             // sessions.md): no public call avoids it.
                             if connection.send_keepalive(false).await.is_err() {
-                                return Ended::There(CloseReason::ConnectionLost);
+                                break Ended::There(CloseReason::ConnectionLost);
                             }
                         }
                     }
-                    // Typed into the device: never into a group member.
-                    Some(bytes) => idle_text = Some(bytes.clone()),
+                    // Typed into the device: never into a group member,
+                    // nor into a transfer.
+                    Some(bytes) if transfer.is_none() => idle_text = Some(bytes.clone()),
+                    Some(_) => {}
                 }
             }
             command = link.command() => match command {
+                Command::Write(input) if transfer.is_some() => held.push(input),
                 Command::Write(input) => {
                     // The user is at work: the wait for anti-idle starts again.
                     AntiIdleTimer::reset(&mut idle);
@@ -811,7 +824,7 @@ async fn pump(
                 }
                 Command::Resize(size) => {
                     if resize(&outgoing, size).await.is_err() {
-                        return Ended::There(CloseReason::ConnectionLost);
+                        break Ended::There(CloseReason::ConnectionLost);
                     }
                 }
                 // A second channel carries no others (dropping the reply
@@ -830,10 +843,29 @@ async fn pump(
                 Command::Answer(_)
                 | Command::HostKey(_)
                 | Command::AgentForwarding(_)
-                | Command::Break
-                | Command::Transfer { .. }
-                | Command::CancelTransfer => {}
-                Command::Close => return ended_here(&outgoing, second).await,
+                | Command::Break => {}
+                Command::Transfer { transfer: mut new, reply } => {
+                    if transfer.is_some() {
+                        let _ = reply.send(Err(super::TransferError::Running));
+                    } else {
+                        offers.answered();
+                        idle_text = None;
+                        new.start(std::time::Instant::now());
+                        let _ = reply.send(Ok(()));
+                        transfer = Some(new);
+                    }
+                }
+                Command::CancelTransfer => {
+                    if let Some(transfer) = &mut transfer {
+                        transfer.cancel();
+                    }
+                }
+                Command::RefuseZmodem => {
+                    if transfer.is_none() && offers.answered() {
+                        unsent.push_back(super::Input::free(modem::cancel_sequence()));
+                    }
+                }
+                Command::Close => break ended_here(&outgoing, second).await,
             },
             // Output is read only while the consumer is less than a window
             // behind (flow control); commands are taken regardless.
@@ -841,22 +873,88 @@ async fn pump(
                 flow.room_to_read().await;
                 incoming.wait().await
             } => match message {
-                Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                Some(ChannelMsg::Data { data }) => match &mut transfer {
+                    // Consumed here: the terminal never sees it.
+                    Some(transfer) => transfer.received(&data, std::time::Instant::now()),
+                    None => {
+                        let offer = offers.output(&data, std::time::Instant::now());
+                        if !link.output(data.to_vec()) {
+                            break ended_here(&outgoing, second).await;
+                        }
+                        if let Some(direction) = offer {
+                            link.report(SessionEvent::ZmodemOffer(direction));
+                        }
+                    }
+                },
+                // Never part of a transfer's stream.
+                Some(ChannelMsg::ExtendedData { data, .. }) => {
                     if !link.output(data.to_vec()) {
-                        return ended_here(&outgoing, second).await;
+                        break ended_here(&outgoing, second).await;
                     }
                 }
                 Some(ChannelMsg::ExitStatus { exit_status: status }) => exit_status = Some(status),
-                Some(ChannelMsg::Close) => return Ended::Exited(exit_status),
+                Some(ChannelMsg::Close) => break Ended::Exited(exit_status),
                 Some(_) => {}
                 // The channel ended without the remote closing it: the
                 // connection is gone, unless the shell had already exited.
                 None if exit_status.is_some() => {
-                    return Ended::There(CloseReason::RemoteExited { exit_status })
+                    break Ended::There(CloseReason::RemoteExited { exit_status })
                 }
-                None => return Ended::There(CloseReason::ConnectionLost),
+                None => break Ended::There(CloseReason::ConnectionLost),
             },
+            () = until(deadline), if deadline.is_some() => {
+                if let Some(transfer) = &mut transfer {
+                    transfer.tick(std::time::Instant::now());
+                }
+            }
         }
+        if !transfer_step(&mut transfer, &mut held, &mut unsent, link) {
+            break ended_here(&outgoing, second).await;
+        }
+    };
+    // A transfer cut short by the channel's end: a file half received goes
+    // (or is kept to resume), and the window hears how it ended.
+    if let Some(running) = &mut transfer {
+        running.cancel();
+        let _ = transfer_step(&mut transfer, &mut held, &mut unsent, link);
+    }
+    ended
+}
+
+/// After each step of a transfer: queues what it has to send, reports how
+/// it stands, and once it has ended gives the channel back to the terminal
+/// (what the device sent after it, then the input held meanwhile). Returns
+/// `false` if nobody is listening any more.
+fn transfer_step(
+    transfer: &mut Option<Box<modem::Transfer>>,
+    held: &mut Vec<super::Input>,
+    unsent: &mut VecDeque<super::Input>,
+    link: &mut Link,
+) -> bool {
+    let Some(running) = transfer else {
+        return true;
+    };
+    let output = running.take_output();
+    if !output.is_empty() {
+        unsent.push_back(super::Input::free(output));
+    }
+    if let Some(status) = running.take_status() {
+        link.report(SessionEvent::Transfer(status));
+    }
+    if !running.ended() {
+        return true;
+    }
+    let leftover = running.take_leftover();
+    *transfer = None;
+    unsent.extend(held.drain(..));
+    leftover.is_empty() || link.output(leftover)
+}
+
+/// Resolves at `deadline`; never without one.
+async fn until(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
     }
 }
 

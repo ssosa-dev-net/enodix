@@ -3051,6 +3051,7 @@ impl<'a> Conversation<'a> {
                 // agent forwarding (they are not opened from a workspace).
                 SessionEvent::Forwards(_)
                 | SessionEvent::Transfer(_)
+                | SessionEvent::ZmodemOffer(_)
                 | SessionEvent::LoginAnswered(_)
                 | SessionEvent::AgentForwarding(_) => {}
                 SessionEvent::Output(bytes) => session.received.extend_from_slice(&bytes),

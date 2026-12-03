@@ -117,6 +117,7 @@ pub mod sftp;
 pub mod tcp;
 pub mod telnet;
 pub mod workspaces;
+pub mod zmodem;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -469,6 +470,8 @@ pub struct ServerQuirks {
     /// russh's own choice), and the sizes the last client asked for.
     group: Mutex<Option<DhGroup>>,
     asked_group_sizes: Mutex<Option<GroupSizes>>,
+    /// What the shell's `sz` and `rz` devices saw, in order (#135).
+    zmodem_seen: Mutex<Vec<zmodem::ZSeen>>,
 }
 
 /// The group sizes a client asks for in a Diffie-Hellman group exchange,
@@ -481,6 +484,11 @@ pub struct GroupSizes {
 }
 
 impl ServerQuirks {
+    /// What each `sz` or `rz` run in a shell saw, once it ended (#135).
+    pub fn zmodem_seen(&self) -> Vec<zmodem::ZSeen> {
+        self.zmodem_seen.lock().unwrap().clone()
+    }
+
     /// From now on, a device-mode shell wipes its [`MORE`] as IOS does:
     /// backspaces, blanks, backspaces.
     pub fn erase_like_ios(&self) {
@@ -1635,6 +1643,9 @@ struct ShellState {
     /// In device mode: the name its prompt shows instead of the device's
     /// hostname (`prompt <name>`: a prompt that changes, as in config mode).
     prompt_name: Option<String>,
+    /// While `sz` or `rz` runs (#135): where typed input goes (the device
+    /// speaking ZMODEM), and whether it has ended.
+    zmodem: Option<(std::net::TcpStream, Arc<AtomicBool>)>,
 }
 
 impl Default for ShellState {
@@ -1651,6 +1662,7 @@ impl Default for ShellState {
             waiting: Waiting::Line,
             after_cr: false,
             prompt_name: None,
+            zmodem: None,
         }
     }
 }
@@ -1881,6 +1893,58 @@ impl ScriptedShell {
                 });
             }
             Some("drop") => return Err(russh::Error::Disconnect),
+            // ZMODEM (#135): `sz [<name> [<bytes>]]` sends a file of that
+            // many bytes, `rz` receives, each a device of
+            // `support::zmodem` the channel is relayed to until it ends.
+            Some(program @ ("sz" | "rz")) => {
+                let role = if program == "sz" {
+                    let name = words.next().unwrap_or("notes.txt").to_string();
+                    let length: usize = words.next().and_then(|n| n.parse().ok()).unwrap_or(3000);
+                    let data = (0..length).map(|index| (index * 13 % 256) as u8).collect();
+                    zmodem::ZRole::Send(vec![(name, data)])
+                } else {
+                    zmodem::ZRole::Receive
+                };
+                let prompt = self.prompt(channel);
+                let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+                let device_end = std::net::TcpStream::connect(listener.local_addr()?)?;
+                let (shell_end, _) = listener.accept()?;
+                let done = Arc::new(AtomicBool::new(false));
+                let state = self.channels.entry(channel).or_default();
+                state.zmodem = Some((shell_end.try_clone()?, done.clone()));
+                let quirks = self.quirks.clone();
+                std::thread::spawn(move || {
+                    let device =
+                        zmodem::ZmodemDevice::spawn(device_end, role, zmodem::ZFaults::default());
+                    if let Ok(seen) = device.join() {
+                        quirks.zmodem_seen.lock().unwrap().push(seen);
+                    }
+                });
+                // What the device says goes to the channel; once it is done,
+                // the prompt.
+                shell_end.set_nonblocking(true)?;
+                let mut from_device = TcpStream::from_std(shell_end)?;
+                let handle = session.handle();
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut buffer = vec![0u8; 8192];
+                    while let Ok(count) = from_device.read(&mut buffer).await {
+                        if count == 0
+                            || handle
+                                .data(channel, buffer[..count].to_vec())
+                                .await
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    done.store(true, Ordering::SeqCst);
+                    let _ = handle
+                        .data(channel, [&[13u8, 10][..], &prompt].concat())
+                        .await;
+                });
+                return Ok(());
+            }
             // Each argument a data message of its own: a character split
             // across reads, bytes that are not UTF-8.
             Some("raw") => {
@@ -2795,6 +2859,17 @@ impl Handler for ScriptedShell {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
+        if let Some(state) = self.channels.get_mut(&channel) {
+            if let Some((device, done)) = &state.zmodem {
+                if done.load(Ordering::SeqCst) {
+                    state.zmodem = None;
+                } else {
+                    use std::io::Write;
+                    let _ = (&*device).write_all(data);
+                    return Ok(());
+                }
+            }
+        }
         if let Some(state) = self.channels.get_mut(&channel).filter(|s| s.keys) {
             if data == b"q" {
                 state.keys = false;
@@ -2923,6 +2998,8 @@ pub async fn next_state(events: &mut SessionEvents) -> SessionState {
                 Some(SessionEvent::Forwards(_)) => {}
                 // Transfer progress: `serial_transfer.rs` reads it.
                 Some(SessionEvent::Transfer(_)) => {}
+                // ZMODEM offers: `zmodem_transfer.rs` reads them.
+                Some(SessionEvent::ZmodemOffer(_)) => {}
                 // Login answers: `login_answers.rs` reads them.
                 Some(SessionEvent::LoginAnswered(_)) => {}
                 Some(SessionEvent::LogFailed(failure)) => {

@@ -146,6 +146,7 @@ async fn start_with(
                 protocol,
                 action,
                 timeouts,
+                resume: false,
             },
         )
         .await
@@ -922,6 +923,7 @@ async fn transfers_that_cannot_start_say_why() {
         protocol,
         action,
         timeouts: QUICK,
+        resume: false,
     };
     let one = write_file(&console, "a.txt", b"a");
     let two = write_file(&console, "b.txt", b"b");
@@ -992,6 +994,7 @@ async fn a_receive_refused_while_another_runs_leaves_no_file_behind() {
         protocol: ModemProtocol::Xmodem,
         action: TransferAction::Receive(to),
         timeouts: QUICK,
+        resume: false,
     };
     let folder = console.folder.path();
     console
@@ -1029,6 +1032,7 @@ async fn telnet_sessions_do_not_transfer_files() {
                     protocol: ModemProtocol::Xmodem,
                     action: TransferAction::Receive(folder.path().join("x")),
                     timeouts: QUICK,
+                    resume: false,
                 },
             )
             .await,

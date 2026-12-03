@@ -3219,6 +3219,8 @@ async function main() {
   );
   step("full-screen program output is handled");
 
+  await zmodemOffers({ type, evaluate, screen, screenshot, step });
+
   await inputOrigins({ type, evaluate, mouse, centreOf, devtools, step });
 
   // Resizing the window resizes the remote terminal.
@@ -18868,6 +18870,43 @@ async function telnet({
   await until(
     "the telnet host gone from the tree",
     async () => !(await exists(hostRow)),
+  );
+}
+
+/** ZMODEM (#135): a device's `sz` and `rz` (the test server's shell runs
+ * them as a device of `support::zmodem`) are offered under the terminal,
+ * and nothing starts by itself; Refuse tells the device's program to stop
+ * and its prompt returns. Taking an offer up opens a native folder or file
+ * dialog, which the smoke test cannot drive: the core's tests cover the
+ * transfers themselves. */
+async function zmodemOffers({ type, evaluate, screen, screenshot, step }) {
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${JSON.stringify(selector)})`);
+  // The screen ends at a prompt: the device's program is gone.
+  const atPrompt = async () => (await screen()).trimEnd().endsWith("test-ssh$");
+  for (const [command, direction] of [
+    ["sz", "receive"],
+    ["rz", "send"],
+  ]) {
+    await type(`${command}\r`);
+    const offer = `${SHOWN_SESSION} [data-zmodem-offer=${direction}]`;
+    await until(`the offer for ${command}`, () => exists(offer));
+    if (await exists(`${SHOWN_SESSION} [data-transfer]`)) {
+      fail(`${command} started a transfer by itself`);
+    }
+    if (await exists("[data-modem-form]")) {
+      fail(`${command} opened the transfer form by itself`);
+    }
+    if (direction === "receive") await screenshot("zmodem-offer");
+    await mouseClick(evaluate, `${offer} [data-zmodem-refuse]`);
+    await until(
+      `the offer for ${command} gone`,
+      async () => !(await exists(offer)),
+    );
+    await until(`the prompt after refusing ${command}`, atPrompt);
+  }
+  step(
+    "a device's sz and rz are offered under the terminal, start nothing, and Refuse stops them",
   );
 }
 

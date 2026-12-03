@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use super::login_answer;
-use super::modem::Transfer;
+use super::modem::{cancel_sequence, OfferWatch, Transfer};
 use super::output::Flow;
 use super::{CloseReason, Command, Link, OpenError, SessionEvent, SessionState, TransferError};
 use crate::workspace::{
@@ -558,9 +558,11 @@ pub(super) async fn run(
         port: port.clone(),
         reason: error.to_string(),
     };
-    // An XMODEM or YMODEM transfer (#47): while it runs, what the device
-    // sends is its, and typed input and breaks wait in `held`.
+    // An XMODEM, YMODEM or ZMODEM transfer (#47, #135): while it runs, what
+    // the device sends is its, and typed input and breaks wait in `held`.
     let mut transfer: Option<Box<Transfer>> = None;
+    // A device's `sz` or `rz` starting, offered to the user (#135).
+    let mut offers = OfferWatch::default();
     let mut held: Vec<Job> = Vec::new();
     let mut login = link.login_watch();
     let reason = loop {
@@ -601,6 +603,7 @@ pub(super) async fn run(
                     if transfer.is_some() {
                         let _ = reply.send(Err(TransferError::Running));
                     } else {
+                        offers.answered();
                         new.start(Instant::now());
                         let _ = reply.send(Ok(()));
                         transfer = Some(new);
@@ -609,6 +612,11 @@ pub(super) async fn run(
                 Command::CancelTransfer => {
                     if let Some(transfer) = &mut transfer {
                         transfer.cancel();
+                    }
+                }
+                Command::RefuseZmodem => {
+                    if transfer.is_none() && offers.answered() {
+                        let _ = jobs.send(Job::Write(super::Input::free(cancel_sequence())));
                     }
                 }
                 // A serial line has no window size, and asks nothing.
@@ -630,8 +638,12 @@ pub(super) async fn run(
                         if let Some(watch) = &mut login {
                             watch.output(&bytes, Instant::now());
                         }
+                        let offer = offers.output(&bytes, Instant::now());
                         if !link.forward_counted(bytes) {
                             break CloseReason::ClosedLocally;
+                        }
+                        if let Some(direction) = offer {
+                            link.report(SessionEvent::ZmodemOffer(direction));
                         }
                     }
                 },

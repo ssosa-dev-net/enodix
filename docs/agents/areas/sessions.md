@@ -1024,7 +1024,109 @@ block 1 as a NAK, as `sx` does; `VirtualDevice::line()`), the engine's unit
   turnaround. A delay between the ACK and the EOT does **not** help, and
   engine and file were right in every failure seen). Not verified: a real device's
   boot loader over a USB adapter, Windows' driver for it (the engine is
-  the same), the smoke test (no part for it).
+  the same), the smoke test (no part for it; ZMODEM's offer has one, over
+  SSH: see the ZMODEM entry).
+- ZMODEM (#135, `session/modem/zmodem.rs`, a child of `modem.rs`).
+  `ModemProtocol::Zmodem` beside the others: `start_transfer` takes it on
+  serial **and SSH** sessions (other protocols over SSH, and telnet and
+  local/system-SSH sessions: `TransferError::Unsupported`); it sends any
+  number of files and receives into a folder. `TransferRequest.resume`
+  (serde default false), `TransferStatus.skipped` (`name: why`, at most
+  100) and `.kept` (part files kept to resume). `Side::ZmodemSend` and
+  `Side::ZmodemReceive` in `Transfer`, with the same sans-IO surface.
+  Framing: `Decoder::feed(byte) -> Option<Event>` (`Header`,
+  `Data { data, end }`, `BadHeader`, `BadData`, `Cancel`): hunts ZPAD
+  (parity stripped), hex (`B`, CRC-16) and binary (`A` CRC-16, `C` CRC-32)
+  headers; ZSINIT, ZFILE, ZDATA and ZCOMMAND headers put it in data mode
+  (after a hex one it skips CR LF), ZCRCG and ZCRCQ stay in it, ZCRCE,
+  ZCRCW and any error go back to hunting; `hunt()` drops what is half
+  read. Unescaping follows lrzsz's `zdlread` (raw and escaped XON/XOFF
+  dropped, ZRUB0/1, `(c & 0x60) == 0x40`); five consecutive CANs anywhere
+  are `Cancel`. Memory: a subpacket over `MAX_SUBPACKET` (8 KiB, lrzsz's
+  `-8`) is `BadData`, so the decoder holds at most that; nothing is
+  allocated from a stated size. Writing: `Escaper` escapes ZDLE, DLE, XON,
+  XOFF (and their 0x80 forms), CR after `@`, and every control character
+  when the receiver's ZRINIT has ESCCTL; hex headers end CR, LF|0x80, XON
+  (not after ZFIN or ZACK), as lrzsz's do.
+  Sender: ZRQINIT every 3 s until ZRINIT (start timeout); takes CANFC32
+  (CRC-32), ESCCTL and the receiver's buffer (window = min(buffer, 8 KiB),
+  at least 64); ZFILE (binary header, ZF0 ZCBIN, info
+  `name\0size mtime-octal 100644 0 left bytes-left\0`, ZCRCW); a ZRPOS(p)
+  answer starts at p (past the size fails; p > 0 is a resume, counted in
+  `file_bytes`, while `bytes` counts only what went); each window is ZDATA
+  then 1 KiB ZCRCG subpackets, the last ZCRCW (ZACK awaited) or, at the end
+  of the file, ZCRCE then ZEOF; a ZRPOS mid-file rewinds (a retry); ZSKIP
+  skips the file (listed); ZFIN at the end, "OO" on its answer, done anyway
+  after 3 unanswered. It never sends `rz\r` (that would type into the
+  device).
+  Receiver: ZRINIT (CANFDX, CANOVIO, CANFC32, buffer 0) every 3 s until
+  ZFILE; ZSINIT gets ZACK; ZFILE's name goes through `checked_name`, which
+  refuses rather than cleans as YMODEM's `safe_name` does (empty, `.` and
+  `..`, `/` or `\`, `:`, control characters and `<>"|?*`, a leading blank
+  or a trailing dot or blank, Windows device names with any extension
+  including COM¹-³, over 255 bytes, not UTF-8): a refused name gets ZSKIP.
+  The size is the first decimal number (at most 20 digits; data beyond it
+  fails the transfer). The file is written to `.<name>.part` (`create_new`;
+  `.<name>.N.part` if taken) and, on ZEOF at its position, moved to a free
+  name claimed with `create_new` (`name (2).ext` and so on) by a rename
+  over the empty claim. ZRPOS asks from `written`; ZDATA elsewhere, a
+  damaged subpacket or a reply timeout send ZRPOS again (retries); a ZEOF
+  not at the position is ignored (lrzsz's rule); ZFIN is answered with ZFIN
+  and the "OO" swallowed (1 s); ZCOMMAND fails the transfer ("asked to run
+  a command"); ZCHALLENGE and ZFREECNT get ZACK; ZABORT, ZCAN and ZFERR are
+  a cancel by the device; at most 10 000 files.
+  Resume (receiving), only with `resume`: a `.<name>.part` that
+  `symlink_metadata` says is a regular file no longer than the stated size
+  is opened (checked again once open) and ZRPOS asks from its length; on a
+  cut the part file stays (`kept`) if it holds anything. Otherwise, and
+  always without `resume`, a file cut short is removed, and an existing
+  part file is never opened.
+  Offers: `OfferWatch` (one in the serial loop, one per SSH channel
+  `pump`) scans output while no transfer runs for `**` ZDLE `B` and 14 hex
+  digits with a right CRC-16, of type ZRQINIT (`sz`:
+  `TransferDirection::Receive`) or ZRINIT (`rz`: `Send`), and reports
+  `SessionEvent::ZmodemOffer(direction)` after the output; the same
+  direction is not offered again within `OFFER_REPEAT` (30 s).
+  `SessionManager::refuse_zmodem(id)` (`Command::RefuseZmodem`) sends the
+  cancel only if an offer is pending, and resets the repeat, as starting a
+  transfer does. SSH: `ssh::pump` holds the transfer as `serial::run` does:
+  channel data goes to it (never `link.output`, so it is not counted in
+  the flow), ExtendedData still to the terminal, typed input is held,
+  anti-idle text suppressed, its output queued as `Input::free`, its
+  deadline through `until`; the loop now `break`s with its `Ended`, so a
+  transfer cut by the channel's end is cancelled and reported
+  (`transfer_step`).
+  Shell: `session-zmodem-offer` `{ id, direction }` to every window,
+  `session_zmodem_refuse(id)`. Interface: `protocolsFor(transport)` (all on
+  serial, `zmodem` on SSH), `sendsNames`, `refuseZmodem`,
+  `followZmodemOffers`; the menu's Send file and Receive file on SSH
+  sessions too; `ModemTransfer` takes `protocols` and `initial`, and for a
+  ZMODEM receive shows `[data-modem-resume]`; the offer bar
+  `[data-zmodem-offer=send|receive]` with `[data-zmodem-accept]` (opens the
+  form set for ZMODEM) and `[data-zmodem-refuse]`, not shown while a
+  transfer runs or its form is open.
+  Tests: the engine's unit tests (CRC-32, lrzsz's ZRINIT bytes, round
+  trips with both CRCs and ESCCTL, damage, five CANs, a subpacket too long,
+  offers that need the whole header, 2000 random chunks that make no
+  offer, hostile names, and 300 rounds of random and damaged frames into
+  both sides: no panic, decoder memory bounded, nothing written outside
+  the folder); `tests/zmodem_transfer.rs` over the serial virtual device
+  and `support/zmodem.rs` (`ZmodemDevice::spawn(TcpStream, ZRole::Send |
+  Receive, ZFaults { damage_subpacket, oversize_subpacket,
+  garbage_before_data, cancel_after, silent_after, crc16_only, unasked,
+  command, resume_at, skip, ask_again_after, buffer })`, written apart
+  from the engine; `Console::settle()` reads the line quiet between
+  devices, as a cancel's bytes would otherwise reach the next one);
+  `tests/zmodem_ssh.rs` (the test SSH server's shell runs
+  `sz [<name> [<bytes>]]` and `rz` as that device, relayed over a local
+  socket; `ServerQuirks::zmodem_seen`); `tests/serial_lrzsz.rs` adds `sz`
+  (with and without `-8`), `rz`, and a resume from a part file against
+  lrzsz (the CI step now expects 11 tests). The smoke test's `zmodem` part
+  types `sz` and `rz` in the test SSH server's shell and refuses each
+  offer (a native folder dialog cannot be driven). Known limits: not over
+  telnet (no binary mode); positions are 32-bit (4 GiB); the sender never
+  answers ZCRC (asked only with ZMCRC, which it never sets); an offer made
+  before a session window took the session over is not shown there.
 - Session logging (#20, `src/logging.rs`). `LogFolder::new(root)`:
   `host_folder(&ws, id)` = `<root>/workspaces/<workspace folder name>/<tree
 path>/<host file stem>`, `host_log(&ws, id)` → `Option<SessionLog>`
