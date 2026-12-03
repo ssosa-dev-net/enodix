@@ -564,7 +564,8 @@ impl FileBrowsers {
     /// [`Self::close_host`]. A cancelled upload removes its partial file over
     /// its browser's connection first, as for a closed host.
     pub fn close_host_of(&self, host: &str, owner: u64) {
-        let (mine, others): (Vec<BrowserId>, bool) = {
+        self.prune_owned();
+        let (mine, mut others): (Vec<BrowserId>, bool) = {
             let slots = self.slots();
             let mut mine = Vec::new();
             let mut others = false;
@@ -577,10 +578,15 @@ impl FileBrowsers {
             }
             (mine, others)
         };
-        let ids: Vec<TransferId> = self
-            .owned()
-            .remove(&(owner, host.to_owned()))
-            .unwrap_or_default();
+        let ids: Vec<TransferId> = {
+            let mut owned = self.owned();
+            // A tab of another window that is mid-reconnect has no browser
+            // but still has transfers on the host.
+            others |= owned
+                .keys()
+                .any(|(window, other)| *window != owner && other == host);
+            owned.remove(&(owner, host.to_owned())).unwrap_or_default()
+        };
         if !others {
             return self.close_host(host);
         }
@@ -731,8 +737,19 @@ impl FileBrowsers {
 
     fn own(&self, browser: BrowserId, transfer: TransferId) {
         if let Some(key) = self.owner_key(browser) {
+            self.prune_owned();
             self.owned().entry(key).or_default().push(transfer);
         }
+    }
+
+    /// Forgets the transfers that ended, and the entries left empty, so a
+    /// long-lived tab's list stays small.
+    fn prune_owned(&self) {
+        let mut owned = self.owned();
+        for ids in owned.values_mut() {
+            ids.retain(|id| self.transfers.is_active(*id));
+        }
+        owned.retain(|_, ids| !ids.is_empty());
     }
 
     /// Closes the host's browsers and cancels its transfers, running and

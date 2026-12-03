@@ -1262,3 +1262,43 @@ async fn a_transfer_started_before_a_reconnect_is_still_cancelled_with_its_tab()
     assert_eq!(browsers.owned_by(1), 0);
     assert!(browsers.list(other_window, "/", "").await.is_ok());
 }
+
+#[tokio::test]
+async fn a_tab_of_another_window_mid_reconnect_keeps_its_waiting_transfers_when_this_one_closes() {
+    let remote = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    for name in ["a.bin", "b.bin"] {
+        fs::write(local.path().join(name), vec![3u8; 2 * 1024 * 1024]).unwrap();
+    }
+    let (server, browsers, first, _events) = connected(remote.path()).await;
+    let second = second_tab(&server, &browsers).await;
+    browsers.set_owner(first, 1);
+    browsers.set_owner(second, 2);
+    // One at a time on the host: the other window's upload waits its turn.
+    server.sftp_quirks().hold_from(512 * 1024);
+    let a = running_upload(&browsers, first, local.path(), "a.bin", true).await;
+    let (_, b) = browsers
+        .upload(second, "/", vec![local.path().join("b.bin")])
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    // The other window's tab reconnects: its browser is closed and the new
+    // one has not opened yet (a question, or a failed login).
+    browsers.close(second);
+    browsers.close_host_of(HOST, 1);
+    server.sftp_quirks().release();
+
+    assert!(matches!(last(a).await, TransferState::Cancelled { .. }));
+    let third = second_tab(&server, &browsers).await;
+    browsers.set_owner(third, 2);
+    let end = last(b).await;
+    assert!(matches!(end, TransferState::Done { .. }), "{end:?}");
+    assert_eq!(
+        fs::metadata(remote.path().join("b.bin")).unwrap().len(),
+        2 * 1024 * 1024
+    );
+    // Finished transfers are forgotten.
+    browsers.close_host_of(HOST, 2);
+    assert_eq!(browsers.owned_by(2), 0);
+}
