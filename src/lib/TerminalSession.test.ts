@@ -2793,25 +2793,54 @@ describe("a login answered from the credential profile (#131)", () => {
     await tab.connect();
     await shell.emit("session-login-answered", {
       id: ID + 1,
-      answered: { profile: "lab", username: true, password: true },
+      answered: {
+        profile: "lab",
+        username: true,
+        password: true,
+        enable: false,
+      },
     });
     await settle();
     expect(marker()).toBeNull();
 
     await shell.emit("session-login-answered", {
       id: ID,
-      answered: { profile: "lab", username: true, password: false },
+      answered: {
+        profile: "lab",
+        username: true,
+        password: false,
+        enable: false,
+      },
     });
     await settle();
     expect(marker()?.dataset.loginAnswered).toBe("username");
     await shell.emit("session-login-answered", {
       id: ID,
-      answered: { profile: "lab", username: true, password: true },
+      answered: {
+        profile: "lab",
+        username: true,
+        password: true,
+        enable: false,
+      },
     });
     await settle();
     expect(marker()?.dataset.loginAnswered).toBe("password");
     expect(marker()?.textContent?.trim()).toBe("Login answered");
     expect(marker()?.title).toContain("credential profile lab");
+    // Enable mode entered with the profile's enable secret.
+    await shell.emit("session-login-answered", {
+      id: ID,
+      answered: {
+        profile: "lab",
+        username: true,
+        password: true,
+        enable: true,
+      },
+    });
+    await settle();
+    expect(marker()?.dataset.loginAnswered).toBe("enable");
+    expect(marker()?.textContent?.trim()).toBe("Login and enable answered");
+    expect(marker()?.title).toContain("enable password question");
 
     // Gone once the connection is.
     tab.events.closed();

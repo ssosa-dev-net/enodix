@@ -100,6 +100,10 @@ export interface Settings {
   /** Telnet and serial sessions answer the device's login questions from
    * the credential profile (off unless set, #131). */
   answer_login: boolean | null;
+  /** Telnet and serial sessions whose login was answered go on to enter
+   * privileged mode with the profile's enable secret (off unless set,
+   * #131). */
+  enter_enable: boolean | null;
   /** Seconds opening a session may wait on the device. */
   connect_timeout: number | null;
   /** Seconds between SSH keepalives, or "off" (null: one per connect
@@ -189,6 +193,8 @@ export interface EffectiveSettings {
   agent_forwarding: Effective<boolean>;
   /** Off by default (#131). */
   answer_login: Effective<boolean>;
+  /** Off by default (#131). */
+  enter_enable: Effective<boolean>;
   /** In seconds. */
   connect_timeout: Effective<number>;
   /** Null: one per connect timeout. */

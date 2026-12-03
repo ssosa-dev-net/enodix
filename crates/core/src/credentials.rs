@@ -1156,9 +1156,10 @@ impl<'a> Profiles<'a> {
             return Ok(None);
         };
         // A jump host is never sent the enable secret, nor a telnet or
-        // serial login answered from the profile (#131).
+        // serial login answered from the profile (#131); a telnet or serial
+        // login is sent it when the host enters enable mode.
         let enable = !jump_host
-            && way == LoginWay::Ssh
+            && (way == LoginWay::Ssh || host.settings.enter_enable.value)
             && profile
                 .enable_secret
                 .as_deref()
@@ -1278,8 +1279,10 @@ impl Profiles<'_> {
     /// What a telnet or serial session to `host` answers the device's
     /// login questions with (#131): the username and password of its
     /// profile, by its platform's patterns (a definition from the
-    /// workspace only once approved) or the defaults. `None` unless its
-    /// `answer_login` setting is on and its profile is usable here.
+    /// workspace only once approved) or the defaults; with its enable
+    /// secret too when its `enter_enable` setting is on and the platform
+    /// has a privilege command. `None` unless its `answer_login` setting
+    /// is on and its profile is usable here.
     /// Refused ([`ProfileError::AddressChanged`]) while the stored password
     /// would go to another address, port or serial port than it last went
     /// to that way (#93); else that place is kept.
@@ -1305,12 +1308,15 @@ impl Profiles<'_> {
             ProfileAuth::Password { password } => Some(password.clone()),
             ProfileAuth::PrivateKey { .. } | ProfileAuth::Agent { .. } => None,
         };
-        let answers = crate::session::LoginAnswers::new(
+        let mut answers = crate::session::LoginAnswers::new(
             profile.name.clone(),
             profile.username.clone(),
             password,
             self.login_patterns(host),
         );
+        if host.settings.enter_enable.value {
+            answers = answers.entering_enable(profile.enable_secret.clone());
+        }
         profile.wipe();
         Ok(Some(answers))
     }
@@ -1336,6 +1342,23 @@ impl Profiles<'_> {
         }
         if let Some(password) = &definition.password_prompt {
             patterns.password = password.clone();
+        }
+        // The same privilege command and question jobs go by, and only
+        // both together, as jobs answer the secret (`job/login.rs`): a
+        // command whose question cannot be told is never sent.
+        let given = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        if let (Some(command), Some(question)) = (
+            given(&definition.privilege_command),
+            given(&definition.privilege_prompt),
+        ) {
+            patterns.privilege_command = Some(command);
+            patterns.privilege_prompt = Some(question);
         }
         patterns
     }

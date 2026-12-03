@@ -741,7 +741,8 @@ profile|secret]` (`[data-profile-action=delete]` /
   the serial port COM4"; `addressChangeText` in `credentials.ts` the
   same). `accept_address` takes the way of the shown change of the host
   itself (SSH if none was shown). A telnet or serial leg's secret is the
-  password only (no enable secret is typed there yet);
+  password, and the enable secret when the host's `enter_enable` is on
+  (#131: then a key or agent profile's move asks too);
   `sends_secret` = password auth, or (the host only) a non-empty enable
   secret. `address_changes(id)` → every `AddressChange { host, name,
   profile, was, now, sends_secret, jump_host }` (Display "r1 was 10.0.0.1

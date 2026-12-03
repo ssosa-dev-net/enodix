@@ -25,7 +25,8 @@ use enodix_core::session::{
 use enodix_core::workspace::{HostId, Workspace};
 use support::serial::{VirtualDevice, VirtualSerialPorts};
 use support::telnet::{
-    EchoMode, TestTelnetServer, LOGIN_INCORRECT, TELNET_PROMPT, USERNAME_PROMPT,
+    EchoMode, TestTelnetServer, ENABLE_DENIED, ENABLE_SECRET, LOGIN_INCORRECT,
+    TELNET_PRIVILEGED_PROMPT, TELNET_PROMPT, USERNAME_PROMPT,
 };
 use support::{known_hosts, next_state, PASSWORD, USERNAME, WAIT};
 use tempfile::TempDir;
@@ -70,19 +71,38 @@ impl Lab {
     }
 
     fn profile(&self, name: &str, password: &str) {
+        self.profile_with(
+            name,
+            ProfileAuth::Password {
+                password: password.into(),
+            },
+            None,
+        );
+    }
+
+    fn profile_with(&self, name: &str, auth: ProfileAuth, enable_secret: Option<&str>) {
         self.store
             .put(
                 &self.workspace.credential_scope(),
                 &CredentialProfile {
                     name: name.into(),
                     username: USERNAME.into(),
-                    auth: ProfileAuth::Password {
-                        password: password.into(),
-                    },
-                    enable_secret: None,
+                    auth,
+                    enable_secret: enable_secret.map(str::to_owned),
                 },
             )
             .unwrap();
+    }
+
+    /// The profile `lab`: the device's login, and `enable_secret`.
+    fn enabling_profile(&self, enable_secret: &str) {
+        self.profile_with(
+            "lab",
+            ProfileAuth::Password {
+                password: PASSWORD.into(),
+            },
+            Some(enable_secret),
+        );
     }
 
     /// Changes a file outside the app, and reloads (as live reload does).
@@ -246,6 +266,7 @@ async fn a_telnet_login_is_answered_once_from_the_profile_and_the_password_is_ne
             profile: "lab".into(),
             username,
             password,
+            enable: false,
         };
         assert_eq!(
             answered,
@@ -603,4 +624,321 @@ async fn a_multi_send_line_or_a_paste_leaves_the_login_to_the_user() {
         shown_for(events, unanswered()).await;
         nothing_sent(&manager, *id, device).await;
     }
+}
+
+// Enable mode entered after the login (#131, `enter_enable`): the built-in
+// `ios` platform gives the privilege command (`enable`) and its question.
+
+const ENABLE: &str = "platform: ios\nanswer_login: true\nenter_enable: true\n";
+
+#[tokio::test]
+async fn a_telnet_session_enters_enable_mode_with_the_profile_s_secret_never_shown() {
+    for mode in [EchoMode::Remote, EchoMode::Line] {
+        let server = TestTelnetServer::start_with(mode).await;
+        let lab = Lab::new(&[(
+            "r1.yaml",
+            telnet_host(server.port(), &format!("{ENABLE}log_raw: true\n")),
+        )]);
+        lab.enabling_profile(ENABLE_SECRET);
+        let manager = support::manager();
+        let (id, mut events) = lab.open(&manager, "r1.yaml", HostWay::Telnet);
+        connected(&mut events).await;
+
+        // Nothing typed: logged in, then privileged.
+        let (shown, answered) = shown_until(&mut events, TELNET_PRIVILEGED_PROMPT).await;
+        assert_eq!(server.logins(), vec![login()], "{mode:?}");
+        assert_eq!(server.enables(), vec![ENABLE_SECRET.to_owned()], "{mode:?}");
+        assert!(contains(&shown, "enable"), "{mode:?}");
+        assert!(!contains(&shown, ENABLE_SECRET), "{mode:?}");
+        assert!(!contains(&shown, PASSWORD), "{mode:?}");
+        let last = answered.last().unwrap();
+        assert!(last.password && last.enable, "{answered:?}");
+
+        // Privileged mode reached: what follows is the user's.
+        manager.write(id, b"term\r".to_vec()).unwrap();
+        shown_until(&mut events, TELNET_PRIVILEGED_PROMPT).await;
+        close(&manager, id, &mut events).await;
+        assert_eq!(server.enables().len(), 1, "{mode:?}");
+        // Neither the log nor the raw log beside it holds a secret.
+        assert_eq!(lab.raw_logs().len(), 1, "{mode:?}");
+        let logged = lab.logged();
+        assert!(logged.contains("enable"), "{logged}");
+        assert!(!logged.contains(ENABLE_SECRET), "{logged}");
+        assert!(!logged.contains(PASSWORD), "{logged}");
+    }
+}
+
+#[tokio::test]
+async fn without_enter_enable_the_session_stays_at_the_user_mode_prompt() {
+    let server = TestTelnetServer::start().await;
+    let lab = Lab::new(&[(
+        "r1.yaml",
+        telnet_host(server.port(), "platform: ios\nanswer_login: true\n"),
+    )]);
+    lab.enabling_profile(ENABLE_SECRET);
+    let manager = support::manager();
+    let (_id, mut events) = lab.open(&manager, "r1.yaml", HostWay::Telnet);
+    connected(&mut events).await;
+    let (_, answered) = shown_until(&mut events, TELNET_PROMPT).await;
+    assert!(answered.iter().all(|said| !said.enable));
+    let shown = shown_for(&mut events, unanswered()).await;
+    assert!(!contains(&shown, "enable"), "{shown:?}");
+    assert!(server.enables().is_empty());
+}
+
+#[tokio::test]
+async fn a_wrong_enable_secret_is_not_sent_again() {
+    let server = TestTelnetServer::start().await;
+    let lab = Lab::new(&[("r1.yaml", telnet_host(server.port(), ENABLE))]);
+    lab.enabling_profile("not the enable secret");
+    let manager = support::manager();
+    let (id, mut events) = lab.open(&manager, "r1.yaml", HostWay::Telnet);
+    connected(&mut events).await;
+
+    let refused = [ENABLE_DENIED, TELNET_PROMPT].concat();
+    let (_, answered) = shown_until(&mut events, &refused).await;
+    assert!(answered.last().unwrap().enable);
+    // Back at the user-mode prompt: the command is not sent again.
+    let shown = shown_for(&mut events, unanswered()).await;
+    assert!(shown.is_empty(), "{:?}", String::from_utf8_lossy(&shown));
+    assert_eq!(server.enables(), vec!["not the enable secret".to_owned()]);
+
+    // The user enters it by hand, undisturbed.
+    manager.write(id, b"enable\r".to_vec()).unwrap();
+    shown_until(&mut events, b"Password: ").await;
+    manager
+        .write(id, format!("{ENABLE_SECRET}\r").into_bytes())
+        .unwrap();
+    shown_until(&mut events, TELNET_PRIVILEGED_PROMPT).await;
+    assert_eq!(server.enables().len(), 2);
+}
+
+/// Opens `sw1.yaml` (enable mode entered) on its console, wakes it with
+/// Enter and has the session answer the login: the console is at its
+/// prompt's turn.
+async fn console_logged_in(
+    lab: &Lab,
+    manager: &SessionManager,
+    device: &VirtualDevice,
+) -> (SessionId, SessionEvents) {
+    let (id, events) = console(lab, manager, device).await;
+    device.send(b"\r\nUsername: ").unwrap();
+    answered(device, USERNAME).await;
+    device
+        .send(format!("{USERNAME}\r\nPassword: ").as_bytes())
+        .unwrap();
+    answered(device, PASSWORD).await;
+    (id, events)
+}
+
+fn enabling_console(ports: &VirtualSerialPorts) -> (Lab, VirtualDevice) {
+    let device = ports.add("COM3", "USB Serial Port");
+    let lab = Lab::new(&[("sw1.yaml", serial_host("COM3", ENABLE))]);
+    lab.enabling_profile(ENABLE_SECRET);
+    (lab, device)
+}
+
+#[tokio::test]
+async fn a_serial_console_enters_enable_mode_after_the_login() {
+    let ports = VirtualSerialPorts::new();
+    let (lab, device) = enabling_console(&ports);
+    let manager = serial_manager(&ports);
+    let (id, mut events) = console_logged_in(&lab, &manager, &device).await;
+    device.send(b"\r\nSwitch>").unwrap();
+    answered(&device, "enable").await;
+    device.send(b"enable\r\nPassword: ").unwrap();
+    answered(&device, ENABLE_SECRET).await;
+    device.send(b"\r\nSwitch#").unwrap();
+    let (shown, said) = shown_until(&mut events, b"Switch#").await;
+    assert!(!contains(&shown, ENABLE_SECRET));
+    assert_eq!(said.last().map(|login| login.enable), Some(true));
+    // At the privileged prompt the watch is over: a question is the user's.
+    device.send(b"\r\nSwitch#enable\r\nPassword: ").unwrap();
+    shown_until(&mut events, b"Password: ").await;
+    shown_for(&mut events, unanswered()).await;
+    nothing_sent(&manager, id, &device).await;
+    close(&manager, id, &mut events).await;
+    device.wait_until_closed().await;
+    assert!(!lab.logged().contains(ENABLE_SECRET));
+}
+
+#[tokio::test]
+async fn an_enable_question_not_right_after_the_command_gets_nothing() {
+    let ports = VirtualSerialPorts::new();
+    let (lab, device) = enabling_console(&ports);
+    let manager = serial_manager(&ports);
+    let (id, mut events) = console_logged_in(&lab, &manager, &device).await;
+    device.send(b"\r\nSwitch>").unwrap();
+    answered(&device, "enable").await;
+    // The device said something else first: the question is not the
+    // command's.
+    device
+        .send(b"enable\r\n% Unknown command\r\nSwitch>ssh 10.9.9.9\r\nPassword: ")
+        .unwrap();
+    shown_until(&mut events, b"10.9.9.9\r\nPassword: ").await;
+    shown_for(&mut events, unanswered()).await;
+    nothing_sent(&manager, id, &device).await;
+}
+
+#[tokio::test]
+async fn a_password_question_before_the_enable_command_gets_nothing() {
+    let ports = VirtualSerialPorts::new();
+    let (lab, device) = enabling_console(&ports);
+    let manager = serial_manager(&ports);
+    let (id, mut events) = console_logged_in(&lab, &manager, &device).await;
+    // No prompt: a question again after the login.
+    device.send(b"\r\n% Bad secrets\r\nPassword: ").unwrap();
+    shown_until(&mut events, b"% Bad secrets\r\nPassword: ").await;
+    shown_for(&mut events, unanswered()).await;
+    nothing_sent(&manager, id, &device).await;
+}
+
+#[tokio::test]
+async fn no_enable_question_leaves_the_session_where_the_device_put_it() {
+    let ports = VirtualSerialPorts::new();
+    let (lab, device) = enabling_console(&ports);
+    let manager = serial_manager(&ports);
+    let (id, mut events) = console_logged_in(&lab, &manager, &device).await;
+    device.send(b"\r\nSwitch>").unwrap();
+    answered(&device, "enable").await;
+    // Privileged without a password: nothing more goes.
+    device.send(b"enable\r\nSwitch#").unwrap();
+    shown_until(&mut events, b"Switch#").await;
+    device.send(b"\r\nPassword: ").unwrap();
+    shown_until(&mut events, b"Password: ").await;
+    shown_for(&mut events, unanswered()).await;
+    nothing_sent(&manager, id, &device).await;
+
+    // A login that lands privileged gets no command at all.
+    let ports = VirtualSerialPorts::new();
+    let (lab, device) = enabling_console(&ports);
+    let manager = serial_manager(&ports);
+    let (id, mut events) = console_logged_in(&lab, &manager, &device).await;
+    device.send(b"\r\nSwitch#").unwrap();
+    shown_until(&mut events, b"Switch#").await;
+    shown_for(&mut events, unanswered()).await;
+    nothing_sent(&manager, id, &device).await;
+}
+
+#[tokio::test]
+async fn typing_after_the_login_leaves_enable_mode_to_the_user() {
+    let ports = VirtualSerialPorts::new();
+    let (lab, device) = enabling_console(&ports);
+    let manager = serial_manager(&ports);
+    let (id, mut events) = console_logged_in(&lab, &manager, &device).await;
+    // Even Enter, once the password went.
+    manager.write(id, b"\r".to_vec()).unwrap();
+    device.received_ending_with(b"\r").await;
+    device.send(b"\r\nSwitch>").unwrap();
+    shown_until(&mut events, b"Switch>").await;
+    shown_for(&mut events, unanswered()).await;
+    nothing_sent(&manager, id, &device).await;
+}
+
+#[tokio::test]
+async fn a_stored_enable_secret_does_not_follow_a_moved_telnet_host() {
+    // A profile that logs in with the agent stores no password: only its
+    // enable secret makes the move matter, when the host enters enable mode.
+    let old = TestTelnetServer::start().await;
+    let new = TestTelnetServer::start().await;
+    let mut lab = Lab::new(&[("r1.yaml", telnet_host(old.port(), ENABLE))]);
+    lab.profile_with(
+        "lab",
+        ProfileAuth::Agent {
+            key: None,
+            only_this_key: false,
+        },
+        Some(ENABLE_SECRET),
+    );
+    let r1 = HostId::new("r1.yaml");
+    // The first login is kept.
+    lab.profiles().host_session(&r1, HostWay::Telnet).unwrap();
+
+    lab.rewrite("r1.yaml", &telnet_host(new.port(), ENABLE));
+    match lab.profiles().host_session(&r1, HostWay::Telnet) {
+        Err(ProfileError::AddressChanged(_)) => {}
+        other => panic!("expected the move to be refused, got {other:?}"),
+    }
+    // Without enable mode, the agent's login sends no stored secret.
+    let answering = "platform: ios\nanswer_login: true\n";
+    lab.rewrite("r1.yaml", &telnet_host(new.port(), answering));
+    assert!(lab.profiles().host_session(&r1, HostWay::Telnet).is_ok());
+}
+
+#[tokio::test]
+async fn without_an_enable_secret_no_enable_is_sent() {
+    let server = TestTelnetServer::start().await;
+    let lab = Lab::new(&[("r1.yaml", telnet_host(server.port(), ENABLE))]);
+    // The profile `lab` has the login only.
+    let manager = support::manager();
+    let (_id, mut events) = lab.open(&manager, "r1.yaml", HostWay::Telnet);
+    connected(&mut events).await;
+    shown_until(&mut events, TELNET_PROMPT).await;
+    let shown = shown_for(&mut events, unanswered()).await;
+    assert!(!contains(&shown, "enable"), "{shown:?}");
+    assert!(server.enables().is_empty());
+}
+
+#[tokio::test]
+async fn an_anti_idle_tick_while_a_question_waits_sends_no_secret() {
+    // A banner long enough that the password question waits to be
+    // answered when the first anti-idle text (a space, after 1 s) goes.
+    let piece: &[u8] = b"Authorised users only.\r\n";
+    let banner = vec![piece; 13];
+    let server = TestTelnetServer::start_with_banner(EchoMode::Remote, &banner).await;
+    let lab = Lab::new(&[(
+        "r1.yaml",
+        telnet_host(
+            server.port(),
+            &format!("{ANSWER}anti_idle: 1\nanti_idle_send: \" \"\n"),
+        ),
+    )]);
+    let manager = support::manager();
+    let (_id, mut events) = lab.open(&manager, "r1.yaml", HostWay::Telnet);
+    connected(&mut events).await;
+    let mut shown = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_millis(2500), async {
+        loop {
+            match events.next().await {
+                Some(SessionEvent::Output(bytes)) => {
+                    events.acknowledge(bytes.len());
+                    shown.extend_from_slice(&bytes);
+                }
+                Some(_) => {}
+                None => return,
+            }
+        }
+    })
+    .await;
+    // Whatever the device made of the space, the password never went.
+    assert!(
+        server
+            .logins()
+            .iter()
+            .all(|(_, password)| password != PASSWORD),
+        "{:?}",
+        server.logins()
+    );
+    assert!(!contains(&shown, PASSWORD));
+}
+
+#[tokio::test]
+async fn enter_at_the_password_question_cancels_its_answer() {
+    let ports = VirtualSerialPorts::new();
+    let device = ports.add("COM3", "USB Serial Port");
+    let lab = Lab::new(&[("sw1.yaml", serial_host("COM3", ANSWER))]);
+    let manager = serial_manager(&ports);
+    let (id, mut events) = console(&lab, &manager, &device).await;
+    device.send(b"\r\nUsername: ").unwrap();
+    answered(&device, USERNAME).await;
+    device
+        .send(format!("{USERNAME}\r\nPassword: ").as_bytes())
+        .unwrap();
+    shown_until(&mut events, format!("{USERNAME}\r\nPassword: ").as_bytes()).await;
+    // The user presses Enter at the question before it is answered.
+    manager.write(id, b"\r".to_vec()).unwrap();
+    let received = device.received_ending_with(b"\r").await;
+    assert_eq!(received, b"\r");
+    shown_for(&mut events, unanswered()).await;
+    nothing_sent(&manager, id, &device).await;
 }

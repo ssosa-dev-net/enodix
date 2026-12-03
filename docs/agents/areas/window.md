@@ -364,8 +364,9 @@ vault]` and JobTab's `[data-job-python-preferences]` call
   only), `[data-session-protocol=ssh|telnet|serial]`, the markers
   (`[data-environment-badge]`, `[data-unencrypted]`,
   `[data-legacy-crypto]`, `[data-multi-send-bar]`, `[data-login-backup]`,
-  `[data-login-answered=username|password]` "Login answered" (#131, a
-  telnet or serial login answered from the profile, `sessions.md`),
+  `[data-login-answered=username|password|enable]` "Login answered" (#131, a
+  telnet or serial login answered from the profile, `sessions.md`; "Login
+  and enable answered" once `enter_enable` answered the enable secret),
   `[data-log-failed-marker]` "Not logging", `[data-forwards-marker=<n
   listening>]` "Forwarding n" from `ForwardsMarker.svelte` (#21), whose
   click opens `[data-forwards-panel]`: every session's forwards

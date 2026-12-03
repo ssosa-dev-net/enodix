@@ -106,6 +106,7 @@ These keys can be written in a host file or in a `_folder.yaml`, and the nearest
 | `legacy_crypto` | `true` or `false`: allow the old algorithms an old device may need (see [legacy-crypto.md](legacy-crypto.md)) | `false` |
 | `agent_forwarding` | `true` or `false`: let the device use your SSH agent (see [Agent forwarding](sessions.md#agent-forwarding)) | `false` |
 | `answer_login` | `true` or `false`: telnet and serial sessions answer the device's own username and password questions from the credential profile, once each (see [Sessions](sessions.md)) | `false` |
+| `enter_enable` | `true` or `false`: after a login `answer_login` answered, telnet and serial sessions send the platform's privilege command at the first user-mode prompt and answer its password question with the profile's enable secret, once (see [Sessions](sessions.md)) | `false` |
 | `connect_timeout` | Seconds to wait for the device, 1 to 3600 | 15 |
 | `keepalive` | Seconds of silence from the device before an SSH session asks whether the link still answers, 1 to 86400, or `off` for none (a link that goes silent is then never noticed). Telnet checks its link by itself | one per `connect_timeout` |
 | `keepalive_max` | How many keepalives in a row may go unanswered before the session is lost, 1 to 100 | 2 |
@@ -190,7 +191,7 @@ Keys that enodix does not know are kept as they are when the app saves a host, s
 
 ## Folders and inheritance
 
-A folder can hold a `_folder.yaml` file. It can set a `description`, `tags`, and any of the connection settings above (`platform`, `protocol`, `port`, `credential_profile`, `jump_host`, `legacy_crypto`, `agent_forwarding`, `answer_login`, `connect_timeout`, `keepalive`, `keepalive_max`, `anti_idle`, `anti_idle_send`, `logging`, `verify_uploads`, `auto_reconnect`, `log_timestamps`, `log_time_zone`, `log_header`, `log_actions`, `log_rotate_daily`, `log_max_size`, `log_keep_days`, `log_raw`, `backup_on_login`, `backup_keep_versions`, `backup_keep_days`, `environment`, `paste_line_delay`, `paste_wait_prompt`, `terminal_type`, `backspace`, `delete_key`, `encoding`, `serial`, `web_links` and `forwards`). Everything below the folder inherits them.
+A folder can hold a `_folder.yaml` file. It can set a `description`, `tags`, and any of the connection settings above (`platform`, `protocol`, `port`, `credential_profile`, `jump_host`, `legacy_crypto`, `agent_forwarding`, `answer_login`, `enter_enable`, `connect_timeout`, `keepalive`, `keepalive_max`, `anti_idle`, `anti_idle_send`, `logging`, `verify_uploads`, `auto_reconnect`, `log_timestamps`, `log_time_zone`, `log_header`, `log_actions`, `log_rotate_daily`, `log_max_size`, `log_keep_days`, `log_raw`, `backup_on_login`, `backup_keep_versions`, `backup_keep_days`, `environment`, `paste_line_delay`, `paste_wait_prompt`, `terminal_type`, `backspace`, `delete_key`, `encoding`, `serial`, `web_links` and `forwards`). Everything below the folder inherits them.
 
 ```yaml
 # Europe/_folder.yaml

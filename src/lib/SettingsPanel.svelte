@@ -275,6 +275,23 @@
         "address or serial port only after you confirm it.",
     },
     {
+      key: "enter_enable",
+      label: "Enter enable mode (telnet, serial)",
+      input: { kind: "choice", options: ON_OFF },
+      own: (s) => flag(s.enter_enable),
+      set: (s, v) => ({ ...s, enter_enable: toFlag(v) }),
+      effective: (e) => e.enter_enable,
+      note:
+        "After a login it answered, the session sends the platform's " +
+        "privilege command (enable) at the device's first user-mode " +
+        "prompt and answers its password question with the profile's " +
+        "enable secret, once. Needs a platform with a privilege command " +
+        "and its password question, an enable secret in the profile, and " +
+        "the login answered; stops as soon as you type. The first > prompt " +
+        "is taken to be the device's: leave it off where the login hops " +
+        "on to another device.",
+    },
+    {
       key: "connect_timeout",
       label: "Connect timeout (seconds)",
       input: { kind: "number", min: 1, max: 3600 },

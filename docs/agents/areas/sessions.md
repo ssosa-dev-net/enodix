@@ -2015,16 +2015,66 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   a buffer that grows while `Telnet::input` doubles IAC bytes, writes
   still queued when a connection fails or closes, and the operating
   system's own socket and port buffers. After each answer `SessionEvent::LoginAnswered(
-  LoginAnswered { profile, username, password })`, never the secret; the
+  LoginAnswered { profile, username, password, enable })`, never the secret; the
   relay keeps the last one in `Reported.login_answered`. Shell: emitted
   to every window as `session-login-answered` `{ id, answered }`;
   `session_attach`'s `Attached.login_answered`. Interface: `session.ts`
   `followLoginAnswers(id, handler)`, `Reported.loginAnswered`;
   `TerminalSession` keeps it per connection (reset on reconnect) and
-  shows `[data-login-answered=username|password]` "Login answered" while
-  connected (title names the profile).
-- Known limits: the enable secret is not typed for telnet/serial (the
-  second part of #131); a whole-line `Password:` in a banner that stays
+  shows `[data-login-answered=username|password|enable]` "Login answered"
+  ("Login and enable answered" for `enable`) while connected (title names
+  the profile).
+- Enable mode after the login (part 2): setting `enter_enable` (bool,
+  inherited, off unless set; `EffectiveSettings.enter_enable`; a row in
+  the host editor, `SettingsPanel`). `Profiles::login_answers` adds
+  `LoginAnswers::entering_enable(profile.enable_secret)` when it is on;
+  `login_patterns` fills `LoginPatterns.privilege_command` /
+  `privilege_prompt` from the same platform definition fields jobs use
+  (`privilege_command`, `privilege_prompt`; built-in `ios`/`eos`:
+  `enable`, `(?i)password:\s*$`), only for a built-in or approved
+  definition and only both together (as `job/login.rs` needs both to
+  answer). `entering_enable` does nothing (no `enable` is ever sent)
+  without a privilege command, its question, or an enable secret in the
+  profile (no platform: never). The secret lives in `LoginAnswers` with
+  the password, so whatever drops `HostOrigin.login_answers` (#96's
+  coming `forget_login_answers`) wipes both. The watch (`LoginWatch`, the same one, `Stage::
+  Login` then `Stage::EnableSent`): the password answered no longer stops
+  it when enable is due; at a prompt after the username this watch
+  answered, whose trimmed line ends in `>` (`enable_due`), it settles
+  (`Question::UserPrompt`) and sends the command (not secret, so echoed
+  like the username); a `#` prompt, or a prompt with no login answered,
+  stops it. Then only the privilege question (`WholeLine` of
+  `privilege_prompt`, else `DEFAULT_PASSWORD_PROMPT`) is answered, and
+  only while every line the device finished since is blank or the
+  command's echo (alone, or after a prompt: `only_the_command`); any
+  other line stops the watch. The secret (`Question::EnableSecret`) goes
+  once, as a secret (no echo, wiped like the password), and the watch
+  stops; a prompt instead of the question stops it too. A password
+  question asked again after the password went is not answered. Once
+  the password (or the command) went, or while any question waits to be
+  answered (`pending`, part 1's questions too), `typed` stops the watch
+  on any byte, Enter too. The telnet anti-idle text (`anti_idle_send`)
+  stops it too (`LoginWatch::interrupted`, in `telnet::run`'s tick; a
+  bare `IAC NOP` does not; serial has no anti-idle). The #93 leg of a telnet or serial host sends a secret
+  when `enter_enable` is on and the profile has an enable secret
+  (`Profiles::leg`), so a key or agent profile's move asks too. Tests:
+  `tests/login_answers.rs` (the enable ones: telnet in both echo modes,
+  secret on neither screen, log nor raw log; the setting off; a wrong
+  secret not sent again; a serial console entered; a question not right
+  after the command, or before it; no question, or a `#` prompt first;
+  Enter after the login; a moved agent profile with an enable secret
+  refused; no enable secret, no `enable`; an anti-idle tick while the
+  password question waits, no password sent; Enter at the password
+  question cancels its answer), `support/telnet.rs` (`enable` asks `Password: `,
+  `ENABLE_SECRET` gives `TELNET_PRIVILEGED_PROMPT`, else
+  `ENABLE_DENIED`; `TestTelnetServer::enables()`); unit tests in
+  `login_answer.rs`; `TerminalSession.test.ts`; smoke: the host editor
+  shows `[name=setting-enter_enable]` on for console-sw (no platform
+  there, so nothing more is sent). Lab: `lab_telnet_enable_answered`
+  (`Check::TelnetEnableAnswered`), written, not run: it needs an entry
+  with telnet, a platform and an enable secret (`ceos1-enable` with
+  `telnet` added). Not verified: a real device or console.
+- Known limits: a whole-line `Password:` in a banner that stays
   the last line for 250 ms (a device pausing there) stops the watch
   unanswered, and a whole-line username question there would be
   answered; through a console server with its own login the answers go
@@ -2033,7 +2083,15 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   a third device's username question (a `telnet` from it) sends that
   device the stored login, so the guide says to log consoles out; a
   device already logged in whose shell prompt matches no pattern is watched until the user types, the 30 s or the 32 KiB; jobs
-  over telnet do not answer (they open by target). Tests:
+  over telnet do not answer (they open by target); enable mode is told
+  by the prompt's last character only (`>` user mode), so a platform
+  whose user-mode prompt ends otherwise never gets the command, and one
+  whose privileged prompt ends in `>` would get it at that prompt (the
+  built-in platforms with a privilege command are `ios` and `eos`); the
+  first `>` prompt after the login is taken to be the device's: one of
+  another device (an autocommand that opens a session to a second
+  device, a console port that hops on to one) is sent `enable` and the
+  enable secret (the guide says to leave `enter_enable` off there). Tests:
   `tests/login_answers.rs` (both echo modes: answered once each, password
   never shown nor logged; off: nothing answered; the cEOS/CSR-shaped
   banner with `Password:` in sentences and lines cut right after

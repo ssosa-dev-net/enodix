@@ -191,6 +191,11 @@ pub(super) async fn run(
                     // never into a group member.
                     Some(bytes) => {
                         if let Some(input) = link.anti_idle_input(bytes) {
+                            // The device may take it as the answer to a
+                            // question the login watch waits on (#131).
+                            if let Some(watch) = &mut login {
+                                watch.interrupted();
+                            }
                             let (bytes, held) = input.into_parts();
                             let (encoded, _echo) = telnet.input(&bytes);
                             let _ = to_device.send(Out {

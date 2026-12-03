@@ -18009,7 +18009,7 @@ async function telnet({
   // each, and the header says so, never with the secret.
   writeFileSync(
     hostFile,
-    `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: telnet\ncredential_profile: lab-login\nanswer_login: true\n`,
+    `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: telnet\ncredential_profile: lab-login\nanswer_login: true\nenter_enable: true\n`,
   );
   await mouseClick(evaluate, hostRow);
   await showDetails(evaluate);
@@ -18024,7 +18024,15 @@ async function telnet({
       `document.querySelector(${JSON.stringify(`${HOST_EDITOR} [name=setting-answer_login]`)})?.value === "on"`,
     ),
   );
+  // Enable mode after the login (#131) has its own row. This host has no
+  // platform, so no privilege command: only the login is answered.
+  await until("the enter_enable setting in the host editor", () =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(`${HOST_EDITOR} [name=setting-enter_enable]`)})?.value === "on"`,
+    ),
+  );
   await closeHostEditor(evaluate);
+  step("the host editor shows answer_login and enter_enable on");
   await doubleClick(hostRow);
   const answered = `${SHOWN_SESSION} [data-login-answered=password]`;
   await until("the Login answered marker", () => exists(answered));

@@ -1256,6 +1256,12 @@ pub enum Check {
     /// and in that order (a `password:` in the banner is not answered),
     /// and the session log holds no password.
     TelnetLoginAnswered,
+    /// Enable mode entered over telnet after a login answered from the
+    /// credential profile (#131), with nothing typed: a host with
+    /// `answer_login` and `enter_enable` on and the entry's platform
+    /// reaches a privileged prompt (ending in `#`), the enable secret
+    /// answered once, and it appears neither on screen nor in the log.
+    TelnetEnableAnswered,
     /// A job with the device's built-in platform definition turns paging
     /// off: a command printing more lines than the job's terminal has rows
     /// shows no pager and ends at the prompt.
@@ -1297,6 +1303,7 @@ pub const ALL_CHECKS: &[Check] = &[
     Check::LoginBanner,
     Check::Telnet,
     Check::TelnetLoginAnswered,
+    Check::TelnetEnableAnswered,
     Check::Paging,
     Check::Pager,
     Check::ErrorStop,
@@ -1319,6 +1326,7 @@ impl Check {
             Check::LoginBanner => "login banner",
             Check::Telnet => "telnet",
             Check::TelnetLoginAnswered => "telnet login answered",
+            Check::TelnetEnableAnswered => "telnet enable answered",
             Check::Paging => "paging off",
             Check::Pager => "pager answered",
             Check::ErrorStop => "stops at the first error",
@@ -1359,25 +1367,40 @@ impl Check {
             },
             Check::Files => files::check(run, device).await,
             Check::UploadChecksum => files::check_checksum(run, device).await,
-            Check::Telnet | Check::TelnetLoginAnswered => match device.telnet_port {
-                None => Outcome::NotApplicable("telnet is not enabled for this device".into()),
-                Some(_) if run.lab.jump_host.is_some() && device.telnet_address.is_none() => {
-                    Outcome::NotApplicable(
-                        "telnet is not tunnelled through the jump host (set telnet_address)".into(),
-                    )
-                }
-                Some(port) => match &device.password {
-                    None => Outcome::NotApplicable(
-                        "the device logs in with the agent; telnet needs a password".into(),
-                    ),
-                    Some(password) if self == Check::Telnet => {
-                        telnet(run, device, port, password).await.into()
+            Check::Telnet | Check::TelnetLoginAnswered | Check::TelnetEnableAnswered => {
+                match device.telnet_port {
+                    None => Outcome::NotApplicable("telnet is not enabled for this device".into()),
+                    Some(_) if run.lab.jump_host.is_some() && device.telnet_address.is_none() => {
+                        Outcome::NotApplicable(
+                            "telnet is not tunnelled through the jump host (set telnet_address)"
+                                .into(),
+                        )
                     }
-                    Some(password) => telnet_login_answered(run, device, port, password)
-                        .await
-                        .into(),
-                },
-            },
+                    Some(port) => match &device.password {
+                        None => Outcome::NotApplicable(
+                            "the device logs in with the agent; telnet needs a password".into(),
+                        ),
+                        Some(password) if self == Check::Telnet => {
+                            telnet(run, device, port, password).await.into()
+                        }
+                        Some(password) if self == Check::TelnetEnableAnswered => {
+                            match (&device.definition, &device.enable_secret) {
+                                (Some(definition), Some(secret)) => telnet_enable_answered(
+                                    run, device, port, password, definition, secret,
+                                )
+                                .await
+                                .into(),
+                                _ => Outcome::NotApplicable(
+                                    "needs the entry's platform and enable secret".into(),
+                                ),
+                            }
+                        }
+                        Some(password) => telnet_login_answered(run, device, port, password)
+                            .await
+                            .into(),
+                    },
+                }
+            }
             Check::Paging
             | Check::Pager
             | Check::ErrorStop
@@ -2392,6 +2415,7 @@ async fn telnet_login_answered(
         profile: device.name.clone(),
         username,
         password,
+        enable: false,
     };
     let order: Vec<&LoginAnswered> = answers.iter().map(|(_, said)| said).collect();
     if order != [&said(true, false), &said(true, true)] {
@@ -2487,6 +2511,159 @@ async fn telnet_login_answered(
             " (the password is the username here: its text is the username's echo)"
         }
     ))
+}
+
+/// Enable mode entered over telnet after a login answered from the
+/// credential profile (#131): a workspace of its own with one host of the
+/// entry's platform, `answer_login` and `enter_enable` on, and a profile
+/// with the device's login and enable secret. Nothing is typed until the
+/// prompt, which must be a privileged one. Never puts a secret in what it
+/// reports.
+async fn telnet_enable_answered(
+    run: &LabRun,
+    device: &Device,
+    port: u16,
+    password: &str,
+    definition: &str,
+    secret: &str,
+) -> Result<String, String> {
+    let temp = TempDir::new().map_err(|error| error.to_string())?;
+    let root = temp.path().join("enabled");
+    fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    let address = device
+        .telnet_address
+        .clone()
+        .unwrap_or_else(|| device.address.clone());
+    let id = device.host_id();
+    fs::write(
+        root.join(id.as_str()),
+        format!(
+            "address: {}\nport: {port}\nprotocol: telnet\nplatform: {}\n\
+             credential_profile: {}\nanswer_login: true\nenter_enable: true\n",
+            yaml_text(&address),
+            yaml_text(definition),
+            yaml_text(&device.name)
+        ),
+    )
+    .map_err(|error| error.to_string())?;
+    let mut workspace = Workspace::open(&root).map_err(|error| error.to_string())?;
+    workspace.ensure_id().map_err(|error| error.to_string())?;
+    let store = MemoryStore::new();
+    store
+        .put(
+            &workspace.credential_scope(),
+            &CredentialProfile {
+                name: device.name.clone(),
+                username: device.username.clone(),
+                auth: ProfileAuth::Password {
+                    password: password.into(),
+                },
+                enable_secret: Some(secret.into()),
+            },
+        )
+        .map_err(|error| error.0)?;
+    let session = Profiles::new(&store, &workspace)
+        .with_places(LoginPlaces::in_memory())
+        .host_session(&id, HostWay::Telnet)
+        .map_err(|error| format!("no telnet session: {error}"))?;
+    let logs = temp.path().join("logs");
+    let options = OpenOptions {
+        log: LogFolder::new(logs.clone()).host_log(&workspace, &id),
+        ..OpenOptions::default()
+    };
+    if options.log.is_none() {
+        return Err("logging is off for the host".into());
+    }
+    let manager = run.manager();
+    let (session, events) = manager.open_host(session, SIZE, options);
+    let mut session = Conversation::attach(&manager, session, events, run.timeout())
+        .connected(password)
+        .await
+        .map_err(|failure| failure.to_string())?;
+
+    // Nothing is typed: logged in, then the privileged prompt.
+    let mut answers: Vec<LoginAnswered> = Vec::new();
+    let until = tokio::time::Instant::now() + run.timeout();
+    let privileged = |received: &[u8]| {
+        let from = received.len().saturating_sub(4096);
+        let shown = plain(&received[from..]);
+        let last = shown.rsplit(['\r', '\n']).next().unwrap_or_default().trim();
+        device.prompt.is_match(last) && last.ends_with('#')
+    };
+    loop {
+        let at_prompt = answers.iter().any(|said| said.enable) && privileged(&session.received);
+        let wait = if at_prompt {
+            SETTLE
+        } else {
+            until.saturating_duration_since(tokio::time::Instant::now())
+        };
+        let event = if wait.is_zero() {
+            None
+        } else {
+            session.event_within(wait).await?
+        };
+        let redacted = |text: &str| text.replace(secret, "<ENABLE>").replace(password, "<PW>");
+        match event {
+            None if at_prompt => break,
+            None => {
+                return Err(format!(
+                    "no privileged prompt within {} s with nothing typed; answered {answers:?}; \
+                     last output: {:?}",
+                    run.timeout().as_secs(),
+                    redacted(tail(&plain(&session.received), 400))
+                ))
+            }
+            Some(SessionEvent::Output(bytes)) => session.received.extend_from_slice(&bytes),
+            Some(SessionEvent::LoginAnswered(said)) => answers.push(said),
+            Some(SessionEvent::State(SessionState::Closed(reason))) => {
+                return Err(format!(
+                    "the session closed ({reason}) before the prompt; last output: {:?}",
+                    redacted(tail(&plain(&session.received), 400))
+                ))
+            }
+            Some(other) => return Err(format!("before the prompt: unexpected {other:?}")),
+        }
+    }
+    let enabled = answers.iter().filter(|said| said.enable).count();
+    if enabled != 1
+        || !answers
+            .last()
+            .is_some_and(|said| said.password && said.enable)
+    {
+        return Err(format!(
+            "expected the login, then the enable secret answered once; got {answers:?}"
+        ));
+    }
+    let shown = plain(&session.received);
+    if shown.contains(secret) {
+        return Err("the enable secret was shown in the terminal".into());
+    }
+    session.exit(&device.exit).await?;
+
+    let mut logged = String::new();
+    let mut folders = vec![logs];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder).map_err(|error| error.to_string())? {
+            let path = entry.map_err(|error| error.to_string())?.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let bytes = fs::read(&path).map_err(|error| error.to_string())?;
+                logged.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+    }
+    if !logged.contains(&device.username) {
+        return Err("the session log does not hold the username: no log to check".into());
+    }
+    if logged.contains(secret) {
+        return Err("the session log holds the enable secret".into());
+    }
+    Ok(
+        "logged in and entered privileged mode with nothing typed; the enable secret \
+        answered once, and nowhere on screen or in the log"
+            .into(),
+    )
 }
 
 /// The session log of a login answered from the profile: exactly one

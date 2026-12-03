@@ -384,6 +384,9 @@ export interface LoginAnswered {
   profile: string;
   username: boolean;
   password: boolean;
+  /** The enable password question was answered with the profile's enable
+   * secret, after the privilege command the session sent. */
+  enable: boolean;
 }
 
 /** Calls `handler` each time the session `id` answers a login question
