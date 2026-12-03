@@ -18086,8 +18086,11 @@ async function screensOf080({
   await removeHost(autoHost);
 
   // ---- The system's ssh client (#26) for a device that offers only
-  // algorithms the app lacks: the stand-in sends its offer and nothing
-  // more, so the client never logs in; the tab and its marker are checked.
+  // algorithms the app lacks: the stand-in sends its offer, and to the
+  // system's client an RSA host key with nothing valid after it, so the
+  // client never logs in. The tab, its marker and the host-key card the
+  // app shows before the client may connect (#129) are checked; Cancel
+  // keeps the client from connecting, and the tab says why.
   const ancient = join(workspace, "Lab", "ancient-sw.yaml");
   writeFileSync(
     ancient,
@@ -18134,9 +18137,44 @@ async function screensOf080({
         "the system ssh opened beside the failed tab instead of in its place",
       );
     }
+    // The app has no key for the stand-in: the client fetched it, and the
+    // card asks about it over the tab.
+    const systemCard = shown("[data-host-key=first-use]");
+    await until(
+      "the stand-in's host key asked about in the system ssh tab",
+      async () =>
+        (await exists(`${systemCard} [data-decision=cancel]:not(:disabled)`)) ||
+        Promise.reject(
+          new Error(
+            `the pane shows ${JSON.stringify((await text(".centre")).slice(0, 300))}`,
+          ),
+        ),
+      30_000,
+    );
+    const asked = await text(systemCard);
+    if (!asked.includes("ssh-rsa") || !asked.includes("SHA256:")) {
+      fail(
+        `the system ssh host-key card lacks the type or fingerprint: ${asked}`,
+      );
+    }
     await screenshot("system-ssh");
+    await mouseClick(evaluate, `${systemCard} [data-decision=cancel]`);
+    await until(
+      "the refused key said in the system ssh tab",
+      async () =>
+        `${await status()} ${await text(".centre")}`.includes(
+          "host key was not trusted",
+        ) ||
+        Promise.reject(
+          new Error(`the status says ${JSON.stringify(await status())}`),
+        ),
+    );
+    if (await exists("[data-host-key]")) {
+      fail("the host-key card stayed after Cancel");
+    }
+    await screenshot("system-ssh-not-trusted");
     step(
-      "Open with the system ssh (insecure) replaced the failed tab with a local one marked Insecure",
+      "Open with the system ssh (insecure) replaced the failed tab with a local one marked Insecure, asked about the device's key first, and Cancel kept the client from connecting",
     );
     await leaveShown();
   } else {

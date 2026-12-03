@@ -162,19 +162,25 @@ pub struct SystemSshHost {
     /// `None`: the client's own choice, the user name of this computer (it
     /// reads no configuration file).
     pub username: Option<String>,
+    /// The key file of the host's credential profile, if it logs in with
+    /// one: the only identity the client then offers (`-i`, with
+    /// `IdentitiesOnly`). `None`: the client's default identities
+    /// (`~/.ssh/id_*`) and the agent.
+    pub identity_file: Option<PathBuf>,
 }
 
 /// The system's ssh client for one device, as a session runs it
-/// ([`super::SessionTarget::SystemSsh`]): the client, the host, and where
-/// and how the client starts. Made by [`system_ssh_target`].
+/// ([`super::SessionTarget::SystemSsh`]): the client, the host, and how
+/// the client starts. Made by [`system_ssh_target`]. The client starts in
+/// the session's private folder, so that the files it is given are named
+/// without a path (see [`SystemSshTarget::command`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemSshTarget {
     /// The client: [`SYSTEM_SSH_PROGRAM`] unless the user points at another
     /// (`plink` takes other options and is not covered).
     pub program: String,
+    /// The host, its name trimmed.
     pub host: SystemSshHost,
-    /// Where the client starts (`None`: where the app was started).
-    pub folder: Option<PathBuf>,
     /// Variables added to the client's environment.
     pub environment: Vec<(String, String)>,
     /// What the client said it knows ([`ask_client_algorithms`]).
@@ -189,73 +195,125 @@ pub struct SystemSshTarget {
 pub fn system_ssh_target(
     program: Option<&str>,
     host: &SystemSshHost,
-    folder: Option<PathBuf>,
     environment: Vec<(String, String)>,
     client: &ClientAlgorithms,
 ) -> SystemSshTarget {
     SystemSshTarget {
         program: program.unwrap_or(SYSTEM_SSH_PROGRAM).into(),
-        host: host.clone(),
-        folder,
+        host: SystemSshHost {
+            host: host.host.trim().to_owned(),
+            ..host.clone()
+        },
         environment,
         client: client.clone(),
     }
 }
 
+/// The alias given for a host whose name the known-hosts file or the
+/// client's option parsing could misread.
+pub const FALLBACK_HOST_KEY_ALIAS: &str = "enodix-device";
+
 /// The name the client looks the device up by in the known-hosts files
-/// (`HostKeyAlias`), whatever its port: the host's name or address in lower
-/// case. `None` for a name the file would read as something else, or that
-/// the client would take apart (anything but letters, digits, `.`, `-`,
-/// `_` and `:`).
-pub fn host_key_alias(host: &str) -> Option<String> {
+/// (`HostKeyAlias`), whatever its port: the host's name or address,
+/// trimmed, in lower case. Letters of any script (an IDN), digits, `.`,
+/// `-`, `_` and `:` are kept; a name with anything else (an IPv6 zone's
+/// `%`, a comma, a wildcard, a quote, `$`) or starting with `-`, `#`, `@`
+/// or `|` gets [`FALLBACK_HOST_KEY_ALIAS`]. The alias only names the
+/// entries of a file written for this one host, so any name serves.
+pub fn host_key_alias(host: &str) -> String {
     let host = host.trim().to_ascii_lowercase();
     let plain = !host.is_empty()
-        && !host.starts_with('-')
+        && !host.starts_with(['-', '#', '@', '|'])
         && host
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'));
-    plain.then_some(host)
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'));
+    if plain {
+        host
+    } else {
+        FALLBACK_HOST_KEY_ALIAS.into()
+    }
 }
 
+/// The session's known-hosts file in the private folder.
+pub const KNOWN_HOSTS_FILE: &str = "known_hosts";
+
+/// The file in the private folder the client writes the fetched key into.
+pub const SCANNED_FILE: &str = "scanned_host_key";
+
+/// The identity the fetching client is pointed at: never created.
+pub const NO_IDENTITY_FILE: &str = "no_identity";
+
+/// The file in a private folder that its session holds locked while it
+/// runs, so that the sweep of folders left by a crash passes it by.
+pub const PRIVATE_FOLDER_LOCK: &str = "in_use";
+
+/// The prefix of the private folder's name, in the system's temporary
+/// folder.
+pub const PRIVATE_FOLDER_PREFIX: &str = "enodix-ssh-";
+
+/// How long the client may take to connect and finish the key exchange
+/// (`ConnectTimeout`, which OpenSSH applies to both) when it fetches the
+/// key; how long the fetch may take in all; and how often its file is
+/// looked at meanwhile.
+const SCAN_CONNECT_TIMEOUT: u64 = 10;
+const SCAN_LIMIT: Duration = Duration::from_secs(SCAN_CONNECT_TIMEOUT + 5);
+const SCAN_POLL: Duration = Duration::from_millis(50);
+
+/// How old a private folder no session holds must be before a sweep
+/// removes it (one made a moment ago may not be locked yet).
+const STALE_AFTER: Duration = Duration::from_secs(10 * 60);
+
 impl SystemSshTarget {
-    /// The command for the session: the client with the outdated
-    /// algorithms allowed, checking the host key strictly against
-    /// `known_hosts` (a file in the client's own format, its only source of
-    /// trust) and reading no configuration file. `known_hosts` must not
-    /// hold `"` or `%` (the client would read them as quoting or tokens).
-    /// `None` when the host's name cannot be an alias ([`host_key_alias`]).
-    pub fn command(&self, known_hosts: &Path) -> Option<LocalTarget> {
-        let file = option_path(known_hosts);
-        let mut args = self.start()?;
+    /// The command for the session, to start in `folder` (the session's
+    /// private folder, holding [`KNOWN_HOSTS_FILE`]): the client with the
+    /// outdated algorithms allowed, checking the host key strictly against
+    /// that file (its only source of trust) and reading no configuration
+    /// file. The file is named without a path, as the client reads it from
+    /// where it starts: no folder name (a user's `O'Brien`, a `$`, a space)
+    /// ever goes through the client's own splitting of option values, which
+    /// takes quotes and `${...}` apart.
+    pub fn command(&self, folder: &Path) -> LocalTarget {
+        let mut args = self.start();
         for (option, value) in [
             ("StrictHostKeyChecking", "yes"),
-            ("UserKnownHostsFile", file.as_str()),
-            ("GlobalKnownHostsFile", file.as_str()),
+            ("UserKnownHostsFile", KNOWN_HOSTS_FILE),
+            ("GlobalKnownHostsFile", KNOWN_HOSTS_FILE),
             ("CheckHostIP", "no"),
             ("UpdateHostKeys", "no"),
         ] {
             push_option(&mut args, option, value);
         }
-        Some(self.finish(args))
+        if let Some(identity) = self
+            .host
+            .identity_file
+            .as_deref()
+            .and_then(identity_argument)
+        {
+            args.push("-i".into());
+            args.push(identity);
+            push_option(&mut args, "IdentitiesOnly", "yes");
+        }
+        self.finish(args, folder)
     }
 
-    /// The command that only fetches the device's host key: it writes the
-    /// key it is shown into `folder`'s file [`SCANNED_FILE`] (which must
-    /// exist, empty) and tries no login. No password or question is asked,
-    /// no agent or identity is used (the identity named is a file in
-    /// `folder` that does not exist), and nothing is opened on the device.
-    /// `None` as for [`Self::command`].
-    pub fn scan_command(&self, folder: &Path) -> Option<LocalTarget> {
-        let scanned = option_path(&folder.join(SCANNED_FILE));
-        let identity = option_path(&folder.join(NO_IDENTITY_FILE));
-        let mut args = self.start()?;
+    /// The command that only fetches the device's host key, to start in
+    /// `folder`: it writes the key it is shown into [`SCANNED_FILE`] there
+    /// (which must exist; it may hold `@cert-authority` lines, so that a
+    /// host certificate they vouch for is taken without writing anything)
+    /// and tries no login. No password or question is asked, no agent or
+    /// identity is used ([`NO_IDENTITY_FILE`] is never created), nothing is
+    /// opened on the device, and connecting and the key exchange are given
+    /// [`SCAN_CONNECT_TIMEOUT`] seconds.
+    pub fn scan_command(&self, folder: &Path) -> LocalTarget {
+        let mut args = self.start();
         // `IdentityAgent` is newer than some clients (7.3): an older one
         // skips it rather than refusing the whole command.
         push_option(&mut args, "IgnoreUnknown", "IdentityAgent");
+        let timeout = SCAN_CONNECT_TIMEOUT.to_string();
         for (option, value) in [
             ("StrictHostKeyChecking", "no"),
-            ("UserKnownHostsFile", scanned.as_str()),
-            ("GlobalKnownHostsFile", scanned.as_str()),
+            ("UserKnownHostsFile", SCANNED_FILE),
+            ("GlobalKnownHostsFile", SCANNED_FILE),
             ("CheckHostIP", "no"),
             ("UpdateHostKeys", "no"),
             ("HashKnownHosts", "no"),
@@ -264,9 +322,9 @@ impl SystemSshTarget {
             ("KbdInteractiveAuthentication", "no"),
             ("PubkeyAuthentication", "no"),
             ("IdentitiesOnly", "yes"),
-            ("IdentityFile", identity.as_str()),
+            ("IdentityFile", NO_IDENTITY_FILE),
             ("IdentityAgent", "none"),
-            ("ConnectTimeout", "10"),
+            ("ConnectTimeout", timeout.as_str()),
             ("LogLevel", "ERROR"),
         ] {
             push_option(&mut args, option, value);
@@ -274,22 +332,22 @@ impl SystemSshTarget {
         // No terminal, no shell, no command.
         args.push("-T".into());
         args.push("-N".into());
-        Some(self.finish(args))
+        self.finish(args, folder)
     }
 
     /// The arguments both commands start with.
-    fn start(&self) -> Option<Vec<String>> {
-        let alias = host_key_alias(&self.host.host)?;
+    fn start(&self) -> Vec<String> {
         let mut args = vec!["-F".to_owned(), "none".to_owned()];
         for (option, value) in legacy_options(&self.client) {
             push_option(&mut args, option, &value);
         }
-        push_option(&mut args, "HostKeyAlias", &alias);
-        Some(args)
+        push_option(&mut args, "HostKeyAlias", &host_key_alias(&self.host.host));
+        args
     }
 
-    /// The port, user and host after `args`, as the command to run.
-    fn finish(&self, mut args: Vec<String>) -> LocalTarget {
+    /// The port, user and host after `args`, as the command to run in
+    /// `folder`.
+    fn finish(&self, mut args: Vec<String>, folder: &Path) -> LocalTarget {
         args.push("-p".into());
         args.push(self.host.port.to_string());
         if let Some(username) = self
@@ -307,7 +365,7 @@ impl SystemSshTarget {
         LocalTarget {
             program: self.program.clone(),
             args,
-            folder: self.folder.clone(),
+            folder: Some(folder.to_path_buf()),
             environment: self.environment.clone(),
         }
     }
@@ -318,59 +376,30 @@ fn push_option(args: &mut Vec<String>, option: &str, value: &str) {
     args.push(format!("{option}={value}"));
 }
 
-/// A path as the value of a `-o` option, with `/` for `\` on Windows (the
-/// client reads a backslash before some characters as an escape). In
-/// double quotes only when it has whitespace, which would end the value:
-/// a quote that is not needed is best not sent, as the MSYS build of the
-/// client (Git's) refuses `\"` on a Windows command line where the
-/// argument has no space ("invalid quotes").
-fn option_path(path: &Path) -> String {
+/// The key file as the argument of `-i`, which the client does not split
+/// but expands: `%` is doubled (`%%` is a `%`). A path with `${`, which the
+/// client would take for a variable and cannot be told not to, is not
+/// passed: the client then offers its default identities.
+fn identity_argument(path: &Path) -> Option<String> {
     let text = path.to_string_lossy();
-    let text = if cfg!(windows) {
-        text.replace('\\', "/")
-    } else {
-        text.into_owned()
-    };
-    if text.chars().any(char::is_whitespace) {
-        format!("\"{text}\"")
-    } else {
-        text
-    }
+    (!text.contains("${")).then(|| text.replace('%', "%%"))
 }
-
-/// The file in the private folder the client writes the fetched key into.
-pub const SCANNED_FILE: &str = "scanned_host_key";
-
-/// The identity the fetching client is pointed at: never created.
-const NO_IDENTITY_FILE: &str = "no_identity";
-
-/// The session's known-hosts file in the private folder.
-const KNOWN_HOSTS_FILE: &str = "known_hosts";
-
-/// The prefix of the private folder's name, in the system's temporary
-/// folder.
-pub const PRIVATE_FOLDER_PREFIX: &str = "enodix-ssh-";
-
-/// How long fetching the key may take in all, and how often the file is
-/// looked at meanwhile.
-const SCAN_LIMIT: Duration = Duration::from_secs(30);
-const SCAN_POLL: Duration = Duration::from_millis(50);
 
 /// The session's private folder: made new, readable by the user alone
 /// (`0700` on Unix; on Windows the user's own temporary folder, which
-/// others cannot open), and removed with everything in it when dropped.
-struct PrivateFolder(PathBuf);
+/// others cannot open), held locked while the session runs, and removed
+/// with everything in it when dropped.
+struct PrivateFolder {
+    path: PathBuf,
+    /// The locked [`PRIVATE_FOLDER_LOCK`]; let go of before the folder is removed.
+    lock: Option<fs::File>,
+}
 
 impl PrivateFolder {
     fn create() -> io::Result<Self> {
-        let path =
-            std::env::temp_dir().join(format!("{PRIVATE_FOLDER_PREFIX}{}", uuid::Uuid::new_v4()));
-        let text = path.to_string_lossy();
-        if text.contains(['"', '%']) {
-            return Err(io::Error::other(format!(
-                "the temporary folder {text} has a \" or % in its name, which the client would misread"
-            )));
-        }
+        let temporary = std::env::temp_dir();
+        sweep_stale(&temporary, STALE_AFTER);
+        let path = temporary.join(format!("{PRIVATE_FOLDER_PREFIX}{}", uuid::Uuid::new_v4()));
         // Changed on Unix only.
         #[allow(unused_mut)]
         let mut builder = fs::DirBuilder::new();
@@ -381,17 +410,19 @@ impl PrivateFolder {
         }
         // `create`, not `create_all`: the folder must be new.
         builder.create(&path)?;
-        Ok(Self(path))
+        let mut folder = Self { path, lock: None };
+        let lock = folder.create_file(PRIVATE_FOLDER_LOCK)?;
+        lock.lock()?;
+        folder.lock = Some(lock);
+        Ok(folder)
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 
-    /// Writes a new file `name` in the folder (`0600` on Unix).
-    fn write(&self, name: &str, text: &str) -> io::Result<PathBuf> {
-        use std::io::Write;
-        let path = self.0.join(name);
+    /// Makes a new file `name` in the folder (`0600` on Unix).
+    fn create_file(&self, name: &str) -> io::Result<fs::File> {
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -399,14 +430,64 @@ impl PrivateFolder {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        options.open(&path)?.write_all(text.as_bytes())?;
-        Ok(path)
+        options.open(self.path.join(name))
+    }
+
+    /// Writes a new file `name` in the folder.
+    fn write(&self, name: &str, text: &str) -> io::Result<PathBuf> {
+        use std::io::Write;
+        self.create_file(name)?.write_all(text.as_bytes())?;
+        Ok(self.path.join(name))
     }
 }
 
 impl Drop for PrivateFolder {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        drop(self.lock.take());
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Removes the private folders in `temporary` that a session left behind
+/// (the app ended before the session did): those older than `stale_after`
+/// whose lock file no session holds. A folder in use is never removed: its
+/// session holds the lock (and on Windows its client runs in it).
+pub fn sweep_stale(temporary: &Path, stale_after: Duration) {
+    let Ok(entries) = fs::read_dir(temporary) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(PRIVATE_FOLDER_PREFIX)
+        {
+            continue;
+        }
+        let path = entry.path();
+        // Not a link to elsewhere: only a folder of its own.
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let old = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= stale_after);
+        if !metadata.is_dir() || !old {
+            continue;
+        }
+        let free = match fs::OpenOptions::new()
+            .read(true)
+            .open(path.join(PRIVATE_FOLDER_LOCK))
+        {
+            Ok(file) => file.try_lock().is_ok(),
+            // Left before its lock file was made.
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        };
+        if free {
+            let _ = fs::remove_dir_all(&path);
+        }
     }
 }
 
@@ -437,12 +518,7 @@ async fn prepare(
 ) -> Result<(PrivateFolder, LocalTarget), CloseReason> {
     let failed = |reason: String| CloseReason::Failed(OpenError::KnownHosts(reason));
     let host = &target.host;
-    let Some(alias) = host_key_alias(&host.host) else {
-        return Err(failed(format!(
-            "the system's ssh client cannot be given the host keys of \"{}\": only letters, digits, '.', '-', '_' and ':' can name a host for it",
-            host.host
-        )));
-    };
+    let alias = host_key_alias(&host.host);
     let read = |error: crate::known_hosts::KnownHostsError| failed(error.to_string());
     let mut trusted = known_hosts.trusted(&host.host, host.port).map_err(read)?;
     let authorities = known_hosts
@@ -455,8 +531,7 @@ async fn prepare(
             host.host, host.port
         ))
     };
-    let unknown = trusted.is_empty() && authorities.is_empty();
-    if unknown
+    if trusted.is_empty()
         && !known_hosts
             .revoked_remembered(&host.host, host.port)
             .map_err(read)?
@@ -470,87 +545,112 @@ async fn prepare(
             "cannot make a private folder for the host keys of the system's ssh client: {error}"
         ))
     })?;
+    let lines = |marker: &str, keys: &[PublicKey]| -> Result<String, CloseReason> {
+        let mut text = String::new();
+        for key in keys {
+            let key = key
+                .to_openssh()
+                .map_err(|error| failed(format!("cannot write a host key: {error}")))?;
+            text.push_str(&format!("{marker}{alias} {key}\n"));
+        }
+        Ok(text)
+    };
+    let vouching = lines("@cert-authority ", &authorities)?;
 
-    if unknown {
+    // No plain key trusted: the device's key is fetched and asked about. A
+    // host certificate the authorities vouch for writes nothing (the
+    // fetch is given them), so such a host is not asked about; a plain
+    // key, or a certificate they do not vouch for, is.
+    if trusted.is_empty() {
         let (_prompter, mut asker, replies) = link.askers();
         let scanned = tokio::select! {
-            scanned = scan(target, &folder) => scanned,
+            scanned = scan(target, &folder, &vouching) => scanned,
             () = link.close_requested(&replies) => return Err(CloseReason::ClosedLocally),
         };
-        // Nothing fetched: the file stays without a key for the host, and
-        // the client refuses it with its own words (it could not connect,
-        // or could not agree on algorithms).
-        if let Some(key) = scanned {
-            if revoked
-                .iter()
-                .any(|revoked| revoked.key_data() == key.key_data())
-            {
-                return Err(revoked_message());
+        match scanned {
+            Scanned::TimedOut => {
+                return Err(CloseReason::Failed(OpenError::Connect(format!(
+                    "the system's ssh client could not get the device's host key within {} s: the device did not answer, or did not finish the key exchange",
+                    SCAN_LIMIT.as_secs()
+                ))));
             }
-            let question = HostKeyQuestion {
-                id: QuestionId::default(),
-                host: host.host.clone(),
-                port: host.port,
-                key: HostKey::of(&key),
-                stored: Vec::new(),
-                certificate: None,
-                moved: None,
-            };
-            let decision = tokio::select! {
-                decision = asker.ask(question) => decision,
-                () = link.close_requested(&replies) => return Err(CloseReason::ClosedLocally),
-            };
-            match decision {
-                Some(HostKeyDecision::TrustAndRemember) => {
-                    known_hosts
-                        .remember(&host.host, host.port, &key)
-                        .map_err(|error| failed(error.to_string()))?;
+            // Nothing fetched: the file stays without a key for the host,
+            // and the client refuses it with its own words (it could not
+            // connect, or could not agree on algorithms), or takes the
+            // certificate the authorities vouch for.
+            Scanned::Nothing => {}
+            Scanned::Key(key) => {
+                if revoked
+                    .iter()
+                    .any(|revoked| revoked.key_data() == key.key_data())
+                {
+                    return Err(revoked_message());
                 }
-                Some(HostKeyDecision::TrustOnce) => {}
-                Some(HostKeyDecision::Cancel) | None => {
-                    return Err(CloseReason::Failed(OpenError::HostKeyNotTrusted))
+                let question = HostKeyQuestion {
+                    id: QuestionId::default(),
+                    host: host.host.clone(),
+                    port: host.port,
+                    key: HostKey::of(&key),
+                    stored: Vec::new(),
+                    certificate: (!authorities.is_empty()).then(|| {
+                        "the device presented a plain key, or a certificate the trusted authorities do not vouch for"
+                            .into()
+                    }),
+                    moved: None,
+                };
+                let decision = tokio::select! {
+                    decision = asker.ask(question) => decision,
+                    () = link.close_requested(&replies) => return Err(CloseReason::ClosedLocally),
+                };
+                match decision {
+                    Some(HostKeyDecision::TrustAndRemember) => {
+                        known_hosts
+                            .remember(&host.host, host.port, &key)
+                            .map_err(|error| failed(error.to_string()))?;
+                    }
+                    Some(HostKeyDecision::TrustOnce) => {}
+                    Some(HostKeyDecision::Cancel) | None => {
+                        return Err(CloseReason::Failed(OpenError::HostKeyNotTrusted))
+                    }
                 }
+                trusted.push(key);
             }
-            trusted.push(key);
         }
     }
 
-    let mut text = String::new();
-    let mut add = |marker: &str, key: &PublicKey| -> Result<(), CloseReason> {
-        let key = key
-            .to_openssh()
-            .map_err(|error| failed(format!("cannot write a host key: {error}")))?;
-        text.push_str(&format!("{marker}{alias} {key}\n"));
-        Ok(())
-    };
-    for key in &trusted {
-        add("", key)?;
-    }
-    for key in &authorities {
-        add("@cert-authority ", key)?;
-    }
-    for key in &revoked {
-        add("@revoked ", key)?;
-    }
-    let file = folder.write(KNOWN_HOSTS_FILE, &text).map_err(|error| {
+    let text = lines("", &trusted)? + &vouching + &lines("@revoked ", &revoked)?;
+    folder.write(KNOWN_HOSTS_FILE, &text).map_err(|error| {
         failed(format!(
             "cannot write the host keys for the system's ssh client: {error}"
         ))
     })?;
-    let command = target.command(&file).expect("the alias was checked above");
+    let command = target.command(folder.path());
     Ok((folder, command))
 }
 
-/// Runs the client to fetch the device's host key ([`SystemSshTarget::
-/// scan_command`]); `None` if it got none (the device could not be
-/// reached, or no algorithms agreed) within [`SCAN_LIMIT`]. The client is
-/// stopped as soon as the key is in the file, and when this is dropped.
-async fn scan(target: &SystemSshTarget, folder: &PrivateFolder) -> Option<PublicKey> {
-    let scanned = folder.write(SCANNED_FILE, "").ok()?;
-    let command = target.scan_command(folder.path())?;
+/// What fetching the key found.
+enum Scanned {
+    Key(PublicKey),
+    /// The client ended without writing a key: it could not connect or
+    /// agree on algorithms, or a vouched-for certificate needed none.
+    Nothing,
+    /// The client neither wrote a key nor ended within [`SCAN_LIMIT`].
+    TimedOut,
+}
+
+/// Runs the client to fetch the device's host key
+/// ([`SystemSshTarget::scan_command`]), its file starting with `vouching`.
+/// The client is stopped as soon as the key is in the file, after
+/// [`SCAN_LIMIT`], and when this is dropped.
+async fn scan(target: &SystemSshTarget, folder: &PrivateFolder, vouching: &str) -> Scanned {
+    let Ok(scanned) = folder.write(SCANNED_FILE, vouching) else {
+        return Scanned::Nothing;
+    };
+    let command = target.scan_command(folder.path());
     let mut process = std::process::Command::new(&command.program);
     process
         .args(&command.args)
+        .current_dir(folder.path())
         .envs(
             command
                 .environment
@@ -566,23 +666,27 @@ async fn scan(target: &SystemSshTarget, folder: &PrivateFolder) -> Option<Public
         // No console window flashing up.
         process.creation_flags(0x0800_0000);
     }
-    let mut child = Stopped(process.spawn().ok()?);
+    let Ok(child) = process.spawn() else {
+        return Scanned::Nothing;
+    };
+    let mut child = Stopped(child);
     let deadline = Instant::now() + SCAN_LIMIT;
     loop {
         if let Some(key) = scanned_key(&scanned) {
-            return Some(key);
+            return Scanned::Key(key);
         }
         match child.0.try_wait() {
             Ok(None) if Instant::now() < deadline => {}
-            Ok(Some(_)) => return scanned_key(&scanned),
-            _ => return None,
+            Ok(None) => return Scanned::TimedOut,
+            Ok(Some(_)) => return scanned_key(&scanned).map_or(Scanned::Nothing, Scanned::Key),
+            Err(_) => return Scanned::Nothing,
         }
         tokio::time::sleep(SCAN_POLL).await;
     }
 }
 
-/// The first whole entry in the client's known-hosts file `file`: a host
-/// name, then the key.
+/// The first whole plain entry in the client's known-hosts file `file`: a
+/// host name, then the key.
 fn scanned_key(file: &Path) -> Option<PublicKey> {
     let text = fs::read_to_string(file).ok()?;
     text.split_inclusive('\n')

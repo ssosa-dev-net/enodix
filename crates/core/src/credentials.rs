@@ -965,8 +965,9 @@ impl<'a> Profiles<'a> {
 
     /// The host `id` for the system's ssh client (#27): its address, its
     /// port (SSH's default when nothing sets one) and the username of its
-    /// credential profile, if it has a usable one. Never a secret: the
-    /// client asks for the password itself. Jump hosts are not followed,
+    /// credential profile, if it has a usable one, with the profile's key
+    /// file if it logs in with one (#129). Never a secret: the client asks
+    /// for the password or passphrase itself. Jump hosts are not followed,
     /// so a host that has one is refused rather than reached around it.
     pub fn system_ssh_host(&self, id: &HostId) -> Result<SystemSshHost, ProfileError> {
         let host = self.resolve(id)?;
@@ -976,14 +977,21 @@ impl<'a> Profiles<'a> {
                 jump.host.id
             )));
         }
-        let username = match host.settings.credential_profile.as_ref() {
-            Some(named) => self.profile(&named.value)?.map(|profile| profile.username),
+        let profile = match host.settings.credential_profile.as_ref() {
+            Some(named) => self.profile(&named.value)?,
             None => None,
         };
+        let identity_file = profile.as_ref().and_then(|profile| match &profile.auth {
+            ProfileAuth::PrivateKey { key_file, .. } => Some(key_file.clone()),
+            _ => None,
+        });
         Ok(SystemSshHost {
-            host: host.host.address.clone(),
+            host: host.host.address.trim().to_owned(),
             port: host.port_or(DEFAULT_SSH_PORT),
-            username: username.filter(|name| !name.is_empty()),
+            username: profile
+                .map(|profile| profile.username.clone())
+                .filter(|name| !name.is_empty()),
+            identity_file,
         })
     }
 

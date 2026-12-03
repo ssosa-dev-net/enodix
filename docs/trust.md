@@ -313,7 +313,7 @@ readable by anyone who can read your files:
 | The workspace (hosts, folders, snippets, web links, jobs) | the folder you chose                  | No                                      |
 | Trusted host keys                         | `<data folder>\known_hosts`                           | No (public keys)                        |
 | The lock that saves of trusted keys take  | `<data folder>\known_hosts.lock`                      | No (it holds nothing)                   |
-| A system ssh tab's copy of the keys for its host | a new `enodix-ssh-*` folder in your temporary folder, removed when the tab's session ends | No (public keys)          |
+| A system ssh tab's copy of the keys for its host | a new `enodix-ssh-*` folder in your temporary folder, removed when the tab's session ends (one a crash left is removed by the next tab after ten minutes) | No (public keys)          |
 | Where each host's login last went, approved folders | `<data folder>\login-places.json`          | No (addresses and folders)              |
 | Preferences, the list of workspaces       | `<data folder>\preferences.yaml`, `state.yaml`        | No                                      |
 | The Python environment and its choice     | `<local folder>\python`, `<data folder>\python.yaml`  | No                                      |

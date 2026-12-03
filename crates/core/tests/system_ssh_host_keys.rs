@@ -31,7 +31,6 @@ const SIZE: TerminalSize = TerminalSize {
     rows: 50,
 };
 
-#[cfg(unix)]
 fn new_key() -> PublicKey {
     use russh::keys::{Algorithm, PrivateKey};
 
@@ -56,6 +55,7 @@ fn host_at(host: &str, port: u16) -> SystemSshHost {
         host: host.into(),
         port,
         username: Some("admin".into()),
+        identity_file: None,
     }
 }
 
@@ -79,10 +79,13 @@ mod stand_in {
 
     use super::*;
 
-    /// Takes the file from `UserKnownHostsFile="..."`. The key fetch
-    /// (`StrictHostKeyChecking=no`) notes that it ran in `$FETCHES` and
-    /// writes `$FAKE_KEY`, if set, as the client would; the session prints
-    /// its options and its file between `FILE:` and `END`.
+    /// Takes the file from `UserKnownHostsFile=...` (named without a path:
+    /// the client starts in the session's private folder). The key fetch
+    /// (`StrictHostKeyChecking=no`) notes that it ran in `$FETCHES`, keeps
+    /// what is in its file there in `$FETCH_FILE`, and adds `$FAKE_KEY`, if
+    /// set, as the client would (or, with `$FAKE_HANG`, hangs as a device
+    /// that never finishes the key exchange); the session prints its
+    /// options and its file between `FILE:` and `END`.
     const SCRIPT: &str = r#"#!/bin/sh
 file=""
 fetch=""
@@ -94,12 +97,14 @@ for arg in "$@"; do
 done
 if [ -n "$fetch" ]; then
   echo fetched >> "$FETCHES"
-  if [ -n "$FAKE_KEY" ]; then printf 'device %s\n' "$FAKE_KEY" > "$file"; fi
+  cat "$file" > "$FETCH_FILE"
+  if [ -n "$FAKE_HANG" ]; then sleep 60; fi
+  if [ -n "$FAKE_KEY" ]; then printf 'device %s\n' "$FAKE_KEY" >> "$file"; fi
   exit 255
 fi
 printf 'ARGS:%s\n' "$*"
 printf 'MODES:%s %s\n' "$(ls -ld "$(dirname "$file")" | cut -c1-10)" "$(ls -l "$file" | cut -c1-10)"
-printf 'FILE:%s\n' "$file"
+printf 'FILE:%s/%s\n' "$(pwd)" "$file"
 cat "$file"
 printf 'END\n'
 "#;
@@ -122,19 +127,33 @@ printf 'END\n'
             self.folder.path().join("fetches")
         }
 
+        /// What the fetch's file held when the fetch started.
+        pub fn fetch_file(&self) -> String {
+            std::fs::read_to_string(self.folder.path().join("fetch-file")).unwrap_or_default()
+        }
+
         /// The client for 10.0.0.7 at 2222, whose fetch finds `key`.
         pub fn target(&self, key: Option<&PublicKey>) -> SystemSshTarget {
-            let mut environment = vec![(
-                "FETCHES".to_owned(),
-                self.fetches().to_string_lossy().into_owned(),
-            )];
+            let mut environment = vec![
+                (
+                    "FETCHES".to_owned(),
+                    self.fetches().to_string_lossy().into_owned(),
+                ),
+                (
+                    "FETCH_FILE".to_owned(),
+                    self.folder
+                        .path()
+                        .join("fetch-file")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            ];
             if let Some(key) = key {
                 environment.push(("FAKE_KEY".into(), openssh(key)));
             }
             system_ssh_target(
                 self.script.to_str(),
                 &host_at("10.0.0.7", 2222),
-                Some(self.folder.path().into()),
                 environment,
                 &ClientAlgorithms::default(),
             )
@@ -400,7 +419,6 @@ fn real_target(program: &str, server: &TestSshServer) -> SystemSshTarget {
     system_ssh_target(
         Some(program),
         &host_at("127.0.0.1", server.port()),
-        None,
         vec![(
             "SSH_AUTH_SOCK".into(),
             std::env::temp_dir()
@@ -455,4 +473,228 @@ async fn the_installed_clients_key_is_refused_when_revoked() {
         matches!(&reason, CloseReason::Failed(OpenError::KnownHosts(message)) if message.contains("revoked")),
         "{reason:?}"
     );
+}
+
+/// A host the app trusts only through a certificate authority: the fetch
+/// is given the authority (a certificate it vouches for writes nothing),
+/// and a plain key the device presents instead is asked about on the card,
+/// which says why.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_plain_key_from_a_host_trusted_through_an_authority_is_asked_about() {
+    let client = stand_in::StandIn::new();
+    let (authority, key) = (new_key(), new_key());
+    let data = TempDir::new().unwrap();
+    let known_hosts = known_hosts_with(
+        &data,
+        &format!("@cert-authority [10.0.0.*]:2222 {}\n", openssh(&authority)),
+    );
+    let (manager, id, mut events) = open(known_hosts, client.target(Some(&key))).await;
+    let question = next_host_key_question(&mut events).await;
+    assert_eq!(question.key, HostKey::of(&key));
+    assert!(question.certificate.is_some(), "{question:?}");
+    assert_eq!(
+        client.fetch_file(),
+        format!("@cert-authority 10.0.0.7 {}\n", openssh(&authority))
+    );
+    manager
+        .decide_host_key_question(id, question.id, HostKeyDecision::TrustOnce)
+        .unwrap();
+    let given = stand_in::given(&mut events).await;
+    assert_eq!(
+        given.lines,
+        [
+            format!("10.0.0.7 {}", openssh(&key)),
+            format!("@cert-authority 10.0.0.7 {}", openssh(&authority)),
+        ]
+    );
+}
+
+/// A device that never finishes the key exchange does not hold the tab:
+/// the fetch gives up, and the tab says why.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_device_that_never_finishes_the_key_exchange_is_given_up_on() {
+    let client = stand_in::StandIn::new();
+    let mut target = client.target(Some(&new_key()));
+    target.environment.push(("FAKE_HANG".into(), "1".into()));
+    let started = std::time::Instant::now();
+    let (_manager, _id, mut events) = open(KnownHosts::in_memory(), target).await;
+    let (_output, reason) = output_until_closed(&mut events, Duration::from_secs(30)).await;
+    match reason {
+        CloseReason::Failed(OpenError::Connect(message)) => {
+            assert!(message.contains("host key within"), "{message}");
+        }
+        other => panic!("expected the fetch given up on, got {other:?}"),
+    }
+    assert!(started.elapsed() < Duration::from_secs(25));
+}
+
+/// The real client honours the file it is given: the app trusts another
+/// key for the in-process server, and the client refuses the server's own
+/// before any login. Its only identity is a file that does not exist, and
+/// its agent variable points nowhere, so neither the agent nor `~/.ssh` is
+/// used (the configuration is not read: `-F none`).
+#[tokio::test]
+async fn the_installed_client_refuses_a_key_other_than_the_trusted_one() {
+    let Some(program) = installed_client() else {
+        eprintln!("skipped: no ssh client on the PATH");
+        return;
+    };
+    let server = TestSshServer::start().await;
+    let known_hosts = KnownHosts::in_memory();
+    let wrong = new_key();
+    known_hosts
+        .remember("127.0.0.1", server.port(), &wrong)
+        .unwrap();
+    let keys = TempDir::new().unwrap();
+    let mut target = real_target(&program, &server);
+    target.host.identity_file = Some(keys.path().join("no_such_key"));
+    let (manager, id, mut events) = open(known_hosts, target).await;
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    let (output, reason) = answered_until_closed(&manager, id, &mut events).await;
+    let text = String::from_utf8_lossy(&output);
+    assert!(text.contains("Host key verification failed"), "{text}");
+    assert!(!text.to_lowercase().contains("password:"), "{text}");
+    assert!(
+        matches!(reason, CloseReason::LocalExited { exit_status: Some(status) } if status != 0),
+        "{reason:?}"
+    );
+}
+
+/// The output until the session closes, answering the pseudo terminal's
+/// cursor query (Windows' ConPTY asks once and waits, as a terminal would
+/// answer).
+async fn answered_until_closed(
+    manager: &SessionManager,
+    id: SessionId,
+    events: &mut SessionEvents,
+) -> (Vec<u8>, CloseReason) {
+    const QUERY: &[u8] = b"\x1b[6n";
+    let mut received = Vec::new();
+    let reason = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match events.next().await {
+                Some(enodix_core::session::SessionEvent::Output(bytes)) => {
+                    events.acknowledge(bytes.len());
+                    for _ in bytes.windows(QUERY.len()).filter(|part| *part == QUERY) {
+                        manager.write(id, b"\x1b[1;1R".to_vec()).unwrap();
+                    }
+                    received.extend_from_slice(&bytes);
+                }
+                Some(enodix_core::session::SessionEvent::State(SessionState::Closed(reason))) => {
+                    return reason
+                }
+                Some(_) => {}
+                None => panic!("the session's events ended"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("still open: {:?}", String::from_utf8_lossy(&received)));
+    (received, reason)
+}
+
+/// Folders a crash left behind go at the next start; one a session holds,
+/// one too new, and anything else in the folder stay.
+#[test]
+fn folders_left_by_a_crash_are_swept_but_not_one_in_use() {
+    use enodix_core::session::{sweep_stale, PRIVATE_FOLDER_LOCK, PRIVATE_FOLDER_PREFIX};
+
+    let temporary = TempDir::new().unwrap();
+    let folder = |name: &str| {
+        let path = temporary.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("known_hosts"), "").unwrap();
+        path
+    };
+    let left = folder(&format!("{PRIVATE_FOLDER_PREFIX}left"));
+    std::fs::write(left.join(PRIVATE_FOLDER_LOCK), "").unwrap();
+    let unlocked = folder(&format!("{PRIVATE_FOLDER_PREFIX}no-lock"));
+    let in_use = folder(&format!("{PRIVATE_FOLDER_PREFIX}in-use"));
+    let lock = std::fs::File::create(in_use.join(PRIVATE_FOLDER_LOCK)).unwrap();
+    lock.lock().unwrap();
+    let other = folder("someone-elses");
+
+    // Too new: nothing goes.
+    sweep_stale(temporary.path(), Duration::from_secs(3600));
+    assert!(left.exists() && unlocked.exists() && in_use.exists());
+
+    sweep_stale(temporary.path(), Duration::ZERO);
+    assert!(!left.exists());
+    assert!(!unlocked.exists());
+    assert!(in_use.exists());
+    assert!(other.exists());
+    drop(lock);
+}
+
+/// An old device the app's own SSH cannot negotiate with (MD5 MACs only):
+/// the installed client, allowed the outdated algorithms, fetches its key,
+/// the card shows it, and after the yes the session's client accepts that
+/// key alone. The stand-in's reply holds nothing valid after the key, so
+/// the client stops at the signature, never at a login.
+#[tokio::test]
+async fn an_old_devices_key_is_asked_about_and_then_accepted_by_the_installed_client() {
+    use enodix_core::session::ask_client_algorithms;
+    use support::algorithms::{FakeDevice, Offer};
+
+    let Some(program) = installed_client() else {
+        eprintln!("skipped: no ssh client on the PATH");
+        return;
+    };
+    let client = ask_client_algorithms(Some(&program)).await;
+    let knows_md5 = client
+        .mac
+        .as_deref()
+        .is_some_and(|macs| macs.lines().any(|mac| mac.trim() == "hmac-md5"));
+    if !knows_md5 {
+        eprintln!("skipped: {program} does not know hmac-md5");
+        return;
+    }
+    let key = russh::keys::load_secret_key(support::rsa_client_key(), None).unwrap();
+    let device = FakeDevice::start_presenting_on(
+        0,
+        Offer {
+            kex: vec!["diffie-hellman-group14-sha1".into()],
+            host_key: vec!["ssh-rsa".into()],
+            cipher: vec!["aes128-cbc".into()],
+            mac: vec!["hmac-md5".into()],
+        },
+        key.public_key(),
+    )
+    .await;
+    let keys = TempDir::new().unwrap();
+    let target = system_ssh_target(
+        Some(&program),
+        &SystemSshHost {
+            host: "127.0.0.1".into(),
+            port: device.port(),
+            username: Some("admin".into()),
+            identity_file: Some(keys.path().join("no_such_key")),
+        },
+        vec![(
+            "SSH_AUTH_SOCK".into(),
+            keys.path().join("no-agent").to_string_lossy().into_owned(),
+        )],
+        &client,
+    );
+    let known_hosts = KnownHosts::in_memory();
+    let (manager, id, mut events) = open(known_hosts.clone(), target).await;
+    let question = next_host_key_question(&mut events).await;
+    assert_eq!(question.key, HostKey::of(key.public_key()));
+    manager
+        .decide_host_key_question(id, question.id, HostKeyDecision::TrustAndRemember)
+        .unwrap();
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    let (output, reason) = answered_until_closed(&manager, id, &mut events).await;
+    let text = String::from_utf8_lossy(&output);
+    assert!(!text.contains("Host key verification failed"), "{text}");
+    assert!(!text.to_lowercase().contains("password:"), "{text}");
+    assert!(
+        matches!(reason, CloseReason::LocalExited { exit_status: Some(status) } if status != 0),
+        "{reason:?}"
+    );
+    let trusted = known_hosts.trusted("127.0.0.1", device.port()).unwrap();
+    assert_eq!(trusted.len(), 1);
+    assert_eq!(trusted[0].key_data(), key.public_key().key_data());
 }
