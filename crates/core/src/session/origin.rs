@@ -686,6 +686,7 @@ impl Profiles<'_> {
         let id = &host.host.id;
         let mut target = host.ssh_target_with(String::new(), SshAuth::Prompt);
         target.jump_hosts = self.jump_hosts(id)?;
+        target.proxy = self.proxy_of(host)?;
         Ok(HostSession {
             target: SessionTarget::Ssh(target),
             // Replaced by the caller.

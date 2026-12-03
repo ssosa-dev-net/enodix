@@ -29,8 +29,8 @@ use std::sync::{Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 
 use crate::session::{
-    AgentKeyChoice, JumpHost, KeyOwner, SerialTarget, SshAgent, SshAuth, SshTarget, SystemSshHost,
-    SystemSshJumps, TelnetTarget, DEFAULT_SSH_PORT,
+    AgentKeyChoice, JumpHost, KeyOwner, Proxy, ProxyLogin, SerialTarget, SshAgent, SshAuth,
+    SshTarget, SystemSshHost, SystemSshJumps, TelnetTarget, DEFAULT_SSH_PORT,
 };
 use crate::workspace::{Folder, HostId, JumpChainError, Protocol, ResolvedHost, Workspace};
 
@@ -57,6 +57,7 @@ pub use places::{
     AddressChange, AddressChanges, FolderAccess, LoginPlace, LoginPlaces, LoginWay,
     FILE_NAME as LOGIN_PLACES_FILE,
 };
+pub(crate) use secrets::validate_name as validate_secret_name;
 pub use secrets::{SecretError, SecretValue, Secrets, MAX_SECRET_NAME};
 pub use vault::{
     vault_file, vault_missing, vault_record_file, ActiveStore, KdfParams, OlderVaultFile, Vault,
@@ -943,6 +944,7 @@ impl<'a> Profiles<'a> {
             }
         };
         target.jump_hosts = self.jump_hosts(id)?;
+        target.proxy = self.proxy_of(&host)?;
         Ok(target)
     }
 
@@ -957,7 +959,41 @@ impl<'a> Profiles<'a> {
         let host = self.resolve(id)?;
         let mut target = host.ssh_target(username, password);
         target.jump_hosts = self.jump_hosts(id)?;
+        target.proxy = self.proxy_of(&host)?;
         Ok(target)
+    }
+
+    /// The proxy the host `id`'s first hop goes through (#127): its
+    /// `proxy` setting, with the login its `proxy_login` secret holds;
+    /// `None` when unset or `off`. Refused when the secret is not stored
+    /// here, or holds no `username:password`.
+    pub fn proxy(&self, id: &HostId) -> Result<Option<Proxy>, ProfileError> {
+        self.proxy_of(&self.resolve(id)?)
+    }
+
+    pub(crate) fn proxy_of(&self, host: &ResolvedHost) -> Result<Option<Proxy>, ProfileError> {
+        let Some(address) = host.proxy_address() else {
+            return Ok(None);
+        };
+        let mut proxy = Proxy::new(address);
+        let Some(secret) = host.settings.proxy_login.as_ref() else {
+            return Ok(Some(proxy));
+        };
+        let name = &secret.value;
+        self.refuse_unapproved()?;
+        let mut value = self.store.get_secret(&self.scope, name)?.ok_or_else(|| {
+            ProfileError::Invalid(format!(
+                "{}: the proxy login is the secret {name}, which is not stored on this computer: add it in the Credentials view's Secrets, as username:password",
+                host.host.id
+            ))
+        })?;
+        let login = ProxyLogin::from_secret(name, value.expose());
+        value.wipe();
+        proxy.login =
+            Some(login.map_err(|problem| {
+                ProfileError::Invalid(format!("{}: {problem}", host.host.id))
+            })?);
+        Ok(Some(proxy))
     }
 
     /// The target for reaching the host `id` by telnet, whatever protocol
@@ -965,8 +1001,10 @@ impl<'a> Profiles<'a> {
     /// through its jump hosts (as [`Profiles::jump_hosts`]): the last one
     /// opens the TCP connection to the device.
     pub fn telnet_target(&self, id: &HostId) -> Result<TelnetTarget, ProfileError> {
-        let mut target = self.resolve(id)?.telnet_target();
+        let host = self.resolve(id)?;
+        let mut target = host.telnet_target();
         target.jump_hosts = self.jump_hosts(id)?;
+        target.proxy = self.proxy_of(&host)?;
         // A CA file is relative to the workspace folder (#133), and stays
         // in it.
         if let Some(file) = target.tls.as_mut().and_then(|tls| tls.ca_file.as_mut()) {
@@ -1026,11 +1064,21 @@ impl<'a> Profiles<'a> {
     pub fn system_ssh_host(&self, id: &HostId) -> Result<SystemSshHost, ProfileError> {
         let host = self.resolve(id)?;
         let jump_hosts = self.jump_hosts(id)?;
+        let proxy = self.proxy_of(&host)?;
+        if jump_hosts.is_empty() {
+            if let Some(proxy) = &proxy {
+                return Err(ProfileError::Invalid(format!(
+                    "{id} is reached through the proxy {proxy}, which the system's ssh client \
+                     is not taken through: open it with the app's own SSH, or behind a jump host"
+                )));
+            }
+        }
         let jumps = (!jump_hosts.is_empty()).then(|| SystemSshJumps {
             jump_hosts,
             connect_timeout: std::time::Duration::from_secs(
                 host.settings.connect_timeout.value.into(),
             ),
+            proxy,
         });
         let profile = match host.settings.credential_profile.as_ref() {
             Some(named) => self.profile(&named.value)?,

@@ -60,18 +60,19 @@ pub struct QuickTelnet {
 }
 
 /// The jump hosts for `jump_host`, which needs the open workspace's
-/// profiles.
+/// profiles, with the proxy the first of them is reached through: the
+/// one `jump_host` is reached through when connected to itself (#127).
 fn jumps(
     profiles: Option<&Profiles<'_>>,
     jump_host: Option<&HostId>,
-) -> Result<Vec<crate::session::JumpHost>, ProfileError> {
+) -> Result<(Vec<crate::session::JumpHost>, Option<crate::session::Proxy>), ProfileError> {
     let Some(id) = jump_host else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     };
     let profiles = profiles.ok_or_else(|| {
         ProfileError::Invalid("a jump host needs an open workspace to take it from".into())
     })?;
-    profiles.jump_hosts_through(id)
+    Ok((profiles.jump_hosts_through(id)?, profiles.proxy(id)?))
 }
 
 /// The SSH target for `quick`, with the other settings a host has at their
@@ -81,7 +82,7 @@ pub fn quick_ssh_target(
     profiles: Option<&Profiles<'_>>,
     quick: QuickSsh,
 ) -> Result<SshTarget, ProfileError> {
-    let jump_hosts = jumps(profiles, quick.jump_host.as_ref())?;
+    let (jump_hosts, proxy) = jumps(profiles, quick.jump_host.as_ref())?;
     let auth = match quick.login {
         QuickLogin::Password(password) => SshAuth::Password(password),
         QuickLogin::KeyFile(key_file) => SshAuth::PrivateKey {
@@ -105,6 +106,7 @@ pub fn quick_ssh_target(
         keepalive_max: DEFAULT_KEEPALIVE_MAX,
         anti_idle: None,
         terminal_type: quick.terminal_type,
+        proxy,
     })
 }
 
@@ -113,15 +115,17 @@ pub fn quick_telnet_target(
     profiles: Option<&Profiles<'_>>,
     quick: QuickTelnet,
 ) -> Result<TelnetTarget, ProfileError> {
+    let (jump_hosts, proxy) = jumps(profiles, quick.jump_host.as_ref())?;
     Ok(TelnetTarget {
         line: Default::default(),
         host: quick.host,
         port: quick.port,
         connect_timeout: DEFAULT_CONNECT_TIMEOUT,
         anti_idle: None,
-        jump_hosts: jumps(profiles, quick.jump_host.as_ref())?,
+        jump_hosts,
         terminal_type: quick.terminal_type,
         tls: None,
+        proxy,
     })
 }
 

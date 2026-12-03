@@ -108,6 +108,7 @@ pub mod keychain;
 pub mod memory;
 pub mod modem;
 pub mod processes;
+pub mod proxies;
 pub mod proxy;
 pub mod python;
 pub mod raw;
@@ -1381,6 +1382,7 @@ pub fn target_at(host: &str, port: u16) -> SshTarget {
         keepalive_max: DEFAULT_KEEPALIVE_MAX,
         anti_idle: None,
         terminal_type: TerminalType::default(),
+        proxy: None,
     }
 }
 

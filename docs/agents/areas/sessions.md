@@ -2863,3 +2863,104 @@ Part 1 of #133. Part 2 (telnet over TLS) is the next section.
   Cancel focused), Cancel ends with "CA file was not approved", Approve and
   remember connects and lands in `approvals.json`, no card next time,
   changed contents ask again.
+
+## Proxies: SOCKS5 and HTTP CONNECT (#127, part 1)
+
+- **Where.** `src/session/proxy.rs`: `ProxySetting::parse` (`off`,
+  `socks5://host:port`, `http://host:port`, IPv6 in brackets, a trailing
+  `/` allowed; refused: other schemes, `https://` with its own reason, a
+  `user:pass@` (points at `proxy_login`, never echoes the login), no or
+  bad port, a path), `ProxyAddress { kind: ProxyKind::Socks5|HttpConnect,
+  host, port }` (`Display` = the setting as kept, never a login), `Proxy {
+  address, login: Option<ProxyLogin> }`, `ProxyLogin { secret, username,
+  password (private, `None` once forgotten) }` (`Debug` hides the
+  password; `from_secret(name, "user:pass")` splits at the first colon),
+  `ProxyFailure`, `PROXY_RULE`, and `connect(proxy, host, port, timeout)`
+  (TCP to the proxy with `tcp::connect`, then the handshake, all inside
+  the timeout). `SshTarget.proxy`, `TelnetTarget.proxy`,
+  `SystemSshJumps.proxy`, `TunnelRequest.proxy`: the proxy of the **first
+  hop** only. `ssh.rs`: `Hop.proxy` (set for the first jump host in
+  `connect_jumps`, else for the device when there are no jump hosts);
+  `connect_jumps`, `open_jump_chain` and `open_jump_chain_unattended` take
+  `proxy`; `connect_and_log_in` uses `proxy::connect` in place of
+  `tcp::connect`, its `Progress` starting at `ConnectStage::Proxy`.
+  Telnet's `open` (no jump hosts) likewise; keepalive is set on the socket
+  to the proxy. Tunnels key their shared chains by the jump hosts' names
+  and the proxy (`chain_key`).
+- **Which setting counts.** The opened host's own effective `proxy`
+  (`ResolvedHost::proxy_address`), whether it is reached directly or
+  through jump hosts (then it carries the first jump host's connection);
+  a jump host's own `proxy` counts only when it is opened itself. Quick
+  connect through a picked jump host uses that host's proxy
+  (`quick::jumps` → `Profiles::proxy`). `ResolvedHost::ssh_target_with`
+  and `telnet_target` set the proxy without a login; `Profiles::proxy_of`
+  (in `profile_target`, `prompted_target`, `telnet_target` (so raw),
+  `asked_session`, `system_ssh_host`, `tunnel::request`) adds the login
+  from the secret `proxy_login` names (`store.get_secret` under the scope,
+  refused while the folder is not approved; a missing secret or one
+  without `user:pass` is `ProfileError::Invalid`, never echoing the
+  value). The system ssh tab with a proxy and no jump host is refused in
+  `system_ssh_host`: the client is not taken through a proxy.
+- **Name resolution.** Only the proxy's own name is resolved here. SOCKS5
+  sends the host as written (type 3, a name; types 1 and 4 for an address
+  literal); HTTP sends `CONNECT host:port` with `Host:` (IPv6 bracketed)
+  and reads the response head a byte at a time up to the blank line (at
+  most 16 KiB), so nothing the device sends after it is taken.
+- **Errors.** `OpenError::Proxy { proxy, failure }`, "the proxy <url>
+  <failure>": `NameNotResolved`, `Unreachable`, `Refused` (its port),
+  `LoginRefused { secret }` (SOCKS5 status not 0, HTTP 407 with a login),
+  `LoginNeeded` (SOCKS5 asks for method 2 or answers 0xFF without one;
+  407 without a login), `LoginDropped { secret }` (forgotten at a vault
+  lock, nothing sent), `LoginUnusable` (over 255 bytes for SOCKS5, a colon
+  in an HTTP username), `TargetFailed { host, port, reason }` (SOCKS5
+  reply codes 1 to 8 in words; an HTTP status other than 2xx and 407, with
+  its reason), `BadReply { kind, reason }` (not SOCKS version 5, not
+  `HTTP/1.x`), `Closed`. `ProxyFailure::allows_auto_reconnect`: not for
+  the login ones nor a bad reply. A timeout is `TimedOut { stage:
+  ConnectStage::Proxy { proxy, host, port } }` ("no connection to h port p
+  through the proxy <url>"), with its own advice; auto reconnect allowed.
+  Behind jump hosts the failure is wrapped in the first one's
+  `OpenError::JumpHost`.
+- **Secrets.** The password is zeroized in the SOCKS5 request and the
+  Basic header once sent; `SessionTarget::wipe`, `forget_secrets` and
+  `holds_secret`, and `TelnetTarget`'s, cover the proxy login
+  (`SessionTarget::proxy_login`, `SystemSshTarget::proxy_mut`); a
+  forgotten one fails with `LoginDropped` before connecting. Reconnects of
+  workspace hosts read the secret again (`host_session`).
+- **Record.** `SessionRecord.proxy` (`proxy` in the JSON): the opened
+  host's proxy as written, SSH, telnet and raw only.
+- **Safety choice.** Both kinds send the proxy login in the clear (RFC
+  1929, Basic): documented in `docs/trust.md` "Proxies" and the editor's
+  note instead of asking before an `http://` one (SOCKS5 is no better, and
+  no TLS to the proxy is offered). A changed `proxy` sends the named login
+  to the new proxy without the #93 moved-login check: a known gap.
+- **Not done (part 2 and later).** `proxy_command` and its approval;
+  HTTPS proxies; a proxy for scripts' own connections (tunnels cover hosts
+  behind jump hosts only, so a proxied host without one is not tunnelled
+  and a script reaches it directly); the inventory export, CSV import and
+  the Python bridge do not carry `proxy`; the SSH config import still
+  leaves `ProxyCommand` out.
+- **Tests.** `tests/proxies.rs`: SSH through SOCKS5 and HTTP with the
+  device's name resolvable only at the proxy (and the record's proxy),
+  telnet through SOCKS5, the login from a named secret through each kind
+  (not in the target's `Debug`), a wrong login (`LoginRefused`, no auto
+  reconnect, the value not in the message) and none (`LoginNeeded`, the
+  device never reached), a missing or malformed secret refused before
+  connecting, a refused target through each kind and a refused proxy, an
+  SSH server taken for a SOCKS5 proxy (`BadReply`), a silent proxy timing
+  out at `ConnectStage::Proxy`, a jump host behind an HTTP proxy with a
+  login (the proxy asked only for the bastion), `proxy: off` under a
+  folder's proxy, a file connection, a snippet job and a script tunnel
+  through the proxy, the setting's parsing and its workspace problems,
+  and `write_host` checking and writing it. Support:
+  `tests/support/proxies.rs` (`TestProxy::socks5()` / `http()`,
+  `require_login`, `name(name, port)` resolving at the proxy only, `url()`,
+  `asked()` with the target, `by_name` and the login, `connections()`).
+  Interface: `SettingsPanel.test.ts` (the inherited chip and its origin,
+  bad values refused before saving, good ones saved, the secret names
+  offered, `proxyOf`). Smoke: in `telnet`, a SOCKS5 proxy written in
+  `smoke.mjs` (node `net`) carries `Lab/console-sw.yaml` at the name
+  `console-sw.proxy.smoke`: `[data-details-proxy]`, the editor's
+  `[name=setting-proxy]`, `[data-session-proxy]` "via proxy <url>", and the
+  proxy asked for that name; the editor's `[data-setting=proxy]` and
+  `[data-setting=proxy_login]` are in the list of connection settings.

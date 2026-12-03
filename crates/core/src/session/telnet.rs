@@ -341,7 +341,16 @@ async fn connect(
     let jumps = if target.jump_hosts.is_empty() {
         None
     } else {
-        Some(ssh::open_jump_chain(&target.jump_hosts, known_hosts, &asker, prompter).await?)
+        Some(
+            ssh::open_jump_chain(
+                &target.jump_hosts,
+                target.proxy.as_ref(),
+                known_hosts,
+                &asker,
+                prompter,
+            )
+            .await?,
+        )
     };
     let Some(options) = &target.tls else {
         let (reader, writer) = tokio::io::split(open(target, jumps.as_ref()).await?);
@@ -421,7 +430,13 @@ async fn open(
     jumps: Option<&JumpConnections>,
 ) -> Result<tls::BoxedStream, OpenError> {
     let Some(jumps) = jumps else {
-        let socket = tcp::connect(&target.host, target.port, target.connect_timeout).await?;
+        let socket = match &target.proxy {
+            Some(proxy) => {
+                super::proxy::connect(proxy, &target.host, target.port, target.connect_timeout)
+                    .await?
+            }
+            None => tcp::connect(&target.host, target.port, target.connect_timeout).await?,
+        };
         // Keystrokes go out at once: `tcp::connect` turned Nagle off.
         // For a link that drops packets, if the probe cannot be used.
         let _ = tcp::keep_alive(&socket, target.connect_timeout);

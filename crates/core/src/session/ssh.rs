@@ -1826,6 +1826,9 @@ struct Hop<'a> {
     /// The terminal session's forwards, whose remote ones the device may
     /// open channels for (#126).
     remote_forwards: Option<std::sync::Weak<forward::Forwards>>,
+    /// The proxy this computer's TCP connection to the hop goes through
+    /// (#127): only ever the first hop's.
+    proxy: Option<&'a super::Proxy>,
 }
 
 /// The jump host a hop is reached through.
@@ -1855,8 +1858,14 @@ async fn connect_device(
     remote_forwards: Option<std::sync::Weak<forward::Forwards>>,
 ) -> Result<Device, OpenError> {
     let asker = Arc::new(Mutex::new(asker));
-    let (jumps, mut algorithms) =
-        connect_jumps(&target.jump_hosts, &known_hosts, &asker, prompter).await?;
+    let (jumps, mut algorithms) = connect_jumps(
+        &target.jump_hosts,
+        target.proxy.as_ref(),
+        &known_hosts,
+        &asker,
+        prompter,
+    )
+    .await?;
     let hop = Hop {
         jump_host: None,
         host: &target.host,
@@ -1875,6 +1884,11 @@ async fn connect_device(
             .flatten(),
         followed,
         remote_forwards,
+        // Through the proxy only when no jump host comes first.
+        proxy: target
+            .proxy
+            .as_ref()
+            .filter(|_| target.jump_hosts.is_empty()),
     };
     let through = last_via(&target.jump_hosts, &jumps);
     let connected = connect(hop, through, &known_hosts, &asker, prompter).await;
@@ -2026,13 +2040,14 @@ async fn open_shell(
 /// connections, and what each agreed on.
 async fn connect_jumps(
     jump_hosts: &[JumpHost],
+    proxy: Option<&super::Proxy>,
     known_hosts: &KnownHosts,
     asker: &SharedAsker,
     prompter: &mut Prompter,
 ) -> Result<(Vec<Handle<Client>>, Vec<NegotiatedAlgorithms>), OpenError> {
     let mut jumps: Vec<Handle<Client>> = Vec::with_capacity(jump_hosts.len());
     let mut algorithms = Vec::with_capacity(jump_hosts.len() + 1);
-    for jump in jump_hosts {
+    for (index, jump) in jump_hosts.iter().enumerate() {
         let hop = Hop {
             jump_host: Some(&jump.name),
             host: &jump.host,
@@ -2046,6 +2061,7 @@ async fn connect_jumps(
             followed: None,
             forward_agent: None,
             remote_forwards: None,
+            proxy: proxy.filter(|_| index == 0),
         };
         let through = last_via(jump_hosts, &jumps);
         prompter.jump_host = Some(jump.name.clone());
@@ -2081,15 +2097,18 @@ pub(crate) struct JumpConnections {
     connections: Vec<Handle<Client>>,
 }
 
-/// Connects to the chain `jump_hosts` (at least one), asking `asker` and
-/// `prompter` what a terminal session would ask the user.
+/// Connects to the chain `jump_hosts` (at least one), the first through
+/// `proxy` if there is one, asking `asker` and `prompter` what a terminal
+/// session would ask the user.
 pub(super) async fn open_jump_chain(
     jump_hosts: &[JumpHost],
+    proxy: Option<&super::Proxy>,
     known_hosts: &KnownHosts,
     asker: &Arc<Mutex<HostKeyAsker>>,
     mut prompter: Prompter,
 ) -> Result<JumpConnections, OpenError> {
-    let (connections, _) = connect_jumps(jump_hosts, known_hosts, asker, &mut prompter).await?;
+    let (connections, _) =
+        connect_jumps(jump_hosts, proxy, known_hosts, asker, &mut prompter).await?;
     Ok(JumpConnections {
         names: jump_hosts.iter().map(|jump| jump.name.clone()).collect(),
         connections,
@@ -2282,10 +2301,17 @@ async fn connect(
     prompter: &mut Prompter,
 ) -> Result<(Handle<Client>, NegotiatedAlgorithms), OpenError> {
     let user = prompter.user_wait();
-    let progress = Progress::new(Step::At(ConnectStage::Tcp {
-        host: hop.host.to_owned(),
-        port: hop.port,
-        via: via.as_ref().map(|via| via.name.to_owned()),
+    let progress = Progress::new(Step::At(match (hop.proxy, &via) {
+        (Some(proxy), None) => ConnectStage::Proxy {
+            proxy: proxy.to_string(),
+            host: hop.host.to_owned(),
+            port: hop.port,
+        },
+        _ => ConnectStage::Tcp {
+            host: hop.host.to_owned(),
+            port: hop.port,
+            via: via.as_ref().map(|via| via.name.to_owned()),
+        },
     }));
     within(
         hop.connect_timeout,
@@ -2357,7 +2383,13 @@ async fn connect_and_log_in(
     let connected = async {
         let connected = match via {
             None => {
-                let socket = tcp::connect(hop.host, hop.port, hop.connect_timeout).await?;
+                let socket = match hop.proxy {
+                    Some(proxy) => {
+                        super::proxy::connect(proxy, hop.host, hop.port, hop.connect_timeout)
+                            .await?
+                    }
+                    None => tcp::connect(hop.host, hop.port, hop.connect_timeout).await?,
+                };
                 progress.set(Step::Handshake(first_bytes.clone()));
                 let stream = Recording::new(socket, first_bytes.clone());
                 client::connect_stream(config, stream, client).await

@@ -476,6 +476,9 @@ export interface SessionRecord {
   title: string;
   address: string | null;
   jumpHost: string | null;
+  /** The proxy its first hop goes through (#127), as its setting writes
+   * it; null: none. */
+  proxy?: string | null;
   host: string | null;
   workspace: string | null;
   safety: PasteSafety;

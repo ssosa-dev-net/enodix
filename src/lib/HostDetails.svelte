@@ -20,6 +20,7 @@
   import SettingsPanel from "./SettingsPanel.svelte";
   import TagEditor from "./TagEditor.svelte";
   import { ENVIRONMENT_NAMES } from "./paste";
+  import { proxyOf } from "./proxy";
   import { EDIT_HOST_SHORTCUT, openHostEditor } from "./views";
   import {
     jumpHostOf,
@@ -103,6 +104,7 @@
   /** Why the host's own way in cannot be used (serial without a port). */
   const ownBlocked = $derived(ownWayBlocked(effective.current));
   const jumpHost = $derived(jumpHostOf(host.id, effective.current));
+  const proxy = $derived(proxyOf(effective.current));
   const environment = $derived(effective.current?.environment?.value ?? null);
 
   const target = $derived({ kind: "hosts" as const, ids: [host.id] });
@@ -392,6 +394,15 @@
       {#if jumpHost}
         <span class="via" title="Reached through this jump host"
           >via {jumpHost}</span
+        >
+      {/if}
+      {#if proxy}
+        <span
+          class="via"
+          data-details-proxy={proxy}
+          title={jumpHost
+            ? "Its first jump host is reached through this proxy"
+            : "Reached through this proxy"}>via proxy {proxy}</span
         >
       {/if}
     </span>

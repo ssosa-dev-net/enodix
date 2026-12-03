@@ -8,8 +8,8 @@ Running snippets on many hosts: planning, the engine, kept runs, the Jobs view a
 hosts: [PlannedHost { id, name, address, environment, platform }],
 skipped: [SkippedHost { id, name, reason: SkipReason, message }],
 production, missing_variables }` (camelCase; each `PlannedHost` keeps its
-  `profile_target` (jump hosts included) and lines privately, not
-  serialised). `JobTarget::Folder { path }` (hosts, then subfolders, as
+  `profile_target` (jump hosts and the proxy with its login included,
+  #127) and lines privately, not serialised). `JobTarget::Folder { path }` (hosts, then subfolders, as
   `allHosts`) | `Hosts { ids }` (deduped; one host, or a selection of
   several in the tree's order since #110: the context menu's job entries;
   a saved job still takes one host only, so `unsaveable` refuses more);

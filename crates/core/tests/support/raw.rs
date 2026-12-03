@@ -154,6 +154,7 @@ impl RawDevice {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             jump_hosts: Vec::new(),
             terminal_type: TerminalType::default(),
+            proxy: None,
         }
     }
 

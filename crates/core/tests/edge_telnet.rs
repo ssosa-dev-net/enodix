@@ -285,6 +285,7 @@ fn through(link: &LinkProxy) -> TelnetTarget {
         connect_timeout: SHORT,
         jump_hosts: Vec::new(),
         terminal_type: Default::default(),
+        proxy: None,
     }
 }
 

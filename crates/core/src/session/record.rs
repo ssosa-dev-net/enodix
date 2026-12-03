@@ -29,6 +29,9 @@ pub struct SessionRecord {
     pub address: Option<String>,
     /// The jump host an SSH or telnet session to the host goes through.
     pub jump_host: Option<String>,
+    /// The proxy its first hop goes through (#127), as the host's setting
+    /// writes it (never with a login).
+    pub proxy: Option<String>,
     /// The workspace host it goes to; `None` for a quick connection.
     pub host: Option<HostId>,
     /// The root of that host's workspace (host ids mean something only in
@@ -61,6 +64,7 @@ impl SessionRecord {
             title: title.into(),
             address: None,
             jump_host: None,
+            proxy: None,
             host: None,
             workspace: None,
             safety: PasteSafety::default(),
@@ -99,12 +103,19 @@ impl SessionRecord {
                 .filter(|jump| !jump.eq_ignore_ascii_case(id.as_str())),
             Transport::Serial | Transport::Local => None,
         };
+        let proxy = match transport {
+            Transport::Ssh | Transport::Telnet | Transport::Raw => {
+                resolved.proxy_address().map(|proxy| proxy.to_string())
+            }
+            Transport::Serial | Transport::Local => None,
+        };
         Some(Self {
             name: name.into(),
             address: (!address.is_empty() && !title.contains(address.as_str()))
                 .then(|| address.clone()),
             title,
             jump_host,
+            proxy,
             host: Some(id.clone()),
             workspace: Some(workspace.root().to_path_buf()),
             safety: resolved.paste_safety(),

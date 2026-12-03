@@ -437,7 +437,11 @@ The core's integration tests and their support, the interface tests, the contain
   characters, bytes that are not UTF-8; `support::hex`), `slowly <ms>
   <text>` (a byte at a time), `burst <n>` (a listing and the shell's end
   in one breath). User `THREE_QUESTIONS_USERNAME`: three
-  keyboard-interactive rounds. `support/proxy.rs`: `LinkProxy::to_ssh(&server)`
+  keyboard-interactive rounds. `support/proxies.rs` (#127): `TestProxy`,
+  a SOCKS5 or HTTP CONNECT proxy that resolves the names it was told
+  about (`name(name, port)`) and records what it was asked
+  (`sessions.md` "Proxies"); not the same as `support/proxy.rs`, the
+  link below. `support/proxy.rs`: `LinkProxy::to_ssh(&server)`
   (trusts the key at its port; `target()`), `stall()` (nothing crosses,
   nothing closes), `resume()`, `cut()` (every connection so far),
   `writes_to_server()` / `writes_to_client()` (writes passed each way so

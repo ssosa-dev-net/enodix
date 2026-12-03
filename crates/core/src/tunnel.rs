@@ -52,7 +52,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::credentials::Profiles;
 use crate::known_hosts::KnownHosts;
-use crate::session::{open_jump_chain_unattended, JumpConnections, JumpHost, SshAuth};
+use crate::session::{open_jump_chain_unattended, JumpConnections, JumpHost, Proxy, SshAuth};
 use crate::workspace::{HostId, Protocol, ResolvedHost, Workspace};
 
 /// How much of one tunnel's output may wait for its reader by default.
@@ -86,6 +86,8 @@ pub struct TunnelRequest {
     pub ports: Vec<u16>,
     /// The chain, in connect order; at least one.
     pub jump_hosts: Vec<JumpHost>,
+    /// The proxy the first jump host is reached through (#127), if any.
+    pub proxy: Option<Proxy>,
     /// The device's trusted host keys (`<type> <base64>`, as in a
     /// known-hosts file), for the library to check it by.
     pub host_keys: Vec<String>,
@@ -240,6 +242,7 @@ fn request(
         port: target.port,
         ports: Vec::new(),
         jump_hosts,
+        proxy: profiles.proxy(id).map_err(|error| error.to_string())?,
         host_keys,
         connect_timeout: target.connect_timeout,
     })
@@ -301,11 +304,23 @@ type Report = Arc<dyn Fn(TunnelEvent) + Send + Sync>;
 /// One chain's jump hosts and, once connected, its connections.
 struct Chain {
     jump_hosts: Vec<JumpHost>,
+    proxy: Option<Proxy>,
     connected: Mutex<Option<Arc<JumpConnections>>>,
 }
 
 fn names(jump_hosts: &[JumpHost]) -> Vec<String> {
     jump_hosts.iter().map(|jump| jump.name.clone()).collect()
+}
+
+/// What tells one chain from another: its jump hosts' names, and the
+/// proxy the first is reached through (#127), so that hosts behind the
+/// same jump hosts through different proxies do not share a chain.
+fn chain_key(request: &TunnelRequest) -> Vec<String> {
+    let mut key = names(&request.jump_hosts);
+    if let Some(proxy) = &request.proxy {
+        key.push(format!("proxy {proxy}"));
+    }
+    key
 }
 
 /// Running tunnels. Dropping them stops them: the listeners close, and so
@@ -329,9 +344,10 @@ impl Tunnels {
         let mut chains: HashMap<Vec<String>, Arc<Chain>> = HashMap::new();
         for planned in &plan.hosts {
             if let Planned::Ready(request) = planned {
-                chains.entry(names(&request.jump_hosts)).or_insert_with(|| {
+                chains.entry(chain_key(request)).or_insert_with(|| {
                     Arc::new(Chain {
                         jump_hosts: request.jump_hosts.clone(),
+                        proxy: request.proxy.clone(),
                         connected: Mutex::new(None),
                     })
                 });
@@ -341,7 +357,12 @@ impl Tunnels {
         for (key, chain) in &chains {
             let (key, chain, known_hosts) = (key.clone(), chain.clone(), known_hosts.clone());
             attempts.spawn(async move {
-                let opened = open_jump_chain_unattended(&chain.jump_hosts, &known_hosts).await;
+                let opened = open_jump_chain_unattended(
+                    &chain.jump_hosts,
+                    chain.proxy.as_ref(),
+                    &known_hosts,
+                )
+                .await;
                 let failure = match opened {
                     Ok(connections) => {
                         *chain.connected.lock().await = Some(Arc::new(connections));
@@ -371,7 +392,7 @@ impl Tunnels {
                 }
                 Planned::Ready(request) => request,
             };
-            let key = names(&request.jump_hosts);
+            let key = chain_key(&request);
             if let Some(Some(reason)) = failures.get(&key) {
                 status.push(TunnelStatus {
                     host: request.host,
@@ -494,7 +515,7 @@ async fn connected(
         return Ok(connections.clone());
     }
     let names = names(&chain.jump_hosts);
-    match open_jump_chain_unattended(&chain.jump_hosts, known_hosts).await {
+    match open_jump_chain_unattended(&chain.jump_hosts, chain.proxy.as_ref(), known_hosts).await {
         Ok(connections) => {
             let connections = Arc::new(connections);
             *connected = Some(connections.clone());

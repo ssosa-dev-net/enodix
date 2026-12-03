@@ -105,6 +105,7 @@
     type CommandTarget,
   } from "./lib/commandWindow.svelte";
   import { jumpHostOf, throughJumpHost } from "./lib/ways";
+  import { proxyOf } from "./lib/proxy";
   import UnlockVault from "./lib/UnlockVault.svelte";
   import VaultUnlockCard from "./lib/VaultUnlockCard.svelte";
   import { followUserInput } from "./lib/userInput";
@@ -286,6 +287,8 @@
     address: string | null;
     /** The jump host it goes through, once known; null: none. */
     jumpHost: string | null;
+    /** The proxy its first hop goes through (#127), once known. */
+    proxy?: string | null;
     /** The inventory host it connects to, if any (for its role). */
     hostId: string | null;
     /**
@@ -1001,7 +1004,10 @@
         resolveSettings({ kind: "host", id: hostId }).then(
           (settings) => {
             const jump = jumpHostOf(hostId, settings);
-            if (sessions[tab]) sessions[tab].jumpHost = jump;
+            if (sessions[tab]) {
+              sessions[tab].jumpHost = jump;
+              sessions[tab].proxy = proxyOf(settings);
+            }
           },
           () => {},
         );
@@ -2112,7 +2118,10 @@
           resolveSettings({ kind: "host", id: hostId }).then(
             (settings) => {
               const jump = jumpHostOf(hostId, settings);
-              if (sessions[tab]) sessions[tab].jumpHost = jump;
+              if (sessions[tab]) {
+                sessions[tab].jumpHost = jump;
+                sessions[tab].proxy = proxyOf(settings);
+              }
             },
             () => {
               // The header then names no jump host; connecting says more.
@@ -2179,6 +2188,7 @@
       title: record?.title ?? name,
       address: record?.address ?? null,
       jumpHost: record?.jumpHost ?? null,
+      proxy: record?.proxy ?? null,
       hostId: record?.host ?? null,
       workspace: record?.workspace ?? null,
       safety: record?.safety ?? NO_SAFETY,
@@ -2850,6 +2860,7 @@
                 title={session.title}
                 address={session.address}
                 jumpHost={session.jumpHost}
+                proxy={session.proxy ?? null}
                 onsize={(size) => (sizes[tab] = size)}
                 role={roleOf(session)}
                 safety={safetyOf(session)}

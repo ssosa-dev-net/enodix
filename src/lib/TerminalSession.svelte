@@ -151,6 +151,8 @@
     address: string | null;
     /** The jump host the session goes through; null: none. */
     jumpHost: string | null;
+    /** The proxy its first hop goes through (#127); null: none. */
+    proxy?: string | null;
     /** Told the terminal's columns and rows whenever they change. */
     onsize?: (size: { cols: number; rows: number }) => void;
     /** The role of the session's host, if it has one. */
@@ -237,6 +239,7 @@
     title,
     address,
     jumpHost,
+    proxy = null,
     onsize,
     role,
     safety,
@@ -2352,6 +2355,15 @@
         class="detail"
         data-session-jump-host={jumpHost}
         title="Reached through the jump host {jumpHost}">via {jumpHost}</span
+      >
+    {/if}
+    {#if proxy}
+      <span
+        class="detail"
+        data-session-proxy={proxy}
+        title={jumpHost
+          ? `The first jump host is reached through the proxy ${proxy}`
+          : `Reached through the proxy ${proxy}`}>via proxy {proxy}</span
       >
     {/if}
     {#if session}

@@ -779,6 +779,43 @@ host-key check and **Legacy crypto** setting, and then to the device.
 A failure on the way says which jump host it was. A banner a jump host sends
 comes first, under a grey line naming the host.
 
+## Proxies
+
+Some hosts can only be reached through a proxy: a corporate web proxy, or a
+SOCKS proxy in front of a lab. Set the host's (or a folder's) **Proxy**
+setting to `socks5://host:port` or `http://host:port` (an HTTP proxy's
+`CONNECT`; an IPv6 address goes in brackets, `socks5://[2001:db8::1]:1080`).
+`off` connects directly, whatever a folder above says. The host's details
+and the session's header show `via proxy` and the proxy.
+
+The proxy carries only the connection this computer makes: to the host
+itself, or, for a host behind jump hosts, to the first jump host (the jump
+hosts reach the rest). The setting that counts is the one of the host you
+open, so set it where both the host and its jump host can inherit it (their
+folder), or on each. The device's name is looked up by the proxy, not
+here: a name only the proxy's network knows works. SSH and telnet sessions,
+raw TCP, the Files tab, jobs and config backups, and the tunnels scripts use
+all go through it. The system ssh tab goes through it only behind a jump
+host (the app connects the jump hosts); without one it is refused.
+
+A proxy that wants a login gets it from a named secret: store
+`username:password` as a secret in the Credentials view's **Secrets**, and
+name it in the host's **Proxy login** setting. The login is never written
+in the workspace, and a proxy setting with one in it
+(`socks5://user:pass@proxy:1080`) is refused. **Both kinds of proxy are
+sent the login unencrypted** (SOCKS5's username and password, and HTTP's
+Basic login, are plain text on the wire): anyone who can watch the network
+between this computer and the proxy can read it. The SSH session itself
+stays encrypted end to end through the proxy. Use a login that is only for
+the proxy, and a proxy on a network you trust.
+
+A proxy that fails says so, naming the proxy: it could not be reached or
+refused the connection, refused the login, asked for a login and none is
+set, could not reach the device (with the proxy's reason), or answered as
+no SOCKS5 or HTTP proxy does. A proxy that does not answer waits the
+host's **Connect timeout**, as a device would. HTTPS proxies (TLS to the
+proxy) and a proxy command (`ProxyCommand`) are not supported yet.
+
 ## Port forwards
 
 A host can forward ports through its SSH session, as `ssh -L`, `ssh -D` and

@@ -3689,7 +3689,8 @@ async function main() {
   }
   // The Backspace and Delete settings are among the connection settings, and
   // so are the line options of telnet and raw TCP (#133), with the raw
-  // protocol among the protocols to choose.
+  // protocol among the protocols to choose, and the proxy and its login
+  // (#127).
   for (const key of [
     "backspace",
     "delete_key",
@@ -3698,6 +3699,8 @@ async function main() {
     "telnet_tls",
     "tls_ca_file",
     "log_actions",
+    "proxy",
+    "proxy_login",
   ]) {
     if (
       !(await evaluate(
@@ -19885,6 +19888,75 @@ async function telnet({
   rmSync(caFile, { force: true });
   step(
     "a workspace's CA file was asked about with its path, hash and authority, refused on Cancel, approved and remembered, and asked about again once changed",
+  );
+
+  // Through a proxy (#127): a SOCKS5 proxy here carries the telnet
+  // connection, and is sent the device's name to resolve (nothing else
+  // resolves it). The host's details, the host editor and the session's
+  // header say the proxy.
+  const proxiedName = "console-sw.proxy.smoke";
+  const proxied = [];
+  const socksProxy = createTcpServer((client) => {
+    client.on("error", () => {});
+    client.once("data", (hello) => {
+      if (hello[0] !== 5) return client.destroy();
+      client.write(Buffer.from([5, 0]));
+      client.once("data", (request) => {
+        // CONNECT to a name: version, command, reserved, type 3, length,
+        // the name, the port.
+        if (request[1] !== 1 || request[3] !== 3) return client.destroy();
+        const length = request[4];
+        const name = request.subarray(5, 5 + length).toString();
+        const port = request.readUInt16BE(5 + length);
+        proxied.push(`${name}:${port}`);
+        if (name !== proxiedName) {
+          client.end(Buffer.from([5, 4, 0, 1, 0, 0, 0, 0, 0, 0]));
+          return;
+        }
+        const upstream = tcpConnect(port, "127.0.0.1", () => {
+          client.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]));
+          client.pipe(upstream);
+          upstream.pipe(client);
+        });
+        upstream.on("error", () => client.destroy());
+        client.on("close", () => upstream.destroy());
+      });
+    });
+  });
+  await new Promise((resolve) => socksProxy.listen(0, "127.0.0.1", resolve));
+  const socksUrl = `socks5://127.0.0.1:${socksProxy.address().port}`;
+  writeFileSync(
+    hostFile,
+    `name: console-sw\naddress: ${proxiedName}\nport: ${TELNET_PORT}\nprotocol: telnet\nproxy: ${socksUrl}\n`,
+  );
+  await mouseClick(evaluate, hostRow);
+  await showDetails(evaluate);
+  await until("the proxy in the host's details", async () =>
+    (await text(".side [data-details-proxy]")).includes(socksUrl),
+  );
+  await openHostEditor(evaluate);
+  await until("the proxy setting in the host editor", () =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(`${HOST_EDITOR} [name=setting-proxy]`)})?.value === ${JSON.stringify(socksUrl)}`,
+    ),
+  );
+  await closeHostEditor(evaluate);
+  await doubleClick(hostRow);
+  await loginPrompt();
+  await until("via proxy in the session's header", async () =>
+    (await text(`${SHOWN_SESSION} [data-session-proxy]`)).includes(
+      `via proxy ${socksUrl}`,
+    ),
+  );
+  if (!proxied.includes(`${proxiedName}:${TELNET_PORT}`)) {
+    fail(`the proxy was asked for ${JSON.stringify(proxied)}`);
+  }
+  await screenshot("proxy-session");
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+  socksProxy.close();
+  step(
+    "a telnet session went through a SOCKS5 proxy that resolved the device's name, and the details, the host editor and the header said so",
   );
 
   // Answered from the credential profile (#131): with `answer_login` on,

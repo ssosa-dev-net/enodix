@@ -2231,6 +2231,7 @@ async fn telnet(
         connect_timeout: run.timeout(),
         jump_hosts: Vec::new(),
         terminal_type: Default::default(),
+        proxy: None,
     });
     let mut session = Conversation::connect(&manager, target, None, run.timeout(), password)
         .await
@@ -2272,6 +2273,7 @@ async fn telnet(
         connect_timeout: PROBE_EVERY,
         jump_hosts: Vec::new(),
         terminal_type: Default::default(),
+        proxy: None,
     });
     let mut session = Conversation::connect(&manager, target, None, run.timeout(), password)
         .await
