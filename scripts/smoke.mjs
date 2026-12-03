@@ -3396,6 +3396,8 @@ async function main() {
       "clear-scrollback",
       "save-scrollback",
       "hex-view",
+      // Record the typed lines as a snippet's steps (#162).
+      "record",
       "disconnect",
       "multi-send",
       // ZMODEM to and from the device's rz and sz (#135).
