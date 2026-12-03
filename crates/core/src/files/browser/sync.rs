@@ -140,6 +140,9 @@ pub struct SyncPlan {
     pub delete_bytes: u64,
     /// Files that are the same on both sides.
     pub same: usize,
+    /// Of the files copied (both ways together), those that replace a file
+    /// on the other side that is newer.
+    pub target_newer: usize,
     /// Files and folders only on the target of a mirror, left in place
     /// because deletion is off.
     pub extra: usize,
@@ -158,6 +161,8 @@ pub(super) struct SyncCopy {
     reason: SyncReason,
     /// The source's time, given to the copy.
     modified: Option<SystemTime>,
+    /// What the target was when compared: `None` when it was not there.
+    target: Option<Entry>,
 }
 
 #[derive(Clone)]
@@ -178,6 +183,7 @@ pub(super) struct StoredDelete {
 pub(super) struct StoredSync {
     browser: BrowserId,
     local_root: PathBuf,
+    remote_root: String,
     delete: bool,
     copies: Vec<SyncCopy>,
     make_local: Vec<PlannedFolder>,
@@ -196,6 +202,8 @@ pub(super) struct SyncRun {
     stamps: Vec<Stamp>,
     /// Deletions the user said yes to (none when not).
     deletes: Vec<StoredDelete>,
+    local_root: PathBuf,
+    remote_root: String,
 }
 
 #[derive(Clone)]
@@ -248,13 +256,24 @@ type LocalListing = (Vec<(String, Entry)>, Vec<String>);
 fn list_local(dir: &Path) -> Result<LocalListing, std::io::Error> {
     let mut found = Vec::new();
     let mut odd = Vec::new();
-    for entry in std::fs::read_dir(dir)?.filter_map(Result::ok) {
+    for entry in std::fs::read_dir(dir)? {
+        // An entry that cannot be read fails the folder: it is skipped whole,
+        // never taken as absent.
+        let entry = entry?;
         let name = entry.file_name();
         let Some(text) = name.to_str() else {
             odd.push(format!("{name:?}"));
             continue;
         };
         let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+            found.push((
+                text.to_owned(),
+                Entry {
+                    kind: Kind::Odd("cannot be read"),
+                    size: None,
+                    modified: None,
+                },
+            ));
             continue;
         };
         found.push((text.to_owned(), local_entry(&metadata)));
@@ -273,6 +292,13 @@ fn remote_entry(entry: &crate::files::sftp::RemoteEntry) -> Entry {
         size: entry.size,
         modified: entry.modified,
     }
+}
+
+/// A name as the Windows and macOS file systems may see it: capitals and
+/// the composed or decomposed form of a letter make no difference.
+fn fold(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    name.nfc().collect::<String>().to_lowercase()
 }
 
 /// How two times compare: `None` when one is not known.
@@ -304,16 +330,23 @@ fn compare(mode: SyncMode, local: &Entry, remote: &Entry) -> Verdict {
     use std::cmp::Ordering::{Greater, Less};
     match mode {
         SyncMode::Up | SyncMode::Down => {
-            let (direction, source_is_newer) = match mode {
-                SyncMode::Up => (Direction::Upload, time == Some(Greater)),
-                _ => (Direction::Download, time == Some(Less)),
+            let direction = match mode {
+                SyncMode::Up => Direction::Upload,
+                _ => Direction::Download,
             };
-            let reason = if !same_size {
-                SyncReason::Size
-            } else if source_is_newer {
-                SyncReason::Newer
-            } else {
+            // A target edited after its source is flagged whatever the sizes:
+            // the mirror replaces it.
+            let target_newer = match time {
+                Some(Greater) => direction == Direction::Download,
+                Some(Less) => direction == Direction::Upload,
+                _ => false,
+            };
+            let reason = if target_newer {
                 SyncReason::TargetNewer
+            } else if !same_size {
+                SyncReason::Size
+            } else {
+                SyncReason::Newer
             };
             Verdict::Copy(direction, reason)
         }
@@ -495,7 +528,7 @@ impl FileBrowsers {
             let mut by_lowercase: HashMap<String, Vec<String>> = HashMap::new();
             for name in names.keys() {
                 by_lowercase
-                    .entry(name.to_lowercase())
+                    .entry(fold(name))
                     .or_default()
                     .push(name.clone());
             }
@@ -503,10 +536,11 @@ impl FileBrowsers {
             for (name, (l, r)) in names {
                 found.walk.look()?;
                 let shown = rel_join(&at.rel, &name);
-                if by_lowercase[&name.to_lowercase()].len() > 1 {
+                if by_lowercase[&fold(&name)].len() > 1 {
                     found.walk.skip(
                         shown,
-                        "its name differs only in capital letters from another in this folder, \
+                        "its name differs only in capital letters or in how an accent is written from \
+                         another in this folder, \
                          and the two would be one on Windows and macOS",
                     );
                     continue;
@@ -551,9 +585,9 @@ impl FileBrowsers {
                         (Kind::File, Kind::File) => match compare(mode, &l, &r) {
                             Verdict::Same => found.same += 1,
                             Verdict::Copy(direction, reason) => {
-                                let (size, modified) = match direction {
-                                    Direction::Upload => (l.size, l.modified),
-                                    Direction::Download => (r.size, r.modified),
+                                let (size, modified, target) = match direction {
+                                    Direction::Upload => (l.size, l.modified, r.clone()),
+                                    Direction::Download => (r.size, r.modified, l.clone()),
                                 };
                                 found.copy(SyncCopy {
                                     rel: shown,
@@ -563,6 +597,7 @@ impl FileBrowsers {
                                     size: size.unwrap_or(0),
                                     reason,
                                     modified,
+                                    target: Some(target),
                                 })?;
                             }
                             Verdict::Conflict(why) => found.walk.skip(shown, why),
@@ -598,6 +633,7 @@ impl FileBrowsers {
                                     size: entry.size.unwrap_or(0),
                                     reason: SyncReason::New,
                                     modified: entry.modified,
+                                    target: None,
                                 })?;
                             }
                         } else if delete {
@@ -647,6 +683,7 @@ impl FileBrowsers {
                                     size: entry.size.unwrap_or(0),
                                     reason: SyncReason::New,
                                     modified: entry.modified,
+                                    target: None,
                                 })?;
                             }
                         } else if delete {
@@ -744,6 +781,11 @@ impl FileBrowsers {
             delete_count: found.deletes.len(),
             delete_bytes: found.deletes.iter().map(|delete| delete.size).sum(),
             same: found.same,
+            target_newer: found
+                .copies
+                .iter()
+                .filter(|copy| copy.reason == SyncReason::TargetNewer)
+                .count(),
             extra: found.extra,
             skipped: found.walk.skipped.clone(),
             skipped_count: found.walk.skipped_count,
@@ -752,6 +794,7 @@ impl FileBrowsers {
         let stored = StoredSync {
             browser: id,
             local_root: local.to_owned(),
+            remote_root: remote.to_owned(),
             delete,
             copies: found.copies,
             make_local: found.make_local,
@@ -854,6 +897,7 @@ impl FileBrowsers {
             .collect();
         let mut transfers = Vec::new();
         let mut stamps = Vec::new();
+        let mut remote_cache: RemoteCache = HashMap::new();
         for copy in stored.copies {
             if let Some((folder, reason)) = is_under(&broken, &copy.rel) {
                 failures.push(FolderFailure {
@@ -865,6 +909,16 @@ impl FileBrowsers {
             // Nothing is read or written through a link or junction, even
             // one that appeared since the plan.
             if let Some(reason) = link_in_way(&stored.local_root, &copy.rel, &mut checked).await {
+                failures.push(FolderFailure {
+                    path: copy.rel,
+                    reason,
+                });
+                continue;
+            }
+            // The target must still be what the comparison saw.
+            if let Some(reason) =
+                target_changed(&browser.sftp, &stored.remote_root, &copy, &mut remote_cache).await
+            {
                 failures.push(FolderFailure {
                     path: copy.rel,
                     reason,
@@ -907,6 +961,8 @@ impl FileBrowsers {
                     browser: stored.browser,
                     stamps,
                     deletes: if delete { stored.deletes } else { Vec::new() },
+                    local_root: stored.local_root.clone(),
+                    remote_root: stored.remote_root.clone(),
                 }),
             },
         );
@@ -966,11 +1022,25 @@ impl FileBrowsers {
             return;
         }
         let browser = self.browser(sync.browser).ok();
+        let mut local_checked: HashMap<String, Option<String>> = HashMap::new();
+        let mut remote_cache: RemoteCache = HashMap::new();
         // Files first, then folders from the deepest.
         let files = sync.deletes.iter().filter(|delete| !delete.folder);
         let folders = sync.deletes.iter().filter(|delete| delete.folder).rev();
         for delete in files.chain(folders) {
-            match delete_one(browser.as_deref(), delete).await {
+            let way = Way {
+                local_root: &sync.local_root,
+                remote_root: &sync.remote_root,
+            };
+            match delete_one(
+                browser.as_deref(),
+                delete,
+                &way,
+                &mut local_checked,
+                &mut remote_cache,
+            )
+            .await
+            {
                 Ok(()) => summary.deleted += 1,
                 Err(reason) => {
                     summary.failed_count += 1;
@@ -1019,11 +1089,116 @@ async fn link_in_way(
     None
 }
 
-/// Deletes one planned file or (empty) folder, if it is still as planned.
-async fn delete_one(browser: Option<&super::Browser>, delete: &StoredDelete) -> Result<(), String> {
+type RemoteCache = HashMap<String, Vec<crate::files::sftp::RemoteEntry>>;
+
+struct Way<'a> {
+    local_root: &'a Path,
+    remote_root: &'a str,
+}
+
+/// The entry `name` of the device folder `folder`, read from the listing
+/// (which does not follow links, as `stat` does).
+async fn remote_find(
+    sftp: &crate::files::sftp::Sftp,
+    folder: &str,
+    name: &str,
+    cache: &mut RemoteCache,
+) -> Result<Option<crate::files::sftp::RemoteEntry>, String> {
+    if !cache.contains_key(folder) {
+        let entries = sftp
+            .list(folder)
+            .await
+            .map_err(|error| format!("{folder} cannot be listed: {error}"))?;
+        cache.insert(folder.to_owned(), entries);
+    }
+    Ok(cache[folder]
+        .iter()
+        .find(|entry| entry.name == name)
+        .cloned())
+}
+
+/// The device entry at `rel` under `root`, found part by part so that a
+/// folder of the path that is a link now (or not a folder) is an error:
+/// `Ok(None)` when it is not there.
+async fn remote_walk(
+    sftp: &crate::files::sftp::Sftp,
+    root: &str,
+    rel: &str,
+    cache: &mut RemoteCache,
+) -> Result<Option<crate::files::sftp::RemoteEntry>, String> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let mut folder = root.to_owned();
+    for (at, part) in parts.iter().enumerate() {
+        let found = remote_find(sftp, &folder, part, cache).await?;
+        if at + 1 == parts.len() {
+            return Ok(found);
+        }
+        match found {
+            Some(entry) if entry.kind == EntryKind::Folder => folder = join_path(&folder, part),
+            Some(_) => {
+                return Err(format!(
+                    "{} is a link or not a folder on the device now, and nothing is \
+                     read or written through a link",
+                    parts[..=at].join("/")
+                ))
+            }
+            None => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// What a target is now: a plain file or not, its size and its time.
+type Seen = (bool, Option<u64>, Option<SystemTime>);
+
+/// Why the target of `copy` is not what the comparison saw, if it is not.
+async fn target_changed(
+    sftp: &crate::files::sftp::Sftp,
+    remote_root: &str,
+    copy: &SyncCopy,
+    cache: &mut RemoteCache,
+) -> Option<String> {
+    let now: Option<Seen> = match copy.direction {
+        Direction::Upload => match remote_walk(sftp, remote_root, &copy.rel, cache).await {
+            Ok(entry) => entry.map(|e| (e.kind == EntryKind::File, e.size, e.modified)),
+            Err(reason) => return Some(reason),
+        },
+        Direction::Download => match tokio::fs::symlink_metadata(&copy.local).await {
+            Ok(metadata) => Some((
+                metadata.is_file() && !is_link(&metadata),
+                Some(metadata.len()),
+                metadata.modified().ok(),
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Some(format!("the target cannot be read: {error}")),
+        },
+    };
+    match (&copy.target, now) {
+        (None, None) => None,
+        (Some(then), Some((true, size, modified)))
+            if then.size == size && then.modified == modified =>
+        {
+            None
+        }
+        _ => Some("the other side changed since the comparison: not copied".to_owned()),
+    }
+}
+
+/// Deletes one planned file or (empty) folder, if it is still as planned and
+/// nothing on its way is a link now.
+async fn delete_one(
+    browser: Option<&super::Browser>,
+    delete: &StoredDelete,
+    way: &Way<'_>,
+    local_checked: &mut HashMap<String, Option<String>>,
+    remote_cache: &mut RemoteCache,
+) -> Result<(), String> {
     let changed = || "it changed since the comparison: kept".to_owned();
     match &delete.target {
         Target::Local(path) => {
+            if let Some(reason) = link_in_way(way.local_root, &delete.rel, local_checked).await {
+                return Err(reason);
+            }
             let metadata = tokio::fs::symlink_metadata(path)
                 .await
                 .map_err(|error| error.to_string())?;
@@ -1044,7 +1219,9 @@ async fn delete_one(browser: Option<&super::Browser>, delete: &StoredDelete) -> 
         }
         Target::Remote(path) => {
             let sftp = &browser.ok_or("not connected")?.sftp;
-            let entry = sftp.stat(path).await.map_err(|error| error.to_string())?;
+            let entry = remote_walk(sftp, way.remote_root, &delete.rel, remote_cache)
+                .await?
+                .ok_or_else(changed)?;
             let kind_ok = (entry.kind == EntryKind::Folder) == delete.folder
                 && matches!(entry.kind, EntryKind::Folder | EntryKind::File);
             if !kind_ok {

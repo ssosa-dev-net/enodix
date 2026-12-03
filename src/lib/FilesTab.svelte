@@ -1218,7 +1218,9 @@
         class="text"
         data-files-action="sync"
         title="Compare a local folder with this folder and bring them level"
-        disabled={phase.kind !== "connected" || folderRunning(folderResult)}
+        disabled={phase.kind !== "connected" ||
+          !listing ||
+          folderRunning(folderResult)}
         onclick={() => (syncing = true)}
         ><FolderSync size={15} aria-hidden="true" />Synchronise…</button
       >
@@ -1908,10 +1910,10 @@
       </div>
     </div>
   {/if}
-  {#if syncing && browser !== null}
+  {#if syncing && browser !== null && listing}
     <SyncDialog
       id={browser}
-      folder={listing?.folder ?? "/"}
+      folder={listing.folder}
       {name}
       {production}
       choose={() =>

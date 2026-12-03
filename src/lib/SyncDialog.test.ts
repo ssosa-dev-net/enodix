@@ -42,6 +42,7 @@ const plan = (over: Partial<SyncPlan> = {}): SyncPlan => ({
   deleteCount: 0,
   deleteBytes: 0,
   same: 3,
+  targetNewer: 0,
   extra: 0,
   skipped: [],
   skippedCount: 0,
@@ -148,4 +149,52 @@ test("two folders that are the same leave nothing to confirm", async () => {
   expect(
     target.querySelector("[data-files-sync-summary]")?.textContent,
   ).toContain("the same");
+});
+
+test("files that replace a newer file have their own count and list", async () => {
+  await show(
+    plan({
+      up: [
+        { path: "a.txt", size: 3, reason: "size" },
+        { path: "b.txt", size: 5, reason: "targetNewer" },
+      ],
+      upCount: 2,
+      upBytes: 8,
+      targetNewer: 1,
+    }),
+  );
+  expect(
+    target.querySelector("[data-files-sync-target-newer]")?.textContent,
+  ).toContain("1 file will replace a newer file");
+  const own = target.querySelectorAll(
+    '[data-files-sync-list="target-newer"] [data-files-sync-item]',
+  );
+  expect([...own].map((li) => li.getAttribute("data-files-sync-item"))).toEqual(
+    ["b.txt"],
+  );
+});
+
+test("every item of a list is shown, not the first few", async () => {
+  const up = Array.from({ length: 30 }, (_, at) => ({
+    path: `f${at}.txt`,
+    size: 1,
+    reason: "new" as const,
+  }));
+  await show(plan({ up, upCount: 30, upBytes: 30 }));
+  expect(
+    target.querySelectorAll(
+      '[data-files-sync-list="up"] [data-files-sync-item]',
+    ),
+  ).toHaveLength(30);
+});
+
+test("both ways warns about the device's clock", async () => {
+  shell.answer("files_plan_sync", () => plan({ mode: "both" }));
+  await show(plan({ mode: "both" }));
+  target
+    .querySelector<HTMLInputElement>('[data-files-sync-mode="both"]')!
+    .click();
+  flushSync();
+  await settle();
+  expect(target.querySelector("[data-files-sync-clocks]")).not.toBeNull();
 });

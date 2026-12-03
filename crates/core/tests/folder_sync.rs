@@ -508,3 +508,134 @@ async fn a_device_with_no_room_for_the_copies_asks_first() {
     let (started, _) = browsers.start_sync(plan.id, true, false).await.unwrap();
     assert_eq!(finish(&browsers, started.run).await.done, 1);
 }
+
+#[tokio::test]
+async fn a_mirror_flags_every_file_it_would_replace_that_is_newer_whatever_the_sizes() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    // The device's copy was edited after the local one, and is longer.
+    write_aged(&local.path().join("edited.txt"), b"old", 1000);
+    write_aged(
+        &remote.path().join("edited.txt"),
+        b"edited on the device",
+        10,
+    );
+    // An ordinary change: the source is newer.
+    write_aged(&local.path().join("plain.txt"), b"new and longer", 10);
+    write_aged(&remote.path().join("plain.txt"), b"old", 1000);
+    let (_server, browsers, id) = connected(remote.path()).await;
+    let plan = plan(&browsers, id, local.path(), SyncMode::Up, false).await;
+    let reason = |name: &str| plan.up.iter().find(|i| i.path == name).unwrap().reason;
+    assert_eq!(reason("edited.txt"), SyncReason::TargetNewer);
+    assert_eq!(reason("plain.txt"), SyncReason::Size);
+    assert_eq!(plan.target_newer, 1);
+}
+
+#[tokio::test]
+async fn a_target_changed_since_the_plan_is_not_copied_over() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    write_aged(&local.path().join("a.txt"), b"from here", 100);
+    write_aged(&remote.path().join("a.txt"), b"there", 1000);
+    write_aged(&local.path().join("b.txt"), b"new", 100);
+    let (_server, browsers, id) = connected(remote.path()).await;
+    let plan = plan(&browsers, id, local.path(), SyncMode::Up, false).await;
+    // Someone edits the device's file after the comparison.
+    write_aged(&remote.path().join("a.txt"), b"edited meanwhile", 1);
+    let (started, _) = browsers.start_sync(plan.id, false, false).await.unwrap();
+    let summary = finish(&browsers, started.run).await;
+    assert_eq!(summary.done, 1, "{summary:?}");
+    assert!(summary
+        .failed
+        .iter()
+        .any(|f| f.path == "a.txt" && f.reason.contains("changed")));
+    assert_eq!(
+        fs::read(remote.path().join("a.txt")).unwrap(),
+        b"edited meanwhile"
+    );
+}
+
+#[tokio::test]
+async fn a_folder_swapped_for_a_link_after_the_plan_is_not_deleted_through_here() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    write_aged(&remote.path().join("x.txt"), b"x", 100);
+    write_aged(&local.path().join("logs/a.txt"), b"keep me", 100);
+    let (_server, browsers, id) = connected(remote.path()).await;
+    let plan = plan(&browsers, id, local.path(), SyncMode::Down, true).await;
+    assert_eq!(plan.delete_count, 2);
+    // `logs` is moved away and a link left in its place.
+    fs::rename(local.path().join("logs"), outside.path().join("logs")).unwrap();
+    link_dir(&outside.path().join("logs"), &local.path().join("logs"));
+
+    let (started, _) = browsers.start_sync(plan.id, false, true).await.unwrap();
+    let summary = finish(&browsers, started.run).await;
+    assert_eq!(summary.deleted, 0, "{summary:?}");
+    assert!(summary.failed.iter().any(|f| f.reason.contains("link")));
+    assert_eq!(
+        fs::read(outside.path().join("logs/a.txt")).unwrap(),
+        b"keep me"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_swapped_for_a_link_on_the_device_is_not_deleted_through() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    write_aged(&local.path().join("x.txt"), b"x", 100);
+    write_aged(&remote.path().join("logs/a.txt"), b"keep me", 100);
+    let (_server, browsers, id) = connected(remote.path()).await;
+    let plan = plan(&browsers, id, local.path(), SyncMode::Up, true).await;
+    assert_eq!(plan.delete_count, 2);
+    fs::rename(remote.path().join("logs"), outside.path().join("logs")).unwrap();
+    link_dir(&outside.path().join("logs"), &remote.path().join("logs"));
+
+    let (started, _) = browsers.start_sync(plan.id, false, true).await.unwrap();
+    let summary = finish(&browsers, started.run).await;
+    assert_eq!(summary.deleted, 0, "{summary:?}");
+    assert!(!summary.failed.is_empty());
+    assert_eq!(
+        fs::read(outside.path().join("logs/a.txt")).unwrap(),
+        b"keep me"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_that_cannot_be_read_is_skipped_whole_never_taken_as_empty() {
+    use std::os::unix::fs::PermissionsExt;
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    write_aged(&local.path().join("sub/secret.txt"), b"s", 100);
+    write_aged(&remote.path().join("sub/secret.txt"), b"s", 100);
+    write_aged(&remote.path().join("sub/other.txt"), b"o", 100);
+    let sub = local.path().join("sub");
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = fs::read_dir(&sub).is_ok();
+    let (_server, browsers, id) = connected(remote.path()).await;
+    let plan = plan(&browsers, id, local.path(), SyncMode::Up, true).await;
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+    if readable {
+        // Running as root: the folder reads fine, nothing to check.
+        return;
+    }
+    assert!(plan.deletes.is_empty(), "{plan:?}");
+    assert!(plan.skipped.iter().any(|s| s.path == "sub"));
+}
+
+#[tokio::test]
+async fn names_that_differ_only_in_how_an_accent_is_written_are_one_name_and_left_alone() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    // The same letter, composed here and decomposed on the device.
+    write_aged(&local.path().join("caf\u{e9}.txt"), b"local", 100);
+    write_aged(&remote.path().join("cafe\u{301}.txt"), b"remote", 100);
+    let (_server, browsers, id) = connected(remote.path()).await;
+    let plan = plan(&browsers, id, local.path(), SyncMode::Up, true).await;
+    assert_eq!(plan.up_count, 0);
+    assert!(plan.deletes.is_empty());
+    assert_eq!(plan.skipped.len(), 2, "{plan:?}");
+}

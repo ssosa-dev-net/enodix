@@ -411,7 +411,8 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   link; the device's must `stat` as a folder).
   Direction model, kept minimal on purpose: `SyncMode::Up` and `Down` are
   mirrors (the source wins: anything that differs is copied, even over a
-  newer target file, flagged `SyncReason::TargetNewer`; a file only on the
+  newer target file, flagged `SyncReason::TargetNewer` whatever the sizes and
+  counted in `SyncPlan.target_newer`; a file only on the
   target is `extra`, or a deletion when asked); `Both` copies what is on one
   side only across and, for a file on both, the newer wins; it never
   deletes (`plan_sync(.., Both, true)` is `BadName`), and a file that differs
@@ -420,7 +421,9 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   within `TIME_TOLERANCE` (2 s) or either time is unknown; an unknown
   size counts as different. No hashing: that would read every file on both
   sides. A file and a folder of one name, links, other kinds of entry,
-  names differing only in case (either side, per folder, both left alone),
+  names differing only in case or in Unicode normalisation (`fold`: NFC then
+  lowercase, via `unicode-normalization`; either side, per folder, both left
+  alone),
   and device names failing `local_path` are `Skipped`. A folder that cannot
   be listed on either side is skipped whole, never treated as empty: a
   mirror down with deletion would otherwise delete everything it could not
@@ -437,7 +440,15 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   failure "it changed since the comparison: kept"); folders by `remove_dir`
   / `delete_folder` only, so one holding something left alone fails with
   "not empty". Nothing is descended into through a link, so nothing under one
-  is deleted. A caller that never awaits `folder_summary` makes no deletion:
+  is deleted. Run time: deletions check every part of the path (`link_in_way` locally;
+  `remote_walk` on the device, from the listings, which do not follow links
+  as `stat` does), and each copy re-checks its target against what the plan
+  saw (`target_changed`: size and time, or still absent; otherwise a failure
+  "changed since the comparison"). A local entry that cannot be read
+  (`read_dir` or `symlink_metadata` fails) skips its folder or is an `Odd`
+  entry, never absent. Clock skew between the device and this computer is not
+  detectable over SFTP: only documented, and said in the dialog for both
+  ways. A caller that never awaits `folder_summary` makes no deletion:
   the tab always does.
   Copies keep their source's time: after each done transfer `stamp` sets it
   (`Sftp::set_modified`, SFTP setstat with atime and mtime, to the second;

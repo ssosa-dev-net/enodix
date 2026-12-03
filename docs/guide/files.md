@@ -75,13 +75,22 @@ hidden files included, each with its size, time and permissions.
 
   A file counts as the same when its size is and its time is within two
   seconds (devices keep whole seconds, and some disks two). A mirror
-  overwrites a file that differs even when the target's is the newer one; the
-  list says so for those ("the other side is newer"). Before anything moves
+  overwrites a file that differs even when the target's is the newer one,
+  whatever the sizes; the dialog counts those on a line of their own and lists
+  them apart ("will replace a newer file on the other side"). Before anything moves
   the dialog lists what would be copied each way with the sizes, the folders
   that would be made, what is the same, and what is left alone and why (links
   are never followed, copied or deleted; names that differ only in capital
-  letters, names that cannot be local files and a file on one side where
+  letters or in how an accent is written (a composed and a decomposed é), names
+  that cannot be local files and a file on one side where
   the other has a folder are left alone).
+
+  **Clocks.** Which file is newer is read from the modification times, so
+  both ways trusts the clock of the device as much as this computer's. The
+  app cannot check a device's clock over SFTP: if a device's date is wrong, the
+  wrong file looks newer. Check the device's date before a both-ways run (the
+  dialog says so too). A mirror does not depend on it, except for the
+  warning.
 
   **Deleting is off.** A mirror leaves files that exist only on its target
   where they are and says how many. Tick "Also list what a mirror would
@@ -90,7 +99,9 @@ hidden files included, each with its size, time and permissions.
   deletes when it is ticked ("Copy and delete"). Deleting happens last, only
   when every copy went through (one failed or cancelled copy holds all
   deletions back, and the summary says so), and each file only if it is
-  still as it was when compared; a folder is removed only when it is empty.
+  still as it was when compared and no folder on its way has become a link (on
+  this computer or the device) since; a copy is made only if the file it would
+  replace is still as it was when compared; a folder is removed only when it is empty.
   Deleted files are gone: there is no bin. Files copied keep the time of the
   file they came from, so comparing again right after finds nothing to do (a
   device that refuses to set times makes the next run copy those files

@@ -32,8 +32,6 @@
   let { id, folder, name, production, choose, onstart, onclose }: Props =
     $props();
 
-  const SHOWN = 8;
-
   let local = $state<string | null>(null);
   let mode = $state<SyncMode>("up");
   /** Whether the comparison also looks for what a mirror would delete. */
@@ -130,14 +128,20 @@
     }
   }
 
-  function shownItems(items: SyncItem[]) {
-    return items.slice(0, SHOWN);
-  }
+  /** Files that replace a newer file on the other side (of the lists
+   * shown), listed apart so they cannot hide among the others. */
+  const replacing = $derived(
+    plan === null
+      ? []
+      : [...plan.up, ...plan.down].filter(
+          (each) => each.reason === "targetNewer",
+        ),
+  );
 </script>
 
 {#snippet items(kind: string, list: SyncItem[], count: number)}
   <ul class="list" data-files-sync-list={kind}>
-    {#each shownItems(list) as each (each.path)}
+    {#each list as each (each.path)}
       <li data-files-sync-item={each.path}>
         {each.path}
         <span class="muted"
@@ -145,8 +149,8 @@
         >
       </li>
     {/each}
-    {#if count > SHOWN}
-      <li class="muted">and {count - SHOWN} more</li>
+    {#if count > list.length}
+      <li class="muted">and {count - list.length} more</li>
     {/if}
   </ul>
 {/snippet}
@@ -202,6 +206,12 @@
       Also list what a mirror would delete (off: nothing is ever deleted)
     </label>
 
+    {#if mode === "both"}
+      <p class="muted" data-files-sync-clocks>
+        Both ways trusts the clocks on both sides: a device whose clock is wrong
+        makes the wrong file look newer. Check the device's date first.
+      </p>
+    {/if}
     {#if busy}
       <p data-files-sync-busy>Comparing…</p>
     {/if}
@@ -226,12 +236,31 @@
               : ""}. The same: {plan.same}.
           {/if}
         </p>
+        {#if plan.targetNewer > 0}
+          <p class="warn" data-files-sync-target-newer>
+            {plural(plan.targetNewer, "file")} will replace a newer file on the other
+            side:
+          </p>
+          <ul class="list" data-files-sync-list="target-newer">
+            {#each replacing as each (each.path)}
+              <li data-files-sync-item={each.path}>
+                {each.path}
+                <span class="muted">({sizeText(each.size)})</span>
+              </li>
+            {/each}
+            {#if plan.targetNewer > replacing.length}
+              <li class="muted">
+                and {plan.targetNewer - replacing.length} more
+              </li>
+            {/if}
+          </ul>
+        {/if}
         {#if plan.upCount > 0}
-          <p>Copied to the device:</p>
+          <p>Copied to the device ({plan.upCount}):</p>
           {@render items("up", plan.up, plan.upCount)}
         {/if}
         {#if plan.downCount > 0}
-          <p>Copied from the device:</p>
+          <p>Copied from the device ({plan.downCount}):</p>
           {@render items("down", plan.down, plan.downCount)}
         {/if}
         {#if plan.extra > 0}
@@ -243,13 +272,15 @@
         {#if plan.skippedCount > 0}
           <p>{plural(plan.skippedCount, "item")} left alone:</p>
           <ul class="list" data-files-folder-skipped>
-            {#each plan.skipped.slice(0, SHOWN) as each, at (at)}
+            {#each plan.skipped as each, at (at)}
               <li data-files-folder-skip={each.path}>
                 {each.path}: {each.reason}
               </li>
             {/each}
-            {#if plan.skippedCount > SHOWN}
-              <li class="muted">and {plan.skippedCount - SHOWN} more</li>
+            {#if plan.skippedCount > plan.skipped.length}
+              <li class="muted">
+                and {plan.skippedCount - plan.skipped.length} more
+              </li>
             {/if}
           </ul>
         {/if}
@@ -271,13 +302,15 @@
               {plan.deletes[0]?.side === "remote" ? "on the device" : "here"}:
             </p>
             <ul class="list" data-files-sync-list="delete">
-              {#each plan.deletes.slice(0, SHOWN) as each (each.path)}
+              {#each plan.deletes as each (each.path)}
                 <li data-files-sync-delete={each.path}>
                   {each.path}{each.folder ? "/" : ""}
                 </li>
               {/each}
-              {#if plan.deleteCount > SHOWN}
-                <li class="muted">and {plan.deleteCount - SHOWN} more</li>
+              {#if plan.deleteCount > plan.deletes.length}
+                <li class="muted">
+                  and {plan.deleteCount - plan.deletes.length} more
+                </li>
               {/if}
             </ul>
             <label class="check">
@@ -351,6 +384,11 @@
     color: var(--muted);
   }
 
+  .warn {
+    color: var(--danger);
+    font-weight: 600;
+  }
+
   .error {
     color: var(--danger);
   }
@@ -376,7 +414,7 @@
   .list {
     margin: 0;
     padding-left: var(--space-4);
-    max-height: 8rem;
+    max-height: 12rem;
     overflow: auto;
     font-family: var(--font-mono);
     font-size: var(--text-xs);

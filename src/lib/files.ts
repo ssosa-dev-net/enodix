@@ -230,6 +230,8 @@ export interface SyncPlan {
   deleteCount: number;
   deleteBytes: number;
   same: number;
+  /** Files copied that replace a newer file on the other side. */
+  targetNewer: number;
   /** Only on the target and left there, as deleting is off. */
   extra: number;
   skipped: Skipped[];
