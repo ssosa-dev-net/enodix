@@ -12898,9 +12898,27 @@ async function fileTransfers({
     };
     await codeAsked("the tab's login");
     await answerCode();
+    // A login that ended in a failure says so at once, with its reason; a
+    // wait that times out says what the tab was doing. It lasts twice the
+    // connection's own limit (15 s): at one limit, a login that stalled
+    // and ended in the core's own timeout could not be told from a slow one.
     await until(
       "the one-time-code host's SCP form",
-      async () => (await filesState(otp)) === "transfer-only",
+      async () => {
+        const state = await filesState(otp);
+        if (state === "transfer-only") return true;
+        if (state === "failed" || state === "lost")
+          fail(
+            `the one-time-code host's tab is ${state}: ${await evaluate(
+              `document.querySelector(${json(`${tabOf(otp)} [data-files-reason]`)})?.textContent ?? ""`,
+            )}`,
+          );
+        const asking = await exists(`${tabOf(otp)} [data-login-prompt]`);
+        throw new Error(
+          `the tab is ${state}${asking ? ", a question is shown" : ""}`,
+        );
+      },
+      2 * TIMEOUT_MS,
     );
     const otpField = (name) =>
       evaluate(

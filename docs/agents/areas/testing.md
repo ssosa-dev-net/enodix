@@ -480,6 +480,18 @@ The core's integration tests and their support, the interface tests, the contain
   Linux descriptors), `Peak`, `exclusive().await` (one measuring test at a
   time in a file; `transfer_memory.rs` uses it too). Helpers
   `output_until_closed(events, bound)` and `output_of_at_least(events, n)`.
+  Flaky-test notes: `transfer_memory.rs` moves an 8 MiB file over both
+  servers first, unmeasured, and takes its baseline after (a cold process
+  grew 25 MiB once on a loaded WSL: the arenas and buffers it had not
+  built yet). `data_folders.rs` spawns helpers only under `spawning()`,
+  which the agent-socket test holds while its listener lives (a child
+  between fork and exec holds a copy of the socket, so a dropped listener
+  could still answer; not proven to be the cause of its failure in a full
+  `test:linux` run, which could not be reproduced outside WSL). The smoke
+  step "the one-time-code host's SCP form" waits 30 s and fails at once
+  with the Files tab's reason when the login failed; a timeout names the
+  tab's state. It had timed out at 15 s with the tab still "Connecting…",
+  the same length as the core's own connect limit; cause not found.
   The heavy cases are `#[ignore]`d: `cargo test -p enodix-core --test
   edge_ssh --test session_resources -- --ignored`.
 - Containerlab device suite (#29, `tests/containerlab.rs`, `tests/lab/mod.rs`,
