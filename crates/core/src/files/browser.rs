@@ -25,6 +25,7 @@ use tokio::sync::mpsc;
 
 mod edit;
 mod folder;
+mod permissions;
 mod sync;
 pub use edit::{
     EditError, EditFormat, EditOpened, FileVersion, LineEnding, SaveOptions, SaveOutcome,
@@ -34,6 +35,7 @@ pub use folder::{
     FolderFailure, FolderPlan, FolderRunId, FolderStarted, FolderSummary, PlanId, Skipped,
     FOLDER_MAX_FILES, FOLDER_MAX_FOLDERS, SHOWN_MAX,
 };
+pub use permissions::Permissions;
 pub use sync::{Side, SyncDelete, SyncItem, SyncMode, SyncPlan, SyncReason};
 
 use super::sftp::{EntryKind, FileError, RemoteEntry, Sftp, Space, StartError};
@@ -121,6 +123,9 @@ pub enum BrowseError {
     BadName { reason: String },
     #[error("{0}")]
     File(#[from] FileError),
+    /// A mode that is not up to four octal digits (#167).
+    #[error("{reason}")]
+    BadMode { reason: String },
     /// A transfer cannot go on from where it stopped.
     #[error("{0}")]
     Resume(#[from] ResumeError),
@@ -158,6 +163,9 @@ struct Slot {
     asking: Arc<AtomicBool>,
     /// How the browser's uploads are checked on the device (#166).
     check: UploadCheck,
+    /// Its transfers give the finished file its source's modification time
+    /// (#167). On as it starts.
+    keep_times: Arc<AtomicBool>,
 }
 
 impl Drop for Slot {
@@ -224,6 +232,9 @@ pub enum TransferState {
         placed: Option<String>,
         /// What the check on the device said (#166).
         verification: Verification,
+        /// Why the file's modification time was not kept, when it was
+        /// asked to be and was not (#167).
+        time: Option<String>,
     },
     Failed {
         /// The device's words, or the app's.
@@ -270,6 +281,7 @@ impl From<&Status> for TransferState {
                 checked: done.size == SizeCheck::Checked,
                 placed: done.placed.note(),
                 verification: done.verification.clone(),
+                time: done.time.note(),
             },
             Status::Finished(Outcome::Failed { error, partial }) => Self::Failed {
                 reason: error.to_string(),
@@ -513,6 +525,7 @@ impl FileBrowsers {
                 open,
                 asking,
                 check,
+                keep_times: Arc::new(AtomicBool::new(true)),
             },
         );
         (id, events)
@@ -701,7 +714,21 @@ impl FileBrowsers {
         transfers: Vec<(String, Transfer)>,
         keep: bool,
     ) -> Result<Vec<(Added, TransferWatch)>, BrowseError> {
+        self.add_with(id, transfers, keep, true)
+    }
+
+    /// As [`Self::add_keeping`]; `times` says whether the browser's
+    /// [`Self::keep_times`] choice applies (the editor's scratch files
+    /// have no time worth keeping).
+    fn add_with(
+        &self,
+        id: BrowserId,
+        transfers: Vec<(String, Transfer)>,
+        keep: bool,
+        times: bool,
+    ) -> Result<Vec<(Added, TransferWatch)>, BrowseError> {
         let (host, link, check) = self.link_checking(id)?;
+        let times = times && self.keep_times(id);
         let scp = link.protocol() == Protocol::Scp;
         // A link the engine dropped (an SCP connection that failed) is
         // given again: the browser still reaches the device that way.
@@ -713,7 +740,7 @@ impl FileBrowsers {
             .into_iter()
             .map(|(name, transfer)| {
                 // The tab keeps a partial file to go on from (#164).
-                let transfer = transfer.keep_part(keep);
+                let transfer = transfer.keep_part(keep).keeping_time(times);
                 let transfer = match transfer.direction {
                     Direction::Upload => transfer.checking(check.clone()),
                     Direction::Download => transfer,
@@ -733,6 +760,23 @@ impl FileBrowsers {
                 (added, watch)
             })
             .collect())
+    }
+
+    /// Whether the browser's transfers keep the files' modification time
+    /// (#167). On as a browser opens.
+    pub fn keep_times(&self, id: BrowserId) -> bool {
+        self.slots()
+            .get(&id)
+            .is_none_or(|slot| slot.keep_times.load(Ordering::Relaxed))
+    }
+
+    /// Chooses whether the browser's transfers added from now on keep the
+    /// files' modification time (#167): uploads and downloads give the
+    /// finished file its source's time.
+    pub fn set_keep_times(&self, id: BrowserId, keep: bool) {
+        if let Some(slot) = self.slots().get(&id) {
+            slot.keep_times.store(keep, Ordering::Relaxed);
+        }
     }
 
     /// Uploads the local files `locals` into `folder` on the device, under

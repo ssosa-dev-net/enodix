@@ -398,7 +398,9 @@ impl FileBrowsers {
         let upload = Transfer::upload(scratch.file(), remote)
             .in_place(options.direct)
             .write_in_place(options.direct);
-        let (_, watch) = self.add_keeping(id, vec![(name, upload)], false)?.remove(0);
+        let (_, watch) = self
+            .add_with(id, vec![(name, upload)], false, false)?
+            .remove(0);
         match watch.outcome().await {
             Outcome::Done(done) => {
                 let modified = match link.stat(remote).await {
@@ -484,7 +486,7 @@ impl FileBrowsers {
         let scratch = Scratch::new()?;
         let download = Transfer::download(remote, scratch.file());
         let (added, watch) = self
-            .add_keeping(id, vec![(name.to_owned(), download)], false)?
+            .add_with(id, vec![(name.to_owned(), download)], false, false)?
             .remove(0);
         if let Some(size) = self.until_over_limit(added.id, &watch).await {
             let _ = watch.outcome().await;

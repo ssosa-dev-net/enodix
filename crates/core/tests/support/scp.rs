@@ -50,6 +50,9 @@ pub struct ScpMode {
     /// How an exec request that is not `scp` is answered, as a device
     /// answers its checksum command (#166).
     pub checks: Option<super::checksum::CheckMode>,
+    /// The command had `-p`: a send keeps the time the client gives, a
+    /// fetch gives the file's time first (#167). Set per command.
+    pub preserve: bool,
 }
 
 /// The plain text cEOS answers at privilege 1.
@@ -158,6 +161,13 @@ pub fn parse(command: &str) -> Option<(bool, String)> {
         1 => Some((to_server?, paths.remove(0))),
         _ => None,
     }
+}
+
+/// Whether the `scp` command line has the `-p` flag (keep times).
+pub fn preserves(command: &str) -> bool {
+    shell_words(command)
+        .map(|words| words.iter().any(|word| word == "-p"))
+        .unwrap_or(false)
 }
 
 /// The path on disk of the device's `path`.
@@ -285,6 +295,7 @@ pub async fn serve(
                 &local(&root, &path),
                 quirk(ScpQuirk::WriteFailedAfterData),
                 quirk(ScpQuirk::StallMidway),
+                mode.preserve,
             )
             .await
         } else {
@@ -295,6 +306,7 @@ pub async fn serve(
                 &local(&root, &path),
                 quirk(ScpQuirk::ShortFetch),
                 quirk(ScpQuirk::StallMidway),
+                mode.preserve,
             )
             .await
         };
@@ -309,11 +321,32 @@ pub async fn serve(
 
 /// `scp -t`: takes one file into `target` (a file, or a folder to put it
 /// in). Whether the transfer went through.
-async fn receive(link: &mut Link, target: &Path, write_fails: bool, stall: bool) -> bool {
+async fn receive(
+    link: &mut Link,
+    target: &Path,
+    write_fails: bool,
+    stall: bool,
+    preserve: bool,
+) -> bool {
     link.send(&[0]).await;
-    let Some(header) = link.line().await else {
+    let Some(mut header) = link.line().await else {
         return false;
     };
+    // A time line (`T<mtime> 0 <atime> 0`) comes before the header when
+    // the client was asked to keep times.
+    let mut modified = None;
+    if let Some(times) = header.strip_prefix('T') {
+        modified = times
+            .split_whitespace()
+            .next()
+            .and_then(|seconds| seconds.parse::<u64>().ok())
+            .map(|seconds| std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds));
+        link.send(&[0]).await;
+        let Some(next) = link.line().await else {
+            return false;
+        };
+        header = next;
+    }
     let mut parts = header.splitn(3, ' ');
     let (Some(mode), Some(size), Some(name)) = (parts.next(), parts.next(), parts.next()) else {
         link.refuse("protocol error: bad header").await;
@@ -367,7 +400,9 @@ async fn receive(link: &mut Link, target: &Path, write_fails: bool, stall: bool)
         link.refuse("Write failed").await;
         return true;
     }
-    drop(file);
+    if let (true, Some(time), Some(file)) = (preserve, modified, file) {
+        let _ = file.set_modified(time);
+    }
     link.send(&[0]).await;
     // The client ends with EOF.
     while link.fill().await {}
@@ -383,6 +418,7 @@ async fn send(
     source: &Path,
     short: bool,
     stall: bool,
+    preserve: bool,
 ) -> bool {
     if link.byte().await != Some(0) {
         return false;
@@ -404,6 +440,19 @@ async fn send(
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default(),
     };
+    if preserve {
+        let seconds = file
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |since| since.as_secs());
+        link.send(format!("T{seconds} 0 {seconds} 0\n").as_bytes())
+            .await;
+        if link.byte().await != Some(0) {
+            return false;
+        }
+    }
     link.send(format!("C0644 {size} {name}\n").as_bytes()).await;
     if link.byte().await != Some(0) {
         return false;

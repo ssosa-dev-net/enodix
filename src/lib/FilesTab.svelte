@@ -24,6 +24,10 @@
   // (`FileEditor`), and over SCP a path typed in the fetch form does; the
   // core reads and writes it through the transfer engine.
   //
+  // Permissions… on an entry (#167) shows its mode and sets a new one over
+  // SFTP (`PermissionsDialog`); over SCP the tab says it cannot. Keep file
+  // times (on) gives each finished transfer its source's modification time.
+  //
   // Over SCP each transfer logs in again (#109): what that login asks (a
   // one-time code, a host key trusted once) comes as the browser's events
   // and is asked over the tab with the same components; Cancel fails that
@@ -51,6 +55,7 @@
   import { setActiveTransfers, setUnsavedEdit } from "./fileTransfers.svelte";
   import FileEditor from "./FileEditor.svelte";
   import FreeSpace from "./FreeSpace.svelte";
+  import PermissionsDialog from "./PermissionsDialog.svelte";
   import LocalPane from "./LocalPane.svelte";
   import NotEnoughSpace from "./NotEnoughSpace.svelte";
   import TransferVerification from "./TransferVerification.svelte";
@@ -77,6 +82,8 @@
     openFiles,
     presentFiles,
     renameFile,
+    setKeepTimes,
+    type Permissions,
     resumeTransfer,
     sendFile,
     sendFileInPlace,
@@ -182,6 +189,11 @@
   let busy = $state(false);
   /** The files of the listing chosen for Download, by name. */
   let selected = $state<string[]>([]);
+  /** The entry whose permissions are being looked at (#167). */
+  let permissioning = $state<RemoteEntry | null>(null);
+  /** Transfers keep the files' modification time (#167): on as the tab
+   * opens, and told to each browser it opens. */
+  let keepTimes = $state(true);
   /** The path of the file open in the editor (#167), if one is. */
   let editing = $state<string | null>(null);
 
@@ -395,6 +407,7 @@
     hostKey = null;
     prompt = null;
     naming = null;
+    permissioning = null;
     confirming = null;
     transferQuestion = null;
     error = null;
@@ -405,8 +418,10 @@
       const id = await openFiles(host, credentials, folder, (event) => {
         if (mine === generation) onevent(event);
       });
-      if (mine === generation) browser = id;
-      else void closeFiles(id);
+      if (mine === generation) {
+        browser = id;
+        if (!keepTimes) void setKeepTimes(id, false);
+      } else void closeFiles(id);
     } catch (reason) {
       if (mine === generation)
         phase = { kind: "failed", reason: String(reason) };
@@ -1171,6 +1186,22 @@
     {#if production}
       <span class="production" data-files-production>PROD</span>
     {/if}
+    <label
+      class="keep-times"
+      title="Uploads and downloads give the finished file its source's modification time"
+    >
+      <input
+        type="checkbox"
+        name="files-keep-times"
+        data-files-keep-times
+        checked={keepTimes}
+        onchange={(event) => {
+          keepTimes = event.currentTarget.checked;
+          if (browser !== null) void setKeepTimes(browser, keepTimes);
+        }}
+      />
+      Keep file times
+    </label>
     <span class="status" role="status" data-files-status>
       {#if phase.kind === "connecting" || phase.kind === "starting"}
         Connecting…
@@ -1446,6 +1477,10 @@
       {#if phase.hint}
         <p class="note" data-files-hint>{phase.hint}</p>
       {/if}
+      <p class="note" data-files-permissions-unavailable>
+        Permissions cannot be changed here: this device offers transfer only
+        (SCP, no SFTP).
+      </p>
       <form
         class="scp-form"
         data-files-send
@@ -1671,6 +1706,16 @@
                         >
                       {/if}
                       <button
+                        data-files-entry-action="permissions"
+                        title="See and change the mode of this {entry.kind ===
+                        'folder'
+                          ? 'folder'
+                          : 'file'}"
+                        disabled={busy || phase.kind !== "connected"}
+                        onclick={() => (permissioning = entry)}
+                        >Permissions…</button
+                      >
+                      <button
                         data-files-entry-action="rename"
                         disabled={busy || phase.kind !== "connected"}
                         onclick={() => startNaming(entry)}>Rename</button
@@ -1800,6 +1845,11 @@
               {#if state.placed}
                 <p class="outcome" data-transfer-placed>
                   {sentence(state.placed)}
+                </p>
+              {/if}
+              {#if state.time}
+                <p class="outcome note" data-transfer-time>
+                  {sentence(state.time)}
                 </p>
               {/if}
               <TransferVerification verification={state.verification} />
@@ -1936,6 +1986,22 @@
         oncancel={cancelPrompt}
       />
     {/key}
+  {/if}
+  {#if permissioning && browser !== null && listing}
+    <PermissionsDialog
+      id={browser}
+      folder={listing.folder}
+      entry={permissioning.name}
+      {name}
+      {production}
+      onchanged={(changed: Permissions) => {
+        const was = permissioning?.name;
+        permissioning = null;
+        notice = `The permissions of ${was} are now ${changed.text} (${changed.octal}).`;
+        void refreshListing();
+      }}
+      onclose={() => (permissioning = null)}
+    />
   {/if}
   {#if naming}
     {@const current = naming}
@@ -2160,8 +2226,16 @@
     background: var(--env-production);
   }
 
-  .status {
+  .keep-times {
     margin-left: auto;
+    display: inline-flex;
+    gap: var(--space-1);
+    align-items: center;
+    font-size: var(--text-xs);
+    color: var(--muted);
+  }
+
+  .status {
     color: var(--muted);
     text-align: right;
   }

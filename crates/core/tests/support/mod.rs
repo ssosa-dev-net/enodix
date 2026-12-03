@@ -2975,9 +2975,10 @@ impl Handler for ScriptedShell {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.execs.lock().unwrap().push(data.to_vec());
-        let mode = self.scp.lock().unwrap().clone();
+        let mut mode = self.scp.lock().unwrap().clone();
         let offered = mode.root.is_some() || !mode.quirks.is_empty();
         let command = String::from_utf8_lossy(data).into_owned();
+        mode.preserve = scp::preserves(&command);
         match (
             scp::parse(&command),
             offered,

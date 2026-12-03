@@ -421,7 +421,7 @@ async fn a_device_with_no_sftp_is_checked_over_a_connection_of_its_own() {
     }
     assert_eq!(
         checks(&server),
-        ["scp -t flash:a.bin", "verify /md5 flash:a.bin"]
+        ["scp -p -t flash:a.bin", "verify /md5 flash:a.bin"]
     );
 }
 
