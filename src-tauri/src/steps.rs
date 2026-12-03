@@ -172,3 +172,13 @@ fn permission(
 pub(super) fn steps_stop(runs: State<'_, StepRuns>, id: u64) -> bool {
     runs.stop(SessionId(id))
 }
+
+/// What is wrong with steps being written in the snippet editor, field by
+/// field (#162): the core's own check, nothing else; it touches neither the
+/// workspace nor a session. Empty: they can be saved.
+#[tauri::command]
+pub(super) fn steps_check(
+    steps: enodix_core::steps::Steps,
+) -> Vec<enodix_core::steps::StepProblem> {
+    steps.check()
+}

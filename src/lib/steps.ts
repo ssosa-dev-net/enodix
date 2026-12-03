@@ -105,7 +105,7 @@ export function stopSteps(id: number) {
 
 /**
  * A snippet's steps as plain lines, as the snippets file reads (for
- * previews and the editor, which shows them but does not edit them): each
+ * previews and the Snippets view): each
  * step with its wait, its condition and the values it keeps (#162).
  */
 export function stepsText(steps: SnippetSteps): string {
@@ -140,4 +140,35 @@ export function stepsText(steps: SnippetSteps): string {
 /** The first line a snippet's steps send, for the Snippets view's rows. */
 export function firstSent(steps: SnippetSteps): string {
   return steps.steps.find((step) => step.send !== null)?.send ?? "";
+}
+
+/** Where in a snippet's steps a problem is, as the core tells it (#162). */
+export type StepField =
+  | { kind: "steps" }
+  | { kind: "snippetTimeout" }
+  | { kind: "send" | "wait" | "timeout" | "condition"; step: number }
+  | { kind: "capture" | "captureName"; step: number; index: number }
+  | { kind: "answerWhen" | "answerSend" | "stop"; index: number };
+
+export interface StepProblem {
+  field: StepField;
+  message: string;
+}
+
+/**
+ * What is wrong with steps being written, field by field: the core's own
+ * check (`steps_check`), the same that refuses to save them. Empty: they
+ * can be saved.
+ */
+export function checkSteps(steps: SnippetSteps) {
+  return invoke<StepProblem[]>("steps_check", { steps });
+}
+
+/** What names a field in the markers and the problems shown beside it:
+ * `send:0`, `capture:1:0`, `stop:2`, `steps`. */
+export function fieldKey(field: StepField): string {
+  const parts: (string | number)[] = [field.kind];
+  if ("step" in field) parts.push(field.step);
+  if ("index" in field) parts.push(field.index);
+  return parts.join(":");
 }

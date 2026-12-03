@@ -622,8 +622,7 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   `[data-steps-ended=<end kind>]` + `[data-steps-dismiss]`. Moving the
   session is refused while it runs (its Channel is this window's). Snippets
   view: `[data-snippet-steps]` mark, preview = first line sent; the editor
-  shows the steps read-only (`[data-snippet-steps-text]`) and saves name and
-  group with the steps kept. Tests: `tests/snippet_steps.rs` (file format,
+  edits the steps since #162 part 3 (next entry). Tests: `tests/snippet_steps.rs` (file format,
   round trip, problems, filling and platform prompt, never as lines,
   confirmation rule; runs over SSH device-mode, telnet login as steps,
   serial with the test as the device: prompt waits, answers, stops, the
@@ -632,8 +631,50 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   `snippetSteps` drives it, #73: the question with the core's preview and
   Cancel, Run to the bar's "Done", Stop, typing, a snippet changed after the
   preview refused). Known limits: no paging handling (a
-  `--More--` waits to the timeout), no editing of steps in the app, no
-  loops (conditions and kept values: next entry).
+  `--More--` waits to the timeout), no loops (conditions and kept values: next entry).
+- Steps editor (#162 part 3; `src/lib/StepsEditor.svelte`,
+  `src/lib/stepsDraft.ts`, `SnippetEditor.svelte`). Core: `Steps::check()
+  -> Vec<StepProblem { field: StepField, message }>` (serde: `StepField` is
+  `{kind: steps|snippetTimeout|send|wait|timeout|condition|capture|
+  captureName|answerWhen|answerSend|stop, step?, index?}`, steps and
+  captures counted from 0), every problem of `Steps::problem()`'s rules with
+  its field (a test keeps the two agreeing on yes/no). Shell:
+  `steps_check { steps }` (`src-tauri/src/steps.rs`, no workspace lock, no
+  session) = `Steps::check`. Interface: `checkSteps`, `fieldKey` (`send:1`,
+  `capture:0:2`, `stop:0`, `steps`) in `steps.ts`; the editor keeps a draft
+  with every field a string (`DraftSteps`: `toDraft`, `toSteps`: empty send
+  = no line, empty timeout = the snippet's, a timeout that is no whole
+  number = 0 so the core refuses it; `fromText` turns the lines of a text
+  into steps) and asks `steps_check` on every change (only the latest
+  answer counts); Save is off while a problem shows and `save()` asks the
+  core once more and refuses (`data-snippet-error`) before `snippet_save`
+  with `text: ""` and the steps. Unsaved: `changed` includes the steps as
+  serialised, so `registerSnippet`'s prompts (tab close, quit, workspace
+  switch) cover them. Save is the existing `Workspace::save_snippet`, which
+  rewrites the file (comments do not survive; unchanged since #23). No
+  secret field: the format stores answers as templates, so a secret is a
+  `{{password}}`-style variable asked masked at run time (the editor says
+  so beside Answers); no named-secret reference exists in this format and
+  none was added. The editor cannot run steps: the preview, digest and
+  production confirmation are untouched. Markers: `[data-steps-editor]`;
+  per step `[data-step=<n>]` with `[data-step-field=send|wait|waitPattern|
+  condition|conditionPattern|timeout|captureName|capturePattern]` and
+  `[data-step-up|down|remove|add]`, `[data-step-capture-add|remove]`;
+  answers `[data-answer=<n>]` `[data-answer-field=when|send]`
+  `[data-answer-add|remove]`; stops `[data-stop=<n>]` `[data-stop-field]`
+  `[data-stop-add|remove]`; `[data-steps-timeout]`; a problem
+  `[data-step-problem=<fieldKey>]` (role alert); `[data-steps-problems=<n>]`
+  on `[data-view=snippet]` while any; `[data-snippet-use-steps]` (text to
+  steps). Tests: `tests/steps_editor.rs`, `SnippetEditor.test.ts`,
+  `stepsDraft.test.ts`, the smoke step in `snippets` (bad pattern shown and
+  Save off, fixed, file checked). Known limits: no way back from steps to
+  text. A step's send is a line, just Enter (`send: ""`, as `[confirm]`
+  and "Press RETURN" need) or nothing (`DraftStep.sendKind`
+  `line|enter|nothing`, `[data-step-field=sendKind]`); read steps are written
+  back as read, a "line" left empty sends nothing. `Steps::problem()` is
+  `check().first()` in words (`StepProblem::describe`), one copy of the
+  rules; a failed `steps_check` shows as a `steps` problem and keeps Save
+  off; timeouts are capped to u32 in `seconds()`.
 - Kept values and conditions (#162 part 1; jobs are part 2, in `jobs.md`;
   the editor and Record are later parts). Format: a step mapping takes `capture: {name: pattern}`
   (one or more) and `if: pattern` or `unless: pattern` (not both; a step
