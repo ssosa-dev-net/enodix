@@ -7,7 +7,10 @@ import type { SnippetSteps, StepCondition, StepWait } from "./workspace";
 
 export interface DraftStep {
   key: number;
-  /** The line to send; empty: the step only waits. */
+  /** What the step sends: a line (`send`), just Enter (a blank line, as
+   * `[confirm]` and "Press RETURN" need), or nothing (it only waits). */
+  sendKind: "line" | "enter" | "nothing";
+  /** The line, when `sendKind` is "line". */
   send: string;
   wait: "prompt" | "for" | "nothing";
   /** What `wait: "for"` waits for. */
@@ -45,6 +48,7 @@ export const newKey = () => nextKey++;
 export function blankStep(send = ""): DraftStep {
   return {
     key: newKey(),
+    sendKind: "line",
     send,
     wait: "prompt",
     waitPattern: "",
@@ -60,6 +64,8 @@ export function toDraft(steps: SnippetSteps): DraftSteps {
   return {
     steps: steps.steps.map((step) => ({
       key: newKey(),
+      sendKind:
+        step.send === null ? "nothing" : step.send === "" ? "enter" : "line",
       send: step.send ?? "",
       wait: step.wait.kind,
       waitPattern: step.wait.kind === "for" ? step.wait.pattern : "",
@@ -77,11 +83,13 @@ export function toDraft(steps: SnippetSteps): DraftSteps {
   };
 }
 
-/** A number typed in a timeout field; NaN when it is not one (the core
- * refuses it as out of bounds: 0). */
+const MAX_SECONDS = 4294967295;
+
+/** A number typed in a timeout field: 0 when it is not one, and at most
+ * what the core holds (u32); the core refuses either as out of bounds. */
 function seconds(text: string): number {
   const trimmed = text.trim();
-  return /^\d+$/.test(trimmed) ? Number(trimmed) : 0;
+  return /^\d+$/.test(trimmed) ? Math.min(Number(trimmed), MAX_SECONDS) : 0;
 }
 
 /** The steps as the snippets file holds them, from what was typed. */
@@ -97,7 +105,14 @@ export function toSteps(draft: DraftSteps): SnippetSteps {
           ? null
           : { kind: step.condition, pattern: step.conditionPattern };
       return {
-        send: step.send === "" ? null : step.send,
+        // A line left empty sends nothing: only "just Enter" sends a blank
+        // line, so what was read is written back as it was.
+        send:
+          step.sendKind === "enter"
+            ? ""
+            : step.sendKind === "line" && step.send !== ""
+              ? step.send
+              : null,
         wait,
         timeoutSecs: step.timeout.trim() === "" ? null : seconds(step.timeout),
         condition,
@@ -110,11 +125,24 @@ export function toSteps(draft: DraftSteps): SnippetSteps {
   };
 }
 
-/** Plain text as steps: each line sent in turn, waiting for the prompt. */
+/** Plain text as steps: each line sent in turn, waiting for the prompt; a
+ * blank line is a step that sends just Enter (blank lines at the end of the
+ * text are left out). */
 export function fromText(text: string): DraftSteps {
-  const lines = text.split(/\r\n|\n|\r/).filter((line) => line.trim() !== "");
+  const lines = text.split(/\r\n|\n|\r/);
+  while (lines.length > 0 && lines[lines.length - 1].trim() === "") lines.pop();
   return {
-    steps: (lines.length === 0 ? [""] : lines).map((line) => blankStep(line)),
+    steps:
+      lines.length === 0
+        ? [blankStep()]
+        : lines.map((line) => {
+            const step = blankStep(line);
+            if (line.trim() === "") {
+              step.sendKind = "enter";
+              step.send = "";
+            }
+            return step;
+          }),
     answers: [],
     stops: [],
     timeout: "30",

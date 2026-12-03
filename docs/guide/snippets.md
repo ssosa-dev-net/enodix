@@ -267,11 +267,13 @@ The editor has:
   you type, and a short **How variables work** note.
 
 A snippet with text can become a snippet with steps: **Run as steps
-instead** turns each line of the text into a step. A snippet with steps shows
+instead** turns each line of the text into a step (a blank line becomes a
+step that sends just Enter; blank lines at the end are dropped). A snippet with steps shows
 its steps in place of the text:
 
 - **Add step**, **Up**, **Down** and **Remove** change the list. Each step has
-  the line to **Send** (empty: it only waits), what it **waits for** (the
+  what to **Send** (a line, just Enter, or nothing: it only waits), what it
+  **waits for** (the
   prompt, a pattern, or nothing), when it **runs** (always, or if or unless
   the last output showed a pattern), its own **Timeout**, and the values it
   **keeps** from the device's output.

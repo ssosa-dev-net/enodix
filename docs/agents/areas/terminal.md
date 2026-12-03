@@ -668,7 +668,13 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   steps). Tests: `tests/steps_editor.rs`, `SnippetEditor.test.ts`,
   `stepsDraft.test.ts`, the smoke step in `snippets` (bad pattern shown and
   Save off, fixed, file checked). Known limits: no way back from steps to
-  text; a step cannot send a blank line (an empty send means only wait).
+  text. A step's send is a line, just Enter (`send: ""`, as `[confirm]`
+  and "Press RETURN" need) or nothing (`DraftStep.sendKind`
+  `line|enter|nothing`, `[data-step-field=sendKind]`); read steps are written
+  back as read, a "line" left empty sends nothing. `Steps::problem()` is
+  `check().first()` in words (`StepProblem::describe`), one copy of the
+  rules; a failed `steps_check` shows as a `steps` problem and keeps Save
+  off; timeouts are capped to u32 in `seconds()`.
 - Kept values and conditions (#162 part 1; jobs are part 2, in `jobs.md`;
   the editor and Record are later parts). Format: a step mapping takes `capture: {name: pattern}`
   (one or more) and `if: pattern` or `unless: pattern` (not both; a step

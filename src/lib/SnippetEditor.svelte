@@ -122,7 +122,16 @@
       (found) => {
         if (mine === checks) problems = found ?? [];
       },
-      () => {},
+      (failure) => {
+        // Not checked is not fine: show it and keep Save off.
+        if (mine === checks)
+          problems = [
+            {
+              field: { kind: "steps" },
+              message: `the steps could not be checked: ${failure}`,
+            },
+          ];
+      },
     );
   });
 

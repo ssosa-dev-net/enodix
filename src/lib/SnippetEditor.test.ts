@@ -45,6 +45,7 @@ function core(bad: string, field: (at: number) => StepProblem["field"]) {
 
 beforeEach(() => {
   shell = fakeShell();
+  shell.answer("steps_check", () => []);
   inventory.workspace = { snippets: [SNIPPET] } as unknown as WorkspaceView;
   shell.answer("snippet_save", () => ({
     workspace: { root: "r", revision: 1, tree: [], snippets: [] },
@@ -214,5 +215,53 @@ describe("the steps of a snippet", () => {
     );
     expect(lines).toEqual(["show clock", "show ntp"]);
     expect(snippetsWithUnsaved()).toContain(11);
+  });
+
+  test("with a step that sends just Enter are saved as they were, even renamed", async () => {
+    const steps = {
+      ...SNIPPET.steps,
+      steps: [
+        ...SNIPPET.steps.steps,
+        {
+          send: "",
+          wait: { kind: "for", pattern: "Press RETURN" },
+          timeoutSecs: null,
+          condition: null,
+          capture: [],
+        },
+      ],
+    };
+    inventory.workspace = {
+      snippets: [{ ...SNIPPET, steps }],
+    } as unknown as WorkspaceView;
+    show("Save", 12);
+    expect(snippetsWithUnsaved()).not.toContain(12);
+    const kind = document.querySelector<HTMLSelectElement>(
+      '[data-step="1"] [data-step-field=sendKind]',
+    )!;
+    expect(kind.value).toBe("enter");
+    type(document.querySelector("#snippet-name")!, "Save it");
+    click("[data-snippet-save]");
+    await vi.waitFor(() =>
+      expect(shell.called("snippet_save")).toHaveLength(1),
+    );
+    const sent = shell.called("snippet_save")[0].args as {
+      snippet: { steps: unknown };
+    };
+    expect(sent.snippet.steps).toEqual(steps);
+  });
+
+  test("with a check that fails cannot be saved, and say so", async () => {
+    shell.answer("steps_check", () => {
+      throw new Error("no shell");
+    });
+    show();
+    click("[data-step-add]");
+    await vi.waitFor(() =>
+      expect(
+        document.querySelector('[data-step-problem="steps"]')?.textContent,
+      ).toContain("could not be checked"),
+    );
+    expect(saveButton().disabled).toBe(true);
   });
 });

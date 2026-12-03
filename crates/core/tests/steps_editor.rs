@@ -173,3 +173,23 @@ fn steps_with_a_problem_are_not_saved_and_the_file_is_left_alone() {
         FILE
     );
 }
+
+#[test]
+fn a_step_that_sends_just_enter_survives_a_save_unchanged() {
+    let temp = TempDir::new().unwrap();
+    fs::write(
+        temp.path().join(SNIPPETS_FILE),
+        "Confirm:\n  steps:\n    - send: reload\n      wait: /confirm/\n    - \"\"\n    - wait: prompt\n",
+    )
+    .unwrap();
+    let mut workspace = Workspace::open(temp.path()).unwrap();
+    let before = workspace.snippet("Confirm").unwrap().clone();
+    assert_eq!(
+        before.steps.as_ref().unwrap().steps[1].send,
+        Some(String::new())
+    );
+    // Saved untouched (as a rename or a regroup in the editor does).
+    workspace.save_snippet(Some("Confirm"), &before).unwrap();
+    let reopened = Workspace::open(temp.path()).unwrap();
+    assert_eq!(reopened.snippet("Confirm").unwrap(), &before);
+}

@@ -1226,11 +1226,11 @@ fn kept_values_and_conditions_written_badly_are_problems() {
     let cases = [
         (
             "early: {steps: ['echo {{v}}', {send: x, capture: {v: /(y)/}}]}\n",
-            "step 1 uses {{v}}, which step 2 keeps only after it",
+            "step 1: {{v}} is kept by step 2 only after this one",
         ),
         (
             "own line: {steps: [{send: 'echo {{v}}', capture: {v: /(y)/}}]}\n",
-            "step 1 uses {{v}}, which step 1 keeps only after it",
+            "step 1: {{v}} is kept by step 1 only after this one",
         ),
         (
             "first if: {steps: [{send: a, if: x}]}\n",
@@ -1250,7 +1250,7 @@ fn kept_values_and_conditions_written_badly_are_problems() {
         ),
         (
             "answer kept: {answer: {q: '{{v}}'}, steps: [{send: a, capture: {v: x}}]}\n",
-            "an answer uses {{v}}",
+            "an answer: {{v}} is a value a step keeps",
         ),
         (
             "bad name: {steps: [{send: a, capture: {'{x': y}}]}\n",

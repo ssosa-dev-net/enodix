@@ -24,7 +24,7 @@
 </script>
 
 {#snippet issues(field: StepField)}
-  {#each about(field) as message (message)}
+  {#each about(field) as message, shown (shown)}
     <p class="problem" role="alert" data-step-problem={fieldKey(field)}>
       {message}
     </p>
@@ -32,7 +32,7 @@
 {/snippet}
 
 <div class="steps" data-steps-editor>
-  {#each about({ kind: "steps" }) as message (message)}
+  {#each about({ kind: "steps" }) as message, shown (shown)}
     <p class="problem" role="alert" data-step-problem="steps">{message}</p>
   {/each}
 
@@ -66,17 +66,31 @@
           </span>
         </div>
         <div class="grid">
-          <label for="step-send-{step.key}">Send</label>
+          <label for="step-sendkind-{step.key}">Send</label>
           <div class="field">
-            <input
-              id="step-send-{step.key}"
-              class="mono"
-              data-step-field="send"
-              autocomplete="off"
-              spellcheck="false"
-              placeholder="The line to send (empty: only wait)"
-              bind:value={step.send}
-            />
+            <div class="row">
+              <select
+                id="step-sendkind-{step.key}"
+                data-step-field="sendKind"
+                bind:value={step.sendKind}
+              >
+                <option value="line">A line</option>
+                <option value="enter">Just Enter</option>
+                <option value="nothing">Nothing, only wait</option>
+              </select>
+              {#if step.sendKind === "line"}
+                <input
+                  id="step-send-{step.key}"
+                  class="mono grow"
+                  data-step-field="send"
+                  aria-label="The line to send"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="The line to send"
+                  bind:value={step.send}
+                />
+              {/if}
+            </div>
             {@render issues({ kind: "send", step: at })}
           </div>
 

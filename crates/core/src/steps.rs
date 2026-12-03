@@ -302,6 +302,28 @@ pub struct StepProblem {
     pub message: String,
 }
 
+impl StepProblem {
+    /// The problem as a sentence that names where it is (steps count from
+    /// 1 here).
+    pub fn describe(&self) -> String {
+        match &self.field {
+            StepField::Steps | StepField::SnippetTimeout => self.message.clone(),
+            StepField::Send { step }
+            | StepField::Wait { step }
+            | StepField::Timeout { step }
+            | StepField::Condition { step }
+            | StepField::Capture { step, .. }
+            | StepField::CaptureName { step, .. } => {
+                format!("step {}: {}", step + 1, self.message)
+            }
+            StepField::AnswerWhen { .. } | StepField::AnswerSend { .. } => {
+                format!("an answer: {}", self.message)
+            }
+            StepField::Stop { .. } => format!("a stop: {}", self.message),
+        }
+    }
+}
+
 fn default_timeout() -> u32 {
     DEFAULT_WAIT_TIMEOUT_SECS
 }
@@ -339,109 +361,12 @@ impl Steps {
         }
     }
 
-    /// Why these steps cannot run as written, if they cannot: no step, a
-    /// step that neither sends nor waits, a pattern that is empty or not a
-    /// valid regular expression, a timeout out of bounds.
+    /// Why these steps cannot run as written, if they cannot: the first
+    /// of [`Self::check`], in words: no step, a step that neither sends nor
+    /// waits, a pattern that is empty or not a valid regular expression, a
+    /// timeout out of bounds, a kept value used too early.
     pub fn problem(&self) -> Option<String> {
-        if self.steps.is_empty() {
-            return Some("it has no steps".into());
-        }
-        let timeout = |seconds: u32| {
-            (!(1..=MAX_WAIT_TIMEOUT_SECS).contains(&seconds)).then(|| {
-                format!(
-                    "a timeout must be from 1 to {MAX_WAIT_TIMEOUT_SECS} seconds, not {seconds}"
-                )
-            })
-        };
-        if let Some(problem) = timeout(self.timeout_secs) {
-            return Some(problem);
-        }
-        for (index, step) in self.steps.iter().enumerate() {
-            let number = index + 1;
-            if step.send.is_none() && step.wait == Wait::Nothing {
-                return Some(format!("step {number} neither sends a line nor waits"));
-            }
-            if let Wait::For(pattern) = &step.wait {
-                if let Err(problem) = Pattern::new(pattern) {
-                    return Some(format!("step {number}: {problem}"));
-                }
-            }
-            if let Some(problem) = step.timeout_secs.and_then(timeout) {
-                return Some(format!("step {number}: {problem}"));
-            }
-            if let Some(condition) = &step.condition {
-                if index == 0 {
-                    return Some(
-                        "step 1 runs if or unless a pattern showed, but no step ran before it"
-                            .into(),
-                    );
-                }
-                if self.steps[..index]
-                    .iter()
-                    .all(|other| other.wait == Wait::Nothing)
-                {
-                    return Some(format!(
-                        "step {number} runs if or unless a pattern showed, but no step before it waits for output"
-                    ));
-                }
-                if let Err(problem) = Pattern::new(condition.pattern()) {
-                    return Some(format!("step {number}: {problem}"));
-                }
-            }
-            if !step.capture.is_empty() && step.wait == Wait::Nothing {
-                return Some(format!(
-                    "step {number} keeps a value but waits for nothing, so it has no output to keep it from"
-                ));
-            }
-            for capture in &step.capture {
-                let name = capture.name.trim();
-                if name.is_empty() || name.contains(['{', '}', '\n', '\r']) {
-                    return Some(format!(
-                        "step {number} keeps a value under the name {:?}, which cannot be a variable",
-                        capture.name
-                    ));
-                }
-                if let Err(problem) = Pattern::new(&capture.pattern) {
-                    return Some(format!("step {number}: {problem}"));
-                }
-            }
-            // A kept value is only there for the steps after the one that
-            // keeps it.
-            if let Some(line) = &step.send {
-                for name in Template::parse(line).variables() {
-                    // The first step that keeps it, if that is not before.
-                    let keeper = self
-                        .steps
-                        .iter()
-                        .position(|other| other.keeps(&name))
-                        .filter(|&keeper| keeper >= index);
-                    if let Some(keeper) = keeper {
-                        return Some(format!(
-                            "step {number} uses {{{{{name}}}}}, which step {} keeps only after it",
-                            keeper + 1
-                        ));
-                    }
-                }
-            }
-        }
-        for answer in &self.answers {
-            if let Err(problem) = Pattern::new(&answer.when) {
-                return Some(format!("an answer: {problem}"));
-            }
-            for name in Template::parse(&answer.send).variables() {
-                if self.keeps(&name) {
-                    return Some(format!(
-                        "an answer uses {{{{{name}}}}}, a value a step keeps; only the lines of later steps can"
-                    ));
-                }
-            }
-        }
-        for stop in &self.stops {
-            if let Err(problem) = Pattern::new(stop) {
-                return Some(format!("a stop: {problem}"));
-            }
-        }
-        None
+        self.check().first().map(StepProblem::describe)
     }
 
     /// Every reason these steps cannot run as written, each with the field
@@ -518,7 +443,7 @@ impl Steps {
                             step: step_at,
                             index,
                         },
-                        format!("{:?} cannot be the name of a variable", capture.name),
+                        format!("{:?} cannot be a variable", capture.name),
                     );
                 }
                 if let Err(message) = Pattern::new(&capture.pattern) {
