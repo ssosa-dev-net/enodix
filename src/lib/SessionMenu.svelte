@@ -32,6 +32,10 @@
 <script lang="ts">
   import { tick } from "svelte";
 
+  /** Room below its corner (px) in which a taller menu scrolls rather
+   * than move up. */
+  const ROOM_TO_SCROLL = 160;
+
   interface Props {
     entries: SessionAction[];
     /** Where it opens: its top left corner, kept inside the window. */
@@ -50,18 +54,32 @@
   /** False until the menu is clamped inside the window: it is measured
    * but not shown at the raw corner. */
   let placed = $state(false);
+  /** Set when the menu scrolls within the room below its corner. */
+  let maxHeight = $state<number | null>(null);
 
   // Inside the window, whatever the size of the menu.
   $effect(() => {
     left = x;
     top = y;
+    maxHeight = null;
     placed = false;
     void tick()
       .then(() => {
         if (!menu) return;
         const box = menu.getBoundingClientRect();
         left = Math.max(4, Math.min(x, window.innerWidth - box.width - 4));
-        top = Math.max(4, Math.min(y, window.innerHeight - box.height - 4));
+        const below = window.innerHeight - y - 4;
+        if (box.height <= below) {
+          top = y;
+        } else if (below >= ROOM_TO_SCROLL) {
+          // Taller than the room below: it stays where it opens and
+          // scrolls, rather than move up over the control that opened it
+          // (and the session's header).
+          top = y;
+          maxHeight = below;
+        } else {
+          top = Math.max(4, window.innerHeight - box.height - 4);
+        }
         placed = true;
         return tick();
       })
@@ -96,6 +114,7 @@
   bind:this={menu}
   style:left="{left}px"
   style:top="{top}px"
+  style:max-height={maxHeight === null ? undefined : `${maxHeight}px`}
   style:visibility={placed ? "visible" : "hidden"}
 >
   {#each entries as entry (entry.id)}
