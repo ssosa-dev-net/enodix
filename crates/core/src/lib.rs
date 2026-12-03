@@ -36,6 +36,7 @@ mod process;
 pub mod python;
 pub mod quick;
 pub mod scrollback;
+pub mod serve;
 pub mod session;
 pub mod steps;
 pub mod template;

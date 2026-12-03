@@ -50,6 +50,7 @@ import {
   createServer as createTcpServer,
   connect as tcpConnect,
 } from "node:net";
+import { createSocket } from "node:dgram";
 import { tmpdir as osTmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -94,6 +95,8 @@ const TELNET_TLS_PORT = 22731;
 const TELNET_TLS_CA_PORT = 22732;
 // Where a workspace host's local port forward listens (the test's own).
 const FORWARD_PORT = 22729;
+// Where the temporary TFTP server listens (#137), on 127.0.0.1.
+const TFTP_PORT = 22731;
 const DEVTOOLS_PORT = 9333;
 // A port of this computer nobody listens on, for the refused connection.
 const CLOSED_PORT = 1;
@@ -4031,6 +4034,8 @@ async function main() {
 
   await exportHosts({ evaluate, step });
 
+  await tftpServer({ evaluate, screenshot, step });
+
   await secureCrtImport({ evaluate, fillForm, text, screenshot, step });
 
   await mobaXtermImport({ evaluate, fillForm, text, screenshot, step });
@@ -7781,6 +7786,169 @@ async function secureCrtImport({ evaluate, fillForm, text, screenshot, step }) {
  * only follows the save dialog, which cannot be answered from here, so it
  * is not checked.
  */
+/**
+ * Fetches `file` from the TFTP server on 127.0.0.1:`port` as a device
+ * does (RFC 1350, 512-byte blocks): `{ data }`, `{ error, message }`, or
+ * `{ noReply: true }` when nothing answers within `wait` ms.
+ */
+function tftpGet(port, file, wait = 3000) {
+  return new Promise((resolve) => {
+    const socket = createSocket("udp4");
+    const chunks = [];
+    let settled = false;
+    let timer = null;
+    const done = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      // Closed a moment later: the last acknowledgement goes out first.
+      setTimeout(() => socket.close(), 500);
+      resolve(value);
+    };
+    const waitFor = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => done({ noReply: true }), wait);
+    };
+    socket.on("message", (message, from) => {
+      const opcode = message.readUInt16BE(0);
+      if (opcode === 5) {
+        done({
+          error: message.readUInt16BE(2),
+          message: message.subarray(4, message.length - 1).toString(),
+        });
+        return;
+      }
+      if (opcode !== 3) {
+        done({ error: -1, message: `opcode ${opcode}` });
+        return;
+      }
+      const block = message.readUInt16BE(2);
+      chunks[block - 1] = message.subarray(4);
+      socket.send(
+        Buffer.from([0, 4, message[2], message[3]]),
+        from.port,
+        from.address,
+      );
+      if (message.length - 4 < 512)
+        done({ data: Buffer.concat(chunks).toString() });
+      else waitFor();
+    });
+    const request = Buffer.concat([
+      Buffer.from([0, 1]),
+      Buffer.from(file),
+      Buffer.from([0]),
+      Buffer.from("octet"),
+      Buffer.from([0]),
+    ]);
+    waitFor();
+    socket.send(request, port, "127.0.0.1");
+  });
+}
+
+/**
+ * The temporary TFTP server (#137): the palette opens its panel, which
+ * starts read only and for the open sessions' devices by default. Started
+ * on 127.0.0.1 answering any address (the test is its own device), it
+ * shows in the status line; a device fetches a file, a name outside the
+ * folder is refused, both in the panel's log; Stop in the status line
+ * closes the port.
+ */
+async function tftpServer({ evaluate, screenshot, step }) {
+  const json = (value) => JSON.stringify(value);
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const SMOKE_CONFIG = "hostname smoke\n";
+  const folder = join(userData, "tftp");
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, "smoke.cfg"), SMOKE_CONFIG);
+
+  await pressKey(evaluate, "k", "KeyK", CTRL);
+  await until("the palette", () => exists("input[name=palette-query]"));
+  await paletteChoose(evaluate, "tftp", '[data-palette-command="tftp-server"]');
+  await until("the TFTP panel's form", () =>
+    exists("[data-dialog=tftp] [data-tftp-form]"),
+  );
+  await until("the TFTP panel's addresses", () =>
+    evaluate(
+      `document.querySelectorAll("[name=tftp-address] option").length > 0`,
+    ),
+  );
+  const defaults = await evaluate(`(() => {
+    const ticked = (name) => document.querySelector("[name=" + name + "]").checked;
+    return {
+      any: ticked("tftp-any-address"),
+      write: ticked("tftp-allow-write"),
+      minutes: document.querySelector("[name=tftp-minutes]").value,
+    };
+  })()`);
+  if (defaults.any || defaults.write || defaults.minutes !== "30")
+    fail(`the TFTP form's defaults: ${json(defaults)}`);
+  if (await exists("[data-status-line] [data-status-tftp]"))
+    fail("the status line shows a TFTP server before one started");
+
+  await evaluate(`(() => {
+    const set = (name, value, event) => {
+      const input = document.querySelector("[name=" + name + "]");
+      if (input.type === "checkbox") input.checked = value;
+      else input.value = value;
+      input.dispatchEvent(new Event(event, { bubbles: true }));
+    };
+    set("tftp-folder", ${json(folder)}, "input");
+    set("tftp-address", "127.0.0.1", "change");
+    set("tftp-port", ${json(String(TFTP_PORT))}, "input");
+    set("tftp-minutes", "5", "input");
+    set("tftp-any-address", true, "change");
+  })()`);
+  await until("the loopback note", () => exists("[data-tftp-loopback]"));
+  await mouseClick(evaluate, "[data-tftp-start]");
+  const address = `127.0.0.1:${TFTP_PORT}`;
+  await until("the TFTP server listening", async () => {
+    const error = await evaluate(
+      `document.querySelector("[data-tftp-error]")?.textContent ?? ""`,
+    );
+    if (error) fail(`the TFTP server did not start: ${error}`);
+    return exists(`[data-tftp-running="${address}"]`);
+  });
+  await until("the TFTP server in the status line", () =>
+    exists(`[data-status-line] [data-status-tftp="${address}"]`),
+  );
+  step(
+    "the TFTP panel started a server on 127.0.0.1, shown in the status line",
+  );
+
+  const fetched = await tftpGet(TFTP_PORT, "smoke.cfg");
+  if (fetched.data !== SMOKE_CONFIG)
+    fail(`a device's fetch from the TFTP server: ${json(fetched)}`);
+  const outside = await tftpGet(TFTP_PORT, "../app-data/preferences.json");
+  if (outside.error !== 2)
+    fail(`a name outside the TFTP folder was not refused: ${json(outside)}`);
+  await until("the fetch and the refusal in the TFTP log", () =>
+    evaluate(`(() => {
+      const row = (file) => document.querySelector('[data-tftp-log-row="' + file + '"]')?.dataset.tftpOutcome;
+      return row("smoke.cfg") === "sent" && row("../app-data/preferences.json") === "refused";
+    })()`),
+  );
+  await checkContrast(evaluate, "TFTP panel");
+  await screenshot("tftp-panel");
+  step(
+    "a device fetched a file over TFTP; a name outside the folder was refused; both are in the log",
+  );
+
+  await mouseClick(evaluate, "[data-tftp-close]");
+  await until(
+    "the TFTP panel closed",
+    async () => !(await exists("[data-dialog=tftp]")),
+  );
+  await mouseClick(evaluate, "[data-status-line] [data-tftp-stop]");
+  await until(
+    "the TFTP server gone from the status line",
+    async () => !(await exists("[data-status-line] [data-status-tftp]")),
+  );
+  const after = await tftpGet(TFTP_PORT, "smoke.cfg", 1500);
+  if (!after.noReply) fail(`the stopped TFTP server answered: ${json(after)}`);
+  step("Stop in the status line closed the TFTP server's port");
+}
+
 async function exportHosts({ evaluate, step }) {
   const json = (value) => JSON.stringify(value);
   await mouseClick(evaluate, "[data-add-menu]");

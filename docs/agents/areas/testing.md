@@ -476,6 +476,13 @@ The core's integration tests and their support, the interface tests, the contain
   does; `logins()`, `enables()`, `logouts()`, `logged_in()`, `lines()`
   (each line with the number of the open it came in on). Used by
   `tests/serial_jobs.rs`; no real port is ever opened.
+  `support/tftp.rs` (#137): a TFTP client as a device is one, on
+  127.0.0.1: `get(server, file)`, `get_with(.., options)` (returns the
+  `OACK`'s options), `put`, `put_with`, `Failure::{Error{code,
+  message}, NoReply, Protocol}` (`NoReply` after `WAIT`, 3 s), and the raw
+  pieces (`device()`, `request(opcode, file, options)`, `receive(socket,
+  wait)`) for a device that misbehaves. Used by `tests/tftp_server.rs`
+  and the shell's `src-tauri/src/tests/tftp.rs`.
   `support/memory.rs`: `resident()`, `open_handles()` (Windows handles,
   Linux descriptors), `Peak`, `exclusive().await` (one measuring test at a
   time in a file; `transfer_memory.rs` uses it too). Helpers
@@ -652,7 +659,9 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   does only the group exchange (`diffie-hellman-group-exchange-sha256`
   and `-sha1`) and sends a 1024-bit group (`ServerQuirks::send_group`,
   #83): the app refuses it even with legacy crypto on (the smoke's 22730,
-  in `screensOf080`).
+  in `screensOf080`). The smoke's 22731 (UDP, 127.0.0.1) is the TFTP
+  server it starts in `tftpServer` (#137); no test server of its own: the
+  smoke is the device (`tftpGet`, node's `dgram`).
 - `scripts/linux-desktop-check.mjs` (`npm run test:linux-desktop`, #114) —
   drives the installed Linux app (or an AppImage) over WebDriver
   (`tauri-driver` + `WebKitWebDriver`) through docs/linux.md's desktop

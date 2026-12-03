@@ -2800,6 +2800,30 @@ impl SessionManager {
         all
     }
 
+    /// The addresses (or names) of the devices of the open sessions, each
+    /// once: what an SSH, telnet, raw TCP or system ssh session connects
+    /// to (the device itself, not its jump hosts). Serial and local
+    /// sessions have none. A temporary server limited to the open
+    /// sessions' devices answers only these (#137).
+    pub fn device_hosts(&self) -> Vec<String> {
+        let sessions = self.inner.sessions();
+        let mut hosts: Vec<String> = sessions
+            .values()
+            .filter(|entry| entry.open.is_some())
+            .filter_map(|entry| match &entry.target {
+                SessionTarget::Ssh(target) => Some(target.host.clone()),
+                SessionTarget::Telnet(target) | SessionTarget::Raw(target) => {
+                    Some(target.host.clone())
+                }
+                SessionTarget::SystemSsh(target) => Some(target.host.host.clone()),
+                SessionTarget::Serial(_) | SessionTarget::Local(_) => None,
+            })
+            .collect();
+        hosts.sort();
+        hosts.dedup();
+        hosts
+    }
+
     /// Stops the forward `name` of the open session `id`: it listens no
     /// more and the connections it carries end; the session goes on. It
     /// opens again when the session reconnects. `Ok(false)` if the session

@@ -108,6 +108,7 @@ mod session_windows;
 mod steps;
 #[cfg(test)]
 mod tests;
+mod tftp;
 
 /// Overrides the per-user application data folder (the smoke test uses it to
 /// start from a known state).
@@ -6162,6 +6163,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(DataMove(settled));
             app.manage(RunningJobs::new());
             app.manage(Arc::new(Live::default()));
+            app.manage(tftp::TftpServers::default());
             let preferences = Preferences::load(&data_folder);
             app.state::<Configs>()
                 .0
@@ -6473,6 +6475,10 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_forwards,
             forwards_list,
             forward_stop,
+            tftp::tftp_offer,
+            tftp::tftp_start,
+            tftp::tftp_status,
+            tftp::tftp_stop,
             serial_ports,
             local_shell_list,
             session_reconnect,

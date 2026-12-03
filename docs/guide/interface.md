@@ -264,8 +264,11 @@ it, and the terminals in tabs and split panes.
 - **Status line** (foot of the window): the vault's state with **Lock**
   or **Unlock** beside it (main window only), **Multi-send: n
   sessions, m production** while the multi-send group has members (in every
-  window; it opens the list of members with Leave and End group) and the
-  active session's size.
+  window; it opens the list of members with Leave and End group), **TFTP
+  address:port · n min** with **Stop** for as long as a TFTP server
+  listens (in every window; in the main window a click opens its panel, see
+  [Files on a device](files.md#a-tftp-server-for-devices-that-fetch-files))
+  and the active session's size.
 - **Vault card** (bottom right, among the bottom notices): when the vault
   is on but its file is gone (**Look again**, **Turn the vault off**), or
   when the vault file just unlocked is older than the one this computer
