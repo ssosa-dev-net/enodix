@@ -18640,6 +18640,42 @@ async function telnet({
   await sessionAction(evaluate, "disconnect");
   await newConnection();
 
+  // A raw TCP session (#133), end to end against the telnet device's port:
+  // the bytes come as they are (its negotiation too, never answered), what
+  // is typed goes out with a bare CR, the device answers it.
+  writeFileSync(
+    hostFile,
+    `name: console-sw
+address: 127.0.0.1
+port: ${TELNET_PORT}
+protocol: raw
+`,
+  );
+  // The raw host offers SSH as another way (an SSH host does not).
+  await mouseClick(evaluate, hostRow);
+  await showDetails(evaluate);
+  await until("the SSH button for the raw host", () =>
+    exists(sidePanelButton("ssh")),
+  );
+  await doubleClick(hostRow);
+  await loginPrompt();
+  if (!(await exists(`${SHOWN_SESSION} [data-session-protocol=raw]`))) {
+    fail("the raw session's header does not say raw");
+  }
+  if ((await text(marker)).trim() !== "Unencrypted") {
+    fail(`the raw session is not marked unencrypted: "${await text(marker)}"`);
+  }
+  await type(`${USERNAME}
+`);
+  await until("the raw device's password prompt", async () =>
+    (await screen()).includes("Password:"),
+  );
+  step(
+    "a raw TCP session carried the device's bytes and what was typed, marked unencrypted",
+  );
+  await sessionAction(evaluate, "disconnect");
+  await newConnection();
+
   // Answered from the credential profile (#131): with `answer_login` on,
   // the session answers the device's username and password questions once
   // each, and the header says so, never with the secret.

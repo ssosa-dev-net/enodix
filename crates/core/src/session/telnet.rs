@@ -791,11 +791,15 @@ impl Telnet {
         for &byte in bytes {
             let after_carriage_return = std::mem::take(&mut self.after_carriage_return);
             match byte {
-                b'\n' if after_carriage_return => {}
+                // A raw session passes every byte but what Enter sends.
+                b'\n' if after_carriage_return && !self.raw => {}
                 b'\r' => {
                     match self.line.enter_sends {
                         EnterSends::Crlf => encoded.extend_from_slice(b"\r\n"),
-                        EnterSends::Cr => encoded.push(b'\r'),
+                        // RFC 854: a bare CR is CR NUL; telnet here never
+                        // negotiates binary mode.
+                        EnterSends::Cr if self.raw => encoded.push(b'\r'),
+                        EnterSends::Cr => encoded.extend_from_slice(b"\r\0"),
                     }
                     self.after_carriage_return = true;
                     self.in_escape = Escape::None;

@@ -106,9 +106,9 @@ async fn enter_sends_crlf_by_default_and_a_bare_cr_when_the_host_says_so() {
         raw_session(b"> ", line(EnterSends::Cr, LocalEcho::Auto)).await;
     manager.write(id, b"ls\r".to_vec()).unwrap();
     received(&device, b"ls\r").await;
-    // A pasted CR LF is still one Enter.
+    // Raw passes every byte but what Enter sends: a LF after a CR stays.
     manager.write(id, b"a\r\nb".to_vec()).unwrap();
-    received(&device, b"ls\ra\rb").await;
+    received(&device, b"ls\ra\r\nb").await;
 }
 
 #[tokio::test]
@@ -165,7 +165,7 @@ async fn enter_sends_applies_to_telnet_too() {
 
     manager.write(id, b"x\r".to_vec()).unwrap();
     let wait = async {
-        while !device.received().ends_with(b"x\r") {
+        while !device.received().ends_with(b"x\r\0") {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
@@ -228,9 +228,23 @@ fn a_raw_host_connects_by_its_port_with_the_line_options_it_inherits() {
         ),
         ("Consoles/noport.yaml", "address: 10.0.0.2\n".into()),
         ("router.yaml", "address: 10.0.0.1\n".into()),
+        (
+            "plain.yaml",
+            "address: 10.0.0.3\nport: 7003\nprotocol: raw\n".into(),
+        ),
     ]);
     let store = MemoryStore::new();
     let profiles = Profiles::new(&store, &workspace);
+    // With nothing set, raw sends a bare CR and telnet CR LF.
+    let plain = HostId::new("plain.yaml");
+    assert_eq!(
+        profiles.raw_target(&plain).unwrap().line.enter_sends,
+        EnterSends::Cr
+    );
+    assert_eq!(
+        profiles.telnet_target(&plain).unwrap().line.enter_sends,
+        EnterSends::Crlf
+    );
     let port1 = HostId::new("Consoles/port1.yaml");
 
     assert_eq!(profiles.login(&port1).unwrap(), HostLogin::Raw);
@@ -303,6 +317,9 @@ fn files_refuse_a_raw_host() {
     let refused = profiles
         .files_refusal(&HostId::new("port.yaml"))
         .unwrap_err();
-    assert!(refused.to_string().contains("raw TCP"), "{refused}");
+    assert_eq!(
+        refused.to_string(),
+        "port.yaml is reached over raw TCP, and files go over SSH: a raw port does not speak SFTP or SCP"
+    );
     assert!(profiles.files_refusal(&HostId::new("router.yaml")).is_ok());
 }

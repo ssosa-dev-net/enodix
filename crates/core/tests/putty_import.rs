@@ -130,8 +130,12 @@ fn a_registry_export_gives_its_sessions_with_their_settings() {
     assert_eq!(serial.parity.map(|p| p.as_str()), Some("even"));
     assert_eq!(serial.flow_control.map(|f| f.as_str()), Some("hardware"));
 
+    // A raw session is a raw TCP host (#133).
     let raw = session(&putty, "raw box");
-    assert!(raw.unsupported.as_deref().unwrap().contains("raw"));
+    assert_eq!(raw.unsupported, None);
+    assert_eq!(raw.address, "192.0.2.52");
+    assert_eq!(raw.settings.protocol.map(|p| p.as_str()), Some("raw"));
+    assert_eq!(raw.settings.port, Some(7001));
 }
 
 #[test]
@@ -201,12 +205,12 @@ fn the_preview_and_the_files_follow_the_rules_of_every_import() {
         ("old switch", "create"),
         ("telnet box", "create"),
         ("console", "create"),
-        ("raw box", "skip"),
+        ("raw box", "create"),
     ] {
         assert_eq!(outcome(&preview, name), expected, "{name}");
     }
     let report = job.run(&mut workspace, &[]).unwrap();
-    assert_eq!(report.created.len(), 4);
+    assert_eq!(report.created.len(), 5);
     assert_eq!(
         read(&root, "Empty/core router.yaml"),
         "address: 192.0.2.11\nprotocol: ssh\nport: 2222\ncredential_profile: putty-netops\n\
@@ -222,7 +226,13 @@ fn the_preview_and_the_files_follow_the_rules_of_every_import() {
         "address: COM3\nprotocol: serial\nserial:\n  port: COM3\n  baud_rate: 9600\n  \
          data_bits: 8\n  parity: even\n  stop_bits: 1\n  flow_control: hardware\n"
     );
-    assert!(!root.join("Empty/raw box.yaml").exists());
+    assert_eq!(
+        read(&root, "Empty/raw box.yaml"),
+        "address: 192.0.2.52
+protocol: raw
+port: 7001
+"
+    );
 }
 
 #[test]

@@ -2361,8 +2361,11 @@ certificate acceptance) is not done.
   keepalive on the socket stays. Flow control is the telnet path's: read
   only while the consumer is less than a window behind.
 - **Enter and echo.** `enter_sends` decides what a typed or pasted CR goes
-  out as (`crlf`: CR LF, as before; `cr`: CR), over telnet and raw; a LF
-  right after a CR is still swallowed. Local echo: `on` always, `off`
+  out as, over telnet and raw: `crlf` is CR LF; `cr` is CR NUL over telnet
+  (RFC 854, binary mode is never negotiated) and a bare CR over raw. The
+  default is `crlf`, except that `Profiles::raw_target` makes it `cr` when no
+  level sets it (`Origin::Default`). A LF right after a CR is swallowed over
+  telnet only: raw passes every byte but what Enter sends. Local echo: `on` always, `off`
   never, `auto`: telnet's rule (until the device says `WILL ECHO`) and,
   raw, never (a raw port does not negotiate, and a console echoes: this
   was chosen because the issue's complaint is the doubling on raw ports).
@@ -2400,6 +2403,11 @@ certificate acceptance) is not done.
   echo on, off and the raw default, both settings over telnet,
   inheritance, no login answered with `answer_login` on, Files refusal,
   no break, close by the device), `tests/telnet_jobs.rs` (the skip reason),
-  `tests/jump_hosts.rs` (raw through the bastion). Smoke: the host
-  editor has `enter_sends`, `local_echo` and the raw protocol choice
-  (written, not run in this lane).
+  `tests/jump_hosts.rs` (raw through the bastion), `src/lib/ways.test.ts`
+  (a raw host with no port is blocked up front), `tests/putty_import.rs`
+  (PuTTY's raw sessions import as `raw`; SecureCRT has no raw protocol, so
+  nothing to map). Smoke: the host editor has `enter_sends`, `local_echo`
+  and the raw protocol choice, and a raw session runs end to end against
+  the telnet device's port (its bytes shown as they come, the username
+  typed with a bare CR, the password question back, marked Unencrypted);
+  written, not run in this lane.

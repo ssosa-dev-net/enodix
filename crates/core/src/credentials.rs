@@ -976,7 +976,7 @@ impl<'a> Profiles<'a> {
         let host = self.resolve(id)?;
         if host.settings.protocol.value == Protocol::Raw {
             return Err(ProfileError::Invalid(format!(
-                "{id} is reached over raw TCP, and files go over SSH: a raw port does not                  speak SFTP or SCP"
+                "{id} is reached over raw TCP, and files go over SSH: a raw port does not speak SFTP or SCP"
             )));
         }
         Ok(())
@@ -993,7 +993,13 @@ impl<'a> Profiles<'a> {
                 "{id} has no port: a raw TCP connection has no default one"
             )));
         }
-        self.telnet_target(id)
+        let host = self.resolve(id)?;
+        let mut target = self.telnet_target(id)?;
+        // Raw consoles want a bare CR: the default, unless a level says.
+        if host.settings.enter_sends.origin == crate::workspace::Origin::Default {
+            target.line.enter_sends = crate::workspace::EnterSends::Cr;
+        }
+        Ok(target)
     }
 
     /// The host `id` for the system's ssh client (#27): its address, its

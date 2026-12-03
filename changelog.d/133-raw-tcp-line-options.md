@@ -6,6 +6,6 @@ New
   **Unencrypted**. Jobs and the Files tab leave raw hosts alone, saying why
   [133].
 - Two host settings for telnet and raw sessions: **Enter sends** (`enter_sends`,
-  `crlf` as before, or `cr`) and **Local echo** (`local_echo`: `auto` as
+  `crlf` as before, or `cr`; raw hosts send `cr` unless set) and **Local echo** (`local_echo`: `auto` as
   before, `on` or `off`), for the raw ports that want a bare CR or that echo
   by themselves [133].

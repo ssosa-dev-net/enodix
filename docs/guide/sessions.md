@@ -944,9 +944,12 @@ offered), and jobs and the Files tab leave it alone (see
 Two settings, for telnet and raw hosts, are in the host editor and can be
 set on a folder like the others:
 
-- **Enter sends** (`enter_sends`): `crlf` (the default, as telnet always sent
-  it) or `cr`. Most raw console ports want `cr`. A CR LF typed or pasted
-  right after each other still counts as one Enter.
+- **Enter sends** (`enter_sends`): `crlf` or `cr`. Unset, a telnet host sends
+  CR LF (as it always did) and a raw host a bare CR, which is what most raw
+  console ports want. Over telnet, `cr` goes out as CR NUL (RFC 854: a bare
+  CR); over raw it is a single CR. A CR LF typed or pasted right after each
+  other still counts as one Enter over telnet; a raw session passes the LF
+  on.
 - **Local echo** (`local_echo`): `auto` (the default), `on` or `off`. Whether
   the session shows what you type itself. `auto` is telnet's rule (it echoes
   until the device offers to echo, which also masks a password) and, on a raw

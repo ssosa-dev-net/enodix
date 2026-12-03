@@ -25,6 +25,8 @@ export interface WayIn {
 }
 
 const NO_PORT = "Choose the serial port in the serial line settings first";
+const NO_RAW_PORT =
+  "A raw TCP connection has no default port: set the host's port first";
 
 /**
  * The jump host `effective` reaches the host `id` through (SSH and telnet
@@ -39,10 +41,13 @@ export function jumpHostOf(
   return jump && jump.toLowerCase() !== id.toLowerCase() ? jump : null;
 }
 
-/** Why the host's own way in cannot be used (serial without a port). */
+/** Why the host's own way in cannot be used (serial or raw without a port). */
 export function ownWayBlocked(
   effective: EffectiveSettings | null,
 ): string | null {
+  if (effective?.protocol.value === "raw" && !effective.port) {
+    return NO_RAW_PORT;
+  }
   return effective?.protocol.value === "serial" &&
     effective.serial.port === null
     ? NO_PORT

@@ -249,7 +249,8 @@ pub struct Settings {
     pub backspace: Option<BackspaceKey>,
     /// What the Delete key sends (#100).
     pub delete_key: Option<DeleteKey>,
-    /// What Enter sends over telnet and raw TCP (#133).
+    /// What Enter sends over telnet and raw TCP (#133); unset, `crlf` for
+    /// telnet and `cr` for raw.
     pub enter_sends: Option<EnterSends>,
     /// Whether telnet and raw sessions echo typed input themselves (#133).
     pub local_echo: Option<LocalEcho>,

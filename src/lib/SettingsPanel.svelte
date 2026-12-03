@@ -678,8 +678,9 @@
       }),
       effective: (e) => e.enter_sends,
       note:
-        "What the Enter key sends over telnet and raw TCP. Most raw console " +
-        "ports want CR only. Applies to the next connection.",
+        "What the Enter key sends over telnet and raw TCP. Unset: CR LF over " +
+        "telnet, CR only over raw (what most raw console ports want). " +
+        "Applies to the next connection.",
     },
     {
       key: "local_echo",
