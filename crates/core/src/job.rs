@@ -76,7 +76,7 @@ pub use kept::{GuardAnswer, KeptPlan, KeptPlans, PlanId, PlanRefused, MAX_KEPT_P
 pub use live::{LiveJob, LiveJobs, NewLiveJob};
 pub use login::{
     LoginBackup, LoginBackupDecision, LoginBackupGate, LoginBackupOutcome, LoginBackupQuestion,
-    NotAsking, SessionLogin,
+    NotAsking, SessionLogin, BACKUP_VAULT_LOCKED,
 };
 pub use run::{
     check, output_cut, start, HostResult, HostState, Job, JobCanceller, JobEvent, JobOptions,
@@ -604,6 +604,34 @@ impl PlannedHost {
 }
 
 impl JobPlan {
+    /// The logins its hosts would run with dropped, wiped from memory
+    /// (#96): each host's target (its password or key passphrase, its jump
+    /// hosts' too), its enable secret, and the lines it would send (the
+    /// answers to secret-looking variables among them). What is left
+    /// shows the job (names, addresses, what was shown before the start)
+    /// and cannot run it: for the record of a job that has started.
+    pub fn forget_logins(&mut self) {
+        use zeroize::Zeroize;
+        for host in &mut self.hosts {
+            if let Some(mut target) = host.work.target.take() {
+                target.wipe();
+            }
+            host.work.enable_secret = None;
+            for line in &mut host.work.lines {
+                line.zeroize();
+            }
+            host.work.lines.clear();
+        }
+    }
+
+    /// Whether any host still holds a login to run with (a target or an
+    /// enable secret): see [`Self::forget_logins`].
+    pub fn holds_logins(&self) -> bool {
+        self.hosts
+            .iter()
+            .any(|host| host.work.target.is_some() || host.work.enable_secret.is_some())
+    }
+
     /// Fills in each host's [`PlannedHost::lines`] and
     /// [`PlannedHost::differs`] from what the run will send.
     fn fill_lines(&mut self) {
@@ -957,6 +985,16 @@ struct EnableSecret(String);
 impl std::fmt::Debug for EnableSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("EnableSecret(<hidden>)")
+    }
+}
+
+impl Drop for HostWork {
+    /// The login it was planned with is overwritten in memory, not only let
+    /// go (#96: a plan dropped when the vault locks).
+    fn drop(&mut self) {
+        if let Some(target) = &mut self.target {
+            target.wipe();
+        }
     }
 }
 

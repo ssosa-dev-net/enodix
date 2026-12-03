@@ -3,6 +3,7 @@
 // here.
 
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 /** No vault file (the keychain is used), or one that is locked or open;
  * or the vault was on and its file is gone (#98). */
@@ -81,6 +82,19 @@ export function acceptVaultFile() {
 /** Turns the vault off while its file is missing (#98). */
 export function forgetMissingVault() {
   return invoke<VaultStatus>("vault_forget_missing");
+}
+
+/** Locks the vault now (#96): its key, what was read from it and the
+ * passwords sessions keep for their reconnects are wiped; open sessions
+ * stay connected. */
+export function lockVault() {
+  return invoke<VaultStatus>("vault_lock");
+}
+
+/** Calls `handle` with the vault's status each time it is locked or
+ * unlocked, in any window (#96). Resolves to what stops it. */
+export function onVaultChanged(handle: (status: VaultStatus) => void) {
+  return listen<VaultStatus>("vault-changed", (event) => handle(event.payload));
 }
 
 export function quitApp() {

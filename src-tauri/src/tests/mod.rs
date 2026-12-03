@@ -18,4 +18,5 @@ mod layouts;
 mod paste;
 mod sessions;
 mod updater;
+mod vault_lock;
 mod workspace_lock;

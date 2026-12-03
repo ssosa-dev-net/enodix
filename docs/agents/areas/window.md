@@ -377,7 +377,22 @@ vault]` and JobTab's `[data-job-python-preferences]` call
   edge and the header's tint; the tab keeps its own markers. The
   multi-send bar is gone (the marker plus a line under the header).
   The status line also carries the multi-send item and its list (#117,
-  `GroupStatus.svelte`; `terminal.md`, "Impossible to miss").
+  `GroupStatus.svelte`; `terminal.md`, "Impossible to miss"), and, in the
+  main window only (#96, given `onlock`/`onunlock`), `[data-vault-lock]`
+  "Lock" beside an unlocked vault and `[data-vault-unlock]` "Unlock"
+  beside a locked one. The palette has `vault-lock` / `vault-unlock`
+  (`vaultActions` in `App.svelte`, by `profiles.vault`). Unlock asks with
+  `VaultUnlockCard.svelte` (`[data-vault-unlock-card]`, input
+  `vault-unlock-card-password`, `[data-vault-unlock-card=unlock|cancel]`,
+  `[data-vault-unlock-card-error]`): over the window (`window` prop,
+  fixed, z-index 20) from App, in the pane from `TerminalSession` when a
+  reconnect comes back `locked` (then it reconnects). A failed Lock shows
+  `[data-vault-lock-failure]` in the bottom notices. `userInput.ts`
+  `followUserInput()` (App, SessionWindow, Detached) reports keydown,
+  pointerdown and wheel to `vault_user_input` at most every
+  `INPUT_REPORT_MS` (30 s) for the idle lock (`credentials.md`).
+  Preferences' `VaultSection` has `[name=vault-lock-minutes]` while the
+  vault is on.
   Actions: `TerminalSession.actions()` → `SessionAction[]` (module
   type of `SessionMenu.svelte`: `id`, `label`, `shortcut`, `title`,
   `disabled`, `attributes`, `run`), shown by `SessionMenu`

@@ -247,7 +247,8 @@ it, and the terminals in tabs and split panes.
   whichever window it is in: the view names it, and its questions appear
   over that pane, in that window, which comes forward. Details on a moved
   session's header opens the details sheet in the main window.
-- **Status line** (foot of the window): the vault's state, **Multi-send: n
+- **Status line** (foot of the window): the vault's state with **Lock**
+  or **Unlock** beside it (main window only), **Multi-send: n
   sessions, m production** while the multi-send group has members (in every
   window; it opens the list of members with Leave and End group) and the
   active session's size.

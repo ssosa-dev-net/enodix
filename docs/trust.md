@@ -246,9 +246,45 @@ or off.
   unlock screen deletes the file, and any copies of profiles or secrets
   still in Credential Manager with it.
 - **While unlocked:** you type the master password at start. From then
-  until the app is closed, the key and the opened profiles and secrets stay
-  in the app's memory; they are wiped when the vault is closed. The app
-  does not lock itself again when you are away or the computer locks.
+  until the vault is locked again or the app is closed, the key and the
+  opened profiles and secrets stay in the app's memory.
+- **Locking it again:** **Lock** in the status line (or "Lock the vault"
+  in the palette) locks it at once, and Preferences, Security can lock it
+  after a number of minutes without input (off as it starts; input is a
+  key, a click or a wheel turn in any of the app's windows, reported no
+  more than every 30 seconds and never with what it was; a window opening
+  is not input). The minutes are counted on the monotonic clock and on the
+  wall clock, and either one past the wait locks, so time the computer
+  spent asleep counts. Locking wipes the key and every profile and secret
+  read from the vault from memory (overwritten, not only let go), forgets
+  the key passphrases you let the app remember until it closes, and drops
+  the copies of passwords the app keeps to log in again later: those
+  sessions keep for their reconnects (telnet and serial login answers
+  and the backup on login included), those of the job pre-flights on
+  screen (starting one says the vault was locked, and it is planned
+  again), and those of Files tabs on devices with SCP only (the tab says
+  the vault is locked and offers **Unlock**). From then on the credential
+  agent answers that the vault is locked. Open sessions and open SFTP
+  Files tabs stay connected: their devices are not logged out. A
+  reconnect that needs a stored login (the host's profile, or a jump
+  host's) asks for the master password first; one whose password you
+  typed asks for it again; a quick connection asks for its password
+  again. **Unlock** in the status line types the master password again.
+  A session, job plan or Files tab whose login was being read when the
+  lock came is refused rather than kept, and a backup on login waiting
+  for your answer does not run: it says the vault is locked. The record of a started job,
+  kept to show it until its tab closes, never holds its logins.
+- **What locking does not reach:**
+  - A connection that is open holds the login it logged in with until it
+    ends; that copy is let go then, not overwritten.
+  - A job running when the vault is locked finishes its hosts with the
+    logins it was given at its start, including those still waiting their
+    turn; only runs started after the lock need the vault.
+  - `enodix-cli tunnel` chains run in their own process: a chain opened
+    before the lock keeps the logins it read from the credential agent
+    until it ends. Only new requests are refused.
+  - The app does not lock when the computer locks or goes to sleep yet
+    ([#96](https://github.com/ssosa-dev-net/enodix/issues/96)).
 - The file roams with a roaming Windows profile, as the rest of the data
   folder does (it is in `%APPDATA%`). It is encrypted, so that is a copy of
   the encrypted file, not of the passwords.

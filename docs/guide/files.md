@@ -101,6 +101,11 @@ between: IOS-XE closes the connection after each transfer anyway, and an
 idle connection would take one of the device's few lines. The tab says
 that no connection is held.
 
+So the tab keeps the login for the next file. Locking the vault drops it:
+the tab then says the vault is locked and offers **Unlock**, and it logs in
+again once the master password is typed. A login you typed in the tab is
+asked again.
+
 SCP puts the path on a command line (`scp -t <path>`), which a device may
 hand to a shell (Linux, FRR, the shells of EOS and Junos, a Windows
 server's `cmd.exe` or PowerShell) or read itself (IOS). The app cannot

@@ -5,10 +5,12 @@
   // the only store: it has to be on to keep anything, and cannot be turned
   // off.
   import { refreshProfiles } from "./profiles.svelte";
+  import { changePreferences, preferences } from "./preferences.svelte";
   import TurnOnVaultForm from "./TurnOnVaultForm.svelte";
   import {
     changeVaultPassword,
     forgetMissingVault,
+    onVaultChanged,
     turnOffVault,
     vaultFailure,
     vaultKeychain,
@@ -48,6 +50,11 @@
     (value) => (status = value),
     (failure) => (error = String(failure)),
   );
+  // Locked or unlocked from the status line, the palette or the idle lock.
+  $effect(() => {
+    const stop = onVaultChanged((value) => (status = value));
+    return () => void stop.then((unlisten) => unlisten());
+  });
   vaultKeychain().then(
     (value) => (keychain = value),
     (failure) => (error = String(failure)),
@@ -161,6 +168,35 @@
     <p>
       Credential profiles and secrets of every workspace are kept in the vault,
       behind the master password.
+    </p>
+    <div class="idle">
+      <label for="vault-lock-minutes">Lock the vault after</label>
+      <input
+        id="vault-lock-minutes"
+        name="vault-lock-minutes"
+        type="number"
+        min="0"
+        max="1440"
+        step="1"
+        value={preferences.current.vaultLockMinutes}
+        onchange={(event) => {
+          const minutes = Number(event.currentTarget.value);
+          if (Number.isInteger(minutes) && minutes >= 0)
+            void changePreferences({
+              vaultLockMinutes: Math.min(minutes, 1440),
+            });
+          else
+            event.currentTarget.value = String(
+              preferences.current.vaultLockMinutes,
+            );
+        }}
+      />
+      <span>minutes without input (0: never)</span>
+    </div>
+    <p>
+      Locking wipes the master key and the stored logins from memory; open
+      sessions stay connected, and a reconnect that needs a stored login asks
+      for the master password first. The status line's Lock locks it now.
     </p>
     {#if !mode && status === "unlocked"}
       <div class="buttons">
@@ -313,6 +349,17 @@
     padding-top: var(--space-2);
     border-top: 1px solid var(--border);
     font-size: var(--text-sm);
+  }
+
+  .idle {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .idle input {
+    width: 5rem;
   }
 
   h3 {

@@ -40,6 +40,7 @@
   import HostKeyCheck from "./HostKeyCheck.svelte";
   import LogTicketQuestion from "./LogTicketQuestion.svelte";
   import AddressCheck from "./AddressCheck.svelte";
+  import VaultUnlockCard from "./VaultUnlockCard.svelte";
   import {
     acceptLoginAddress,
     type AddressChange,
@@ -348,6 +349,9 @@
   /** A reconnect by hand whose stored password would go to a new address
    * (#93): asked before anything is sent. */
   let addressQuestion = $state<AddressChanges | null>(null);
+  /** A reconnect whose stored login waits for the vault to be unlocked
+   * (#96): why, while the master password is asked. */
+  let vaultQuestion = $state<string | null>(null);
   /** Whether to forward the SSH agent, waiting for an answer, with a new
    * key each. */
   /** The question for the log file name's ticket (#151), asked before the
@@ -793,6 +797,7 @@
     prompt = null;
     hostKey = null;
     addressQuestion = null;
+    vaultQuestion = null;
     agentQuestion = null;
     algorithms = [];
     bannerShown = false;
@@ -818,7 +823,7 @@
       (error) => {
         // Not tried: the host is gone, or no longer reached this way, or
         // its stored password waits for the user's yes (#93).
-        const { reason, advice, confirm } = reconnectFailure(error);
+        const { reason, advice, confirm, locked } = reconnectFailure(error);
         status = {
           state: "closed",
           reason,
@@ -827,6 +832,8 @@
           advice,
         };
         addressQuestion = confirm;
+        // The login is stored and the vault is locked (#96).
+        vaultQuestion = locked ? reason : null;
       },
     );
   }
@@ -2728,6 +2735,19 @@
           ondecide={decideAgentForwarding}
         />
       {/key}
+    {/if}
+    {#if vaultQuestion}
+      <VaultUnlockCard
+        reason={`${vaultQuestion}. Type the master password to reconnect.`}
+        onunlocked={() => {
+          vaultQuestion = null;
+          reconnect();
+        }}
+        oncancel={() => {
+          vaultQuestion = null;
+          xterm?.focus();
+        }}
+      />
     {/if}
     {#if addressQuestion}
       {@const asked = addressQuestion}

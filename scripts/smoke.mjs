@@ -4523,7 +4523,129 @@ async function vault({ app, devtools, evaluate, step }) {
     "the headless binary was refused while the vault was locked, and got the login from the unlocked app once the user allowed it",
   );
 
+  await lockWhileRunning({ current: next, step });
+
   return vaultUpkeep({ current: next, vaultFile, hostRow, step });
+}
+
+/**
+ * Locking the vault while the app runs (#96), on the unlocked app `current`
+ * with vault-r1's session connected: the status line's Lock locks it, the
+ * session stays connected and the headless binary is told "locked"; the
+ * device ends the session, and Enter's reconnect asks for the master
+ * password in the pane, then logs in with the vault's profile. Then the
+ * palette's Lock, and the status line's Unlock asks over the window.
+ */
+async function lockWhileRunning({ current, step }) {
+  const { evaluate, devtools } = current;
+  const shown = (selector) =>
+    evaluate(`!!document.querySelector(${JSON.stringify(selector)})`);
+  const status = () =>
+    evaluate(
+      `document.querySelector("${SHOWN_SESSION} [role=status]")?.textContent ?? ""`,
+    );
+  const type = async (keys) => {
+    for (const char of keys) {
+      const key =
+        char === "\r"
+          ? { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }
+          : { key: char };
+      await devtools.send("Input.dispatchKeyEvent", {
+        type: "keyDown",
+        text: char,
+        ...key,
+      });
+      await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
+    }
+  };
+  const giveMaster = (card) =>
+    evaluate(`(() => {
+      const input = document.querySelector(${JSON.stringify(`${card} [name=vault-unlock-card-password]`)});
+      input.value = ${JSON.stringify(MASTER_PASSWORD)};
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.form.requestSubmit();
+    })()`);
+  const vaultSays = (status) =>
+    until(`the vault ${status} on the status line`, () =>
+      shown(`[data-status-line] [data-status-vault=${status}]`),
+    );
+
+  await mouseClick(evaluate, "[data-status-line] [data-vault-lock]");
+  await vaultSays("locked");
+  if ((await status()) !== "Connected")
+    fail(`locking the vault left the session ${await status()}`);
+  const lockedCli = headlessCredentials("vault-r1.yaml");
+  if (lockedCli.status !== 1 || !lockedCli.stderr.includes("locked")) {
+    fail(
+      `enodix-cli after the Lock: ${lockedCli.status} ${lockedCli.stderr} ${lockedCli.error ?? ""}`,
+    );
+  }
+  step(
+    "the status line's Lock locked the vault: the session stayed connected, the headless binary was told it is locked",
+  );
+
+  await mouseClick(evaluate, `${SHOWN_SESSION} .xterm`);
+  await type("exit\r");
+  await until("the closed status", async () =>
+    (await status()).startsWith("Closed"),
+  );
+  await type("\r");
+  const paneCard = `${SHOWN_SESSION} [data-vault-unlock-card]`;
+  await until("the master password asked in the pane", () => shown(paneCard));
+  await giveMaster(paneCard);
+  await until(
+    "the reconnected session",
+    async () => (await status()) === "Connected",
+  );
+  await vaultSays("unlocked");
+  if (await shown("[data-vault-unlock-card]"))
+    fail("the master password card stayed after the unlock");
+  step(
+    "Enter's reconnect asked for the master password in the pane, then logged in with the vault's profile",
+  );
+
+  await pressKey(evaluate, "k", "KeyK", CTRL);
+  await until("the palette", () => shown("input[name=palette-query]"));
+  await paletteChoose(
+    evaluate,
+    "lock the vault",
+    '[data-palette-command="vault-lock"]',
+  );
+  await vaultSays("locked");
+  await mouseClick(evaluate, "[data-status-line] [data-vault-unlock]");
+  const windowCard = "[data-vault-unlock-card]";
+  await until("the master password asked over the window", () =>
+    shown(windowCard),
+  );
+  await giveMaster(windowCard);
+  await vaultSays("unlocked");
+  step("the palette's Lock locked it, the status line's Unlock unlocked it");
+
+  // The idle lock's minutes, in Preferences: written to the file, then
+  // set back to never, so the rest of the run is not locked under it.
+  const minutesField = `${PREFERENCES} [name=vault-lock-minutes]`;
+  const setMinutes = (minutes) =>
+    evaluate(`(() => {
+      const field = document.querySelector(${JSON.stringify(minutesField)});
+      field.value = ${JSON.stringify(String(minutes))};
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+  const preferencesSay = (line) =>
+    readFileSync(join(appData, "preferences.yaml"), "utf8")
+      .split(/\r?\n/)
+      .includes(line);
+  await openPreferences(evaluate);
+  await until("the idle lock's minutes", () => shown(minutesField));
+  await setMinutes(15);
+  await until("the idle lock saved", () =>
+    preferencesSay("vault_lock_minutes: 15"),
+  );
+  await setMinutes(0);
+  await until("the idle lock saved as never", () =>
+    preferencesSay("vault_lock_minutes: 0"),
+  );
+  await closePreferences(evaluate);
+  step("the idle lock's minutes were set in Preferences and written");
 }
 
 const NEW_MASTER_PASSWORD = "smoke n3w master password";

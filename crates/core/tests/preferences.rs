@@ -431,6 +431,7 @@ right_panel_hidden: true
             confirm_line_break_paste: false,
             guard_outside_production: true,
             check_for_updates: false,
+            vault_lock_minutes: 0,
             reconnect_restored_tabs: false,
             bell: Bell::Mark,
             left_panel_width: 512,

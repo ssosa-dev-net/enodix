@@ -1,0 +1,155 @@
+<script lang="ts">
+  // The vault is locked (#96) and something needs it: a reconnect with a
+  // stored login, or the user's Unlock (the status line, the palette).
+  // Asked in the pane for a reconnect, over the window otherwise. The
+  // password goes to the core for one call and is not kept here.
+  import { onMount } from "svelte";
+  import LockKeyhole from "@lucide/svelte/icons/lock-keyhole";
+  import { unlockVault, vaultFailure } from "./vault";
+
+  interface Props {
+    /** Why it is asked. */
+    reason: string;
+    /** Over the whole window rather than the pane. */
+    window?: boolean;
+    /** The vault is unlocked. */
+    onunlocked: () => void;
+    /** Not now: it stays locked. */
+    oncancel: () => void;
+  }
+
+  let { reason, window = false, onunlocked, oncancel }: Props = $props();
+
+  let password = $state("");
+  let failure = $state<string | null>(null);
+  let busy = $state(false);
+  let input: HTMLInputElement;
+
+  onMount(() => input.focus());
+
+  async function submit(event: SubmitEvent) {
+    event.preventDefault();
+    if (busy || password === "") return;
+    busy = true;
+    try {
+      await unlockVault(password);
+      password = "";
+      onunlocked();
+    } catch (error) {
+      failure = vaultFailure(error).message;
+      password = "";
+      input.focus();
+    } finally {
+      busy = false;
+    }
+  }
+
+  function onkeydown(event: KeyboardEvent) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      oncancel();
+    }
+  }
+</script>
+
+<div class="overlay" class:window>
+  <div
+    class="card"
+    role="alertdialog"
+    tabindex="-1"
+    aria-label="The vault is locked"
+    data-vault-unlock-card
+    {onkeydown}
+  >
+    <form onsubmit={submit}>
+      <h2><LockKeyhole size={16} aria-hidden="true" /> The vault is locked</h2>
+      <p data-vault-unlock-reason>{reason}</p>
+      <input
+        bind:this={input}
+        bind:value={password}
+        type="password"
+        name="vault-unlock-card-password"
+        autocomplete="off"
+        aria-label="Master password"
+        placeholder="Master password"
+        disabled={busy}
+      />
+      {#if failure}
+        <p class="failure" role="alert" data-vault-unlock-card-error>
+          {failure}
+        </p>
+      {/if}
+      <div class="actions">
+        <button type="button" data-vault-unlock-card="cancel" onclick={oncancel}
+          >Not now</button
+        >
+        <button
+          type="submit"
+          class="primary"
+          data-vault-unlock-card="unlock"
+          disabled={busy || password === ""}
+          >{busy ? "Unlocking…" : "Unlock"}</button
+        >
+      </div>
+    </form>
+  </div>
+</div>
+
+<style>
+  .overlay {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    padding: var(--space-6);
+    background: var(--backdrop);
+    overflow: auto;
+  }
+
+  .overlay.window {
+    position: fixed;
+    z-index: 20;
+  }
+
+  .card {
+    width: min(26rem, 100%);
+    box-sizing: border-box;
+    padding: var(--space-4);
+    background: var(--dialog);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+  }
+
+  form {
+    display: grid;
+    gap: var(--space-3);
+    margin: 0;
+  }
+
+  h2 {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    margin: 0;
+    font-size: var(--text-md);
+    font-weight: var(--weight-semibold);
+  }
+
+  p {
+    margin: 0;
+    font-size: var(--text-sm);
+    color: var(--muted);
+  }
+
+  p.failure {
+    color: var(--danger);
+  }
+
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: var(--space-2);
+  }
+</style>

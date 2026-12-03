@@ -39,6 +39,9 @@
   import FreeSpace from "./FreeSpace.svelte";
   import NotEnoughSpace from "./NotEnoughSpace.svelte";
   import TransferVerification from "./TransferVerification.svelte";
+  import VaultUnlockCard from "./VaultUnlockCard.svelte";
+  import { profiles } from "./profiles.svelte";
+  import { onVaultChanged } from "./vault";
   import {
     answerFiles,
     baseName,
@@ -139,6 +142,10 @@
   let typed: { username: string; password: string } | null = null;
   /** The login being tried. */
   let trying: { username: string; password: string } | null = null;
+  /** The vault is locked (#96): a new login waits for the master password. */
+  const vaultLocked = $derived(profiles.vault === "locked");
+  /** The master password is asked, to connect again. */
+  let unlocking = $state(false);
   /** The host ids browsers were opened for (one, unless it was renamed),
    * whose transfers end with the tab. */
   const opened = new Set<string>();
@@ -243,11 +250,21 @@
   };
 
   let unlistenDrops: (() => void) | null = null;
+  let unlistenVault: (() => void) | null = null;
   let destroyed = false;
   let ticker: ReturnType<typeof setInterval> | undefined;
 
   onMount(() => {
     void start(null);
+    // A lock drops the login typed here too, as the core drops its own.
+    void onVaultChanged((status) => {
+      if (status !== "locked") return;
+      typed = null;
+      trying = null;
+    }).then((unlisten) => {
+      if (destroyed) unlisten();
+      else unlistenVault = unlisten;
+    });
     // A transfer that moves no byte sends no state: its speed falls here.
     ticker = setInterval(() => {
       for (const row of transfers)
@@ -264,6 +281,7 @@
     destroyed = true;
     clearInterval(ticker);
     unlistenDrops?.();
+    unlistenVault?.();
     generation += 1;
     // Closes the browsers too, once a cancelled upload removed its partial
     // file over their connection.
@@ -437,6 +455,12 @@
 
   function reconnect() {
     void start(listing?.folder ?? null);
+  }
+
+  /** The vault is unlocked again: connects as before. */
+  function unlocked() {
+    unlocking = false;
+    reconnect();
   }
 
   function decide(decision: HostKeyDecision) {
@@ -1170,6 +1194,27 @@
           : ""}</button
       >
     </form>
+  {/if}
+
+  {#if vaultLocked && (phase.kind === "lost" || phase.kind === "failed" || phase.kind === "transferOnly")}
+    <div class="banner" role="alert" data-files-vault-locked>
+      <span
+        >The vault is locked: this tab logs in again once it is unlocked.</span
+      >
+      <button
+        class="primary"
+        data-files-action="unlock"
+        onclick={() => (unlocking = true)}>Unlock</button
+      >
+    </div>
+  {/if}
+  {#if unlocking}
+    <VaultUnlockCard
+      window
+      reason={`The vault is locked. Type the master password to connect to ${name} again.`}
+      onunlocked={unlocked}
+      oncancel={() => (unlocking = false)}
+    />
   {/if}
 
   {#if phase.kind === "lost"}

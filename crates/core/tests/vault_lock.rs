@@ -1,0 +1,783 @@
+//! Locking the vault while the app runs (#96): on demand and after so many
+//! minutes without input. Locking wipes the vault's key and what was read
+//! from it, the credential agent answers "locked", open sessions stay
+//! connected, and the logins sessions keep for their reconnects are
+//! dropped: a reconnect with a stored login waits for the master password,
+//! one with a typed login asks for the password again.
+
+mod support;
+
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use enodix_core::credentials::{
+    vault_file, ActiveStore, AgentAccess, AgentEndpoint, AgentServer, AgentStore,
+    CredentialProfile, CredentialStore, MemoryStore, Moment, ProfileAuth, Profiles, VaultError,
+    VaultLocker, VaultStatus, MAX_IDLE_LOCK_MINUTES,
+};
+use enodix_core::preferences::Preferences;
+use enodix_core::session::{
+    HostWay, OpenOptions, ReconnectRefused, Reconnection, SessionEvents, SessionId, SessionManager,
+    SessionState, SessionTarget, SshAuth, SshTarget, TerminalSize, TypedLogin,
+};
+use enodix_core::workspace::{HostId, Workspace};
+use support::{
+    next_prompt, next_state, output_ending_with, TestSshServer, PASSWORD, PROMPT, USERNAME,
+};
+use tempfile::TempDir;
+
+const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
+const MASTER: &str = "correct horse battery staple";
+
+/// A workspace with the host `r1` (a test server at `port`, logging in with
+/// the profile `lab`), and the app's store with the vault on and unlocked,
+/// holding that profile.
+struct Lab {
+    temp: TempDir,
+    workspace: Workspace,
+    store: Arc<ActiveStore>,
+}
+
+impl Lab {
+    fn new(port: u16) -> Self {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("lab");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("r1.yaml"),
+            format!("address: 127.0.0.1\nport: {port}\ncredential_profile: lab\n"),
+        )
+        .unwrap();
+        let mut workspace = Workspace::open(&root).unwrap();
+        workspace.ensure_id().unwrap();
+        let data = temp.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let store = Arc::new(ActiveStore::new(
+            Box::new(MemoryStore::new()),
+            vault_file(&data),
+        ));
+        store.turn_on(MASTER, MASTER).unwrap();
+        store
+            .put(
+                &workspace.credential_scope(),
+                &CredentialProfile {
+                    name: "lab".into(),
+                    username: USERNAME.into(),
+                    auth: ProfileAuth::Password {
+                        password: PASSWORD.into(),
+                    },
+                    enable_secret: None,
+                },
+            )
+            .unwrap();
+        Self {
+            temp,
+            workspace,
+            store,
+        }
+    }
+
+    fn data(&self) -> std::path::PathBuf {
+        self.temp.path().join("data")
+    }
+
+    fn profiles(&self) -> Profiles<'_> {
+        Profiles::new(&*self.store, &self.workspace)
+    }
+
+    fn open(&self, manager: &SessionManager, way: HostWay) -> (SessionId, SessionEvents) {
+        let session = self
+            .profiles()
+            .host_session(&HostId::new("r1.yaml"), way)
+            .unwrap();
+        manager.open_host(session, SIZE, OpenOptions::default())
+    }
+
+    fn reconnection(
+        &self,
+        manager: &SessionManager,
+        id: SessionId,
+    ) -> Result<Reconnection, ReconnectRefused> {
+        let origin = manager.origin(id).unwrap().expect("a session to a host");
+        Reconnection::work_out(&origin, Some(&self.profiles()))
+    }
+}
+
+const PROFILE: HostWay = HostWay::Ssh { typed: None };
+
+async fn connected(events: &mut SessionEvents) {
+    assert_eq!(next_state(events).await, SessionState::Connecting);
+    assert_eq!(next_state(events).await, SessionState::Connected);
+    output_ending_with(events, PROMPT).await;
+}
+
+/// Ends a connected session from the device's side.
+async fn exit(manager: &SessionManager, id: SessionId, events: &mut SessionEvents) {
+    manager.write(id, b"exit\r".to_vec()).unwrap();
+    loop {
+        if let SessionState::Closed(_) = next_state(events).await {
+            return;
+        }
+    }
+}
+
+/// The session asks for the password alone (the username is kept), is
+/// given it, and connects.
+async fn asks_for_the_password(
+    manager: &SessionManager,
+    id: SessionId,
+    events: &mut SessionEvents,
+) {
+    assert_eq!(next_state(events).await, SessionState::Connecting);
+    let prompt = next_prompt(events).await;
+    let questions: Vec<_> = prompt.questions.iter().map(|q| q.text.as_str()).collect();
+    assert_eq!(questions, ["Password: "]);
+    manager.answer(id, vec![PASSWORD.into()]).unwrap();
+    assert_eq!(next_state(events).await, SessionState::Connected);
+    output_ending_with(events, PROMPT).await;
+}
+
+fn serve(folder: &Path, store: Arc<dyn CredentialStore>, scope: &str) -> AgentServer {
+    let access = AgentAccess::open_to(scope);
+    let answering = Arc::downgrade(&access);
+    access.on_question(move |question| {
+        if let Some(access) = answering.upgrade() {
+            access.answer_question(question.id, true);
+        }
+        true
+    });
+    AgentServer::start(AgentEndpoint::for_data_folder(folder), store, access)
+        .expect("the agent starts")
+}
+
+#[test]
+fn locking_wipes_the_vault_and_the_agent_answers_locked() {
+    let lab = Lab::new(1);
+    let _server = serve(
+        &lab.data(),
+        lab.store.clone(),
+        &lab.workspace.credential_scope(),
+    );
+    let agent = AgentStore::connect(&AgentEndpoint::for_data_folder(&lab.data()))
+        .unwrap()
+        .expect("an agent is listening");
+    let host = HostId::new("r1.yaml");
+    assert_eq!(
+        Profiles::new(&agent, &lab.workspace)
+            .host_profile(&host)
+            .unwrap()
+            .username,
+        USERNAME
+    );
+    let locker = VaultLocker::new(lab.store.clone(), support::manager());
+
+    assert!(locker.lock().unwrap(), "it was unlocked");
+
+    assert_eq!(lab.store.status(), VaultStatus::Locked);
+    assert_eq!(agent.status().unwrap(), VaultStatus::Locked);
+    let refused = Profiles::new(&agent, &lab.workspace)
+        .host_profile(&host)
+        .unwrap_err();
+    assert!(refused.to_string().contains("locked"), "{refused}");
+    let refused = lab.profiles().host_profile(&host).unwrap_err();
+    assert!(refused.to_string().contains("locked"), "{refused}");
+    assert!(lab.profiles().vault_locked());
+    // Locking a locked vault changes nothing.
+    assert!(!locker.lock().unwrap());
+
+    // The master password opens it again, for the agent too.
+    lab.store.unlock(MASTER).unwrap();
+    assert_eq!(agent.status().unwrap(), VaultStatus::Unlocked);
+    assert_eq!(
+        Profiles::new(&agent, &lab.workspace)
+            .host_profile(&host)
+            .unwrap()
+            .username,
+        USERNAME
+    );
+}
+
+#[test]
+fn there_is_nothing_to_lock_with_the_vault_off() {
+    let temp = TempDir::new().unwrap();
+    let store = Arc::new(ActiveStore::new(
+        Box::new(MemoryStore::new()),
+        vault_file(temp.path()),
+    ));
+    let locker = VaultLocker::new(store.clone(), support::manager());
+    assert!(matches!(locker.lock(), Err(VaultError::NoVault)));
+    assert_eq!(store.status(), VaultStatus::Off);
+}
+
+#[tokio::test]
+async fn an_open_session_stays_connected_and_its_reconnect_waits_for_the_master_password() {
+    let server = TestSshServer::start().await;
+    let lab = Lab::new(server.port());
+    let manager = support::manager();
+    let locker = VaultLocker::new(lab.store.clone(), manager.clone());
+    let (id, mut events) = lab.open(&manager, PROFILE);
+    connected(&mut events).await;
+
+    locker.lock().unwrap();
+
+    // Still connected: it answers.
+    manager.write(id, b"echo still here\r".to_vec()).unwrap();
+    output_ending_with(&mut events, PROMPT).await;
+    exit(&manager, id, &mut events).await;
+
+    // Its login is the profile's, which the locked vault keeps.
+    let refused = lab.reconnection(&manager, id).unwrap_err();
+    assert_eq!(refused, ReconnectRefused::VaultLocked { name: "r1".into() });
+    assert!(refused.advice().unwrap().contains("master password"));
+
+    lab.store.unlock(MASTER).unwrap();
+    let Reconnection::Again(session) = lab.reconnection(&manager, id).unwrap() else {
+        panic!("the host is in the open workspace");
+    };
+    let mut events = manager
+        .reconnect_host(id, session, SIZE, OpenOptions::default())
+        .unwrap();
+    connected(&mut events).await;
+}
+
+#[tokio::test]
+async fn a_typed_password_is_dropped_on_lock_and_asked_again() {
+    let server = TestSshServer::start().await;
+    let lab = Lab::new(server.port());
+    let manager = support::manager();
+    let locker = VaultLocker::new(lab.store.clone(), manager.clone());
+    let (id, mut events) = lab.open(
+        &manager,
+        HostWay::Ssh {
+            typed: Some(TypedLogin {
+                username: USERNAME.into(),
+                password: PASSWORD.into(),
+            }),
+        },
+    );
+    connected(&mut events).await;
+    exit(&manager, id, &mut events).await;
+
+    locker.lock().unwrap();
+
+    let Reconnection::Again(session) = lab.reconnection(&manager, id).unwrap() else {
+        panic!("the host is in the open workspace");
+    };
+    let SessionTarget::Ssh(target) = &session.target else {
+        panic!("an SSH session");
+    };
+    assert_eq!(target.auth, SshAuth::Prompt);
+    assert_eq!(target.username, USERNAME);
+    assert!(session
+        .note
+        .as_deref()
+        .unwrap()
+        .contains("dropped when the vault was locked"));
+    let mut events = manager
+        .reconnect_host(id, session, SIZE, OpenOptions::default())
+        .unwrap();
+    asks_for_the_password(&manager, id, &mut events).await;
+}
+
+#[tokio::test]
+async fn a_quick_connections_password_is_dropped_on_lock_and_asked_again() {
+    let server = TestSshServer::start().await;
+    let lab = Lab::new(1);
+    let manager = support::manager();
+    let locker = VaultLocker::new(lab.store.clone(), manager.clone());
+    let (id, mut events) = manager.open(SessionTarget::Ssh(server.target()), SIZE);
+    connected(&mut events).await;
+    exit(&manager, id, &mut events).await;
+
+    locker.lock().unwrap();
+
+    let mut events = manager.reconnect(id, SIZE).unwrap();
+    asks_for_the_password(&manager, id, &mut events).await;
+    // A duplicate asks too: the password is gone from the session.
+    let (copy, mut events) = manager.duplicate(id, SIZE).unwrap();
+    asks_for_the_password(&manager, copy, &mut events).await;
+}
+
+#[test]
+fn the_vault_locks_after_the_minutes_without_input() {
+    let lab = Lab::new(1);
+    let locker = VaultLocker::new(lab.store.clone(), support::manager());
+    let start = Moment::now();
+    let minutes = |n: u64| start.after(Duration::from_secs(n * 60));
+
+    // Off as it starts: never locks.
+    assert_eq!(locker.idle_minutes(), 0);
+    assert!(!locker.lock_if_idle(minutes(10_000)));
+
+    locker.set_idle_minutes(5);
+    locker.input_at(start);
+    assert!(!locker.lock_if_idle(minutes(4)));
+    // Input puts it off.
+    locker.input_at(minutes(3));
+    assert!(!locker.lock_if_idle(minutes(7)));
+    assert_eq!(lab.store.status(), VaultStatus::Unlocked);
+    assert!(locker.lock_if_idle(minutes(8)));
+    assert_eq!(lab.store.status(), VaultStatus::Locked);
+    // Locked already: nothing more to do.
+    assert!(!locker.lock_if_idle(minutes(20)));
+
+    locker.set_idle_minutes(MAX_IDLE_LOCK_MINUTES + 1);
+    assert_eq!(locker.idle_minutes(), MAX_IDLE_LOCK_MINUTES);
+}
+
+#[test]
+fn the_idle_lock_is_a_preference() {
+    let temp = TempDir::new().unwrap();
+    assert_eq!(Preferences::load(temp.path()).vault_lock_minutes, 0);
+    let preferences = Preferences {
+        vault_lock_minutes: 15,
+        ..Preferences::default()
+    };
+    preferences.save(temp.path()).unwrap();
+    assert_eq!(Preferences::load(temp.path()).vault_lock_minutes, 15);
+
+    let too_long = Preferences {
+        vault_lock_minutes: 1_000_000,
+        ..Preferences::default()
+    };
+    too_long.save(temp.path()).unwrap();
+    assert_eq!(
+        Preferences::load(temp.path()).vault_lock_minutes,
+        MAX_IDLE_LOCK_MINUTES
+    );
+}
+
+/// The monotonic clock does not count time asleep on every system: a wall
+/// clock past the wait locks too, and one set back does not count.
+#[test]
+fn time_asleep_counts_on_the_wall_clock() {
+    let lab = Lab::new(1);
+    let locker = VaultLocker::new(lab.store.clone(), support::manager());
+    locker.set_idle_minutes(5);
+    let start = Moment::now();
+    locker.input_at(start);
+
+    // A minute on the monotonic clock, the wall clock set back an hour.
+    let set_back = Moment {
+        monotonic: start.monotonic + Duration::from_secs(60),
+        wall: start.wall - Duration::from_secs(3600),
+    };
+    assert!(!locker.lock_if_idle(set_back));
+    // A minute on the monotonic clock, an hour asleep on the wall clock.
+    let woke = Moment {
+        monotonic: start.monotonic + Duration::from_secs(60),
+        wall: start.wall + Duration::from_secs(3600),
+    };
+    assert!(locker.lock_if_idle(woke));
+    assert_eq!(lab.store.status(), VaultStatus::Locked);
+}
+
+/// What else keeps logins is told at each lock (the job plans on screen,
+/// the Files tabs), after the vault is locked.
+#[test]
+fn each_lock_tells_what_else_keeps_logins() {
+    let lab = Lab::new(1);
+    let locker = VaultLocker::new(lab.store.clone(), support::manager());
+    let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let store = lab.store.clone();
+    let telling = told.clone();
+    locker.on_lock(move || telling.lock().unwrap().push(store.status()));
+
+    locker.lock().unwrap();
+
+    assert_eq!(*told.lock().unwrap(), [VaultStatus::Locked]);
+}
+
+/// A lock that comes between working a reconnect's login out and keeping
+/// it leaves no password behind: the reconnect is refused, as locked.
+#[tokio::test]
+async fn a_lock_while_a_reconnect_is_worked_out_keeps_nothing() {
+    let server = TestSshServer::start().await;
+    let lab = Lab::new(server.port());
+    let manager = support::manager();
+    let locker = VaultLocker::new(lab.store.clone(), manager.clone());
+    let (id, mut events) = lab.open(&manager, PROFILE);
+    connected(&mut events).await;
+    exit(&manager, id, &mut events).await;
+
+    let as_of = manager.logins_generation();
+    let Reconnection::Again(session) = lab.reconnection(&manager, id).unwrap() else {
+        panic!("the host is in the open workspace");
+    };
+    locker.lock().unwrap();
+    let Err(refused) =
+        manager.reconnect_host_as_of(id, session, SIZE, OpenOptions::default(), as_of)
+    else {
+        panic!("a reconnect worked out before the lock was kept");
+    };
+    assert_eq!(refused, enodix_core::session::SessionError::VaultLocked);
+
+    // What the session keeps is still the old, dropped login: it asks.
+    let mut events = manager.reconnect(id, SIZE).unwrap();
+    asks_for_the_password(&manager, id, &mut events).await;
+}
+
+/// A key passphrase remembered until the app closes is asked again after
+/// a lock.
+#[tokio::test]
+async fn a_remembered_key_passphrase_is_asked_again_after_a_lock() {
+    const PASSPHRASE: &str = "open sesame";
+    let server = TestSshServer::start().await;
+    let lab = Lab::new(1);
+    let manager = support::manager();
+    let locker = VaultLocker::new(lab.store.clone(), manager.clone());
+    let key = lab.temp.path().join("id_ed25519");
+    server.write_client_key(&key, Some(PASSPHRASE));
+    let target = SshTarget {
+        username: USERNAME.into(),
+        auth: SshAuth::PrivateKey {
+            owner: None,
+            key_file: key.clone(),
+            passphrase: None,
+        },
+        ..server.target()
+    };
+    let open = || manager.open(SessionTarget::Ssh(target.clone()), SIZE);
+
+    let (id, mut events) = open();
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let prompt = next_prompt(&mut events).await;
+    manager
+        .answer_prompt(id, prompt.id, vec![PASSPHRASE.into(), "session".into()])
+        .unwrap();
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    // Remembered: the next session asks nothing.
+    let (_, mut events) = open();
+    connected(&mut events).await;
+
+    locker.lock().unwrap();
+
+    let (_, mut events) = open();
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    next_prompt(&mut events).await;
+}
+
+/// A Files tab on a device with SCP only keeps its login for each
+/// transfer's connection: a lock drops it, the tab is told, and its
+/// transfers are refused until it logs in again.
+#[tokio::test]
+async fn a_files_tabs_scp_login_is_dropped_on_lock() {
+    use enodix_core::files::{BrowserEvent, FileBrowsers, TransferState, VAULT_LOCKED_LOGIN};
+    let server = TestSshServer::start().await;
+    let remote = TempDir::new().unwrap();
+    server.serve_scp(remote.path());
+    let lab = Lab::new(1);
+    let browsers = Arc::new(FileBrowsers::new());
+    let locker = VaultLocker::new(lab.store.clone(), support::manager());
+    let forgetting = browsers.clone();
+    locker.on_lock(move || forgetting.forget_logins());
+    let (id, mut events) = browsers.open("r1", server.target(), support::known_hosts(), None, None);
+    async fn next(events: &mut tokio::sync::mpsc::UnboundedReceiver<BrowserEvent>) -> BrowserEvent {
+        tokio::time::timeout(support::WAIT, events.recv())
+            .await
+            .expect("an event in time")
+            .expect("an event")
+    }
+    match next(&mut events).await {
+        BrowserEvent::TransferOnly { .. } => {}
+        other => panic!("expected transfer only, got {other:?}"),
+    }
+
+    locker.lock().unwrap();
+
+    match next(&mut events).await {
+        BrowserEvent::Lost { reason } => assert_eq!(reason, VAULT_LOCKED_LOGIN),
+        other => panic!("expected the login lost, got {other:?}"),
+    }
+    let local = TempDir::new().unwrap();
+    fs::write(local.path().join("new.cfg"), b"hostname n").unwrap();
+    let (_, mut watch) = browsers
+        .send(id, local.path().join("new.cfg"), "/new.cfg")
+        .unwrap();
+    let reason = tokio::time::timeout(support::WAIT, async {
+        loop {
+            if let TransferState::Failed { reason, .. } = TransferState::from(&watch.status()) {
+                return reason;
+            }
+            watch.changed().await;
+        }
+    })
+    .await
+    .expect("the transfer ends");
+    assert!(reason.contains("vault was locked"), "{reason}");
+    assert!(!remote.path().join("new.cfg").exists());
+}
+
+/// A telnet host that answers its device's login from the profile (#131)
+/// keeps those answers for its reconnects: a lock drops them. Worked out
+/// again, the reconnect waits for the master password; made as before, it
+/// leaves the device's questions to the user.
+#[tokio::test]
+async fn a_telnet_hosts_login_answers_are_dropped_on_lock() {
+    use enodix_core::session::SessionEvent;
+    use support::telnet::{
+        TestTelnetServer, ENABLE_SECRET, PASSWORD_PROMPT, TELNET_PRIVILEGED_PROMPT, TELNET_PROMPT,
+        USERNAME_PROMPT,
+    };
+
+    /// The output until it ends with `expected`, acknowledged, and how
+    /// many login answers were reported meanwhile.
+    async fn shown_until(events: &mut SessionEvents, expected: &[u8]) -> usize {
+        let mut shown = Vec::new();
+        let mut answered = 0;
+        tokio::time::timeout(support::WAIT, async {
+            while !shown.ends_with(expected) {
+                match events.next().await {
+                    Some(SessionEvent::Output(bytes)) => {
+                        events.acknowledge(bytes.len());
+                        shown.extend_from_slice(&bytes);
+                    }
+                    Some(SessionEvent::LoginAnswered(_)) => answered += 1,
+                    Some(_) => {}
+                    None => panic!("the session went away"),
+                }
+            }
+        })
+        .await
+        .expect("the output in time");
+        answered
+    }
+
+    let server = TestTelnetServer::start().await;
+    let mut lab = Lab::new(1);
+    fs::write(
+        lab.workspace.root().join("t1.yaml"),
+        format!(
+            "address: 127.0.0.1\nport: {}\nprotocol: telnet\ncredential_profile: lab\nplatform: ios\nanswer_login: true\nenter_enable: true\n",
+            server.port()
+        ),
+    )
+    .unwrap();
+    assert!(lab.workspace.refresh().unwrap());
+    // The profile with an enable secret: entering enable mode keeps it in
+    // the login answers too (#131).
+    lab.store
+        .put(
+            &lab.workspace.credential_scope(),
+            &CredentialProfile {
+                name: "lab".into(),
+                username: USERNAME.into(),
+                auth: ProfileAuth::Password {
+                    password: PASSWORD.into(),
+                },
+                enable_secret: Some(ENABLE_SECRET.into()),
+            },
+        )
+        .unwrap();
+    let manager = support::manager();
+    let locker = VaultLocker::new(lab.store.clone(), manager.clone());
+    let session = lab
+        .profiles()
+        .host_session(&HostId::new("t1.yaml"), HostWay::Telnet)
+        .unwrap();
+    let (id, mut events) = manager.open_host(session, SIZE, OpenOptions::default());
+    assert!(shown_until(&mut events, TELNET_PRIVILEGED_PROMPT).await >= 2);
+    assert_eq!(server.logins().len(), 1);
+    assert_eq!(server.enables(), [ENABLE_SECRET]);
+    manager.close(id).unwrap();
+    while !matches!(next_state(&mut events).await, SessionState::Closed(_)) {}
+
+    locker.lock().unwrap();
+
+    let origin = manager.origin(id).unwrap().expect("a session to a host");
+    assert!(origin.login_answers().is_none());
+    assert!(matches!(
+        Reconnection::work_out(&origin, Some(&lab.profiles())),
+        Err(ReconnectRefused::VaultLocked { .. })
+    ));
+    let mut events = manager.reconnect(id, SIZE).unwrap();
+    assert_eq!(shown_until(&mut events, USERNAME_PROMPT).await, 0);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(server.logins().len(), 1, "nothing was answered");
+    // Logged in by hand: the enable secret is not sent either.
+    manager
+        .write(id, format!("{USERNAME}\r").into_bytes())
+        .unwrap();
+    assert_eq!(shown_until(&mut events, PASSWORD_PROMPT).await, 0);
+    manager
+        .write(id, format!("{PASSWORD}\r").into_bytes())
+        .unwrap();
+    assert_eq!(shown_until(&mut events, TELNET_PROMPT).await, 0);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(server.enables().len(), 1, "no enable secret was sent");
+}
+
+/// A session whose login was worked out just before a lock is not opened
+/// after it: nothing of that login is kept (#96).
+#[tokio::test]
+async fn a_session_worked_out_before_a_lock_is_not_opened_after_it() {
+    let lab = Lab::new(1);
+    let manager = support::manager();
+    let locker = VaultLocker::new(lab.store.clone(), manager.clone());
+    let as_of = manager.logins_generation();
+    let session = lab
+        .profiles()
+        .host_session(&HostId::new("r1.yaml"), PROFILE)
+        .unwrap();
+
+    locker.lock().unwrap();
+
+    let Err(refused) = manager.open_host_as_of(session, SIZE, OpenOptions::default(), as_of) else {
+        panic!("a session worked out before the lock was opened");
+    };
+    assert_eq!(refused, enodix_core::session::SessionError::VaultLocked);
+    let quick = SessionTarget::Ssh(SshTarget {
+        auth: SshAuth::Password(PASSWORD.into()),
+        ..support::target_at("127.0.0.1", 1)
+    });
+    assert!(manager
+        .open_with_as_of(quick, SIZE, OpenOptions::default(), as_of)
+        .is_err());
+}
+
+/// A Files tab still logging in when the vault is locked (here, waiting
+/// on its host-key question) does not go on with the login it read: over
+/// SFTP it fails saying so, and an SCP-only device's login starts dropped.
+#[tokio::test]
+async fn a_files_tab_logging_in_at_a_lock_keeps_nothing() {
+    use enodix_core::files::{BrowserEvent, FileBrowsers, VAULT_LOCKED_WHILE_LOGGING_IN};
+    use enodix_core::known_hosts::KnownHosts;
+    use enodix_core::session::HostKeyDecision;
+    async fn next(events: &mut tokio::sync::mpsc::UnboundedReceiver<BrowserEvent>) -> BrowserEvent {
+        tokio::time::timeout(support::WAIT, events.recv())
+            .await
+            .expect("an event in time")
+            .expect("an event")
+    }
+    let lab = Lab::new(1);
+    let browsers = Arc::new(FileBrowsers::new());
+    let locker = VaultLocker::new(lab.store.clone(), support::manager());
+    let forgetting = browsers.clone();
+    locker.on_lock(move || forgetting.forget_logins());
+
+    // SFTP.
+    let server = TestSshServer::start().await;
+    let folder = TempDir::new().unwrap();
+    server.serve_sftp(folder.path());
+    let (id, mut events) =
+        browsers.open("r1", server.target(), KnownHosts::in_memory(), None, None);
+    assert!(matches!(
+        next(&mut events).await,
+        BrowserEvent::HostKey { .. }
+    ));
+    locker.lock().unwrap();
+    browsers.decide_host_key(id, HostKeyDecision::TrustOnce);
+    match next(&mut events).await {
+        BrowserEvent::Failed { reason } => assert_eq!(reason, VAULT_LOCKED_WHILE_LOGGING_IN),
+        other => panic!("expected a failure, got {other:?}"),
+    }
+
+    // SCP only.
+    let server = TestSshServer::start().await;
+    let remote = TempDir::new().unwrap();
+    server.serve_scp(remote.path());
+    let (id, mut events) =
+        browsers.open("r2", server.target(), KnownHosts::in_memory(), None, None);
+    assert!(matches!(
+        next(&mut events).await,
+        BrowserEvent::HostKey { .. }
+    ));
+    locker.lock().unwrap();
+    browsers.decide_host_key(id, HostKeyDecision::TrustOnce);
+    match next(&mut events).await {
+        BrowserEvent::Failed { reason } => assert_eq!(reason, VAULT_LOCKED_WHILE_LOGGING_IN),
+        other => panic!("expected a failure, got {other:?}"),
+    }
+}
+
+/// A Files tab whose target was read just before a lock (the shell reads
+/// `locks` before the profile) does not go on with it once logged in.
+#[tokio::test]
+async fn a_files_tab_whose_login_was_read_before_a_lock_keeps_nothing() {
+    use enodix_core::files::{BrowserEvent, FileBrowsers, VAULT_LOCKED_WHILE_LOGGING_IN};
+    let server = TestSshServer::start().await;
+    let folder = TempDir::new().unwrap();
+    server.serve_sftp(folder.path());
+    let browsers = FileBrowsers::new();
+    let as_of = browsers.locks();
+    let target = server.target();
+
+    browsers.forget_logins();
+
+    let (_, mut events) = browsers.open_checking_as_of(
+        "r1",
+        target,
+        support::known_hosts(),
+        None,
+        None,
+        Default::default(),
+        Vec::new(),
+        as_of,
+    );
+    let event = tokio::time::timeout(support::WAIT, events.recv())
+        .await
+        .expect("an event in time")
+        .expect("an event");
+    match event {
+        BrowserEvent::Failed { reason } => assert_eq!(reason, VAULT_LOCKED_WHILE_LOGGING_IN),
+        other => panic!("expected a failure, got {other:?}"),
+    }
+}
+
+/// A folder sent from an SCP-only Files tab (#165) goes through the tab's
+/// own login: a lock between its plan and its start drops that login, and
+/// every file of it is refused, nothing sent.
+#[tokio::test]
+async fn a_folder_transfer_after_a_lock_sends_nothing() {
+    use enodix_core::files::{BrowserEvent, FileBrowsers};
+    let server = TestSshServer::start().await;
+    let remote = TempDir::new().unwrap();
+    server.serve_scp(remote.path());
+    let lab = Lab::new(1);
+    let browsers = Arc::new(FileBrowsers::new());
+    let locker = VaultLocker::new(lab.store.clone(), support::manager());
+    let forgetting = browsers.clone();
+    locker.on_lock(move || forgetting.forget_logins());
+    let (id, mut events) = browsers.open(
+        "r1",
+        server.target(),
+        support::known_hosts(),
+        Some("/".into()),
+        None,
+    );
+    let event = tokio::time::timeout(support::WAIT, events.recv())
+        .await
+        .expect("an event in time")
+        .expect("an event");
+    assert!(
+        matches!(event, BrowserEvent::TransferOnly { .. }),
+        "{event:?}"
+    );
+    let local = TempDir::new().unwrap();
+    let top = local.path().join("top");
+    fs::create_dir_all(&top).unwrap();
+    fs::write(top.join("a.cfg"), b"hostname a").unwrap();
+    fs::write(top.join("b.cfg"), b"hostname b").unwrap();
+    let plan = browsers.plan_upload_folder(id, &top, "/").await.unwrap();
+
+    locker.lock().unwrap();
+
+    let (started, _) = browsers.start_folder(plan.id, false).await.unwrap();
+    let summary = tokio::time::timeout(support::WAIT, browsers.folder_summary(started.run))
+        .await
+        .expect("the folder ends in time")
+        .expect("a summary");
+    assert_eq!(summary.done, 0);
+    assert_eq!(summary.failed_count, 2);
+    assert!(
+        summary
+            .failed
+            .iter()
+            .all(|failure| failure.reason.contains("vault was locked")),
+        "{:?}",
+        summary.failed
+    );
+    assert_eq!(fs::read_dir(remote.path()).unwrap().count(), 0);
+}

@@ -1047,3 +1047,140 @@ async fn a_backup_on_login_is_committed_to_the_git_store_and_a_bad_one_is_report
     ));
     assert_eq!(site.versions().len(), 1);
 }
+
+/// The backup on login holds the profile's login and enable secret for
+/// each connection: a vault lock drops it with the session's own login
+/// (#96). The reconnect made as before asks for the password, and backs
+/// up nothing: no second connection, no stored secret sent.
+#[tokio::test]
+async fn a_lock_drops_the_backup_on_login_with_the_sessions_login() {
+    use enodix_core::credentials::{vault_file, ActiveStore, VaultLocker};
+    let server = TestSshServer::start_device("r1").await;
+    let site = Site::new(&server);
+    let manager = support::manager();
+    let (id, mut events) = site.open(&manager, SessionLogin::Profile);
+    let mut seen = Seen::default();
+    connected(&mut events, &server, &mut seen).await;
+    let first = backup_outcome(&mut events, &mut seen).await;
+    assert!(
+        matches!(first, LoginBackupOutcome::Saved { .. }),
+        "{first:?}"
+    );
+    manager.close(id).unwrap();
+    while !matches!(next_state(&mut events).await, SessionState::Closed(_)) {}
+
+    let data = site.temp.path().join("vault");
+    fs::create_dir_all(&data).unwrap();
+    let store = Arc::new(ActiveStore::new(
+        Box::new(MemoryStore::new()),
+        vault_file(&data),
+    ));
+    store
+        .turn_on("a master password", "a master password")
+        .unwrap();
+    VaultLocker::new(store, manager.clone()).lock().unwrap();
+
+    let mut events = manager.reconnect(id, SIZE).unwrap();
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let prompt = support::next_prompt(&mut events).await;
+    manager.answer(id, vec![PASSWORD.into()]).unwrap();
+    assert_eq!(prompt.questions.len(), 1);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    let mut seen = Seen::default();
+    output_ending_with(&mut events, &server.prompt(), &mut seen).await;
+    // Long enough for a backup to have started, had it.
+    let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+        loop {
+            match events.next().await {
+                Some(SessionEvent::Output(bytes)) => events.acknowledge(bytes.len()),
+                Some(SessionEvent::Backup(outcome)) => panic!("a backup ran: {outcome:?}"),
+                Some(_) => {}
+                None => return,
+            }
+        }
+    })
+    .await;
+    assert!(seen.backups.is_empty());
+    assert_eq!(server.connections(), 2);
+    assert_eq!(site.versions().len(), 1);
+}
+
+/// A locker over a vault of its own, dropping `manager`'s logins.
+fn locker(site: &Site, manager: &SessionManager) -> enodix_core::credentials::VaultLocker {
+    use enodix_core::credentials::{vault_file, ActiveStore, VaultLocker};
+    let data = site.temp.path().join("vault");
+    fs::create_dir_all(&data).unwrap();
+    let store = Arc::new(ActiveStore::new(
+        Box::new(MemoryStore::new()),
+        vault_file(&data),
+    ));
+    store
+        .turn_on("a master password", "a master password")
+        .unwrap();
+    VaultLocker::new(store, manager.clone())
+}
+
+/// A backup on login waiting at its question when the vault is locked
+/// (#96): the lock drops its logins and its question, and it says the
+/// vault is locked. An answer after the lock finds nothing to answer;
+/// nothing is sent and nobody logs in again.
+#[tokio::test]
+async fn a_backup_waiting_at_its_question_is_dropped_by_a_lock() {
+    use enodix_core::job::BACKUP_VAULT_LOCKED;
+    let server = TestSshServer::start_device("r1").await;
+    let site = Site::unapproved(&server);
+    let manager = support::manager();
+    let locker = locker(&site, &manager);
+    let gate = site.gate.clone();
+    locker.on_lock(move || gate.forget_logins());
+    let (id, mut events, mut seen) = opened(&site, &manager, &server).await;
+    question(&mut events, &mut seen).await;
+
+    locker.lock().unwrap();
+
+    assert_eq!(
+        next_backup_event(&mut events, &mut seen).await,
+        LoginBackupOutcome::Failed {
+            reason: BACKUP_VAULT_LOCKED.into()
+        }
+    );
+    assert_eq!(
+        site.gate.decide(id, LoginBackupDecision::Always),
+        Err(NotAsking)
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(server.shell_requests(), 1);
+    assert_eq!(server.connections(), 1);
+    assert_eq!(server.logins(), 1);
+    assert!(site.versions().is_empty());
+    assert!(!site.gate.approvals().login_backup_approved(&site.key()));
+}
+
+/// The same without the gate told: the answer given after the lock is
+/// refused all the same, since the session's logins were dropped since it
+/// connected.
+#[tokio::test]
+async fn back_up_answered_after_a_lock_is_refused() {
+    use enodix_core::job::BACKUP_VAULT_LOCKED;
+    let server = TestSshServer::start_device("r1").await;
+    let site = Site::unapproved(&server);
+    let manager = support::manager();
+    let locker = locker(&site, &manager);
+    let (id, mut events, mut seen) = opened(&site, &manager, &server).await;
+    question(&mut events, &mut seen).await;
+
+    locker.lock().unwrap();
+    site.gate.decide(id, LoginBackupDecision::Always).unwrap();
+
+    assert_eq!(
+        next_backup_event(&mut events, &mut seen).await,
+        LoginBackupOutcome::Failed {
+            reason: BACKUP_VAULT_LOCKED.into()
+        }
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(server.shell_requests(), 1);
+    assert_eq!(server.connections(), 1);
+    assert_eq!(server.logins(), 1);
+    assert!(site.versions().is_empty());
+}

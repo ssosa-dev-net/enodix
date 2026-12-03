@@ -2,6 +2,8 @@
   import { tick, untrack } from "svelte";
   import FolderOpen from "@lucide/svelte/icons/folder-open";
   import FolderPlus from "@lucide/svelte/icons/folder-plus";
+  import Lock from "@lucide/svelte/icons/lock";
+  import LockOpen from "@lucide/svelte/icons/lock-open";
   import PanelLeft from "@lucide/svelte/icons/panel-left";
   import ServerPlus from "@lucide/svelte/icons/server-plus";
   import SquareTerminal from "@lucide/svelte/icons/square-terminal";
@@ -100,6 +102,8 @@
   } from "./lib/commandWindow.svelte";
   import { jumpHostOf } from "./lib/ways";
   import UnlockVault from "./lib/UnlockVault.svelte";
+  import VaultUnlockCard from "./lib/VaultUnlockCard.svelte";
+  import { followUserInput } from "./lib/userInput";
   import UpdateNotice from "./lib/UpdateNotice.svelte";
   import DataNotice from "./lib/DataNotice.svelte";
   import VaultNotice from "./lib/VaultNotice.svelte";
@@ -108,7 +112,7 @@
   import AgentRequestNotice from "./lib/AgentRequestNotice.svelte";
   import AgentQuestionCard from "./lib/AgentQuestionCard.svelte";
   import { startUpdates } from "./lib/updates.svelte";
-  import { vaultStatus } from "./lib/vault";
+  import { lockVault, vaultStatus } from "./lib/vault";
   import WorkspacesDialog from "./lib/WorkspacesDialog.svelte";
   import Welcome from "./lib/Welcome.svelte";
   import JobsSideView from "./lib/JobsSideView.svelte";
@@ -152,7 +156,11 @@
     type AddressChange,
   } from "./lib/credentials";
   import { trackHighlightRules } from "./lib/highlight.svelte";
-  import { profiles, refreshProfiles } from "./lib/profiles.svelte";
+  import {
+    followProfiles,
+    profiles,
+    refreshProfiles,
+  } from "./lib/profiles.svelte";
   import { joinConfirmations, NO_SAFETY, type GuardedLine } from "./lib/paste";
   import {
     expandForMembers,
@@ -1111,6 +1119,49 @@
     savedLayouts = await layoutNames().catch(() => savedLayouts);
   }
 
+  /** The vault's master password asked over the window: the status
+   * line's or the palette's Unlock (#96). */
+  let vaultAsked = $state(false);
+  /** Why the vault could not be locked, shown in a notice. */
+  let lockFailure = $state<string | null>(null);
+
+  /** Locks the vault now (#96): open sessions stay connected. */
+  function lockTheVault() {
+    lockFailure = null;
+    lockVault().then(
+      () => void refreshProfiles(),
+      (error) =>
+        (lockFailure = `The vault could not be locked: ${error?.message ?? error}`),
+    );
+  }
+
+  /** The palette's Lock or Unlock, as the vault is now (#96). */
+  const vaultActions = $derived<PaletteAction[]>(
+    profiles.vault === "unlocked"
+      ? [
+          {
+            id: "vault-lock",
+            label: "Lock the vault",
+            words: "lock vault master password credentials away secure",
+            detail: "Open sessions stay connected",
+            icon: Lock,
+            run: lockTheVault,
+          },
+        ]
+      : profiles.vault === "locked"
+        ? [
+            {
+              id: "vault-unlock",
+              label: "Unlock the vault",
+              words: "unlock vault master password credentials",
+              detail: "Type the master password",
+              icon: LockOpen,
+              run: () => (vaultAsked = true),
+            },
+          ]
+        : [],
+  );
+
   /** The palette's entries for kept layouts. */
   const layoutActions = $derived<PaletteAction[]>(
     inventory.workspace
@@ -1821,6 +1872,11 @@
       inventory.openError = `Could not reopen the last workspace: ${error}`;
     });
   }
+
+  // Lock and unlock, in any window, show in the status line (#96); the
+  // idle lock counts from this window's input too.
+  void followProfiles();
+  followUserInput();
 
   vaultStatus().then(
     (status) => {
@@ -3134,6 +3190,8 @@
     session={statusSession}
     {layout}
     onedit={(change) => void edit(change, undefined, false)}
+    onlock={lockTheVault}
+    onunlock={() => (vaultAsked = true)}
   />
 </div>
 
@@ -3169,12 +3227,24 @@
     onconnect={prompt}
     onsnippet={(snippet) => void sendSnippetFromView(snippet)}
     target={snippetTarget}
-    actions={[...paletteActions, ...layoutActions]}
+    actions={[...paletteActions, ...vaultActions, ...layoutActions]}
     onclose={() => (inventory.palette = false)}
   />
 {/if}
 
 <BottomNotices>
+  {#if lockFailure}
+    <JobNotice role="alert" data-vault-lock-failure>
+      <span>{lockFailure}</span>
+      <button
+        type="button"
+        class="compact dismiss"
+        aria-label="Dismiss"
+        onclick={() => (lockFailure = null)}
+        ><X size={14} aria-hidden="true" /></button
+      >
+    </JobNotice>
+  {/if}
   {#if jobNotice}
     {@const notice = jobNotice}
     <JobNotice role="status" data-job-still-running={notice.run}>
@@ -3334,6 +3404,18 @@
       vaultLocked = false;
       reopenWorkspace();
     }}
+  />
+{/if}
+
+{#if vaultAsked && !vaultLocked}
+  <VaultUnlockCard
+    window
+    reason="Stored logins wait for the master password. Open sessions stayed connected."
+    onunlocked={() => {
+      vaultAsked = false;
+      void refreshProfiles();
+    }}
+    oncancel={() => (vaultAsked = false)}
   />
 {/if}
 

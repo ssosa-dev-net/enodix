@@ -43,6 +43,10 @@ pub enum PlanRefused {
     /// about (#120), and the start did not say it was confirmed.
     #[error("this job sends a command that can take a device down, and it was not confirmed: confirm it in its pre-flight")]
     GuardedNotConfirmed,
+    /// The plan was dropped, with the logins it held, when the vault was
+    /// locked (#96).
+    #[error("the vault was locked, and this pre-flight's logins with it: plan the job again")]
+    VaultLocked,
 }
 
 /// What the start says about the lines the command guard asks about
@@ -73,6 +77,11 @@ fn not_confirmed(names: &[String]) -> String {
 pub struct KeptPlans {
     last: u64,
     plans: VecDeque<(PlanId, KeptPlan)>,
+    /// The plans dropped when the vault was locked, at most
+    /// [`MAX_KEPT_PLANS`]: their start says why.
+    locked: VecDeque<PlanId>,
+    /// How many times the vault was locked ([`Self::forget_for_lock`]).
+    locks: u64,
 }
 
 impl KeptPlans {
@@ -90,6 +99,24 @@ impl KeptPlans {
             self.plans.pop_front();
         }
         id
+    }
+
+    /// How many times the plans were dropped for a lock so far: read it
+    /// before working a plan out, and give it to [`Self::keep_as_of`].
+    pub fn locks(&self) -> u64 {
+        self.locks
+    }
+
+    /// [`Self::keep`], refused with [`PlanRefused::VaultLocked`] (and
+    /// `plan`'s logins wiped) if the vault was locked since `as_of`
+    /// ([`Self::locks`], read before `plan` was worked out): a plan worked
+    /// out just before a lock is not kept after it (#96).
+    pub fn keep_as_of(&mut self, mut plan: KeptPlan, as_of: u64) -> Result<PlanId, PlanRefused> {
+        if as_of != self.locks {
+            plan.plan.forget_logins();
+            return Err(PlanRefused::VaultLocked);
+        }
+        Ok(self.keep(plan))
     }
 
     /// The plan kept under `id`, if it is.
@@ -112,7 +139,13 @@ impl KeptPlans {
         confirmed: &[HostId],
         guard: GuardAnswer,
     ) -> Result<&KeptPlan, PlanRefused> {
-        let kept = self.get(id).ok_or(PlanRefused::Gone)?;
+        let kept = self.get(id).ok_or_else(|| {
+            if self.locked.contains(&id) {
+                PlanRefused::VaultLocked
+            } else {
+                PlanRefused::Gone
+            }
+        })?;
         let unconfirmed: Vec<String> = kept
             .plan
             .production
@@ -146,6 +179,21 @@ impl KeptPlans {
     /// Forgets every plan (another workspace was opened).
     pub fn clear(&mut self) {
         self.plans.clear();
+    }
+
+    /// Forgets every plan and the logins they hold, wiped (#96: the vault
+    /// was locked): starting one is refused with
+    /// [`PlanRefused::VaultLocked`]. Returns how many there were.
+    pub fn forget_for_lock(&mut self) -> usize {
+        self.locks += 1;
+        let dropped = self.plans.len();
+        for (id, _) in self.plans.drain(..) {
+            self.locked.push_back(id);
+        }
+        while self.locked.len() > MAX_KEPT_PLANS {
+            self.locked.pop_front();
+        }
+        dropped
     }
 
     /// How many plans are kept.

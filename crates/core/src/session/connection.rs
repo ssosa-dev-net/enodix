@@ -107,7 +107,16 @@ pub enum ConnectError {
     /// names it.
     #[error("{}", crate::job::login_question_refused(.0))]
     QuestionRefused(Box<LoginPrompt>),
+    /// The login kept for these connections was dropped when the vault was
+    /// locked (#96): the Files tab logs in again.
+    #[error("{VAULT_LOCKED_LOGIN}")]
+    VaultLocked,
 }
+
+/// Why a connection whose kept login was dropped by the vault's lock does
+/// not log in (#96).
+pub const VAULT_LOCKED_LOGIN: &str =
+    "the vault was locked, and the login kept for these transfers with it: unlock it and connect again";
 
 impl FileConnection {
     /// Starts opening a file connection to `target`, checking host keys

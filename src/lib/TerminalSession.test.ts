@@ -2588,6 +2588,93 @@ describe("a host whose address changed (#93)", () => {
   });
 });
 
+// #96: a reconnect whose stored login waits for the locked vault asks for
+// the master password in the pane; once unlocked, it reconnects.
+describe("a reconnect while the vault is locked (#96)", () => {
+  async function lockedTab() {
+    let refused = false;
+    shell.answer("session_reconnect", () => {
+      if (!refused) {
+        refused = true;
+        return Promise.reject({
+          reason:
+            "r1 logs in with a stored credential profile, and the vault is locked",
+          advice: "Type the master password to unlock the vault",
+          confirm: null,
+          locked: true,
+        });
+      }
+      return { consumer: 2, note: null };
+    });
+    const tab = await openTab();
+    await tab.connect();
+    tab.events.closed("the connection was lost");
+    await settle();
+    tab.press({ key: "Enter", code: "Enter", keyCode: 13 });
+    await settle();
+    return tab;
+  }
+
+  const card = () => document.querySelector("[data-vault-unlock-card]");
+  const password = () =>
+    document.querySelector<HTMLInputElement>(
+      "[name=vault-unlock-card-password]",
+    )!;
+  const unlock = () =>
+    document.querySelector<HTMLButtonElement>(
+      '[data-vault-unlock-card="unlock"]',
+    )!;
+
+  test("the master password is asked, and the unlock reconnects", async () => {
+    shell.answer("vault_unlock", () => undefined);
+    await lockedTab();
+    expect(card()?.textContent).toContain("the vault is locked");
+    expect(document.activeElement).toBe(password());
+
+    password().value = "the master";
+    password().dispatchEvent(new Event("input", { bubbles: true }));
+    await settle();
+    unlock().click();
+    await settle();
+    expect(shell.called("vault_unlock").map((call) => call.args)).toEqual([
+      { password: "the master" },
+    ]);
+    expect(shell.called("session_reconnect")).toHaveLength(2);
+    expect(card()).toBeNull();
+  });
+
+  test("a wrong password says so and does not reconnect", async () => {
+    shell.answer("vault_unlock", () =>
+      Promise.reject({
+        kind: "wrongPassword",
+        message: "the master password is wrong",
+      }),
+    );
+    await lockedTab();
+    password().value = "not it";
+    password().dispatchEvent(new Event("input", { bubbles: true }));
+    await settle();
+    unlock().click();
+    await settle();
+    expect(
+      document.querySelector("[data-vault-unlock-card-error]")?.textContent,
+    ).toBe("the master password is wrong");
+    expect(password().value).toBe("");
+    expect(shell.called("session_reconnect")).toHaveLength(1);
+  });
+
+  test("Not now leaves it closed and locked", async () => {
+    await lockedTab();
+    document
+      .querySelector<HTMLButtonElement>('[data-vault-unlock-card="cancel"]')!
+      .click();
+    await settle();
+    expect(card()).toBeNull();
+    expect(shell.called("vault_unlock")).toHaveLength(0);
+    expect(shell.called("session_reconnect")).toHaveLength(1);
+  });
+});
+
 // A keymap string and "send the next key as it is" (#101): the window
 // decides which key it is; the terminal types the string as keys (typed
 // input, in the writes typing is made of) and leaves a marked key to xterm.js.

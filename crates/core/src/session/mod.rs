@@ -146,6 +146,85 @@ impl SessionTarget {
             Self::Local(_) => Transport::Local,
         }
     }
+
+    /// The logins it holds, overwritten in memory where they are: every
+    /// password and key passphrase, the jump hosts' too.
+    fn wipe(&mut self) {
+        for auth in self.logins() {
+            auth.wipe();
+        }
+    }
+
+    /// The logins it holds dropped (#96): wiped, a password replaced by
+    /// asking for it while connecting (the username kept), a key's
+    /// passphrase by none (asked if the key needs one).
+    pub(crate) fn forget_secrets(&mut self) {
+        for auth in self.logins() {
+            auth.forget_secret();
+        }
+    }
+
+    /// Whether it holds a password or a key passphrase.
+    fn holds_secret(&mut self) -> bool {
+        self.logins().into_iter().any(|auth| {
+            matches!(
+                auth,
+                SshAuth::Password(_)
+                    | SshAuth::PrivateKey {
+                        passphrase: Some(_),
+                        ..
+                    }
+            )
+        })
+    }
+
+    fn logins(&mut self) -> Vec<&mut SshAuth> {
+        let (auth, jumps) = match self {
+            Self::Ssh(target) => (Some(&mut target.auth), &mut target.jump_hosts),
+            Self::Telnet(target) => (None, &mut target.jump_hosts),
+            Self::Serial(_) | Self::Local(_) => return Vec::new(),
+        };
+        auth.into_iter()
+            .chain(jumps.iter_mut().map(|jump| &mut jump.auth))
+            .collect()
+    }
+}
+
+impl SshTarget {
+    /// Its passwords and key passphrases (the jump hosts' too) overwritten
+    /// in memory, where they are (#96).
+    pub(crate) fn wipe(&mut self) {
+        self.auth.wipe();
+        for jump in &mut self.jump_hosts {
+            jump.auth.wipe();
+        }
+    }
+}
+
+impl SshAuth {
+    /// Its secret overwritten in memory, where it is.
+    fn wipe(&mut self) {
+        use zeroize::Zeroize;
+        match self {
+            Self::Password(password) => password.zeroize(),
+            Self::PrivateKey {
+                passphrase: Some(passphrase),
+                ..
+            } => passphrase.zeroize(),
+            _ => {}
+        }
+    }
+
+    /// Its secret wiped and dropped: a password becomes asking for it, a
+    /// passphrase none.
+    fn forget_secret(&mut self) {
+        self.wipe();
+        match self {
+            Self::Password(_) => *self = Self::Prompt,
+            Self::PrivateKey { passphrase, .. } => *passphrase = None,
+            _ => {}
+        }
+    }
 }
 
 /// How a session reaches its device.
@@ -979,6 +1058,10 @@ pub enum SessionError {
     /// [`SessionManager::input_room`] before writing much.
     #[error("the device is not taking input: more than 16 MiB waits to be sent")]
     InputFull,
+    /// The vault was locked while the session's login was being worked out
+    /// (#96): the login it read then is not kept.
+    #[error("the vault was locked while the login was being worked out: connect again")]
+    VaultLocked,
 }
 
 /// How [`SessionManager::open_with`] opens a session, beyond its target.
@@ -1032,6 +1115,8 @@ pub struct ConnectedSession {
     id: SessionId,
     /// That connection's events; once it has ended, reports go nowhere.
     events: mpsc::WeakUnboundedSender<SessionEvent>,
+    /// [`SessionManager::logins_generation`] when it started connecting.
+    logins_as_of: u64,
 }
 
 impl ConnectedSession {
@@ -1042,6 +1127,12 @@ impl ConnectedSession {
 
     pub fn id(&self) -> SessionId {
         self.id
+    }
+
+    /// Whether the vault was locked since this connection started (#96):
+    /// what was given to run once connected was read before the lock.
+    pub fn vault_locked_since_connecting(&self) -> bool {
+        self.manager.logins_generation() != self.logins_as_of
     }
 
     /// Tells the session's owner how its backup ended
@@ -1067,6 +1158,9 @@ struct Inner {
     /// The number the next connection of any session gets
     /// ([`SessionManager::connection`]).
     next_connection: AtomicU64,
+    /// How many times the kept logins were dropped
+    /// ([`SessionManager::forget_logins`]).
+    logins_forgotten: AtomicU64,
     output: OutputOptions,
     /// The host keys SSH sessions trust without asking.
     known_hosts: KnownHosts,
@@ -1130,6 +1224,14 @@ struct Entry {
     connection: u64,
     /// What its latest connection writes in ([`SessionManager::encoding`]).
     encoding: Encoding,
+}
+
+impl Drop for Entry {
+    /// The login kept for its reconnects is overwritten in memory, not only
+    /// let go (#96); a typed login in its origin wipes itself.
+    fn drop(&mut self) {
+        self.target.wipe();
+    }
 }
 
 /// What a duplicate keeps of the session it copies.
@@ -1204,6 +1306,7 @@ impl SessionManager {
             inner: Arc::new(Inner {
                 next_id: AtomicU64::new(0),
                 next_connection: AtomicU64::new(1),
+                logins_forgotten: AtomicU64::new(0),
                 output: options,
                 known_hosts,
                 serial_ports,
@@ -1309,7 +1412,46 @@ impl SessionManager {
         size: TerminalSize,
         options: OpenOptions,
     ) -> (SessionId, SessionEvents) {
-        self.add(target, options, None, None, None, size)
+        self.add(target, options, None, None, None, size, None)
+            .expect("unchecked")
+    }
+
+    /// [`Self::open_with`], refused with [`SessionError::VaultLocked`]
+    /// (and `target`'s login and `options` dropped, wiped) if the kept
+    /// logins were dropped since `as_of` ([`Self::logins_generation`], read
+    /// before `target` was worked out): a lock in between leaves no
+    /// password behind (#96).
+    ///
+    /// Must be called from within a Tokio runtime.
+    pub fn open_with_as_of(
+        &self,
+        target: SessionTarget,
+        size: TerminalSize,
+        options: OpenOptions,
+        as_of: u64,
+    ) -> Result<(SessionId, SessionEvents), SessionError> {
+        self.add(target, options, None, None, None, size, Some(as_of))
+    }
+
+    /// [`Self::open_host`], refused as [`Self::open_with_as_of`] is.
+    ///
+    /// Must be called from within a Tokio runtime.
+    pub fn open_host_as_of(
+        &self,
+        session: HostSession,
+        size: TerminalSize,
+        options: OpenOptions,
+        as_of: u64,
+    ) -> Result<(SessionId, SessionEvents), SessionError> {
+        self.add(
+            session.target,
+            options,
+            Some(session.origin),
+            None,
+            None,
+            size,
+            Some(as_of),
+        )
     }
 
     /// Like [`Self::open_with`], for a session to a workspace host worked
@@ -1332,7 +1474,9 @@ impl SessionManager {
             None,
             None,
             size,
+            None,
         )
+        .expect("unchecked")
     }
 
     /// How the session `id` (open or closed, until it is discarded) was
@@ -1376,11 +1520,22 @@ impl SessionManager {
             (entry.target.clone(), of)
         };
         // It carries jobs (the backup on login): never the agent.
-        Ok(self.add(target, OpenOptions::default(), None, Some(of), None, size))
+        Ok(self
+            .add(
+                target,
+                OpenOptions::default(),
+                None,
+                Some(of),
+                None,
+                size,
+                None,
+            )
+            .expect("unchecked"))
     }
 
     /// Adds a session and starts it; `copied`: the session it duplicates,
     /// whose answer about forwarding the agent it keeps.
+    #[allow(clippy::too_many_arguments)]
     fn add(
         &self,
         target: SessionTarget,
@@ -1389,11 +1544,19 @@ impl SessionManager {
         channel_of: Option<SessionId>,
         copied: Option<Copied>,
         size: TerminalSize,
-    ) -> (SessionId, SessionEvents) {
+        as_of: Option<u64>,
+    ) -> Result<(SessionId, SessionEvents), SessionError> {
+        // Under the sessions' lock, which `forget_logins` holds: no lock
+        // can come between the check and the keeping.
+        let mut sessions = self.inner.sessions();
+        if as_of.is_some_and(|as_of| as_of != self.logins_generation()) {
+            let mut target = target;
+            target.wipe();
+            return Err(SessionError::VaultLocked);
+        }
         let channel_agent = copied.is_some();
         let agent_answer = copied.and_then(|copied| copied.agent_answer);
         let id = SessionId(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
-        let mut sessions = self.inner.sessions();
         let parent = channel_of.and_then(|of| {
             open_session(&sessions, of)
                 .ok()
@@ -1416,7 +1579,7 @@ impl SessionManager {
         );
         let entry = sessions.get_mut(&id).expect("just added");
         let events = self.start(id, entry, size, parent);
-        (id, events)
+        Ok((id, events))
     }
 
     /// Opens a closed session again, to the same target with the same
@@ -1457,13 +1620,31 @@ impl SessionManager {
         size: TerminalSize,
         options: OpenOptions,
     ) -> Result<SessionEvents, SessionError> {
+        self.reconnect_host_checked(id, session, size, options, None)
+    }
+
+    fn reconnect_host_checked(
+        &self,
+        id: SessionId,
+        mut session: HostSession,
+        size: TerminalSize,
+        options: OpenOptions,
+        as_of: Option<u64>,
+    ) -> Result<SessionEvents, SessionError> {
+        // Under the sessions' lock, which `forget_logins` holds while it
+        // counts: no lock can come between the check and the keeping.
         let mut sessions = self.inner.sessions();
+        if as_of.is_some_and(|as_of| as_of != self.logins_generation()) {
+            session.target.wipe();
+            return Err(SessionError::VaultLocked);
+        }
         let entry = sessions.get(&id).ok_or(SessionError::NotFound)?;
         if entry.open.is_some() {
             return Err(SessionError::StillOpen);
         }
         let parent = parent_commands(&sessions, entry.channel_of);
         let entry = sessions.get_mut(&id).expect("just found");
+        entry.target.wipe();
         entry.target = session.target;
         // The ticket the user gave when the session opened (#151) names the
         // files of its later connections too.
@@ -1482,6 +1663,30 @@ impl SessionManager {
         }
         entry.origin = Some(session.origin);
         Ok(self.start(id, entry, size, parent))
+    }
+
+    /// [`Self::reconnect_host`], refused with [`SessionError::VaultLocked`]
+    /// (and `session`'s login wiped) if the kept logins were dropped since
+    /// `as_of` ([`Self::logins_generation`], read before `session` was
+    /// worked out): a lock in between leaves no password behind (#96).
+    ///
+    /// Must be called from within a Tokio runtime.
+    pub fn reconnect_host_as_of(
+        &self,
+        id: SessionId,
+        session: HostSession,
+        size: TerminalSize,
+        options: OpenOptions,
+        as_of: u64,
+    ) -> Result<SessionEvents, SessionError> {
+        self.reconnect_host_checked(id, session, size, options, Some(as_of))
+    }
+
+    /// How many times the kept logins were dropped so far
+    /// ([`Self::forget_logins`]): read it before working a login out, and
+    /// give it to [`Self::reconnect_host_as_of`].
+    pub fn logins_generation(&self) -> u64 {
+        self.inner.logins_forgotten.load(Ordering::SeqCst)
     }
 
     /// Opens a new session to the same target as the session `id` (open
@@ -1520,7 +1725,17 @@ impl SessionManager {
                 copied,
             )
         };
-        Ok(self.add(target, options, origin, channel_of, Some(copied), size))
+        Ok(self
+            .add(
+                target,
+                options,
+                origin,
+                channel_of,
+                Some(copied),
+                size,
+                None,
+            )
+            .expect("unchecked"))
     }
 
     /// The hosts of `moves` in the workspace at `root` have new ids (#99):
@@ -1558,9 +1773,47 @@ impl SessionManager {
     /// included) is dropped. Nothing happens if it is unknown.
     pub fn discard(&self, id: SessionId) {
         let entry = self.inner.sessions().remove(&id);
-        if let Some(SessionHandle { commands, .. }) = entry.and_then(|entry| entry.open) {
+        if let Some(SessionHandle { commands, .. }) = entry.and_then(|mut entry| entry.open.take())
+        {
             let _ = commands.send(Command::Close);
         }
+    }
+
+    /// Drops the logins every session keeps for its reconnects and
+    /// duplicates (#96: the vault was locked), open or closed: each password
+    /// and key passphrase is wiped from memory, and the typed logins of
+    /// sessions to workspace hosts and the login answers of telnet and
+    /// serial ones (#131) too, and what each does once connected (the
+    /// backup on login, which holds the profile's login and enable
+    /// secret). Open sessions stay connected. A
+    /// later reconnect works its login out again: from the host's profile
+    /// (which needs the vault unlocked: [`ReconnectRefused::VaultLocked`]),
+    /// or by asking for the password while connecting. Returns how many
+    /// sessions held one.
+    pub fn forget_logins(&self) -> usize {
+        let mut sessions = self.inner.sessions();
+        self.inner.logins_forgotten.fetch_add(1, Ordering::SeqCst);
+        sessions
+            .values_mut()
+            .map(|entry| {
+                let held = entry.target.holds_secret()
+                    | entry
+                        .origin
+                        .as_mut()
+                        .is_some_and(HostOrigin::forget_typed_password)
+                    | entry
+                        .origin
+                        .as_mut()
+                        .is_some_and(HostOrigin::forget_login_answers)
+                    // What is done once connected (the backup on login)
+                    // holds the profile's login and enable secret: a
+                    // reconnect made as before backs up no more.
+                    | entry.options.when_connected.take().is_some();
+                entry.target.forget_secrets();
+                held
+            })
+            .filter(|held| *held)
+            .count()
     }
 
     /// Starts the transport of the session `id` described by `entry`; a
@@ -1660,6 +1913,7 @@ impl SessionManager {
                 .and_then(|origin| origin.login_answers().cloned()),
             _ => None,
         };
+        let logins_as_of = self.logins_generation();
         let when_connected = entry.options.when_connected.clone().map(|hook| {
             let manager = manager.clone();
             Box::new(move |events: &mpsc::UnboundedSender<SessionEvent>| {
@@ -1668,6 +1922,7 @@ impl SessionManager {
                         manager: SessionManager { inner },
                         id,
                         events: events.downgrade(),
+                        logins_as_of,
                     });
                 }
             }) as OnConnected

@@ -377,6 +377,9 @@ pub struct FileBrowsers {
     plans: Mutex<HashMap<u64, folder::StoredPlan>>,
     runs: Mutex<HashMap<u64, folder::Run>>,
     next_plan: AtomicU64,
+    /// How many times the logins were dropped ([`Self::forget_logins`]):
+    /// a browser still logging in at a lock keeps nothing (#96).
+    locks: Arc<AtomicU64>,
 }
 
 impl FileBrowsers {
@@ -431,6 +434,42 @@ impl FileBrowsers {
         check: UploadCheck,
         moves: Vec<AddressChange>,
     ) -> (BrowserId, mpsc::UnboundedReceiver<BrowserEvent>) {
+        let as_of = self.locks();
+        self.open_checking_as_of(
+            host,
+            target,
+            known_hosts,
+            start,
+            platform,
+            check,
+            moves,
+            as_of,
+        )
+    }
+
+    /// How many times the logins were dropped so far
+    /// ([`Self::forget_logins`]): read it before working the target out,
+    /// and give it to [`Self::open_checking_as_of`].
+    pub fn locks(&self) -> u64 {
+        self.locks.load(Ordering::SeqCst)
+    }
+
+    /// [`Self::open_checking`], for a `target` worked out when
+    /// [`Self::locks`] was `as_of`: if the logins were dropped since (#96:
+    /// the vault was locked), the browser does not go on with it once its
+    /// login is made ([`VAULT_LOCKED_WHILE_LOGGING_IN`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_checking_as_of(
+        &self,
+        host: &str,
+        target: SshTarget,
+        known_hosts: KnownHosts,
+        start: Option<String>,
+        platform: Option<&PlatformDefinition>,
+        check: UploadCheck,
+        moves: Vec<AddressChange>,
+        as_of: u64,
+    ) -> (BrowserId, mpsc::UnboundedReceiver<BrowserEvent>) {
         let id = BrowserId(self.next.fetch_add(1, Ordering::Relaxed) + 1);
         let (events_tx, events) = mpsc::unbounded_channel();
         let (commands_tx, commands) = mpsc::unbounded_channel();
@@ -438,6 +477,8 @@ impl FileBrowsers {
         let asking = Arc::new(AtomicBool::new(false));
         let task = tokio::spawn(run(
             Run {
+                locks: self.locks.clone(),
+                as_of,
                 host: host.to_owned(),
                 transfers: self.transfers.clone(),
                 target,
@@ -546,6 +587,30 @@ impl FileBrowsers {
         self.transfers.close(host);
         self.hosts().remove(host);
         self.drop_after_cancelled(vec![host.to_owned()], slots);
+    }
+
+    /// Drops the logins kept for later connections (#96: the vault was
+    /// locked): an SCP-only browser's transfers are refused from now on
+    /// ([`super::VAULT_LOCKED_LOGIN`]) and its tab is told it lost its
+    /// login; a browser connected over SFTP stays connected.
+    pub fn forget_logins(&self) {
+        // First: a browser that keeps its link after this sees it.
+        self.locks.fetch_add(1, Ordering::SeqCst);
+        let links: Vec<Link> = self
+            .slots()
+            .values()
+            .filter_map(|slot| {
+                slot.open
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .link
+                    .clone()
+            })
+            .collect();
+        for link in links {
+            link.forget_login();
+        }
+        self.transfers.forget_logins();
     }
 
     /// Closes every browser and cancels every transfer (the window that
@@ -935,7 +1000,15 @@ struct Run {
     start: Option<String>,
     platform: Option<PlatformDefinition>,
     asking: Arc<AtomicBool>,
+    /// [`FileBrowsers::locks`], and its count when the browser opened.
+    locks: Arc<AtomicU64>,
+    as_of: u64,
 }
+
+/// Why a browser that was logging in when the vault was locked (#96) did
+/// not go on: the login it made had been read from the vault.
+pub const VAULT_LOCKED_WHILE_LOGGING_IN: &str =
+    "the vault was locked while this tab was logging in: unlock it and connect again";
 
 /// A browser's life: log in (passing questions out and answers in), start
 /// SFTP (or fall back to SCP, whose transfers then ask over the browser),
@@ -955,7 +1028,10 @@ async fn run(
         start,
         platform,
         asking,
+        locks,
+        as_of,
     } = run;
+    let locked = || locks.load(Ordering::SeqCst) != as_of;
     let send = |event| {
         let _ = events.send(event);
     };
@@ -987,11 +1063,23 @@ async fn run(
         }
     };
     drop(opening);
+    if locked() {
+        connection.close().await;
+        return send(BrowserEvent::Failed {
+            reason: VAULT_LOCKED_WHILE_LOGGING_IN.into(),
+        });
+    }
     let (connection, sftp) = match connection.start_files(platform.as_ref()).await {
         Ok(Files::Sftp { connection, sftp }) => (connection, sftp),
         Ok(Files::Scp(scp)) => {
             let reason = StartError::NoSftp(scp.no_sftp()).to_string();
             let hint = scp.hint().map(str::to_owned);
+            // A lock since the login began: the new `Scp` starts forgotten,
+            // before any transfer can connect with it.
+            let locked_before = locked();
+            if locked_before {
+                scp.forget_login();
+            }
             let link = Link::scp(Asking {
                 scp,
                 events: events.clone(),
@@ -999,12 +1087,22 @@ async fn run(
                 asking,
             });
             open.lock().unwrap_or_else(|e| e.into_inner()).link = Some(link.clone());
-            transfers.connect(&host, link);
-            return send(BrowserEvent::TransferOnly {
+            transfers.connect(&host, link.clone());
+            send(BrowserEvent::TransferOnly {
                 reason,
                 hint,
                 folder: start,
             });
+            if locked_before {
+                send(BrowserEvent::Lost {
+                    reason: super::VAULT_LOCKED_LOGIN.into(),
+                });
+            } else if locked() {
+                // A lock while the link was being kept: it may have missed
+                // it.
+                link.forget_login();
+            }
+            return;
         }
         Err(error) => {
             return send(BrowserEvent::Failed {
@@ -1070,6 +1168,16 @@ impl Connect for Asking {
         Box::pin(self.attended())
     }
 
+    fn forget_login(&self) {
+        if self.scp.login_forgotten() {
+            return;
+        }
+        self.scp.forget_login();
+        let _ = self.events.send(BrowserEvent::Lost {
+            reason: super::VAULT_LOCKED_LOGIN.into(),
+        });
+    }
+
     fn no_sftp(&self) -> Option<super::NoSftp> {
         Some(self.scp.no_sftp())
     }
@@ -1105,6 +1213,13 @@ impl Drop for Open<'_> {
 impl Asking {
     async fn attended(&self) -> Result<FileConnection, ConnectFailure> {
         let failed = |error: ConnectError| ConnectFailure::Failed(error.to_string());
+        // Declined, not failed: the link stays, so every transfer waiting
+        // is refused at once rather than left waiting for a new one.
+        if self.scp.login_forgotten() {
+            return Err(ConnectFailure::Declined(
+                ConnectError::VaultLocked.to_string(),
+            ));
+        }
         let mut commands = self.commands.lock().await;
         // What was sent while nothing was asked answers nothing now.
         loop {

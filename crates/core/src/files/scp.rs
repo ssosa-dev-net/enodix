@@ -42,7 +42,7 @@ use super::{
 };
 use crate::known_hosts::KnownHosts;
 use crate::platform::PlatformDefinition;
-use crate::session::SshTarget;
+use crate::session::{SessionTarget, SshTarget};
 
 /// The hint for IOS answering `Administratively disabled.`.
 const IOS_SCP_OFF: &str = "SCP is turned off on the device: turn it on with ip scp server enable";
@@ -607,7 +607,8 @@ impl FileConnection {
                 let junos = platform.is_some_and(|p| p.is_named("junos") || p.answers_to("junos"));
                 let (target, known_hosts) = self.opened_with();
                 let scp = Scp {
-                    target: target.clone(),
+                    target: std::sync::Mutex::new(target.clone()),
+                    forgotten: std::sync::atomic::AtomicBool::new(false),
                     known_hosts: known_hosts.clone(),
                     no_sftp,
                     hint: junos.then_some(JUNOS_NO_SFTP),
@@ -646,10 +647,25 @@ async fn why_not_written(answers: &mut Answers) -> ScpError {
 /// transfer, nothing held between them. It can send and fetch one file at
 /// a time and nothing else.
 pub struct Scp {
-    target: SshTarget,
+    /// The login each transfer's connection logs in with; wiped and
+    /// dropped by [`Scp::forget_login`] (#96).
+    target: std::sync::Mutex<SshTarget>,
+    /// The login was dropped when the vault was locked: no transfer
+    /// connects with this any more.
+    forgotten: std::sync::atomic::AtomicBool,
     known_hosts: KnownHosts,
     no_sftp: NoSftp,
     hint: Option<&'static str>,
+}
+
+impl Drop for Scp {
+    /// The login is overwritten in memory, not only let go (#96).
+    fn drop(&mut self) {
+        self.target
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .wipe();
+    }
 }
 
 impl Scp {
@@ -664,15 +680,49 @@ impl Scp {
         self.hint
     }
 
+    fn target(&self) -> SshTarget {
+        self.target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Wipes and drops the login its transfers connect with (#96: the
+    /// vault was locked): from now on they are refused with
+    /// [`ConnectError::VaultLocked`], and the tab logs in again.
+    pub fn forget_login(&self) {
+        self.forgotten
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut target = self
+            .target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        target.wipe();
+        let mut forgotten = SessionTarget::Ssh(target.clone());
+        forgotten.forget_secrets();
+        if let SessionTarget::Ssh(forgotten) = forgotten {
+            *target = forgotten;
+        }
+    }
+
+    /// Whether its login was dropped ([`Self::forget_login`]).
+    pub fn login_forgotten(&self) -> bool {
+        self.forgotten.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Opens a connection for one transfer, attended: a typed login is
     /// asked again each time.
     pub fn connect(&self) -> Opening {
-        FileConnection::open(self.target.clone(), self.known_hosts.clone())
+        FileConnection::open(self.target(), self.known_hosts.clone())
     }
 
-    /// Opens a connection for one transfer with nobody to ask.
+    /// Opens a connection for one transfer with nobody to ask; refused once
+    /// its login was dropped ([`Self::forget_login`]).
     pub async fn connect_unattended(&self) -> Result<FileConnection, ConnectError> {
-        FileConnection::open_unattended(self.target.clone(), self.known_hosts.clone()).await
+        if self.login_forgotten() {
+            return Err(ConnectError::VaultLocked);
+        }
+        FileConnection::open_unattended(self.target(), self.known_hosts.clone()).await
     }
 
     /// [`FileConnection::scp_send`] on a connection of its own, opened
@@ -711,7 +761,7 @@ impl Scp {
 impl std::fmt::Debug for Scp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Scp")
-            .field("host", &self.target.host)
+            .field("host", &self.target().host)
             .field("no_sftp", &self.no_sftp)
             .finish_non_exhaustive()
     }
