@@ -10,6 +10,12 @@
 //! device's own name: TLS runs inside the channel the last jump host
 //! opens to it.
 //!
+//! A CA file comes from the workspace, so whoever writes it could stand in
+//! the middle of the session: it is used only once the user approved that
+//! path with those contents (`approvals.json`, asked before connecting and
+//! again when the file changes), never from a network share, and never
+//! over a certificate the user remembered for the host.
+//!
 //! A certificate that leads to no trusted authority (self-signed, or
 //! signed by a private authority nobody named) is not refused outright,
 //! when no CA file is named: the session asks the user, as for an SSH host
@@ -21,7 +27,8 @@
 //! sent over a connection whose certificate was not accepted by rustls
 //! itself. A remembered certificate stands in for an authority and for
 //! the name: the same certificate is accepted again, whatever its names
-//! and dates; another one for that host and port is refused
+//! and dates; another one for that host and port is refused, whatever
+//! authority signed it
 //! ([`OpenError::CertificateChanged`]), never asked about, until the line
 //! is removed from the file. A certificate that a trusted authority did
 //! sign but that is wrong (another name, expired, revoked) is refused:
@@ -29,7 +36,7 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -42,7 +49,11 @@ use rustls::{
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use super::{ConnectStage, HostKeyQuestion, OpenError, QuestionId, TelnetTls};
+use super::{
+    CaAuthority, CaFileQuestion, ConnectStage, HostKeyAsker, HostKeyDecision, HostKeyQuestion,
+    OpenError, QuestionId, TelnetTls,
+};
+use crate::approvals::{Approvals, CaFileKey};
 use crate::known_hosts::{CertificateFingerprint, HostKey, KnownHosts};
 
 /// A byte stream to the device: a TCP socket, or a jump host's channel.
@@ -57,58 +68,188 @@ pub(super) type TlsStream = tokio_rustls::client::TlsStream<BoxedStream>;
 /// What [`HostKeyQuestion::key`] calls a TLS certificate.
 pub const CERTIFICATE_ALGORITHM: &str = "TLS certificate";
 
+/// What [`HostKeyQuestion::key`] calls a workspace's CA file.
+pub const CA_FILE_ALGORITHM: &str = "TLS CA file";
+
+/// The question asker, shared with the jump hosts' connections.
+pub(super) type SharedAsker = Arc<tokio::sync::Mutex<HostKeyAsker>>;
+
 /// What the device's certificate is checked against.
 pub(super) struct Trust {
     roots: Arc<RootCertStore>,
-    /// The CA file named, if one is: then nothing else is trusted, a
-    /// remembered certificate included, and the user is never asked.
+    /// The CA file named, if one is (and approved): its authorities stand
+    /// in for the system's, and the user is never asked about a
+    /// certificate.
     ca_file: Option<PathBuf>,
-    /// The certificate the user trusted for this host and port, if any.
+    /// The certificate the user trusted for this host and port, if any:
+    /// then that certificate alone is accepted, whatever authority signs
+    /// another one, a CA file's included.
     remembered: Option<CertificateFingerprint>,
+    /// Why the system's authorities could not be used, if they could not:
+    /// said in the question about a certificate.
+    roots_problem: Option<String>,
 }
 
 impl Trust {
-    /// The trust for `host` at `port`: the CA file's authorities, or the
-    /// system's and the certificate remembered for them.
+    /// The trust for `host` at `port`: the system's authorities, or a CA
+    /// file's once the user approved it (asked here, through `asker`, the
+    /// first time and whenever its contents change), and the certificate
+    /// remembered for them.
     pub(super) async fn of(
         options: &TelnetTls,
         known_hosts: &KnownHosts,
+        approvals: &Approvals,
         host: &str,
         port: u16,
+        asker: &SharedAsker,
     ) -> Result<Self, OpenError> {
-        let ca_file = options.ca_file.clone();
-        let file = ca_file.clone();
-        let roots = tokio::task::spawn_blocking(move || match file {
-            Some(file) => file_roots(&file),
-            None => Ok(system_roots()),
-        })
-        .await
-        .map_err(|error| OpenError::Tls(error.to_string()))??;
-        let remembered = match ca_file {
-            Some(_) => None,
-            None => known_hosts
-                .trusted_certificate(host, port)
-                .map_err(|error| OpenError::KnownHosts(error.to_string()))?,
+        let remembered = known_hosts
+            .trusted_certificate(host, port)
+            .map_err(|error| OpenError::KnownHosts(error.to_string()))?;
+        let Some(file) = options.ca_file.clone() else {
+            let system = tokio::task::spawn_blocking(system_roots)
+                .await
+                .map_err(|error| OpenError::Tls(error.to_string()))?;
+            return Ok(Self {
+                roots: system.roots.clone(),
+                ca_file: None,
+                remembered,
+                roots_problem: system.problem.clone(),
+            });
         };
+        refuse_network_path(&file)?;
+        let read = file.clone();
+        let (roots, authorities, digest) = tokio::task::spawn_blocking(move || file_roots(&read))
+            .await
+            .map_err(|error| OpenError::Tls(error.to_string()))??;
+        let key = CaFileKey {
+            path: file.display().to_string(),
+            sha256: digest.to_string(),
+        };
+        if !approvals.ca_file_approved(&key) {
+            let question = HostKeyQuestion {
+                id: QuestionId::default(),
+                host: host.to_owned(),
+                port,
+                key: HostKey {
+                    algorithm: CA_FILE_ALGORITHM.into(),
+                    fingerprint: digest.to_string(),
+                },
+                stored: Vec::new(),
+                certificate: None,
+                moved: None,
+                unvouched: false,
+                cannot_remember: None,
+                ca_file: Some(Box::new(CaFileQuestion {
+                    path: key.path.clone(),
+                    authorities,
+                })),
+                tls: None,
+            };
+            let decision = asker.lock().await.ask(question).await;
+            match decision {
+                Some(HostKeyDecision::TrustAndRemember) => {
+                    approvals.approve_ca_file(key).map_err(|error| {
+                        OpenError::Tls(format!(
+                            "the approval of the CA file could not be kept: {error}"
+                        ))
+                    })?;
+                }
+                Some(HostKeyDecision::TrustOnce) => {}
+                Some(HostKeyDecision::Cancel) | None => return Err(OpenError::CaFileNotApproved),
+            }
+        }
         Ok(Self {
             roots: Arc::new(roots),
-            ca_file,
+            ca_file: Some(file),
             remembered,
+            roots_problem: None,
         })
     }
 }
 
-/// The authorities the system trusts. One that cannot be read is left
-/// out; none at all leaves every certificate to the user's decision.
-fn system_roots() -> RootCertStore {
-    let found = rustls_native_certs::load_native_certs();
-    let mut roots = RootCertStore::empty();
-    roots.add_parsable_certificates(found.certs);
-    roots
+/// The authorities the system trusts, read once per run of the app.
+struct SystemRoots {
+    roots: Arc<RootCertStore>,
+    /// Why there are none, if there are none.
+    problem: Option<String>,
 }
 
-/// The authorities in the CA file `file`: PEM certificates, or one DER.
-fn file_roots(file: &Path) -> Result<RootCertStore, OpenError> {
+/// The system's authorities (read the first time; a blocking call). One
+/// that cannot be read is left out; none at all leaves every certificate
+/// to the user's decision, and the question says why.
+fn system_roots() -> &'static SystemRoots {
+    static SYSTEM: OnceLock<SystemRoots> = OnceLock::new();
+    SYSTEM.get_or_init(|| {
+        let found = rustls_native_certs::load_native_certs();
+        let mut roots = RootCertStore::empty();
+        roots.add_parsable_certificates(found.certs);
+        let problem = roots.is_empty().then(|| match found.errors.first() {
+            Some(error) => format!("could not be read ({error})"),
+            None => "is empty".to_owned(),
+        });
+        SystemRoots {
+            roots: Arc::new(roots),
+            problem,
+        }
+    })
+}
+
+/// Refuses a CA file on a network share before anything touches it:
+/// opening `\\server\share\...` (or a drive letter mapped to one) would
+/// have Windows sign in to that server with the user's account, which
+/// hands it a hash of their password (as serial port names are refused).
+/// Device paths (`\\?\`, `\\.\`) are refused with them.
+fn refuse_network_path(file: &Path) -> Result<(), OpenError> {
+    let text = file.to_string_lossy();
+    let shared = text.starts_with(r"\\") || text.starts_with("//") || remote_drive(file);
+    if shared {
+        return Err(OpenError::Tls(format!(
+            "cannot use the CA file {}: it is on a network share or a device path, and opening it \
+             there would sign in to that server with your account; copy it into the workspace \
+             or onto this computer",
+            file.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Whether `file` is on a drive letter mapped to a network share.
+#[cfg(windows)]
+fn remote_drive(file: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    /// `GetDriveTypeW`'s answer for a network drive.
+    const DRIVE_REMOTE: u32 = 4;
+    let Some(Component::Prefix(prefix)) = file.components().next() else {
+        return false;
+    };
+    let letter = match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,
+        // UNC and device forms: refused by their text already.
+        _ => return true,
+    };
+    let root: Vec<u16> = format!("{}:\\", char::from(letter))
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // SAFETY: `root` is a NUL-terminated wide string that outlives the call.
+    let kind = unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) };
+    kind == DRIVE_REMOTE
+}
+
+/// Whether `file` is on a drive letter mapped to a network share: there are
+/// none outside Windows (a network mount is a folder like any other).
+#[cfg(not(windows))]
+fn remote_drive(_file: &Path) -> bool {
+    false
+}
+
+/// The authorities in the CA file `file` (PEM certificates, or one DER),
+/// as the user is shown them, and the SHA-256 of the bytes read: the very
+/// bytes the authorities come from, so what is approved is what is used.
+fn file_roots(
+    file: &Path,
+) -> Result<(RootCertStore, Vec<CaAuthority>, CertificateFingerprint), OpenError> {
     let failed = |reason: String| {
         OpenError::Tls(format!(
             "cannot use the CA file {}: {reason}",
@@ -116,6 +257,7 @@ fn file_roots(file: &Path) -> Result<RootCertStore, OpenError> {
         ))
     };
     let bytes = std::fs::read(file).map_err(|error| failed(error.to_string()))?;
+    let digest = CertificateFingerprint::of(&bytes);
     let mut certificates: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&bytes)
         .filter_map(Result::ok)
         .collect();
@@ -123,11 +265,79 @@ fn file_roots(file: &Path) -> Result<RootCertStore, OpenError> {
         certificates.push(CertificateDer::from(bytes));
     }
     let mut roots = RootCertStore::empty();
-    let (added, _) = roots.add_parsable_certificates(certificates);
-    if added == 0 {
+    let mut authorities = Vec::new();
+    for certificate in certificates {
+        let subject = webpki::EndEntityCert::try_from(&certificate)
+            .map(|parsed| name_text(parsed.subject()))
+            .unwrap_or_default();
+        let fingerprint = CertificateFingerprint::of(&certificate).to_string();
+        if roots.add(certificate).is_ok() {
+            authorities.push(CaAuthority {
+                subject,
+                fingerprint,
+            });
+        }
+    }
+    if authorities.is_empty() {
         return Err(failed("it holds no certificate that can be read".into()));
     }
-    Ok(roots)
+    Ok((roots, authorities, digest))
+}
+
+/// One DER element at the start of `input`: its tag, its contents, and
+/// what follows it; `None` if it cannot be read.
+fn element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    let (&first, rest) = rest.split_first()?;
+    let (length, rest) = if first < 0x80 {
+        (usize::from(first), rest)
+    } else {
+        let count = usize::from(first & 0x7f);
+        if count == 0 || count > 4 || rest.len() < count {
+            return None;
+        }
+        let length = rest[..count]
+            .iter()
+            .fold(0usize, |length, byte| (length << 8) | usize::from(*byte));
+        (length, &rest[count..])
+    };
+    (rest.len() >= length).then(|| (tag, &rest[..length], &rest[length..]))
+}
+
+/// A certificate's subject (the contents of its name, as webpki gives
+/// them) as the user reads it: `CN=Lab CA, O=Example`, with the usual
+/// attributes only.
+fn name_text(mut name: &[u8]) -> String {
+    const SET: u8 = 0x31;
+    const SEQUENCE: u8 = 0x30;
+    const OID: u8 = 0x06;
+    let mut parts = Vec::new();
+    while let Some((SET, mut set, rest)) = element(name) {
+        name = rest;
+        while let Some((SEQUENCE, attribute, more)) = element(set) {
+            set = more;
+            let Some((OID, oid, value)) = element(attribute) else {
+                continue;
+            };
+            let label = match oid {
+                [0x55, 0x04, 0x03] => "CN",
+                [0x55, 0x04, 0x0a] => "O",
+                [0x55, 0x04, 0x0b] => "OU",
+                [0x55, 0x04, 0x07] => "L",
+                [0x55, 0x04, 0x08] => "ST",
+                [0x55, 0x04, 0x06] => "C",
+                _ => continue,
+            };
+            if let Some((_, text, _)) = element(value) {
+                parts.push(format!("{label}={}", String::from_utf8_lossy(text)));
+            }
+        }
+    }
+    if parts.is_empty() {
+        "(no name that can be shown)".to_owned()
+    } else {
+        parts.join(", ")
+    }
 }
 
 /// What the device presented, and why it was refused.
@@ -259,7 +469,9 @@ pub(super) async fn handshake(
         ))
     })?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let chains = if trust.roots.is_empty() {
+    // A remembered certificate is the only one accepted for the host: no
+    // authority vouches for another in its place.
+    let chains = if trust.roots.is_empty() || trust.remembered.is_some() {
         None
     } else {
         Some(
@@ -307,12 +519,6 @@ pub(super) async fn handshake(
 fn judge(refused: Refused, host: &str, port: u16, trust: &Trust) -> Failure {
     let presented = CertificateFingerprint::of(&refused.certificate);
     let reason = certificate_problem(&refused.error);
-    if let Some(file) = &trust.ca_file {
-        return Failure::Failed(OpenError::Tls(format!(
-            "the device's certificate is not valid ({reason}), checked against the CA file {}",
-            file.display()
-        )));
-    }
     if let Some(stored) = &trust.remembered {
         return Failure::Failed(OpenError::CertificateChanged {
             host: host.to_owned(),
@@ -320,6 +526,12 @@ fn judge(refused: Refused, host: &str, port: u16, trust: &Trust) -> Failure {
             stored: stored.to_string(),
             presented: presented.to_string(),
         });
+    }
+    if let Some(file) = &trust.ca_file {
+        return Failure::Failed(OpenError::Tls(format!(
+            "the device's certificate is not valid ({reason}), checked against the CA file {}",
+            file.display()
+        )));
     }
     if leads_to_authority(&refused, &trust.roots) {
         return Failure::Failed(OpenError::Tls(format!(
@@ -335,6 +547,12 @@ fn judge(refused: Refused, host: &str, port: u16, trust: &Trust) -> Failure {
     ) {
         let _ = write!(why, "; also, {reason}");
     }
+    if let Some(problem) = &trust.roots_problem {
+        let _ = write!(
+            why,
+            ". This computer's list of trusted certificate authorities {problem}, so no certificate could be checked against it"
+        );
+    }
     Failure::Untrusted(Box::new(HostKeyQuestion {
         id: QuestionId::default(),
         host: host.to_owned(),
@@ -348,6 +566,7 @@ fn judge(refused: Refused, host: &str, port: u16, trust: &Trust) -> Failure {
         moved: None,
         unvouched: false,
         cannot_remember: crate::known_hosts::not_rememberable(host).map(Into::into),
+        ca_file: None,
         tls: Some(why.into_boxed_str()),
     }))
 }

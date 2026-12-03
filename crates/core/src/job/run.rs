@@ -2091,6 +2091,12 @@ fn span(duration: Duration) -> String {
 /// Why a host whose key was not trusted failed.
 pub(crate) fn host_key_refused(question: &HostKeyQuestion) -> String {
     let at = format!("{} port {}", question.host, question.port);
+    if let Some(file) = &question.ca_file {
+        return format!(
+            "the workspace's TLS CA file {} for {at} is not approved on this computer; a job never approves one: connect once in a terminal to check and approve it",
+            file.path
+        );
+    }
     if let Some(why) = &question.tls {
         return format!(
             "the TLS certificate of {at} is not trusted ({}: {why}); a job never trusts a certificate: connect once in a terminal to check and trust it",

@@ -1028,8 +1028,12 @@ The device's certificate is checked before anything is sent:
 - **TLS CA file** (`tls_ca_file`) names a PEM file of your own certificate
   authorities, for console servers whose certificates a private authority
   signs: only those authorities are trusted for the host then. A relative
-  path is read from the workspace folder, so the file can live in the
-  workspace beside the hosts.
+  path is read from the workspace folder and must stay in it, so the file
+  can live in the workspace beside the hosts; a file on a network share is
+  refused. The first time it is used, and again whenever its contents
+  change, a card shows its path, its hash and the authorities in it:
+  **Approve and remember**, **Use once** or **Cancel**. A certificate you
+  remembered for the host still wins over the file.
 - A self-signed certificate, or one from an authority you did not name,
   shows a card over the pane: **Untrusted certificate for** the host and
   port, why it is not trusted, and its SHA-256 fingerprint. Compare the

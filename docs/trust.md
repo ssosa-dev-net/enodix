@@ -451,11 +451,28 @@ offer it (port 992 unless the host sets one). How the device is checked:
   jump host, TLS runs inside the SSH channel to the device, and the name
   checked is the device's, not the jump host's.
 - With a **TLS CA file** (`tls_ca_file`, on a host or a folder), the
-  certificate is checked against the authorities in that file instead, and
-  nothing else is trusted for the host: not the system's authorities, not a
-  certificate you trusted before. A relative path is read from the
-  workspace's folder, so anyone who can change the workspace can change
-  which authority is trusted, as they can change the host's address.
+  certificate is checked against the authorities in that file instead of
+  the system's. Whoever writes that file could stand in the middle of the
+  session and read it, the telnet password sent included, so the workspace
+  alone never decides it: the first time a CA file is used, a card shows
+  its full path, the SHA-256 of its contents, and the subject and
+  fingerprint of each authority in it, before anything is connected.
+  **Approve and remember** keeps the approval of that path with those
+  contents in `approvals.json`, like the workspace's other risky settings;
+  **Use once** uses it for this session; **Cancel** does not connect. When
+  the file changes (a `git pull`), you are asked again. A job never
+  approves a CA file; connect once in a terminal first.
+- A CA file on a network share (`\\server\share\...`, `//server/...`, a
+  `\\?\` or `\\.\` path, or on Windows a drive letter mapped to a share) is
+  refused before it is opened: opening it would sign in to that server with
+  your account and hand it a hash of your password, as with serial port
+  names. A relative path is read from the workspace's folder and must stay
+  in it: `..`, a drive or a root, or a symbolic link or junction on the way
+  is refused. A full path names a file on this computer, approved the same
+  way.
+- A certificate you trusted for the host before always wins over a CA
+  file: another certificate is refused as changed (below), even if an
+  approved authority signed it.
 - A certificate that leads to no trusted authority (a self-signed one, or
   one from a private authority you did not name) is shown to you before
   anything is sent: the card names the host and port, says why it is not
@@ -475,6 +492,20 @@ offer it (port 992 unless the host sets one). How the device is checked:
 - A certificate that a trusted authority signed but that is wrong (for
   another name, expired, revoked) is refused. There is no switch to ignore
   certificate errors.
+- The app can only tell that a trusted authority signed a certificate when
+  the device sends the chain up to it. A certificate for another name whose
+  device leaves its chain out looks like a self-signed one and reaches the
+  card. That is no worse than trusting a self-signed certificate on first
+  use: you are shown its fingerprint to check. In the same way, a device
+  whose certificate a trusted authority vouches for is not pinned: if that
+  check ever fails, the card that follows is trust on first use again, as a
+  fall back, not a sign that the device is safe.
+- The system's authorities are read once per run of the app. If none can be
+  read, or the store is empty, the card says so: every certificate then
+  reaches it, since none could be checked.
+- There is no **Forget certificate** action yet: to forget one, remove the
+  host's `[host]:port` line from `known_certificates` (the refusal of a
+  changed certificate names it).
 
 Revocation lists and OCSP are not checked.
 

@@ -109,3 +109,42 @@ test("an SSH host key is never shown as a certificate", async () => {
   await show(question);
   expect(target.querySelector("[data-tls-certificate]")).toBeNull();
 });
+
+test("a workspace's CA file is asked about with its path, hash and authorities, and Cancel has the keys (#133)", async () => {
+  const ondecide = await show({
+    ...question,
+    port: 992,
+    key: { algorithm: "TLS CA file", fingerprint: "SHA256:CA:FE" },
+    caFile: {
+      path: "C:/lab/certs/root.pem",
+      authorities: [
+        { subject: "CN=Lab root, O=Example", fingerprint: "SHA256:01:02" },
+        { subject: "CN=Lab issuing", fingerprint: "SHA256:03:04" },
+      ],
+    },
+  });
+  const card = target.querySelector("[data-ca-file]");
+  expect(card?.getAttribute("aria-label")).toBe("Workspace CA file");
+  expect(target.querySelector("[data-tls-certificate]")).toBeNull();
+  expect(target.querySelector("[data-ca-file-path]")?.textContent).toBe(
+    "C:/lab/certs/root.pem",
+  );
+  expect(
+    target.querySelector("[data-fingerprint=presented]")?.textContent,
+  ).toBe("SHA256:CA:FE");
+  const authorities = [
+    ...target.querySelectorAll("[data-ca-file-authority]"),
+  ].map((row) => row.textContent?.replace(/\s+/g, " ").trim());
+  expect(authorities).toEqual([
+    "CN=Lab root, O=Example SHA256:01:02",
+    "CN=Lab issuing SHA256:03:04",
+  ]);
+  expect(decision("trustOnce")?.textContent?.trim()).toBe("Use once");
+  expect(decision("trustAndRemember")?.textContent?.trim()).toBe(
+    "Approve and remember",
+  );
+  // Approving a CA file is never one Enter away.
+  expect(document.activeElement).toBe(decision("cancel"));
+  decision("trustAndRemember")!.click();
+  expect(ondecide).toHaveBeenCalledWith("trustAndRemember");
+});

@@ -348,6 +348,7 @@ impl client::Handler for Client {
             moved: None,
             unvouched: false,
             cannot_remember: crate::known_hosts::not_rememberable(&self.host).map(Into::into),
+            ca_file: None,
             tls: None,
         };
         let changed = question.changed();

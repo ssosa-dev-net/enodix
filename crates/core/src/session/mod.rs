@@ -679,6 +679,13 @@ pub struct HostKeyQuestion {
     /// connection.
     #[serde(rename = "cannotRemember")]
     pub cannot_remember: Option<Box<str>>,
+    /// The question is about the CA file a workspace names for a telnet
+    /// session over TLS (#133), not a key: its path and the authorities in
+    /// it. The key is then the file (algorithm `TLS CA file`, the SHA-256
+    /// of its contents). [`HostKeyDecision::TrustAndRemember`] approves the
+    /// file with these contents in `approvals.json`.
+    #[serde(rename = "caFile")]
+    pub ca_file: Option<Box<CaFileQuestion>>,
     /// The question is about a telnet session's TLS certificate (#133),
     /// not an SSH host key: why no trusted authority vouches for it. The
     /// key is then the certificate (algorithm `TLS certificate`) and its
@@ -693,6 +700,25 @@ impl HostKeyQuestion {
     pub fn changed(&self) -> bool {
         !self.stored.is_empty()
     }
+}
+
+/// A CA file a workspace names for telnet over TLS, as the user is asked
+/// about it (#133).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CaFileQuestion {
+    /// Its full path.
+    pub path: String,
+    /// The authorities it holds, in file order.
+    pub authorities: Vec<CaAuthority>,
+}
+
+/// A certificate authority of a CA file (#133).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CaAuthority {
+    /// Its subject, such as `CN=Lab CA, O=Example`.
+    pub subject: String,
+    /// The SHA-256 fingerprint of its certificate.
+    pub fingerprint: String,
 }
 
 /// The user's answer to a [`HostKeyQuestion`].
@@ -862,6 +888,10 @@ pub enum OpenError {
     /// device (#133).
     #[error("the device's TLS certificate was not trusted")]
     CertificateNotTrusted,
+    /// The user did not approve the CA file the workspace names for the
+    /// host (#133).
+    #[error("the workspace's TLS CA file was not approved")]
+    CaFileNotApproved,
     /// The device's TLS certificate is not the one the user trusted for
     /// this host and port, and no trusted authority vouches for the new
     /// one (#133): refused, never asked about.
@@ -1315,6 +1345,8 @@ struct Inner {
     serial_ports: Arc<dyn SerialPorts>,
     /// The hosts the user always forwards the agent to.
     agent_approvals: AgentApprovals,
+    /// The CA files of telnet over TLS the user approved (#133).
+    approvals: crate::approvals::Approvals,
     /// Every session not discarded, open or closed.
     sessions: Mutex<HashMap<SessionId, Entry>>,
     /// Which members the multi-send line being typed has reached (#118).
@@ -1505,6 +1537,7 @@ impl SessionManager {
                 known_hosts,
                 serial_ports,
                 agent_approvals: AgentApprovals::in_memory(),
+                approvals: crate::approvals::Approvals::in_memory(),
                 sessions: Mutex::default(),
                 group_line: Mutex::default(),
                 group_line_pause: GROUP_LINE_PAUSE,
@@ -1514,6 +1547,16 @@ impl SessionManager {
                 held_logins: Mutex::default(),
             }),
         }
+    }
+
+    /// The manager, with the approvals (`approvals.json`) a workspace's CA
+    /// file for telnet over TLS is checked against (#133); in memory, none
+    /// at first, unless set. Call it on a new manager, before cloning it.
+    pub fn with_approvals(mut self, approvals: crate::approvals::Approvals) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("set before the manager is shared")
+            .approvals = approvals;
+        self
     }
 
     /// This manager, keeping the hosts the user always forwards the agent
@@ -2156,6 +2199,7 @@ impl SessionManager {
         let manager = Arc::downgrade(&self.inner);
         let link_flow = flow.clone();
         let known_hosts = self.inner.known_hosts.clone();
+        let approvals = self.inner.approvals.clone();
         let serial_ports = self.inner.serial_ports.clone();
         // A terminal (or a reconnect) never opens a port a job holds (#134).
         let held_by_job = match &entry.target {
@@ -2280,10 +2324,10 @@ impl SessionManager {
                     ssh::run(target, known_hosts, &mut link).await
                 }
                 SessionTarget::Telnet(target) => {
-                    telnet::run(target, false, known_hosts, &mut link).await
+                    telnet::run(target, false, known_hosts, approvals, &mut link).await
                 }
                 SessionTarget::Raw(target) => {
-                    telnet::run(target, true, known_hosts, &mut link).await
+                    telnet::run(target, true, known_hosts, approvals, &mut link).await
                 }
                 SessionTarget::Serial(target) if held_by_job => {
                     CloseReason::Failed(OpenError::SerialPort {

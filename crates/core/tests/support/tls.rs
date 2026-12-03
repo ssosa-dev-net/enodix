@@ -58,8 +58,22 @@ impl Authority {
     /// A device certificate for `names`, signed by this authority; the
     /// chain the device sends ends with `chain` (intermediates).
     pub fn device(&self, names: &[&str], chain: &[&Authority]) -> Identity {
+        self.device_until(names, chain, false)
+    }
+
+    /// As [`Self::device`], a certificate that expired at the end of
+    /// 2020-01-01.
+    pub fn device_expired(&self, names: &[&str]) -> Identity {
+        self.device_until(names, &[], true)
+    }
+
+    fn device_until(&self, names: &[&str], chain: &[&Authority], expired: bool) -> Identity {
         let key = key();
         let mut params = CertificateParams::new(owned(names)).expect("the device's names");
+        if expired {
+            params.not_before = rcgen::date_time_ymd(2019, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2020, 1, 1);
+        }
         params
             .distinguished_name
             .push(DnType::CommonName, "test telnet device");
@@ -121,6 +135,34 @@ impl Identity {
         TlsAcceptor::from(Arc::new(config))
     }
 
+    /// A TLS server that presents `first` on its first connection, `then`
+    /// on every later one, as a device whose certificate was swapped
+    /// between two connections (someone in the middle of the second).
+    pub fn swapped(first: &Identity, then: &Identity) -> TlsAcceptor {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let certified = |identity: &Identity| {
+            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key.serialize_der()));
+            Arc::new(rustls::sign::CertifiedKey::new(
+                identity.certificates.clone(),
+                provider
+                    .key_provider
+                    .load_private_key(key)
+                    .expect("the key"),
+            ))
+        };
+        let resolver = Swapped {
+            first: certified(first),
+            then: certified(then),
+            served: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let config = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .expect("the protocol versions")
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(resolver));
+        TlsAcceptor::from(Arc::new(config))
+    }
+
     /// Its certificate's SHA-256 fingerprint as the app shows it:
     /// `SHA256:` and upper-case hexadecimal bytes, colon separated.
     pub fn fingerprint(&self) -> String {
@@ -128,6 +170,30 @@ impl Identity {
         let digest = sha2::Sha256::digest(&self.certificates[0]);
         let hex: Vec<String> = digest.iter().map(|byte| format!("{byte:02X}")).collect();
         format!("SHA256:{}", hex.join(":"))
+    }
+}
+
+/// The certificates of [`Identity::swapped`].
+#[derive(Debug)]
+struct Swapped {
+    first: Arc<rustls::sign::CertifiedKey>,
+    then: Arc<rustls::sign::CertifiedKey>,
+    served: std::sync::atomic::AtomicUsize,
+}
+
+impl rustls::server::ResolvesServerCert for Swapped {
+    fn resolve(
+        &self,
+        _hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let served = self
+            .served
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(if served == 0 {
+            self.first.clone()
+        } else {
+            self.then.clone()
+        })
     }
 }
 

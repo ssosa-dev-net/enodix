@@ -2,18 +2,23 @@
 //! TLS (`support::telnet`, certificates from `support::tls`): a chain to a
 //! named CA file, a certificate for another name, a self-signed one the
 //! user trusts (once, for good) or not, a changed one, a CA file that
-//! trusts only its own authorities, a device that speaks only TLS 1.1, a
-//! plain telnet port, and the way through a jump host. Observed as a user
+//! trusts only its own authorities and is asked about before it is used
+//! (and again when it changes), a remembered certificate a CA file cannot
+//! override, CA files on network shares or out of the workspace, a device
+//! that speaks only TLS 1.1, a plain telnet port, and the way through a
+//! jump host. Observed as a user
 //! would: the question asked, the state reached, the reason given, and
 //! whether the device ever finished a handshake.
 
 mod support;
 
 use std::fs;
+use std::path::Path;
 use std::time::Duration;
 
+use enodix_core::approvals::{Approvals, CaFileKey};
 use enodix_core::credentials::{
-    CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
+    CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, ProfileError, Profiles,
 };
 use enodix_core::known_hosts::{CertificateFingerprint, KnownHosts, CERTIFICATES_FILE_NAME};
 use enodix_core::session::{
@@ -24,7 +29,7 @@ use enodix_core::workspace::{HostId, Workspace};
 use support::raw::RawDevice;
 use support::telnet::{TestTelnetServer, USERNAME_PROMPT};
 use support::tls::{
-    self_signed, self_signed_expired, tls_1_1_server_hello, Authority, DEVICE_NAMES,
+    self_signed, self_signed_expired, tls_1_1_server_hello, Authority, Identity, DEVICE_NAMES,
 };
 use support::{next_host_key_question, next_state, output_ending_with, TestSshServer};
 use tempfile::TempDir;
@@ -71,6 +76,25 @@ fn tls_target(server: &TestTelnetServer, ca_file: Option<&std::path::Path>) -> T
 fn manager() -> (SessionManager, KnownHosts) {
     let known_hosts = KnownHosts::in_memory();
     (SessionManager::new(known_hosts.clone()), known_hosts)
+}
+
+/// The approval of the CA file `file` as it is now.
+fn approval(file: &Path) -> CaFileKey {
+    CaFileKey {
+        path: file.display().to_string(),
+        sha256: CertificateFingerprint::of(&fs::read(file).unwrap()).to_string(),
+    }
+}
+
+/// As [`manager`], with the CA files `files` approved as they are now.
+fn manager_approving(files: &[&Path]) -> (SessionManager, KnownHosts, Approvals) {
+    let approvals = Approvals::in_memory();
+    for file in files {
+        approvals.approve_ca_file(approval(file)).unwrap();
+    }
+    let known_hosts = KnownHosts::in_memory();
+    let manager = SessionManager::new(known_hosts.clone()).with_approvals(approvals.clone());
+    (manager, known_hosts, approvals)
 }
 
 fn open(manager: &SessionManager, target: TelnetTarget) -> (SessionId, SessionEvents) {
@@ -132,7 +156,8 @@ async fn a_chain_to_the_ca_file_connects_and_logs_in_with_the_name_checked() {
             ca_file: Some(workspace.root().join("certs/root.pem"))
         })
     );
-    let (manager, _) = manager();
+    let ca_file = target.tls.clone().and_then(|tls| tls.ca_file).unwrap();
+    let (manager, _, _) = manager_approving(&[&ca_file]);
     let (id, mut events) = connected(&manager, target).await;
     assert!(
         manager.encrypted(id).unwrap(),
@@ -179,7 +204,7 @@ async fn a_certificate_for_another_name_is_refused_without_a_question() {
     let ca_file = temp.path().join("root.pem");
     root.write_to(&ca_file);
 
-    let (manager, _) = manager();
+    let (manager, _, _) = manager_approving(&[&ca_file]);
     let error = refused(&manager, tls_target(&server, Some(&ca_file))).await;
     assert_eq!(
         error,
@@ -357,15 +382,7 @@ async fn a_ca_file_trusts_only_its_own_authorities() {
     let temp = TempDir::new().unwrap();
     let ca_file = temp.path().join("named.pem");
     named.write_to(&ca_file);
-    // Not even a certificate the user trusted before counts then.
-    let (manager, known_hosts) = manager();
-    known_hosts
-        .remember_certificate(
-            "127.0.0.1",
-            server.port(),
-            &CertificateFingerprint::parse(&device.fingerprint()).unwrap(),
-        )
-        .unwrap();
+    let (manager, _, _) = manager_approving(&[&ca_file]);
 
     let error = refused(&manager, tls_target(&server, Some(&ca_file))).await;
     assert_eq!(
@@ -483,12 +500,270 @@ async fn tls_goes_through_a_jump_host_with_the_device_name_checked() {
     assert_eq!(target.jump_hosts.len(), 1);
 
     // The bastion's host key is trusted as every test server's is.
-    let manager = support::manager();
+    let approvals = Approvals::in_memory();
+    approvals
+        .approve_ca_file(approval(&workspace.root().join("root.pem")))
+        .unwrap();
+    let manager = support::manager().with_approvals(approvals);
     let (id, mut events) = connected(&manager, target).await;
     assert_eq!(bastion.forwarded(), 1);
     assert_eq!(server.handshakes(), 1);
     assert!(manager.encrypted(id).unwrap());
     close(&manager, id, &mut events).await;
+}
+
+/// A CA file a workspace names is used only once the user approved it:
+/// asked about with its path, its authorities and its hash; cancelled, the
+/// session fails before any handshake; approved and remembered, it is not
+/// asked about again until its contents change (a `git pull`, say).
+#[tokio::test]
+async fn a_ca_file_is_asked_about_before_it_is_used_and_again_when_it_changes() {
+    let root = Authority::new("enodix test root");
+    let device = root.device(&DEVICE_NAMES, &[]);
+    let server = TestTelnetServer::start_tls(device.acceptor()).await;
+    let temp = TempDir::new().unwrap();
+    let ca_file = temp.path().join("root.pem");
+    root.write_to(&ca_file);
+    let (manager, _, approvals) = manager_approving(&[]);
+
+    let (id, mut events) = open(&manager, tls_target(&server, Some(&ca_file)));
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let question = next_host_key_question(&mut events).await;
+    assert_eq!(question.key.algorithm, "TLS CA file");
+    assert_eq!(question.key.fingerprint, approval(&ca_file).sha256);
+    let asked = question
+        .ca_file
+        .as_deref()
+        .expect("a question about the CA file");
+    assert_eq!(asked.path, ca_file.display().to_string());
+    assert_eq!(asked.authorities.len(), 1);
+    assert_eq!(asked.authorities[0].subject, "CN=enodix test root");
+    assert_eq!(
+        asked.authorities[0].fingerprint,
+        CertificateFingerprint::of(&root.der()).to_string()
+    );
+    assert_eq!(server.handshakes(), 0);
+    manager
+        .decide_host_key(id, HostKeyDecision::Cancel)
+        .unwrap();
+    assert_eq!(
+        next_state(&mut events).await,
+        SessionState::Closed(CloseReason::Failed(OpenError::CaFileNotApproved))
+    );
+    assert!(!approvals.ca_file_approved(&approval(&ca_file)));
+
+    let (id, mut events) = open(&manager, tls_target(&server, Some(&ca_file)));
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    next_host_key_question(&mut events).await;
+    manager
+        .decide_host_key(id, HostKeyDecision::TrustAndRemember)
+        .unwrap();
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    output_ending_with(&mut events, USERNAME_PROMPT).await;
+    close(&manager, id, &mut events).await;
+    assert!(approvals.ca_file_approved(&approval(&ca_file)));
+    let (id, mut events) = connected(&manager, tls_target(&server, Some(&ca_file))).await;
+    close(&manager, id, &mut events).await;
+
+    // Changed contents: asked again; used once, asked again the next time.
+    let mut changed = fs::read_to_string(&ca_file).unwrap();
+    changed.push_str(&Authority::new("someone else's root").pem());
+    fs::write(&ca_file, changed).unwrap();
+    for _ in 0..2 {
+        let (id, mut events) = open(&manager, tls_target(&server, Some(&ca_file)));
+        assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+        let question = next_host_key_question(&mut events).await;
+        let asked = question.ca_file.expect("a question about the CA file");
+        assert_eq!(
+            asked
+                .authorities
+                .iter()
+                .map(|authority| authority.subject.as_str())
+                .collect::<Vec<_>>(),
+            ["CN=enodix test root", "CN=someone else's root"]
+        );
+        manager
+            .decide_host_key(id, HostKeyDecision::TrustOnce)
+            .unwrap();
+        assert_eq!(next_state(&mut events).await, SessionState::Connected);
+        output_ending_with(&mut events, USERNAME_PROMPT).await;
+        close(&manager, id, &mut events).await;
+    }
+    assert!(!approvals.ca_file_approved(&approval(&ca_file)));
+}
+
+/// A certificate the user trusted for a host stands whatever a CA file
+/// says: another one, even signed by an approved CA file's authority, is
+/// refused as changed, never accepted in silence.
+#[tokio::test]
+async fn a_remembered_certificate_is_not_overridden_by_a_ca_file() {
+    let root = Authority::new("enodix test root");
+    let before = self_signed(&DEVICE_NAMES);
+    let now = root.device(&DEVICE_NAMES, &[]);
+    let server = TestTelnetServer::start_tls(now.acceptor()).await;
+    let temp = TempDir::new().unwrap();
+    let ca_file = temp.path().join("root.pem");
+    root.write_to(&ca_file);
+    let (manager, known_hosts, _) = manager_approving(&[&ca_file]);
+    known_hosts
+        .remember_certificate(
+            "127.0.0.1",
+            server.port(),
+            &CertificateFingerprint::parse(&before.fingerprint()).unwrap(),
+        )
+        .unwrap();
+
+    assert_eq!(
+        refused(&manager, tls_target(&server, Some(&ca_file))).await,
+        OpenError::CertificateChanged {
+            host: "127.0.0.1".into(),
+            port: server.port(),
+            stored: before.fingerprint(),
+            presented: now.fingerprint(),
+        }
+    );
+    assert_eq!(server.handshakes(), 0);
+}
+
+/// "Trust once" trusts the certificate shown, not the host: a device that
+/// presents another one on the connection that follows the answer is
+/// refused.
+#[tokio::test]
+async fn a_certificate_trusted_once_does_not_cover_another_one() {
+    let shown = self_signed(&DEVICE_NAMES);
+    let other = self_signed(&DEVICE_NAMES);
+    let server = TestTelnetServer::start_tls(Identity::swapped(&shown, &other)).await;
+    let (manager, known_hosts) = manager();
+
+    let (id, mut events) = open(&manager, tls_target(&server, None));
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let question = next_host_key_question(&mut events).await;
+    assert_eq!(question.key.fingerprint, shown.fingerprint());
+    manager
+        .decide_host_key(id, HostKeyDecision::TrustOnce)
+        .unwrap();
+    assert_eq!(
+        next_state(&mut events).await,
+        SessionState::Closed(CloseReason::Failed(OpenError::Tls(format!(
+            "the device presented another certificate ({}) when connected again than the one \
+             trusted ({}); the connection was refused",
+            other.fingerprint(),
+            shown.fingerprint()
+        ))))
+    );
+    assert_eq!(server.handshakes(), 0);
+    assert_eq!(
+        known_hosts
+            .trusted_certificate("127.0.0.1", server.port())
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn an_expired_certificate_from_the_ca_file_is_refused() {
+    let root = Authority::new("enodix test root");
+    let device = root.device_expired(&DEVICE_NAMES);
+    let server = TestTelnetServer::start_tls(device.acceptor()).await;
+    let temp = TempDir::new().unwrap();
+    let ca_file = temp.path().join("root.pem");
+    root.write_to(&ca_file);
+    let (manager, _, _) = manager_approving(&[&ca_file]);
+
+    let error = refused(&manager, tls_target(&server, Some(&ca_file))).await;
+    let OpenError::Tls(reason) = error else {
+        panic!("expected a TLS failure, got {error:?}");
+    };
+    assert!(reason.contains("expired on 2020-01-01"), "{reason}");
+    assert_eq!(server.handshakes(), 0);
+}
+
+/// With no CA file, a certificate for another name whose chain was left
+/// out cannot be told from a self-signed one: it reaches the question, as
+/// any certificate no system authority vouches for (`docs/trust.md`).
+#[tokio::test]
+async fn a_certificate_for_another_name_without_its_chain_reaches_the_question() {
+    let root = Authority::new("enodix test root");
+    let device = root.device(&["device.example"], &[]);
+    let server = TestTelnetServer::start_tls(device.acceptor()).await;
+    let (manager, _) = manager();
+
+    let (id, mut events) = open(&manager, tls_target(&server, None));
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let question = next_host_key_question(&mut events).await;
+    assert_eq!(question.key.algorithm, "TLS certificate");
+    assert_eq!(question.key.fingerprint, device.fingerprint());
+    manager
+        .decide_host_key(id, HostKeyDecision::Cancel)
+        .unwrap();
+    assert_eq!(
+        next_state(&mut events).await,
+        SessionState::Closed(CloseReason::Failed(OpenError::CertificateNotTrusted))
+    );
+}
+
+/// A CA file on a network share is refused before it is opened: opening
+/// it would sign in to that server with the user's account.
+#[tokio::test]
+async fn a_ca_file_on_a_network_share_is_refused_unread() {
+    let device = self_signed(&DEVICE_NAMES);
+    let server = TestTelnetServer::start_tls(device.acceptor()).await;
+    let (manager, _) = manager();
+    for shared in [r"\\192.0.2.1\share\ca.pem", "//192.0.2.1/share/ca.pem"] {
+        let error = refused(&manager, tls_target(&server, Some(Path::new(shared)))).await;
+        let OpenError::Tls(reason) = error else {
+            panic!("expected a TLS failure, got {error:?}");
+        };
+        assert!(
+            reason.starts_with(&format!(
+                "cannot use the CA file {shared}: it is on a network share"
+            )),
+            "{reason}"
+        );
+    }
+    assert_eq!(server.handshakes(), 0);
+}
+
+/// A workspace's relative CA file stays in the workspace folder: `..` and
+/// links that could lead out of it are refused.
+#[test]
+fn a_ca_file_out_of_the_workspace_is_refused() {
+    let (temp, workspace) = workspace(&[
+        (
+            "up.yaml",
+            "address: 192.0.2.1\nprotocol: telnet\ntelnet_tls: true\ntls_ca_file: ../outside.pem\n"
+                .into(),
+        ),
+        (
+            "linked.yaml",
+            "address: 192.0.2.2\nprotocol: telnet\ntelnet_tls: true\ntls_ca_file: certs/root.pem\n"
+                .into(),
+        ),
+    ]);
+    let invalid = |id: &str| match Profiles::new(&MemoryStore::new(), &workspace)
+        .telnet_target(&HostId::new(id))
+    {
+        Err(ProfileError::Invalid(reason)) => reason,
+        other => panic!("expected the CA file to be refused, got {other:?}"),
+    };
+    let reason = invalid("up.yaml");
+    assert!(
+        reason.ends_with("leads out of the workspace folder"),
+        "{reason}"
+    );
+
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_dir(&outside, workspace.root().join("certs"));
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&outside, workspace.root().join("certs"));
+    if linked.is_err() {
+        // Windows lets only an administrator, or developer mode, make one.
+        return;
+    }
+    let reason = invalid("linked.yaml");
+    assert!(reason.contains("goes through a link"), "{reason}");
 }
 
 #[test]

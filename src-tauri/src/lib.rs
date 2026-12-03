@@ -6070,8 +6070,11 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                     ports,
                 ),
             };
-            let manager =
-                manager.with_agent_approvals(AgentApprovals::in_data_folder(&data_folder));
+            let manager = manager
+                .with_agent_approvals(AgentApprovals::in_data_folder(&data_folder))
+                // A workspace's CA file for telnet over TLS is approved
+                // in approvals.json (#133).
+                .with_approvals(Approvals::in_data_folder(&data_folder));
             // Anti-idle strings are never sent to a multi-send member (#111).
             let tabs = Tabs::new();
             tabs.lock().share_group_with(manager.multi_send_sessions());

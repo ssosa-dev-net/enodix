@@ -2665,7 +2665,11 @@ Part 1 of #133. Part 2 (telnet over TLS) is the next section.
   the inventory export and `origin.rs`. `ResolvedHost::telnet_target` sets
   `TelnetTarget::tls: Option<TelnetTls { ca_file }>` with the path as
   written; `Profiles::telnet_target` joins a relative one to the workspace
-  root. Every `TelnetTarget` literal now names `tls`.
+  root and keeps it there (`credentials::inside_workspace`: only plain
+  names, no `..`, root or drive, no part a symbolic link or junction
+  (`symlink_metadata`); refused as `ProfileError::Invalid("{id}: the TLS
+  CA file ... leads out of the workspace folder" / "goes through a
+  link ...")`). Every `TelnetTarget` literal now names `tls`.
 - **Transport.** `session/tls.rs`; `telnet::connect` opens the jump chain
   once (`ssh::open_jump_chain` now takes the asker shared,
   `Arc<tokio::sync::Mutex<HostKeyAsker>>`), then `open` gives a boxed stream
@@ -2675,17 +2679,40 @@ Part 1 of #133. Part 2 (telnet over TLS) is the next section.
   device's own name). The telnet state machine then runs unchanged over
   the TLS halves. Handshake timeout: the connect timeout,
   `ConnectStage::Tls`.
-- **Trust.** `tls::Trust::of`: roots from `rustls-native-certs` (every
-  connection, on a blocking thread) or from the CA file only (PEM, else one
-  DER; none readable: `OpenError::Tls("cannot use the CA file ...")`), plus
-  the remembered fingerprint (not with a CA file). The custom
+- **CA file approval (security review of the first version).** A
+  workspace's CA file replaces the user's trust, so a teammate's commit
+  could otherwise stand in the middle of console sessions. `Trust::of`
+  (with `SessionManager::with_approvals`, `approvals.json` in the app; in
+  memory by default) first refuses a network or device path unread
+  (`refuse_network_path`: text starting `\\` or `//`, and on Windows a
+  drive letter `GetDriveTypeW` calls remote), reads the file once
+  (`file_roots`: roots, each authority's subject (`name_text`, a small DER
+  name reader) and fingerprint, the SHA-256 of the bytes read), and unless
+  `Approvals::ca_file_approved(CaFileKey { path, sha256 })` asks a
+  `HostKeyQuestion` with `ca_file: Some(CaFileQuestion { path,
+  authorities })`, `key.algorithm` `TLS CA file`, fingerprint the contents'
+  hash, before any connection. Trust and remember: `approve_ca_file`
+  (replaces the path's earlier approval, so changed contents ask again);
+  Trust once: this session; Cancel: `OpenError::CaFileNotApproved`. A job
+  never approves one (`host_key_refused`'s CA-file wording).
+  `HostKeyCheck.svelte`'s CA-file variant: `data-ca-file`,
+  `data-ca-file-path`, `data-ca-file-authority` rows, Use once / Approve
+  and remember, Cancel focused.
+- **Trust.** `tls::Trust::of`: the system roots from `rustls-native-certs`,
+  read once per run (`system_roots`, a `OnceLock`); when none can be read
+  or the store is empty, `roots_problem` says so in the certificate
+  question's `tls` text. Or the CA file's roots only (PEM, else one DER;
+  none readable: `OpenError::Tls("cannot use the CA file ...")`). The
+  remembered fingerprint always: a pin wins over any CA, a CA file's
+  included (no chain check is offered then: another certificate is
+  `CertificateChanged`, never accepted in silence). The custom
   `ServerCertVerifier` asks `WebPkiServerVerifier` first (chain, dates,
   name), then accepts a certificate whose SHA-256 is remembered or trusted
   once; signatures through `rustls::crypto::verify_tls1x_signature`. A
   refusal is noted (certificate, intermediates, error) and judged after the
-  handshake fails: CA file named, refused (`OpenError::Tls`); a remembered
-  one differs, `OpenError::CertificateChanged { host, port, stored,
-  presented }` (advice names `[host]:port` and `known_certificates`); the
+  handshake fails: a remembered one differs, `OpenError::CertificateChanged
+  { host, port, stored, presented }` (advice names `[host]:port` and
+  `known_certificates`); CA file named, refused (`OpenError::Tls`); the
   certificate or an intermediate issued by a root the store holds
   (`leads_to_authority`, issuer bytes compared with `rustls-webpki`'s
   `EndEntityCert::issuer`), refused with the reason (wrong name, expired,
@@ -2704,8 +2731,9 @@ Part 1 of #133. Part 2 (telnet over TLS) is the next section.
   lines `[host]:port SHA256:..`, comments kept, its own `.lock` and the same
   locking and atomic write as `known_hosts` (`SaveLock`, `read`,
   `write_atomically` reused). A line for the host that cannot be read is an
-  error. In memory for `KnownHosts::in_memory`. No forget command: the
-  advice says which line to remove.
+  error. In memory for `KnownHosts::in_memory`. No forget command (not
+  small: the shell, the host details and a store edit), left as a known
+  limit: the advice and `docs/trust.md` say which line to remove.
 - **Everything else.** `SessionTarget::encrypted()` is true for telnet over
   TLS (no Unencrypted marker); `PlannedHost::tls` keeps job pre-flight from
   marking it; a job cancels the certificate question with
@@ -2722,9 +2750,16 @@ Part 1 of #133. Part 2 (telnet over TLS) is the next section.
   asked again, expired self-signed asked with its date, changed refused
   with its advice, a CA file trusts only its own, unreadable and empty CA
   files, TLS 1.1 refused, a plain telnet port, through a jump host with the
-  device's name checked, the `known_certificates` file);
+  device's name checked, the `known_certificates` file; after the review:
+  the CA-file question (path, subject, fingerprints, Cancel, remembered,
+  asked again when changed), a pin not overridden by an approved CA file,
+  Trust once then another certificate on the reconnect (`Identity::
+  swapped`), an expired certificate from the CA file, a stripped chain for
+  another name reaching the question, network paths refused unread, `..`
+  and links refused (the link case returns early where Windows will not
+  make one));
   `known_hosts::certificates` unit test (fingerprint form);
-  `HostKeyCheck.test.ts` (the certificate card). Support:
+  `HostKeyCheck.test.ts` (the certificate and CA-file cards). Support:
   `tests/support/tls.rs` (rcgen at run time), `TestTelnetServer::start_tls`
   / `start_tls_on` and `handshakes()`. Smoke: the example server's
   `--telnet-tls` (22731, self-signed), the host editor's two rows, the

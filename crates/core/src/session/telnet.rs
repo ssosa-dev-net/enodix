@@ -130,11 +130,12 @@ pub(super) async fn run(
     target: TelnetTarget,
     raw: bool,
     known_hosts: KnownHosts,
+    approvals: crate::approvals::Approvals,
     link: &mut Link,
 ) -> CloseReason {
     let (prompter, asker, replies) = link.askers();
     let connected = tokio::select! {
-        connected = connect(&target, &known_hosts, prompter, asker) => connected,
+        connected = connect(&target, &known_hosts, &approvals, prompter, asker) => connected,
         () = link.close_requested(&replies) => return CloseReason::ClosedLocally,
     };
     let (mut reader, writer, jumps) = match connected {
@@ -331,6 +332,7 @@ pub(super) async fn run(
 async fn connect(
     target: &TelnetTarget,
     known_hosts: &KnownHosts,
+    approvals: &crate::approvals::Approvals,
     prompter: super::Prompter,
     asker: super::HostKeyAsker,
 ) -> Result<(Reader, Writer, Option<JumpConnections>), OpenError> {
@@ -344,7 +346,15 @@ async fn connect(
         let (reader, writer) = tokio::io::split(open(target, jumps.as_ref()).await?);
         return Ok((Box::new(reader), Box::new(writer), jumps));
     };
-    let trust = tls::Trust::of(options, known_hosts, &target.host, target.port).await?;
+    let trust = tls::Trust::of(
+        options,
+        known_hosts,
+        approvals,
+        &target.host,
+        target.port,
+        &asker,
+    )
+    .await?;
     let stream = open(target, jumps.as_ref()).await?;
     let question = match tls::handshake(
         stream,
