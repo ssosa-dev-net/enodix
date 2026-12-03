@@ -31,6 +31,18 @@ export function setUnsavedEdit(host: string, dirty: boolean) {
   else delete unsaved[host];
 }
 
+/** How many hosts' Files tabs have unsaved edits. */
+export function unsavedEdits(): number {
+  return Object.keys(unsaved).length;
+}
+
+/** "1 file open in an editor has unsaved changes", "2 files ... have". */
+export function unsavedEditsText(count: number): string {
+  return count === 1
+    ? "1 file open in an editor has unsaved changes"
+    : `${count} files open in editors have unsaved changes`;
+}
+
 /** Whether `host`'s Files tab has unsaved edits. */
 export function unsavedEdit(host: string): boolean {
   return unsaved[host] === true;

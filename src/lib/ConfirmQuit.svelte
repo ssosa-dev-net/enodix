@@ -3,7 +3,7 @@
   // windows (#88), Files tabs' transfers run or wait (#106), or jobs run
   // (#124): asked once, then every window closes.
   import { onMount } from "svelte";
-  import { transfersText } from "./fileTransfers.svelte";
+  import { transfersText, unsavedEditsText } from "./fileTransfers.svelte";
   import { inSessionWindows } from "./windows";
 
   interface Props {
@@ -17,6 +17,9 @@
     transfers?: number;
     /** How many jobs run, in every workspace: closing cancels them. */
     jobs?: number;
+    /** How many Files tabs hold edited text not saved (#167): closing drops
+     * it. */
+    edits?: number;
     onquit: () => void;
     oncancel: () => void;
   }
@@ -27,6 +30,7 @@
     elsewhere,
     transfers = 0,
     jobs = 0,
+    edits = 0,
     onquit,
     oncancel,
   }: Props = $props();
@@ -56,6 +60,7 @@
       ? ""
       : `${transfersText(transfers)} ${transfers === 1 ? "is" : "are"} running or waiting in Files tabs`,
   );
+  const unsaved = $derived(edits === 0 ? "" : unsavedEditsText(edits));
   const running = $derived(
     jobs === 0
       ? ""
@@ -75,6 +80,7 @@
     [
       live === 0 ? "" : live === 1 ? "ends the session" : "ends the sessions",
       cancelled ? `cancels ${cancelled}` : "",
+      edits === 0 ? "" : "drops the unsaved text",
     ]
       .filter(Boolean)
       .join(", "),
@@ -100,8 +106,9 @@
     <p
       data-quit-transfers={transfers || undefined}
       data-quit-jobs={jobs || undefined}
+      data-quit-edits={edits || undefined}
     >
-      {[open, moving, running].filter(Boolean).join("; ")}. Closing
+      {[open, moving, running, unsaved].filter(Boolean).join("; ")}. Closing
       {ends} and closes every window.
     </p>
     <div class="actions">

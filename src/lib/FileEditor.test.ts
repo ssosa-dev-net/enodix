@@ -7,6 +7,7 @@ import { flushSync, mount, unmount } from "svelte";
 import type { Channel } from "@tauri-apps/api/core";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import FilesTab from "./FilesTab.svelte";
+import FileEditor from "./FileEditor.svelte";
 import { profiles } from "./profiles.svelte";
 import { unsavedEdit } from "./fileTransfers.svelte";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
@@ -293,4 +294,39 @@ test("a clean editor closes without asking", async () => {
   await openEditor();
   await click("[data-files-editor-action=close]");
   expect(target.querySelector("[data-files-editor]")).toBeNull();
+});
+
+test("on a production host Save asks first, Cancel focused, and writes only on Save", async () => {
+  shown = mount(FileEditor, {
+    target,
+    props: {
+      browser: 1,
+      path: "/flash/running.cfg",
+      host: "r1",
+      production: true,
+      onclose: () => {},
+    },
+  });
+  await settle();
+  flushSync();
+  await type("mine" + String.fromCharCode(10));
+  await click("[data-files-editor-action=save]");
+  expect(question()).toBe("production");
+  expect(
+    target
+      .querySelector("[data-files-editor-question]")!
+      .getAttribute("data-environment"),
+  ).toBe("production");
+  expect(
+    document.activeElement?.getAttribute("data-files-editor-confirm"),
+  ).toBe("cancel");
+  expect(shell.called("files_edit_save")).toHaveLength(0);
+
+  await click("[data-files-editor-confirm=cancel]");
+  expect(question()).toBeNull();
+  expect(shell.called("files_edit_save")).toHaveLength(0);
+
+  await click("[data-files-editor-action=save]");
+  await click("[data-files-editor-confirm=confirm]");
+  expect(shell.called("files_edit_save")).toHaveLength(1);
 });

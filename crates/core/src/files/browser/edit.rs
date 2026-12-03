@@ -288,7 +288,12 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Result<Self, EditError> {
         let path = std::env::temp_dir().join(format!("enodix-edit-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path).map_err(|error| {
+        // Only its owner reaches the file in transit: 0700 on Unix; on
+        // Windows the temp folder is already in the user's profile.
+        let mut folder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+        folder.recursive(true).create(&path).map_err(|error| {
             EditError::Transfer(format!("could not make a scratch folder: {error}"))
         })?;
         Ok(Self(path))
@@ -422,7 +427,9 @@ impl FileBrowsers {
     }
 
     /// Why the file on the device is not the one opened as `opened`, when
-    /// it is not.
+    /// it is not. Over SFTP this is size and modified time (whole seconds):
+    /// a change that keeps the size and lands in the same second as the
+    /// open is missed.
     async fn changed_since(
         &self,
         id: BrowserId,
@@ -440,7 +447,10 @@ impl FileBrowsers {
                         opened.size
                     )));
                 }
-                if seconds(&entry) != opened.modified {
+                // A version with no modified time (the stat after a save
+                // failed, or the device does not say) is judged by size
+                // alone, never called changed for want of one.
+                if opened.modified.is_some() && seconds(&entry) != opened.modified {
                     return Ok(Some(
                         "its modified time on the device is not the one it had when you opened it"
                             .into(),

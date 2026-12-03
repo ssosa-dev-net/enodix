@@ -12624,6 +12624,21 @@ async function fileTransfers({
       async () => !(await exists("[data-confirm-close]")),
     );
     if (!(await exists(editorText))) fail("Cancel closed the editor");
+    // So does closing the main window (#167); Cancel keeps the text.
+    await closeWithButton(evaluate);
+    const quitText = await until("the quit question for unsaved text", () =>
+      evaluate(
+        `document.querySelector("[data-confirm-quit]")?.textContent ?? null`,
+      ),
+    );
+    if (!/unsaved changes/.test(quitText))
+      fail(`the quit question does not name the unsaved text: ${quitText}`);
+    await mouseClick(evaluate, "[data-quit=cancel]");
+    await until(
+      "the quit question gone",
+      async () => !(await exists("[data-confirm-quit]")),
+    );
+    if (!(await exists(editorText))) fail("Cancel on quit closed the editor");
     await clickOn(`${editor} [data-files-editor-action=close]`);
     await until("the discard question", () => exists(editorQuestion));
     await clickOn(`${editorQuestion} [data-files-editor-confirm=cancel]`);

@@ -33,7 +33,11 @@
     settleUnsavedSnippets,
     snippetsWithUnsaved,
   } from "./lib/snippetDrafts.svelte";
-  import { activeTransfers, unsavedEdit } from "./lib/fileTransfers.svelte";
+  import {
+    activeTransfers,
+    unsavedEdit,
+    unsavedEdits,
+  } from "./lib/fileTransfers.svelte";
   import { addressBesides, hostConnection } from "./lib/hostConnect";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import CredentialsPrompt from "./lib/CredentialsPrompt.svelte";
@@ -360,6 +364,8 @@
     elsewhere: number;
     /** Transfers the Files tabs have running or waiting (#106). */
     transfers: number;
+    /** Files tabs with edited text not saved (#167). */
+    edits: number;
     decide: (choice: "keep" | "close" | "cancel") => void;
   } | null>(null);
   /** A folder of other things waiting for the user's yes before it
@@ -1842,6 +1848,7 @@
     elsewhere: number;
     transfers: number;
     jobs: number;
+    edits: number;
   } | null>(null);
 
   // Closing the main window (its Close button, Alt+F4, the taskbar) closes
@@ -1867,8 +1874,10 @@
     const transfers = activeTransfers();
     // Jobs of every workspace: the shell keeps them all.
     const jobs = runningCount() + runningCount(true);
-    if (live + transfers + jobs === 0) await closeMainWindow();
-    else quitting = { live, elsewhere, transfers, jobs };
+    // And the text edited in a Files tab and not saved (#167).
+    const edits = unsavedEdits();
+    if (live + transfers + jobs + edits === 0) await closeMainWindow();
+    else quitting = { live, elsewhere, transfers, jobs, edits };
   });
 
   // Changes from outside the app (a git pull) show without a restart. The
@@ -1940,14 +1949,16 @@
     const elsewhere = current ? await liveInSessionWindows(current.root) : 0;
     // Files tabs close with the workspace, cancelling their transfers.
     const transfers = current ? activeTransfers() : 0;
+    const edits = current ? unsavedEdits() : 0;
     let choice: "keep" | "close" | "cancel" = "keep";
-    if (current && live.length + elsewhere + transfers > 0) {
+    if (current && live.length + elsewhere + transfers + edits > 0) {
       choice = await new Promise((decide) => {
         switching = {
           from: current.tree.name,
           live: live.length + elsewhere,
           elsewhere,
           transfers,
+          edits,
           decide,
         };
       });
@@ -3393,13 +3404,14 @@
 {/if}
 
 {#if quitting}
-  {@const { live, elsewhere, transfers, jobs } = quitting}
+  {@const { live, elsewhere, transfers, jobs, edits } = quitting}
   <ConfirmQuit
     product={name}
     {live}
     {elsewhere}
     {transfers}
     {jobs}
+    {edits}
     onquit={() => void closeMainWindow()}
     oncancel={() => {
       quitting = null;
@@ -3409,12 +3421,13 @@
 {/if}
 
 {#if switching}
-  {@const { from, live, elsewhere, transfers, decide } = switching}
+  {@const { from, live, elsewhere, transfers, edits, decide } = switching}
   <ConfirmSwitch
     {from}
     {live}
     {elsewhere}
     {transfers}
+    {edits}
     onkeep={() => decide("keep")}
     onclosesessions={() => decide("close")}
     oncancel={() => decide("cancel")}

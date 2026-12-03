@@ -63,7 +63,7 @@ hidden files included, each with its size, time and permissions.
   nothing is written until you say **Overwrite**. A production host asks
   before every Save. A permission denied or a full disk shows in the editor
   and your text stays. **Close** with unsaved text asks before it drops it,
-  and so does closing the Files tab.
+  and so do closing the Files tab, quitting the app and switching workspace.
 - **Local pane** shows a folder of this computer beside the device's
   listing, starting in your home folder. Its path box takes an absolute
   path or one from the folder shown; a folder's name opens it, and there
@@ -655,8 +655,8 @@ Which device platforms and versions this was tried on is in the
 - **The editor is for small text files**: up to 1 MiB, UTF-8 or UTF-16 with
   a BOM; a file in another encoding (Latin-1, for one) is refused rather
   than guessed. Over SCP the check for a change reads the file again, and
-  the file is only ever written directly. Quitting the app or switching
-  workspace closes the Files tabs without asking about unsaved text (closing
-  the tab and the editor's own Close do ask). Permissions of a file are kept
+  the file is only ever written directly. Over SFTP a change that keeps
+  the size and lands in the same second as you opened the file is not seen.
+  Permissions of a file are kept
   by the transfer engine where the device says them, never edited here.
 - No change of permissions. A Files tab lives in the main window only.

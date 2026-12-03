@@ -447,16 +447,11 @@ async fn a_second_save_goes_through_with_the_version_the_first_gave() {
 async fn a_full_disk_keeps_the_old_file_and_a_direct_write_shows_the_devices_error() {
     let remote = TempDir::new().unwrap();
     let path = remote.path().join("run.cfg");
-    fs::write(
-        &path, "a
-",
-    )
-    .unwrap();
+    fs::write(&path, "a\n").unwrap();
     let (server, browsers, id, _events) = connected(remote.path()).await;
     let opened = browsers.edit_open(id, "/run.cfg").await.unwrap();
     server.sftp_quirks().full_after(3);
-    let longer = "a much longer text than fits
-";
+    let longer = "a much longer text than fits\n";
 
     // No room for the second copy: asked before the old file is touched.
     match save(
@@ -475,11 +470,7 @@ async fn a_full_disk_keeps_the_old_file_and_a_direct_write_shows_the_devices_err
         }
         other => panic!("expected the question, got {other:?}"),
     }
-    assert_eq!(
-        fs::read_to_string(&path).unwrap(),
-        "a
-"
-    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "a\n");
     assert_eq!(files_in(remote.path()), ["run.cfg"]);
 
     let direct = SaveOptions {
@@ -497,12 +488,7 @@ async fn a_full_disk_keeps_the_old_file_and_a_direct_write_shows_the_devices_err
 async fn a_refused_write_shows_the_error_and_a_gone_folder_is_not_recreated() {
     let remote = TempDir::new().unwrap();
     fs::create_dir(remote.path().join("etc")).unwrap();
-    fs::write(
-        remote.path().join("etc/run.cfg"),
-        "a
-",
-    )
-    .unwrap();
+    fs::write(remote.path().join("etc/run.cfg"), "a\n").unwrap();
     let (_server, browsers, id, _events) = connected(remote.path()).await;
     let opened = browsers.edit_open(id, "/etc/run.cfg").await.unwrap();
     fs::remove_dir_all(remote.path().join("etc")).unwrap();
@@ -511,17 +497,9 @@ async fn a_refused_write_shows_the_error_and_a_gone_folder_is_not_recreated() {
         overwrite: true,
         ..SaveOptions::default()
     };
-    let error = save(
-        &browsers,
-        id,
-        "/etc/run.cfg",
-        &opened,
-        "b
-",
-        overwrite,
-    )
-    .await
-    .unwrap_err();
+    let error = save(&browsers, id, "/etc/run.cfg", &opened, "b\n", overwrite)
+        .await
+        .unwrap_err();
     assert!(!error.to_string().is_empty(), "{error:?}");
     assert!(!remote.path().join("etc").exists());
 }

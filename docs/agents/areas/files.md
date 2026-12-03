@@ -316,7 +316,15 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   `editing` is set (kept across a reconnect: Save says the connection is
   not open); `ondirty` feeds `setUnsavedEdit(host, dirty)`
   (`fileTransfers.svelte.ts`), which `App.svelte` reads in `closeTab` so the
-  tab's `ConfirmClose files` also says "unsaved" (`[data-confirm-unsaved]`).
+  tab's `ConfirmClose files` also says "unsaved" (`[data-confirm-unsaved]`);
+  quit and workspace switch count `unsavedEdits()` too (`ConfirmQuit`
+  `edits`, `[data-quit-edits]`; `ConfirmSwitch` `edits`,
+  `[data-switch-edits]`, `[data-switch-unsaved]`; tests in
+  `ConfirmUnsavedEdits.test.ts`). The core's reads and writes for the editor
+  are engine transfers added through `add_keeping`, never sent over a tab
+  channel, so they are not in the tab's list or `activeTransfers`; the
+  scratch folder is 0700 on Unix. A version whose mtime is unknown (the stat
+  after a save failed) is judged by size alone.
   Tests: `tests/file_edit.rs` (17: formats, refusals, rename and direct,
   changed by size and by mtime, a second save, full disk, SCP open, save,
   change by content and the limit while reading), `FileEditor.test.ts`, the
@@ -324,9 +332,9 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   Known limits: no encoding but UTF-8 and UTF-16 with a BOM; 1 MiB; a file
   that mixes endings is saved with one; the change check has a gap between
   the check and the write (a device has no compare-and-swap); over SCP the
-  check reads the file again; quitting the app or switching workspace does
-  not ask about unsaved text (only the tab's close and the editor's Close
-  do); no syntax highlighting, search or undo beyond the textarea's own; not
+  check reads the file again, and over SFTP it sees size and whole-second
+  mtime only (a same-size change in the same second as the open is missed);
+  no syntax highlighting, search or undo beyond the textarea's own; not
   run on Linux; the lane did not run the smoke test.
 - Free space on the device (#167, part 1 of the issue; its other six items
   are separate). `Sftp::space(folder) -> Result<Option<Space { free, total }>,
