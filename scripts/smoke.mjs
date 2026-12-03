@@ -7068,6 +7068,13 @@ async function recordSteps({ evaluate, screen, type, screenshot, step }) {
     );
 
   await showSessionTab(evaluate, "snip-r1");
+  // `snippetSteps` stopped two `later 8` commands whose words still come
+  // 8 s later: let them arrive first, so the answers below end the screen.
+  await until(
+    "the delayed words of the stopped runs",
+    async () => /^stay-b\s*$/m.test(await screen()),
+    30_000,
+  );
   await clickOn(`${SHOWN_SESSION} [data-session-menu]`);
   await until("the session's menu", () => exists("[data-session-actions]"));
   await clickOn("[data-session-action=record]");
