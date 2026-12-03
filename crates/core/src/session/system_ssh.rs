@@ -21,17 +21,34 @@
 //! SSH sessions; the session's client then accepts only what the user said
 //! yes to. A key that cannot be fetched leaves the file without one, so the
 //! client refuses the device and says why.
+//!
+//! A host behind jump hosts is reached through a tunnel the app opens
+//! (#129): the app connects the jump hosts with its own SSH library (each
+//! hop's host key checked against the app's list, its credential profile,
+//! its questions asked over the pane), and for each run of the client
+//! listens on one new loopback port that takes one connection, carried
+//! from the last jump host to the device. The client connects there, and
+//! looks the key up by the device's name (`HostKeyAlias`), never by the
+//! loopback address. Any local process could connect to that port in the
+//! moment between listening and the client's connection; it would get a
+//! connection to the device's SSH port (the device's own login still
+//! applies) and the tab's client would then be refused.
 
 use std::fs;
 use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use russh::keys::PublicKey;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
 
 use super::local;
+use super::ssh::{open_jump_chain, JumpConnections};
 use super::{
-    CloseReason, HostKeyDecision, HostKeyQuestion, Link, LocalTarget, OpenError, QuestionId,
+    CloseReason, HostKeyDecision, HostKeyQuestion, JumpHost, Link, LocalTarget, OpenError,
+    QuestionId,
 };
 use crate::known_hosts::{HostKey, KnownHosts};
 
@@ -167,6 +184,22 @@ pub struct SystemSshHost {
     /// `IdentitiesOnly`). `None`: the client's default identities
     /// (`~/.ssh/id_*`) and the agent.
     pub identity_file: Option<PathBuf>,
+    /// The jump hosts the host is reached through, if any: the app
+    /// connects them and the client goes through a tunnel to the device
+    /// (see the module's documentation).
+    pub jumps: Option<SystemSshJumps>,
+}
+
+/// The jump hosts a [`SystemSshHost`] is reached through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemSshJumps {
+    /// In the order they are connected, each logging in with its own
+    /// profile (as [`crate::credentials::Profiles::jump_hosts`] gives
+    /// them).
+    pub jump_hosts: Vec<JumpHost>,
+    /// How long the last jump host may take to reach the device (the
+    /// device's connect timeout).
+    pub connect_timeout: Duration,
 }
 
 /// The system's ssh client for one device, as a session runs it
@@ -280,6 +313,18 @@ impl SystemSshTarget {
     /// ever goes through the client's own splitting of option values, which
     /// takes quotes and `${...}` apart.
     pub fn command(&self, folder: &Path) -> LocalTarget {
+        self.session_command(folder, None)
+    }
+
+    /// [`Self::command`] for a client that goes through the app's tunnel to
+    /// a host behind jump hosts: it connects to `local_port` on the
+    /// loopback address, and checks the key there as the device's
+    /// (`HostKeyAlias` stays the device's name).
+    pub fn tunnelled_command(&self, folder: &Path, local_port: u16) -> LocalTarget {
+        self.session_command(folder, Some(local_port))
+    }
+
+    fn session_command(&self, folder: &Path, tunnel: Option<u16>) -> LocalTarget {
         let mut args = self.start();
         for (option, value) in [
             ("StrictHostKeyChecking", "yes"),
@@ -300,7 +345,7 @@ impl SystemSshTarget {
             args.push(identity);
             push_option(&mut args, "IdentitiesOnly", "yes");
         }
-        self.finish(args, folder)
+        self.finish(args, folder, tunnel)
     }
 
     /// The command that only fetches the device's host key, to start in
@@ -312,6 +357,16 @@ impl SystemSshTarget {
     /// opened on the device, and connecting and the key exchange are given
     /// [`SCAN_CONNECT_TIMEOUT`] seconds.
     pub fn scan_command(&self, folder: &Path) -> LocalTarget {
+        self.fetch_command(folder, None)
+    }
+
+    /// [`Self::scan_command`] through the app's tunnel at `local_port`, as
+    /// [`Self::tunnelled_command`].
+    pub fn tunnelled_scan_command(&self, folder: &Path, local_port: u16) -> LocalTarget {
+        self.fetch_command(folder, Some(local_port))
+    }
+
+    fn fetch_command(&self, folder: &Path, tunnel: Option<u16>) -> LocalTarget {
         let mut args = self.start();
         // `IdentityAgent` is newer than some clients (7.3): an older one
         // skips it rather than refusing the whole command.
@@ -339,7 +394,7 @@ impl SystemSshTarget {
         // No terminal, no shell, no command.
         args.push("-T".into());
         args.push("-N".into());
-        self.finish(args, folder)
+        self.finish(args, folder, tunnel)
     }
 
     /// The arguments both commands start with.
@@ -353,10 +408,14 @@ impl SystemSshTarget {
     }
 
     /// The port, user and host after `args`, as the command to run in
-    /// `folder`.
-    fn finish(&self, mut args: Vec<String>, folder: &Path) -> LocalTarget {
+    /// `folder`: the device's, or the loopback address and `tunnel`'s port.
+    fn finish(&self, mut args: Vec<String>, folder: &Path, tunnel: Option<u16>) -> LocalTarget {
+        let (host, port) = match tunnel {
+            Some(port) => (Ipv4Addr::LOCALHOST.to_string(), port),
+            None => (self.host.host.clone(), self.host.port),
+        };
         args.push("-p".into());
-        args.push(self.host.port.to_string());
+        args.push(port.to_string());
         if let Some(username) = self
             .host
             .username
@@ -368,7 +427,7 @@ impl SystemSshTarget {
         }
         // `--` so that a host name never reads as an option.
         args.push("--".into());
-        args.push(self.host.host.clone());
+        args.push(host);
         LocalTarget {
             program: self.program.clone(),
             args,
@@ -500,30 +559,171 @@ pub fn sweep_stale(temporary: &Path, stale_after: Duration) {
 }
 
 /// Runs one session of the system's ssh client over `link` until it ends:
-/// the host key settled with the app's known hosts first, then the client
-/// in a pseudo terminal.
+/// the jump hosts connected and the host key settled with the app's known
+/// hosts first, then the client in a pseudo terminal.
 pub(super) async fn run(
     target: SystemSshTarget,
     known_hosts: KnownHosts,
     link: &mut Link,
 ) -> CloseReason {
-    let (folder, command) = match prepare(&target, &known_hosts, link).await {
+    let prepared = match prepare(&target, &known_hosts, link).await {
         Ok(prepared) => prepared,
         Err(reason) => return reason,
     };
-    let reason = local::run(command, link).await;
-    // The client has ended (`local::run` waits for it): the file goes.
-    drop(folder);
+    let reason = local::run(prepared.command.clone(), link).await;
+    // The client has ended (`local::run` waits for it): the file goes, and
+    // so do the tunnel and the jump hosts' connections.
+    drop(prepared);
     reason
 }
 
-/// The private folder holding the session's known-hosts file, and the
-/// command that uses it; or why the session ends before the client starts.
+/// What the session's client is started with, and what must last while
+/// it runs.
+struct Prepared {
+    command: LocalTarget,
+    /// The port the client connects to, for a host behind jump hosts.
+    _tunnel: Option<OneConnection>,
+    /// The jump hosts' connections the tunnel goes through.
+    _route: Option<Route>,
+    /// Holds the session's known-hosts file.
+    _folder: PrivateFolder,
+}
+
+/// The way to a device behind jump hosts: the app's connections to them,
+/// and where the last one is to connect.
+struct Route {
+    chain: JumpConnections,
+    host: String,
+    port: u16,
+    timeout: Duration,
+}
+
+impl Route {
+    /// Connects the jump hosts of `target` (which has some), asking the
+    /// user over `link` what an SSH session through them would ask: each
+    /// hop's host key is checked against the app's known hosts, and each
+    /// logs in with its own credential profile.
+    async fn connect(
+        target: &SystemSshTarget,
+        jumps: &SystemSshJumps,
+        known_hosts: &KnownHosts,
+        link: &mut Link,
+    ) -> Result<Self, CloseReason> {
+        let (prompter, asker, replies) = link.askers();
+        let connected = tokio::select! {
+            connected = open_jump_chain(&jumps.jump_hosts, known_hosts, asker, prompter) => connected,
+            () = link.close_requested(&replies) => return Err(CloseReason::ClosedLocally),
+        };
+        Ok(Self {
+            chain: connected.map_err(CloseReason::Failed)?,
+            host: target.host.host.clone(),
+            port: target.host.port,
+            timeout: jumps.connect_timeout,
+        })
+    }
+
+    /// A new loopback port that carries one connection to the device: the
+    /// last jump host reaches the device first, so that a device it cannot
+    /// reach ends the tab with the reason rather than the client's.
+    async fn open_one(&self, link: &mut Link) -> Result<OneConnection, CloseReason> {
+        let (_prompter, _asker, replies) = link.askers();
+        let forwarded = tokio::select! {
+            forwarded = self.chain.forward(&self.host, self.port, self.timeout) => forwarded,
+            () = link.close_requested(&replies) => return Err(CloseReason::ClosedLocally),
+        };
+        let channel = forwarded.map_err(CloseReason::Failed)?;
+        OneConnection::listen(channel).await.map_err(|error| {
+            CloseReason::Failed(OpenError::Connect(format!(
+                "cannot listen on the loopback address for the system's ssh client: {error}"
+            )))
+        })
+    }
+}
+
+/// A port on the loopback address (`127.0.0.1` only, a new one each time)
+/// that takes the first connection made to it and carries that connection
+/// over `channel`. The port stays held, accepting nothing more, until the
+/// connection ends: let go of at once, another local user could bind it
+/// and stand in for the device to the client's next run. On Windows it is
+/// bound with `SO_EXCLUSIVEADDRUSE`, so no `SO_REUSEADDR` socket can take
+/// it either. Dropping it stops all of it.
+struct OneConnection {
+    port: u16,
+    task: JoinHandle<()>,
+}
+
+impl OneConnection {
+    async fn listen(channel: russh::Channel<russh::client::Msg>) -> io::Result<Self> {
+        let listener = TcpListener::from_std(loopback_listener()?)?;
+        let port = listener.local_addr()?.port();
+        let task = tokio::spawn(async move {
+            let Ok((socket, _)) = listener.accept().await else {
+                return;
+            };
+            // One connection: nothing more is accepted, but the port is
+            // held until it ends (anything else connecting waits in the
+            // backlog and is reset then).
+            let _ = crate::tunnel::pump(socket, channel, crate::tunnel::DEFAULT_BUFFER_LIMIT).await;
+            drop(listener);
+        });
+        Ok(Self { port, task })
+    }
+}
+
+/// A listening socket on `127.0.0.1` at a port the system picks, with no
+/// address reuse, exclusive on Windows.
+fn loopback_listener() -> io::Result<std::net::TcpListener> {
+    use socket2::{Domain, Socket, Type};
+
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+    #[cfg(windows)]
+    exclusive_address_use(&socket)?;
+    socket.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())?;
+    socket.listen(1)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
+
+/// `SO_EXCLUSIVEADDRUSE`: no other socket may bind the same address, not
+/// even one that asks for `SO_REUSEADDR`.
+#[cfg(windows)]
+fn exclusive_address_use(socket: &socket2::Socket) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        setsockopt, SOCKET, SOCKET_ERROR, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+    };
+
+    let on: i32 = 1;
+    // SAFETY: a valid socket, and a pointer to an `i32` of the size given.
+    let result = unsafe {
+        setsockopt(
+            socket.as_raw_socket() as SOCKET,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            (&on as *const i32).cast(),
+            std::mem::size_of::<i32>() as i32,
+        )
+    };
+    if result == SOCKET_ERROR {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+impl Drop for OneConnection {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The private folder holding the session's known-hosts file, the command
+/// that uses it and, for a host behind jump hosts, the way there; or why
+/// the session ends before the client starts.
 async fn prepare(
     target: &SystemSshTarget,
     known_hosts: &KnownHosts,
     link: &mut Link,
-) -> Result<(PrivateFolder, LocalTarget), CloseReason> {
+) -> Result<Prepared, CloseReason> {
     let failed = |reason: String| CloseReason::Failed(OpenError::KnownHosts(reason));
     let host = &target.host;
     if let Some(file) = &host.identity_file {
@@ -558,6 +758,13 @@ async fn prepare(
         // The one key remembered is revoked: not a host to trust anew.
         return Err(revoked_message());
     }
+    // The jump hosts, before anything is fetched through them.
+    let route = match &host.jumps {
+        Some(jumps) if !jumps.jump_hosts.is_empty() => {
+            Some(Route::connect(target, jumps, known_hosts, link).await?)
+        }
+        _ => None,
+    };
     let folder = PrivateFolder::create().map_err(|error| {
         failed(format!(
             "cannot make a private folder for the host keys of the system's ssh client: {error}"
@@ -580,11 +787,17 @@ async fn prepare(
     // fetch is given them), so such a host is not asked about; a plain
     // key, or a certificate they do not vouch for, is.
     if trusted.is_empty() {
+        // Its own connection through the jump hosts, gone with the fetch.
+        let tunnel = match &route {
+            Some(route) => Some(route.open_one(link).await?),
+            None => None,
+        };
         let (_prompter, mut asker, replies) = link.askers();
         let scanned = tokio::select! {
-            scanned = scan(target, &folder, &vouching) => scanned,
+            scanned = scan(target, &folder, &vouching, tunnel.as_ref().map(|one| one.port)) => scanned,
             () = link.close_requested(&replies) => return Err(CloseReason::ClosedLocally),
         };
+        drop(tunnel);
         match scanned {
             Scanned::TimedOut => {
                 return Err(CloseReason::Failed(OpenError::Connect(format!(
@@ -645,8 +858,20 @@ async fn prepare(
             "cannot write the host keys for the system's ssh client: {error}"
         ))
     })?;
-    let command = target.command(folder.path());
-    Ok((folder, command))
+    let tunnel = match &route {
+        Some(route) => Some(route.open_one(link).await?),
+        None => None,
+    };
+    let command = match &tunnel {
+        Some(one) => target.tunnelled_command(folder.path(), one.port),
+        None => target.command(folder.path()),
+    };
+    Ok(Prepared {
+        command,
+        _tunnel: tunnel,
+        _route: route,
+        _folder: folder,
+    })
 }
 
 /// What fetching the key found.
@@ -663,11 +888,19 @@ enum Scanned {
 /// ([`SystemSshTarget::scan_command`]), its file starting with `vouching`.
 /// The client is stopped as soon as the key is in the file, after
 /// [`SCAN_LIMIT`], and when this is dropped.
-async fn scan(target: &SystemSshTarget, folder: &PrivateFolder, vouching: &str) -> Scanned {
+async fn scan(
+    target: &SystemSshTarget,
+    folder: &PrivateFolder,
+    vouching: &str,
+    tunnel: Option<u16>,
+) -> Scanned {
     let Ok(scanned) = folder.write(SCANNED_FILE, vouching) else {
         return Scanned::Nothing;
     };
-    let command = target.scan_command(folder.path());
+    let command = match tunnel {
+        Some(port) => target.tunnelled_scan_command(folder.path(), port),
+        None => target.scan_command(folder.path()),
+    };
     let mut process = std::process::Command::new(&command.program);
     process
         .args(&command.args)

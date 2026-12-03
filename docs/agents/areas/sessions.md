@@ -1768,16 +1768,18 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   arguments with `-G` and must exit 0, which connects to nothing and uses no
   agent; on Unix a stand-in script prints its arguments), `system_ssh_host.rs` (`Profiles::system_ssh_host`: address, port
   and the profile's username only, never a secret; a host behind a jump
-  host is refused; the record carries the warning).
+  host was refused until #129 part 3, which gives it its jump hosts; the
+  record carries the warning).
   From the interface: `ConnectTarget::SystemSsh { id }` (`src-tauri/src/lib.rs`,
   `session_open`) opens it as a local-transport session (logged as the host says) whose
   `SessionRecord::insecure` is `SYSTEM_SSH_WARNING`; the header shows an
   **Insecure** marker (`[data-insecure]`) and the negotiation card's
   **Open with the system ssh (insecure)** button (`[data-system-ssh]`,
   shown when the device offers only unsupported algorithms, in the main
-  window only: `TerminalSession`'s `onsystemssh`, wired by `App.svelte`
+  window only until #129 part 3: `TerminalSession`'s `onsystemssh`, wired by `App.svelte`
   `systemSsh`) replaces the tab with it. Not done: a way in from the tree
-  or the details sheet (the card is the one entry), session windows.
+  or the details sheet (the card is the one entry); session windows since
+  #129 part 3 (below).
   The shell's test `the_system_ssh_tab_opens_and_runs_the_systems_client`
   (`src-tauri/src/tests/sessions.rs`, #70) opens it through
   `session_open`; 0.8.0's deadlock there (a helper locking the workspace
@@ -1792,7 +1794,7 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   so the tab stayed Connecting for ever and every later use of the
   workspace hung. `local_start` now runs before the lock is taken.
 - The system ssh tab's host key (#129 part 1; logging is part 2 below, jump
-  hosts and session windows are part 3). `system_ssh_target`
+  hosts and session windows are part 3, after it). `system_ssh_target`
   returns a `SystemSshTarget` (program, host, environment, the client's
   `ClientAlgorithms`) opened as `SessionTarget::SystemSsh` (transport
   `Local`, so layouts, multi-send and jobs treat it as before);
@@ -1967,6 +1969,91 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   password in the log. Checked on Windows and in WSL. No screen changed,
   so no smoke step. Not done: a footer reason of its own (a client that
   exits says "the shell ended (exit status n)", as a local program does).
+- The system ssh tab through jump hosts, and in session windows (#129
+  part 3). Chosen: a tunnel the app opens, not `-J`. With `-J` the system
+  client would connect to each hop itself: the hops' keys would need the
+  same known-hosts treatment, their logins would be typed (no profiles,
+  no agent choice, no OTP card), and the outdated algorithms would be
+  offered to every hop. With the tunnel each hop is an ordinary
+  `ssh::connect_jumps` hop (key checked and asked in the pane, revoked
+  refused, its profile or a login prompt, keepalives) and only the last
+  leg is the system client's. `SystemSshHost` gained `jumps:
+  Option<SystemSshJumps { jump_hosts, connect_timeout }>`:
+  `Profiles::system_ssh_host` no longer refuses a host behind jump hosts;
+  it takes `Self::jump_hosts(id)` (as `telnet_target` does, so `settle`
+  applies to the hops) and the device's `connect_timeout`. A broken chain
+  is still a `ProfileError`. `system_ssh::prepare`: identity and revoked
+  checks first, then `Route::connect` (`ssh::open_jump_chain` with the
+  link's askers, `close_requested` in a `select!`), then for the key fetch
+  (only when nothing is trusted) and again for the session
+  `Route::open_one`: `JumpConnections::forward(device host, port,
+  timeout)` **before** listening (a device the last hop cannot reach ends
+  the tab with "the jump host X could not reach it", no client run), then
+  `OneConnection::listen`: `loopback_listener` (socket2, `127.0.0.1:0`,
+  backlog 1, no reuse; on Windows `SO_EXCLUSIVEADDRUSE` through
+  windows-sys `Win32_Networking_WinSock`), a task that accepts the first
+  connection and runs `tunnel::pump` (`DEFAULT_BUFFER_LIMIT`) while still
+  holding the listener, dropped only after the pump: a port let go of after
+  the accept could be bound by another local user (Linux) and stand in for
+  the device to the next run (the fetch's yes, then the session: a full
+  man in the middle; security review of 860d57f4). Later connections wait
+  in the backlog, never accepted. Dropping it aborts the task.
+  The fetch's tunnel is dropped after the fetch. `Prepared { command,
+  _tunnel, _route, _folder }` lives until `local::run` returns, so the
+  tunnel, the chain's connections and the folder end with the session.
+  Commands: `SystemSshTarget::tunnelled_command(folder, port)` and
+  `tunnelled_scan_command` (`-p <port> -- 127.0.0.1`; `HostKeyAlias`
+  stays the device's, `CheckHostIP=no` as before; the rest identical).
+  `LogDetails::of` lists the jump hosts for `SystemSsh` (`# Jump hosts:`).
+  Shell: the `ConnectTarget::SystemSsh` arm sets `record.jump_host` to the
+  last hop's name (for_host gives none for `Transport::Local`), so the
+  header shows `via <id>`. Exposure (`docs/trust.md`, `legacy-crypto.md`):
+  loopback only, a new port per client run, one connection each, for the
+  moment before the client connects; a local process (any user) that
+  connected first would get a raw connection to the device's SSH port
+  from the last hop (the hops' logins skipped, not the device's), and the
+  tab's client would be refused. No peer check: a same-user check of the
+  peer socket's owner (Windows `GetExtendedTcpTable` owner, Linux
+  `/proc/net/tcp` uid) is a known follow-up for shared machines (RDS jump
+  boxes, shared Linux). A lost jump host while the
+  client runs: the client's own "connection closed" and its exit status
+  (no reason of the app's). Session windows: `MainRequest::SystemSsh`
+  (`main_window_request`, `{kind: "systemSsh"}`); `SessionWindow`'s
+  `onsystemssh` asks the main window, which `connect`s the system ssh tab
+  there (`onMainWindowRequest`), then closes its own failed tab (the
+  window closes with its last). `NegotiationFailure` no longer offers the
+  button when `failure.jumpHost` is set (the hop is the app's to connect,
+  and fails the same way). Tests: `tests/system_ssh_jump_hosts.rs` (a
+  revoked hop refused before any client, nothing forwarded; a new hop key
+  asked and Cancel; through `Profiles::system_ssh_host` a hop without a
+  profile asks its login, then a device it cannot reach ends the tab
+  naming it; a stand-in client (sh on Unix, a `.cmd` on Windows) prints
+  its port: the first connection gets the device's `SSH-2.0-`, a second
+  gets nothing, a socket asking `SO_REUSEADDR` cannot bind the port while
+  it runs (fails with the listener dropped after the accept; Windows
+  refused the same-user rebind even without `SO_EXCLUSIVEADDRUSE`, kept for
+  other users), closing the tab ends the device's and the hop's connections;
+  the log's `# Jump hosts:` line; with a real `ssh` that runs (`ssh -V`,
+  else skipped with a message) the key fetched through the hop and asked
+  (one forward), a login through the hop with the password typed in the
+  terminal (then both connections end on close), another trusted key
+  refused through the tunnel), `system_ssh.rs` (the tunnelled commands),
+  `system_ssh_host.rs` (the chain, a hop's profile and `Prompt`, the
+  device's timeout, no hop secret on the command line; direct host none;
+  broken chain refused); shell `the_system_ssh_tab_of_a_host_behind_a_
+  jump_host_goes_through_it` (opens, `jumpHost` in the record, closes
+  naming the unreachable hop, the workspace answers); vitest
+  `windows.test.ts` (the request's shape both ways),
+  `NegotiationFailure.test.ts` (no button for a jump host's failure).
+  Smoke: `screensOf080` (the stand-in behind `Lab/ancient-bastion.yaml`:
+  the card, the tab with **Insecure** and `[data-session-jump-host]`, the
+  key asked through the tunnel, Cancel) and `systemSshFromSessionWindow`
+  (after `hungSessionWindow`, so `sessionWindows`' fixed `session-<n>`
+  labels are not shifted: a failed `ancient-win` moved to a window, its
+  button opens the tab in main and the window closes); both skip with a
+  `SKIPPED:` line without an ssh client or where `ssh -V` fails. Written
+  without a smoke run (the lane was told not to run one): the first CI run
+  is their first.
 
 - Port forwards (#21, `src/session/forward.rs`). `PortForward { name,
   bind (default 127.0.0.1; `*` = 0.0.0.0, `localhost`; from the workspace

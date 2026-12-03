@@ -2378,6 +2378,16 @@
       openFiles(host.id);
       return;
     }
+    // A session window's failed tab (#129): the system ssh tab opens
+    // here; that window closes its own tab.
+    if (request.kind === "systemSsh") {
+      connect(
+        { kind: "systemSsh", id: host.id },
+        host.name,
+        `${host.name} (system ssh)`,
+      );
+      return;
+    }
     // From a session window's palette (#88): a host whose credentials are
     // asked here.
     if (request.kind === "connect") {

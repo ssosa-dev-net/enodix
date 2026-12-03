@@ -3,12 +3,13 @@
 //! arguments are in `system_ssh.rs`).
 
 use std::fs;
+use std::time::Duration;
 
 use enodix_core::credentials::{
     CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
 };
 use enodix_core::session::{
-    system_ssh_target, SessionRecord, SystemSshHost, Transport, DEFAULT_SSH_PORT,
+    system_ssh_target, SessionRecord, SshAuth, SystemSshHost, Transport, DEFAULT_SSH_PORT,
     SYSTEM_SSH_WARNING,
 };
 use enodix_core::workspace::{HostId, Workspace};
@@ -45,6 +46,7 @@ fn a_host_with_no_profile_leaves_the_user_to_the_client() {
             port: 2222,
             username: None,
             identity_file: None,
+            jumps: None,
         }
     );
 }
@@ -115,21 +117,104 @@ fn the_profiles_username_is_passed_but_never_its_secret() {
     );
 }
 
+/// #129: a host behind jump hosts is no longer refused. It carries its
+/// chain, each hop logging in as for an SSH session (with its own
+/// profile, or asking), and the device's connect timeout; no secret of a
+/// hop reaches the client's command line.
 #[test]
-fn a_host_behind_a_jump_host_is_refused_rather_than_reached_around_it() {
+fn a_host_behind_jump_hosts_carries_the_chain_the_app_connects() {
     let (_temp, workspace) = workspace(&[
-        ("bastion.yaml", "address: 10.0.0.1\n"),
-        ("Site/_folder.yaml", "jump_host: bastion.yaml\n"),
+        (
+            "bastion.yaml",
+            "address: 10.0.0.1\ncredential_profile: gw\n",
+        ),
+        ("inner.yaml", "address: 10.0.0.2\njump_host: bastion.yaml\n"),
+        (
+            "Site/_folder.yaml",
+            "jump_host: inner.yaml\nconnect_timeout: 7\n",
+        ),
+        ("Site/switch.yaml", "address: 10.1.0.9\n"),
+    ]);
+    let store = MemoryStore::new();
+    store
+        .put(
+            &workspace.credential_scope(),
+            &CredentialProfile {
+                name: "gw".into(),
+                username: "jumper".into(),
+                auth: ProfileAuth::Password {
+                    password: "gw-s3cret".into(),
+                },
+                enable_secret: None,
+            },
+        )
+        .unwrap();
+    let host = Profiles::new(&store, &workspace)
+        .system_ssh_host(&HostId::new("Site/switch.yaml"))
+        .unwrap();
+    assert_eq!(host.host, "10.1.0.9");
+    let jumps = host.jumps.as_ref().expect("the jump hosts");
+    let hops: Vec<_> = jumps
+        .jump_hosts
+        .iter()
+        .map(|jump| {
+            (
+                jump.name.as_str(),
+                jump.host.as_str(),
+                jump.username.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        hops,
+        [
+            ("bastion.yaml", "10.0.0.1", "jumper"),
+            ("inner.yaml", "10.0.0.2", ""),
+        ]
+    );
+    assert_eq!(
+        jumps.jump_hosts[0].auth,
+        SshAuth::Password("gw-s3cret".into())
+    );
+    // No profile: asked for while connecting.
+    assert_eq!(jumps.jump_hosts[1].auth, SshAuth::Prompt);
+    assert_eq!(jumps.connect_timeout, Duration::from_secs(7));
+
+    let target = system_ssh_target(None, &host, Vec::new(), &Default::default());
+    for command in [
+        target.command(std::path::Path::new("private")),
+        target.tunnelled_command(std::path::Path::new("private"), 40_000),
+    ] {
+        assert!(
+            !format!("{command:?}").contains("gw-s3cret"),
+            "a jump host's password reached the command line"
+        );
+    }
+}
+
+/// A host without jump hosts has none.
+#[test]
+fn a_direct_host_has_no_jump_hosts() {
+    let (_temp, workspace) = workspace(&[("old.yaml", "address: 10.0.0.9\n")]);
+    let store = MemoryStore::new();
+    let host = Profiles::new(&store, &workspace)
+        .system_ssh_host(&HostId::new("old.yaml"))
+        .unwrap();
+    assert_eq!(host.jumps, None);
+}
+
+/// A broken chain is refused, as for an SSH session.
+#[test]
+fn a_broken_jump_chain_is_refused() {
+    let (_temp, workspace) = workspace(&[
+        ("Site/_folder.yaml", "jump_host: nowhere.yaml\n"),
         ("Site/switch.yaml", "address: 10.1.0.9\n"),
     ]);
     let store = MemoryStore::new();
     let error = Profiles::new(&store, &workspace)
         .system_ssh_host(&HostId::new("Site/switch.yaml"))
         .unwrap_err();
-    assert!(
-        error.to_string().contains("jump host bastion.yaml"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("nowhere.yaml"), "{error}");
 }
 
 #[test]

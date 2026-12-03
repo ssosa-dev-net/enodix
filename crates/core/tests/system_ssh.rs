@@ -56,6 +56,7 @@ fn host(username: Option<&str>) -> SystemSshHost {
         port: 2222,
         username: username.map(Into::into),
         identity_file: None,
+        jumps: None,
     }
 }
 
@@ -209,6 +210,36 @@ fn the_session_checks_the_host_key_strictly_against_the_file_alone() {
     }
 }
 
+/// #129: through the app's tunnel to a host behind jump hosts, the client
+/// connects to the tunnel's loopback port, but looks the key up as the
+/// device's (`HostKeyAlias`), with the same strict checking; the key
+/// fetch goes the same way.
+#[test]
+fn through_a_tunnel_the_client_connects_to_loopback_and_checks_the_devices_key() {
+    let target = system_ssh_target(None, &host(Some("admin")), Vec::new(), &current_client());
+    for tunnelled in [
+        target.tunnelled_command(Path::new(PRIVATE), 40_123),
+        target.tunnelled_scan_command(Path::new(PRIVATE), 40_123),
+    ] {
+        let line = tunnelled.args.join(" ");
+        assert!(line.contains("-o HostKeyAlias=10.0.0.7 "), "{line}");
+        assert!(line.contains("-o CheckHostIP=no"), "{line}");
+        assert!(line.ends_with("-p 40123 -l admin -- 127.0.0.1"), "{line}");
+        assert!(!line.contains("2222"), "{line}");
+        assert_eq!(tunnelled.folder.as_deref(), Some(Path::new(PRIVATE)));
+    }
+    // Everything else as without the tunnel.
+    let direct = command(&target).args.join(" ");
+    let tunnelled = target
+        .tunnelled_command(Path::new(PRIVATE), 40_123)
+        .args
+        .join(" ");
+    assert_eq!(
+        tunnelled.replace("-p 40123 -l admin -- 127.0.0.1", ""),
+        direct.replace("-p 2222 -l admin -- 10.0.0.7", "")
+    );
+}
+
 /// A profile that logs in with a key file: that key alone is offered.
 /// `%` is doubled, as the client expands it; a `${` it would expand is
 /// not passed.
@@ -344,6 +375,7 @@ fn any_host_name_gets_an_alias_the_client_reads_whole() {
             port: 22,
             username: None,
             identity_file: None,
+            jumps: None,
         },
         Vec::new(),
         &current_client(),

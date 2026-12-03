@@ -345,6 +345,37 @@ fn the_system_ssh_tab_opens_and_runs_the_systems_client() {
     app.workspace_answers();
 }
 
+/// #129: a host behind a jump host is no longer refused. The tab opens,
+/// names its jump host, and the app connects the jump host itself first:
+/// one that cannot be reached ends the tab with a reason that names it,
+/// before any client starts. The workspace still answers after.
+#[test]
+fn the_system_ssh_tab_of_a_host_behind_a_jump_host_goes_through_it() {
+    let bastion_port = block_on(closed_port());
+    let (_temp, root) = workspace(&[
+        (
+            "bastion.yaml",
+            format!("address: 127.0.0.1\nport: {bastion_port}\n"),
+        ),
+        (
+            "old-r1.yaml",
+            "address: 10.0.0.7\njump_host: bastion.yaml\n".to_owned(),
+        ),
+    ]);
+    let app = TestApp::start();
+    open(&app, &root);
+
+    let session = app.open_session(json!({ "kind": "systemSsh", "id": host("old-r1.yaml") }));
+    assert_eq!(session.opened["transport"], "local");
+    assert!(session.opened["record"]["insecure"].is_string());
+    assert_eq!(session.opened["record"]["jumpHost"], "bastion.yaml");
+    app.workspace_answers();
+    let closed = session.closed();
+    let reason = closed["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("bastion.yaml"), "{closed}");
+    app.workspace_answers();
+}
+
 #[test]
 fn a_closed_telnet_host_reconnects_and_a_host_gone_from_the_workspace_is_refused() {
     // `session_reconnect` works the host out again while it holds the

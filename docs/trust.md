@@ -617,6 +617,7 @@ with other text, at most 1024 bytes at once).
 | A job (snippet, config backup)         | You, with **Start**                                                   | Each host of the job                                           |
 | A script job, **Fill in from devices** | You, with **Start**                                                   | Whatever the script connects to (your code)                    |
 | A tunnel for a script                  | A script, through `enodix-cli tunnel`                                | Listens on `127.0.0.1`; reaches the device through the jump hosts |
+| A system ssh tab behind jump hosts     | You, with **Open with the system ssh**                                | Each jump host in turn; a port on `127.0.0.1` that takes one connection, to the device through the last one |
 | A port forward                         | You, by opening a session to a host that sets `forwards`             | Listens on `127.0.0.1` (or `::1`) only; reaches what the device reaches |
 | The Python setup                       | You, after confirming its list                                        | The package index, only for libraries you ticked               |
 | A web link, a release's page           | You, with a click                                                     | Your web browser opens it, not the app                         |
@@ -675,6 +676,25 @@ device still asks for its own login on its SSH port; a service you named
 with `--port` (an HTTPS API, say) is reached as if from the last jump host.
 The tunnel ends when the script that started it ends. The jump hosts'
 logins stay in the tunnel's memory meanwhile.
+
+### A system ssh tab behind jump hosts
+
+The computer's own `ssh` never talks to the jump hosts. The app connects
+them, with its own host-key checks, revocations and credential profiles,
+then listens on a new port on `127.0.0.1` that takes the first connection
+made to it and accepts no other; the last jump host carries that connection
+to the device. The port stays held until that connection ends (on Windows
+exclusively), so no other program can bind it and stand in for the device. The client connects there and checks the device's key (not
+one for `127.0.0.1`). When the app has no key for the device yet, the key
+fetch gets a port of its own the same way, so a tab uses at most two ports,
+each for a moment. **Another program on this computer that connected to the
+port first**, of your account or another, would get that one connection to
+the device's SSH port instead of the client, as if from the last jump host:
+it skips the jump hosts' logins (the app did them), not the device's own,
+and the tab's client is then refused and says so. The app does not check
+that the connection comes from your own account; on a computer others log
+in to (a shared jump box), that check is planned. The port closes when the
+tab's session ends, and so do the connections to the jump hosts.
 
 ### Port forwards
 
@@ -884,8 +904,9 @@ check imports nothing before it has taken that folder off Python's path.
   script of yours sends it.
 - It opens no port reachable from the network. The only listening sockets
   are the credential agent's pipe (your account only), a script's tunnel
-  ports and the port forwards of open sessions (all on `127.0.0.1`; a forward
-  may use `::1`).
+  ports, the port forwards of open sessions and the one-connection port of a
+  system ssh tab behind jump hosts (all on `127.0.0.1`; a forward may use
+  `::1`).
 - It does not forward X11 to devices, nor ports from a device back to this
   computer (`ssh -R`). It forwards your SSH agent only to a host whose
   **Agent forwarding** setting asks for it (off by default) and only once
@@ -993,7 +1014,8 @@ check imports nothing before it has taken that folder off Python's path.
   the device first.
 - **Tunnel and forward ports.** While a script's tunnel runs, or a
   session's port forward is open, anyone on this computer can use its ports
-  (see above).
+  (see above). A system ssh tab behind jump hosts listens for one
+  connection only, for the moment before its client connects (see above).
 - **A device or jump host you trusted wrongly.** The first connection
   shows the host key's fingerprint and asks; trusting a key you did not
   check accepts whoever answered. A `@cert-authority` line you add to the
