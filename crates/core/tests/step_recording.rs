@@ -411,6 +411,123 @@ async fn a_secret_inside_a_line_is_a_placeholder_and_never_recorded() {
     }
 }
 
+/// Lines whose secret runs to the end of the line, or follows `=`: each
+/// line, what the draft should send, and the values it must not show.
+const TO_THE_END: &[(&str, &str, &[&str])] = &[
+    (
+        "local-user x password irreversible-cipher Hu4weiA",
+        "local-user x password irreversible-cipher {{secret}}",
+        &["Hu4weiA"],
+    ),
+    (
+        "password cipher Hu4weiB",
+        "password cipher {{secret_2}}",
+        &["Hu4weiB"],
+    ),
+    (
+        "password simple Hu4weiC two words",
+        "password simple {{secret_3}}",
+        &["Hu4weiC", "two words"],
+    ),
+    (
+        "username a password 1234 role network-admin",
+        "username a password {{secret_4}} role network-admin",
+        &["1234"],
+    ),
+    (
+        "/user add name=a password=Mikr0tikA group=full",
+        "/user add name=a password={{secret_5}} group=full",
+        &["Mikr0tikA"],
+    ),
+    (
+        "/ppp secret add name=b secret=Mikr0tikB",
+        "/ppp secret add name=b secret={{secret_6}}",
+        &["Mikr0tikB"],
+    ),
+    ("set passwd F0rtiA", "set passwd {{secret_7}}", &["F0rtiA"]),
+    (
+        "set psksecret F0rtiB",
+        "set psksecret {{secret_8}}",
+        &["F0rtiB"],
+    ),
+];
+
+#[tokio::test]
+async fn a_secret_to_the_end_of_the_line_is_masked_whole() {
+    let (_server, manager, id, shown) = device(false).await;
+    let recordings = Recordings::new();
+    recordings.start(&manager, id, None).unwrap();
+    for (at, (line, _, _)) in TO_THE_END.iter().enumerate() {
+        typed(&manager, &recordings, id, &format!("{line}\r"));
+        shown.wait_for("r1# ", at + 1).await;
+    }
+
+    let recorded = recordings.stop(id).unwrap();
+    let sends: Vec<String> = recorded
+        .steps
+        .steps
+        .iter()
+        .map(|step| step.send.clone().unwrap())
+        .collect();
+    let expected: Vec<&str> = TO_THE_END.iter().map(|(_, send, _)| *send).collect();
+    assert_eq!(sends, expected);
+    assert_eq!(
+        recorded.notes.len(),
+        TO_THE_END.len(),
+        "{:?}",
+        recorded.notes
+    );
+    for text in [
+        format!("{recorded:?}"),
+        serde_json::to_string(&recorded).unwrap(),
+    ] {
+        for (_, _, secrets) in TO_THE_END {
+            for secret in *secrets {
+                assert!(!text.contains(secret), "{secret} in {text}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_line_that_goes_on_with_a_secret_is_secret() {
+    // The unprivileged prompt ends in `>`, as a continuation prompt does.
+    let (_server, manager, id, shown) = device(true).await;
+    let recordings = Recordings::new();
+    recordings.start(&manager, id, None).unwrap();
+    typed(
+        &manager,
+        &recordings,
+        id,
+        "username a password first-H4lf\r",
+    );
+    shown.wait_for("r1> ", 1).await;
+    typed(&manager, &recordings, id, "second-H4lf\r");
+    shown.wait_for("r1> ", 2).await;
+    typed(&manager, &recordings, id, "show clock\r");
+    shown.wait_for("r1> ", 3).await;
+
+    let recorded = recordings.stop(id).unwrap();
+    let sends: Vec<String> = recorded
+        .steps
+        .steps
+        .iter()
+        .map(|step| step.send.clone().unwrap())
+        .collect();
+    assert_eq!(
+        sends,
+        vec![
+            "username a password {{secret}}",
+            "{{secret_2}}",
+            // A line not at the end of a secret is the line typed.
+            "show clock",
+        ]
+    );
+    assert_eq!(recorded.notes.len(), 2, "{:?}", recorded.notes);
+    let text = format!("{recorded:?}");
+    assert!(!text.contains("H4lf"), "{text}");
+}
+
 #[tokio::test]
 async fn a_password_typed_ahead_is_not_judged_by_the_line_before() {
     let (_server, manager, id, shown) = device(false).await;

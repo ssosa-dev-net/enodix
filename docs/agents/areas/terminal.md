@@ -720,7 +720,15 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   community...) then `SECRET_AFTER` (`key`, `community`, `md5`, `sha*`,
   optional `0-9` type, then a value; `NOT_SECRET_AFTER` exempts keywords
   like `generate`, `chain`, `rsa`, `ro`) replace the value with a fresh
-  `{{secret}}`/`{{secret_n}}`, and a note names the step. Platforms have no
+  `{{secret}}`/`{{secret_n}}`, and a note names the step. First
+  `mask_text`: after `password`, `passwd`, `secret` or `psksecret`, every
+  word to the end of the line but the type words before the value
+  (`SECRET_QUALIFIERS`, a digit, `level n`) and the rest from
+  `AFTER_SECRET` (`role`, `privilege`); `name=value` where the name ends
+  with those, `key` or `community`, up to a space or the closing quote; a
+  line starting with `/` (RouterOS) takes only the `=` form and skips the
+  other rules. A line ending inside a value makes the next line, at a
+  prompt ending in `>`, `{{secret}}` (with a note). Platforms have no
   `secret` pattern, so these rules are the net for all. Typed text and the kept device text are
   `Zeroizing`, wiped when decided, on discard and on drop; the kept text is
   trimmed to what pending lines need (max 1 MiB). Shell:

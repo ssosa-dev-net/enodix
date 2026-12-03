@@ -46,8 +46,15 @@
 //!   configuration, a line recalled from history) is masked as the
 //!   configuration backups mask secrets ([`crate::configs::mask_secrets`]),
 //!   and a wider net: the value after `key`, `community`, `md5` or `sha`.
-//!   Each value is replaced by `{{secret}}` (`_2` ...), and the draft's
-//!   notes name the step.
+//!   After `password`, `passwd`, `secret` or `psksecret` every word to the
+//!   end of the line is masked, but for the type and qualifier words before
+//!   the value (`5`, `cipher`, `irreversible-cipher`, `level 15` ...) and
+//!   the rest from a word known to follow it (`role`, `privilege`); after
+//!   `name=value` where the name ends with one of those words, `key` or
+//!   `community`, the value up to the next space or closing quote (in a
+//!   RouterOS command, one that starts with `/`, only that form counts). A line that ends inside such a value makes the next line, if
+//!   typed at a `>` continuation prompt, secret too. Each value is replaced
+//!   by `{{secret}}` (`_2` ...), and the draft's notes name the step.
 //! - A line edited with keys the recording cannot follow (Tab completion,
 //!   the arrows and history, other control keys) is taken from the device's
 //!   echo of it instead of from the keys.
@@ -126,6 +133,32 @@ const NOT_SECRET_AFTER: &[&str] = &[
     "ro",
     "rw",
 ];
+/// Words after which the rest of the line is a secret, as `word value`
+/// or `word=value`.
+const SECRET_WORDS: &[&str] = &["password", "passwd", "secret", "psksecret"];
+/// Words between a [`SECRET_WORDS`] word and its value that are not
+/// secret: the value's type or form (besides a single digit).
+const SECRET_QUALIFIERS: &[&str] = &[
+    "cipher",
+    "simple",
+    "irreversible-cipher",
+    "encrypted",
+    "encryption",
+    "hash",
+    "hashed",
+    "plain",
+    "plaintext",
+    "plain-text",
+    "unencrypted",
+    "enc",
+    "md5",
+    "sha256",
+    "sha512",
+    "scrypt",
+];
+/// Words that end a [`SECRET_WORDS`] value: the rest of the line is not
+/// part of it (`username a password x role network-admin`).
+const AFTER_SECRET: &[&str] = &["role", "privilege"];
 /// What a question looks like, beside its last character.
 const QUESTION_MARKS: &[&str] = &["[confirm]", "(y/n)", "[y/n]", "[yes/no]", "(yes/no)"];
 /// The most device text a recording keeps to decide its lines.
@@ -264,6 +297,9 @@ struct Recorder {
     inline: usize,
     /// Where the last line sent started.
     last_sent: Option<usize>,
+    /// The last line sent ended inside a secret value: a line typed next
+    /// at a `>` continuation prompt goes on with it.
+    open_secret: bool,
     notes: Vec<String>,
 }
 
@@ -290,6 +326,7 @@ impl Recorder {
             secrets: Vec::new(),
             inline: 0,
             last_sent: None,
+            open_secret: false,
             notes: Vec::new(),
         }
     }
@@ -398,18 +435,24 @@ impl Recorder {
         });
         let typed = Zeroizing::new(line.typed.trim().to_string());
         line.typed.zeroize();
+        // A line typed at a continuation prompt after one that ended
+        // inside a secret value goes on with that value.
+        let continued = std::mem::take(&mut self.open_secret)
+            && before.trim_end().ends_with('>')
+            && !typed.is_empty();
         // What goes in the draft: the text, or `None` for a secret.
-        let text: Option<Zeroizing<String>> = if asked_secret || (line.ahead && !typed.is_empty()) {
-            None
-        } else if line.unsure {
-            echoed.filter(|echoed| !echoed.is_empty() || typed.is_empty())
-        } else if typed.is_empty() {
-            Some(Zeroizing::new(String::new()))
-        } else if echoed.as_deref().map(String::as_str) == Some(typed.as_str()) {
-            Some(typed)
-        } else {
-            None
-        };
+        let text: Option<Zeroizing<String>> =
+            if asked_secret || continued || (line.ahead && !typed.is_empty()) {
+                None
+            } else if line.unsure {
+                echoed.filter(|echoed| !echoed.is_empty() || typed.is_empty())
+            } else if typed.is_empty() {
+                Some(Zeroizing::new(String::new()))
+            } else if echoed.as_deref().map(String::as_str) == Some(typed.as_str()) {
+                Some(typed)
+            } else {
+                None
+            };
         let question = !at_prompt && is_question(&before);
         let is_step = self.steps.is_empty() || !question;
         let place = if is_step {
@@ -433,7 +476,16 @@ impl Recorder {
                 }
                 send
             }
-            None => format!("{{{{{}}}}}", self.secret_name(&before)),
+            None => {
+                if continued {
+                    self.notes.push(format!(
+                        "{place}: the line went on with a value after a word such as password \
+                         or secret on the line before, and was recorded as {{{{secret}}}}. \
+                         Check the line."
+                    ));
+                }
+                format!("{{{{{}}}}}", self.secret_name(&before))
+            }
         };
         if is_step {
             if let Some(last) = self.steps.last_mut() {
@@ -456,24 +508,10 @@ impl Recorder {
     /// `text` with the secrets inside it replaced by new placeholders, and
     /// how many there were.
     fn mask(&mut self, text: &str) -> (String, usize) {
-        let masked = Zeroizing::new(mask_secrets(text));
-        let masked = Zeroizing::new(
-            secret_after()
-                .replace_all(&masked, |found: &Captures| {
-                    let value = found[2].to_ascii_lowercase();
-                    let kept = value == MASK.to_ascii_lowercase()
-                        || NOT_SECRET_AFTER.contains(&value.as_str())
-                        || value.split(':').all(|part| {
-                            !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
-                        });
-                    if kept {
-                        found[0].to_string()
-                    } else {
-                        format!("{}{MASK}", &found[1])
-                    }
-                })
-                .into_owned(),
-        );
+        // A RouterOS command (`/ppp secret add ...`) names its values
+        // `word=value`: a bare `secret` there is a menu.
+        let (masked, open) = mask_text(text, text.trim_start().starts_with('/'));
+        self.open_secret = open;
         let mut out = String::new();
         let mut count = 0;
         let mut rest = masked.as_str();
@@ -649,6 +687,153 @@ fn is_question(line: &str) -> bool {
     line.ends_with('?')
         || line.ends_with(':')
         || QUESTION_MARKS.iter().any(|mark| lower.contains(mark))
+}
+
+/// `text` with its secret values replaced by [`MASK`], and whether it ends
+/// inside one (a value that may go on on the next line). With
+/// `equals_only`, only `word=value` counts.
+fn mask_text(text: &str, equals_only: bool) -> (Zeroizing<String>, bool) {
+    let words: Vec<(usize, usize)> = word_pattern()
+        .find_iter(text)
+        .map(|found| (found.start(), found.end()))
+        .collect();
+    let Some(at) = words
+        .iter()
+        .position(|&(start, end)| match secret_word(&text[start..end]) {
+            Some(None) => !equals_only,
+            Some(Some(_)) => true,
+            None => false,
+        })
+    else {
+        return (keyword_masked(text, equals_only), false);
+    };
+    let (start, end) = words[at];
+    let word = &text[start..end];
+    let mut out = keyword_masked(&text[..start], equals_only);
+    match secret_word(word).flatten() {
+        // `password=value`: the value up to its closing quote, if quoted.
+        Some(value_at) => {
+            out.push_str(&word[..value_at]);
+            let value = &word[value_at..];
+            if value.is_empty() {
+                let (rest, open) = mask_text(&text[end..], equals_only);
+                out.push_str(&rest);
+                return (out, open);
+            }
+            out.push_str(MASK);
+            let quote = value.chars().next().filter(|c| *c == '"' || *c == '\'');
+            let closed = |w: &str, first: bool| match quote {
+                None => true,
+                Some(q) => w.ends_with(q) && (!first || w.len() > 1),
+            };
+            let mut last = None;
+            if closed(value, true) {
+                last = Some(end);
+            } else {
+                for &(_, word_end) in &words[at + 1..] {
+                    if closed(&text[..word_end], false) {
+                        last = Some(word_end);
+                        break;
+                    }
+                }
+            }
+            match last {
+                Some(last) => {
+                    let (rest, open) = mask_text(&text[last..], equals_only);
+                    out.push_str(&rest);
+                    (out, open)
+                }
+                None => (out, true),
+            }
+        }
+        // `password [type] value...`: every word to the end, but for the
+        // type words before it and what a known word starts after it.
+        None => {
+            out.push_str(word);
+            let mut next = at + 1;
+            while let Some(&(word_start, word_end)) = words.get(next) {
+                let lower = text[word_start..word_end].to_ascii_lowercase();
+                if lower == "level" {
+                    next += 2;
+                } else if SECRET_QUALIFIERS.contains(&lower.as_str())
+                    || (lower.len() == 1 && lower.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    next += 1;
+                } else {
+                    break;
+                }
+            }
+            let Some(&(value_start, _)) = words.get(next) else {
+                out.push_str(&text[end..]);
+                return (out, false);
+            };
+            let mut stop = next;
+            while let Some(&(word_start, word_end)) = words.get(stop) {
+                let lower = text[word_start..word_end].to_ascii_lowercase();
+                if stop > next && AFTER_SECRET.contains(&lower.as_str()) {
+                    break;
+                }
+                stop += 1;
+            }
+            out.push_str(&text[end..value_start]);
+            out.push_str(MASK);
+            if stop == words.len() {
+                return (out, true);
+            }
+            let (rest, open) = mask_text(&text[words[stop - 1].1..], equals_only);
+            out.push_str(&rest);
+            (out, open)
+        }
+    }
+}
+
+/// Whether `word` is one of [`SECRET_WORDS`]: `Some(None)` alone,
+/// `Some(Some(n))` as `name=value` (`n` where the value starts), for a
+/// name that ends with one of them, `key` or `community`
+/// (`wpa2-pre-shared-key=`).
+fn secret_word(word: &str) -> Option<Option<usize>> {
+    let lower = word.to_ascii_lowercase();
+    if SECRET_WORDS.contains(&lower.as_str()) {
+        return Some(None);
+    }
+    let (name, _) = lower.split_once('=')?;
+    SECRET_WORDS
+        .iter()
+        .chain(&["key", "community"])
+        .any(|secret| name.ends_with(secret))
+        .then_some(Some(name.len() + 1))
+}
+
+/// `text` masked by the configuration rules and [`SECRET_AFTER`]; with
+/// `equals_only` (a RouterOS command, whose secrets are all `name=value`),
+/// as it is.
+fn keyword_masked(text: &str, equals_only: bool) -> Zeroizing<String> {
+    if equals_only {
+        return Zeroizing::new(text.to_string());
+    }
+    let masked = Zeroizing::new(mask_secrets(text));
+    Zeroizing::new(
+        secret_after()
+            .replace_all(&masked, |found: &Captures| {
+                let value = found[2].to_ascii_lowercase();
+                let kept = value == MASK.to_ascii_lowercase()
+                    || NOT_SECRET_AFTER.contains(&value.as_str())
+                    || value
+                        .split(':')
+                        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+                if kept {
+                    found[0].to_string()
+                } else {
+                    format!("{}{MASK}", &found[1])
+                }
+            })
+            .into_owned(),
+    )
+}
+
+fn word_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| Regex::new(r"\S+").expect("a valid pattern"))
 }
 
 fn secret_after() -> &'static Regex {
