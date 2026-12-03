@@ -1721,7 +1721,9 @@ fn runnable(
     // A serial console has no jump hosts, whatever its folder says.
     let jump_hosts = match protocol {
         Protocol::Serial => Vec::new(),
-        Protocol::Ssh | Protocol::Telnet => profiles.jump_hosts(id).map_err(skip)?,
+        Protocol::Ssh | Protocol::Telnet | Protocol::Raw => {
+            profiles.jump_hosts(id).map_err(skip)?
+        }
     };
     if let Some(jump) = jump_hosts.iter().find(|j| j.auth == SshAuth::Prompt) {
         return Err(SkipReason::JumpHostNeedsLogin {
