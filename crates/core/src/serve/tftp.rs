@@ -113,6 +113,9 @@ pub const FREE_SPACE_MARGIN: u64 = 16 * 1024 * 1024;
 /// How many times a packet is sent again before the transfer is given up.
 pub const RETRIES: u32 = 5;
 
+/// The most partial uploads of an earlier run listed at start.
+pub const MAX_PARTIALS_LISTED: usize = 20;
+
 /// The lines the log keeps: the oldest go first.
 pub const MAX_LOG: usize = 500;
 
@@ -262,8 +265,9 @@ pub struct TftpStatus {
     /// What the uploads that are whole or going on add up to.
     pub uploaded_bytes: u64,
     pub uploaded_files: u32,
-    /// Partial uploads of an earlier run removed from the folder at start.
-    pub partials_removed: usize,
+    /// Partial uploads (`*.enodix-partial`) found in the folder at start,
+    /// left by a run that was killed: listed (and logged), never removed.
+    pub partials_left: Vec<String>,
     /// The addresses answered; `None`: any.
     pub peers: Option<Vec<IpAddr>>,
     /// Whether the addresses follow the open sessions.
@@ -300,7 +304,9 @@ struct Shared {
     max_upload: u64,
     max_total_upload: u64,
     max_upload_files: u32,
-    partials_removed: usize,
+    partials_left: Vec<String>,
+    /// The partial uploads being written now.
+    partials: names::Partials,
     peers: Arc<AllowedPeers>,
     started_at: u64,
     stops_at: u64,
@@ -337,13 +343,14 @@ impl TftpServer {
             address: options.address,
             reason: listen_reason(&error, options.address.port()),
         })?;
-        // Partial uploads left by a run that did not end (the app was
-        // killed): ours by their name, never whole.
-        let cleaning = root.clone();
-        let partials_removed =
-            tokio::task::spawn_blocking(move || names::clear_partials(&cleaning))
-                .await
-                .unwrap_or(0);
+        // Partial uploads left by a run that was killed: only said, as a
+        // file of the user's may end the same way.
+        let looking = root.clone();
+        let partials_left = tokio::task::spawn_blocking(move || {
+            names::find_partials(&looking, MAX_PARTIALS_LISTED)
+        })
+        .await
+        .unwrap_or_default();
         let address = socket
             .local_addr()
             .map_err(|error| TftpStartError::Listen {
@@ -360,7 +367,8 @@ impl TftpServer {
             max_upload: options.max_upload.min(MAX_UPLOAD),
             max_total_upload: options.max_total_upload,
             max_upload_files: options.max_upload_files,
-            partials_removed,
+            partials_left,
+            partials: names::Partials::default(),
             peers,
             started_at,
             stops_at: started_at + time_limit.as_millis() as u64,
@@ -377,6 +385,16 @@ impl TftpServer {
             ended_tx,
             Instant::now() + time_limit,
         ));
+        if !shared.partials_left.is_empty() {
+            shared.log(
+                address,
+                TftpOperation::Other,
+                &shared.partials_left.join(", "),
+                TftpOutcome::Refused {
+                    reason: "left from an earlier run (not deleted, never served)".into(),
+                },
+            );
+        }
         Ok(Self {
             shared,
             stop,
@@ -402,7 +420,7 @@ impl TftpServer {
             max_upload_files: shared.max_upload_files,
             uploaded_bytes: state.uploaded_bytes,
             uploaded_files: state.uploaded_files,
-            partials_removed: shared.partials_removed,
+            partials_left: shared.partials_left.clone(),
             peers: shared.peers.list(),
             peers_follow_sessions: shared.peers.follows_sessions(),
             started_at: shared.started_at,
@@ -435,6 +453,13 @@ impl TftpServer {
             first
         });
         self.stopped().await;
+    }
+
+    /// Removes the partial files of the uploads going on (the app quits):
+    /// only those this server made, through their folders. The number
+    /// removed.
+    pub fn remove_partials(&self) -> usize {
+        self.shared.partials.remove_all()
     }
 
     /// Waits until it no longer listens (its time limit, or a stop).
@@ -1268,9 +1293,11 @@ async fn receive_file(
         .unwrap_or(shared.max_upload)
         .min(left)
         .saturating_add(FREE_SPACE_MARGIN);
-    let begun = tokio::task::spawn_blocking(move || names::begin_upload(&root, &name, needed))
-        .await
-        .unwrap_or_else(|_| Err(NameRefusal::Io("the file could not be created".into())));
+    let partials = shared.partials.clone();
+    let begun =
+        tokio::task::spawn_blocking(move || names::begin_upload(&root, &name, needed, &partials))
+            .await
+            .unwrap_or_else(|_| Err(NameRefusal::Io("the file could not be created".into())));
     let mut upload = match begun {
         Ok(upload) => upload,
         Err(refusal) => {

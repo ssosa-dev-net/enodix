@@ -141,20 +141,22 @@ pub async fn tftp_start(
     allow_write: bool,
     any_address: bool,
 ) -> Result<TftpStatus, String> {
+    if minutes == 0 {
+        return Err("the time limit must be at least a minute".into());
+    }
+    // The open sessions' names resolved before the lock: a slow name
+    // holds up no other command.
+    let peers = if any_address {
+        Peers::Any
+    } else {
+        Peers::OpenSessions(manager.inner().clone()).resolve().await
+    };
     // Held until the new server is in place: a second start waits, then
     // finds it running.
     let mut slot = servers.0.lock().await;
     if slot.as_ref().is_some_and(|server| server.listening()) {
         return Err("a TFTP server is running already: stop it first".into());
     }
-    if minutes == 0 {
-        return Err("the time limit must be at least a minute".into());
-    }
-    let peers = if any_address {
-        Peers::Any
-    } else {
-        Peers::OpenSessions(manager.inner().clone())
-    };
     let mut options = TftpOptions::new(folder, SocketAddr::new(address, port), peers);
     options.time_limit = Duration::from_secs(minutes.saturating_mul(60)).min(MAX_TIME_LIMIT);
     options.allow_write = allow_write;
@@ -216,8 +218,9 @@ pub async fn tftp_stop(servers: State<'_, TftpServers>) -> Result<Option<TftpSta
     Ok(Some(server.status()))
 }
 
-/// Stops the server as the app quits: its port closes and the uploads
-/// going on are removed (their partial files).
+/// Stops the server as the app quits: its port closes, and the partial
+/// files of the uploads going on are removed (only those it made, through
+/// their folders), even if a transfer has not ended yet.
 pub fn stop_on_exit(app: &AppHandle) {
     let Some(servers) = app.try_state::<TftpServers>() else {
         return;
@@ -231,6 +234,7 @@ pub fn stop_on_exit(app: &AppHandle) {
             {
                 eprintln!("the TFTP server had not stopped when the app closed");
             }
+            server.remove_partials();
         }
     });
 }

@@ -35,6 +35,24 @@ pub enum Peers {
     /// opened while the server runs is answered within
     /// [`PEERS_REFRESH`], one closed stops being answered as soon.
     OpenSessions(SessionManager),
+    /// Already worked out ([`Peers::resolve`]).
+    Resolved(ResolvedPeers),
+}
+
+/// Peers whose names are resolved, ready for a server to start with.
+#[derive(Clone)]
+pub struct ResolvedPeers(Arc<AllowedPeers>);
+
+impl Peers {
+    /// Resolves the open sessions' names now, so that starting a server
+    /// later waits on no name (the shell resolves before it takes its
+    /// lock).
+    pub async fn resolve(self) -> Peers {
+        match self {
+            Peers::Resolved(_) => self,
+            peers => Peers::Resolved(ResolvedPeers(AllowedPeers::new(peers).await)),
+        }
+    }
 }
 
 /// How often a server limited to the open sessions looks at them again.
@@ -55,6 +73,7 @@ impl AllowedPeers {
     /// The set for `peers`, the open sessions' names resolved once.
     pub(crate) async fn new(peers: Peers) -> Arc<Self> {
         let (any, addresses, sessions) = match peers {
+            Peers::Resolved(resolved) => return resolved.0,
             Peers::Any => (true, BTreeSet::new(), None),
             Peers::Only(list) => (false, list.into_iter().map(canonical).collect(), None),
             Peers::OpenSessions(manager) => {

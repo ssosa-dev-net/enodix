@@ -1221,9 +1221,18 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   onto a free name it first creates empty (`create_new`, so only that
   file of ours is replaced); `Upload`'s drop removes the part. Names
   ending in `.enodix-partial` are refused for reading and writing;
-  `clear_partials` runs at each start (no links followed, depth 8, 100k
-  entries), `partials_removed` in the status. The shell stops the server
-  in `end_with_the_app` (`tftp::stop_on_exit`, 3 s at most). Addresses
+  only the server's own partials are removed: `names::Partials` records
+  each (with its held `Arc<Folder>`) until finished or dropped, and
+  `TftpServer::remove_partials()` deletes them through those folders (on
+  Windows the part is opened with `FILE_SHARE_DELETE` so it goes while
+  open). At start `find_partials` (no links followed, depth 8, 100k
+  entries, 20 listed) only lists leftovers: `partials_left` in the status
+  and one log line "left from an earlier run"; never deleted (a user's
+  file may end so; test `partial_files_found_at_start_are_reported_never_deleted_nor_served`).
+  The shell stops the server in `end_with_the_app` (`tftp::stop_on_exit`,
+  3 s at most), then calls `remove_partials`. `tftp_start` resolves the
+  open sessions' names (`Peers::resolve`, giving `Peers::Resolved`) before
+  taking its lock. Addresses
   not allowed are checked before the rates (`not_allowed`, one log line
   per `RATE_WINDOW`); `MAX_TIMEOUT_SECONDS` is 10 (a silent device is
   given up within 60 s) and `MAX_TRANSFER_TIME` 60 min caps a slot;

@@ -38,8 +38,9 @@ export interface TftpStatus {
   /** What the uploads kept or going on add up to. */
   uploadedBytes: number;
   uploadedFiles: number;
-  /** Partial uploads of an earlier run removed at start. */
-  partialsRemoved: number;
+  /** Partial uploads found at start, left by an earlier run: listed,
+   * never deleted. */
+  partialsLeft: string[];
   /** The addresses answered; null: any. */
   peers: string[] | null;
   peersFollowSessions: boolean;

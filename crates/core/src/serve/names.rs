@@ -19,13 +19,17 @@
 //!   `O_NOFOLLOW`, and so is the file, so no part can be a symbolic link.
 //!
 //! An upload is written as `<name>.enodix-partial` and renamed to a free
-//! name (never replacing a file) once whole; a partial file is removed if
-//! the upload fails, and any left in the folder (the app was killed) when
-//! a server starts on it.
+//! name (never replacing a file) once whole. The server records the
+//! partial files it writes and removes them, through their held folder,
+//! if the upload fails, the server stops or the app quits. One left by a
+//! run that was killed is only listed when a server starts, never
+//! removed: a file of the user's may have the same ending.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::platform::invisible;
 use crate::workspace::{forbidden_in_file_names, is_device_name};
@@ -42,7 +46,7 @@ const MAX_COPIES: u32 = 99;
 /// What an upload is called until it is whole.
 pub(crate) const PARTIAL_SUFFIX: &str = ".enodix-partial";
 
-/// The most entries looked at when clearing partial files at start.
+/// The most entries looked at when listing partial files at start.
 const MAX_CLEANING_ENTRIES: usize = 100_000;
 
 /// Why a requested name is not served.
@@ -166,24 +170,69 @@ pub(crate) fn open_for_reading(root: &Path, name: &str) -> Result<(File, u64), N
     Ok((file, metadata.len()))
 }
 
+/// The partial uploads this server is writing now, each with its folder
+/// held: what the app removes when it quits ([`Partials::remove_all`]),
+/// through those folders, whatever the transfers are doing. Nothing else
+/// in the folder is ever deleted.
+#[derive(Clone, Default)]
+pub(crate) struct Partials(Arc<Mutex<Vec<Partial>>>);
+
+/// A partial upload being written: its number, its folder, its name.
+type Partial = (u64, Arc<platform::Folder>, String);
+
+impl Partials {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Partial>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn add(&self, folder: &Arc<platform::Folder>, part: &str) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.lock().push((id, folder.clone(), part.to_string()));
+        id
+    }
+
+    fn forget(&self, id: u64) {
+        self.lock().retain(|(each, _, _)| *each != id);
+    }
+
+    /// Removes every partial upload of this server: the number removed.
+    pub(crate) fn remove_all(&self) -> usize {
+        let partials = std::mem::take(&mut *self.lock());
+        partials
+            .iter()
+            .filter(|(_, folder, part)| platform::remove(folder, part))
+            .count()
+    }
+}
+
 /// An upload being written: `<name>.enodix-partial` in its folder, until
 /// [`Upload::finish`] gives it its name. Dropped before, it is removed.
 pub(crate) struct Upload {
-    folder: platform::Folder,
+    folder: Arc<platform::Folder>,
     /// The folders below the served one, for the name it is saved as.
     prefix: Vec<String>,
     wanted: String,
     part: String,
     file: Option<File>,
     finished: bool,
+    partials: Partials,
+    /// Its entry in `partials`.
+    id: u64,
 }
 
 /// Starts an upload named `name` in the folder `root` (canonical), if the
-/// disk has `needed` bytes free: a new partial file, never an existing one.
-pub(crate) fn begin_upload(root: &Path, name: &str, needed: u64) -> Result<Upload, NameRefusal> {
+/// disk has `needed` bytes free: a new partial file, never an existing one,
+/// recorded in `partials` until it is whole or removed.
+pub(crate) fn begin_upload(
+    root: &Path,
+    name: &str,
+    needed: u64,
+    partials: &Partials,
+) -> Result<Upload, NameRefusal> {
     let parts = parts(name)?;
     let (last, folders) = parts.split_last().ok_or(NameRefusal::Invalid("empty"))?;
-    let folder = platform::open_folder(root, folders)?;
+    let folder = Arc::new(platform::open_folder(root, folders)?);
     if let Some(free) = free_space(folder.path()) {
         if free < needed {
             return Err(NameRefusal::NoSpace { free, needed });
@@ -196,6 +245,7 @@ pub(crate) fn begin_upload(root: &Path, name: &str, needed: u64) -> Result<Uploa
         }
         match platform::create_new(root, &folder, &part) {
             Ok(file) => {
+                let id = partials.add(&folder, &part);
                 return Ok(Upload {
                     folder,
                     prefix: folders.iter().map(|f| f.to_string()).collect(),
@@ -203,7 +253,9 @@ pub(crate) fn begin_upload(root: &Path, name: &str, needed: u64) -> Result<Uploa
                     part,
                     file: Some(file),
                     finished: false,
-                })
+                    partials: partials.clone(),
+                    id,
+                });
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(NameRefusal::Io(error.to_string())),
@@ -240,10 +292,11 @@ impl Upload {
                 Err(error) => return Err(NameRefusal::Io(error.to_string())),
             }
             if let Err(error) = platform::rename(&self.folder, &self.part, &name) {
-                platform::remove(&self.folder, &name);
+                let _ = platform::remove(&self.folder, &name);
                 return Err(NameRefusal::Io(error.to_string()));
             }
             self.finished = true;
+            self.partials.forget(self.id);
             let mut saved = self.prefix.clone();
             saved.push(name);
             return Ok(saved.join("/"));
@@ -256,15 +309,17 @@ impl Drop for Upload {
     fn drop(&mut self) {
         if !self.finished {
             drop(self.file.take());
-            platform::remove(&self.folder, &self.part);
+            let _ = platform::remove(&self.folder, &self.part);
+            self.partials.forget(self.id);
         }
     }
 }
 
-/// Removes the partial uploads (`*.enodix-partial`) left in `root` and its
-/// folders (never following a link): the number removed.
-pub(crate) fn clear_partials(root: &Path) -> usize {
-    let mut removed = 0;
+/// The partial uploads (`*.enodix-partial`) found in `root` and its
+/// folders (never following a link), relative to `root` with `/`: at most
+/// `most`. Only listed, never removed: a file of the user's may end so.
+pub(crate) fn find_partials(root: &Path, most: usize) -> Vec<String> {
+    let mut found = Vec::new();
     let mut looked = 0;
     let mut folders = vec![(root.to_path_buf(), 0usize)];
     while let Some((folder, depth)) = folders.pop() {
@@ -273,8 +328,8 @@ pub(crate) fn clear_partials(root: &Path) -> usize {
         };
         for entry in entries.flatten() {
             looked += 1;
-            if looked > MAX_CLEANING_ENTRIES {
-                return removed;
+            if looked > MAX_CLEANING_ENTRIES || found.len() >= most {
+                return found;
             }
             let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
                 continue;
@@ -292,13 +347,19 @@ pub(crate) fn clear_partials(root: &Path) -> usize {
                     .to_string_lossy()
                     .to_ascii_lowercase()
                     .ends_with(PARTIAL_SUFFIX)
-                && fs::remove_file(entry.path()).is_ok()
             {
-                removed += 1;
+                if let Ok(relative) = entry.path().strip_prefix(root) {
+                    let parts: Vec<String> = relative
+                        .components()
+                        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                        .collect();
+                    found.push(parts.join("/"));
+                }
             }
         }
     }
-    removed
+    found.sort();
+    found
 }
 
 /// The bytes free for this user on the disk of `path`; `None` if the
@@ -330,7 +391,7 @@ mod platform {
     use windows_sys::Win32::Storage::FileSystem::{
         GetDiskFreeSpaceExW, GetFinalPathNameByHandleW, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, VOLUME_NAME_DOS,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, VOLUME_NAME_DOS,
     };
 
     use super::NameRefusal;
@@ -436,7 +497,9 @@ mod platform {
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .share_mode(FILE_SHARE_READ)
+            // Deletable while open: the app's exit removes a partial
+            // upload whose transfer has not ended yet.
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&path)?;
         if check_inside(root, &file).is_err() {
@@ -451,8 +514,10 @@ mod platform {
         std::fs::rename(folder.path.join(from), folder.path.join(to))
     }
 
-    pub(super) fn remove(folder: &Folder, name: &str) {
-        let _ = std::fs::remove_file(folder.path.join(name));
+    /// Removes `name` from the folder, which is held open, so that the
+    /// path still names it.
+    pub(super) fn remove(folder: &Folder, name: &str) -> bool {
+        std::fs::remove_file(folder.path.join(name)).is_ok()
     }
 
     pub(super) fn free_space(path: &Path) -> Option<u64> {
@@ -604,11 +669,12 @@ mod platform {
         Ok(())
     }
 
-    pub(super) fn remove(folder: &Folder, name: &str) {
-        if let Ok(name) = c_name(name) {
-            // SAFETY: a valid folder descriptor and a NUL-ended name.
-            unsafe { libc::unlinkat(folder.dir.as_raw_fd(), name.as_ptr(), 0) };
-        }
+    pub(super) fn remove(folder: &Folder, name: &str) -> bool {
+        let Ok(name) = c_name(name) else {
+            return false;
+        };
+        // SAFETY: a valid folder descriptor and a NUL-ended name.
+        unsafe { libc::unlinkat(folder.dir.as_raw_fd(), name.as_ptr(), 0) == 0 }
     }
 
     pub(super) fn free_space(path: &Path) -> Option<u64> {

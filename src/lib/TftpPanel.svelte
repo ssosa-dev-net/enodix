@@ -176,9 +176,11 @@
               : "s"} going on{/if}{#if running.dropped > 0}; {running.dropped}
             requests ignored for coming too fast{/if}{#if running.notAllowed > 0};
             {running.notAllowed}
-            from addresses not allowed, unanswered{/if}{#if running.partialsRemoved > 0};
-            {running.partialsRemoved}
-            partial uploads of an earlier run removed{/if}.
+            from addresses not allowed, unanswered{/if}{#if running.partialsLeft.length > 0};
+            left from an earlier run, not deleted:
+            <span data-tftp-partials-left
+              >{running.partialsLeft.join(", ")}</span
+            >{/if}.
         </p>
         <div class="buttons">
           <button

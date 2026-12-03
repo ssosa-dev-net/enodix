@@ -486,9 +486,10 @@ palette (Ctrl+K) opens its panel:
   limited to 64 MB, and the uploads to one server to 1 GB and 200 files
   in all; one is refused if the disk lacks the room. While it comes in it
   is `<name>.enodix-partial`, renamed once whole; one that does not
-  complete is removed, also when the server stops or the app quits, and a
-  server that starts removes the `*.enodix-partial` files a killed app
-  left in its folder.
+  complete is removed, also when the server stops or the app quits. Only
+  the server's own partial files are ever removed: one left by an app that
+  was killed is named in the log and the panel when a server next starts
+  on the folder, and left for you to delete.
 
 While it listens, the status line shows **TFTP address:port · n min** with
 **Stop**, in every window, and the panel shows where it listens, whom it

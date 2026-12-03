@@ -36,7 +36,7 @@ function running(overrides: Partial<TftpStatus> = {}): TftpStatus {
     maxUploadFiles: 200,
     uploadedBytes: 0,
     uploadedFiles: 0,
-    partialsRemoved: 0,
+    partialsLeft: [],
     peers: ["192.0.2.1"],
     peersFollowSessions: true,
     startedAt: now,

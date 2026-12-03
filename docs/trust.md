@@ -820,10 +820,11 @@ then:
   in all for one server, and only if the disk has room for it (its
   announced size, or 64 MB, and 16 MB more). An upload is written as
   `<name>.enodix-partial` and given its name only once whole; it is
-  removed if the upload fails, the server stops or the app quits, and a
-  server that starts removes any `*.enodix-partial` file left in its
-  folder and the folders in it (the app was killed). Nothing else of the
-  folder is touched;
+  removed if the upload fails, the server stops or the app quits. The
+  server removes only the partial files it is writing, which it records,
+  through the folder it holds open; one left by a run that was killed is
+  listed in the log when a server next starts, never deleted (a file of
+  yours may end the same way). Nothing else of the folder is touched;
 - refuses any name that would leave the folder (`..`, an absolute path, a
   drive, `\\server`, a stream after `:`, a link or junction on the way),
   that Windows keeps for a device (`CON`, `NUL`, `COM1`), or that holds a

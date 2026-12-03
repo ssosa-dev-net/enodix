@@ -824,10 +824,10 @@ async fn uploads_together_are_capped_in_bytes_and_in_files() {
 }
 
 #[tokio::test]
-async fn partial_uploads_left_behind_are_removed_at_start_and_never_served() {
+async fn partial_files_found_at_start_are_reported_never_deleted_nor_served() {
     let folder = folder();
     fs::create_dir(folder.served.join("backups")).unwrap();
-    fs::write(folder.served.join("r1.cfg.enodix-partial"), b"half").unwrap();
+    // One left by a run that was killed, and one of the user's own.
     fs::write(
         folder
             .served
@@ -836,23 +836,77 @@ async fn partial_uploads_left_behind_are_removed_at_start_and_never_served() {
         b"half",
     )
     .unwrap();
+    fs::write(folder.served.join("x.enodix-partial"), b"the user's").unwrap();
     fs::write(folder.served.join("r1.cfg"), b"whole").unwrap();
-    let server = start(options(&folder, Peers::Any)).await;
+    let mut options = options(&folder, Peers::Any);
+    options.allow_write = true;
+    let server = start(options).await;
 
-    assert_eq!(server.status().partials_removed, 2);
-    assert!(!folder.served.join("r1.cfg.enodix-partial").exists());
-    assert!(!folder
+    let status = server.status();
+    assert_eq!(
+        status.partials_left,
+        vec!["backups/r2 (2).cfg.enodix-partial", "x.enodix-partial"]
+    );
+    let said = &status.log[0];
+    assert!(said.file.contains("x.enodix-partial"), "{said:?}");
+    assert!(refused(&said.outcome).contains("left from an earlier run"));
+    assert_eq!(
+        fs::read(folder.served.join("x.enodix-partial")).unwrap(),
+        b"the user's"
+    );
+    assert!(folder
         .served
         .join("backups")
         .join("r2 (2).cfg.enodix-partial")
         .exists());
-    assert_eq!(fs::read(folder.served.join("r1.cfg")).unwrap(), b"whole");
 
-    fs::write(folder.served.join("r3.cfg.enodix-partial"), b"half").unwrap();
-    let failure = tftp::get(server.address(), "r3.cfg.enodix-partial")
+    let failure = tftp::get(server.address(), "x.enodix-partial")
         .await
         .unwrap_err();
     assert_eq!(failure.code(), Some(ACCESS));
+    let failure = tftp::put(server.address(), "x.enodix-partial", b"over")
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code(), Some(ACCESS));
+    // An upload of the same name goes beside it, never over it.
+    tftp::put(server.address(), "x", b"new").await.unwrap();
+    server.stop().await;
+    assert_eq!(
+        fs::read(folder.served.join("x.enodix-partial")).unwrap(),
+        b"the user's"
+    );
+    assert_eq!(fs::read(folder.served.join("x")).unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn the_partial_files_of_uploads_going_on_are_removed_as_the_app_quits() {
+    let folder = folder();
+    fs::write(folder.served.join("mine.enodix-partial"), b"the user's").unwrap();
+    let mut options = options(&folder, Peers::Any);
+    options.allow_write = true;
+    let server = start(options).await;
+    let writer = tftp::device().await;
+    writer
+        .send_to(&tftp::request(2, "half.cfg", &[]), server.address())
+        .await
+        .unwrap();
+    let (_, port) = tftp::receive(&writer, tftp::WAIT).await.unwrap();
+    let mut block = vec![0, 3, 0, 1];
+    block.extend_from_slice(&content(512));
+    writer.send_to(&block, port).await.unwrap();
+    tftp::receive(&writer, tftp::WAIT).await.unwrap();
+    assert!(folder.served.join("half.cfg.enodix-partial").exists());
+
+    // What the shell does as the app quits, before the transfer ends.
+    assert_eq!(server.remove_partials(), 1);
+    server.stop().await;
+
+    assert!(!folder.served.join("half.cfg.enodix-partial").exists());
+    assert!(!folder.served.join("half.cfg").exists());
+    assert_eq!(
+        fs::read(folder.served.join("mine.enodix-partial")).unwrap(),
+        b"the user's"
+    );
 }
 
 #[tokio::test]
