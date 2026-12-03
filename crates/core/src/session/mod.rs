@@ -90,8 +90,10 @@ pub use serial::{
 };
 pub(crate) use ssh::JumpConnections;
 pub use system_ssh::{
-    ask_client_algorithms, filter_known_algorithms, legacy_options, system_ssh_target,
-    ClientAlgorithms, SystemSshHost, SYSTEM_SSH_PROGRAM, SYSTEM_SSH_WARNING,
+    ask_client_algorithms, filter_known_algorithms, host_key_alias, legacy_options, sweep_stale,
+    system_ssh_target, ClientAlgorithms, SystemSshHost, SystemSshTarget, FALLBACK_HOST_KEY_ALIAS,
+    KNOWN_HOSTS_FILE, NO_IDENTITY_FILE, PRIVATE_FOLDER_LOCK, PRIVATE_FOLDER_PREFIX, SCANNED_FILE,
+    SYSTEM_SSH_PROGRAM, SYSTEM_SSH_WARNING,
 };
 
 /// Identifies one session within its [`SessionManager`].
@@ -112,6 +114,9 @@ pub enum SessionTarget {
     Telnet(TelnetTarget),
     Serial(SerialTarget),
     Local(LocalTarget),
+    /// The system's ssh client in a local pseudo terminal (#27), its host
+    /// key checked against the known hosts (#129).
+    SystemSsh(SystemSshTarget),
 }
 
 impl SessionTarget {
@@ -121,7 +126,7 @@ impl SessionTarget {
     /// it counts as safe, and so does a local shell.
     pub fn encrypted(&self) -> bool {
         match self {
-            Self::Ssh(_) | Self::Serial(_) | Self::Local(_) => true,
+            Self::Ssh(_) | Self::Serial(_) | Self::Local(_) | Self::SystemSsh(_) => true,
             Self::Telnet(_) => false,
         }
     }
@@ -133,7 +138,7 @@ impl SessionTarget {
     pub fn agent_forwarding(&self) -> bool {
         match self {
             Self::Ssh(target) => target.agent_forwarding,
-            Self::Telnet(_) | Self::Serial(_) | Self::Local(_) => false,
+            Self::Telnet(_) | Self::Serial(_) | Self::Local(_) | Self::SystemSsh(_) => false,
         }
     }
 
@@ -143,7 +148,8 @@ impl SessionTarget {
             Self::Ssh(_) => Transport::Ssh,
             Self::Telnet(_) => Transport::Telnet,
             Self::Serial(_) => Transport::Serial,
-            Self::Local(_) => Transport::Local,
+            // A program on this computer, as a local shell is.
+            Self::Local(_) | Self::SystemSsh(_) => Transport::Local,
         }
     }
 
@@ -182,7 +188,7 @@ impl SessionTarget {
         let (auth, jumps) = match self {
             Self::Ssh(target) => (Some(&mut target.auth), &mut target.jump_hosts),
             Self::Telnet(target) => (None, &mut target.jump_hosts),
-            Self::Serial(_) | Self::Local(_) => return Vec::new(),
+            Self::Serial(_) | Self::Local(_) | Self::SystemSsh(_) => return Vec::new(),
         };
         auth.into_iter()
             .chain(jumps.iter_mut().map(|jump| &mut jump.auth))
@@ -582,6 +588,16 @@ pub struct HostKeyQuestion {
     /// The host was at another address when its stored profile last logged
     /// in on this computer (#93): "r1 was 10.0.0.1 and is now 203.0.113.9".
     pub moved: Option<Box<str>>,
+    /// The host is trusted only through certificate authorities, and the
+    /// device presented a plain key, or a certificate none of them vouches
+    /// for, instead of one they signed (the system ssh tab, #129).
+    pub unvouched: bool,
+    /// Why the key cannot be remembered for this host, if it cannot
+    /// ([`crate::known_hosts::not_rememberable`]): only "Trust once" is
+    /// offered, and [`HostKeyDecision::TrustAndRemember`] fails the
+    /// connection.
+    #[serde(rename = "cannotRemember")]
+    pub cannot_remember: Option<Box<str>>,
 }
 
 impl HostKeyQuestion {
@@ -1970,6 +1986,9 @@ impl SessionManager {
                 SessionTarget::Telnet(target) => telnet::run(target, known_hosts, &mut link).await,
                 SessionTarget::Serial(target) => serial::run(target, serial_ports, &mut link).await,
                 SessionTarget::Local(target) => local::run(target, &mut link).await,
+                SessionTarget::SystemSsh(target) => {
+                    system_ssh::run(target, known_hosts, &mut link).await
+                }
             };
             // Mark the session closed before announcing it, so that nobody
             // who has seen `Closed` can still reach it, and anybody can

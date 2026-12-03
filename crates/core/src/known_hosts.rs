@@ -109,6 +109,24 @@ enum Store {
     Memory(Vec<Line>),
 }
 
+/// Why a key cannot be remembered for `host`, if it cannot: a name the
+/// file would read as more than one plain host (a comma separates hosts,
+/// whitespace ends the field, a wildcard or `!` matches others, a leading
+/// `#`, `@` or `|` is a comment, a marker or a hashed name). Trusting a key
+/// for `core1,x` would trust it for `core1` too, and a shared workspace can
+/// name a host so. Brackets too: `[a]:2222` at port 22 would be written as
+/// the entry of `a` at port 2222. (A colon alone is harmless, and IPv6
+/// addresses need it.) A host key question for such a host offers only
+/// "Trust once" ([`crate::session::HostKeyQuestion::cannot_remember`]).
+pub fn not_rememberable(host: &str) -> Option<String> {
+    (host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || ",*?![]".contains(c))
+        || host.starts_with(['#', '@', '|']))
+    .then(|| format!("{host:?} is not a host name or address that can be remembered"))
+}
+
 impl KnownHosts {
     /// The keys kept in `data_folder` (the per-user application data
     /// folder). The file is created when the first key is remembered.
@@ -282,25 +300,11 @@ impl KnownHosts {
     }
 
     /// Trusts `key` for `host` at `port` from now on, replacing any key
-    /// stored for them.
+    /// stored for them. Refused for a host [`not_rememberable`] names.
     pub fn remember(&self, host: &str, port: u16, key: &PublicKey) -> Result<(), KnownHostsError> {
         let mut store = self.lock();
-        // A name the file would read as more than one plain host (a comma
-        // separates hosts, whitespace ends the field, a wildcard or `!`
-        // matches others, a leading `#`, `@` or `|` is a comment, a marker
-        // or a hashed name): trusting a key for `core1,x` would trust it
-        // for `core1` too. A shared workspace can name a host so. Brackets
-        // too: `[a]:2222` at port 22 would be written as the entry of `a` at
-        // port 2222. (A colon alone is harmless, and IPv6 addresses need it.)
-        if host.is_empty()
-            || host
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace() || ",*?![]".contains(c))
-            || host.starts_with(['#', '@', '|'])
-        {
-            return Err(store.write_error(format!(
-                "{host:?} is not a host name or address that can be remembered"
-            )));
+        if let Some(reason) = not_rememberable(host) {
+            return Err(store.write_error(reason));
         }
         // Held from reading the file to putting the new one in place.
         let _saving = store.lock_for_saving()?;

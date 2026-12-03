@@ -1593,8 +1593,9 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   `LocalTarget` that runs the system's OpenSSH client with the outdated
   algorithms allowed (`-o KexAlgorithms=+...` and so on, `-p`, `-l`, then
   `-- host`), on the local transport of #22 (`local.rs`). It is not an SSH
-  session of enodix: no host key check against the app's, no workspace
-  credentials, no logging. OpenSSH refuses a whole `-o` option and exits
+  session of enodix: no workspace credentials (the host key has been
+  checked against the app's since #129, and it is logged since #151: both
+  below). OpenSSH refuses a whole `-o` option and exits
   before connecting when it names one algorithm it no longer knows
   (Blowfish, CAST, RC4, DSA in 10.x; it has no SSH-1), so the options are
   built from what the client reports: `ask_client_algorithms` runs
@@ -1639,6 +1640,154 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   holding the workspace's guard: the same `std::sync::Mutex` locked twice,
   so the tab stayed Connecting for ever and every later use of the
   workspace hung. `local_start` now runs before the lock is taken.
+- The system ssh tab's host key (#129 part 1; logging is #151 above, jump
+  hosts and session windows are parts 2 and 3). `system_ssh_target`
+  returns a `SystemSshTarget` (program, host, environment, the client's
+  `ClientAlgorithms`) opened as `SessionTarget::SystemSsh` (transport
+  `Local`, so layouts, multi-send and jobs treat it as before);
+  `system_ssh::run(target, known_hosts, link)` settles the key in a new
+  private folder, then runs `local::run` with
+  `SystemSshTarget::command(folder)`. `SystemSshHost` gained
+  `identity_file` (`Profiles::system_ssh_host`: the profile's
+  `ProfileAuth::PrivateKey` key file; never its passphrase), made absolute
+  in `system_ssh_target` (`std::path::absolute`, the app's working
+  directory, as an SSH session reads it; the client's is the private
+  folder); a path with `${` fails the tab in `prepare` before any client
+  runs (`Connect`), since leaving `-i` out would offer the default keys
+  and the agent's. The host is trimmed once, in `system_ssh_target`, so
+  the alias and `-- host` are the same string. The design, chosen as the simplest that leaves the system
+  client nothing to trust but the app's list:
+  - Both commands run with the private folder as the client's working
+    directory (`LocalTarget::folder`) and name their files relative to it
+    (`KNOWN_HOSTS_FILE`, `SCANNED_FILE`, `NO_IDENTITY_FILE`): no path of
+    the user's goes into an `-o` value. OpenSSH 8.7+ splits `-o` values on
+    quotes and expands `${VAR}` in file options, and Git's MSYS client
+    misreads `\"` on a Windows command line, so a folder like `O'Brien` or
+    one with `$` broke the old absolute paths. They start `-F none` (no
+    `ssh_config` is read, the user's or the system's, so no
+    `KnownHostsCommand`, `ControlMaster` connection that skips the key
+    exchange, `HostKeyAlias`, `VerifyHostKeyDNS`, `ProxyCommand` or
+    `Include` can stand in for the check; the cost: the user's own config,
+    algorithms, per-host `IdentityFile`, `ProxyJump`, `User`, no longer
+    applies, the user doc lists what is passed instead), the legacy
+    options, and `HostKeyAlias=<host_key_alias(host)>`: the address in
+    lower case when it is only letters and digits (Unicode ones too, for
+    IDN names), `.-_:`, and does not start with `-#@|`; anything else
+    (`fe80::1%eth0`, a space) gets `FALLBACK_HOST_KEY_ALIAS`
+    (`enodix-device`): the file is per session and per host, so the alias
+    only has to be one word the client reads whole. Then
+    `CheckHostIP=no`, `UpdateHostKeys=no`.
+  - The session's command adds `StrictHostKeyChecking=yes` and
+    `UserKnownHostsFile` and `GlobalKnownHostsFile` both = `known_hosts`.
+    The file holds `<alias> <key>` for `KnownHosts::trusted`,
+    `@cert-authority <alias> <key>` for `vouching_authorities` and
+    `@revoked <alias> <key>` for `revoked`. A changed or revoked key is
+    then refused by the client, which says why in the terminal ("REMOTE
+    HOST IDENTIFICATION HAS CHANGED", "REVOKED HOST KEY DETECTED"; checked
+    by hand with OpenSSH for Windows 9.5 and Git's 10.6 against the example
+    server; the advice to edit the file it names is misleading, the user
+    doc says so). Never asked: a changed key is refused, not offered for
+    replacement as an SSH session does. With a profile key file:
+    `-i <path>` (a separate argument, not split; `%` doubled; a path with
+    `${` is left out rather than expanded) and `IdentitiesOnly=yes`.
+    Git's MSYS client still treats `'` in an `-i` path as quoting (its
+    runtime, not OpenSSH); Windows' own client and Unix clients do not.
+  - No trusted key: if `revoked_remembered` has one and no authority
+    vouches, the tab fails at once ("... is revoked in the known hosts
+    (@revoked) ..."). Otherwise the key is fetched with the client itself,
+    `scan_command(folder)`: `StrictHostKeyChecking=no` into
+    `SCANNED_FILE` (as `UserKnownHostsFile` and `GlobalKnownHostsFile`,
+    pre-written with the `@cert-authority` lines, so a certificate they
+    vouch for is taken and nothing is written), `HashKnownHosts=no`,
+    `BatchMode=yes`, password, keyboard-interactive and public key off,
+    `IdentitiesOnly=yes` with `IdentityFile=no_identity` (never exists),
+    `IgnoreUnknown=IdentityAgent` then `IdentityAgent=none` (7.3 and
+    later; an older client skips it), `ConnectTimeout=10` (it bounds the
+    key exchange too), `LogLevel=ERROR`, `-T -N`. It runs as a plain
+    process (`std::process`, no window, no output kept), polled every
+    50 ms for at most `SCAN_LIMIT` (15 s); the first plain entry in the
+    file (not `#`, not `@`) is the key, and the client is killed as soon
+    as it is there, and when the session is closed meanwhile (`Stopped`
+    kills on drop). Past the limit (`Scanned::TimedOut`) the tab fails
+    with `Connect("... could not get the device's host key within 15 s
+    ...")`. The client writes the key before it has verified the
+    exchange's signature, so the key shown is the one presented; the
+    session's strict client verifies it. A fetched key `revoked` names
+    fails the tab without a question. Otherwise `HostKeyQuestion { stored:
+    [] }` goes through `link.askers()` like an SSH session's (the card is
+    the same). A CA-trusted host presenting a plain key (or a certificate
+    they do not vouch for) sets `HostKeyQuestion::unvouched` (its own
+    warning on the card, `data-host-key-unvouched`, Cancel focused;
+    `certificate` stays `None`). A host name `known_hosts::not_rememberable`
+    refuses (`r1,core1`) sets `cannot_remember` (serialised
+    `cannotRemember`): the card drops "Trust and remember"
+    (`data-host-key-not-rememberable`); an SSH session's question sets it
+    the same way:
+    `TrustAndRemember` → `KnownHosts::remember`, `TrustOnce` → only into
+    the file, `Cancel` → `HostKeyNotTrusted` and the session's client
+    never starts. Nothing fetched (unreachable, no common algorithm, a
+    vouched certificate): no question, and the session's client runs with
+    the file as it is, so it refuses an unknown key and its own message
+    ("Unable to negotiate ...", "Connection refused", "No ... host key is
+    known ...") is what the user sees. The russh way (as SSH sessions
+    fetch the key) was not used: such a device is one russh cannot
+    negotiate with, and the key comes only after negotiation.
+  - The private folder (`PrivateFolder`): `PRIVATE_FOLDER_PREFIX` + a
+    UUID in `std::env::temp_dir()`, made with `DirBuilder::create` (must
+    be new; `0700` on Unix, files `0600` and `create_new`); on Windows the
+    user's own `%TEMP%` (only the user, SYSTEM and administrators can open
+    it). It holds `PRIVATE_FOLDER_LOCK` (`in_use`), locked (`File::lock`)
+    for its life. Removed (`remove_dir_all`, after the lock is released)
+    when `run` returns, after `local::run` has waited for the client, and
+    on every early return (`Drop`). A crash leaves it (public keys only):
+    `sweep_stale(temp_dir, STALE_AFTER)`, run each time a folder is made,
+    removes prefixed real directories (not links) older than ten minutes
+    whose lock file can be locked or is missing; one in use is kept.
+  - The smoke test's `--unsupported-device` stand-in
+    (`FakeDevice::start_presenting_on`) answers a client that knows its
+    algorithms with a key-exchange reply that starts with the RSA fixture
+    key and holds nothing valid after it. The smoke step: the system ssh
+    tab shows the card (`ssh-rsa`, `SHA256:`), Cancel, the status says
+    "host key was not trusted", no card left. The client never logs in.
+    Only where `ssh -V` runs (`systemSshRuns`): the ssh lent to Windows
+    Sandbox exits with `0xC0000135` (#265, `testing.md`), so there the
+    step checks the tab and its marker only. Both the fetch
+    (`std::process`, the app's environment) and the session
+    (portable-pty, the registry's) add the target's variables and clear
+    none.
+  - Not done: a changed key cannot be accepted from the tab (the user
+    removes the old line from the app's `known_hosts`); a host whose
+    trusted key is of another type than the device presents is refused
+    ("No ... host key is known") until that line is removed too; the
+    fetch sees the key type the device picks from the client's default
+    `HostKeyAlgorithms` plus the legacy ones, the same list the session
+    offers, so the two agree.
+  Tests: `system_ssh.rs` (the session's options and folder, the key file
+  as the only identity with `%` and `${`, the fetch's options, the alias;
+  the real clients read both commands with `-G` from folders named
+  `O'Brien`, `a ${HOME} $USER 100% b` and `100% plain`),
+  `system_ssh_host.rs` (the key file passed, its passphrase never),
+  `system_ssh_host_keys.rs`: on Unix a stand-in script (the fetch writes
+  `$FAKE_KEY` or hangs with `$FAKE_HANG`, the session prints its options,
+  the folder's and file's modes and its file) for a new key asked and
+  remembered (`drwx------ -rw-------`, folder gone after), trusted once,
+  refused (no output at all), a fetched key revoked (no question), a known
+  host given its key, authority and revocation with no fetch, a host whose
+  only key is revoked, nothing fetched, a CA-trusted host's plain key
+  asked with `unvouched`, `r1,core1` asked with `cannot_remember` and
+  trusted once under the fallback alias, a hanging device failing in
+  under 25 s; a `${` key file failing the tab before any client;
+  `system_ssh.rs` also checks a relative key file made absolute;
+  `HostKeyCheck.test.ts` the card's two cases;
+  everywhere, folders left by a crash swept but not one in use; with a
+  real `ssh` (skipped with a message where none is installed) the fetch
+  of the in-process server's key then Cancel, its key revoked, a wrong
+  trusted key refused with "Host key verification failed" and no
+  password prompt, and an MD5-only `FakeDevice`'s key asked, remembered
+  and then accepted by the session's client (which stops at the bad
+  signature). The real client's sessions are given a missing `-i` file
+  and an `SSH_AUTH_SOCK` that points nowhere, so neither the user's
+  agent nor `~/.ssh` keys are used; they never get to a login.
 
 - Port forwards (#21, `src/session/forward.rs`). `PortForward { name,
   bind (default 127.0.0.1; `*` = 0.0.0.0, `localhost`; from the workspace

@@ -80,6 +80,10 @@ names are plain or hashed (`|1|…`, as `ssh-keygen -H` and
 `HashKnownHosts yes` write them), so another key under a hashed name is
 shown as a change, not as a first connection.
 
+A tab running the system's ssh client (see [Legacy crypto](legacy-crypto.md))
+is checked against the same keys: a new key is asked about on the same card,
+and a key that differs from the one you trusted is refused, not asked about.
+
 When a device has keys of several types, the app asks it first for the type
 already stored for it, as OpenSSH does: a device that gains an Ed25519 key in
 an upgrade keeps showing the RSA key you trusted rather than looking changed.

@@ -65,6 +65,8 @@ async fn the_first_connection_shows_the_key_type_and_fingerprint() {
             stored: Vec::new(),
             certificate: None,
             moved: None,
+            unvouched: false,
+            cannot_remember: None,
         }
     );
     assert!(question.key.fingerprint.starts_with("SHA256:"));

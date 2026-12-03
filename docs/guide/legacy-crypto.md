@@ -114,12 +114,71 @@ In order of preference:
    (insecure)** button. It opens a tab running the computer's own `ssh`
    with the outdated algorithms allowed, and the header shows an
    **Insecure** marker. This is not an enodix SSH session: enodix does
-   not check the host key against its own list, log the session, use the
-   credential profile's password (you type it in the terminal; only the
-   profile's username is passed) or go through jump hosts (a host behind
-   one is refused). It is as insecure as the algorithms the device
-   forces on it. The button is in the main window's tabs, not in a
-   session window.
+   not use the credential profile's password (you type it in the
+   terminal; only the profile's username and key file are passed) or go through jump
+   hosts (a host behind one is refused). It is as insecure as the
+   algorithms the device forces on it. The button is in the main
+   window's tabs, not in a session window. The tab is logged like any
+   session.
+
+   **The host key is checked against enodix's own list**, the one its SSH
+   sessions use, not against your `~/.ssh/known_hosts`:
+
+   - When enodix already trusts a key for the host, the client is given
+     that key (and any certificate authority of yours that vouches for
+     the host) and nothing else, with strict checking. A device that
+     presents another key is refused: the client says the host
+     identification has changed and the connection is not made. Its
+     advice to edit the file it names does not apply: that file is a
+     temporary copy. If the device's key really changed, remove the old
+     key from `<data folder>\known_hosts` and open the tab again.
+   - When enodix has no key for the host, it first has the client fetch
+     the device's key (no login is tried), then shows you the key's type
+     and fingerprint as for any new host. **Trust and remember** or
+     **Trust once** lets the client connect with that key alone;
+     with **Cancel** the client never connects. A host enodix trusts only
+     through a certificate authority, that presents a plain key rather
+     than a certificate, is asked about the same way, with a warning that
+     the device did not present a certificate your authority signed;
+     Cancel has the focus. If the key cannot be fetched
+     (the device cannot be reached, or the client cannot agree on
+     algorithms with it) nothing is asked: the client runs with no key for
+     the host, so it stops and its own message says why. A device that
+     does not answer within 15 seconds ends the tab with a message saying
+     the key could not be fetched in time.
+   - A key a `@revoked` line names for the host is refused without
+     asking, with a message that says it is revoked.
+
+   **Your `~/.ssh/config` no longer applies to this tab.** The client
+   reads no configuration file (`ssh -F none`), so `Ciphers`,
+   `KexAlgorithms`, `MACs`, `HostKeyAlgorithms`, a per-host
+   `IdentityFile`, `User`, `HostName`, `Port`, `ProxyJump`,
+   `ProxyCommand`, a `KnownHostsCommand` or a shared connection written
+   there are all ignored. What the client is given instead:
+
+   - the outdated algorithms it knows (the table below), added to its own
+     defaults;
+   - the host's address and port, and the credential profile's username;
+   - the profile's key file when the profile logs in with one (`-i`, with
+     `IdentitiesOnly`, so only that key is offered; you type its
+     passphrase in the terminal). A relative path is taken from enodix's
+     own working folder, as for an SSH session. A path with `${` in it
+     ends the tab before the client starts, with a message: the client
+     would read it as a variable. Move or rename that key file. With no key file, the client offers its
+     default keys (`~/.ssh/id_*`) and your SSH agent's, as it would
+     anyway;
+   - enodix's host keys, as above.
+
+   A DSA (`ssh-dss`) key of yours was usable only when your config turned
+   on `PubkeyAcceptedAlgorithms +ssh-dss` for the host; that no longer
+   applies, so such a key is not offered. Use a password, an RSA key, or
+   a session started by hand.
+
+   The keys are written for each session into a new folder in your
+   temporary folder that only your account can open, and removed when
+   the session ends. A folder left behind by a crash is removed the next
+   time a system ssh tab opens, once it is older than ten minutes and no
+   session is using it.
 
    **What this reaches depends on the client.** A current OpenSSH has
    itself dropped some of these algorithms, and refuses a whole option

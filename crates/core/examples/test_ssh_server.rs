@@ -47,8 +47,10 @@
 //! With `--unsupported-device`, a stand-in device that offers only
 //! algorithms the app does not support (`hmac-md5` and `hmac-md5-96` as
 //! its MACs, `support::algorithms::FakeDevice`) listens on the given port:
-//! it sends its key exchange offer and nothing more, so the app's failure
-//! card offers the system's ssh client, which never logs in to it either.
+//! it sends its key exchange offer, so the app's failure card offers the
+//! system's ssh client. To that client it presents an RSA host key and
+//! nothing valid after it, so the tab asks about the key (#129) and the
+//! client never logs in.
 //! With `--encrypted-key`, the first server's client key is written to the
 //! file, encrypted with the passphrase `key phrase` (#121).
 //! With `--small-group-device`, a server with the same logins that does
@@ -204,7 +206,24 @@ async fn main() {
         None => None,
     };
     let unsupported = match unsupported_port {
-        Some(port) => Some(support::algorithms::FakeDevice::start_on(port, md5_only()).await),
+        // It presents an RSA key to a client that gets that far (the
+        // system's ssh, #129), so that its host key is asked about.
+        Some(port) => {
+            let key = russh::keys::load_secret_key(support::rsa_client_key(), None).unwrap_or_else(
+                |error| {
+                    eprintln!("cannot read the stand-in's key: {error}");
+                    std::process::exit(1);
+                },
+            );
+            Some(
+                support::algorithms::FakeDevice::start_presenting_on(
+                    port,
+                    md5_only(),
+                    key.public_key(),
+                )
+                .await,
+            )
+        }
         None => None,
     };
     let small_group = match small_group_port {

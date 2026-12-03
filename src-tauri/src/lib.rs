@@ -3219,16 +3219,19 @@ async fn session_open(
             // Ask the client what it knows before the workspace is locked.
             let client = ask_client_algorithms(None).await;
             // Before the workspace is locked below: it locks it too (a
-            // second lock of the same mutex never returned).
-            let (folder, environment) = local_start(&shell, &python);
+            // second lock of the same mutex never returned). Only its
+            // environment: the client starts in its own private folder.
+            let (_, environment) = local_start(&shell, &python);
             let guard = shell.workspace();
             let workspace = guard.as_ref().ok_or("no workspace is open")?;
             let profiles = shell.profiles(workspace);
             let host = profiles
                 .system_ssh_host(&id)
                 .map_err(|error| error.to_string())?;
+            // Its host key is checked against the app's (#129), asked over
+            // the pane as for an SSH session when there is none yet.
             let target =
-                SessionTarget::Local(system_ssh_target(None, &host, folder, environment, &client));
+                SessionTarget::SystemSsh(system_ssh_target(None, &host, environment, &client));
             let record = SessionRecord::for_host(workspace, &id, Transport::Local, &name, &title)
                 .unwrap_or_else(|| SessionRecord::new(&name, &title))
                 .insecure(SYSTEM_SSH_WARNING);

@@ -243,6 +243,13 @@ export interface HostKeyQuestion {
   /** The host was at another address when its stored profile last logged
    * in on this computer (#93): "r1 was 10.0.0.1 and is now 203.0.113.9". */
   moved?: string | null;
+  /** The host is trusted only through certificate authorities, and the
+   * device presented a plain key, or a certificate none of them vouches
+   * for (the system ssh tab, #129). */
+  unvouched?: boolean;
+  /** Why the key cannot be remembered for this host name, if it cannot:
+   * only "Trust once" is offered (#129). */
+  cannotRemember?: string | null;
 }
 
 export type HostKeyDecision = "trustAndRemember" | "trustOnce" | "cancel";

@@ -30,7 +30,7 @@
       : `${who.charAt(0).toUpperCase()}${who.slice(1)} sent a ${group}-bit key-exchange group`,
   );
   const reachAnyway =
-    "To reach it anyway, use telnet or serial, or the system's ssh client in a local shell (insecure: the app does not check it; what its terminal shows is logged).";
+    "To reach it anyway, use telnet or serial, or the system's ssh client in a local shell (insecure: the app checks the host key; what its terminal shows is logged).";
   const unsupportedWhy = $derived(
     group === null
       ? `none of the ${nameOf(failure.unsupported ?? failure.kind)} algorithms it offers is supported`
@@ -79,7 +79,7 @@
       {#if onsystemssh && failure.unsupported}
         <button
           data-system-ssh
-          title="Opens a local shell running the system's ssh with the outdated algorithms allowed. The app does not check it; what its terminal shows is logged."
+          title="Opens a local shell running the system's ssh with the outdated algorithms allowed. The app checks its host key; what its terminal shows is logged."
           onclick={onsystemssh}>Open with the system ssh (insecure)</button
         >
       {/if}

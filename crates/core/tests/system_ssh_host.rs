@@ -44,8 +44,43 @@ fn a_host_with_no_profile_leaves_the_user_to_the_client() {
             host: "10.0.0.9".into(),
             port: 2222,
             username: None,
+            identity_file: None,
         }
     );
+}
+
+/// #129: a profile that logs in with a key file has the client offer that
+/// key alone; its passphrase is typed in the terminal.
+#[test]
+fn a_profiles_key_file_is_passed_but_never_its_passphrase() {
+    let (_temp, workspace) = workspace(&[
+        ("_folder.yaml", "credential_profile: keys\n"),
+        ("old.yaml", "address: 10.0.0.9\n"),
+    ]);
+    let store = MemoryStore::new();
+    store
+        .put(
+            &workspace.credential_scope(),
+            &CredentialProfile {
+                name: "keys".into(),
+                username: "admin".into(),
+                auth: ProfileAuth::PrivateKey {
+                    key_file: "/keys/old_rsa".into(),
+                    passphrase: Some("s3cret-phrase".into()),
+                },
+                enable_secret: None,
+            },
+        )
+        .unwrap();
+    let host = Profiles::new(&store, &workspace)
+        .system_ssh_host(&HostId::new("old.yaml"))
+        .unwrap();
+    assert_eq!(
+        host.identity_file.as_deref(),
+        Some("/keys/old_rsa".as_ref())
+    );
+    let target = system_ssh_target(None, &host, Vec::new(), &Default::default());
+    assert!(!format!("{target:?}").contains("s3cret-phrase"));
 }
 
 #[test]
@@ -73,7 +108,7 @@ fn the_profiles_username_is_passed_but_never_its_secret() {
         .unwrap();
     assert_eq!(host.username.as_deref(), Some("admin"));
     assert_eq!(host.port, DEFAULT_SSH_PORT);
-    let target = system_ssh_target(None, &host, None, Vec::new(), &Default::default());
+    let target = system_ssh_target(None, &host, Vec::new(), &Default::default());
     assert!(
         !format!("{target:?}").contains("s3cret-pw"),
         "the password reached the command line"

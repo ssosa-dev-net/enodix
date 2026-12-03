@@ -936,8 +936,10 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   prints a SKIPPED note and skips the system-ssh steps (`systemSshOnPath`
   in `scripts/smoke.mjs`, on any platform with no `ssh`). The lent `ssh`
   starts but may exit at once in the sandbox (status `0xC0000135`, a DLL
-  not found, #265), so the step checks only that the tab opens in place,
-  marked Insecure, and `leaveShown` leaves it by Disconnect or, once it has
+  not found, #265; it did so before #129 too, the app adds variables to
+  the client's environment and clears none), so the step checks that the
+  tab opens in place, marked Insecure, checks the host-key card (#129) only
+  when `ssh -V` runs (`systemSshRuns`, else a SKIPPED note), and `leaveShown` leaves it by Disconnect or, once it has
   ended, by its own New connection; writable: `out/`.
   The logon command (`sandbox-inside.ps1`, run as `WDAGUtilityAccount`, an
   administrator, elevated, no UAC) copies the app and the server to

@@ -10,6 +10,11 @@
 //!   and a key-exchange init naming whatever algorithms a test wants, even
 //!   ones `russh` has never heard of (an MD5 MAC, say), then waits. A
 //!   client can only fail to negotiate with it, which is what it is for.
+//!   [`FakeDevice::start_presenting_on`] also answers the client's first
+//!   key-exchange message with a reply that starts with a host key (and
+//!   holds nothing valid after it): enough for a client that does know the
+//!   algorithms (the system's OpenSSH, #129) to be shown the key, never to
+//!   log in.
 
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -188,6 +193,52 @@ fn kexinit_packet(offer: &Offer) -> Vec<u8> {
     packet
 }
 
+/// A packet (no encryption yet) holding `payload`.
+fn plain_packet(payload: &[u8]) -> Vec<u8> {
+    // Padding: at least 4 bytes, the whole packet a multiple of 8.
+    let mut padding = 8 - (5 + payload.len()) % 8;
+    if padding < 4 {
+        padding += 8;
+    }
+    let mut packet = Vec::new();
+    packet.extend_from_slice(&((1 + payload.len() + padding) as u32).to_be_bytes());
+    packet.push(padding as u8);
+    packet.extend_from_slice(payload);
+    packet.extend(std::iter::repeat_n(0u8, padding));
+    packet
+}
+
+/// A key-exchange reply (message 31, as the fixed Diffie-Hellman groups and
+/// ECDH number it) presenting `host_key`, then a made-up public value and
+/// signature.
+fn reply_packet(host_key: &russh::keys::PublicKey) -> Vec<u8> {
+    let blob = host_key.to_bytes().unwrap();
+    let mut payload = vec![31u8];
+    for field in [&blob[..], &[1u8][..], &[0u8; 16][..]] {
+        payload.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        payload.extend_from_slice(field);
+    }
+    plain_packet(&payload)
+}
+
+/// How many whole packets `received` holds after the client's version line.
+fn packets_after_version(received: &[u8]) -> usize {
+    let Some(end) = received.windows(2).position(|pair| pair == b"\r\n") else {
+        return 0;
+    };
+    let mut rest = &received[end + 2..];
+    let mut count = 0;
+    while rest.len() >= 4 {
+        let length = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+        if rest.len() < 4 + length {
+            break;
+        }
+        rest = &rest[4 + length..];
+        count += 1;
+    }
+    count
+}
+
 /// A device that offers `offer` in its key-exchange init and nothing else.
 pub struct FakeDevice {
     port: u16,
@@ -201,18 +252,48 @@ impl FakeDevice {
 
     /// The same on `port` (0: any free one), for the example server.
     pub async fn start_on(port: u16, offer: Offer) -> Self {
+        Self::listen(port, offer, None).await
+    }
+
+    /// [`Self::start_on`], answering the client's key-exchange message
+    /// (once it has sent its init and that message) with a reply that
+    /// presents `host_key`, whose type must be the offer's host-key
+    /// algorithm. The rest of the reply is not valid, so a client that
+    /// checks the exchange's signature gives up after it.
+    pub async fn start_presenting_on(
+        port: u16,
+        offer: Offer,
+        host_key: &russh::keys::PublicKey,
+    ) -> Self {
+        Self::listen(port, offer, Some(reply_packet(host_key))).await
+    }
+
+    async fn listen(port: u16, offer: Offer, reply: Option<Vec<u8>>) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let packet = kexinit_packet(&offer);
         let task = tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let packet = packet.clone();
+                let mut reply = reply.clone();
                 tokio::spawn(async move {
                     let _ = socket.write_all(b"SSH-2.0-OldDevice_1.0\r\n").await;
                     let _ = socket.write_all(&packet).await;
-                    // Read until the client gives up.
+                    // Read until the client gives up, answering once it has
+                    // sent two packets (its init and its key exchange).
+                    let mut received = Vec::new();
                     let mut buffer = [0u8; 4096];
-                    while matches!(socket.read(&mut buffer).await, Ok(n) if n > 0) {}
+                    while let Ok(n) = socket.read(&mut buffer).await {
+                        if n == 0 {
+                            break;
+                        }
+                        received.extend_from_slice(&buffer[..n]);
+                        if reply.is_some() && packets_after_version(&received) >= 2 {
+                            if let Some(reply) = reply.take() {
+                                let _ = socket.write_all(&reply).await;
+                            }
+                        }
+                    }
                 });
             }
         });

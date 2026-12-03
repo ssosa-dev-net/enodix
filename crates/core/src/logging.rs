@@ -1348,6 +1348,13 @@ impl LogDetails {
                 Vec::new(),
                 None,
             ),
+            SessionTarget::SystemSsh(system) => (
+                "system ssh",
+                format!("{}:{}", system.host.host, system.host.port),
+                system.host.host.clone(),
+                Vec::new(),
+                system.host.username.clone(),
+            ),
         };
         let (protocol, address, bare) = match &log.describe {
             Some((protocol, address)) => (protocol.clone(), address.clone(), address.clone()),
