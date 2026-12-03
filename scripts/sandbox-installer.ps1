@@ -22,7 +22,12 @@
 
 param(
   [Parameter(Mandatory = $true)][string]$Old,
-  [Parameter(Mandatory = $true)][string]$New
+  [Parameter(Mandatory = $true)][string]$New,
+  # The update-path check (#88), when given: the folder scripts/update-path-build.mjs
+  # made, the mapped node.exe and the folder the check's server log goes to.
+  [string]$UpdateFolder = "",
+  [string]$Node = "",
+  [string]$Out = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -467,6 +472,176 @@ try {
   else { Write-Output "the other program's Credential Manager entry stayed" }
 } catch {
   Problem "the sandbox checks stopped: $_"
+}
+
+# --- 3. The update path (#88) -------------------------------------------------
+#
+# Only with -UpdateFolder. An OLD copy (version 0.0.1) is installed; it was
+# built, like the NEW one, with a throwaway test key's public half and the
+# address https://localhost:<port>/latest.json (the release script's
+# build-time settings, scripts/update-path-build.mjs), so the real release
+# key is never involved. This Windows trusts a certificate made here for
+# localhost, and the mapped Node serves the files over https
+# (scripts/update-path-server.mjs).
+#   a. The server offers an OLDER signed installer under version 99.0.0: the
+#      app shows the notice, Install and restart fails on the signature's
+#      version, and the installed copy stays at the old version.
+#   b. The server offers the NEW installer, signed for its version: the same
+#      click downloads it, checks the signature, runs the installer
+#      passively, and the new version starts on its own.
+
+if ($UpdateFolder) {
+  $debugPort = 9334
+  $webviewPolicy = "HKLM:\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
+  $served = Join-Path $UpdateFolder "served"
+  $serverLog = Join-Path $Out "update-server.log"
+  $serverProcess = $null
+  $certificate = $null
+  $drive = Join-Path $root "scripts\update-path-drive.mjs"
+
+  function InstalledVersion { (Get-ItemProperty $uninstallKey -ErrorAction SilentlyContinue).DisplayVersion }
+
+  # The app, started the way a user would; its DevTools port is opened
+  # through the machine's WebView2 policy (every process here is elevated,
+  # and WebView2 ignores the environment variable then, as in the smoke test).
+  function StartInstalledApp([string]$what) {
+    Write-Host "starting $what"
+    # The app's own messages (it has no log file: they go to stderr) are kept
+    # and shown when the check fails (ShowAppLogs).
+    $script:appRuns++
+    $script:appStdout = Join-Path $env:TEMP "app-$($script:appRuns).out"
+    $script:appStderr = Join-Path $env:TEMP "app-$($script:appRuns).err"
+    $script:appLogs += @($script:appStdout, $script:appStderr)
+    $process = Start-Process -FilePath (Join-Path $install "$product.exe") -PassThru -RedirectStandardOutput $script:appStdout -RedirectStandardError $script:appStderr
+    $window = WaitWindow "$product*" 60
+    if ($window) { Write-Host "$what shows its window" } else { Problem "$what showed no window within 60 s" }
+    return $process
+  }
+
+  $script:appRuns = 0
+  $script:appLogs = @()
+  function ShowAppLogs {
+    foreach ($file in $script:appLogs) {
+      $text = Get-Content $file -Raw -ErrorAction SilentlyContinue
+      Write-Host "--- $file : $(if ($text) { "`n" + $text.TrimEnd() } else { 'empty' })"
+    }
+    foreach ($folder in $dataFolders) {
+      if (Test-Path $folder) { Write-Host "--- data folder $folder : $((Get-ChildItem $folder -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName.Substring($folder.Length + 1) }) -join ', ')" }
+    }
+  }
+
+  function StopInstalledApp {
+    Get-Process -Name $product -ErrorAction SilentlyContinue | ForEach-Object {
+      $_.CloseMainWindow() | Out-Null
+      if (-not $_.WaitForExit(10000)) { Stop-Process -Id $_.Id -Force }
+    }
+    Start-Sleep -Seconds 3
+  }
+
+  function Drive([string]$command) {
+    # The driver runs with a deadline of its own (its steps are logged on
+    # stderr); if it overruns, it is ended and what it logged is shown.
+    $outFile = Join-Path $env:TEMP "drive-$command.out"
+    $errFile = Join-Path $env:TEMP "drive-$command.err"
+    Remove-Item $outFile, $errFile -ErrorAction SilentlyContinue
+    Write-Host "driver: $command (deadline 150 s)"
+    $driver = Start-Process -FilePath $Node -ArgumentList @($drive, $command, $debugPort) -PassThru -WindowStyle Hidden -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+    # Without the handle read before the process ends, ExitCode is $null in Windows PowerShell.
+    $null = $driver.Handle
+    $finished = $driver.WaitForExit(150000)
+    if (-not $finished) { Stop-Process -Id $driver.Id -Force -ErrorAction SilentlyContinue }
+    $said = (Get-Content $errFile -Raw -ErrorAction SilentlyContinue)
+    if ($said) { Write-Host $said.TrimEnd() }
+    if (-not $finished) { throw "update-path-drive.mjs $command did not end within 150 s (see its log above)" }
+    if ($driver.ExitCode -ne 0) { throw "update-path-drive.mjs $command failed (exit code $($driver.ExitCode))" }
+    return ((Get-Content $outFile) | Select-Object -Last 1 | ConvertFrom-Json)
+  }
+
+  try {
+    $info = Get-Content (Join-Path $UpdateFolder "update-test.json") -Raw | ConvertFrom-Json
+    $oldInstaller = Join-Path $UpdateFolder $info.oldInstaller.Replace("/", "\")
+    $port = $info.port
+
+    Step "update path: a certificate for localhost, the release server and the WebView2 port"
+    $password = ConvertTo-SecureString "update-path-test" -AsPlainText -Force
+    $certificate = New-SelfSignedCertificate -DnsName localhost -CertStoreLocation Cert:\LocalMachine\My -KeyExportPolicy Exportable -NotAfter (Get-Date).AddDays(2) -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.1")
+    $pfx = Join-Path $UpdateFolder "localhost.pfx"
+    $cer = Join-Path $UpdateFolder "localhost.cer"
+    Export-PfxCertificate -Cert $certificate -FilePath $pfx -Password $password | Out-Null
+    Export-Certificate -Cert $certificate -FilePath $cer | Out-Null
+    Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+    New-Item -ItemType Directory -Force $served | Out-Null
+    Copy-Item (Join-Path $UpdateFolder "old") (Join-Path $served "old") -Recurse -Force
+    Copy-Item (Join-Path $UpdateFolder "new") (Join-Path $served "new") -Recurse -Force
+    Copy-Item (Join-Path $UpdateFolder "latest-forged.json") (Join-Path $served "latest.json") -Force
+    $serverProcess = Start-Process -FilePath $Node -ArgumentList @((Join-Path $root "scripts\update-path-server.mjs"), $served, $port, $pfx, "update-path-test", $serverLog) -PassThru -WindowStyle Hidden
+    $deadline = (Get-Date).AddSeconds(20)
+    while (-not ((Test-Path $serverLog) -and (Get-Content $serverLog -Raw) -match "listening") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 300 }
+    $answered = (Invoke-WebRequest -Uri "https://localhost:$port/latest.json" -UseBasicParsing).Content | ConvertFrom-Json
+    Write-Output "the server answers over https with a certificate this Windows trusts: version $($answered.version)"
+    New-Item -Path $webviewPolicy -Force | Out-Null
+    New-ItemProperty -Path $webviewPolicy -Name "$product.exe" -Value "--remote-debugging-port=$debugPort" -Force | Out-Null
+
+    if (Test-Path $install) { throw "an installation is there before the update check starts: $install" }
+    Step "update path: install the old copy ($($info.oldVersion)) silently"
+    Run $oldInstaller "/S" "install the old copy"
+    Write-Output "installed version: $(InstalledVersion)"
+    if ((InstalledVersion) -ne $info.oldVersion) { Problem "the old copy is version '$(InstalledVersion)', not $($info.oldVersion)" }
+
+    Step "update path (a): an older signed installer offered as version $($info.forgedVersion) is refused"
+    $null = StartInstalledApp "the old copy"
+    $notice = Drive "notice"
+    Write-Output "the update notice: $($notice | ConvertTo-Json -Compress)"
+    if ($notice.version -ne $info.forgedVersion -or -not $notice.install) { Problem "the notice for the forged manifest was not an offer of $($info.forgedVersion): $($notice | ConvertTo-Json -Compress)" }
+    $clicked = Drive "install"
+    Write-Output "after Install and restart the window says: $($clicked.error)"
+    # The plugin's own refusal (tauri-plugin-updater 2.14.1, SignedVersionMismatch): "The update was signed for version X but the update endpoint announced version Y".
+    if (-not $clicked.error) { Problem "installing the forged update showed no error" }
+    elseif ($clicked.error -notmatch "signed for version $([regex]::Escape($info.oldVersion))") { Problem "installing the forged update failed, but not on the signed version: $($clicked.error)" }
+    Start-Sleep -Seconds 15
+    Write-Output "installed version after the forged offer: $(InstalledVersion)"
+    if ((InstalledVersion) -ne $info.oldVersion) { Problem "the forged offer changed the installed version to '$(InstalledVersion)'" }
+    if (-not (Get-Process -Name $product -ErrorAction SilentlyContinue)) { Problem "the old copy is no longer running after the refused update" }
+    StopInstalledApp
+
+    Step "update path (b): the old copy updates itself to $($info.newVersion)"
+    Copy-Item (Join-Path $UpdateFolder "latest-good.json") (Join-Path $served "latest.json") -Force
+    $started = Get-Date
+    $null = StartInstalledApp "the old copy"
+    $notice = Drive "notice"
+    Write-Output "the update notice: $($notice | ConvertTo-Json -Compress)"
+    if ($notice.version -ne $info.newVersion -or -not $notice.install) { Problem "the notice was not an offer of $($info.newVersion): $($notice | ConvertTo-Json -Compress)" }
+    $clicked = Drive "install"
+    if ($clicked.error) { Problem "installing the update showed an error: $($clicked.error)" }
+    $deadline = (Get-Date).AddSeconds(300)
+    while ((InstalledVersion) -ne $info.newVersion -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+    $deadline = (Get-Date).AddSeconds(120)
+    while ((Get-Process | Where-Object { $_.ProcessName -match '^(Un|Un_.*|Au_)$' -or $_.ProcessName -like '*-setup' }) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    if (Get-Process | Where-Object { $_.ProcessName -match '^(Un|Un_.*|Au_)$' -or $_.ProcessName -like '*-setup' }) { Problem "the installer was still running 120 s after the version changed" }
+    Write-Output "installed version: $(InstalledVersion), $(Elapsed $started) s after the start"
+    if ((InstalledVersion) -ne $info.newVersion) { Problem "the old copy did not update itself to $($info.newVersion) (installed: '$(InstalledVersion)')" }
+    # The installer starts the new version again, as the updater's restart does.
+    $window = WaitWindow "$product*" 90
+    $running = @(Get-Process -Name $product -ErrorAction SilentlyContinue)
+    if (-not $window -or $running.Count -eq 0) { Problem "the new version did not start again after the update" } else { Write-Output "the new version started again by itself" }
+    $fileVersion = (Get-Item (Join-Path $install "$product.exe")).VersionInfo.ProductVersion
+    Write-Output "$product.exe is version $fileVersion"
+    if ($fileVersion -notlike "$($info.newVersion)*") { Problem "$product.exe is version $fileVersion, not $($info.newVersion)" }
+    $log = Get-Content $serverLog -Raw
+    if ($log -notmatch "GET /new/") { Problem "the server never saw the new installer asked for" }
+    Write-Output "the server's log:`n$log"
+  } catch {
+    Problem "the update path check stopped: $($_.Exception.Message)"
+    try { ShowAppLogs } catch { Write-Host "the app's logs could not be shown: $($_.Exception.Message)" }
+  } finally {
+    # Each step on its own: one failing must not leave the others undone.
+    try { StopInstalledApp } catch { Problem "cleanup: the app was not stopped: $($_.Exception.Message)" }
+    try { if ($serverProcess) { Stop-Process -Id $serverProcess.Id -Force -ErrorAction SilentlyContinue } } catch { Problem "cleanup: the server was not stopped: $($_.Exception.Message)" }
+    try { if (Test-Path (Join-Path $install "uninstall.exe")) { Run (Join-Path $install "uninstall.exe") "/S" "uninstall after the update check" } } catch { Problem "cleanup: the uninstall failed: $($_.Exception.Message)" }
+    try { if ($certificate) { Remove-Item "Cert:LocalMachineRoot$($certificate.Thumbprint)" -ErrorAction SilentlyContinue } } catch { Problem "cleanup: the trusted certificate was not removed: $($_.Exception.Message)" }
+    try { if ($certificate) { Remove-Item "Cert:LocalMachineMy$($certificate.Thumbprint)" -ErrorAction SilentlyContinue } } catch { Problem "cleanup: the certificate was not removed: $($_.Exception.Message)" }
+    try { Remove-Item $webviewPolicy -Recurse -ErrorAction SilentlyContinue } catch { Problem "cleanup: the WebView2 policy was not removed: $($_.Exception.Message)" }
+  }
 }
 
 Step "result"

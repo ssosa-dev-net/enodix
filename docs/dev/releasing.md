@@ -131,6 +131,82 @@ environment before it builds anything, and gives them to one program only,
 `tauri signer sign`, run on the finished installer: the build (every crate's
 build script, the npm tools) never sees them.
 
+### If the updater key is lost or leaks
+
+What happens to the copies people have installed, by what went wrong:
+
+- **Lost** (the key file or its password, with every backup). Nothing
+  breaks on their computers: installed copies keep working and keep asking
+  for `latest.json`. But the public key built into them accepts only
+  installers signed by the lost key, so no new release can ever be
+  installed by their updater. A new key's release would be refused by every
+  installed copy ("the signature does not match"), and the notice's
+  **Install and restart** would fail. Every user has to download the new
+  installer from the release page and run it by hand once; that installer
+  carries the new public key, and from then on updates work again. Installed
+  copies cannot be told by the app itself, so say it where people look: the
+  README, the release notes and the release page. The repository's secrets
+  `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` are
+  not a backup: GitHub never shows a secret again.
+- **Leaked.** Anyone with the key can sign an installer, and anyone who can
+  also serve a manifest to users (the GitHub release address, a hijacked
+  account, a network position) can push it to every installed copy. Treat it
+  as lost: change the secrets, make a new key, ship a new public key by
+  hand-installed release as above.
+- **Public key changed on purpose** (rotation): the same as lost, so rotate
+  only with the step above planned.
+
+Where the key and its backups are: the private key file's location and the
+repository secrets are step 6 of "Once, before the first release" above. The
+backup is recorded there as the maintainer's password manager only.
+
+> **OWNER TODO:** step 3 asks for the key and password in **two** places that
+> are not the daily computer, but only the password manager is recorded. Add
+> the second place here (not the password), and confirm that a backup was
+> opened once after it was made. The agent that wrote this section did not
+> look for the key or its backup and invented no location.
+
+## Checking the update path
+
+The installer check in Windows Sandbox also checks the update path (#88),
+with a throwaway key made for the run, never the real one:
+
+```
+npm run test:update:build
+npm run test:installer:sandbox -- --old <folder>\enodix_<previous>_x64-setup.exe --update target\update-path
+```
+
+`test:update:build` builds two signed installers with
+`scripts/release.mjs`: an old one (version 0.0.1) and a new one (the current
+version), both with a test public key and `https://localhost:8443/latest.json`
+built in, which is how a release is built too (the address and key are build
+settings; no run-time setting changes the key). It
+replaces `target/release/enodix.exe`. In the sandbox, which trusts a
+certificate it makes for localhost, a server offers (a) the **old** signed
+installer under version 99.0.0: the notice shows, Install and restart fails
+and the installed copy stays as it is; and (b) the new installer: the
+installed old copy installs it by itself and the new version starts. It takes
+about five minutes more than the plain installer check. Paste its output into
+the release's ticket.
+
+What it cannot show, which is yours to do on a release (**owner steps**), since
+only you hold the real key:
+
+1. Before the first signed release, and after any change to the updater key,
+   the endpoint or the release workflow: publish the pre-release, then on a
+   computer with the previous signed release **installed from its setup.exe**
+   (a copy of a pre-release has no updater), set
+   `ENODIX_UPDATE_ENDPOINT` to the pre-release's `latest.json` (the app reads this variable when it runs and it
+   then asks that address instead of the built-in one; only the manifest's
+   source changes, since the public key built into the app still checks
+   every signature),
+   start the app, and see the notice and **Install and restart** work. It
+   is step 6 of "Each release" with the real key; the script's own check of
+   the installer's signature against `src-tauri/updater-key.pub` (see "What a
+   release contains") already stops a wrong-key release before upload.
+2. After promoting the pre-release, step 6 of "Each release": an installed
+   copy of the previous version offers the update and installs it.
+
 ## Releasing with GitHub Actions (the usual way)
 
 `.github/workflows/release.yml` builds the Windows files and the Linux

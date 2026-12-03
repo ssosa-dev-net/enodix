@@ -3,7 +3,12 @@
 // a local account and no Microsoft account, of which nothing is kept.
 //
 //   npm run smoke:sandbox [-- --no-network] [-- --vgpu]
-//   npm run test:installer:sandbox -- --old <older setup.exe> [--new <setup.exe>] [--no-network]
+//   npm run test:installer:sandbox -- --old <older setup.exe> [--new <setup.exe>] [--update <folder>] [--no-network]
+//
+// --update <folder> (the folder `npm run test:update:build` makes) adds the
+// update-path check (#88): an installed old copy updates itself to a new one
+// over https from a server inside the sandbox, and a forged manifest is
+// refused. It uses a throwaway test key, never the release key.
 //
 // Windows 11 with the Windows Sandbox feature on, and its `wsb` command line
 // (it comes with the sandbox's own update, the first time the sandbox
@@ -61,6 +66,7 @@ const INSIDE = {
   openssh: String.raw`C:\host-openssh`,
   oldInstaller: String.raw`C:\enodix-host\old`,
   newInstaller: String.raw`C:\enodix-host\new`,
+  update: String.raw`C:\enodix-host\update`,
   out: String.raw`C:\enodix-out`,
 };
 /** What the tests read from the tree, copied for the sandbox. */
@@ -72,13 +78,13 @@ const TREE = [
   "crates/core/src/data_folders/former_name.rs",
   "Cargo.toml",
 ];
-const TIMEOUT_MS = { smoke: 45 * 60 * 1000, installer: 20 * 60 * 1000 };
+const TIMEOUT_MS = { smoke: 45 * 60 * 1000, installer: 40 * 60 * 1000 };
 
 function usage(message) {
   console.error(message);
   console.error(
     "usage: node scripts/sandbox.mjs smoke [--no-network] [--vgpu]\n" +
-      "       node scripts/sandbox.mjs installer --old <setup.exe> [--new <setup.exe>] [--no-network] [--vgpu]",
+      "       node scripts/sandbox.mjs installer --old <setup.exe> [--new <setup.exe>] [--update <folder>] [--no-network] [--vgpu]",
   );
   process.exit(2);
 }
@@ -86,12 +92,22 @@ function usage(message) {
 function options() {
   const [mode, ...rest] = process.argv.slice(2);
   if (mode !== "smoke" && mode !== "installer") usage(`unknown mode ${mode}`);
-  const chosen = { mode, network: true, vgpu: false, old: "", new: "" };
+  const chosen = {
+    mode,
+    network: true,
+    vgpu: false,
+    old: "",
+    new: "",
+    update: "",
+  };
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i];
     if (arg === "--no-network") chosen.network = false;
     else if (arg === "--vgpu") chosen.vgpu = true;
-    else if (mode === "installer" && (arg === "--old" || arg === "--new")) {
+    else if (
+      mode === "installer" &&
+      (arg === "--old" || arg === "--new" || arg === "--update")
+    ) {
       const value = rest[++i];
       if (!value) usage(`${arg} needs a file`);
       chosen[arg.slice(2)] = resolve(value);
@@ -306,6 +322,21 @@ async function main() {
   } else {
     if (!chosen.old)
       usage("the installer check needs --old <an older release's setup.exe>");
+    if (chosen.update) {
+      const info = join(chosen.update, "update-test.json");
+      if (!existsSync(info))
+        throw new Error(`no ${info}: run npm run test:update:build first`);
+      // The new copy of the update check is a signed build; without --new
+      // the unsigned one of target/dist is the installer check's.
+      if (!chosen.new) {
+        try {
+          chosen.new = currentInstaller();
+        } catch {
+          const names = JSON.parse(readFileSync(info, "utf8"));
+          chosen.new = join(chosen.update, names.newInstaller);
+        }
+      }
+    }
     chosen.new ||= currentInstaller();
     for (const file of [chosen.old, chosen.new]) {
       if (!existsSync(file)) throw new Error(`no installer at ${file}`);
@@ -321,6 +352,10 @@ async function main() {
     );
     job.old = basename(chosen.old);
     job.new = basename(chosen.new);
+    if (chosen.update) {
+      mappings.push({ host: chosen.update, inside: INSIDE.update });
+      job.update = true;
+    }
   }
   writeFileSync(join(out, "job.json"), JSON.stringify(job, null, 2));
   const wsbFile = join(runFolder, "sandbox.wsb");

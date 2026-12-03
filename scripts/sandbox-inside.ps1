@@ -167,7 +167,15 @@ function Installer($job) {
   Copy-Item (Join-Path $f.newInstaller $job.new) $new
   Say "the installer check starts: $($job.new) over $($job.old)"
   $started = Get-Date
-  & cmd.exe /d /c "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$root\scripts\sandbox-installer.ps1`" -Old `"$old`" -New `"$new`" > `"$out\installer.log`" 2>&1"
+  $update = ""
+  if ($job.update) {
+    # The update-path check (#88): its installers and manifests, and the
+    # mapped Node that runs its server and driver.
+    $updateFolder = Join-Path $root "update"
+    Copy-Into $f.update $updateFolder
+    $update = " -UpdateFolder `"$updateFolder`" -Node `"$($f.node)\node.exe`" -Out `"$out`""
+  }
+  & cmd.exe /d /c "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$root\scripts\sandbox-installer.ps1`" -Old `"$old`" -New `"$new`"$update > `"$out\installer.log`" 2>&1"
   $result = $LASTEXITCODE
   Say "the installer check ended with exit code $result after $([int]((Get-Date) - $started).TotalSeconds) s"
   return $result

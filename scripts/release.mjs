@@ -33,6 +33,9 @@
 //   ENODIX_UPDATER_PUBKEY              optional: the public key (path or
 //                                       contents); default
 //                                       src-tauri/updater-key.pub
+//   ENODIX_RELEASE_OUT                 optional: write to this folder instead
+//                                       of target/dist/<version> (only
+//                                       scripts/update-path-build.mjs does)
 
 import { spawnSync } from "node:child_process";
 import { createHash, createPublicKey, verify } from "node:crypto";
@@ -224,12 +227,13 @@ const unsigned = process.argv.includes("--unsigned");
 const endpoint = unsigned
   ? null
   : httpsUrl("ENODIX_UPDATE_ENDPOINT", required("ENODIX_UPDATE_ENDPOINT"));
-const dist = join(
-  ROOT,
-  "target",
-  "dist",
-  unsigned ? `${version}-unsigned` : version,
-);
+// ENODIX_RELEASE_OUT: a build-time folder for the output, used only by the
+// update-path check (scripts/update-path-build.mjs) so that its builds, made
+// with a throwaway key, never land among the real release's files. Nothing in
+// the built app reads it.
+const dist = process.env.ENODIX_RELEASE_OUT?.trim()
+  ? resolve(process.env.ENODIX_RELEASE_OUT.trim())
+  : join(ROOT, "target", "dist", unsigned ? `${version}-unsigned` : version);
 const tauriCli = join(ROOT, "node_modules", "@tauri-apps", "cli", "tauri.js");
 
 /** Writes the build's Tauri configuration (merged over tauri.conf.json);

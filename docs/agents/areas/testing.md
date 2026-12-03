@@ -1263,3 +1263,13 @@ isolate` taken out, the run fails on the host-key question's Trust once
   `TELNET_PORT`, a `Lab/quick-bastion.yaml` it writes and removes). It was
   written but not run when the ticket landed; the first run may need the
   selectors adjusted.
+
+- Update path in the sandbox (#88): `npm run test:update:build`, then
+  `npm run test:installer:sandbox -- --old <previous setup.exe> --update
+  target/update-path` (`--new` defaults to the unsigned build in
+  `target/dist`, else the update folder's new installer). The extra part is
+  section 3 of `scripts/sandbox-installer.ps1`; its server and driver run on
+  the mapped Node (`scripts/update-path-server.mjs`,
+  `update-path-drive.mjs`); the sandbox log gets `update-server.log` in
+  `out/`. The test build replaces `target/release/enodix.exe` (run `npm run
+  app:build` before the smoke test). Details in `release-linux.md`.
