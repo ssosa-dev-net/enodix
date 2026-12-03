@@ -29,7 +29,7 @@ pub const DEFAULT_TEMPLATE: &str = "{date}_{time}";
 pub const FIELDS: &[(&str, &str)] = &[
     ("host", "the host's name"),
     ("address", "the address, without the port"),
-    ("protocol", "SSH, telnet or serial"),
+    ("protocol", "SSH, telnet, serial or system ssh"),
     ("user", "the device user name (SSH only)"),
     ("ticket", "asked when the session opens"),
     ("date", "YYYY-MM-DD"),

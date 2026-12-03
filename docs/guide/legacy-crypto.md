@@ -119,7 +119,11 @@ In order of preference:
    hosts (a host behind one is refused). It is as insecure as the
    algorithms the device forces on it. The button is in the main
    window's tabs, not in a session window. The tab is logged like any
-   session.
+   session when the host's logging is on (see
+   [Session logs](sessions.md#session-logs)): the log's header says
+   `Protocol: system ssh` and names the client as insecure, and the password
+   you type at the client's prompt is not in it (the client does not echo
+   it).
 
    **The host key is checked against enodix's own list**, the one its SSH
    sessions use, not against your `~/.ssh/known_hosts`:

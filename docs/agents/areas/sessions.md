@@ -1250,11 +1250,7 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
     a written-out list), and a suggested folder holding one, or a control
     character, has a `problem` listing the code points and cannot be
     approved.
-  - System ssh (#129, small enough to do here): `ConnectTarget::SystemSsh`
-    gets `host_log(..).describing("system ssh", address)` (header protocol
-    and address, file name `{protocol}`/`{address}`); the warning text and
-    the legacy-crypto message no longer say "not logged". Tested on Unix in
-    `log_names.rs`; not verified on Windows ConPTY (the output is the pty's).
+  - System ssh: see "The system ssh tab's log" (#129 part 2) below.
 - Handing a session to another consumer (#82, `src/session/relay.rs`):
   `Relay::start(events, consumer)` owns a session's `SessionEvents` and
   delivers them to one `Consumer` (`deliver(event) -> Result<(),
@@ -1594,7 +1590,7 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   algorithms allowed (`-o KexAlgorithms=+...` and so on, `-p`, `-l`, then
   `-- host`), on the local transport of #22 (`local.rs`). It is not an SSH
   session of enodix: no workspace credentials (the host key has been
-  checked against the app's since #129, and it is logged since #151: both
+  checked against the app's since #129, and it is logged like any session since #129 part 2: both
   below). OpenSSH refuses a whole `-o` option and exits
   before connecting when it names one algorithm it no longer knows
   (Blowfish, CAST, RC4, DSA in 10.x; it has no SSH-1), so the options are
@@ -1619,7 +1615,7 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   and the profile's username only, never a secret; a host behind a jump
   host is refused; the record carries the warning).
   From the interface: `ConnectTarget::SystemSsh { id }` (`src-tauri/src/lib.rs`,
-  `session_open`) opens it as an unlogged local session whose
+  `session_open`) opens it as a local-transport session (logged as the host says) whose
   `SessionRecord::insecure` is `SYSTEM_SSH_WARNING`; the header shows an
   **Insecure** marker (`[data-insecure]`) and the negotiation card's
   **Open with the system ssh (insecure)** button (`[data-system-ssh]`,
@@ -1640,8 +1636,8 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   holding the workspace's guard: the same `std::sync::Mutex` locked twice,
   so the tab stayed Connecting for ever and every later use of the
   workspace hung. `local_start` now runs before the lock is taken.
-- The system ssh tab's host key (#129 part 1; logging is #151 above, jump
-  hosts and session windows are parts 2 and 3). `system_ssh_target`
+- The system ssh tab's host key (#129 part 1; logging is part 2 below, jump
+  hosts and session windows are part 3). `system_ssh_target`
   returns a `SystemSshTarget` (program, host, environment, the client's
   `ClientAlgorithms`) opened as `SessionTarget::SystemSsh` (transport
   `Local`, so layouts, multi-send and jobs treat it as before);
@@ -1788,6 +1784,34 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
   signature). The real client's sessions are given a missing `-i` file
   and an `SSH_AUTH_SOCK` that points nowhere, so neither the user's
   agent nor `~/.ssh` keys are used; they never get to a login.
+- The system ssh tab's log (#129 part 2). The shell's
+  `ConnectTarget::SystemSsh` arm passes `host_log(workspace, id)` with the
+  ticket, nothing else: the folder, the template, timestamps, zone,
+  rotation, raw file and `log_actions` notes are the host's (inherited)
+  settings, as for an SSH session, and the file is made by the same
+  `create_new` in `logging.rs` (no permission code of its own).
+  `SessionLog::describing` is gone: `LogDetails::of` reads the
+  `SessionTarget::SystemSsh` itself, so the header says `Address:
+  host:port` (before, `describing` dropped the port), `Protocol: system
+  ssh`, `Device user` (the profile's username, the `-l` given), and a
+  `Client: the system's ssh client (<program>), outdated algorithms
+  allowed: insecure` line that only this target has; `{address}` is the
+  host alone, `{protocol}` `system ssh`, `{user}` the username. Notes
+  (`log_note`, pastes and steps, #153) work as for any session once the
+  log's file has started (its first output). Passwords: the log is the
+  output only, as for every session; the client turns echo off for its
+  own password prompt, so what is typed there is not in it, and the
+  profile's password is never given to the client. `SYSTEM_SSH_WARNING`
+  and the negotiation card now say it is logged "as any session" (when
+  the host's logging is on), not that it always is. Test:
+  `tests/system_ssh_log.rs` (through `Profiles::system_ssh_host` and
+  `system_ssh_target` with a trusted key, so nothing is fetched; on Unix a
+  stand-in script asks a password with `stty -echo` then runs lines, on
+  Windows `cmd.exe` stands in under ConPTY): the file's place and name, the
+  header, stamped lines, a confirmed paste's note, the footer, and neither
+  password in the log. Checked on Windows and in WSL. No screen changed,
+  so no smoke step. Not done: a footer reason of its own (a client that
+  exits says "the shell ended (exit status n)", as a local program does).
 
 - Port forwards (#21, `src/session/forward.rs`). `PortForward { name,
   bind (default 127.0.0.1; `*` = 0.0.0.0, `localhost`; from the workspace
