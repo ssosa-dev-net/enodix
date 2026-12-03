@@ -945,8 +945,17 @@ profile|secret]` (`[data-profile-action=delete]` /
   `CARGO_PKG_NAME` of the core (`enodix-core`), label `<name>:
   <comment>`, secret = the same JSON. `ours()` skips an item whose
   `application` is another's; `item()` prefers one with the attribute,
-  else a legacy one without it (several of one kind → error); a write to a
-  legacy item adds the attribute (migration). No prompts anywhere: each
+  else a legacy one without it: `items()` returns every app item of the
+  name, own first; a read takes the first, `matching` lists each name once,
+  a write keeps the first (adding the attribute to a legacy one,
+  migration) and deletes the rest, a delete removes them all.
+  `CreateItem` and `Item.Delete` are called on the bus directly
+  (`create_empty`: an empty secret over a plain session of its own, then
+  `set_secret` through the crate's DH session; `delete_item`): a prompt
+  in the answer (the keyring locked in between) is `Prompt.Dismiss`ed and
+  the call refused as locked, where the crate would show it and wait with
+  no timeout while holding the connection's mutex. A call that outlives
+  `CALL_WAIT` says a change asked for may still be made. No prompts anywhere: each
   call (`call()`, on a thread, waited `CALL_WAIT` = 15 s; the bus has
   `method_timeout` 5 s so the thread ends) first checks
   `get_default_collection().is_locked()` and refuses with `LOCKED` ("the
@@ -982,7 +991,15 @@ profile|secret]` (`[data-profile-action=delete]` /
   never waits for the probe. `vault_keychain`, `profiles_list`,
   `profile_save`, `profile_delete`, `secret_save`, `secret_delete` are
   async commands over `off_main` (`spawn_blocking`), so a slow Secret
-  Service never holds the main thread. Tests: `tests/keychain.rs` and the cli's three
+  Service never holds the main thread. So is every other command that
+  may reach the keychain, through `off_app`: each is an async wrapper
+  over its unchanged body renamed `<name>_now` (`workspace_open`,
+  `workspace_create`, `workspace_restore` (prepare_workspace lists the
+  profiles), `vault_unlock`, `vault_turn_on`, `vault_turn_off`,
+  `vault_start_over`, `host_login`, `login_address_accept`, the CSV, SSH
+  config and session import previews and runs (`existing_profiles`),
+  `job_plan`, `job_run_again`, `saved_job_plan`). A new command that reads
+  profiles or secrets goes the same way. Tests: `tests/keychain.rs` and the cli's three
   keychain tests run on Linux against a real Secret Service
   (`testing.md`); `keychain.rs` `secret_service_items` (Linux): another
   program's item of the same name is ignored, a legacy item is read and

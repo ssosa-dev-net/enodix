@@ -1060,7 +1060,7 @@ mod secret_service_items {
         service
             .get_default_collection()
             .unwrap()
-            .create_item("enodix test", attributes, secret, true, "text/plain")
+            .create_item("enodix test", attributes, secret, false, "text/plain")
             .unwrap();
     }
 
@@ -1118,6 +1118,52 @@ mod secret_service_items {
         by.sort();
         assert_eq!(by, ["another-program", "enodix-core"]);
         remove_items(&prefix, &target);
+    }
+
+    #[test]
+    fn an_older_item_beside_the_apps_own_is_listed_once_and_goes_with_it() {
+        if !keychain_here() {
+            return;
+        }
+        let keychain = TestKeychain::new();
+        let prefix = keychain.prefix.clone();
+        let target = format!("{prefix}:{SCOPE_A}:core");
+        keychain
+            .store
+            .put(SCOPE_A, &password_profile("core", "current"))
+            .unwrap();
+        let older = serde_json::json!({
+            "scope": SCOPE_A,
+            "profile": password_profile("core", "older"),
+        })
+        .to_string();
+        write_item(
+            HashMap::from([("service", prefix.as_str()), ("username", target.as_str())]),
+            older.as_bytes(),
+        );
+        assert_eq!(items(&prefix, &target).len(), 2);
+
+        assert_eq!(
+            keychain.store.get(SCOPE_A, "core").unwrap(),
+            Some(password_profile("core", "current"))
+        );
+        assert_eq!(keychain.store.list(SCOPE_A).unwrap().len(), 1);
+
+        // A write keeps the app's own item only.
+        keychain
+            .store
+            .put(SCOPE_A, &password_profile("core", "again"))
+            .unwrap();
+        assert_eq!(items(&prefix, &target).len(), 1);
+
+        // A delete removes them all.
+        write_item(
+            HashMap::from([("service", prefix.as_str()), ("username", target.as_str())]),
+            older.as_bytes(),
+        );
+        assert!(keychain.store.delete(SCOPE_A, "core").unwrap());
+        assert!(items(&prefix, &target).is_empty());
+        assert_eq!(keychain.store.get(SCOPE_A, "core").unwrap(), None);
     }
 
     #[test]

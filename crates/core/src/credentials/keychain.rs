@@ -778,8 +778,13 @@ mod os {
     //! Nothing prompts. A locked default collection (the login keyring
     //! locked) refuses every call with [`LOCKED`]; an item of the app's
     //! found in another, locked, collection is refused the same way rather
-    //! than unlocked. A call waits at most [`CALL_WAIT`] (each D-Bus call
-    //! has a timeout of its own, so the thread that made it ends too).
+    //! than unlocked. The two calls the Secret Service may answer with a
+    //! prompt (creating an item, deleting one: when the keyring was locked
+    //! in between) are made here on the bus, not through the crate, which
+    //! would show the prompt and wait for it for ever: a prompt is
+    //! dismissed and the call refused. A call waits at most [`CALL_WAIT`]
+    //! (each D-Bus call has a timeout of its own, so the thread that made it
+    //! ends too).
 
     use std::collections::HashMap;
     use std::sync::mpsc;
@@ -788,6 +793,8 @@ mod os {
 
     use secret_service::blocking::{Item, SecretService};
     use secret_service::EncryptionType;
+    use zbus::blocking::Connection;
+    use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
     use super::{Blob, EntryKind, StoreError};
 
@@ -809,12 +816,26 @@ mod os {
     /// The content type items are written with.
     const CONTENT_TYPE: &str = "text/plain";
 
-    /// The connection to the Secret Service, made once per process, or why
-    /// there is none.
-    type Connected = Result<Mutex<SecretService<'static>>, String>;
+    /// The Secret Service's bus name, and the interfaces called directly.
+    const DESTINATION: &str = "org.freedesktop.secrets";
+    const SERVICE_PATH: &str = "/org/freedesktop/secrets";
+    const SERVICE: &str = "org.freedesktop.Secret.Service";
+    const COLLECTION: &str = "org.freedesktop.Secret.Collection";
+    const ITEM: &str = "org.freedesktop.Secret.Item";
+    const PROMPT: &str = "org.freedesktop.Secret.Prompt";
+    const SESSION: &str = "org.freedesktop.Secret.Session";
 
-    fn connection() -> &'static Connected {
-        static CONNECTED: OnceLock<Connected> = OnceLock::new();
+    /// The connection to the Secret Service and its bus.
+    struct Connected {
+        service: SecretService<'static>,
+        bus: Connection,
+    }
+
+    /// The connection, made once per process, or why there is none.
+    type Reached = Result<Mutex<Connected>, String>;
+
+    fn connection() -> &'static Reached {
+        static CONNECTED: OnceLock<Reached> = OnceLock::new();
         CONNECTED.get_or_init(|| {
             // On a thread of its own, waited for at most `ANSWER_WAIT` (and a
             // little): every call it makes has that timeout too, so it ends.
@@ -835,21 +856,21 @@ mod os {
     /// Connects, and checks that there is a default collection to keep
     /// entries in: without one (WSL, a bare session) the first write would
     /// ask to create a keyring, with nobody there to answer.
-    fn connect() -> Result<SecretService<'static>, String> {
+    fn connect() -> Result<Connected, String> {
         let absent = |error: &dyn std::fmt::Display| {
             format!("no Secret Service (GNOME Keyring, KWallet) answers in this session ({error})")
         };
         let bus = zbus::blocking::connection::Builder::session()
             .and_then(|builder| builder.method_timeout(ANSWER_WAIT).build())
             .map_err(|e| absent(&e))?;
-        let service = SecretService::connect_with_existing(EncryptionType::Dh, bus)
+        let service = SecretService::connect_with_existing(EncryptionType::Dh, bus.clone())
             .map_err(|e| absent(&e))?;
         if let Err(error) = service.get_default_collection() {
             return Err(format!(
                 "the Secret Service has no default keyring to keep them in ({error})"
             ));
         }
-        Ok(service)
+        Ok(Connected { service, bus })
     }
 
     /// Starts looking for the Secret Service, without waiting.
@@ -867,20 +888,20 @@ mod os {
     /// for it at most [`CALL_WAIT`]; refused at once while the default
     /// collection is locked.
     fn call<T: Send + 'static>(
-        call: impl FnOnce(&SecretService<'static>) -> Result<T, StoreError> + Send + 'static,
+        call: impl FnOnce(&Connected) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<T, StoreError> {
-        let service = connection()
+        let connected = connection()
             .as_ref()
             .map_err(|reason| StoreError(format!("no keychain: {reason}")))?;
         let (sender, answer) = mpsc::channel();
         std::thread::spawn(move || {
-            let service = service.lock().unwrap_or_else(PoisonError::into_inner);
-            let done = unlocked(&service).and_then(|()| call(&service));
+            let connected = connected.lock().unwrap_or_else(PoisonError::into_inner);
+            let done = unlocked(&connected.service).and_then(|()| call(&connected));
             let _ = sender.send(done);
         });
         answer.recv_timeout(CALL_WAIT).unwrap_or_else(|_| {
             Err(StoreError(format!(
-                "the Secret Service did not answer within {} s",
+                "the Secret Service did not answer within {} s; a change asked for may still be made: look again before trying again",
                 CALL_WAIT.as_secs()
             )))
         })
@@ -898,8 +919,90 @@ mod os {
         }
     }
 
-    fn failure(action: &str, error: secret_service::Error) -> StoreError {
+    fn failure(action: &str, error: impl std::fmt::Display) -> StoreError {
         StoreError(format!("cannot {action} the Secret Service item: {error}"))
+    }
+
+    /// Calls `method` of `interface` at `path` on the Secret Service.
+    fn bus_call<B, R>(
+        bus: &Connection,
+        path: &str,
+        interface: &str,
+        method: &str,
+        body: &B,
+    ) -> Result<R, zbus::Error>
+    where
+        B: serde::Serialize + zbus::zvariant::DynamicType,
+        R: for<'d> zbus::zvariant::DynamicDeserialize<'d>,
+    {
+        bus.call_method(Some(DESTINATION), path, Some(interface), method, body)?
+            .body()
+            .deserialize::<R>()
+    }
+
+    /// A call answered with `prompt`: none ("/") is fine; a prompt (the
+    /// keyring was locked in between) is dismissed, never shown, and the
+    /// call refused as locked.
+    fn no_prompt(bus: &Connection, prompt: &ObjectPath<'_>) -> Result<(), StoreError> {
+        if prompt.as_str() == "/" {
+            return Ok(());
+        }
+        let _ = bus_call::<_, ()>(bus, prompt.as_str(), PROMPT, "Dismiss", &());
+        Err(StoreError(LOCKED.into()))
+    }
+
+    /// Creates an empty item with `attributes` in the default collection,
+    /// on the bus (a prompt refused, [`no_prompt`]): the secret is set
+    /// after, through the crate's encrypted session. The empty secret goes
+    /// over a plain session of its own, closed after.
+    fn create_empty<'a>(
+        connected: &'a Connected,
+        label: &str,
+        attributes: HashMap<&str, &str>,
+    ) -> Result<Item<'a>, StoreError> {
+        let bus = &connected.bus;
+        let collection = connected
+            .service
+            .get_default_collection()
+            .map_err(|e| failure("write", e))?;
+        let (_, session): (OwnedValue, OwnedObjectPath) = bus_call(
+            bus,
+            SERVICE_PATH,
+            SERVICE,
+            "OpenSession",
+            &("plain", Value::from("")),
+        )
+        .map_err(|e| failure("write", e))?;
+        let properties = HashMap::from([
+            ("org.freedesktop.Secret.Item.Label", Value::from(label)),
+            (
+                "org.freedesktop.Secret.Item.Attributes",
+                Value::from(attributes),
+            ),
+        ]);
+        let secret = (&session, Vec::<u8>::new(), Vec::<u8>::new(), CONTENT_TYPE);
+        let created: Result<(OwnedObjectPath, OwnedObjectPath), _> = bus_call(
+            bus,
+            collection.collection_path.as_str(),
+            COLLECTION,
+            "CreateItem",
+            &(properties, secret, true),
+        );
+        let _ = bus_call::<_, ()>(bus, session.as_str(), SESSION, "Close", &());
+        let (item, prompt) = created.map_err(|e| failure("write", e))?;
+        no_prompt(bus, &prompt)?;
+        connected
+            .service
+            .get_item_by_path(item)
+            .map_err(|e| failure("write", e))
+    }
+
+    /// Deletes `item` on the bus (a prompt refused, [`no_prompt`]).
+    fn delete_item(connected: &Connected, item: &Item<'_>) -> Result<(), StoreError> {
+        let prompt: OwnedObjectPath =
+            bus_call(&connected.bus, item.item_path.as_str(), ITEM, "Delete", &())
+                .map_err(|e| failure("delete", e))?;
+        no_prompt(&connected.bus, &prompt)
     }
 
     /// The `service` attribute of an entry or a filter: what comes before
@@ -913,7 +1016,8 @@ mod os {
 
     /// The items found with `attributes` that are the app's: written with
     /// [`APPLICATION`], or with no application at all (written before it
-    /// was set). One in a locked collection refuses the call.
+    /// was set), those with it first. One in a locked collection refuses
+    /// the call.
     fn ours<'a>(
         service: &'a SecretService<'a>,
         attributes: HashMap<&str, &str>,
@@ -933,46 +1037,36 @@ mod os {
             }
             items.push((written, item));
         }
+        items.sort_by_key(|(written, _)| !written.contains_key(APPLICATION_ATTRIBUTE));
         Ok(items)
     }
 
-    /// The app's item named `target`: the one written with [`APPLICATION`],
-    /// else the one written before the attribute; `None` if there is none.
-    /// Two of the same kind are an error, never a guess.
-    fn item<'a>(
+    /// Every item of the app's named `target`, the one written with
+    /// [`APPLICATION`] first. More than one is left over from before the
+    /// attribute (an older version wrote the legacy one after this one):
+    /// the first is read, a write keeps only it, a delete removes them all.
+    fn items<'a>(
         service: &'a SecretService<'a>,
         target: &str,
-    ) -> Result<Option<(bool, Item<'a>)>, StoreError> {
+    ) -> Result<Vec<Found<'a>>, StoreError> {
         let attributes = HashMap::from([("service", service_of(target)), ("username", target)]);
-        let (mut current, mut older): (Vec<_>, Vec<_>) = ours(service, attributes)?
-            .into_iter()
-            .partition(|(written, _)| written.contains_key(APPLICATION_ATTRIBUTE));
-        let several = || {
-            StoreError(format!(
-                "the Secret Service holds several items named {target}: delete the extra ones (Seahorse)"
-            ))
-        };
-        match (current.len(), older.len()) {
-            (1, _) => Ok(current.pop().map(|(_, item)| (true, item))),
-            (0, 0) => Ok(None),
-            (0, 1) => Ok(older.pop().map(|(_, item)| (false, item))),
-            _ => Err(several()),
-        }
+        ours(service, attributes)
     }
 
     /// The name and secret of every item of the app's whose name matches
-    /// `filter` (`<service>:...*`).
+    /// `filter` (`<service>:...*`), each name once.
     fn matching(filter: &str, secrets: bool) -> Result<Vec<(String, Blob)>, StoreError> {
         let start = filter.strip_suffix('*').unwrap_or(filter).to_owned();
         let service_name = service_of(&start).to_owned();
-        call(move |service| {
+        call(move |connected| {
             let attributes = HashMap::from([("service", service_name.as_str())]);
             let mut found = Vec::new();
-            for (written, item) in ours(service, attributes)? {
+            let mut seen = std::collections::HashSet::new();
+            for (written, item) in ours(&connected.service, attributes)? {
                 let Some(name) = written.get("username") else {
                     continue;
                 };
-                if !name.starts_with(&start) {
+                if !name.starts_with(&start) || !seen.insert(name.clone()) {
                     continue;
                 }
                 let secret = if secrets {
@@ -1001,7 +1095,7 @@ mod os {
     }
 
     fn read_with(service: &SecretService<'_>, target: &str) -> Result<Option<Blob>, StoreError> {
-        match item(service, target)? {
+        match items(service, target)?.into_iter().next() {
             Some((_, item)) => Ok(Some(Blob::new(
                 item.get_secret().map_err(|e| failure("read", e))?,
             ))),
@@ -1011,12 +1105,13 @@ mod os {
 
     pub fn read(target: &str) -> Result<Option<Blob>, StoreError> {
         let target = target.to_owned();
-        call(move |service| read_with(service, &target))
+        call(move |connected| read_with(&connected.service, &target))
     }
 
     /// Writes the item (the existing one, given the application attribute
-    /// if it had none; else a new one in the default collection), then reads
-    /// it back: a change not kept is an error, never a save reported done.
+    /// if it had none, any other of the same name deleted; else a new one
+    /// in the default collection), then reads it back: a change not kept
+    /// is an error, never a save reported done.
     pub fn write(
         target: &str,
         _username: &str,
@@ -1027,28 +1122,32 @@ mod os {
         let label = format!("{target}: {}", kind.comment);
         let noun = kind.noun;
         let secret = Blob::new(secret.to_vec());
-        call(move |service| {
+        call(move |connected| {
+            let service = &connected.service;
             let attributes = HashMap::from([
                 ("service", service_of(&target)),
                 ("username", target.as_str()),
                 (APPLICATION_ATTRIBUTE, APPLICATION),
             ]);
-            match item(service, &target)? {
-                Some((current, item)) => {
+            let mut found = items(service, &target)?.into_iter();
+            match found.next() {
+                Some((written, item)) => {
                     item.set_secret(&secret, CONTENT_TYPE)
                         .map_err(|e| failure("write", e))?;
-                    if !current {
+                    if !written.contains_key(APPLICATION_ATTRIBUTE) {
                         item.set_attributes(attributes)
                             .map_err(|e| failure("write", e))?;
                     }
+                    for (_, extra) in found {
+                        delete_item(connected, &extra)?;
+                    }
                 }
                 None => {
-                    let collection = service
-                        .get_default_collection()
-                        .map_err(|e| failure("write", e))?;
-                    collection
-                        .create_item(&label, attributes, &secret, true, CONTENT_TYPE)
-                        .map_err(|e| failure("write", e))?;
+                    let item = create_empty(connected, &label, attributes)?;
+                    if let Err(error) = item.set_secret(&secret, CONTENT_TYPE) {
+                        let _ = delete_item(connected, &item);
+                        return Err(failure("write", error));
+                    }
                 }
             }
             match read_with(service, &target)? {
@@ -1060,15 +1159,19 @@ mod os {
         })
     }
 
-    /// Deletes the item, then looks for it: one still there is an error.
+    /// Deletes every item of the app's named `target`, then looks for it:
+    /// one still there is an error.
     pub fn delete(target: &str) -> Result<bool, StoreError> {
         let target = target.to_owned();
-        call(move |service| {
-            let Some((_, item)) = item(service, &target)? else {
+        call(move |connected| {
+            let found = items(&connected.service, &target)?;
+            if found.is_empty() {
                 return Ok(false);
-            };
-            item.delete().map_err(|e| failure("delete", e))?;
-            match read_with(service, &target)? {
+            }
+            for (_, item) in &found {
+                delete_item(connected, item)?;
+            }
+            match read_with(&connected.service, &target)? {
                 None => Ok(true),
                 Some(_) => Err(StoreError(
                     "the Secret Service did not keep the change: the item is still there".into(),
