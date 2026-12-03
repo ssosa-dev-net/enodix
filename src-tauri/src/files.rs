@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use enodix_core::files::{
     existing_locally, follow, list_local, local_roots, local_start, Added, BrowserEvent, BrowserId,
-    EntryKind, FileBrowsers, FolderPlan, FolderRunId, FolderStarted, FolderSummary, Listing,
-    LocalListing, PlanId, ResumeOffer, Space, SyncMode, SyncPlan, TransferId, TransferState,
-    TransferWatch,
+    EditFormat, EditOpened, EntryKind, FileBrowsers, FileVersion, FolderPlan, FolderRunId,
+    FolderStarted, FolderSummary, Listing, LocalListing, PlanId, ResumeOffer, SaveOptions,
+    SaveOutcome, Space, SyncMode, SyncPlan, TransferId, TransferState, TransferWatch,
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::{HostKeyDecision, QuestionId};
@@ -379,6 +379,41 @@ pub(super) async fn files_space(
     files
         .browsers
         .space(id, &folder)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Opens the text file `path` on the device for editing (#167): its text,
+/// how it was written, and the version to tell a change by. Refused, with
+/// the reason, for a binary file or one over the limit.
+#[tauri::command]
+pub(super) async fn files_edit_open(
+    files: State<'_, FileTabs>,
+    id: BrowserId,
+    path: String,
+) -> Result<EditOpened, String> {
+    files
+        .browsers
+        .edit_open(id, &path)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Writes the edited `text` back to `path` (#167): through a temporary
+/// name and a rename, or directly when `options` say the user agreed to.
+#[tauri::command]
+pub(super) async fn files_edit_save(
+    files: State<'_, FileTabs>,
+    id: BrowserId,
+    path: String,
+    text: String,
+    format: EditFormat,
+    opened: FileVersion,
+    options: SaveOptions,
+) -> Result<SaveOutcome, String> {
+    files
+        .browsers
+        .edit_save(id, &path, &text, &format, &opened, options)
         .await
         .map_err(|error| error.to_string())
 }

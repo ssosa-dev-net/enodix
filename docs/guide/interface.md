@@ -179,7 +179,8 @@ it, and the terminals in tabs and split panes.
   again shows the open tab. Its toolbar holds Upload, Upload folder,
   Synchronise… (a dialog over the tab that compares a local folder with the
   folder shown), Download and Local pane (a folder of this computer beside
-  the device's listing, to upload from and download into). [Files on a device](files.md) covers both: what
+  the device's listing, to upload from and download into). Edit on a file
+  opens it in a text editor in place of the listing. [Files on a device](files.md) covers both: what
   each platform needs, transfers and the limits.
 - **Real windows**: a job run and a host's config history can open in a
   window of their own ("Open in window") and dock back. Closing the main

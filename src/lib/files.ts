@@ -577,3 +577,82 @@ export function joinPath(folder: string, name: string): string {
 export function baseName(path: string): string {
   return path.split(/[\\/]/).pop() ?? path;
 }
+
+/** How a text file's bytes were written, kept to write it back (#167). */
+export interface EditFormat {
+  encoding: "utf8" | "utf8Bom" | "utf16Le" | "utf16Be";
+  lineEnding: "lf" | "crLf" | "cr";
+  /** The file mixed line endings: Save writes `lineEnding` on every line. */
+  mixed: boolean;
+}
+
+/** A file as it was on the device when opened, to tell a change by. */
+export interface FileVersion {
+  size: number;
+  /** Seconds since 1970; null over SCP. */
+  modified: number | null;
+  sha256: string;
+}
+
+/** A file opened for editing (#167). */
+export interface EditOpened {
+  path: string;
+  name: string;
+  /** With `\n` between lines. */
+  text: string;
+  format: EditFormat;
+  version: FileVersion;
+  /** What to say about writing it back, before the user saves. */
+  notice: string | null;
+}
+
+/** What Save asks for beyond the text. */
+export interface SaveOptions {
+  /** Write over a file that changed on the device meanwhile. */
+  overwrite: boolean;
+  /** Write directly, on a device that cannot rename. */
+  direct: boolean;
+}
+
+export type SaveOutcome =
+  | { kind: "saved"; version: FileVersion; note: string | null }
+  | { kind: "changed"; reason: string }
+  | { kind: "directOnly"; reason: string };
+
+/** The editor opens files up to this size (the core's `EDIT_MAX_BYTES`). */
+export const EDIT_MAX_BYTES = 1024 * 1024;
+
+/** Opens the text file `path` on the device for editing: refused, with the
+ * reason, for a binary file or one over the limit. */
+export const openForEdit = (id: number, path: string) =>
+  invoke<EditOpened>("files_edit_open", { id, path });
+
+/** Writes the edited `text` back to `path`. */
+export const saveEdit = (
+  id: number,
+  path: string,
+  text: string,
+  format: EditFormat,
+  opened: FileVersion,
+  options: SaveOptions,
+) =>
+  invoke<SaveOutcome>("files_edit_save", {
+    id,
+    path,
+    text,
+    format,
+    opened,
+    options,
+  });
+
+/** The encoding and line ending as the editor's status line says them. */
+export function formatText(format: EditFormat): string {
+  const encoding = {
+    utf8: "UTF-8",
+    utf8Bom: "UTF-8 with BOM",
+    utf16Le: "UTF-16 LE",
+    utf16Be: "UTF-16 BE",
+  }[format.encoding];
+  const ending = { lf: "LF", crLf: "CRLF", cr: "CR" }[format.lineEnding];
+  return `${encoding}, ${ending}`;
+}

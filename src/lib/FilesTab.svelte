@@ -20,6 +20,10 @@
   // device's selection into the pane's folder; both ask what the tab's own
   // transfers ask.
   //
+  // Edit (#167) on a file opens it in a text editor in place of the panes
+  // (`FileEditor`), and over SCP a path typed in the fetch form does; the
+  // core reads and writes it through the transfer engine.
+  //
   // Over SCP each transfer logs in again (#109): what that login asks (a
   // one-time code, a host key trusted once) comes as the browser's events
   // and is asked over the tab with the same components; Cancel fails that
@@ -35,6 +39,7 @@
   import Folder from "@lucide/svelte/icons/folder";
   import FolderPlus from "@lucide/svelte/icons/folder-plus";
   import Link from "@lucide/svelte/icons/link";
+  import Pencil from "@lucide/svelte/icons/pencil";
   import PanelLeft from "@lucide/svelte/icons/panel-left";
   import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import Upload from "@lucide/svelte/icons/upload";
@@ -43,7 +48,8 @@
   import HostKeyCheck from "./HostKeyCheck.svelte";
   import LoginQuestions from "./LoginQuestions.svelte";
   import { addressChangeText, hostLogin } from "./credentials";
-  import { setActiveTransfers } from "./fileTransfers.svelte";
+  import { setActiveTransfers, setUnsavedEdit } from "./fileTransfers.svelte";
+  import FileEditor from "./FileEditor.svelte";
   import FreeSpace from "./FreeSpace.svelte";
   import LocalPane from "./LocalPane.svelte";
   import NotEnoughSpace from "./NotEnoughSpace.svelte";
@@ -176,6 +182,8 @@
   let busy = $state(false);
   /** The files of the listing chosen for Download, by name. */
   let selected = $state<string[]>([]);
+  /** The path of the file open in the editor (#167), if one is. */
+  let editing = $state<string | null>(null);
 
   /** A name being typed: for a new folder, or a rename of `entry`. */
   let naming = $state<{ entry: RemoteEntry | null; value: string } | null>(
@@ -300,6 +308,7 @@
   onDestroy(() => {
     destroyed = true;
     clearInterval(ticker);
+    setUnsavedEdit(host, false);
     unlistenDrops?.();
     unlistenVault?.();
     generation += 1;
@@ -1425,7 +1434,7 @@
     </section>
   {/if}
 
-  {#if phase.kind === "transferOnly"}
+  {#if phase.kind === "transferOnly" && editing === null}
     <div class="scp" data-files-transfer-only>
       <div class="banner">
         <span
@@ -1524,6 +1533,13 @@
         </label>
         <div class="actions">
           <button
+            type="button"
+            data-files-action="edit-path"
+            title="Open this text file in the editor"
+            disabled={!fetchRemote.trim()}
+            onclick={() => (editing = fetchRemote.trim())}>Edit</button
+          >
+          <button
             type="submit"
             data-files-action="fetch"
             disabled={!fetchRemote.trim() || !fetchInto.trim()}>Fetch</button
@@ -1537,7 +1553,19 @@
     </div>
   {/if}
 
-  {#if listing && (phase.kind === "connected" || phase.kind === "lost")}
+  {#if editing !== null}
+    <FileEditor
+      {browser}
+      path={editing}
+      host={name}
+      {production}
+      ondirty={(dirty) => setUnsavedEdit(host, dirty)}
+      onclose={() => {
+        editing = null;
+        void refreshListing();
+      }}
+    />
+  {:else if listing && (phase.kind === "connected" || phase.kind === "lost")}
     <div class="panes" data-files-panes={localOpen ? "two" : "one"}>
       {#if localOpen}
         <LocalPane
@@ -1621,6 +1649,16 @@
                   <td class="mono">{entry.permissions ?? ""}</td>
                   <td class="actions">
                     <div>
+                      {#if entry.kind === "file"}
+                        <button
+                          data-files-entry-action="edit"
+                          title="Open this text file in the editor"
+                          disabled={busy || phase.kind !== "connected"}
+                          onclick={() =>
+                            (editing = joinPath(listing!.folder, entry.name))}
+                          ><Pencil size={12} aria-hidden="true" /> Edit</button
+                        >
+                      {/if}
                       {#if entry.kind === "folder"}
                         <button
                           data-files-entry-action="download-folder"

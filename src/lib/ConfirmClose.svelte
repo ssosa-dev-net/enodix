@@ -15,6 +15,8 @@
     /** A Files tab's question: it stays when its transfers end meanwhile
      * (closing then clears their kept outcomes). */
     files?: boolean;
+    /** A Files tab's text edited and not saved (#167): closing drops it. */
+    unsaved?: boolean;
     onclose: () => void;
     oncancel: () => void;
   }
@@ -25,6 +27,7 @@
     environment = null,
     transfers = 0,
     files = false,
+    unsaved = false,
     onclose,
     oncancel,
   }: Props = $props();
@@ -55,6 +58,7 @@
   aria-labelledby="confirm-close-title"
   data-confirm-close
   data-confirm-transfers={files ? transfers : undefined}
+  data-confirm-unsaved={unsaved || undefined}
   data-environment={environment ?? undefined}
 >
   <form
@@ -66,11 +70,15 @@
     {#if files}
       <h2 id="confirm-close-title">Close the files of {name}?</h2>
       <p>
+        {#if unsaved}
+          A file open in the editor has changes that are not saved. Closing the
+          tab drops them.
+        {/if}
         {#if transfers > 0}
           {transfersText(transfers)}
           {transfers === 1 ? "is" : "are"} running or waiting. Closing the tab cancels
           {transfers === 1 ? "it" : "them"}.
-        {:else}
+        {:else if !unsaved}
           Its transfers have ended. Closing the tab clears their list.
         {/if}
       </p>

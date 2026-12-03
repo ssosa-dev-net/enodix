@@ -279,6 +279,63 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   between the panes; the pane has no rename, delete or new folder; no
   sorting by columns; a local folder is read once per listing (a transfer's
   end refreshes it, nothing watches the disk); not run on Linux.
+- Editing a text file (#167, part 3). `files/browser/edit.rs`, public as
+  `files::{EditOpened, EditFormat, TextEncoding, LineEnding, FileVersion,
+  SaveOptions, SaveOutcome, EditError, EDIT_MAX_BYTES}` and
+  `FileBrowsers::{edit_open, edit_save}` (async, no new engine code except
+  `Link::stat`, `None` over SCP). `edit_open(id, path)`: `Link::stat` first
+  (SFTP: a folder or special file is `NotAFile`, a size over
+  `EDIT_MAX_BYTES` (1 MiB) is `TooLarge` before a byte is read), then the
+  file is downloaded by the engine (`add_keeping(.., false)`) into a
+  scratch folder `enodix-edit-<uuid>` in the system temp folder, removed on
+  drop; the read is cancelled as soon as `Running` says more than the limit
+  (SCP has no stat). `decode`: UTF-16 only with a BOM, else NUL bytes are
+  `NotText` ("binary"), invalid UTF-8 is `NotText` (Latin-1 and the like are
+  refused, never guessed), and valid text with over 1% control characters
+  (not tab, LF, CR, FF, ESC) is binary too. The text goes to the interface
+  with `\n` only; `EditFormat { encoding, line_ending, mixed }` (the commonest
+  ending wins, CRLF on a tie) goes back to `edit_save`, which encodes with
+  it (BOM kept). `FileVersion { size, modified, sha256 }` is taken at open
+  (stat before the read) and returned by each save, so the next save is
+  judged against it. `edit_save(id, path, text, format, opened, options)`:
+  unless `options.overwrite`, `changed_since` compares size, then modified
+  time over SFTP (a gone file is a change), and the sha256 of a fresh read
+  over SCP; a difference is `SaveOutcome::Changed { reason }`, nothing
+  written. Then an engine upload from the scratch file, so the engine's own
+  rules apply (rename over, mode kept, the checksum check of the browser
+  if configured; the free-space check only for a new file): `OnlyInPlace`
+  and `NoRoomForCopy` become `SaveOutcome::DirectOnly { reason }`, nothing
+  written, and a second call with `options.direct` (`in_place` and
+  `write_in_place`) writes directly; the engine's `Placed` note comes back as
+  `Saved.note` (SCP is always direct, so `EditOpened.notice` says it at
+  open). Any other failure is `EditError::Transfer(text)`: the device's or
+  engine's words (permission denied, no room), shown in the editor with the
+  text kept. Shell: `files_edit_open(id, path)` and `files_edit_save(id,
+  path, text, format, opened, options)`, no lock. Interface:
+  `FileEditor.svelte`, rendered by `FilesTab` in place of the panes while
+  `editing` is set (kept across a reconnect: Save says the connection is
+  not open); `ondirty` feeds `setUnsavedEdit(host, dirty)`
+  (`fileTransfers.svelte.ts`), which `App.svelte` reads in `closeTab` so the
+  tab's `ConfirmClose files` also says "unsaved" (`[data-confirm-unsaved]`);
+  quit and workspace switch count `unsavedEdits()` too (`ConfirmQuit`
+  `edits`, `[data-quit-edits]`; `ConfirmSwitch` `edits`,
+  `[data-switch-edits]`, `[data-switch-unsaved]`; tests in
+  `ConfirmUnsavedEdits.test.ts`). The core's reads and writes for the editor
+  are engine transfers added through `add_keeping`, never sent over a tab
+  channel, so they are not in the tab's list or `activeTransfers`; the
+  scratch folder is 0700 on Unix. A version whose mtime is unknown (the stat
+  after a save failed) is judged by size alone.
+  Tests: `tests/file_edit.rs` (17: formats, refusals, rename and direct,
+  changed by size and by mtime, a second save, full disk, SCP open, save,
+  change by content and the limit while reading), `FileEditor.test.ts`, the
+  smoke's `fileTransfers` step after the local pane (not run by the lane).
+  Known limits: no encoding but UTF-8 and UTF-16 with a BOM; 1 MiB; a file
+  that mixes endings is saved with one; the change check has a gap between
+  the check and the write (a device has no compare-and-swap); over SCP the
+  check reads the file again, and over SFTP it sees size and whole-second
+  mtime only (a same-size change in the same second as the open is missed);
+  no syntax highlighting, search or undo beyond the textarea's own; not
+  run on Linux; the lane did not run the smoke test.
 - Free space on the device (#167, part 1 of the issue; its other six items
   are separate). `Sftp::space(folder) -> Result<Option<Space { free, total }>,
   FileError>` (public as `files::Space`, serialises) asks the OpenSSH

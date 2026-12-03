@@ -63,7 +63,10 @@ use tokio::sync::watch;
 use super::scp::checked;
 use super::sftp::file_error;
 use super::verify::{verify_upload, Algorithm, UploadCheck, Verification};
-use super::{FileConnection, FileError, Files, Lost, NoSftp, Protocol, Scp, ScpError, Sftp, Space};
+use super::{
+    FileConnection, FileError, Files, Lost, NoSftp, Protocol, RemoteEntry, Scp, ScpError, Sftp,
+    Space,
+};
 
 /// How much of a file is read (or written) at a time, locally.
 const BUFFER_SIZE: usize = 256 * 1024;
@@ -581,6 +584,15 @@ impl Link {
         match &self.inner {
             LinkInner::Sftp { sftp, .. } => sftp.presence(path).await,
             LinkInner::Scp(_) => Ok(Presence::CannotTell),
+        }
+    }
+
+    /// The details of `path` ([`Sftp::stat`]); over SCP, `None`: it cannot
+    /// say (#167).
+    pub async fn stat(&self, path: &str) -> Result<Option<RemoteEntry>, FileError> {
+        match &self.inner {
+            LinkInner::Sftp { sftp, .. } => sftp.stat(path).await.map(Some),
+            LinkInner::Scp(_) => Ok(None),
         }
     }
 
