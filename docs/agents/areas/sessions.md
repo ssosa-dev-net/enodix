@@ -1028,8 +1028,8 @@ block 1 as a NAK, as `sx` does; `VirtualDevice::line()`), the engine's unit
   SSH: see the ZMODEM entry).
 - ZMODEM (#135, `session/modem/zmodem.rs`, a child of `modem.rs`).
   `ModemProtocol::Zmodem` beside the others: `start_transfer` takes it on
-  serial **and SSH** sessions (other protocols over SSH, and telnet and
-  local/system-SSH sessions: `TransferError::Unsupported`); it sends any
+  serial **and SSH** sessions (other protocols over SSH, and telnet, raw
+  TCP and local/system-SSH sessions: `TransferError::Unsupported`); it sends any
   number of files and receives into a folder. `TransferRequest.resume`
   (serde default false), `TransferStatus.skipped` (`name: why`, at most
   100) and `.kept` (part files kept to resume). `Side::ZmodemSend` and
@@ -1172,7 +1172,12 @@ block 1 as a NAK, as `sx` does; `VirtualDevice::line()`), the engine's unit
   gate it sent 7.6 MB). The smoke test's `zmodem` part types `sz` in the
   test SSH server's shell and refuses its offer (one offer only: none
   follows a refusal for 30 s; a native folder dialog cannot be driven). Known limits: not over
-  telnet (no binary mode); positions are 32-bit (4 GiB); the sender never
+  telnet (no binary mode) nor raw TCP (#133: binary-clean, but its
+  session runs in the telnet loop, `telnet::run` with `raw`, which holds
+  no transfer and watches no offers; `start_transfer` refuses
+  `Transport::Raw`, and the interface offers no transfer on it, as
+  `protocolsFor("raw")` is empty: a later change could give that loop
+  the serial loop's transfer handling); positions are 32-bit (4 GiB); the sender never
   answers ZCRC (asked only with ZMCRC, which it never sets); an offer made
   before a session window took the session over is not shown there.
 - Session logging (#20, `src/logging.rs`). `LogFolder::new(root)`:

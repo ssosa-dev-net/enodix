@@ -933,7 +933,8 @@ sizes, checks each piece with a 32-bit CRC, and goes on where it stopped.
   again from where it stands, up to 10 times in a row; a device that
   stops for 10 seconds at a time, or does not start within a minute, ends
   it with the reason. **Cancel** sends the device the cancel bytes.
-- **Limits.** Files of up to 4 GiB (ZMODEM's own). Not over telnet.
+- **Limits.** Files of up to 4 GiB (ZMODEM's own). Not over telnet or
+  raw TCP sessions.
 
 ## Agent forwarding
 

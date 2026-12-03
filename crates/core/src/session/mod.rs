@@ -2624,7 +2624,9 @@ impl SessionManager {
             let supported = match entry.target.transport() {
                 Transport::Serial => true,
                 Transport::Ssh => request.protocol == ModemProtocol::Zmodem,
-                Transport::Telnet | Transport::Local => false,
+                // Raw TCP (#133) is binary-clean but runs in the telnet
+                // loop, which holds no transfer: refused as telnet is.
+                Transport::Telnet | Transport::Raw | Transport::Local => false,
             };
             if !supported {
                 return Err(TransferError::Unsupported);
