@@ -394,6 +394,100 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   alone); a folder run cannot be resumed file by file; not tried on a lab
   device; over SCP the
   folders inside are skipped, never made.
+- Synchronise (#165, part 2; part 3, one file from many hosts, is still
+  open), `crates/core/src/files/browser/sync.rs`, public as
+  `enodix_core::files::{SyncMode, SyncPlan, SyncItem, SyncDelete, SyncReason,
+  Side}`. It builds on part 1 and reuses its `Walk`, `PlannedFolder`, `Run`,
+  `FolderStarted`, `folder_summary`, `cancel_folder`, `make_local`,
+  `make_remote`, `is_link`, `is_under`, `SHOWN_MAX` and caps, and the
+  transfer engine through `add_keeping(.., false)` (so no kept part, and the
+  per-file checks). Two steps on `FileBrowsers`: `plan_sync(id, local,
+  remote, mode, delete) -> SyncPlan` (moves nothing; kept in `syncs`, 16 at
+  most, next to `plans`, dropped by `discard_plan`) and `start_sync(plan,
+  anyway, delete) -> (FolderStarted, Vec<TransferWatch>)`; the run is then
+  summarised and cancelled with the folder calls (`FolderSummary` gained
+  `deleted` and `deletes_held`). SFTP only: over SCP `plan_sync` is
+  `FileError::TransferOnly`. Both roots must exist (the local one not a
+  link; the device's must `stat` as a folder).
+  Direction model, kept minimal on purpose: `SyncMode::Up` and `Down` are
+  mirrors (the source wins: anything that differs is copied, even over a
+  newer target file, flagged `SyncReason::TargetNewer` whatever the sizes and
+  counted in `SyncPlan.target_newer`; a file only on the
+  target is `extra`, or a deletion when asked); `Both` copies what is on one
+  side only across and, for a file on both, the newer wins; it never
+  deletes (`plan_sync(.., Both, true)` is `BadName`), and a file that differs
+  in size with equal times (or an unknown time) is `Skipped` as a conflict
+  rather than guessed. Compare: same when sizes are equal and times are
+  within `TIME_TOLERANCE` (2 s) or either time is unknown; an unknown
+  size counts as different. No hashing: that would read every file on both
+  sides. A file and a folder of one name, links, other kinds of entry,
+  names differing only in case or in Unicode normalisation (`fold`: NFC then
+  lowercase, via `unicode-normalization`; either side, per folder, both left
+  alone),
+  and device names failing `local_path` are `Skipped`. A folder that cannot
+  be listed on either side is skipped whole, never treated as empty: a
+  mirror down with deletion would otherwise delete everything it could not
+  see.
+  Deletion: `delete` in `plan_sync` only decides whether the plan lists
+  them (`SyncPlan.deletes`, first `SHOWN_MAX`, `delete_count`,
+  `delete_bytes`); `start_sync`'s own `delete` is the user's separate yes
+  (`BadName` if the plan was made without deletions, and the plan is kept).
+  Without it the copies go and nothing is removed. Deletions run **last,
+  inside `folder_summary`** (`finish_deletes`), files first then folders
+  deepest first, only if `failed_count == 0 && cancelled == 0` (otherwise
+  `deletes_held` says why and none is made), each re-checked against the plan
+  (not a link, same kind, a file's size and time unchanged; otherwise a
+  failure "it changed since the comparison: kept"); folders by `remove_dir`
+  / `delete_folder` only, so one holding something left alone fails with
+  "not empty". Nothing is descended into through a link, so nothing under one
+  is deleted. Run time: deletions check every part of the path (`link_in_way` locally;
+  `remote_walk` on the device, from the listings, which do not follow links
+  as `stat` does), and each copy re-checks its target against what the plan
+  saw (`target_changed`: size and time, or still absent; otherwise a failure
+  "changed since the comparison"). A local entry that cannot be read
+  (`read_dir` or `symlink_metadata` fails) skips its folder or is an `Odd`
+  entry, never absent. Clock skew between the device and this computer is not
+  detectable over SFTP: only documented, and said in the dialog for both
+  ways. Vault lock (#96): an SFTP tab stays connected after a lock, as an open
+  session does, so copies already started go on; but `SyncRun.locks` is
+  `FileBrowsers::locks()` at the plan, and `finish_deletes` holds every
+  deletion (`deletes_held`) if it changed, and also if the local root or
+  the device root (`root_kind`, from the parent listing) is a link or gone
+  by then (tested in `vault_lock.rs`). Limit: the copy re-check
+  (`target_changed`) runs when the run starts, not when each queued
+  transfer begins (the engine has no hook for it); a target edited in
+  between is overwritten, as any upload overwrites. A caller that never awaits `folder_summary` makes no deletion:
+  the tab always does.
+  Copies keep their source's time: after each done transfer `stamp` sets it
+  (`Sftp::set_modified`, SFTP setstat with atime and mtime, to the second;
+  locally `File::set_modified`); a failure is ignored and the next plan would
+  copy that file again. Without this a second run would see every copied
+  file as changed (and `Both` would ping-pong). Writes through links: the
+  start checks the local root, makes each local folder only after
+  `link_in_way` (every part of its path, cached) and checks the same for
+  every copy's path, so a folder swapped for a link or junction after the
+  plan is not written or read through (tested with a junction on Windows).
+  Limits: no remote root creation, no `--exclude` patterns, no scheduled
+  or job form of it, no free-space check for local writes, a device that
+  cannot rename over an existing file fails those copies like any upload;
+  a plan is a snapshot. Shell: `files_plan_sync { id, folder, local, mode,
+  delete }`, `files_start_sync { plan, anyway, delete, onUpdate }`; the
+  interface: **Synchronise…** (`data-files-action=sync`) opens
+  `SyncDialog.svelte` over the tab (`data-files-sync`; picker for the local
+  folder first, then `data-files-sync-mode` radios, `-with-deletes`, the
+  `-plan` with `-summary`, `-list=up|down|delete`, `-yes-delete` unticked by
+  default, `-action=cancel|confirm`; the confirm button says "Copy and
+  delete" only when the yes is ticked; it re-plans on each change and drops
+  the plan on close). Starting it goes through `runStarted` in `FilesTab`
+  (the folder row, `kind: "sync"`, with `data-files-folder-held` for held
+  deletions). Tests: `tests/folder_sync.rs` (the plan before anything moves
+  and a second run finding nothing, the separate yes, a file changed
+  since the plan kept, deletions held after a failed copy and after a cancel,
+  a mirror down, both ways, links and a link swapped in after the plan, case,
+  hostile names, SCP, no room), `SyncDialog.test.ts` and the smoke's
+  Synchronise step (after the folder steps in `fileTransfers`); the test
+  server's `setstat` now sets the modification time. Not tried on a lab
+  device.
 - Shell (`src-tauri/src/files.rs`, managed `FileTabs { browsers,
   known_hosts }`, the same `KnownHosts` as the `SessionManager`):
   `files_open { host, credentials?, folder?, onEvent }` (main window only;

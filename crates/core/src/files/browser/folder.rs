@@ -44,14 +44,14 @@ pub const FOLDER_MAX_FILES: usize = 20_000;
 pub const FOLDER_MAX_FOLDERS: usize = 20_000;
 
 /// The most entries (files, folders, links, anything) a walk looks at.
-const MAX_ENTRIES: usize = 100_000;
+pub(super) const MAX_ENTRIES: usize = 100_000;
 
 /// How many skipped entries and failures are kept to show; the rest are
 /// only counted, so a payload stays a size the tab can take.
 pub const SHOWN_MAX: usize = 200;
 
 /// How deep a folder may go.
-const MAX_DEPTH: usize = 32;
+pub(super) const MAX_DEPTH: usize = 32;
 
 /// Plans kept waiting for a yes; the oldest goes past this.
 const PLANS_KEPT: usize = 16;
@@ -142,6 +142,11 @@ pub struct FolderSummary {
     pub skipped: Vec<Skipped>,
     /// How many were left out in all.
     pub skipped_count: usize,
+    /// A synchronisation's deletions that were made (files and folders).
+    pub deleted: usize,
+    /// Why deletions the user said yes to were not made, when they were
+    /// held back.
+    pub deletes_held: Option<String>,
 }
 
 struct PlannedFile {
@@ -151,10 +156,10 @@ struct PlannedFile {
     remote: String,
 }
 
-struct PlannedFolder {
-    rel: String,
-    local: PathBuf,
-    remote: String,
+pub(super) struct PlannedFolder {
+    pub(super) rel: String,
+    pub(super) local: PathBuf,
+    pub(super) remote: String,
 }
 
 pub(super) struct StoredPlan {
@@ -171,27 +176,29 @@ pub(super) struct StoredPlan {
 }
 
 pub(super) struct Run {
-    watches: Vec<(String, TransferWatch)>,
-    ids: Vec<TransferId>,
-    failures: Vec<FolderFailure>,
-    skipped: Vec<Skipped>,
-    skipped_count: usize,
+    pub(super) watches: Vec<(String, TransferWatch)>,
+    pub(super) ids: Vec<TransferId>,
+    pub(super) failures: Vec<FolderFailure>,
+    pub(super) skipped: Vec<Skipped>,
+    pub(super) skipped_count: usize,
+    /// A synchronisation's own business, after its copies (#165, part 2).
+    pub(super) sync: Option<super::sync::SyncRun>,
 }
 
 /// What a walk found.
 #[derive(Default)]
-struct Walk {
+pub(super) struct Walk {
     files: Vec<PlannedFile>,
     folders: Vec<PlannedFolder>,
-    skipped: Vec<Skipped>,
-    skipped_count: usize,
+    pub(super) skipped: Vec<Skipped>,
+    pub(super) skipped_count: usize,
     entries: usize,
     bytes: u64,
 }
 
 impl Walk {
     /// Counts an entry looked at.
-    fn look(&mut self) -> Result<(), BrowseError> {
+    pub(super) fn look(&mut self) -> Result<(), BrowseError> {
         self.entries += 1;
         if self.entries > MAX_ENTRIES {
             return Err(bad_name(&format!(
@@ -222,7 +229,7 @@ impl Walk {
         Ok(())
     }
 
-    fn skip(&mut self, path: String, reason: impl Into<String>) {
+    pub(super) fn skip(&mut self, path: String, reason: impl Into<String>) {
         self.skipped_count += 1;
         if self.skipped.len() < SHOWN_MAX {
             self.skipped.push(Skipped {
@@ -233,7 +240,7 @@ impl Walk {
     }
 }
 
-fn rel_join(rel: &str, name: &str) -> String {
+pub(super) fn rel_join(rel: &str, name: &str) -> String {
     if rel.is_empty() {
         name.to_owned()
     } else {
@@ -331,7 +338,7 @@ fn walk_local(root: &Path, name: &str, remote: &str, flat: bool) -> Result<Walk,
 }
 
 impl FileBrowsers {
-    fn next_id(&self) -> u64 {
+    pub(super) fn next_id(&self) -> u64 {
         self.next_plan.fetch_add(1, Ordering::Relaxed) + 1
     }
 
@@ -548,6 +555,10 @@ impl FileBrowsers {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&plan.0);
+        self.syncs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&plan.0);
     }
 
     /// Does what `plan` said: makes the folders, then adds one transfer per
@@ -690,6 +701,7 @@ impl FileBrowsers {
                 failures: failures.clone(),
                 skipped: stored.skipped,
                 skipped_count: stored.skipped_count,
+                sync: None,
             },
         );
         failures.truncate(SHOWN_MAX);
@@ -730,7 +742,7 @@ impl FileBrowsers {
     /// [`SHOWN_MAX`], with the count), the cancelled and the skipped.
     /// `None` for a run already summarised.
     pub async fn folder_summary(&self, run_id: FolderRunId) -> Option<FolderSummary> {
-        let (watches, failures, skipped, skipped_count) = {
+        let (watches, failures, skipped, skipped_count, sync) = {
             let runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
             let run = runs.get(&run_id.0)?;
             (
@@ -738,6 +750,7 @@ impl FileBrowsers {
                 run.failures.clone(),
                 run.skipped.clone(),
                 run.skipped_count,
+                run.sync.clone(),
             )
         };
         let mut summary = FolderSummary {
@@ -748,12 +761,17 @@ impl FileBrowsers {
             cancelled: 0,
             skipped,
             skipped_count,
+            deleted: 0,
+            deletes_held: None,
         };
-        for (path, watch) in watches {
+        for (index, (path, watch)) in watches.into_iter().enumerate() {
             match watch.outcome().await {
                 Outcome::Done(done) => {
                     summary.done += 1;
                     summary.bytes += done.bytes;
+                    if let Some(sync) = &sync {
+                        self.stamp(sync, index).await;
+                    }
                 }
                 Outcome::Failed { error, .. } => {
                     summary.failed_count += 1;
@@ -767,6 +785,9 @@ impl FileBrowsers {
                 Outcome::Cancelled { .. } => summary.cancelled += 1,
             }
         }
+        if let Some(sync) = &sync {
+            self.finish_deletes(sync, &mut summary).await;
+        }
         summary.failed.truncate(SHOWN_MAX);
         self.runs
             .lock()
@@ -778,12 +799,15 @@ impl FileBrowsers {
 
 /// Whether `metadata` (from `symlink_metadata`) is of a link: a symbolic
 /// link, or on Windows a junction (the standard library calls both links).
-fn is_link(metadata: &std::fs::Metadata) -> bool {
+pub(super) fn is_link(metadata: &std::fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
 /// The folder of `broken` that `rel` is under, with why it was not made.
-fn is_under<'a>(broken: &'a [(String, String)], rel: &str) -> Option<(&'a str, &'a str)> {
+pub(super) fn is_under<'a>(
+    broken: &'a [(String, String)],
+    rel: &str,
+) -> Option<(&'a str, &'a str)> {
     broken
         .iter()
         .find(|(folder, _)| rel.starts_with(&format!("{folder}/")))
@@ -793,7 +817,7 @@ fn is_under<'a>(broken: &'a [(String, String)], rel: &str) -> Option<(&'a str, &
 /// Makes the local folder `path` (its parent is there already: the folders
 /// of a plan come parents first), unless it is a link or junction, which
 /// nothing is written through, or a file.
-async fn make_local(path: &Path) -> Result<(), String> {
+pub(super) async fn make_local(path: &Path) -> Result<(), String> {
     match tokio::fs::symlink_metadata(path).await {
         Ok(metadata) if is_link(&metadata) => {
             Err("it is a link or a junction, and nothing is written through a link".to_owned())
@@ -809,7 +833,7 @@ async fn make_local(path: &Path) -> Result<(), String> {
 
 /// Makes the folder `path` on the device; one that is already a folder is
 /// fine.
-async fn make_remote(sftp: &crate::files::sftp::Sftp, path: &str) -> Result<(), String> {
+pub(super) async fn make_remote(sftp: &crate::files::sftp::Sftp, path: &str) -> Result<(), String> {
     match sftp.make_folder(path).await {
         Ok(()) => Ok(()),
         Err(FileError::AlreadyExists { .. }) => match sftp.stat(path).await {

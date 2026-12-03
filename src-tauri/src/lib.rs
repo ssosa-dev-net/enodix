@@ -5861,6 +5861,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             files::files_start_folder,
             files::files_folder_summary,
             files::files_cancel_folder,
+            files::files_plan_sync,
+            files::files_start_sync,
             files::files_send,
             files::files_send_in_place,
             files::files_send_anyway,

@@ -35,8 +35,9 @@ pub use crate::session::connection::{
 pub use browser::{
     existing_locally, follow, join_path, parent_folder, resolve_path, Added, BrowseError,
     BrowserEvent, BrowserId, FileBrowsers, FolderFailure, FolderPlan, FolderRunId, FolderStarted,
-    FolderSummary, Listing, NotEnoughSpace, PlanId, Skipped, TransferState, FOLDER_MAX_FILES,
-    FOLDER_MAX_FOLDERS, SHOWN_MAX, VAULT_LOCKED_WHILE_LOGGING_IN,
+    FolderSummary, Listing, NotEnoughSpace, PlanId, Side, Skipped, SyncDelete, SyncItem, SyncMode,
+    SyncPlan, SyncReason, TransferState, FOLDER_MAX_FILES, FOLDER_MAX_FOLDERS, SHOWN_MAX,
+    VAULT_LOCKED_WHILE_LOGGING_IN,
 };
 pub use scp::{
     scp_path, Files, Protocol, RefusedPath, Scp, ScpError, UnsafePath, SCP_PATH_MAX, SCP_QUOTED,

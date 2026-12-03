@@ -505,7 +505,14 @@ impl russh_sftp::server::Handler for FolderServer {
             fs::set_permissions(&file, fs::Permissions::from_mode(mode & 0o7777))
                 .map_err(|e| refusal(&e))?;
         }
-        let _ = (file, attrs);
+        if let Some(seconds) = attrs.mtime {
+            let time = UNIX_EPOCH + std::time::Duration::from_secs(u64::from(seconds));
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&file)
+                .and_then(|open| open.set_modified(time))
+                .map_err(|e| refusal(&e))?;
+        }
         Ok(ok(id))
     }
 

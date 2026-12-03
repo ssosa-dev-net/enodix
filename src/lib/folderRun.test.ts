@@ -112,6 +112,8 @@ test("the core's summary replaces what was counted", () => {
     cancelled: 0,
     skipped: [],
     skippedCount: 0,
+    deleted: 0,
+    deletesHeld: null,
   };
   finish(run, summary);
   expect(run.summary).toBe(summary);
