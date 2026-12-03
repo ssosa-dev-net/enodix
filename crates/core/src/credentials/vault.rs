@@ -861,37 +861,21 @@ mod private {
 
     /// New files `options` opens are readable by their owner only.
     pub(super) fn file(options: &mut OpenOptions) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        #[cfg(not(unix))]
-        let _ = options;
+        crate::private::new_file(options);
     }
 
     /// Takes others' access to the vault at `vault`, its lock and its
-    /// folder (best effort: a file the user does not own stays as it is).
+    /// folder, never following a link (best effort: a file the user does
+    /// not own stays as it is).
     pub(super) fn tighten(vault: &Path) {
-        #[cfg(unix)]
+        if let Some(folder) = vault
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
         {
-            use std::fs;
-            use std::os::unix::fs::PermissionsExt;
-            let set = |path: &Path, mode: u32| {
-                if let Ok(metadata) = fs::metadata(path) {
-                    if metadata.permissions().mode() & 0o777 != mode {
-                        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-                    }
-                }
-            };
-            if let Some(folder) = vault.parent().filter(|p| !p.as_os_str().is_empty()) {
-                set(folder, 0o700);
-            }
-            set(vault, 0o600);
-            set(&super::lock_file(vault), 0o600);
+            let _ = crate::private::private_folder(folder);
         }
-        #[cfg(not(unix))]
-        let _ = vault;
+        let _ = crate::private::tighten(vault);
+        let _ = crate::private::tighten(&super::lock_file(vault));
     }
 }
 

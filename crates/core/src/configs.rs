@@ -446,7 +446,7 @@ impl ConfigStore {
             });
             return;
         }
-        if let Err(error) = fs::create_dir_all(&own) {
+        if let Err(error) = crate::private::make_folders(&own) {
             claimed.left.push((
                 host.id.clone(),
                 format!(
@@ -527,11 +527,11 @@ impl ConfigStore {
             if significant(&kept, ignored.as_ref()) == significant(text, ignored.as_ref()) {
                 // Only a note for the backups view: failing to write it
                 // does not fail the backup.
-                let _ = fs::write(folder.join(UNCHANGED_NOTE), stamp_of(now));
+                let _ = crate::private::write(&folder.join(UNCHANGED_NOTE), stamp_of(now));
                 return Ok(SaveOutcome::Unchanged { version: latest });
             }
         }
-        fs::create_dir_all(&folder).map_err(io_error(&folder))?;
+        crate::private::make_folders(&folder).map_err(io_error(&folder))?;
         let stamp = stamp_of(now);
         let version = (1..)
             .map(|n| match n {
@@ -544,7 +544,8 @@ impl ConfigStore {
         // Written whole, then named, so that a version is never read half
         // written.
         let temporary = folder.join(format!(".{version}.{VERSION_EXTENSION}.tmp"));
-        fs::write(&temporary, text)
+        // Only the user can read a device's configuration (#97).
+        crate::private::write(&temporary, text)
             .and_then(|()| fs::rename(&temporary, &path))
             .map_err(io_error(&path))?;
         match fs::remove_file(folder.join(UNCHANGED_NOTE)) {

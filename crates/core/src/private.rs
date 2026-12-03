@@ -1,0 +1,241 @@
+//! Files only you can read (#97).
+//!
+//! On Unix the app's data and local folders are 0700, and what it writes
+//! there that may hold what a device said (session logs, job results,
+//! config versions, `known_hosts`) is created 0600, whatever the umask.
+//! An upgrade from a version that wrote them with the system's default
+//! permissions tightens what is already there, once: [`private_folders`]
+//! makes the folders themselves 0700 at every start (one call each), and
+//! [`tighten_once`] walks the trees below them only until it has written
+//! [`TIGHTENED_FILE`], so a large log tree is not walked at every start.
+//!
+//! Tightening never follows a link: a file or folder is opened with
+//! `O_NOFOLLOW` and changed through that handle (`fchmod`), and a link met
+//! in a walk is neither changed nor walked into. Only the bits of the
+//! group and of others are taken away; the owner's stay (an executable of
+//! the Python environment stays one).
+//!
+//! On Windows nothing here changes anything: the folders keep the access
+//! Windows gives a user's profile folders (`%APPDATA%`, `%LOCALAPPDATA%`),
+//! which other users cannot read already.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+/// The file in a data folder that says its tree was tightened once
+/// ([`tighten_once`]); its content is [`TIGHTENED_VERSION`].
+pub const TIGHTENED_FILE: &str = ".private";
+
+/// What [`TIGHTENED_FILE`] holds: raise it to tighten every tree again at
+/// the next start.
+const TIGHTENED_VERSION: &str = "1\n";
+
+/// Makes `options` create its file readable and writable by its owner only
+/// (0600 on Unix; nothing elsewhere). An existing file keeps its mode.
+pub fn new_file(options: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
+/// [`fs::write`], with the file created 0600 ([`new_file`]).
+pub fn write(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    new_file(&mut options)
+        .open(path)?
+        .write_all(contents.as_ref())
+}
+
+/// [`fs::create_dir_all`], with every folder it creates 0700 on Unix.
+/// Folders already there are left as they are.
+pub fn make_folders(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(path)
+}
+
+/// [`fs::create_dir`], the folder 0700 on Unix.
+pub fn make_folder(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(path)
+}
+
+/// Takes the group's and others' access to the file or folder at `path`,
+/// without following a link: a link (or anything that cannot be opened
+/// without following one, a socket or a device) is left as it is. Returns
+/// whether its mode changed. Nothing on Windows.
+pub fn tighten(path: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let handle = OpenOptions::new()
+            .read(true)
+            // Not a link; and a FIFO opened to change its mode must not wait
+            // for a writer.
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?;
+        let metadata = handle.metadata()?;
+        if !(metadata.is_file() || metadata.is_dir()) {
+            return Ok(false);
+        }
+        let mode = metadata.permissions().mode() & 0o7777;
+        let tight = mode & !0o077;
+        if tight == mode {
+            return Ok(false);
+        }
+        handle.set_permissions(fs::Permissions::from_mode(tight))?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(false)
+    }
+}
+
+/// Makes the folder at `path` 0700 (creating it, and its parents, if it is
+/// not there), without following a link; a folder that is a link is left
+/// as it is. Nothing but creating it on Windows.
+pub fn private_folder(path: &Path) -> io::Result<()> {
+    make_folders(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let handle = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(path)
+        {
+            Ok(handle) => handle,
+            // A link to a folder (refused as a loop or as not a folder):
+            // the user put it there; left alone.
+            Err(_) if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) => {
+                return Ok(())
+            }
+            Err(error) => return Err(error),
+        };
+        let mode = handle.metadata()?.permissions().mode() & 0o7777;
+        let private = (mode & !0o077) | 0o700;
+        if private != mode {
+            handle.set_permissions(fs::Permissions::from_mode(private))?;
+        }
+    }
+    Ok(())
+}
+
+/// What [`tighten_tree`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tightened {
+    /// Files and folders whose mode changed.
+    pub changed: usize,
+    /// Those that could not be looked at or changed (another user's, say),
+    /// with the reason: left as they are.
+    pub failed: Vec<(PathBuf, String)>,
+}
+
+/// Tightens `root` and everything below it ([`tighten`]), folders before
+/// what they hold. Links are neither changed nor walked into. A missing
+/// `root` is nothing to do.
+pub fn tighten_tree(root: &Path) -> Tightened {
+    let mut done = Tightened::default();
+    if fs::symlink_metadata(root).is_err() {
+        return done;
+    }
+    walk(root, &mut done);
+    done
+}
+
+fn walk(path: &Path, done: &mut Tightened) {
+    match tighten(path) {
+        Ok(true) => done.changed += 1,
+        Ok(false) => {}
+        Err(error) => done.failed.push((path.to_path_buf(), error.to_string())),
+    }
+    // `symlink_metadata`: a link to a folder is not walked into.
+    let is_folder = fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir());
+    if !is_folder {
+        return;
+    }
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) => {
+            done.failed.push((path.to_path_buf(), error.to_string()));
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        // The entry's own type: a link is a link, never what it points to.
+        match entry.file_type() {
+            Ok(kind) if kind.is_symlink() => {}
+            Ok(_) => walk(&entry.path(), done),
+            Err(error) => done.failed.push((entry.path(), error.to_string())),
+        }
+    }
+}
+
+/// Makes each of `folders` private ([`private_folder`]): what the app
+/// does at every start for the data folder, the local one and its log
+/// folder, before anything is written there. Returns those that could not
+/// be, with the reason. Nothing on Windows (not even creating them).
+pub fn private_folders(folders: &[&Path]) -> Vec<(PathBuf, String)> {
+    if !cfg!(unix) {
+        return Vec::new();
+    }
+    folders
+        .iter()
+        .filter_map(|folder| {
+            private_folder(folder)
+                .err()
+                .map(|error| (folder.to_path_buf(), error.to_string()))
+        })
+        .collect()
+}
+
+/// Unless the record `record` says it was done, tightens every tree below
+/// `folders` once ([`tighten_tree`]) and writes the record (0600): the
+/// upgrade of a data folder an older version wrote with the system's
+/// default permissions. `None` when it was done at an earlier start (and
+/// on Windows, where there is nothing to do). Files the walk could not
+/// change are left, and the record is written all the same: walking again
+/// would not change them either. Slow on a large log tree, once: the app
+/// runs it beside its start, not before.
+pub fn tighten_once(folders: &[&Path], record: &Path) -> Option<Tightened> {
+    if !cfg!(unix) || fs::read_to_string(record).is_ok_and(|text| text == TIGHTENED_VERSION) {
+        return None;
+    }
+    let mut tightened = Tightened::default();
+    let mut seen: Vec<&Path> = Vec::new();
+    for folder in folders {
+        // A folder inside one already walked (the logs in the data folder)
+        // is walked once.
+        if seen.iter().any(|done| folder.starts_with(done)) {
+            continue;
+        }
+        seen.push(folder);
+        let done = tighten_tree(folder);
+        tightened.changed += done.changed;
+        tightened.failed.extend(done.failed);
+    }
+    if let Some(parent) = record.parent() {
+        let _ = make_folders(parent);
+    }
+    let _ = write(record, TIGHTENED_VERSION);
+    Some(tightened)
+}

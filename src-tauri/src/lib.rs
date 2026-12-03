@@ -58,6 +58,7 @@ use enodix_core::paste::{
 };
 use enodix_core::platform::{ListedPlatform, PlatformDefinition, PlatformName};
 use enodix_core::preferences::{FontZoom, Preferences, Theme};
+use enodix_core::private;
 use enodix_core::quick::{
     quick_ssh_target, quick_telnet_target, QuickHost, QuickLogin, QuickSsh, QuickTelnet,
 };
@@ -5572,6 +5573,29 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                         }
                     }
                 };
+            // Only this user may read the data folders (#97, Unix): made
+            // 0700 at every start, before anything is written in them.
+            let own_folders = [
+                data_folder.clone(),
+                local_folder.clone(),
+                log_folder.clone(),
+            ];
+            let own: Vec<&Path> = own_folders.iter().map(PathBuf::as_path).collect();
+            for (folder, error) in private::private_folders(&own) {
+                eprintln!("{} cannot be made private: {error}", folder.display());
+            }
+            // What an older version wrote with the system's default
+            // permissions is tightened once, beside the start: a large log
+            // tree is walked once, not at every start.
+            let record = local_folder.join(private::TIGHTENED_FILE);
+            std::thread::spawn(move || {
+                let own: Vec<&Path> = own_folders.iter().map(PathBuf::as_path).collect();
+                if let Some(done) = private::tighten_once(&own, &record) {
+                    for (path, error) in done.failed {
+                        eprintln!("{} cannot be made private: {error}", path.display());
+                    }
+                }
+            });
             // Before anything reads them: what an older version kept in
             // the roaming folder moves to the local one, once (#128).
             let mut settled = data_folders::settle(&data_folder, &local_folder);

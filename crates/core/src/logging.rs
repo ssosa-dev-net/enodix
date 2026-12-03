@@ -156,7 +156,7 @@ impl LogFolder {
                 format!("{id} is not in the workspace"),
             )
         })?;
-        fs::create_dir_all(&folder)?;
+        crate::private::make_folders(&folder)?;
         Ok(folder)
     }
 
@@ -820,7 +820,7 @@ fn open_part(
     part: u32,
 ) -> Result<Opened, LogFailure> {
     let folder = log.folder();
-    fs::create_dir_all(&folder).map_err(|error| LogFailure::new(&folder, &error))?;
+    crate::private::make_folders(&folder).map_err(|error| LogFailure::new(&folder, &error))?;
     let wanted = log.template.render(&NameValues {
         host: &log.label,
         address: &details.bare_address,
@@ -830,7 +830,10 @@ fn open_part(
         started,
     });
     let wanted = part_name(&wanted, part);
-    let create = |path: &Path| OpenOptions::new().write(true).create_new(true).open(path);
+    // Only the user can read what a device said (#97).
+    let create = |path: &Path| {
+        crate::private::new_file(OpenOptions::new().write(true).create_new(true)).open(path)
+    };
     let output = |file: File, path: &Path| -> Result<Output, LogFailure> {
         let handle = file
             .try_clone()
