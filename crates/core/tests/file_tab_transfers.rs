@@ -437,8 +437,6 @@ async fn scp_only() -> (
         Some("/flash".into()),
         None,
     );
-    // These tests are about one transfer after another (#167).
-    browsers.set_parallel(id, 1);
     let hint = match next(&mut events).await {
         BrowserEvent::TransferOnly {
             reason,
@@ -602,8 +600,6 @@ async fn open_scp(
     decision: HostKeyDecision,
 ) -> (BrowserId, UnboundedReceiver<BrowserEvent>) {
     let (id, mut events) = browsers.open(HOST, target, known_hosts, None, None);
-    // These tests are about one transfer after another (#167).
-    browsers.set_parallel(id, 1);
     loop {
         match next(&mut events).await {
             BrowserEvent::HostKey { .. } => browsers.decide_host_key(id, decision),
@@ -687,6 +683,47 @@ async fn over_scp_each_send_asks_the_one_time_code_and_goes_through_once_answere
     );
     // The tab's login and one for each send.
     assert_eq!(server.logins(), 3);
+}
+
+#[tokio::test]
+async fn over_scp_at_two_at_once_each_transfer_asks_its_own_code_and_a_rejected_one_is_not_retried()
+{
+    let (server, remote) = scp_server().await;
+    let browsers = FileBrowsers::new();
+    let (id, mut events) = open_scp(
+        &browsers,
+        otp_target(&server),
+        known_hosts(),
+        HostKeyDecision::Cancel,
+    )
+    .await;
+    // Over SCP one at a time is the default: two is a choice.
+    assert_eq!(browsers.parallel(id), 1);
+    browsers.set_parallel(id, 2);
+    let local = TempDir::new().unwrap();
+    let a = local_file(&local, "a.cfg", b"a");
+    let b = local_file(&local, "b.cfg", b"b");
+    let logins = server.logins();
+
+    let (_, first) = browsers.send(id, a, "/a.cfg").unwrap();
+    let (_, second) = browsers.send(id, b, "/b.cfg").unwrap();
+    // Both connect together; the tab asks one question at a time.
+    code_asked(&mut events).await;
+    browsers.answer(id, vec![ONE_TIME_CODE.into()]);
+    assert!(matches!(last(first).await, TransferState::Done { .. }));
+    code_asked(&mut events).await;
+    browsers.answer(id, vec!["000000".into()]);
+    match last(second).await {
+        TransferState::Failed { .. } => {}
+        other => panic!("a rejected code fails the transfer, got {other:?}"),
+    }
+    // Nothing asks again for it, the limit stays, and the device saw one
+    // more login (the first send's), not a retry of the rejected one.
+    nothing_asked(&mut events).await;
+    assert_eq!(browsers.parallel(id), 2);
+    assert_eq!(server.logins(), logins + 1);
+    assert!(!remote.path().join("b.cfg").exists());
+    assert_eq!(fs::read(remote.path().join("a.cfg")).unwrap(), b"a");
 }
 
 #[tokio::test]

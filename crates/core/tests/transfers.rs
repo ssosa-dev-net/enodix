@@ -233,6 +233,8 @@ async fn transfers_for_one_host_run_one_after_the_other_in_order() {
     let bytes = content(8 * MIB);
     let path = local_file(&local, "image.bin", &bytes);
     let transfers = engine(&server).await;
+    // These tests are about one transfer after another (#167).
+    transfers.set_parallel(HOST, 1);
     server.sftp_quirks().hold_from(MIB as u64);
 
     let (first, mut first_watch) = transfers.add(HOST, Transfer::upload(&path, "/a.bin"));
@@ -602,6 +604,8 @@ async fn a_cut_connection_fails_the_running_transfer_at_once_and_the_rest_wait()
     let local = TempDir::new().unwrap();
     let path = local_file(&local, "image.bin", &content(8 * MIB));
     let transfers = engine(&server).await;
+    // These tests are about one transfer after another (#167).
+    transfers.set_parallel(HOST, 1);
     server.sftp_quirks().hold_from(MIB as u64);
 
     let (_, mut first) = transfers.add(HOST, Transfer::upload(&path, "/a.bin"));
@@ -713,6 +717,8 @@ async fn closing_a_host_cancels_its_running_and_waiting_transfers() {
     let local = TempDir::new().unwrap();
     let path = local_file(&local, "image.bin", &content(8 * MIB));
     let transfers = engine(&server).await;
+    // These tests are about one transfer after another (#167).
+    transfers.set_parallel(HOST, 1);
     server.sftp_quirks().hold_from(MIB as u64);
 
     let (_, mut first) = transfers.add(HOST, Transfer::upload(&path, "/a.bin"));

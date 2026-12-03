@@ -1260,14 +1260,28 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   takes concurrent requests; no extra channel). Over SCP each opens its own
   connection through `Connect`; the tab's `Asking` takes its answers one at a
   time.
-- Fall back: a transfer that fails with `TransferError::channel_refused`
-  (`Connect` or the SCP `Connection`/`Connect` errors, never `Declined`)
-  while another still runs is put back at the front as waiting, the host's
-  limit becomes the number running, and the `Transfers::on_notice` callback
-  (the browser sends `BrowserEvent::Notice`) is called once per host
+- Fall back: only a real refusal of one more session lowers the limit:
+  `ConnectFailure::Refused` (the device closed the connection before the
+  login began, `OpenError::ClosedBeforeLogin`, as IOS does when its lines are
+  in use: nothing was sent) or an SCP `Connection` error (the channel was not
+  opened). Both are `TransferError::channel_refused`. A failed password, a
+  rejected one-time code, an unreachable host or a declined question is a
+  plain `Connect`/`Declined` failure as before and is never retried (the
+  test counts the attempts). A refused transfer that wrote nothing
+  (`Partial::Nothing`) while another still runs goes back to the front as
+  waiting, the limit becomes the number running, and each tab's notice
+  (`Transfers::on_notice(host, key, ..)`, one per browser, removed on
+  `close`; the browser sends `BrowserEvent::Notice`) is called once per host
   (`told`; `set_parallel` and `close` clear it). With nothing else running
-  it fails as before. A transfer to a device that is only down could lower the
-  limit on its way to failing: accepted.
+  it fails as before (`SessionRefused`). SCP defaults to 1
+  (`PARALLEL_DEFAULT_SCP`: each transfer is a login, and #109's one-time
+  codes are asked one after another); the box raises it, with a note.
+- Same path: `same_local` compares local paths without case on Windows; a
+  download's local file excludes any other transfer of that file. The stall
+  rule of SFTP is still the connection's (bytes from any transfer), so
+  `run` adds a watchdog per transfer: no `moved`, `total`, `connecting` or
+  `verifying` for twice the stall limit stops it (the cancel path) and it
+  fails as `Stalled` with its partial file dealt with.
 - Free space: `Claims` (per host) holds each running upload's still-needed
   bytes per folder; `Progress::room` asks `free_bytes` under a gate (one
   check at a time) and fails when `free < needed + others`, then registers
@@ -1277,8 +1291,10 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
 - Folder runs: the folders are made in `start_folder` before the files are
   added, so no change; the files then run under the limit.
 - Tab: `parallel` state, the `At once` number box `[data-files-parallel]`
-  (1..8, clamped on change), told to each new browser when not 3. Not saved
-  between tabs. The quit and workspace-switch prompts already count every
+  (1..8, clamped on change; shows `files_parallel`, the core's number, read
+  once the browser is connected and after a notice). What was typed is
+  always sent to each new browser once connected, even 3. Not saved between
+  tabs. The quit and workspace-switch prompts already count every
   active row (`setActiveTransfers`), so they count all running ones.
 - Tests: `tests/file_parallel.rs` (overlap, observed with the device holding
   writes: three started, two waiting; raising the limit; a limit of 1 in
@@ -1286,10 +1302,13 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   notice; a lone failure still fails), `claims_tests` in `transfer.rs` (the
   sum: the test server answers one request at a time, so two uploads cannot
   be held between their free-space check and their write), and
-  `FilesTabParallel.test.ts`. Existing suites that assert a waiting order set
-  `set_parallel(.., 1)`. Not verified: a real device that limits sessions
-  (the fall back is tested with a `Connect` that refuses); no smoke step (the
-  screen only gained a number box).
+  `FilesTabParallel.test.ts`, the tab-level SCP one-time code test at 2 at
+  once in `file_tab_transfers.rs`. The SFTP suites that assert a waiting
+  order set `set_parallel(.., 1)`; the SCP ones keep the default 1. The
+  smoke sets the box to 1 for its waiting step and back to 3. Not verified: a real device that limits sessions
+  (the fall back is tested with a `Connect` that refuses; the per-transfer
+  watchdog has no test: the test server answers one request at a time, so a
+  transfer cannot be stuck while the others move).
 
 
 - Security review (2026-11-22): a local file name from the device goes

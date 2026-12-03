@@ -32,7 +32,7 @@
   // one-time code, a host key trusted once) comes as the browser's events
   // and is asked over the tab with the same components; Cancel fails that
   // transfer alone.
-  import { onDestroy, onMount, tick } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import ArrowDown from "@lucide/svelte/icons/arrow-down";
@@ -85,6 +85,7 @@
     setKeepTimes,
     setKeepTimesScp,
     setParallel,
+    getParallel,
     PARALLEL_DEFAULT,
     PARALLEL_MAX,
     type Permissions,
@@ -204,6 +205,10 @@
   /** How many transfers to this host run at once (#167): 1 to 8, told to
    * each browser the tab opens. */
   let parallel = $state(PARALLEL_DEFAULT);
+  /** What the user typed, sent to each browser the tab opens (even 3); the
+   * box shows what the core says it runs, which a device that refused an
+   * extra session may have lowered. */
+  let chosenParallel = $state<number | null>(null);
   /** The path of the file open in the editor (#167), if one is. */
   let editing = $state<string | null>(null);
 
@@ -432,7 +437,6 @@
         browser = id;
         if (!keepTimes) void setKeepTimes(id, false);
         if (keepTimesScp) void setKeepTimesScp(id, true);
-        if (parallel !== PARALLEL_DEFAULT) void setParallel(id, parallel);
       } else void closeFiles(id);
     } catch (reason) {
       if (mine === generation)
@@ -450,6 +454,8 @@
         break;
       case "notice":
         notice = event.text;
+        // The device may have lowered how many run at once.
+        if (browser !== null) void readParallel(browser);
         break;
       case "connected":
         typed = trying;
@@ -499,6 +505,36 @@
         break;
     }
   }
+
+  /** The core's number of transfers at once, shown in the box. */
+  async function readParallel(id: number) {
+    try {
+      const now = await getParallel(id);
+      if (typeof now === "number" && browser === id) parallel = now;
+    } catch {
+      // The box keeps what it shows.
+    }
+  }
+
+  // Once a browser is connected (its protocol known): send the choice, if
+  // there is one, and show what the core runs.
+  $effect(() => {
+    const id = browser;
+    const kind = phase.kind;
+    if (id === null || (kind !== "connected" && kind !== "transferOnly"))
+      return;
+    const chosen = untrack(() => chosenParallel);
+    void (async () => {
+      if (chosen !== null) {
+        try {
+          await setParallel(id, chosen);
+        } catch {
+          // The core keeps its own number.
+        }
+      }
+      await readParallel(id);
+    })();
+  });
 
   function show(next: Listing) {
     if (next.folder !== listing?.folder) selected = [];
@@ -1216,7 +1252,9 @@
     </label>
     <label
       class="keep-times"
-      title="How many transfers to this host run at once (1 to 8). Use 1 for a device that takes one at a time"
+      title={phase.kind === "transferOnly"
+        ? "How many transfers run at once (1 to 8). Over SCP each transfer is a separate login, and a one-time code is asked for each: 1 is the default"
+        : "How many transfers to this host run at once (1 to 8). Use 1 for a device that takes one at a time"}
     >
       At once
       <input
@@ -1230,12 +1268,16 @@
           const typed = Math.round(Number(event.currentTarget.value));
           parallel = Math.min(
             PARALLEL_MAX,
-            Math.max(1, Number.isFinite(typed) ? typed : PARALLEL_DEFAULT),
+            Math.max(1, Number.isFinite(typed) ? typed : parallel),
           );
+          chosenParallel = parallel;
           event.currentTarget.value = String(parallel);
           if (browser !== null) void setParallel(browser, parallel);
         }}
       />
+      {#if phase.kind === "transferOnly"}
+        <span data-files-parallel-note>(a separate login for each)</span>
+      {/if}
     </label>
     {#if phase.kind === "transferOnly"}
       <label

@@ -338,6 +338,12 @@ export const setKeepTimesScp = (id: number, keep: boolean) =>
 export const setParallel = (id: number, count: number) =>
   invoke<void>("files_set_parallel", { id, count });
 
+/** How many transfers this browser's host runs at once now: the choice, or
+ * the default of its protocol (3 over SFTP, 1 over SCP), or what a device
+ * that refused an extra session was lowered to. */
+export const getParallel = (id: number) =>
+  invoke<number>("files_parallel", { id });
+
 /** The default and the largest number of transfers a host runs at once. */
 export const PARALLEL_DEFAULT = 3;
 export const PARALLEL_MAX = 8;

@@ -450,6 +450,10 @@ pub enum TransferError {
     /// Connecting for an SCP transfer failed.
     #[error("could not connect for the transfer: {0}")]
     Connect(String),
+    /// The device took no more sessions (#167): the transfer waits for
+    /// another to end when others run, and fails with this when none does.
+    #[error("the device took no more sessions: {0}")]
+    SessionRefused(String),
     /// The user said no to a question while the transfer connected (the
     /// login cancelled, the host key refused): why. Only this transfer
     /// fails; the host's next one connects and asks for itself.
@@ -466,20 +470,25 @@ fn wanted(in_flight: u64) -> String {
 }
 
 impl TransferError {
-    /// Whether the device refused an extra channel or connection (#167):
-    /// the transfer could not even connect, or open its channel.
+    /// Whether the device refused an extra session or channel (#167): it
+    /// closed the connection before the login began, or would not open the
+    /// channel on a connection that was up. Never a failed login, a
+    /// rejected one-time code or an unreachable host: those fail the
+    /// transfer, and are not tried again by it.
     fn channel_refused(&self) -> bool {
         matches!(
             self,
-            Self::Connect(_)
-                | Self::Scp(super::scp::ScpError::Connection(_) | super::scp::ScpError::Connect(_))
+            Self::SessionRefused(_) | Self::Scp(super::scp::ScpError::Connection(_))
         )
     }
 
     /// Whether the host's connection is gone: its waiting transfers then
     /// wait for a new link.
     fn connection_gone(&self) -> bool {
-        matches!(self, Self::Lost(_) | Self::Connect(_))
+        matches!(
+            self,
+            Self::Lost(_) | Self::Connect(_) | Self::SessionRefused(_)
+        )
     }
 }
 
@@ -533,6 +542,13 @@ pub enum ConnectFailure {
     /// transfer fails alone and the next one connects.
     #[error("{0}")]
     Declined(String),
+    /// The device took no more sessions (it closed the connection before
+    /// the login began, as IOS does when its lines are in use): nothing
+    /// was sent, so a transfer may wait for another to end and try again
+    /// (#167). A failed login, a rejected code or an unreachable host is
+    /// never this.
+    #[error("{0}")]
+    Refused(String),
 }
 
 impl From<String> for ConnectFailure {
@@ -578,6 +594,9 @@ impl Connect for Scp {
                     crate::session::connection::ConnectError::VaultLocked => {
                         ConnectFailure::Declined(error.to_string())
                     }
+                    crate::session::connection::ConnectError::Failed(
+                        crate::session::OpenError::ClosedBeforeLogin,
+                    ) => ConnectFailure::Refused(error.to_string()),
                     error => ConnectFailure::Failed(error.to_string()),
                 })
         })
@@ -857,8 +876,9 @@ struct Host {
     limit: Option<usize>,
     /// Whether the user was told the device took fewer at once.
     told: bool,
-    /// Said once when the device refuses an extra channel or connection.
-    notice: Option<Notice>,
+    /// Told once when the device refuses an extra session; one per tab
+    /// (browser) on the host.
+    notices: Vec<(u64, Notice)>,
     /// What the running uploads still need of the device's room.
     claims: Arc<Claims>,
     /// Counts the closings, so that a transfer that ends after its host was
@@ -875,14 +895,24 @@ struct Queued {
 /// How a host's tab is told something that ends nothing.
 type Notice = Arc<dyn Fn(String) + Send + Sync>;
 
-/// How many transfers a host runs at once unless told otherwise (#167).
+/// How many transfers an SFTP host runs at once unless told otherwise
+/// (#167).
 pub const PARALLEL_DEFAULT: usize = 3;
 /// The most a host may be told to run at once.
 pub const PARALLEL_MAX: usize = 8;
 
+/// How many transfers an SCP host runs at once unless told otherwise: each
+/// is a separate login (a one-time code each time), so more is opt-in.
+pub const PARALLEL_DEFAULT_SCP: usize = 1;
+
 impl Host {
+    /// The limit chosen, or the default of the link's protocol.
     fn limit(&self) -> usize {
-        self.limit.unwrap_or(PARALLEL_DEFAULT)
+        self.limit
+            .unwrap_or_else(|| match self.link.as_ref().map(Link::protocol) {
+                Some(Protocol::Scp) => PARALLEL_DEFAULT_SCP,
+                _ => PARALLEL_DEFAULT,
+            })
     }
 }
 
@@ -894,6 +924,8 @@ pub(super) struct Claims {
     /// both see the same free room.
     gate: tokio::sync::Mutex<()>,
     list: Mutex<Vec<Claim>>,
+    /// How many transfers of the host run now.
+    active: std::sync::atomic::AtomicUsize,
 }
 
 struct Claim {
@@ -949,7 +981,7 @@ struct Running {
     direction: Direction,
     /// Watches the status, to tell which transfers are connecting.
     status: watch::Receiver<Status>,
-    cancel: watch::Sender<bool>,
+    cancel: Arc<watch::Sender<bool>>,
     /// Whether a stop keeps the partial file ([`Transfer::keep_part`]);
     /// closing the host clears it, so that nothing is left behind.
     keep: Arc<AtomicBool>,
@@ -1105,11 +1137,22 @@ impl Transfers {
         self.pump(host);
     }
 
-    /// Gives `host` what tells its tab, once, that the device took fewer
-    /// transfers at once than asked.
-    pub fn on_notice(&self, host: &str, notice: impl Fn(String) + Send + Sync + 'static) {
+    /// Gives `host` what tells the tab `key` (its browser), once, that the
+    /// device took fewer transfers at once than asked. A key given again
+    /// replaces its own; other tabs on the host keep theirs.
+    pub fn on_notice(&self, host: &str, key: u64, notice: impl Fn(String) + Send + Sync + 'static) {
         let mut state = self.state.lock().unwrap();
-        state.hosts.entry(host.to_owned()).or_default().notice = Some(Arc::new(notice));
+        let entry = state.hosts.entry(host.to_owned()).or_default();
+        entry.notices.retain(|(held, _)| *held != key);
+        entry.notices.push((key, Arc::new(notice)));
+    }
+
+    /// Takes away what [`Transfers::on_notice`] gave `key` (its tab closed).
+    pub fn remove_notice(&self, host: &str, key: u64) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(entry) = state.hosts.get_mut(host) {
+            entry.notices.retain(|(held, _)| *held != key);
+        }
     }
 
     /// Cancels a transfer: a waiting one leaves its list at once
@@ -1148,7 +1191,7 @@ impl Transfers {
             entry.generation += 1;
             entry.closes += 1;
             entry.told = false;
-            entry.notice = None;
+            entry.notices.clear();
             for running in &entry.running {
                 running.keep.store(false, Ordering::Release);
             }
@@ -1370,15 +1413,18 @@ impl Transfers {
         let Some(at) = entry.waiting.iter().position(|queued| {
             !entry.running.iter().any(|running| {
                 running.remote == queued.transfer.remote
-                    || (running.direction == Direction::Download
-                        && queued.transfer.direction == Direction::Download
-                        && running.local == queued.transfer.local)
+                    // A local file one writes (a download) is not read or
+                    // written by another.
+                    || (same_local(&running.local, &queued.transfer.local)
+                        && (running.direction == Direction::Download
+                            || queued.transfer.direction == Direction::Download))
             })
         }) else {
             return false;
         };
         let queued = entry.waiting.remove(at).expect("just found");
         let (cancel, cancelled) = watch::channel(false);
+        let cancel = Arc::new(cancel);
         let keep = Arc::new(AtomicBool::new(queued.transfer.keep_part));
         entry.running.push(Running {
             id: queued.id,
@@ -1386,10 +1432,11 @@ impl Transfers {
             local: queued.transfer.local.clone(),
             direction: queued.transfer.direction,
             status: queued.status.subscribe(),
-            cancel,
+            cancel: cancel.clone(),
             keep: keep.clone(),
         });
         let claims = entry.claims.clone();
+        claims.active.fetch_add(1, Ordering::AcqRel);
         let generation = entry.generation;
         let closes = entry.closes;
         let engine = self.clone();
@@ -1399,12 +1446,13 @@ impl Transfers {
                 &link,
                 &queued.transfer,
                 &queued.status,
-                cancelled,
+                (cancel, cancelled),
                 keep,
                 (claims.clone(), queued.id),
             )
             .await;
             claims.release(queued.id);
+            claims.active.fetch_sub(1, Ordering::AcqRel);
             let protocol = link.protocol();
             let gone = matches!(&outcome, Outcome::Failed { error, .. } if error.connection_gone());
             let refused =
@@ -1427,18 +1475,31 @@ impl Transfers {
                 // The device took no extra channel or connection while
                 // others ran: it takes as many as run now, and this one
                 // waits its turn instead of failing.
-                if refused && !closed && others > 0 {
-                    let mut say: Option<(Notice, String)> = None;
+                // Only one that wrote nothing is put back.
+                if refused
+                    && !closed
+                    && others > 0
+                    && matches!(
+                        &outcome,
+                        Outcome::Failed {
+                            partial: Partial::Nothing,
+                            ..
+                        }
+                    )
+                {
+                    let mut say: Vec<(Notice, String)> = Vec::new();
                     if let Some(entry) = state.hosts.get_mut(&host) {
                         entry.limit = Some(others.min(entry.limit()));
                         if !entry.told {
                             entry.told = true;
-                            if let Some(notice) = entry.notice.clone() {
-                                let text = format!(
-                                    "The device does not take that many transfers at once: running {others} at a time"
-                                );
-                                say = Some((notice, text));
-                            }
+                            let text = format!(
+                                "The device does not take that many transfers at once: running {others} at a time"
+                            );
+                            say = entry
+                                .notices
+                                .iter()
+                                .map(|(_, notice)| (notice.clone(), text.clone()))
+                                .collect();
                         }
                         queued.status.send_replace(Status::Waiting);
                         entry.waiting.push_front(Queued {
@@ -1448,7 +1509,7 @@ impl Transfers {
                         });
                     }
                     drop(state);
-                    if let Some((notice, text)) = say {
+                    for (notice, text) in say {
                         notice(text);
                     }
                     engine.pump(&host);
@@ -1500,6 +1561,17 @@ impl Transfers {
     }
 }
 
+/// Whether two local paths name the same file: on Windows without regard to
+/// case or the kind of slash.
+fn same_local(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        let fold = |path: &Path| path.to_string_lossy().replace('/', "\\").to_lowercase();
+        fold(a) == fold(b)
+    } else {
+        a == b
+    }
+}
+
 /// Resolves when the transfer is cancelled (never, if the engine is gone).
 pub(super) async fn cancelled(mut cancel: watch::Receiver<bool>) {
     if cancel.wait_for(|cancelled| *cancelled).await.is_err() {
@@ -1512,7 +1584,7 @@ async fn run(
     link: &Link,
     transfer: &Transfer,
     status: &watch::Sender<Status>,
-    cancel: watch::Receiver<bool>,
+    (stop, cancel): (Arc<watch::Sender<bool>>, watch::Receiver<bool>),
     keep: Arc<AtomicBool>,
     claims: (Arc<Claims>, TransferId),
 ) -> Outcome {
@@ -1521,25 +1593,67 @@ async fn run(
         total: Mutex::new(None),
         keep,
         claims,
+        touched: Mutex::new(std::time::Instant::now()),
     };
     let local = transfer.local.as_path();
     let remote = transfer.remote.as_str();
     let checking = cancel.clone();
-    let outcome = match (&link.inner, transfer.direction) {
-        (LinkInner::Sftp { sftp, .. }, Direction::Upload) => {
-            sftp_upload(sftp, local, remote, transfer, &progress, cancel).await
+    // Over SFTP the connection's stall rule counts every byte the device
+    // sends, the other transfers' too, so a transfer the device never
+    // answers would never stall while the others move. While others run, a
+    // transfer that makes no progress for four stall limits is stopped
+    // here (#167); the limit is long because a transfer waiting for the
+    // answers to its last writes shows no progress, and shares the link.
+    let stalled = AtomicBool::new(false);
+    let idle_limit = match &link.inner {
+        LinkInner::Sftp { sftp, .. } => Some(sftp.stall_limit() * 4),
+        LinkInner::Scp(_) => None,
+    };
+    let watchdog = async {
+        let Some(limit) = idle_limit else {
+            return std::future::pending::<()>().await;
+        };
+        let tick = (limit / 20).clamp(Duration::from_millis(5), Duration::from_millis(250));
+        loop {
+            tokio::time::sleep(tick).await;
+            let others = progress.claims.0.active.load(Ordering::Acquire) > 1;
+            if others && progress.idle() >= limit {
+                stalled.store(true, Ordering::Release);
+                stop.send_replace(true);
+                return std::future::pending::<()>().await;
+            }
         }
-        (LinkInner::Sftp { sftp, .. }, Direction::Download) => {
-            sftp_download(sftp, remote, local, transfer, &progress, cancel).await
+    };
+    let transferring = async {
+        match (&link.inner, transfer.direction) {
+            (LinkInner::Sftp { sftp, .. }, Direction::Upload) => {
+                sftp_upload(sftp, local, remote, transfer, &progress, cancel).await
+            }
+            (LinkInner::Sftp { sftp, .. }, Direction::Download) => {
+                sftp_download(sftp, remote, local, transfer, &progress, cancel).await
+            }
+            (LinkInner::Scp(connect), Direction::Upload) => {
+                let keep = transfer.keep_time;
+                scp_upload(connect.as_ref(), local, remote, keep, &progress, cancel).await
+            }
+            (LinkInner::Scp(connect), Direction::Download) => {
+                let keep = transfer.keep_time;
+                scp_download(connect.as_ref(), remote, local, keep, &progress, cancel).await
+            }
         }
-        (LinkInner::Scp(connect), Direction::Upload) => {
-            let keep = transfer.keep_time;
-            scp_upload(connect.as_ref(), local, remote, keep, &progress, cancel).await
-        }
-        (LinkInner::Scp(connect), Direction::Download) => {
-            let keep = transfer.keep_time;
-            scp_download(connect.as_ref(), remote, local, keep, &progress, cancel).await
-        }
+    };
+    let outcome = tokio::select! {
+        outcome = transferring => outcome,
+        () = watchdog => unreachable!("the watchdog never ends"),
+    };
+    let outcome = match outcome {
+        Outcome::Cancelled { partial } if stalled.load(Ordering::Acquire) => Outcome::Failed {
+            error: TransferError::Stalled {
+                after: idle_limit.unwrap_or_default(),
+            },
+            partial,
+        },
+        outcome => outcome,
     };
     // Over SFTP the time is set once the file is in place; over SCP the
     // protocol carried it (an upload) or it is set from what came (a
@@ -1631,20 +1745,33 @@ struct Progress<'a> {
     total: Mutex<Option<u64>>,
     keep: Arc<AtomicBool>,
     claims: (Arc<Claims>, TransferId),
+    /// When the transfer last moved: the clock of its own stall rule.
+    touched: Mutex<std::time::Instant>,
 }
 
 impl Progress<'_> {
+    fn touch(&self) {
+        *self.touched.lock().unwrap() = std::time::Instant::now();
+    }
+
+    /// How long the transfer has made no progress.
+    fn idle(&self) -> Duration {
+        self.touched.lock().unwrap().elapsed()
+    }
+
     /// Whether a stop now keeps the partial file.
     fn keeping(&self) -> bool {
         self.keep.load(Ordering::Acquire)
     }
 
     fn total(&self, total: Option<u64>) {
+        self.touch();
         *self.total.lock().unwrap() = total;
         self.moved(0);
     }
 
     fn moved(&self, done: u64) {
+        self.touch();
         self.claims.0.advance(self.claims.1, done);
         let total = *self.total.lock().unwrap();
         self.status.send_replace(Status::Running { done, total });
@@ -1674,11 +1801,13 @@ impl Progress<'_> {
     }
 
     fn connecting(&self) {
+        self.touch();
         self.status.send_replace(Status::Connecting);
     }
 
     /// Only an upload with a check shows as being checked.
     fn verifying(&self) {
+        self.touch();
         self.status.send_replace(Status::Verifying);
     }
 }
@@ -2729,6 +2858,7 @@ async fn scp_connection(
         connected = connect.connect() => Some(connected.map_err(|failure| match failure {
             ConnectFailure::Failed(reason) => TransferError::Connect(reason),
             ConnectFailure::Declined(reason) => TransferError::Declined(reason),
+            ConnectFailure::Refused(reason) => TransferError::SessionRefused(reason),
         })),
     }
 }

@@ -452,6 +452,11 @@ impl Sftp {
         self.shared.unless_stalled(operation, stalled).await
     }
 
+    /// How long the device may send no byte before a request stalls.
+    pub(crate) fn stall_limit(&self) -> Duration {
+        self.shared.timeout
+    }
+
     /// The folder the login lands in, as an absolute path.
     pub async fn home(&self) -> Result<String, FileError> {
         let shared = &self.shared;

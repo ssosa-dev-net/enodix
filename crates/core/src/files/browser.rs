@@ -510,6 +510,7 @@ impl FileBrowsers {
             Run {
                 locks: self.locks.clone(),
                 as_of,
+                key: id.0,
                 host: host.to_owned(),
                 transfers: self.transfers.clone(),
                 target,
@@ -587,6 +588,7 @@ impl FileBrowsers {
     pub fn close(&self, id: BrowserId) {
         let slot = self.slots().remove(&id);
         if let Some(slot) = &slot {
+            self.transfers.remove_notice(&slot.host, id.0);
             let link = slot
                 .open
                 .lock()
@@ -1098,6 +1100,8 @@ impl FileBrowsers {
 
 /// What a browser's task is given.
 struct Run {
+    /// The browser's id: what its notice is kept under.
+    key: u64,
     host: String,
     transfers: Transfers,
     target: SshTarget,
@@ -1126,6 +1130,7 @@ async fn run(
     open: Arc<Mutex<Reach>>,
 ) {
     let Run {
+        key,
         host,
         transfers,
         target,
@@ -1144,7 +1149,7 @@ async fn run(
     // The tab is told, once, when the device takes fewer transfers at once
     // than asked (#167).
     let notices = events.clone();
-    transfers.on_notice(&host, move |text| {
+    transfers.on_notice(&host, key, move |text| {
         let _ = notices.send(BrowserEvent::Notice { text });
     });
     let mut opening = FileConnection::open_moved(target, known_hosts, moves);
@@ -1381,8 +1386,11 @@ impl Asking {
                     Some(OpeningEvent::Opened(connection)) => return Ok(connection),
                     Some(OpeningEvent::Failed(error)) => {
                         let reason = error.to_string();
+                        let no_more = matches!(error, crate::session::OpenError::ClosedBeforeLogin);
                         return Err(if declined {
                             ConnectFailure::Declined(reason)
+                        } else if no_more {
+                            ConnectFailure::Refused(reason)
                         } else {
                             ConnectFailure::Failed(reason)
                         });

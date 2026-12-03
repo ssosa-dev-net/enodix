@@ -269,8 +269,8 @@ impl Connect for Refusing {
             let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
             if call == 3 {
                 *self.refused.lock().unwrap() = Some(call);
-                return Err(ConnectFailure::Failed(
-                    "the device refused another session".into(),
+                return Err(ConnectFailure::Refused(
+                    "the device closed the connection before the login began".into(),
                 ));
             }
             if call < 3 {
@@ -298,8 +298,13 @@ async fn a_refused_extra_connection_falls_back_to_fewer_and_says_so_once() {
     let transfers = Transfers::new();
     let notices = Arc::new(Mutex::new(Vec::<String>::new()));
     let heard = notices.clone();
-    transfers.on_notice(HOST, move |text| heard.lock().unwrap().push(text));
+    transfers.on_notice(HOST, 1, move |text| heard.lock().unwrap().push(text));
+    let again = notices.clone();
+    transfers.on_notice(HOST, 2, move |text| again.lock().unwrap().push(text));
     transfers.connect(HOST, Link::scp(refusing));
+    // Over SCP the default is one at a time: three is asked for here.
+    assert_eq!(transfers.parallel(HOST), 1);
+    transfers.set_parallel(HOST, 3);
     let local = TempDir::new().unwrap();
     let watches: Vec<TransferWatch> = (0..5)
         .map(|n| {
@@ -318,8 +323,9 @@ async fn a_refused_extra_connection_falls_back_to_fewer_and_says_so_once() {
         );
     }
     assert_eq!(transfers.parallel(HOST), 2);
+    // Once, told to each of the host's two tabs.
     let said = notices.lock().unwrap().clone();
-    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said.len(), 2, "{said:?}");
     assert!(said[0].contains("2 at a time"), "{said:?}");
 }
 
@@ -344,4 +350,116 @@ async fn a_failed_connection_with_nothing_else_running_still_fails() {
         Outcome::Failed { .. }
     ));
     assert_eq!(transfers.parallel(HOST), PARALLEL_DEFAULT);
+}
+
+/// Counts its attempts; the second one fails as a wrong password does, the
+/// first one holds a moment so that it still runs.
+struct WrongPassword {
+    inner: Files,
+    calls: AtomicUsize,
+    fail: fn() -> ConnectFailure,
+}
+
+impl Connect for WrongPassword {
+    fn connect(&self) -> Connecting<'_> {
+        Box::pin(async move {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 2 {
+                return Err((self.fail)());
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            match &self.inner {
+                Files::Scp(scp) => Connect::connect(scp).await,
+                Files::Sftp { .. } => unreachable!("an SCP-only server"),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_failed_login_with_another_transfer_running_is_one_attempt_and_one_failure() {
+    for fail in [
+        (|| ConnectFailure::Failed("authentication failed".into())) as fn() -> ConnectFailure,
+        || ConnectFailure::Failed("the one-time code was rejected".into()),
+        || ConnectFailure::Failed("no route to host".into()),
+    ] {
+        let server = TestSshServer::start().await;
+        let remote = TempDir::new().unwrap();
+        server.serve_scp(remote.path());
+        let connect = WrongPassword {
+            inner: files_at(&server).await,
+            calls: AtomicUsize::new(0),
+            fail,
+        };
+        let transfers = Transfers::new();
+        transfers.set_parallel(HOST, 2);
+        let connect = Arc::new(connect);
+        struct Shared(Arc<WrongPassword>);
+        impl Connect for Shared {
+            fn connect(&self) -> Connecting<'_> {
+                self.0.connect()
+            }
+        }
+        transfers.connect(HOST, Link::scp(Shared(connect.clone())));
+        let local = TempDir::new().unwrap();
+        let watches: Vec<TransferWatch> = (0..2)
+            .map(|n| {
+                let file = local_file(&local, &format!("f{n}.bin"), b"x");
+                transfers
+                    .add(HOST, Transfer::upload(file, format!("/f{n}.bin")))
+                    .1
+            })
+            .collect();
+        let mut failed = 0;
+        for watch in watches {
+            match tokio::time::timeout(WAIT, watch.outcome()).await.unwrap() {
+                Outcome::Failed { .. } => failed += 1,
+                Outcome::Done(_) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(failed, 1);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Two attempts, one for each transfer: the failed one is not tried
+        // again, and the limit stays.
+        assert_eq!(connect.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(transfers.parallel(HOST), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_download_and_an_upload_of_one_local_file_exclude_each_other() {
+    let (server, remote, transfers) = sftp_engine().await;
+    fs::write(remote.path().join("r.bin"), b"remote").unwrap();
+    let local = TempDir::new().unwrap();
+    let file = local_file(&local, "Same.bin", b"local");
+    server.sftp_quirks().hold_from(0);
+    // The download writes the file the upload reads (on Windows, spelled
+    // in another case).
+    let other_case = if cfg!(windows) {
+        local.path().join("SAME.BIN")
+    } else {
+        file.clone()
+    };
+    let up = transfers.add(HOST, Transfer::upload(file, "/up.bin")).1;
+    let down = transfers
+        .add(HOST, Transfer::download("/r.bin", other_case))
+        .1;
+    let watches = vec![up, down];
+    started_settles_at(&watches, 1).await;
+    assert!(matches!(watches[1].status(), Status::Waiting));
+    server.sftp_quirks().release();
+    all_done(watches).await;
+}
+
+#[tokio::test]
+async fn the_default_is_three_over_sftp_and_one_over_scp() {
+    let (_server, _remote, transfers) = sftp_engine().await;
+    assert_eq!(transfers.parallel(HOST), 3);
+    let server = TestSshServer::start().await;
+    let folder = TempDir::new().unwrap();
+    server.serve_scp(folder.path());
+    let scp = Transfers::new();
+    scp.connect(HOST, Link::from(files_at(&server).await));
+    assert_eq!(scp.parallel(HOST), 1);
 }
