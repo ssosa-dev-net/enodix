@@ -2178,6 +2178,14 @@ async fn sftp_download(
             received += n as u64;
             got.fetch_add(n as u64, Ordering::AcqRel);
             progress.moved(received);
+            // A device that sends more than it said it would is stopped
+            // at once, not read to its end.
+            if let Some(announced) = announced.filter(|announced| received > *announced) {
+                return Err(TransferError::SizeDiffers {
+                    announced,
+                    received,
+                });
+            }
         }
         file.flush()
             .await

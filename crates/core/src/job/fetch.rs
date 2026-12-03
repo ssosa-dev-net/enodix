@@ -146,9 +146,11 @@ pub(crate) fn safe_component(given: &str, fallback: &str) -> String {
     }
 }
 
-/// `name` in `folder`, or `stem (2).ext` and so on if something (anything,
-/// a link included) is at that name.
-fn free_name(folder: &Path, name: &str) -> PathBuf {
+/// Takes `name` in `folder`, or `stem (2).ext` and so on if something
+/// (anything, a link included) is at that name, by creating it empty: the
+/// name is ours from then on, so two jobs fetching into one folder at once
+/// never pick the same one. The download is renamed over this empty file.
+fn reserve(folder: &Path, name: &str) -> std::io::Result<PathBuf> {
     let (stem, extension) = match name.rfind('.') {
         Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
         _ => (name, ""),
@@ -161,10 +163,15 @@ fn free_name(folder: &Path, name: &str) -> PathBuf {
             format!("{stem} ({count}){extension}")
         };
         let path = folder.join(candidate);
-        if std::fs::symlink_metadata(&path).is_err() {
-            return path;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => count += 1,
+            Err(error) => return Err(error),
         }
-        count += 1;
     }
 }
 
@@ -179,6 +186,8 @@ struct Landing {
     file: PathBuf,
     /// Whether another file of its name was there and it got another name.
     renamed: bool,
+    /// Whether the file is an empty one this run created to hold its name.
+    reserved: bool,
 }
 
 fn land(work: &FetchWork, name: &str, overwrite: bool) -> Result<Landing, String> {
@@ -189,32 +198,44 @@ fn land(work: &FetchWork, name: &str, overwrite: bool) -> Result<Landing, String
         )
     })?;
     let dir = work.folder.join(&work.dir);
-    let made = match std::fs::symlink_metadata(&dir) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(format!(
-                "{} is a link, and nothing is written through a link: nothing was fetched",
-                dir.display()
-            ))
+    // Another job may make the folder between the look and the making:
+    // then it is looked at again.
+    let made = loop {
+        match std::fs::symlink_metadata(&dir) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(format!(
+                    "{} is a link, and nothing is written through a link: nothing was fetched",
+                    dir.display()
+                ))
+            }
+            Ok(metadata) if metadata.is_dir() => break false,
+            Ok(_) => {
+                return Err(format!(
+                    "{} is not a folder: nothing was fetched",
+                    dir.display()
+                ))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => break true,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => {
+                        return Err(format!(
+                            "the folder {} cannot be made: {error}",
+                            dir.display()
+                        ))
+                    }
+                }
+            }
+            Err(error) => return Err(format!("{} cannot be read: {error}", dir.display())),
         }
-        Ok(metadata) if metadata.is_dir() => false,
-        Ok(_) => {
-            return Err(format!(
-                "{} is not a folder: nothing was fetched",
-                dir.display()
-            ))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir(&dir)
-                .map_err(|error| format!("the folder {} cannot be made: {error}", dir.display()))?;
-            true
-        }
-        Err(error) => return Err(format!("{} cannot be read: {error}", dir.display())),
     };
     let wanted = dir.join(name);
     let (file, renamed) = if overwrite {
         (wanted, false)
     } else {
-        let free = free_name(&dir, name);
+        let free = reserve(&dir, name)
+            .map_err(|error| format!("a name in {} cannot be taken: {error}", dir.display()))?;
         let renamed = free != wanted;
         (free, renamed)
     };
@@ -223,6 +244,7 @@ fn land(work: &FetchWork, name: &str, overwrite: bool) -> Result<Landing, String
         made,
         file,
         renamed,
+        reserved: !overwrite,
     })
 }
 
@@ -440,6 +462,10 @@ impl Fetcher {
                 (HostState::Cancelled, None)
             }
         };
+        if result.1.is_none() && landing.reserved {
+            // The name was taken for a file that did not come: given back.
+            let _ = std::fs::remove_file(&landing.file);
+        }
         if result.1.is_none() && landing.made {
             // Nothing was fetched into the folder this run made: not left
             // behind empty (it fails if anything is in it).

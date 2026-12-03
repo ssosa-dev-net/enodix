@@ -615,3 +615,134 @@ async fn pre_flight_skips_hosts_over_telnet_and_names_a_path_that_names_no_file(
     .unwrap_err();
     assert!(matches!(error, PlanError::LocalFolder { .. }), "{error:?}");
 }
+
+#[tokio::test]
+async fn two_jobs_fetching_into_one_folder_at_once_never_replace_each_others_file() {
+    let into = TempDir::new().unwrap();
+    let manager = support::manager();
+    let mut jobs = Vec::new();
+    let mut keep = Vec::new();
+    for (index, bytes) in [content(11, 400_000), content(12, 400_000)]
+        .into_iter()
+        .enumerate()
+    {
+        let temp = TempDir::new().unwrap();
+        let (server, remote) = sftp_server().await;
+        fs::write(remote.path().join("tech.tgz"), &bytes).unwrap();
+        // The same host name in both: the same folder in the one folder.
+        let workspace = workspace(&temp, &[("r1.yaml", host(&server, ""))]);
+        let store = store(&workspace);
+        let planned = plan(
+            &workspace,
+            &store,
+            &folder(""),
+            &fetch("/tech.tgz", into.path(), false),
+        );
+        let options = options(&planned);
+        jobs.push((bytes, job::start(&manager, planned, options).unwrap()));
+        keep.push((temp, server, remote, index));
+    }
+    let mut got = Vec::new();
+    for (bytes, started) in jobs {
+        let ran = follow(started).await;
+        assert_eq!(state(&ran.report, "r1.yaml"), HostState::Done);
+        got.push((
+            bytes,
+            result(&ran.report, "r1.yaml").fetched.clone().unwrap().path,
+        ));
+    }
+    assert_ne!(got[0].1, got[1].1, "both jobs took one name");
+    for (bytes, path) in &got {
+        assert!(fs::read(path).unwrap() == *bytes, "{path} was replaced");
+    }
+    assert_eq!(names(&into.path().join("r1")), ["tech (2).tgz", "tech.tgz"]);
+}
+
+#[tokio::test]
+async fn a_device_that_sends_more_than_it_announced_fails_the_host_and_leaves_no_file() {
+    let temp = TempDir::new().unwrap();
+    let into = TempDir::new().unwrap();
+    let (server, remote) = sftp_server().await;
+    fs::write(remote.path().join("tech.tgz"), content(5, 2_000_000)).unwrap();
+    server.sftp_quirks().understate_sizes(1_000_000);
+    let workspace = workspace(&temp, &[("liar.yaml", host(&server, ""))]);
+    let store = store(&workspace);
+    let ran = run(
+        &support::manager(),
+        plan(
+            &workspace,
+            &store,
+            &folder(""),
+            &fetch("/tech.tgz", into.path(), false),
+        ),
+    )
+    .await;
+    let reason = failure(&ran.report, "liar.yaml");
+    assert!(
+        reason.contains("announced") && reason.contains("arrived"),
+        "{reason}"
+    );
+    // Stopped at once: not the whole file counted.
+    assert!(!reason.contains("2000000 bytes arrived"), "{reason}");
+    assert!(names(into.path()).is_empty(), "{:?}", names(into.path()));
+}
+
+#[tokio::test]
+async fn a_fetch_reaches_a_device_through_its_jump_host() {
+    let temp = TempDir::new().unwrap();
+    let into = TempDir::new().unwrap();
+    let bastion = TestSshServer::start().await;
+    let (server, remote) = sftp_server().await;
+    fs::write(remote.path().join("tech.tgz"), b"behind the bastion").unwrap();
+    let workspace = workspace(
+        &temp,
+        &[
+            ("bastion.yaml", host(&bastion, "")),
+            ("Site/_folder.yaml", "jump_host: bastion.yaml\n".into()),
+            ("Site/edge1.yaml", host(&server, "")),
+        ],
+    );
+    let store = store(&workspace);
+    let planned = plan(
+        &workspace,
+        &store,
+        &folder("Site"),
+        &fetch("/tech.tgz", into.path(), false),
+    );
+    let ran = run(&support::manager(), planned).await;
+    assert_eq!(state(&ran.report, "Site/edge1.yaml"), HostState::Done);
+    assert_eq!(
+        fs::read(into.path().join("edge1/tech.tgz")).unwrap(),
+        b"behind the bastion"
+    );
+    assert!(bastion.forwarded() >= 1, "not through the bastion");
+}
+
+#[tokio::test]
+async fn a_host_variable_with_dots_and_slashes_cannot_take_the_file_out_of_the_host_folder() {
+    let temp = TempDir::new().unwrap();
+    let base = TempDir::new().unwrap();
+    let into = base.path().join("into");
+    let (server, remote) = sftp_server().await;
+    fs::create_dir(remote.path().join("flash")).unwrap();
+    fs::write(remote.path().join("tech.tgz"), b"bundle").unwrap();
+    let workspace = workspace(
+        &temp,
+        &[("r1.yaml", host(&server, "custom:\n  where: ../tech.tgz\n"))],
+    );
+    let store = store(&workspace);
+    let ran = run(
+        &support::manager(),
+        plan(
+            &workspace,
+            &store,
+            &folder(""),
+            &fetch("/flash/{{custom.where}}", &into, false),
+        ),
+    )
+    .await;
+    assert_eq!(state(&ran.report, "r1.yaml"), HostState::Done);
+    assert_eq!(names(base.path()), ["into"]);
+    assert_eq!(names(&into), ["r1"]);
+    assert_eq!(names(&into.join("r1")), ["tech.tgz"]);
+}

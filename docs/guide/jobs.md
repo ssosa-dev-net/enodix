@@ -469,6 +469,20 @@ numbered name unless you tick **Replace**. A host without the file fails with
 the device's message and the others go on. It is covered in
 [Files on a device](files.md#fetch-a-file-from-many-hosts).
 
+Two things to know about the folders:
+
+- A second host whose folder name is the same as an earlier one's (ignoring
+  case, or after the name was made safe) gets `name (2)`, `name (3)`, given
+  out in the order of the pre-flight list. Add or reorder hosts and a later
+  run may use a different folder for a name that clashes, so do not rely on
+  the number.
+- The check that a host folder is not a link is made just before the file is
+  written, not atomically. Someone with write access to the folder you
+  chose, running on this computer, could swap the host folder for a link in
+  that moment. Nothing guards against such a local user; choose a folder
+  only you can write to. Two fetches into one folder at once never take the
+  same file name: a name is taken by creating it empty before the download.
+
 ## Limits
 
 - Snippet jobs and config backups run over SSH, over telnet and on serial

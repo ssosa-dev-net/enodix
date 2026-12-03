@@ -973,7 +973,12 @@ NewLiveJob { id, workspace (root), run, label, target, plan })`,
   `LiveJob.fetched`. `JobReport.file` stays `None`. Saved jobs refuse it
   ("fetching a file cannot be saved as a job (it names a folder on this
   computer)"). Choice made: an existing local file is never replaced
-  silently; no question in pre-flight, a numbered name instead (so a re-run
+  silently (`reserve` takes the name by `create_new`, so two jobs into one
+  folder cannot pick one; the engine renames over our empty file; a failed
+  host gives the name back); the SFTP download stops with `SizeDiffers` as
+  soon as more bytes arrive than `stat` announced (test quirk
+  `understate_sizes`); the swap of a host folder for a link between the check
+  and the write is not guarded (a hostile local user, documented); no question in pre-flight, a numbered name instead (so a re-run
   keeps every fetch), with a Replace box for the other wish. Interface:
   `openFetchFile(target, label)` (draft kind `fetch`), from
   `[data-folder-fetch-file]`, `[data-host-fetch-file]`,

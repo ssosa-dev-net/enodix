@@ -83,6 +83,9 @@ pub struct SftpQuirks {
     /// whatever they are (a hostile device's), with whether each is a
     /// folder.
     extra_entries: Mutex<Vec<(String, bool)>>,
+    /// `stat` says files are this many bytes smaller than they are: a
+    /// device that lies about a size.
+    understate: Mutex<u64>,
 }
 
 impl Default for SftpQuirks {
@@ -99,6 +102,7 @@ impl Default for SftpQuirks {
             throttle: Mutex::new(None),
             space: Mutex::new(None),
             extra_entries: Mutex::new(Vec::new()),
+            understate: Mutex::new(0),
         }
     }
 }
@@ -113,6 +117,11 @@ impl SftpQuirks {
     /// Lets held reads and writes go on.
     pub fn release(&self) {
         self.hold.send_replace(None);
+    }
+
+    /// From now on `stat` reports every file `bytes` smaller than it is.
+    pub fn understate_sizes(&self, bytes: u64) {
+        *self.understate.lock().unwrap() = bytes;
     }
 
     pub fn keep_at_most(&self, bytes: u64) {
@@ -364,10 +373,10 @@ impl russh_sftp::server::Handler for FolderServer {
 
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
         let metadata = fs::metadata(self.local(&path)?).map_err(|e| refusal(&e))?;
-        Ok(Attrs {
-            id,
-            attrs: attributes(&metadata),
-        })
+        let mut attrs = attributes(&metadata);
+        let less = *self.quirks.understate.lock().unwrap();
+        attrs.size = attrs.size.map(|size| size.saturating_sub(less));
+        Ok(Attrs { id, attrs })
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
