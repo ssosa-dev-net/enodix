@@ -456,8 +456,12 @@ vault-new-repeat`, `[data-vault=change-confirm]`),
   refused, a session stays connected and its reconnect is `VaultLocked`
   until unlocked, typed and quick-connect passwords asked again by the lock
   alone, the idle clock and the wall clock, the hooks, a lock during a
-  reconnect's work-out, a remembered key passphrase asked again, a Files
-  tab's SCP login dropped, a telnet host's login answers dropped),
+  reconnect's work-out, a Files tab's SCP login dropped, a telnet host's
+  login answers dropped), `tests/vault_lock_passphrase.rs` (a remembered
+  key passphrase asked again; a binary of its own, since every lock
+  forgets the process's remembered passphrases and the other lock tests
+  run in parallel in one process: one of their locks between remembering
+  and the next session made it ask, a flake seen once on CI),
   `tests/kept_plans.rs` (a plan dropped by the
   lock refuses as `VaultLocked`), `src-tauri/src/tests/vault_lock.rs` (the
   commands, `vault-changed`, `ReconnectFailure.locked`; it holds
