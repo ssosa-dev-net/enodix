@@ -43,7 +43,9 @@ pub use browser::{
     SyncPlan, SyncReason, TransferState, FOLDER_MAX_FILES, FOLDER_MAX_FOLDERS, SHOWN_MAX,
     VAULT_LOCKED_WHILE_LOGGING_IN,
 };
-pub use local::{list_local, local_roots, local_start, LocalEntry, LocalError, LocalListing};
+pub use local::{
+    list_local, local_roots, local_start, LocalEntry, LocalError, LocalListing, LOCAL_SHOWN_MAX,
+};
 pub use scp::{
     scp_path, Files, Protocol, RefusedPath, Scp, ScpError, UnsafePath, SCP_PATH_MAX, SCP_QUOTED,
 };

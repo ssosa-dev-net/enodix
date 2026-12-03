@@ -510,6 +510,10 @@ export interface LocalListing {
   entries: LocalEntry[];
   /** Entries left out because their names are not text. */
   unnamed: number;
+  /** Entries the system would not give. */
+  unreadable: number;
+  /** Entries beyond the first ones listed, left out. */
+  cut: number;
 }
 
 /** The local folder `path` as typed while `folder` was shown ("" = `folder`

@@ -41,7 +41,16 @@ pub struct LocalListing {
     /// Entries left out because their names are not text the interface can
     /// hold (a transfer could not name them either).
     pub unnamed: usize,
+    /// Entries the system would not give (read errors), left out.
+    pub unreadable: usize,
+    /// Entries left out beyond [`LOCAL_SHOWN_MAX`] (the first ones by the
+    /// sort above are shown).
+    pub cut: usize,
 }
+
+/// How many entries of one folder are listed; the rest are counted in
+/// [`LocalListing::cut`].
+pub const LOCAL_SHOWN_MAX: usize = 5000;
 
 /// Why a local folder could not be listed, in the app's words.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -130,7 +139,12 @@ pub fn list_local(current: &Path, typed: &str) -> Result<LocalListing, LocalErro
     })?;
     let mut entries = Vec::new();
     let mut unnamed = 0;
-    for entry in reading.flatten() {
+    let mut unreadable = 0;
+    for entry in reading {
+        let Ok(entry) = entry else {
+            unreadable += 1;
+            continue;
+        };
         let (Some(name), Some(path)) = (
             entry.file_name().to_str().map(str::to_owned),
             entry.path().to_str().map(str::to_owned),
@@ -162,7 +176,11 @@ pub fn list_local(current: &Path, typed: &str) -> Result<LocalListing, LocalErro
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.name.cmp(&b.name))
     });
+    let cut = entries.len().saturating_sub(LOCAL_SHOWN_MAX);
+    entries.truncate(LOCAL_SHOWN_MAX);
     Ok(LocalListing {
+        unreadable,
+        cut,
         parent: folder
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())

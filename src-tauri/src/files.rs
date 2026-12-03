@@ -423,19 +423,28 @@ pub(super) fn files_existing_locally(folder: PathBuf, names: Vec<String>) -> Vec
 /// The local pane's folder `path`, typed while `folder` was shown ("" =
 /// `folder` again); with no `folder` it starts in the home folder (#167).
 #[tauri::command]
-pub(super) fn files_list_local(
+pub(super) async fn files_list_local(
     folder: Option<PathBuf>,
     path: String,
 ) -> Result<LocalListing, String> {
-    let folder = folder.unwrap_or_else(local_start);
-    list_local(&folder, &path).map_err(|error| error.to_string())
+    // Off the command thread: a dead network drive or a huge folder may
+    // take long to answer.
+    tauri::async_runtime::spawn_blocking(move || {
+        let folder = folder.unwrap_or_else(local_start);
+        list_local(&folder, &path).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// The tops of this computer's folders (drives on Windows), for the local
 /// pane (#167).
 #[tauri::command]
-pub(super) fn files_local_roots() -> Vec<String> {
-    local_roots()
+pub(super) async fn files_local_roots() -> Vec<String> {
+    // Probing drive letters can wait on a disconnected network drive.
+    tauri::async_runtime::spawn_blocking(local_roots)
+        .await
+        .unwrap_or_default()
 }
 
 /// Compares the partial file a failed or cancelled transfer kept with the

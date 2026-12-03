@@ -52,6 +52,8 @@
   let path = $state("");
   let error = $state<string | null>(null);
   let busy = $state(false);
+  /** The last listing failed: the box shows a path the folder is not. */
+  let failed = $state(false);
   /** The files ticked, by path. */
   let selected = $state<string[]>([]);
   /** Counts listings asked, so a late answer to an older one is dropped. */
@@ -84,6 +86,7 @@
       const next = await listLocal(listing?.folder ?? null, to);
       if (mine !== asked) return;
       error = null;
+      failed = false;
       const kept = listing?.folder === next.folder;
       listing = next;
       folder = next.folder;
@@ -91,7 +94,10 @@
       const here = new Set(next.entries.map((entry) => entry.path));
       selected = kept || again ? selected.filter((p) => here.has(p)) : [];
     } catch (reason) {
-      if (mine === asked) error = String(reason);
+      if (mine === asked) {
+        error = String(reason);
+        failed = true;
+      }
     } finally {
       if (mine === asked) busy = false;
     }
@@ -190,7 +196,7 @@
       title={downloadCount > 0
         ? "Download the files selected on the device into this folder"
         : "Select files on the device to download here"}
-      disabled={!connected || downloadCount === 0 || !listing}
+      disabled={!connected || downloadCount === 0 || !listing || failed}
       onclick={ondownload}
       ><Download size={15} aria-hidden="true" />Download here{downloadCount > 1
         ? ` (${downloadCount})`
@@ -264,6 +270,13 @@
   {#if listing && listing.unnamed > 0}
     <p class="note" data-local-unnamed>
       {listing.unnamed} with names that are not text are not shown.
+    </p>
+  {/if}
+  {#if listing && (listing.unreadable > 0 || listing.cut > 0)}
+    <p class="note" data-local-cut>
+      {#if listing.cut > 0}Only the first {listing.entries.length} entries are shown;
+        {listing.cut} more are not.{/if}
+      {#if listing.unreadable > 0}{listing.unreadable} could not be read.{/if}
     </p>
   {/if}
   {#if connected && files.length > 0 && selected.length === 0}

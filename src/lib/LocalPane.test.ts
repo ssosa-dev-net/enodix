@@ -19,6 +19,8 @@ const HOME: LocalListing = {
   folder: "C:\\Users\\me",
   parent: "C:\\Users",
   unnamed: 0,
+  unreadable: 0,
+  cut: 0,
   entries: [
     {
       name: "backups",
@@ -48,6 +50,8 @@ const BACKUPS: LocalListing = {
   folder: "C:\\Users\\me\\backups",
   parent: "C:\\Users\\me",
   unnamed: 0,
+  unreadable: 0,
+  cut: 0,
   entries: [],
 };
 
@@ -256,4 +260,27 @@ test("the pane cannot transfer once the connection is lost", async () => {
       .querySelector<HTMLButtonElement>("[data-local-action=upload]")!
       .hasAttribute("disabled"),
   ).toBe(true);
+});
+
+test("after a typed path fails, Download here is off until a folder lists again", async () => {
+  await connect();
+  await click("[data-files-action=local-pane]");
+  await tick("[data-files-select='running.cfg']");
+  const download = () =>
+    target.querySelector<HTMLButtonElement>("[data-local-action=download]")!;
+  expect(download().disabled).toBe(false);
+  shell.answer("files_list_local", () => {
+    throw "C:\nowhere does not exist";
+  });
+  const form = target.querySelector("[data-local-pane] form")!;
+  const input = form.querySelector<HTMLInputElement>("[data-local-path]")!;
+  input.value = "C:\nowhere";
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  form.dispatchEvent(new Event("submit", { cancelable: true }));
+  await settle();
+  flushSync();
+  expect(download().disabled).toBe(true);
+  shell.answer("files_list_local", () => HOME);
+  await click("[data-local-action=refresh]");
+  expect(download().disabled).toBe(false);
 });

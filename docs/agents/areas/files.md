@@ -264,7 +264,7 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   the system writes it, so the interface never joins local paths), a size
   for files and its time. A link is listed as what it points to
   (`std::fs::metadata`), a dangling one as `Other`; a name that is not UTF-8
-  is left out and counted in `unnamed`. `parent` is `None` at a root.
+  is left out and counted in `unnamed`. Read errors are counted in `unreadable`; beyond `LOCAL_SHOWN_MAX` (5000) the rest are counted in `cut` and the pane says so. The shell commands are async (`spawn_blocking`) so a dead network drive never freezes the window. After a typed path fails the pane disables Download here until a folder lists. `existing_locally` uses `symlink_metadata`: any entry, a broken link included, counts as there. `parent` is `None` at a root.
   `local_start()` is `local_start_folder(None)` (HOME / USERPROFILE), else
   where the app is; `local_roots()` is `/` on Unix and each existing drive
   letter on Windows (the one `cfg` in it). Transfers add nothing: the pane

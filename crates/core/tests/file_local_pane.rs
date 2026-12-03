@@ -248,3 +248,68 @@ async fn a_name_the_device_gives_that_cannot_be_a_local_file_is_refused_into_the
         .is_err());
     assert_eq!(names(local.path(), ""), Vec::<String>::new());
 }
+
+/// A link in a folder, where the system lets this account make one.
+fn link(target: &Path, at: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, at).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, at).is_ok()
+    }
+}
+
+#[test]
+fn a_link_of_the_same_name_counts_as_there_even_when_it_points_nowhere() {
+    let local = TempDir::new().unwrap();
+    if !link(
+        &local.path().join("missing"),
+        &local.path().join("broken.cfg"),
+    ) {
+        eprintln!("no links here: skipped");
+        return;
+    }
+    assert_eq!(
+        existing_locally(local.path(), &["broken.cfg".into(), "none.cfg".into()]),
+        ["broken.cfg"]
+    );
+}
+
+#[test]
+fn links_are_listed_as_what_they_point_to_and_one_to_nowhere_as_other() {
+    let local = TempDir::new().unwrap();
+    fs::write(local.path().join("real.cfg"), b"12").unwrap();
+    fs::create_dir(local.path().join("dir")).unwrap();
+    if !link(
+        &local.path().join("real.cfg"),
+        &local.path().join("to-file"),
+    ) || !link(
+        &local.path().join("nothing"),
+        &local.path().join("dangling"),
+    ) {
+        eprintln!("no links here: skipped");
+        return;
+    }
+    let listing = list_local(local.path(), "").unwrap();
+    let kind = |name: &str| listing.entries.iter().find(|e| e.name == name).unwrap();
+    assert_eq!(kind("to-file").kind, EntryKind::File);
+    assert_eq!(kind("to-file").size, Some(2));
+    assert_eq!(kind("dangling").kind, EntryKind::Other);
+    assert_eq!(listing.unreadable, 0);
+    assert_eq!(listing.cut, 0);
+}
+
+#[test]
+fn a_folder_beyond_the_cap_lists_the_first_entries_and_counts_the_rest() {
+    let local = TempDir::new().unwrap();
+    let extra = 7;
+    for number in 0..enodix_core::files::LOCAL_SHOWN_MAX + extra {
+        fs::write(local.path().join(format!("f{number:06}.txt")), b"").unwrap();
+    }
+    let listing = list_local(local.path(), "").unwrap();
+    assert_eq!(listing.entries.len(), enodix_core::files::LOCAL_SHOWN_MAX);
+    assert_eq!(listing.cut, extra);
+    assert_eq!(listing.entries[0].name, "f000000.txt");
+}
