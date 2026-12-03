@@ -106,6 +106,7 @@ impl TestApp {
             serial_ports,
             updater_config: None,
             updater_plugin: false,
+            watch_computer: false,
         };
         let mut app = with_app(builder, start)
             .build(mock_context(noop_assets()))
@@ -202,6 +203,12 @@ impl TestApp {
             let _ = heard.send(());
         });
         hearing
+    }
+
+    /// Tells the app the computer locked or is going to sleep, as the
+    /// system would (#96). Whether the vault was locked.
+    pub fn computer_event(&self, event: crate::computer_lock::ComputerEvent) -> bool {
+        crate::computer_lock::computer_event(self._app.handle(), event)
     }
 
     /// The app's data folder (where its credential agent listens).

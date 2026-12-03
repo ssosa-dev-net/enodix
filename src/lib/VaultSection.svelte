@@ -193,6 +193,18 @@
       />
       <span>minutes without input (0: never)</span>
     </div>
+    <label class="check">
+      <input
+        type="checkbox"
+        name="vault-lock-with-computer"
+        checked={preferences.current.vaultLockWithComputer}
+        onchange={(event) =>
+          void changePreferences({
+            vaultLockWithComputer: event.currentTarget.checked,
+          })}
+      />
+      Lock when the computer locks or sleeps
+    </label>
     <p>
       Locking wipes the master key and the stored logins from memory; open
       sessions stay connected, and a reconnect that needs a stored login asks
@@ -360,6 +372,12 @@
 
   .idle input {
     width: 5rem;
+  }
+
+  .check {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
   }
 
   h3 {

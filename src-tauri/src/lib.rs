@@ -97,6 +97,7 @@ pub(crate) type Runtime = tauri::test::MockRuntime;
 pub(crate) type AppHandle = tauri::AppHandle<Runtime>;
 pub(crate) type WebviewWindow = tauri::WebviewWindow<Runtime>;
 
+mod computer_lock;
 mod files;
 mod group;
 mod page_watch;
@@ -4920,6 +4921,9 @@ fn adopt_preferences(
             lock.0.set_idle_minutes(next.vault_lock_minutes);
         }
     }
+    if let Some(lock) = app.try_state::<VaultLock>() {
+        lock.0.set_lock_with_computer(next.vault_lock_with_computer);
+    }
     // Saved: from here on these are the preferences, whatever the frame does.
     *shell
         .log_preferences
@@ -5429,6 +5433,7 @@ pub fn run() {
         serial_ports: None,
         updater_config,
         updater_plugin,
+        watch_computer: true,
     };
     with_app(builder, start)
         .build(context)
@@ -5474,6 +5479,9 @@ struct Start {
     updater_config: Option<serde_json::Value>,
     /// Whether the updater plugin was added (it installs updates).
     updater_plugin: bool,
+    /// Whether the system is watched for the computer locking or going to
+    /// sleep (#96). The tests give those events themselves.
+    watch_computer: bool,
 }
 
 /// The app on `builder`: its state, its main window, its window events and
@@ -5485,6 +5493,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
         serial_ports: ports,
         updater_config,
         updater_plugin,
+        watch_computer,
     } = start;
     builder
         .setup(move |app| {
@@ -5757,8 +5766,14 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 preferences.log_file_name.clone(),
             );
             locker.set_idle_minutes(preferences.vault_lock_minutes);
+            locker.set_lock_with_computer(preferences.vault_lock_with_computer);
             app.manage(UserPreferences(Mutex::new(preferences)));
             app.manage(VaultLock(locker.clone()));
+            // The computer locking or going to sleep (#96): the core locks
+            // if the preference says so.
+            if watch_computer {
+                computer_lock::watch(app.handle().clone());
+            }
             // The idle lock (#96): the core says when it is time.
             let idle = app.handle().clone();
             std::thread::spawn(move || loop {

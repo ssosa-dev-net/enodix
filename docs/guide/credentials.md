@@ -237,7 +237,11 @@ To lock it again while the app runs, click **Lock** beside "Vault unlocked" in
 the status line, or choose **Lock the vault** in the palette (Ctrl+K). To have
 it lock itself, set **Lock the vault after … minutes without input** under
 Preferences, Security (0, as it starts, is never; time the computer spends
-asleep counts). Locking wipes the master key and the profiles and secrets read
+asleep counts). **Lock when the computer locks or sleeps**, beside it and on as
+it starts, locks the vault when you lock the computer (Windows+L) or it goes
+to sleep or hibernates, on Windows and on Linux (through logind, which most
+desktops use; on a system without it the app cannot tell). On macOS it does
+not lock with the computer yet. Locking wipes the master key and the profiles and secrets read
 from the vault from the app's memory, and drops the passwords it keeps to log
 in again later: for session reconnects (telnet and serial login answers and
 the backup on login too; a reconnect made after the lock backs up nothing), for
@@ -252,8 +256,8 @@ in the palette) types the master password again.
 What a lock does not reach: an open connection keeps the login it logged in
 with until it ends; a job already running finishes its hosts with the logins
 it started with; an `enodix-cli tunnel` chain runs in its own process and
-keeps what it read until it ends. The app does not lock yet when the computer
-locks or sleeps.
+keeps what it read until it ends. A computer that loses power, or sleeps
+without telling the app, does not lock the vault first.
 
 ## How scripts get logins
 

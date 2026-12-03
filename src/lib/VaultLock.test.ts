@@ -1,11 +1,14 @@
 // Locking the vault while the app runs (#96): the status line's Lock and
 // Unlock, the card that asks for the master password over the window, and
-// the input the idle lock counts (only that there was some, now and then).
+// the input the idle lock counts (only that there was some, now and then),
+// and the preference to lock when the computer locks or sleeps.
 
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import StatusLine from "./StatusLine.svelte";
+import VaultSection from "./VaultSection.svelte";
 import VaultUnlockCard from "./VaultUnlockCard.svelte";
+import { preferences, type Preferences } from "./preferences.svelte";
 import { followUserInput, INPUT_REPORT_MS } from "./userInput";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
 import type { VaultStatus } from "./vault";
@@ -124,4 +127,36 @@ test("input is reported now and then, never what it was", async () => {
     {},
     {},
   ]);
+});
+
+test("locking when the computer locks or sleeps is on as it starts and can be turned off", async () => {
+  shell.answer("vault_status", () => "unlocked");
+  shell.answer("vault_keychain", () => true);
+  shell.answer(
+    "preferences_save",
+    (args) => (args as { preferences: Preferences }).preferences,
+  );
+  shown = mount(VaultSection, { target });
+  await settle();
+  flushSync();
+  const box = target.querySelector<HTMLInputElement>(
+    "[name=vault-lock-with-computer]",
+  )!;
+  expect(box.checked).toBe(true);
+  expect(box.closest("label")!.textContent).toContain(
+    "Lock when the computer locks or sleeps",
+  );
+
+  box.click();
+  await settle();
+  expect(
+    shell
+      .called("preferences_save")
+      .map(
+        (call) =>
+          (call.args as { preferences: Preferences }).preferences
+            .vaultLockWithComputer,
+      ),
+  ).toEqual([false]);
+  expect(preferences.current.vaultLockWithComputer).toBe(false);
 });

@@ -425,9 +425,8 @@ vault-new-repeat`, `[data-vault=change-confirm]`),
   fails one put; a Windows-only test holds the file open so it cannot be
   removed). Smoke: `vaultUpkeep` (after `vault`: change + restart, turn
   off + restart, turn on + profile + restart + start over).
-- Locking the vault while the app runs (#96, `src/credentials/locker.rs`;
-  part 1: on demand and on idle; "when the computer locks or sleeps" is
-  part 2, still open, and goes in the shell behind this API).
+- Locking the vault while the app runs (#96, `src/credentials/locker.rs`):
+  on demand, on idle, and when the computer locks or sleeps (part 2, below).
   `ActiveStore::lock()` → `Ok(true)` Unlocked → Locked (the `Vault` is
   dropped: its `Zeroizing` key and `Body`'s `Drop` wipe), `Ok(false)` if
   locked already, `NoVault` off, `Missing`. `VaultLocker::new(Arc<ActiveStore>,
@@ -442,6 +441,35 @@ vault-new-repeat`, `[data-vault=change-confirm]`),
   (`Instant` does not count sleep on Linux); a wall clock set back counts
   as no time.
   Preference `vault_lock_minutes` (`vaultLockMinutes`, 0 by default).
+  With the computer (part 2): `set_lock_with_computer(bool)` (off in a new
+  locker), `locks_with_computer()`, `computer_locked()` → locks as
+  `lock()` does if it is on and the vault `Unlocked`, else nothing (no
+  hooks run); whether it locked. Platform-neutral: the core never looks at
+  the system. Preference `vault_lock_with_computer`
+  (`vaultLockWithComputer`), **on by default** (and for a file written
+  before it): it only matters with the vault on, costs the master password
+  typed again, and keeps sessions connected; a computer locked or asleep is
+  one walked away from. Shell: `src-tauri/src/computer_lock.rs`, the one
+  platform-specific part: `ComputerEvent::{Locked, Sleeping}`,
+  `computer_event(app, event)` (the seam: → `computer_locked()`, emits
+  `vault-changed` if it locked; it takes no workspace lock) and
+  `watch(app)`, started from the setup when `Start.watch_computer` (true in
+  `run`, false in the tests). Windows: a hidden top-level window on its
+  own thread (`computer-lock`; a message-only window gets no power
+  broadcasts), `WTSRegisterSessionNotification(NOTIFY_FOR_THIS_SESSION)`
+  → `WM_WTSSESSION_CHANGE`/`WTS_SESSION_LOCK`, and `WM_POWERBROADCAST`/
+  `PBT_APMSUSPEND` (also `RegisterSuspendResumeNotification` for modern
+  standby). Linux: `zbus` 5 blocking (the version `tauri-plugin-opener`
+  already brings, default features, so `cargo deny` sees nothing new;
+  `deny.toml`'s zbus 5 advisories cover it): the system bus, logind's
+  `Manager.PrepareForSleep(true)` and the `Session.Lock` signal of
+  `GetSessionByPID(own pid)`, else `GetSession("auto")`; each on its own
+  thread. A failure to watch is written to stderr ("the computer locking
+  or sleeping is not watched: ..."), and without a session only sleep is
+  watched. macOS: not watched (`os::watch` refuses). `adopt_preferences`
+  sets the locker's flag on every save; setup sets it at start. Interface:
+  `VaultSection`'s `[name=vault-lock-with-computer]` checkbox "Lock when
+  the computer locks or sleeps", while the vault is on.
   `Profiles::vault_locked()`. The agent needs nothing new: a locked
   `ActiveStore` already answers `locked`. Shell: `VaultLock` state,
   `vault_lock` (→ `"locked"`, `VaultFailure` if off), `vault_user_input`,
@@ -468,9 +496,23 @@ vault-new-repeat`, `[data-vault=change-confirm]`),
   `TestApp::owning_saver` because locking forgets the process's
   remembered passphrases), `src/lib/VaultLock.test.ts`,
   `TerminalSession.test.ts` ("a reconnect while the vault is locked"),
-  `FilesTabVaultLock.test.ts`. Smoke: `lockWhileRunning` (inside `vault`,
+  `FilesTabVaultLock.test.ts`. Part 2: `tests/vault_lock.rs`
+  `the_computer_locking_or_sleeping_locks_the_vault_when_wanted`,
+  `with_the_vault_off_the_computer_locking_does_nothing`,
+  `locking_with_the_computer_is_a_preference_on_by_default`;
+  `src-tauri/src/tests/vault_lock.rs` (events injected with
+  `TestApp::computer_event`: on by default locks and tells the windows,
+  off does nothing, turned on again takes effect at once, vault off
+  nothing); `computer_lock.rs`'s Windows-only
+  `the_system_takes_the_hidden_windows_registration` (registers the real
+  window, gives no event); `VaultLock.test.ts` (the checkbox on, turned
+  off and saved). Smoke: `lockWhileRunning` (inside `vault`,
   before `vaultUpkeep`; ends by setting the idle minutes in Preferences and
-  reading `vault_lock_minutes` back from `preferences.yaml`). Known limits
+  reading `vault_lock_minutes` back from `preferences.yaml`, then the
+  computer checkbox: checked as it starts, clicked off and on, each read
+  back as `vault_lock_with_computer: false|true`; it cannot lock the
+  machine). Not verified by a test: a real Windows lock, suspend or
+  hibernation, logind's real signals (ROADMAP, "Not verified yet"). Known limits
   (in `docs/trust.md`): the copy of a target an open connection's task
   holds is let go when it ends, not overwritten; a job running at the lock
   finishes its hosts, queued ones included (`HostWork` wipes its target on

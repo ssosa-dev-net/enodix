@@ -255,7 +255,10 @@ or off.
   more than every 30 seconds and never with what it was; a window opening
   is not input). The minutes are counted on the monotonic clock and on the
   wall clock, and either one past the wait locks, so time the computer
-  spent asleep counts. Locking wipes the key and every profile and secret
+  spent asleep counts. It also locks when the computer locks or goes to
+  sleep (**Lock when the computer locks or sleeps**, on as it starts:
+  locking costs only typing the master password again, and a locked or
+  sleeping computer is one you have walked away from). Locking wipes the key and every profile and secret
   read from the vault from memory (overwritten, not only let go), forgets
   the key passphrases you let the app remember until it closes, and drops
   the copies of passwords the app keeps to log in again later: those
@@ -283,8 +286,17 @@ or off.
   - `enodix-cli tunnel` chains run in their own process: a chain opened
     before the lock keeps the logins it read from the credential agent
     until it ends. Only new requests are refused.
-  - The app does not lock when the computer locks or goes to sleep yet
-    ([#96](https://github.com/ssosa-dev-net/enodix/issues/96)).
+  - Locking with the computer needs the system to say so. Windows tells the
+    app when your session locks and before it suspends or hibernates.
+    Linux tells it through logind (systemd): its session `Lock` signal and
+    `PrepareForSleep`, so a desktop without logind, or a screen locker that
+    does not go through it, locks nothing; the app writes "the computer
+    locking or sleeping is not watched" to its error output when it cannot
+    listen. On macOS the app does not lock with the computer.
+  - A computer that loses power, or whose suspend comes without warning,
+    never says so: the vault is not locked first. The memory it was in is
+    gone with the power, but not from a hibernation file (Windows, Linux)
+    written without the app being told.
 - The file roams with a roaming Windows profile, as the rest of the data
   folder does (it is in `%APPDATA%`). It is encrypted, so that is a copy of
   the encrypted file, not of the passwords.

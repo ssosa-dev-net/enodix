@@ -1,5 +1,5 @@
-//! Locking the vault while the app runs (#96): on demand and after so many
-//! minutes without input. Locking wipes the vault's key and what was read
+//! Locking the vault while the app runs (#96): on demand, after so many
+//! minutes without input, and when the computer locks or sleeps. Locking wipes the vault's key and what was read
 //! from it, the credential agent answers "locked", open sessions stay
 //! connected, and the logins sessions keep for their reconnects are
 //! dropped: a reconnect with a stored login waits for the master password,
@@ -347,6 +347,76 @@ fn the_idle_lock_is_a_preference() {
         Preferences::load(temp.path()).vault_lock_minutes,
         MAX_IDLE_LOCK_MINUTES
     );
+}
+
+/// The computer locking or going to sleep locks the vault when the user
+/// wants that, as the Lock command does; noticing it is the caller's.
+#[test]
+fn the_computer_locking_or_sleeping_locks_the_vault_when_wanted() {
+    let lab = Lab::new(1);
+    let locker = VaultLocker::new(lab.store.clone(), support::manager());
+    let told = Arc::new(std::sync::Mutex::new(0));
+    let telling = told.clone();
+    locker.on_lock(move || *telling.lock().unwrap() += 1);
+
+    // Off until the caller says (the preference is read by the caller).
+    assert!(!locker.locks_with_computer());
+    assert!(!locker.computer_locked());
+    assert_eq!(lab.store.status(), VaultStatus::Unlocked);
+    assert_eq!(*told.lock().unwrap(), 0, "nothing is dropped");
+
+    locker.set_lock_with_computer(true);
+    assert!(locker.locks_with_computer());
+    assert!(locker.computer_locked());
+    assert_eq!(lab.store.status(), VaultStatus::Locked);
+    assert_eq!(*told.lock().unwrap(), 1, "the logins kept elsewhere go too");
+    // Locked already: nothing more to do (sleep often follows the lock).
+    assert!(!locker.computer_locked());
+    assert_eq!(*told.lock().unwrap(), 1);
+
+    lab.store.unlock(MASTER).unwrap();
+    locker.set_lock_with_computer(false);
+    assert!(!locker.computer_locked());
+    assert_eq!(lab.store.status(), VaultStatus::Unlocked);
+}
+
+#[test]
+fn with_the_vault_off_the_computer_locking_does_nothing() {
+    let temp = TempDir::new().unwrap();
+    let store = Arc::new(ActiveStore::new(
+        Box::new(MemoryStore::new()),
+        vault_file(temp.path()),
+    ));
+    let locker = VaultLocker::new(store.clone(), support::manager());
+    locker.set_lock_with_computer(true);
+    assert!(!locker.computer_locked());
+    assert_eq!(store.status(), VaultStatus::Off);
+}
+
+/// On as it starts, and kept across restarts once turned off.
+#[test]
+fn locking_with_the_computer_is_a_preference_on_by_default() {
+    let temp = TempDir::new().unwrap();
+    assert!(Preferences::load(temp.path()).vault_lock_with_computer);
+    assert!(Preferences::default().vault_lock_with_computer);
+
+    let off = Preferences {
+        vault_lock_with_computer: false,
+        ..Preferences::default()
+    };
+    off.save(temp.path()).unwrap();
+    let text = fs::read_to_string(temp.path().join("preferences.yaml")).unwrap();
+    assert!(text.contains("vault_lock_with_computer: false"), "{text}");
+    assert!(!Preferences::load(temp.path()).vault_lock_with_computer);
+
+    // A value of the wrong kind is the default.
+    fs::write(
+        temp.path().join("preferences.yaml"),
+        "vault_lock_with_computer: sometimes
+",
+    )
+    .unwrap();
+    assert!(Preferences::load(temp.path()).vault_lock_with_computer);
 }
 
 /// The monotonic clock does not count time asleep on every system: a wall
