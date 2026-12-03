@@ -1055,7 +1055,13 @@ block 1 as a NAK, as `sx` does; `VirtualDevice::line()`), the engine's unit
   answer starts at p (past the size fails; p > 0 is a resume, counted in
   `file_bytes`, while `bytes` counts only what went); each window is ZDATA
   then 1 KiB ZCRCG subpackets, the last ZCRCW (ZACK awaited) or, at the end
-  of the file, ZCRCE then ZEOF; a ZRPOS mid-file rewinds (a retry); ZSKIP
+  of the file, ZCRCE then ZEOF; a ZRPOS mid-file rewinds (a retry), except
+  one for the start of a window sent on a ZACK (the answer to a stale copy
+  of an earlier window: rewinding would keep one copy too many on the line
+  for good; the reply timeout covers a window really damaged); a ZRINIT
+  while the ZFILE waits is let be (`rz` sends two at its start, and a
+  ZFILE sent twice is answered twice; the lrzsz `rz` test caught it, and
+  the test device now answers a ZFILE mid-file with ZRPOS as `rz` does); ZSKIP
   skips the file (listed); ZFIN at the end, "OO" on its answer, done anyway
   after 3 unanswered. It never sends `rz\r` (that would type into the
   device).

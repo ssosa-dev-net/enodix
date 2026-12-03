@@ -743,6 +743,12 @@ impl ZmodemDevice {
                     }
                 }
                 ZDATA => self.hex_header(ZRPOS, (data.len() as u32).to_le_bytes()),
+                // The ZFILE again (`rz` reads it and says where it stands).
+                ZFILE => {
+                    self.subpacket()
+                        .map_err(|fault| Self::ended_by(fault, "the ZFILE again"))?;
+                    self.hex_header(ZRPOS, (data.len() as u32).to_le_bytes());
+                }
                 ZEOF if at == data.len() as u64 => return Ok(data),
                 _ => {}
             }

@@ -706,6 +706,8 @@ pub(super) struct Sender {
     subpacket: usize,
     /// The file's position: what is sent next.
     position: u64,
+    /// The window in flight was sent on a ZACK, not on a ZRPOS.
+    after_ack: bool,
     tries: u32,
     asking_since: Instant,
 }
@@ -721,6 +723,7 @@ impl Sender {
             window: WINDOW,
             subpacket: SUBPACKET,
             position: 0,
+            after_ack: false,
             tries: 0,
             asking_since: Instant::now(),
         }
@@ -790,11 +793,28 @@ impl Sender {
                 self.offer_file(transfer, now);
             }
             (SendPhase::Init, ZNAK) => self.ask(transfer, now),
-            // The receiver missed the ZFILE.
-            (SendPhase::File, ZRINIT | ZNAK) => self.again(transfer, now),
+            // The receiver missed the ZFILE. A ZRINIT here is not that: `rz`
+            // sends one at its start and one for the ZRQINIT, and a ZFILE
+            // sent again for it would be answered twice, so a second window
+            // would always be on its way (as lrzsz's `sz`, it is let be; the
+            // reply timeout sends the ZFILE again if it was lost).
+            (SendPhase::File, ZNAK) => self.again(transfer, now),
             (SendPhase::File | SendPhase::Window { .. } | SendPhase::Eof { .. }, ZRPOS) => {
                 let resumed = matches!(self.phase, SendPhase::File);
                 let position = header.position();
+                if let SendPhase::Window { from, .. } | SendPhase::Eof { from, .. } = self.phase {
+                    if self.after_ack && position == from {
+                        // The receiver took everything before this window
+                        // and acknowledged it: a ZRPOS for its start is its
+                        // answer to a stale copy of an earlier window still
+                        // arriving, and the window in flight follows it.
+                        // Sending it again would put one more stale copy on
+                        // the line each time. Were this window damaged
+                        // itself, the reply timeout sends it again.
+                        return;
+                    }
+                }
+                self.after_ack = false;
                 let Some(file) = self.files.first() else {
                     return;
                 };
@@ -835,6 +855,7 @@ impl Sender {
                 transfer.status.file_bytes = end;
                 transfer.status.bytes += moved;
                 transfer.changed = true;
+                self.after_ack = true;
                 self.send_window(transfer, now);
             }
             (&SendPhase::Eof { from, subpackets }, ZRINIT) => {
@@ -897,6 +918,7 @@ impl Sender {
         out.extend(subpacket(&info, ZCRCW, self.crc, &mut self.escaper));
         transfer.send(&out);
         self.position = 0;
+        self.after_ack = false;
         self.phase = SendPhase::File;
         transfer.deadline = now + transfer.timeouts.reply;
     }
@@ -964,6 +986,7 @@ impl Sender {
             SendPhase::File => self.offer_file(transfer, now),
             SendPhase::Window { from, .. } | SendPhase::Eof { from, .. } => {
                 self.position = from;
+                self.after_ack = false;
                 self.send_window(transfer, now);
             }
             SendPhase::Fin => {
