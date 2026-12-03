@@ -332,7 +332,11 @@ pub async fn follow(
 pub fn existing_locally(folder: &Path, names: &[String]) -> Vec<String> {
     names
         .iter()
-        .filter(|name| local_path(folder, name).is_ok_and(|path| path.exists()))
+        .filter(|name| {
+            // Any entry counts, a link that points nowhere included: the
+            // download would put its file over it.
+            local_path(folder, name).is_ok_and(|path| std::fs::symlink_metadata(path).is_ok())
+        })
         .cloned()
         .collect()
 }

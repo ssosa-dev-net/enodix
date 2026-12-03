@@ -492,6 +492,38 @@ export const fetchFile = (
 export const presentFiles = (id: number, folder: string, names: string[]) =>
   invoke<string[]>("files_present", { id, folder, names });
 
+/** A file or folder of this computer, in the local pane (#167). */
+export interface LocalEntry {
+  name: string;
+  /** Its whole path, as this system writes it: what an upload is given. */
+  path: string;
+  kind: EntryKind;
+  size: number | null;
+  modified: number | null;
+}
+
+/** One local folder: folders first, then files, each by name. */
+export interface LocalListing {
+  folder: string;
+  /** Null at a root (`/`, `C:\`). */
+  parent: string | null;
+  entries: LocalEntry[];
+  /** Entries left out because their names are not text. */
+  unnamed: number;
+  /** Entries the system would not give. */
+  unreadable: number;
+  /** Entries beyond the first ones listed, left out. */
+  cut: number;
+}
+
+/** The local folder `path` as typed while `folder` was shown ("" = `folder`
+ * again); with no `folder`, the home folder. */
+export const listLocal = (folder: string | null, path: string) =>
+  invoke<LocalListing>("files_list_local", { folder, path });
+
+/** The tops of this computer's folders (the drives on Windows). */
+export const localRoots = () => invoke<string[]>("files_local_roots");
+
 /** Which of `names` are in the local folder `folder`. */
 export const existingLocally = (folder: string, names: string[]) =>
   invoke<string[]>("files_existing_locally", { folder, names });

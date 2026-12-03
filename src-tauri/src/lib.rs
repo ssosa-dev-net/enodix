@@ -6244,6 +6244,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             files::files_fetch,
             files::files_present,
             files::files_existing_locally,
+            files::files_list_local,
+            files::files_local_roots,
             files::files_check_resume,
             files::files_resume,
             files::files_cancel_transfer,

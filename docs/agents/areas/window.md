@@ -1395,7 +1395,19 @@ split-right|split-down|close-pane` (new tab and multi-send only where
   unknown]`, nothing while not asked, cleared when the folder changes or the
   connection is lost, read again after each listing; a failed upload that did
   not fit shows only `NotEnoughSpace.svelte` plus Try anyway, not the raw
-  reason): on mount
+  reason; the local pane, #167 part 2: the `[data-files-action=local-pane]`
+  toggle (`aria-pressed`) in the bar shows `LocalPane.svelte`
+  `[data-local-pane][data-local-folder]` left of the device's listing
+  inside `[data-files-panes=one|two]` (the device's side is `.device`, its
+  free space line and table unchanged). Pane markers: `[data-local-path]`
+  (`name=local-path`), `[data-local-action=up|refresh|upload|download]`,
+  `[data-local-root]` (a drive list, only with more than one root),
+  `[data-local-entry=name][data-kind]`, `[data-local-open=name]` (folders),
+  `[data-local-select=name]` (files), `[data-local-empty]`,
+  `[data-local-error]`, `[data-local-unnamed]`. Its Upload goes through
+  the tab's `upload(paths)` and its Download here through `download()`,
+  which takes the pane's folder as `into` (no dialog) while the pane is
+  open; a transfer's end bumps `localRefresh`, so it lists again): on mount
   `hostLogin(host, "ssh")`; a profile opens at once, otherwise
   `LoginQuestions` asks username and password (`[data-files-login]`), the
   login kept for Reconnect once it got in. `HostKeyCheck` and

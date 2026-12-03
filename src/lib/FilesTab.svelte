@@ -15,6 +15,11 @@
   // is open. A device without SFTP gets a form that sends and fetches by
   // path over SCP. The connection and the transfers end with the tab.
   //
+  // The Local pane (#167) shows a folder of this computer beside the device's:
+  // its ticked files upload into the device's folder, and Download puts the
+  // device's selection into the pane's folder; both ask what the tab's own
+  // transfers ask.
+  //
   // Over SCP each transfer logs in again (#109): what that login asks (a
   // one-time code, a host key trusted once) comes as the browser's events
   // and is asked over the tab with the same components; Cancel fails that
@@ -30,6 +35,7 @@
   import Folder from "@lucide/svelte/icons/folder";
   import FolderPlus from "@lucide/svelte/icons/folder-plus";
   import Link from "@lucide/svelte/icons/link";
+  import PanelLeft from "@lucide/svelte/icons/panel-left";
   import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import Upload from "@lucide/svelte/icons/upload";
   import SyncDialog from "./SyncDialog.svelte";
@@ -39,6 +45,7 @@
   import { addressChangeText, hostLogin } from "./credentials";
   import { setActiveTransfers } from "./fileTransfers.svelte";
   import FreeSpace from "./FreeSpace.svelte";
+  import LocalPane from "./LocalPane.svelte";
   import NotEnoughSpace from "./NotEnoughSpace.svelte";
   import TransferVerification from "./TransferVerification.svelte";
   import VaultUnlockCard from "./VaultUnlockCard.svelte";
@@ -235,6 +242,12 @@
   let downloadFolder = $state<string | null>(null);
   /** Files are being dragged over this tab. */
   let dragging = $state(false);
+  /** The local pane is shown beside the device's listing (#167), and the
+   * folder it shows: a download goes there, with no folder to pick. */
+  let localOpen = $state(false);
+  let localFolder = $state<string | null>(null);
+  /** Counted up when a transfer ends, so the local pane lists again. */
+  let localRefresh = $state(0);
 
   /** The SCP form's fields. */
   let sendLocal = $state("");
@@ -792,7 +805,10 @@
       rowById.delete(row.added.id);
       return;
     }
-    if (isActive(was) && !isActive(state)) void refreshListing();
+    if (isActive(was) && !isActive(state)) {
+      void refreshListing();
+      localRefresh += 1;
+    }
   }
 
   /** Works out `row`'s speed from the bytes `done` now, at most every
@@ -874,7 +890,11 @@
     const folder = listing?.folder;
     const names = [...selected];
     if (id === null || folder === undefined || names.length === 0) return;
-    const into = await chooseFolder(`Download ${filesText(names)} into`);
+    // With the local pane open, into the folder it shows.
+    const into =
+      localOpen && localFolder
+        ? localFolder
+        : await chooseFolder(`Download ${filesText(names)} into`);
     if (!into) return;
     downloadFolder = into;
     error = null;
@@ -1215,6 +1235,17 @@
       <button
         type="button"
         class="text"
+        data-files-action="local-pane"
+        aria-pressed={localOpen}
+        title={localOpen
+          ? "Hide this computer's folder"
+          : "Show a folder of this computer beside the device's"}
+        onclick={() => (localOpen = !localOpen)}
+        ><PanelLeft size={15} aria-hidden="true" />Local pane</button
+      >
+      <button
+        type="button"
+        class="text"
         data-files-action="upload"
         title="Upload files into this folder (or drop them on the tab)"
         disabled={phase.kind !== "connected"}
@@ -1507,114 +1538,135 @@
   {/if}
 
   {#if listing && (phase.kind === "connected" || phase.kind === "lost")}
-    <FreeSpace {space} />
-    <div class="table" data-files-folder={listing.folder}>
-      <table>
-        <thead>
-          <tr>
-            <th scope="col" class="select"
-              ><span class="visually-hidden">Selected</span></th
-            >
-            <th scope="col">Name</th>
-            <th scope="col" class="number">Size</th>
-            <th scope="col">Modified</th>
-            <th scope="col">Permissions</th>
-            <th scope="col"><span class="visually-hidden">Actions</span></th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each listing.entries as entry (entry.name)}
-            <tr
-              data-files-entry={entry.name}
-              data-kind={entry.kind}
-              data-selected={selected.includes(entry.name) || undefined}
-            >
-              <td class="select">
-                {#if entry.kind === "file"}
-                  <input
-                    type="checkbox"
-                    data-files-select={entry.name}
-                    aria-label="Select {entry.name}"
-                    checked={selected.includes(entry.name)}
-                    disabled={phase.kind !== "connected"}
-                    onchange={() => toggle(entry)}
-                  />
-                {/if}
-              </td>
-              <td class="name">
-                {#if entry.kind === "folder" || entry.kind === "link"}
-                  <button
-                    class="link"
-                    data-files-open={entry.name}
-                    title={entry.kind === "link"
-                      ? "A link: open what it points to"
-                      : "Open this folder"}
-                    disabled={busy || phase.kind !== "connected"}
-                    onclick={() => go(entry.name)}
-                  >
-                    {#if entry.kind === "folder"}
-                      <Folder size={14} aria-hidden="true" />
-                    {:else}
-                      <Link size={14} aria-hidden="true" />
+    <div class="panes" data-files-panes={localOpen ? "two" : "one"}>
+      {#if localOpen}
+        <LocalPane
+          bind:folder={localFolder}
+          connected={phase.kind === "connected"}
+          deviceName={name}
+          deviceFolder={listing.folder}
+          downloadCount={selected.length}
+          refresh={localRefresh}
+          onupload={(paths) => void upload(paths)}
+          ondownload={() => void download()}
+        />
+      {/if}
+      <div class="device">
+        <FreeSpace {space} />
+        <div class="table" data-files-folder={listing.folder}>
+          <table>
+            <thead>
+              <tr>
+                <th scope="col" class="select"
+                  ><span class="visually-hidden">Selected</span></th
+                >
+                <th scope="col">Name</th>
+                <th scope="col" class="number">Size</th>
+                <th scope="col">Modified</th>
+                <th scope="col">Permissions</th>
+                <th scope="col"><span class="visually-hidden">Actions</span></th
+                >
+              </tr>
+            </thead>
+            <tbody>
+              {#each listing.entries as entry (entry.name)}
+                <tr
+                  data-files-entry={entry.name}
+                  data-kind={entry.kind}
+                  data-selected={selected.includes(entry.name) || undefined}
+                >
+                  <td class="select">
+                    {#if entry.kind === "file"}
+                      <input
+                        type="checkbox"
+                        data-files-select={entry.name}
+                        aria-label="Select {entry.name}"
+                        checked={selected.includes(entry.name)}
+                        disabled={phase.kind !== "connected"}
+                        onchange={() => toggle(entry)}
+                      />
                     {/if}
-                    {entry.name}</button
+                  </td>
+                  <td class="name">
+                    {#if entry.kind === "folder" || entry.kind === "link"}
+                      <button
+                        class="link"
+                        data-files-open={entry.name}
+                        title={entry.kind === "link"
+                          ? "A link: open what it points to"
+                          : "Open this folder"}
+                        disabled={busy || phase.kind !== "connected"}
+                        onclick={() => go(entry.name)}
+                      >
+                        {#if entry.kind === "folder"}
+                          <Folder size={14} aria-hidden="true" />
+                        {:else}
+                          <Link size={14} aria-hidden="true" />
+                        {/if}
+                        {entry.name}</button
+                      >
+                    {:else}
+                      <span class="plain"
+                        ><FileIcon
+                          size={14}
+                          aria-hidden="true"
+                        />{entry.name}</span
+                      >
+                    {/if}
+                  </td>
+                  <td class="number"
+                    >{entry.kind === "folder" ? "" : sizeText(entry.size)}</td
                   >
-                {:else}
-                  <span class="plain"
-                    ><FileIcon size={14} aria-hidden="true" />{entry.name}</span
-                  >
-                {/if}
-              </td>
-              <td class="number"
-                >{entry.kind === "folder" ? "" : sizeText(entry.size)}</td
-              >
-              <td>{timeText(entry.modified)}</td>
-              <td class="mono">{entry.permissions ?? ""}</td>
-              <td class="actions">
-                <div>
-                  {#if entry.kind === "folder"}
-                    <button
-                      data-files-entry-action="download-folder"
-                      title="Download this folder and everything in it"
-                      disabled={busy ||
-                        phase.kind !== "connected" ||
-                        folderRunning(folderResult)}
-                      onclick={() => chooseDownloadFolder(entry)}
-                      >Download</button
-                    >
-                  {/if}
-                  <button
-                    data-files-entry-action="rename"
-                    disabled={busy || phase.kind !== "connected"}
-                    onclick={() => startNaming(entry)}>Rename</button
-                  >
-                  <button
-                    class="danger"
-                    data-files-entry-action="delete"
-                    title={entry.kind === "folder"
-                      ? "Delete this folder (it must be empty)"
-                      : "Delete this file"}
-                    disabled={busy || phase.kind !== "connected"}
-                    onclick={() => remove(entry)}>Delete</button
-                  >
-                </div>
-              </td>
-            </tr>
-          {:else}
-            <tr
-              ><td colspan="6" class="muted" data-files-empty
-                >This folder is empty.</td
-              ></tr
-            >
-          {/each}
-        </tbody>
-      </table>
+                  <td>{timeText(entry.modified)}</td>
+                  <td class="mono">{entry.permissions ?? ""}</td>
+                  <td class="actions">
+                    <div>
+                      {#if entry.kind === "folder"}
+                        <button
+                          data-files-entry-action="download-folder"
+                          title="Download this folder and everything in it"
+                          disabled={busy ||
+                            phase.kind !== "connected" ||
+                            folderRunning(folderResult)}
+                          onclick={() => chooseDownloadFolder(entry)}
+                          >Download</button
+                        >
+                      {/if}
+                      <button
+                        data-files-entry-action="rename"
+                        disabled={busy || phase.kind !== "connected"}
+                        onclick={() => startNaming(entry)}>Rename</button
+                      >
+                      <button
+                        class="danger"
+                        data-files-entry-action="delete"
+                        title={entry.kind === "folder"
+                          ? "Delete this folder (it must be empty)"
+                          : "Delete this file"}
+                        disabled={busy || phase.kind !== "connected"}
+                        onclick={() => remove(entry)}>Delete</button
+                      >
+                    </div>
+                  </td>
+                </tr>
+              {:else}
+                <tr
+                  ><td colspan="6" class="muted" data-files-empty
+                    >This folder is empty.</td
+                  ></tr
+                >
+              {/each}
+            </tbody>
+          </table>
+        </div>
+        {#if phase.kind === "connected" && files.length > 0 && selected.length === 0}
+          <p class="note hint">
+            Tick files to download them; drop files on the tab to upload them
+            here.
+          </p>
+        {/if}
+      </div>
     </div>
-    {#if phase.kind === "connected" && files.length > 0 && selected.length === 0}
-      <p class="note hint">
-        Tick files to download them; drop files on the tab to upload them here.
-      </p>
-    {/if}
   {/if}
 
   {#if transfers.length > 0}
@@ -2131,6 +2183,22 @@
     margin: 0;
     color: var(--danger);
     overflow-wrap: anywhere;
+  }
+
+  .panes {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    gap: var(--space-3);
+  }
+
+  .device {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
   }
 
   .table {

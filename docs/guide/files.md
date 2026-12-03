@@ -43,6 +43,20 @@ hidden files included, each with its size, time and permissions.
   Explorer on the tab. They go into the folder shown.
 - Tick files and **Download** puts them in a folder you pick; the next
   download starts there.
+- **Local pane** shows a folder of this computer beside the device's
+  listing, starting in your home folder. Its path box takes an absolute
+  path or one from the folder shown; a folder's name opens it, and there
+  are Up, Refresh and, on Windows, a Drive list. Tick files in it and
+  **Upload** sends them into the folder shown on the device; tick files on
+  the device and **Download here** (or the tab's Download) puts them into
+  the folder the pane shows, with no folder to pick. They are the same
+  transfers as the others, so a name already there (on the device for an
+  upload, in the folder for a download) is asked about first and nothing
+  is replaced before you say Replace, and a production host asks before
+  an upload. The pane lists again when a transfer ends. Hide it with the
+  same button. Links are listed as what they point to; names that are not
+  text are not shown, and the pane says how many. A folder is opened, not
+  sent: use Upload folder for that.
 - **Upload folder** sends a whole folder, with everything in it, into the
   folder shown (it goes to `<folder shown>/<its name>`); a folder's row has
   **Download**, which brings the folder and everything in it into a folder
@@ -545,5 +559,9 @@ Which device platforms and versions this was tried on is in the
   the files, and a folder the device refuses to make fails the files under
   it only. A synchronisation is a snapshot too: it compares first and acts
   on that.
+- **The local pane moves files, not folders**: ticking is for files, and a
+  folder is opened. A whole folder goes with Upload folder and a folder's
+  Download. Nothing is dragged between the panes, and only one folder of
+  this computer is shown at a time.
 - No editing in place, no change of
   permissions. A Files tab lives in the main window only.

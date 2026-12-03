@@ -16,6 +16,9 @@
 //! hashes, size checks, partial files, the stall rule) are the engine's,
 //! [`Transfers`]; the Files tab and the file job only call it.
 //!
+//! The Files tab's local pane lists a folder of this computer
+//! ([`list_local`]); what goes between the panes is the engine's.
+//!
 //! After an upload, the platform's checksum command can be run on the
 //! device and compared with the local file's hash ([`UploadCheck`],
 //! [`Verification`]).
@@ -24,6 +27,7 @@
 //! what happened in the app's words.
 
 mod browser;
+mod local;
 mod scp;
 mod sftp;
 mod transfer;
@@ -38,6 +42,9 @@ pub use browser::{
     FolderSummary, Listing, NotEnoughSpace, PlanId, Side, Skipped, SyncDelete, SyncItem, SyncMode,
     SyncPlan, SyncReason, TransferState, FOLDER_MAX_FILES, FOLDER_MAX_FOLDERS, SHOWN_MAX,
     VAULT_LOCKED_WHILE_LOGGING_IN,
+};
+pub use local::{
+    list_local, local_roots, local_start, LocalEntry, LocalError, LocalListing, LOCAL_SHOWN_MAX,
 };
 pub use scp::{
     scp_path, Files, Protocol, RefusedPath, Scp, ScpError, UnsafePath, SCP_PATH_MAX, SCP_QUOTED,
