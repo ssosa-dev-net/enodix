@@ -7061,9 +7061,10 @@ async function recordSteps({ evaluate, screen, type, screenshot, step }) {
     evaluate(
       `document.querySelector(${json(`${SHOWN_SESSION} .xterm textarea`)}).focus()`,
     );
-  // A command's answer, then the prompt back, at the end of the screen.
+  // A command's answer, then the prompt back, at the end of the screen. The
+  // command may start its own line: late output can come after a prompt.
   const answered = (command) => async () =>
-    new RegExp(String.raw`\$ ${command}\s+\S+\s+test-ssh\$\s*$`).test(
+    new RegExp(String.raw`(?:\$ |\n)${command}\s+\S+\s+test-ssh\$\s*$`).test(
       (await screen()).trimEnd(),
     );
 
