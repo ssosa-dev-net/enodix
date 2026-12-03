@@ -1771,8 +1771,23 @@ async function sessionAction(
       return !!entry && !entry.disabled;
     })()`);
     if (offered) {
-      await mouseClick(evaluate, entry);
-      break;
+      try {
+        await mouseClick(evaluate, entry);
+        break;
+      } catch (error) {
+        // The menu closes by itself when the window loses focus for a
+        // moment (a blur closes it): gone between the look and the click,
+        // it is opened again, as a user would. Anything else is a failure.
+        if (
+          (await evaluate(
+            `!!document.querySelector("[data-session-actions]")`,
+          )) ||
+          Date.now() >= deadline
+        )
+          throw error;
+        await sleep(250);
+        continue;
+      }
     }
     await mouseClick(evaluate, menu);
     await until("the session's menu closed", async () =>
