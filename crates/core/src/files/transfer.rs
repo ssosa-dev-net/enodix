@@ -502,7 +502,14 @@ impl Connect for Scp {
         Box::pin(async move {
             self.connect_unattended()
                 .await
-                .map_err(|error| ConnectFailure::Failed(error.to_string()))
+                .map_err(|error| match error {
+                    // Every transfer waiting is refused at once (#96), rather
+                    // than left waiting for a new link.
+                    crate::session::connection::ConnectError::VaultLocked => {
+                        ConnectFailure::Declined(error.to_string())
+                    }
+                    error => ConnectFailure::Failed(error.to_string()),
+                })
         })
     }
 }

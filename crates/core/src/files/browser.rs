@@ -1213,8 +1213,12 @@ impl Drop for Open<'_> {
 impl Asking {
     async fn attended(&self) -> Result<FileConnection, ConnectFailure> {
         let failed = |error: ConnectError| ConnectFailure::Failed(error.to_string());
+        // Declined, not failed: the link stays, so every transfer waiting
+        // is refused at once rather than left waiting for a new one.
         if self.scp.login_forgotten() {
-            return Err(failed(ConnectError::VaultLocked));
+            return Err(ConnectFailure::Declined(
+                ConnectError::VaultLocked.to_string(),
+            ));
         }
         let mut commands = self.commands.lock().await;
         // What was sent while nothing was asked answers nothing now.

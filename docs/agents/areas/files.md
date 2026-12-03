@@ -810,7 +810,7 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   window cannot be timed through the public API, so it has no test).
   The shell's `files_open` reads `FileBrowsers::locks()` before the
   profile target and opens with `open_checking_as_of(.., as_of)`
-  (`a_files_tab_whose_login_was_read_before_a_lock_keeps_nothing`). Interface: `FilesTab`
+  (`a_files_tab_whose_login_was_read_before_a_lock_keeps_nothing`). A forgotten SCP login refuses each connect as `ConnectFailure::Declined`, not `Failed`: the link stays, so every waiting transfer (a folder's files, #165) fails at once instead of waiting for a new link (`a_folder_transfer_after_a_lock_sends_nothing`). Interface: `FilesTab`
   drops the login it typed on `vault-changed` "locked" and, while
   `profiles.vault` is locked and the tab is lost, failed or transfer-only,
   shows `[data-files-vault-locked]` with `[data-files-action=unlock]`
