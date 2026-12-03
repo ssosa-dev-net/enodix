@@ -450,9 +450,12 @@ pub struct PlannedHost {
     /// The management address it is reached at (perhaps through jump
     /// hosts).
     pub address: String,
-    /// How it is reached, as its settings say (#134): pre-flight marks a
-    /// host reached over telnet, whose login and commands go unencrypted.
-    pub protocol: Protocol,
+    /// For a snippet or config backup job, which reaches the host itself:
+    /// how it does (#134). Pre-flight marks a host reached over telnet,
+    /// whose login and commands go unencrypted. `None` for a script, fill
+    /// in or file job (the script picks its own way; files go over SSH).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<Protocol>,
     /// The environment it is marked with; production hosts are confirmed
     /// before the job starts.
     pub environment: Option<Environment>,
@@ -1076,6 +1079,11 @@ pub enum SkipReason {
     /// console: jobs do not run on serial consoles yet (#134).
     #[error("it is reached on a serial console, and jobs do not run on serial consoles yet")]
     SerialConsole,
+    /// A snippet or config backup over telnet, and the host's credential
+    /// profile logs in with a key or the agent (#134): it has no password
+    /// to answer the device's password question with.
+    #[error("it is reached over telnet, and its credential profile {profile} has no password (it logs in with a key or the agent) to answer the device's password question with")]
+    NoLoginPassword { profile: String },
     /// No platform applies to it, or the one that applies names no usable
     /// definition.
     #[error("{}", no_platform(.platform))]
@@ -1331,7 +1339,8 @@ fn plan_hosts(
                     id,
                     name: host.host.name.clone(),
                     address: host.host.address.clone(),
-                    protocol: host.settings.protocol.value,
+                    protocol: matches!(step, JobStep::Snippet { .. } | JobStep::ConfigBackup)
+                        .then_some(host.settings.protocol.value),
                     environment,
                     platform,
                     platform_in_use: work.platform.clone(),
@@ -1656,8 +1665,15 @@ fn runnable(
 /// never enters enable mode: the job does), never typing anti-idle text.
 fn telnet_console(profiles: &Profiles<'_>, id: &HostId) -> Result<Console, SkipReason> {
     let session = profiles.job_telnet_session(id).map_err(skip)?;
-    if session.origin.login_answers().is_none() {
+    let Some(answers) = session.origin.login_answers() else {
         return Err(SkipReason::NoProfile);
+    };
+    // A key or agent profile answers only the username: the device's
+    // password question would wait the whole quiet time unanswered.
+    if !answers.has_password() {
+        return Err(SkipReason::NoLoginPassword {
+            profile: answers.profile.clone(),
+        });
     }
     let SessionTarget::Telnet(mut target) = session.target else {
         unreachable!("a telnet session has a telnet target")

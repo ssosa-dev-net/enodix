@@ -11,10 +11,12 @@ use std::time::Duration;
 
 use enodix_core::configs::{ConfigStore, SaveOutcome};
 use enodix_core::credentials::{CredentialProfile, ProfileAuth};
-use enodix_core::job::{HostState, JobOptions, JobStep, JobTarget, LineKind, SkipReason};
+use enodix_core::job::{
+    HostState, JobOptions, JobStep, JobTarget, LineKind, SkipReason, HIDDEN_SECRET,
+};
 use enodix_core::workspace::{HostId, Protocol};
 use support::jobs::{approved, folder, host_at, profile, run, snippet, Lab};
-use support::telnet::{TestTelnetServer, ENABLE_SECRET, TELNET_CONFIG};
+use support::telnet::{EchoMode, TestTelnetServer, ENABLE_SECRET, TELNET_CONFIG};
 use support::{TestSshServer, PASSWORD, USERNAME};
 
 /// Long enough for any of these jobs.
@@ -61,7 +63,11 @@ async fn a_snippet_job_logs_in_over_telnet_with_the_stored_answers() {
     let plan = lab.plan(&folder("Site"), &snippet("Size"));
     assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
     let planned = &plan.hosts[0];
-    assert_eq!(planned.protocol, Protocol::Telnet, "pre-flight marks it");
+    assert_eq!(
+        planned.protocol,
+        Some(Protocol::Telnet),
+        "pre-flight marks it"
+    );
     let kinds: Vec<LineKind> = planned.lines.iter().map(|line| line.kind).collect();
     assert_eq!(
         kinds,
@@ -102,7 +108,7 @@ async fn a_config_backup_runs_over_telnet() {
     let configs = ConfigStore::new(lab.folder("configs"));
 
     let plan = lab.plan(&folder("Site"), &JobStep::ConfigBackup);
-    assert_eq!(plan.hosts[0].protocol, Protocol::Telnet);
+    assert_eq!(plan.hosts[0].protocol, Some(Protocol::Telnet));
     let options = JobOptions {
         configs: Some(configs.clone()),
         ..approved(&plan)
@@ -229,10 +235,97 @@ async fn pre_flight_leaves_out_what_a_job_cannot_log_in_to() {
         typed.contains("telnet") && typed.contains("cannot type a login"),
         "{typed}"
     );
-    let ran: Vec<(&str, Protocol)> = plan
+    let ran: Vec<(&str, Option<Protocol>)> = plan
         .hosts
         .iter()
         .map(|host| (host.id.as_str(), host.protocol))
         .collect();
-    assert_eq!(ran, [("answered.yaml", Protocol::Telnet)]);
+    assert_eq!(ran, [("answered.yaml", Some(Protocol::Telnet))]);
+}
+
+/// A key or agent profile has no password to answer the device's password
+/// question: the host is left out at plan time, not left to time out.
+#[tokio::test]
+async fn a_telnet_host_whose_profile_has_no_password_is_left_out() {
+    let lab = Lab::new(&[
+        ("r1.yaml", telnet_host(23, "")),
+        (
+            "_snippets.yaml",
+            "Size: size
+"
+            .into(),
+        ),
+    ]);
+    lab.put(CredentialProfile {
+        auth: ProfileAuth::Agent {
+            key: None,
+            only_this_key: false,
+        },
+        ..profile("lab", USERNAME)
+    });
+    let plan = lab.plan(&folder(""), &snippet("Size"));
+    assert!(plan.hosts.is_empty());
+    assert_eq!(
+        plan.skipped[0].reason,
+        SkipReason::NoLoginPassword {
+            profile: "lab".into()
+        }
+    );
+    assert!(
+        plan.skipped[0].message.contains("has no password"),
+        "{}",
+        plan.skipped[0].message
+    );
+}
+
+/// A device that echoes the login password and the enable secret: the
+/// job's output shows neither.
+#[tokio::test]
+async fn an_echoed_login_password_is_hidden_in_the_job_output() {
+    let device = TestTelnetServer::start_with(EchoMode::Careless).await;
+    let lab = Lab::new(&[
+        ("r1.yaml", telnet_host(device.port(), "")),
+        (
+            "_snippets.yaml",
+            "Size: size
+"
+            .into(),
+        ),
+    ]);
+    lab.put(enabling());
+    let plan = lab.plan(&folder(""), &snippet("Size"));
+    let ran = run(&support::manager(), plan.clone(), approved(&plan), WITHIN).await;
+    let result = ran.result("r1.yaml");
+    assert_eq!(result.state, HostState::Done, "{}", result.output);
+    assert!(!result.output.contains(PASSWORD), "{}", result.output);
+    assert!(!result.output.contains(ENABLE_SECRET), "{}", result.output);
+    assert!(
+        result
+            .output
+            .contains(&format!("Password: {HIDDEN_SECRET}")),
+        "{}",
+        result.output
+    );
+}
+
+/// A script job picks its own way to a host: pre-flight does not mark it.
+#[test]
+fn a_script_jobs_hosts_are_not_marked() {
+    let lab = Lab::new(&[
+        ("r1.yaml", telnet_host(23, "")),
+        (
+            "check.py",
+            "print('hi')
+"
+            .into(),
+        ),
+    ]);
+    let plan = lab.plan(
+        &folder(""),
+        &JobStep::Script {
+            path: "check.py".into(),
+        },
+    );
+    assert_eq!(plan.hosts.len(), 1, "{:?}", plan.skipped);
+    assert_eq!(plan.hosts[0].protocol, None);
 }

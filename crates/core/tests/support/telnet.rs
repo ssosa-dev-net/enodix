@@ -93,6 +93,9 @@ pub enum EchoMode {
     /// only while asking for the password, echoing nothing then, so the
     /// client stops its own echo: as old line-mode devices do.
     Line,
+    /// Like [`Self::Remote`], but echoes the password and the enable secret
+    /// too, as a badly behaved device does (#134).
+    Careless,
 }
 
 /// The pause between the pieces of a banner given in pieces.
@@ -318,7 +321,7 @@ async fn serve(
         stage: Stage::Username,
         line: Vec::new(),
         username: Vec::new(),
-        echoing: mode == EchoMode::Remote,
+        echoing: mode != EchoMode::Line,
         cols: 0,
         rows: 0,
         terminal_type: String::new(),
@@ -338,7 +341,7 @@ async fn serve(
         Vec::new()
     };
     greeting.extend_from_slice(&[IAC, WILL, SGA]);
-    if mode == EchoMode::Remote {
+    if mode != EchoMode::Line {
         greeting.extend_from_slice(&[IAC, WILL, ECHO]);
     }
     // The first piece goes with the negotiation, the question with the
@@ -529,7 +532,7 @@ impl Device {
             return Ok(true);
         }
         self.line.push(byte);
-        if self.echoing && !self.secret() {
+        if self.echoing && (!self.secret() || self.mode == EchoMode::Careless) {
             self.send(escape(&[byte])).await?;
         }
         Ok(true)
@@ -540,7 +543,7 @@ impl Device {
             return Ok(true);
         }
         let line = std::mem::take(&mut self.line);
-        if self.echoing && !self.secret() {
+        if self.echoing && (!self.secret() || self.mode == EchoMode::Careless) {
             self.send(b"\r\n".to_vec()).await?;
         }
         match self.stage {

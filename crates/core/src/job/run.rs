@@ -502,6 +502,10 @@ struct HostRunner {
     /// questions (telnet, #134): before the first prompt, a password
     /// question is the login's, the session's to answer, not the job's.
     answered_login: bool,
+    /// The password the session answers the login with (telnet, #134),
+    /// until the first prompt: what a device that echoes it shows is kept
+    /// as [`HIDDEN_SECRET`].
+    login_secret: Option<EnableSecret>,
 }
 
 /// How long a pager line must stay the last thing shown before it is
@@ -702,6 +706,7 @@ impl HostRunner {
             session: None,
             last_sent: String::new(),
             answered_login: false,
+            login_secret: None,
         }
     }
 
@@ -807,6 +812,15 @@ impl HostRunner {
             Err(reason) => return failed(reason),
         };
         self.answered_login = matches!(open, Open::Connect) && work.console.is_some();
+        if self.answered_login {
+            self.login_secret = work
+                .console
+                .as_ref()
+                .and_then(|console| console.origin.login_answers())
+                .and_then(|answers| answers.password())
+                .filter(|password| !password.trim().is_empty())
+                .map(|password| EnableSecret(password.to_string()));
+        }
         self.state(HostState::Connecting);
         if let Err(reason) = self.open(host, session, open).await {
             return failed(reason);
@@ -818,7 +832,10 @@ impl HostRunner {
         self.session = Some(id);
         self.state(HostState::Running);
 
-        match self.wait_for(events, &patterns, false, Expect::First).await {
+        let first = self.wait_for(events, &patterns, false, Expect::First).await;
+        // The login is over: what the device shows from now is its own.
+        self.login_secret = None;
+        match first {
             Ok(Shown::Prompt) => {}
             // A password question before the first prompt is the login's
             // (a second login in-band), never the privilege command's.
@@ -1433,7 +1450,10 @@ impl HostRunner {
             return;
         }
         // Complete lines: an echoed secret is whole in one of them.
-        if let Some(secret) = &self.typed_secret {
+        for secret in [&self.typed_secret, &self.login_secret]
+            .into_iter()
+            .flatten()
+        {
             if text.contains(&secret.0) {
                 text = text.replace(&secret.0, HIDDEN_SECRET);
             }

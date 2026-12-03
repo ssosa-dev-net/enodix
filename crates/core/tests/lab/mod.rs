@@ -2593,7 +2593,7 @@ answer_login: true
     if let Some(skipped) = plan.skipped.first() {
         return Err(format!("the job skipped the device: {skipped:?}"));
     }
-    if plan.hosts[0].protocol != enodix_core::workspace::Protocol::Telnet {
+    if plan.hosts[0].protocol != Some(enodix_core::workspace::Protocol::Telnet) {
         return Err(format!(
             "pre-flight does not mark it telnet: {:?}",
             plan.hosts[0].protocol

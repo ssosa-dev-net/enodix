@@ -390,11 +390,15 @@ care as a terminal does, and once the device's prompt shows the job goes on
 as over SSH: privileged mode with the profile's enable secret, paging off,
 then the lines or the show-config command, each waiting for the prompt.
 
-- Pre-flight marks each such host **telnet (unencrypted)**: the login, the
+- Pre-flight of a snippet job or a backup marks each such host **telnet
+  (unencrypted)**: the login, the
   enable secret and everything sent cross the network in the clear (behind a
   jump host, only the leg from the jump host to the device).
 - A telnet host without the setting is skipped with that reason, rather than
-  left to wait at its username question.
+  left to wait at its username question; so is one whose profile logs in
+  with a key or the agent, which has no password to answer with.
+- A device that echoes the password shows `********` in its place in the
+  job's output.
 - A wrong password is sent once: the device asks again, nothing answers, and
   the host fails after its quiet time saying where it stopped.
 - The host's **Enter enable mode** setting does not matter to a job: it

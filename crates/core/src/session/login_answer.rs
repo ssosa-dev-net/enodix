@@ -176,6 +176,12 @@ impl LoginAnswers {
         self
     }
 
+    /// The password it answers with, for a job to keep out of what it
+    /// shows of a device that echoes it (#134).
+    pub(crate) fn password(&self) -> Option<&str> {
+        self.password.as_deref()
+    }
+
     /// Whether the password question is answered too.
     pub fn has_password(&self) -> bool {
         self.password.is_some()
