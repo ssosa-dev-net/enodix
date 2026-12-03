@@ -18642,17 +18642,11 @@ async function telnet({
 
   // A raw TCP session (#133), end to end against the telnet device's port:
   // the bytes come as they are (its negotiation too, never answered), what
-  // is typed goes out as typed, the device answers it. The device keeps the
-  // telnet end-of-line rule (a CR waits for the byte after it), so this host
-  // sends CR LF (`enter_sends`), as a raw port to a telnet server needs.
+  // is typed goes out as typed (Enter is a CR, which the terminal sends and
+  // the host's `enter_sends` makes CR LF), the device answers it.
   writeFileSync(
     hostFile,
-    `name: console-sw
-address: 127.0.0.1
-port: ${TELNET_PORT}
-protocol: raw
-enter_sends: crlf
-`,
+    `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: raw\nenter_sends: crlf\n`,
   );
   // The raw host offers SSH as another way (an SSH host does not).
   await mouseClick(evaluate, hostRow);
@@ -18668,8 +18662,7 @@ enter_sends: crlf
   if ((await text(marker)).trim() !== "Unencrypted") {
     fail(`the raw session is not marked unencrypted: "${await text(marker)}"`);
   }
-  await type(`${USERNAME}
-`);
+  await type(`${USERNAME}\r`);
   await until("the raw device's password prompt", async () =>
     (await screen()).includes("Password:"),
   );

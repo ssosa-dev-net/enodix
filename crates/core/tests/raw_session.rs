@@ -323,3 +323,36 @@ fn files_refuse_a_raw_host() {
     );
     assert!(profiles.files_refusal(&HostId::new("router.yaml")).is_ok());
 }
+
+#[tokio::test]
+async fn a_raw_session_to_a_telnet_device_logs_in_with_enter_as_the_interface_sends_it() {
+    // The smoke's host: a workspace file with the raw protocol and
+    // `enter_sends: crlf`, to the in-process telnet device.
+    let device = support::telnet::TestTelnetServer::start().await;
+    let (_temp, workspace) = workspace(&[(
+        "console-sw.yaml",
+        format!(
+            "name: console-sw\naddress: 127.0.0.1\nport: {}\nprotocol: raw\nenter_sends: crlf\n",
+            device.port()
+        ),
+    )]);
+    let store = MemoryStore::new();
+    let profiles = Profiles::new(&store, &workspace);
+    let session = profiles
+        .host_session(&HostId::new("console-sw.yaml"), HostWay::Raw)
+        .unwrap();
+    let manager = support::manager();
+    let (id, mut events) = manager.open_host(session, SIZE, Default::default());
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    output_ending_with(&mut events, support::telnet::USERNAME_PROMPT).await;
+
+    // xterm sends a lone CR for Enter.
+    // Typed a key at a time, as the terminal does.
+    for byte in support::USERNAME.bytes() {
+        manager.write(id, vec![byte]).unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    manager.write(id, b"\r".to_vec()).unwrap();
+    output_ending_with(&mut events, support::telnet::PASSWORD_PROMPT).await;
+}
