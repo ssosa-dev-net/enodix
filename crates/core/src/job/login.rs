@@ -547,6 +547,7 @@ impl WhenConnected for LoginBackup {
                 session.id(),
                 (backup.store, backup.workspace),
                 backup.command_timeout,
+                session.logins_as_of(),
             )
             .await;
             let outcome = match (result.backup, result.state) {

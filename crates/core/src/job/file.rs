@@ -237,6 +237,7 @@ pub(super) struct Ready {
 /// output (`doing` is "sending" or "fetching"), or why the host fails.
 pub(super) async fn open_link(
     host: &PlannedHost,
+    logins: &JobLogins,
     known_hosts: &KnownHosts,
     doing: &str,
 ) -> Result<(Ready, String), HostState> {
@@ -248,6 +249,12 @@ pub(super) async fn open_link(
     let connection = FileConnection::open_unattended(target, known_hosts.clone())
         .await
         .map_err(|error| failed(error.to_string()))?;
+    // A lock while it logged in (#96): the connection is not the
+    // manager's, so nothing refused it; it is closed before it is used.
+    if logins.locked() {
+        connection.close().await;
+        return Err(failed(HOST_VAULT_LOCKED.into()));
+    }
     let files = connection
         .start_files(host.work.definition.as_ref())
         .await
@@ -384,7 +391,7 @@ impl Sender {
         }
         self.state(HostState::Connecting);
         let ready = tokio::select! {
-            ready = self.connect(&host) => ready,
+            ready = self.connect(&host, &logins) => ready,
             () = cancelled(&mut cancel) => Err(HostState::Cancelled),
         };
         let (state, bytes) = match ready {
@@ -398,9 +405,13 @@ impl Sender {
 
     /// Connects, reaches the host's files and, without overwrite, looks
     /// whether the file is there; the host's final state if it ends here.
-    async fn connect(&mut self, host: &PlannedHost) -> Result<Ready, HostState> {
+    async fn connect(
+        &mut self,
+        host: &PlannedHost,
+        logins: &JobLogins,
+    ) -> Result<Ready, HostState> {
         let remote = remote(host);
-        let (ready, said) = open_link(host, &self.known_hosts, "sending").await?;
+        let (ready, said) = open_link(host, logins, &self.known_hosts, "sending").await?;
         self.line(&said);
         if self.overwrite {
             return Ok(ready);

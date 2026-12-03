@@ -404,7 +404,27 @@ confirmedProduction, parallel?, label }` checks `ready` before and after
   (`Console::forget_logins`), wiped; `holds_logins()` says if any is
   left, consoles included), so a
   job's record holds no password however long its tab stays open
-  (`tests/kept_plans.rs`).
+  (`tests/kept_plans.rs`). So the production question is enforced by the shell for the plan
+  started, not only by the Start button. Interface: `ShownPlan`
+  (`jobs.ts`), `startJob(plan, confirmedProduction, parallel, label)`,
+  `forgetPlan`; `JobDraft.shown` (the plan its pre-flight shows;
+  `showPlan(subject, id)` forgets the one shown before when the tab plans
+  again, `started(subject, run)`, `forgetClosedDrafts` forgets a closed
+  tab's plan); JobTab sends `plan.production` as confirmed only when its
+  checkbox is ticked, carries `data-plan=<id>` on its root, and after a
+  refused Start offers `[data-job=replan]` "Plan again". Every way in
+  (job tab, backup tabs planning as they open, Run again, saved jobs, the
+  file job, script and enrich jobs, the hosts view's and filter bar's
+  entries, a config history window's Back up now) goes through these.
+  Tests: `tests/kept_plans.rs` (two plans each found by its id, one
+  forgotten after its start; production confirmed only by its own hosts,
+  the refusal naming those left; the bound and `clear`, ids not reused).
+  Smoke `twoPreflights` (after `savedJobs`): a production tab (`Jobs`,
+  `Two prod`) planned first and a lab tab (`TwoJobs`, `Two lab`) planned
+  last; the production tab still asks, the shell refuses its plan
+  started with no confirmation or with the lab host's, then it runs
+  `echo prod-plan` on jobs-r1 only; the lab tab runs `echo lab-plan` on
+  its host only; the started plan cannot start again.
 - Vault lock and a running job (#96 part 3, `src/job/held.rs`). Decided:
   hosts that have connected keep running (as open terminals do, with
   their task's copy of the enable secret and lines; the session entry's
@@ -415,8 +435,8 @@ confirmedProduction, parallel?, label }` checks `ready` before and after
   and its login with it: nothing was sent to it; unlock the vault and run
   the job again"). Not waiting for an unlock: simplest, and consistent
   with part 1 (kept plans refused with `VaultLocked`, Files tab SCP
-  transfers failed at once). How: `job::start` (snippet, config backup
-  and file jobs; not script jobs, whose logins come from the credential
+  transfers failed at once). How: `job::start` (snippet, config backup,
+  file and fetch jobs; not script jobs, whose logins come from the credential
   agent, which answers locked) moves each host's `HostWork` into
   `JobLogins::hold(manager, as_of, &mut hosts)` (one `Mutex<Slot>` per
   host: `Waiting(HostWork)` / `Taken` / `Forgotten`) and leaves the
@@ -440,11 +460,18 @@ confirmedProduction, parallel?, label }` checks `ready` before and after
   `open_host_as_of` / `open_host_claimed_as_of` (was
   `open_host_claimed`, now refused as the others) so a lock between the
   take and the open refuses it (`SessionError::VaultLocked` →
-  `HOST_VAULT_LOCKED`) and wipes the target. `HostRunner::logins_as_of`
-  is `None` for a backup on login (`back_up_on_login`), which checks
-  the lock itself. File jobs open `FileConnection::open_unattended`
-  outside the manager, so a lock between their take and the connection
-  is not refused: that host counts as started. Tests
+  `HOST_VAULT_LOCKED`) and wipes the target. A backup on login
+  (`back_up_on_login`) runs with `logins_as_of` = its session's
+  (`ConnectedSession::logins_as_of`), so its second connection (a device
+  that refuses a second channel) is refused after a lock since the
+  session started connecting; `LoginBackup` also checks before it runs.
+  File and fetch jobs (#165, `fetch.rs`, through the same slots) open
+  `FileConnection::open_unattended` outside the manager: once logged in,
+  `file::open_link` (shared by both) checks `JobLogins::locked()` and
+  closes the connection, failing with `HOST_VAULT_LOCKED` before
+  `start_files` (as the Files tab does). `HostWork`'s `Drop` calls
+  `forget_logins()`, so a slot never taken (cancelled job, platform not
+  approved) zeroizes its lines too. Tests
   (`tests/vault_lock.rs`): two hosts at `parallel: 1`, the lock
   (`manager.forget_logins()`) when a host's output shows its pausing
   command (telnet and console `pause <ms>`, new in
@@ -453,31 +480,17 @@ confirmedProduction, parallel?, label }` checks `ready` before and after
   `Connecting` state and its device saw no login (telnet, serial, SSH);
   `a_job_planned_before_a_lock_connects_to_nothing_after_it` and the file
   job's (`logins_as_of` from before the lock); and
-  `a_plans_logins_include_its_consoles_login_answers`. A mutation that
+  `a_plans_logins_include_its_consoles_login_answers`;
+  `a_file_job_logging_in_at_a_lock_sends_nothing` (login paused 1.5 s,
+  the lock at `Connecting`) and the fetch job's two
+  (`a_fetch_job_planned_before_a_lock_fetches_nothing_after_it`,
+  `a_fetch_job_logging_in_at_a_lock_fetches_nothing`); unit tests in `held.rs` (every slot
+  `Forgotten` after `forget_logins`, the hosts' own works hold nothing,
+  a hold after a lock wipes at once, `HostWork::forget_logins` leaves no
+  target, enable secret, line or console answers). A mutation that
   stops the wiping fails the mid-run and file tests. Not tested: a lock
   landing exactly between `take` and the open (the `as_of` open check is
   covered by the planned-before test with the wiping disabled).
-  So the production question is enforced by the shell for the plan
-  started, not only by the Start button. Interface: `ShownPlan`
-  (`jobs.ts`), `startJob(plan, confirmedProduction, parallel, label)`,
-  `forgetPlan`; `JobDraft.shown` (the plan its pre-flight shows;
-  `showPlan(subject, id)` forgets the one shown before when the tab plans
-  again, `started(subject, run)`, `forgetClosedDrafts` forgets a closed
-  tab's plan); JobTab sends `plan.production` as confirmed only when its
-  checkbox is ticked, carries `data-plan=<id>` on its root, and after a
-  refused Start offers `[data-job=replan]` "Plan again". Every way in
-  (job tab, backup tabs planning as they open, Run again, saved jobs, the
-  file job, script and enrich jobs, the hosts view's and filter bar's
-  entries, a config history window's Back up now) goes through these.
-  Tests: `tests/kept_plans.rs` (two plans each found by its id, one
-  forgotten after its start; production confirmed only by its own hosts,
-  the refusal naming those left; the bound and `clear`, ids not reused).
-  Smoke `twoPreflights` (after `savedJobs`): a production tab (`Jobs`,
-  `Two prod`) planned first and a lab tab (`TwoJobs`, `Two lab`) planned
-  last; the production tab still asks, the shell refuses its plan
-  started with no confirmation or with the lab host's, then it runs
-  `echo prod-plan` on jobs-r1 only; the lab tab runs `echo lab-plan` on
-  its host only; the started plan cannot start again.
 - Command guard in jobs (#120; the guard itself is in `terminal.md`).
   `PlannedHost.guarded: Vec<GuardHit>` (`fill_lines` checks each line sent,
   with the host's `CommandGuard`, kept on the plan but not serialized; the

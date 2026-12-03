@@ -321,9 +321,9 @@ or off.
   - A connection that is open holds the login it logged in with until it
     ends; that copy is let go then, not overwritten.
   - A job running when the vault is locked finishes the hosts it has
-    already connected to, with the logins they connected with (an enable
-    secret they have still to type included); those copies are let go
-    when each host ends.
+    already connected to. Such a host keeps its own copy of its login
+    (an enable secret it has still to type included) until it finishes;
+    that copy is wiped then.
   - `enodix-cli tunnel` chains run in their own process: a chain opened
     before the lock keeps the logins it read from the credential agent
     until it ends. Only new requests are refused.

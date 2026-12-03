@@ -1196,6 +1196,12 @@ impl ConnectedSession {
         self.manager.logins_generation() != self.logins_as_of
     }
 
+    /// [`SessionManager::logins_generation`] when this connection started
+    /// connecting: what is opened for it afterwards is opened as of it.
+    pub(crate) fn logins_as_of(&self) -> u64 {
+        self.logins_as_of
+    }
+
     /// Tells the session's owner how its backup ended
     /// ([`SessionEvent::Backup`]), unless that connection has ended.
     pub fn report_backup(&self, outcome: crate::job::LoginBackupOutcome) {

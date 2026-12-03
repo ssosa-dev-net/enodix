@@ -563,7 +563,8 @@ struct HostRunner {
     login_secret: Option<EnableSecret>,
     /// The generation its sessions are opened as of (#96,
     /// [`SessionManager::open_with_as_of`]): a lock since then refuses
-    /// them. `None`: not checked (a backup on login, which checks itself).
+    /// them (for a backup on login: since its session started
+    /// connecting). `None`: not checked.
     logins_as_of: Option<u64>,
 }
 
@@ -766,6 +767,7 @@ pub(super) async fn back_up_on_login(
     of: SessionId,
     configs: (ConfigStore, String),
     command_timeout: Duration,
+    logins_as_of: u64,
 ) -> HostResult {
     let options = JobOptions {
         command_timeout,
@@ -774,6 +776,9 @@ pub(super) async fn back_up_on_login(
     // Nobody follows its events: the outcome is the result.
     let (events, _) = mpsc::unbounded_channel();
     let mut runner = HostRunner::new(manager, events, &host.id, options, Some(configs));
+    // A second connection (a device that refuses a second channel) is
+    // refused after a lock since the session connected (#96).
+    runner.logins_as_of = Some(logins_as_of);
     let mut session = None;
     let state = runner
         .drive(&host, &mut session, Open::Channel { of })

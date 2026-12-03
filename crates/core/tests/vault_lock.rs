@@ -1129,3 +1129,148 @@ async fn a_file_job_planned_before_a_lock_sends_nothing_after_it() {
     assert_eq!(server.logins(), 0);
     assert!(!remote.path().join("images/image.bin").exists());
 }
+
+/// A file job's host whose login was under way at the lock: its
+/// connection is not the session manager's, so it is closed once logged
+/// in, and nothing is sent (#96).
+#[tokio::test]
+async fn a_file_job_logging_in_at_a_lock_sends_nothing() {
+    use support::{Misbehaviour, Stage};
+    let server = TestSshServer::start().await;
+    let remote = TempDir::new().unwrap();
+    fs::create_dir(remote.path().join("images")).unwrap();
+    server.serve_sftp(remote.path());
+    server.quirks().misbehave_at(
+        Stage::Login,
+        Misbehaviour::Pause(Duration::from_millis(1500)),
+    );
+    let lab = JobLab::new(&[
+        (
+            "_platforms.yaml",
+            "imaging:\n  prompt: '#'\n  file_folder: /images\n".into(),
+        ),
+        ("r1.yaml", host_at(server.port(), "imaging", "")),
+    ]);
+    let local = lab.folder("local").join("image.bin");
+    fs::write(&local, b"an image").unwrap();
+    let manager = support::manager();
+    let plan = lab.plan(
+        &jobs_folder(""),
+        &job::JobStep::SendFile {
+            file: local.to_string_lossy().into_owned(),
+            destination: String::new(),
+            overwrite: false,
+        },
+    );
+    assert_eq!(plan.hosts.len(), 1, "{:?}", plan.skipped);
+    let options = approved(&plan);
+    let started = job::start(&manager, plan, options).unwrap();
+    let ran = follow(started, JOB_WITHIN, |_, event| {
+        if let JobEvent::State {
+            state: HostState::Connecting,
+            ..
+        } = event
+        {
+            manager.forget_logins();
+        }
+    })
+    .await;
+    assert_eq!(ran.failure("r1.yaml"), HOST_VAULT_LOCKED);
+    assert!(!remote.path().join("images/image.bin").exists());
+}
+
+/// Plans fetching `/config.txt` from a test server into a folder, and
+/// starts it with `logins_as_of`, locking at `Connecting` if `at_login`.
+/// The run, and the folder fetched into.
+async fn fetch_with_a_lock(at_login: bool) -> (Ran, TempDir) {
+    use support::{Misbehaviour, Stage};
+    let server = TestSshServer::start().await;
+    let remote = TempDir::new().unwrap();
+    fs::write(remote.path().join("config.txt"), b"hostname r1").unwrap();
+    server.serve_sftp(remote.path());
+    if at_login {
+        server.quirks().misbehave_at(
+            Stage::Login,
+            Misbehaviour::Pause(Duration::from_millis(1500)),
+        );
+    }
+    let lab = JobLab::new(&[(
+        "r1.yaml",
+        format!(
+            "address: 127.0.0.1\nport: {}\ncredential_profile: lab\n",
+            server.port()
+        ),
+    )]);
+    let into = TempDir::new().unwrap();
+    let manager = support::manager();
+    let as_of = manager.logins_generation();
+    let plan = lab.plan(
+        &jobs_folder(""),
+        &job::JobStep::FetchFile {
+            path: "/config.txt".into(),
+            folder: into.path().to_string_lossy().into_owned(),
+            overwrite: false,
+        },
+    );
+    assert_eq!(plan.hosts.len(), 1, "{:?}", plan.skipped);
+    if !at_login {
+        manager.forget_logins();
+    }
+    let options = job::JobOptions {
+        logins_as_of: Some(as_of),
+        ..approved(&plan)
+    };
+    let started = job::start(&manager, plan, options).unwrap();
+    let ran = follow(started, JOB_WITHIN, |_, event| {
+        if let JobEvent::State {
+            state: HostState::Connecting,
+            ..
+        } = event
+        {
+            if at_login {
+                manager.forget_logins();
+            }
+        }
+    })
+    .await;
+    (ran, into)
+}
+
+/// Nothing is fetched to the folder (only a folder per host may be there).
+fn fetched_nothing(into: &TempDir) {
+    for entry in walk(into.path()) {
+        assert!(entry.is_dir(), "{} was fetched", entry.display());
+    }
+}
+
+fn walk(folder: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(walk(&path));
+        }
+        found.push(path);
+    }
+    found
+}
+
+/// A fetch job planned before a lock and started after it connects to
+/// nothing (#96).
+#[tokio::test]
+async fn a_fetch_job_planned_before_a_lock_fetches_nothing_after_it() {
+    let (ran, into) = fetch_with_a_lock(false).await;
+    assert_eq!(ran.failure("r1.yaml"), HOST_VAULT_LOCKED);
+    let states = &ran.states()[&HostId::new("r1.yaml")];
+    assert!(!states.contains(&HostState::Connecting), "{states:?}");
+    fetched_nothing(&into);
+}
+
+/// A fetch job's host whose login was under way at the lock: its
+/// connection is closed once logged in, and nothing is fetched (#96).
+#[tokio::test]
+async fn a_fetch_job_logging_in_at_a_lock_fetches_nothing() {
+    let (ran, into) = fetch_with_a_lock(true).await;
+    assert_eq!(ran.failure("r1.yaml"), HOST_VAULT_LOCKED);
+    fetched_nothing(&into);
+}

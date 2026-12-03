@@ -32,8 +32,8 @@ use tokio::sync::{mpsc, watch, Semaphore};
 
 use super::file::{await_outcome, cancelled, close_connection, failed, open_link, Tick};
 use super::held::JobLogins;
-use super::{PlannedHost, HOST_VAULT_LOCKED};
 use super::{FetchedFile, HostResult, HostState, JobEvent, JobPlan, JobReport, PlanError};
+use super::{PlannedHost, HOST_VAULT_LOCKED};
 use crate::files::{hash_file, Outcome, Partial, Transfer, Transfers};
 use crate::known_hosts::KnownHosts;
 use crate::workspace::HostId;
@@ -348,7 +348,7 @@ impl Fetcher {
         }
         self.state(HostState::Connecting);
         let opened = tokio::select! {
-            opened = open_link(&host, &self.known_hosts, "fetching") => opened,
+            opened = open_link(&host, &logins, &self.known_hosts, "fetching") => opened,
             () = cancelled(&mut cancel) => Err(HostState::Cancelled),
         };
         let (state, fetched) = match opened {

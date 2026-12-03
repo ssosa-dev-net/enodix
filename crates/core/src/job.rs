@@ -1141,11 +1141,11 @@ impl HostWork {
 
 impl Drop for HostWork {
     /// The login it was planned with is overwritten in memory, not only let
-    /// go (#96: a plan dropped when the vault locks).
+    /// go (#96: a plan dropped when the vault locks, a job's host whose
+    /// login was never taken): the lines too, which may hold answers to
+    /// secret-looking variables.
     fn drop(&mut self) {
-        if let Some(target) = &mut self.target {
-            target.wipe();
-        }
+        self.forget_logins();
     }
 }
 
