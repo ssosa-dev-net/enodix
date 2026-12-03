@@ -7418,6 +7418,7 @@ async function puttyImport({ evaluate, fillForm, text, screenshot, step }) {
       "",
       key("pty-raw"),
       '"HostName"="192.0.2.91"',
+      '"PortNumber"=dword:00001b59',
       '"Protocol"="raw"',
       "",
     ].join("\r\n"),
@@ -7435,7 +7436,7 @@ async function puttyImport({ evaluate, fillForm, text, screenshot, step }) {
   const rows = await evaluate(
     `[...document.querySelectorAll("${dialog} [data-preview-host]")].map((row) => row.dataset.previewHost + ":" + row.dataset.outcome).join(" ")`,
   );
-  const expected = "pty-router:create pty-console:create pty-raw:skip";
+  const expected = "pty-router:create pty-console:create pty-raw:create";
   if (rows !== expected) fail(`the PuTTY preview rows ${json(rows)}`);
   if ((await text(dialog)).includes(secret))
     fail("the PuTTY preview shows the stored password");
@@ -7445,19 +7446,22 @@ async function puttyImport({ evaluate, fillForm, text, screenshot, step }) {
   const router = readFileSync(join(workspace, "pty-router.yaml"), "utf8");
   const wanted = `address: 192.0.2.90\nprotocol: ssh\nport: 2222\ncredential_profile: ptyops\nlegacy_crypto: true\nbackspace: control-h\n`;
   if (router !== wanted) fail(`pty-router.yaml holds ${json(router)}`);
-  if (existsSync(join(workspace, "pty-raw.yaml")))
-    fail("the raw session was imported");
+  // A raw session is a raw TCP host (#133).
+  const raw = readFileSync(join(workspace, "pty-raw.yaml"), "utf8");
+  if (raw !== `address: 192.0.2.91\nprotocol: raw\nport: 7001\n`)
+    fail(`pty-raw.yaml holds ${json(raw)}`);
   if ((await text(dialog)).includes(secret))
     fail("the PuTTY report shows the stored password");
   rmSync(join(workspace, "pty-router.yaml"));
   rmSync(join(workspace, "pty-console.yaml"));
+  rmSync(join(workspace, "pty-raw.yaml"));
   await clickOn(`${dialog} [data-session-import=close]`);
   await until(
     "the PuTTY import tab closed",
     async () => !(await exists(dialog)),
   );
   step(
-    "a PuTTY .reg export is previewed and imported with its port read as hexadecimal, an old cipher turning Legacy crypto on, a raw session listed, and its proxy password never read",
+    "a PuTTY .reg export is previewed and imported with its port read as hexadecimal, an old cipher turning Legacy crypto on, a raw session imported as a raw host, and its proxy password never read",
   );
 }
 
