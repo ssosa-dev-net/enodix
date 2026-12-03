@@ -539,6 +539,7 @@ impl Steps {
             prompt,
             prompt_end,
             name: String::new(),
+            errors: None,
         })
     }
 }
@@ -684,6 +685,11 @@ pub struct StepsPlan {
     /// The snippet they come from, for the record of who ran what (#153);
     /// not part of the digest. Empty when not known.
     name: String,
+    /// In a job (#162): the pattern of the platform's error lines as
+    /// written, and the expression that finds one in a trimmed line of
+    /// output. The run stops at such a line as at a stop pattern. Not part
+    /// of the digest (the job's own covers it).
+    errors: Option<(String, Regex)>,
 }
 
 #[derive(Debug, Clone)]
@@ -723,6 +729,28 @@ struct PlannedAnswer {
     send: String,
 }
 
+impl Drop for StepsPlan {
+    /// The lines and answers it sends are overwritten in memory, not only
+    /// let go: they may hold the answers to secret-looking variables (a
+    /// job's plan of a host is dropped when the vault locks, #96, #162).
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for step in &mut self.steps {
+            if let Some(line) = &mut step.send {
+                line.zeroize();
+            }
+            for part in &mut step.parts {
+                match part {
+                    Filled::Text(text) | Filled::Later(text) => text.zeroize(),
+                }
+            }
+        }
+        for answer in &mut self.answers {
+            answer.send.zeroize();
+        }
+    }
+}
+
 impl StepsPlan {
     /// The same plan, said to come from the snippet `name` (what the
     /// session log and the activity list call it, #153).
@@ -730,6 +758,53 @@ impl StepsPlan {
     pub fn named(mut self, name: &str) -> Self {
         self.name = name.to_string();
         self
+    }
+
+    /// The same plan, also stopping at a line of output (trimmed) that
+    /// `pattern` matches, a regular expression: in a job, the platform's
+    /// error patterns, unless the job carries on after errors (#162). Why
+    /// not, if the expression cannot be used.
+    pub(crate) fn stopping_at_error_lines(mut self, pattern: &str) -> Result<Self, String> {
+        let regex = regex::RegexBuilder::new(pattern)
+            .size_limit(PATTERN_SIZE_LIMIT)
+            .dfa_size_limit(PATTERN_SIZE_LIMIT)
+            .build()
+            .map_err(|error| format!("the error pattern {pattern:?} cannot be used: {error}"))?;
+        self.errors = Some((pattern.to_string(), regex));
+        Ok(self)
+    }
+
+    /// [`Self::guarded`] as a job's pre-flight shows it (#162): each hit
+    /// numbered as the line of [`Self::preview`] that says it (from 1), and
+    /// named as `shown` (the same steps filled with the answers to
+    /// secret-looking variables hidden) says it. In the preview's order:
+    /// the answers, then the steps.
+    pub(crate) fn guarded_in_preview(
+        &self,
+        shown: &StepsPlan,
+        guard: &CommandGuard,
+    ) -> Vec<GuardHit> {
+        let hit = |line: &str, number: usize, named: Option<&str>| {
+            guard.check([line]).into_iter().next().map(|hit| GuardHit {
+                number,
+                line: named.map_or(hit.line.clone(), |named| named.trim().to_string()),
+                ..hit
+            })
+        };
+        let mut hits = Vec::new();
+        for (index, answer) in self.answers.iter().enumerate() {
+            let named = shown.answers.get(index).map(|answer| answer.send.as_str());
+            hits.extend(hit(&answer.send, index + 1, named));
+        }
+        let before = self.answers.len() + self.stops.len();
+        for (index, step) in self.steps.iter().enumerate() {
+            let Some(line) = &step.send else {
+                continue;
+            };
+            let named = shown.steps.get(index).and_then(|step| step.send.as_deref());
+            hits.extend(hit(line, before + index + 1, named));
+        }
+        hits
     }
 
     /// How many steps there are.
@@ -1413,6 +1488,8 @@ impl StepRuns {
                 guard,
                 kept: Variables::new(),
                 last_output: String::new(),
+                step_mark: 0,
+                ended_waiting: None,
                 report: &mut report,
             };
             let end = runner.run().await;
@@ -1512,6 +1589,78 @@ impl StepRuns {
             })
             .collect()
     }
+}
+
+/// Runs `plan` on a job's own session `session` (#162), to its end: the
+/// steps of a snippet a job runs on a host, after the job has logged in,
+/// entered privileged mode and turned paging off. The job's gates were
+/// passed before it started (its digest covers these steps, production and
+/// guarded lines confirmed in its pre-flight); here the steps' own rules
+/// hold as on an open session: a line or answer the session's encoding
+/// cannot hold refuses the run before anything is sent (`Err`, saying so),
+/// a value kept from the device never makes a line the command guard
+/// `guard` finds another command in, `line_delay` is kept after a line no
+/// wait follows. Nobody can call it off but the job, by dropping it. Its
+/// session is never in the multi-send group, never logged, and no
+/// anti-idle text is typed into it.
+///
+/// The caller goes on taking (and acknowledging) the session's output
+/// while it runs: this only watches it.
+///
+/// With the end, whether the session ended during a step's wait with no
+/// step after it that would run (each has a condition that does not hold
+/// on what the device showed): a step that logs out at the end.
+pub(crate) async fn run_in_job(
+    manager: SessionManager,
+    session: SessionId,
+    plan: StepsPlan,
+    guard: CommandGuard,
+    line_delay: Duration,
+) -> Result<(RunEnd, bool), String> {
+    let encoding = manager.encoding(session).unwrap_or_default();
+    let unencodable = plan.unencodable_shown(encoding);
+    if !unencodable.is_empty() {
+        return Err(format!(
+            "the host's encoding cannot hold {unencodable}; each would be sent as ? (the help key), so nothing of the steps was sent"
+        ));
+    }
+    let Ok(watch) = manager.watch_output(session) else {
+        return Ok((
+            RunEnd::SessionEnded {
+                step: 0,
+                line: None,
+            },
+            false,
+        ));
+    };
+    // Held to the end, so the run is never called off.
+    let (_call_off, called_off) = watch::channel(None);
+    let mut ignore = |_: RunEvent| {};
+    let mut runner = Runner {
+        manager,
+        session,
+        plan: &plan,
+        watch,
+        called_off,
+        screen: Screen::default(),
+        line: None,
+        line_delay: line_delay.min(Duration::from_millis(u64::from(
+            crate::paste::MAX_PASTE_LINE_DELAY_MS,
+        ))),
+        encoding,
+        guard,
+        kept: Variables::new(),
+        last_output: String::new(),
+        step_mark: 0,
+        ended_waiting: None,
+        report: &mut ignore,
+    };
+    let end = runner.run().await;
+    let at_the_end = match &end {
+        RunEnd::SessionEnded { step, .. } => runner.none_after(*step),
+        _ => false,
+    };
+    Ok((end, at_the_end))
 }
 
 /// What the device showed since a run began, as plain text, and where the
@@ -1673,6 +1822,10 @@ struct Runner<'a, R: FnMut(RunEvent)> {
     kept: Variables,
     /// What the device showed during the last step that ran and waited.
     last_output: String,
+    /// Where the output of the step being run starts ([`Screen::mark`]).
+    step_mark: usize,
+    /// The step whose wait the session's end ended, if it did.
+    ended_waiting: Option<usize>,
     report: &'a mut R,
 }
 
@@ -1719,9 +1872,15 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
                 self.line = Some(line.clone());
             }
             let mark = self.screen.mark();
+            self.step_mark = mark;
             match self.wait(index, step).await {
                 Waited::Done => {}
-                Waited::Ended(end) => return end,
+                Waited::Ended(end) => {
+                    if matches!(end, RunEnd::SessionEnded { .. }) {
+                        self.ended_waiting = Some(index);
+                    }
+                    return end;
+                }
             }
             if !matches!(step.wait, PlannedWait::Nothing) {
                 self.last_output = self.screen.since(mark, line.as_deref());
@@ -1731,6 +1890,31 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
             }
         }
         RunEnd::Finished
+    }
+
+    /// Whether, the session having ended during the wait of step `index`,
+    /// no step after it would run (#162): each has a condition that does
+    /// not hold on what the device showed during that step (or, for a step
+    /// that waits for nothing, the last output before it).
+    fn none_after(&mut self, index: usize) -> bool {
+        if self.ended_waiting != Some(index) {
+            return false;
+        }
+        let Some(step) = self.plan.steps.get(index) else {
+            return false;
+        };
+        let output = if matches!(step.wait, PlannedWait::Nothing) {
+            self.last_output.clone()
+        } else {
+            self.screen.consume(self.screen.all().len());
+            self.screen.since(self.step_mark, self.line.as_deref())
+        };
+        self.plan.steps[index + 1..]
+            .iter()
+            .all(|later| match &later.condition {
+                Some((when, pattern)) => pattern.find(&output).is_some() != *when,
+                None => false,
+            })
     }
 
     /// The line `step` sends, its kept values filled in; or why the run
@@ -1885,6 +2069,23 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
                         pattern: stop.source().to_string(),
                         shown: Screen::line_at(&all, start + found),
                     });
+                }
+            }
+            // A job's rule for errors (#162): a whole line of output, as
+            // the job looks at the answer to a line it sends.
+            if let Some((source, errors)) = &self.plan.errors {
+                let mut at = 0;
+                for line in window.split_inclusive('\n') {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() && errors.is_match(trimmed) {
+                        return Waited::Ended(RunEnd::Stopped {
+                            step: index,
+                            line: self.line.clone(),
+                            pattern: source.clone(),
+                            shown: Screen::line_at(&all, start + at),
+                        });
+                    }
+                    at += line.len();
                 }
             }
             if let PlannedWait::For(pattern) = &step.wait {

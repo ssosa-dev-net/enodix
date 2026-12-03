@@ -9745,7 +9745,7 @@ async function jobs({
   );
   writeFileSync(
     snippetsFile,
-    `${savedSnippets ?? ""}Job check: "show hostname\\necho site {{site}}\\n"\nJob hang: hang\nJob configure: configure interface Loopback9\nJob reload: reload\n`,
+    `${savedSnippets ?? ""}Job check: "show hostname\\necho site {{site}}\\n"\nJob hang: hang\nJob configure: configure interface Loopback9\nJob reload: reload\nJob steps:\n  steps:\n    - echo stepped\n`,
   );
   const folderRow = 'nav button[data-item=folder][data-path="Jobs"]';
   await until("the Jobs folder in the tree", () => exists(folderRow));
@@ -10103,6 +10103,34 @@ async function jobs({
     );
     step(
       "a job's pre-flight named its reload line and Start waited for its yes",
+    );
+    await clickButton(evaluate, "Back", dialog);
+    await until("the run-snippet tab again", () => atStep("snippet"));
+    // A snippet with steps (#162): the tab shows its steps and says how
+    // each host runs them, and pre-flight lists each step for the host.
+    // Not started: Back to the snippet.
+    await pickSnippet("Job steps");
+    await until("the steps snippet shown", async () =>
+      (await text(`${dialog} [data-job-snippet-text]`)).includes(
+        "echo stepped",
+      ),
+    );
+    if (!(await exists(`${dialog} [data-job-steps-note]`)))
+      fail("the job tab did not say how each host runs a snippet's steps");
+    await clickOn(`${dialog} [data-job=plan]`);
+    await until("the steps pre-flight", () => atStep("preflight"));
+    const stepsToggle = `${dialog} [data-job-lines-toggle="Jobs/jobs-r1.yaml"]`;
+    const stepsOpen = await evaluate(
+      `document.querySelector('${stepsToggle}')?.getAttribute("aria-expanded") ?? null`,
+    );
+    if (stepsOpen !== "true") await clickOn(stepsToggle);
+    await until("the host's steps listed", async () =>
+      (await text(`${dialog} [data-job-lines="Jobs/jobs-r1.yaml"]`)).includes(
+        "1. Send \u201cecho stepped\u201d",
+      ),
+    );
+    step(
+      "a job's tab showed a snippet's steps and pre-flight listed each step",
     );
     await clickButton(evaluate, "Back", dialog);
     await until("the run-snippet tab again", () => atStep("snippet"));

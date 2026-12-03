@@ -247,6 +247,10 @@ struct PlannedShown {
     /// was given).
     #[serde(rename = "guarded")]
     guarded: Vec<String>,
+    /// Which of `lines` (from 1) send a guarded line: a step of a snippet
+    /// with steps names the line it sends, not its own text (#162).
+    #[serde(skip)]
+    marked: Vec<usize>,
 }
 
 /// What a run did. The field names are the JSON's contract, written out.
@@ -413,6 +417,7 @@ fn unattended(
                     address: host.address.clone(),
                     lines: host.lines.iter().map(|line| line.text.clone()).collect(),
                     guarded: host.guarded.iter().map(|hit| hit.line.clone()).collect(),
+                    marked: host.guarded.iter().map(|hit| hit.number).collect(),
                 })
                 .collect(),
             skipped,
@@ -573,8 +578,8 @@ fn report_plan(plan: PlanShown, what: &str, switches: &Switches) -> Result<(), F
         );
         for host in &plan.hosts {
             out.push_str(&line("would run", &host.name, &host.id, &host.address));
-            for sent in &host.lines {
-                let mark = if host.guarded.contains(sent) {
+            for (index, sent) in host.lines.iter().enumerate() {
+                let mark = if host.marked.contains(&(index + 1)) {
                     "  (guarded)"
                 } else {
                     ""

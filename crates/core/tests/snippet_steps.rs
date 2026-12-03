@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use enodix_core::credentials::Profiles;
 use enodix_core::guard::CommandGuard;
-use enodix_core::job::{self, JobStep, JobTarget, PlanError};
+use enodix_core::job::{self, JobStep, JobTarget, LineKind};
 use enodix_core::layout::InputOrigin;
 use enodix_core::paste::{confirms_steps, PasteSafety};
 use enodix_core::session::{
@@ -324,7 +324,7 @@ fn steps_are_confirmed_as_a_paste_and_always_on_production() {
 }
 
 #[test]
-fn a_job_never_runs_a_snippet_with_steps() {
+fn a_job_plans_a_snippet_with_steps_as_steps_never_as_lines() {
     let lab = support::jobs::Lab::new(&[
         (SNIPPETS_FILE, SAVE_CONFIG.to_string()),
         ("r1.yaml", support::jobs::host_at(22, "cisco_ios", "")),
@@ -332,19 +332,25 @@ fn a_job_never_runs_a_snippet_with_steps() {
     let profiles = Profiles::new(&lab.store, &lab.workspace);
     let step = JobStep::Snippet {
         name: "Save the configuration".into(),
-        answers: Default::default(),
+        answers: [("minutes", "5"), ("confirm", "y")]
+            .into_iter()
+            .map(|(name, answer)| (name.to_string(), answer.to_string()))
+            .collect(),
         carry_on: false,
     };
-    let refused = job::plan(
+    // Its steps run on each host (#162): pre-flight shows them, and no
+    // line of them as a line of a snippet.
+    let planned = job::plan(
         &lab.workspace,
         &profiles,
         &JobTarget::Folder { path: "".into() },
         &step,
-    );
-    assert!(
-        matches!(&refused, Err(PlanError::SnippetHasSteps(name)) if name == "Save the configuration"),
-        "{refused:?}"
-    );
+    )
+    .unwrap();
+    assert!(planned.ready());
+    let kinds: Vec<LineKind> = planned.hosts[0].lines.iter().map(|l| l.kind).collect();
+    assert!(kinds.contains(&LineKind::Step), "{kinds:?}");
+    assert!(!kinds.contains(&LineKind::Line), "{kinds:?}");
     // A snippet of lines still plans.
     let lines = JobStep::Snippet {
         name: "Show version".into(),

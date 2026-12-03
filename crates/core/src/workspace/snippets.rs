@@ -159,11 +159,11 @@ pub enum ExpandError {
     NoSuchSnippet(String),
     #[error("{0} is no longer in the workspace")]
     NoSuchHost(super::HostId),
-    /// The snippet has steps (#23): they run on one open session at a
-    /// time, waiting for its device, not as lines sent as a paste (to the
-    /// multi-send group, or by a job).
+    /// The snippet has steps (#23): they run on one session at a time,
+    /// waiting for its device (an open one, or each host of a job, #162),
+    /// never as lines sent as a paste (to the multi-send group, say).
     #[error(
-        "the snippet {0} has steps, which run on one open session at a time (not on the multi-send group, nor in a job)"
+        "the snippet {0} has steps, which run on one session at a time (not on the multi-send group)"
     )]
     HasSteps(String),
     /// The snippet has no steps: it is sent as text.

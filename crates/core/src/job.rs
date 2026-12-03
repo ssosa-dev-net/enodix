@@ -47,6 +47,18 @@
 //! [logout command](crate::platform::PlatformDefinition::logout_command),
 //! or says in the output that it left the console logged in.
 //!
+//! A snippet with steps (#23, #162) is never sent as lines: once the host
+//! is ready (privileged mode, paging off), the core's step runner
+//! ([`crate::steps`]) runs its steps on the host's session, each host with
+//! its own values and its own kept values. Pre-flight shows the steps'
+//! preview for each host ([`LineKind::Step`]); the plan's digest covers the
+//! steps exactly as filled, the command guard checks the lines they send,
+//! and production hosts are confirmed as for any job. A stop pattern (or,
+//! unless the job carries on after errors, a line the platform's error
+//! patterns match), a wait that passes its timeout (a question nothing
+//! answers), a kept value that does not show or is refused: each fails
+//! that host with the step it reached, and the other hosts carry on.
+//!
 //! The [`JobStep::ConfigBackup`] step sends the definition's show-config
 //! command instead of a snippet and keeps what it showed (the command's
 //! echo and the final prompt left out) in a [`crate::configs::ConfigStore`]
@@ -94,6 +106,7 @@ use crate::platform::{ListedPlatform, PlatformDefinition, PlatformInUse};
 use crate::session::{
     HostOrigin, HostWay, JumpHost, SerialTarget, SessionTarget, SshAuth, SshTarget, TelnetTarget,
 };
+use crate::steps::StepsPlan;
 use crate::template::{Template, Variables};
 use crate::workspace::{
     EffectiveSettings, Environment, ExpandError, Folder, HostId, Protocol, ResolvedHost, SavedJob,
@@ -145,7 +158,8 @@ pub enum JobTarget {
 pub enum JobStep {
     /// Sends the saved snippet `name`, line by line, its variables filled
     /// from each host's values and then from `answers` (the same for every
-    /// host; an empty answer counts).
+    /// host; an empty answer counts). A snippet with steps runs its steps
+    /// on each host instead (#162).
     Snippet {
         name: String,
         #[serde(default)]
@@ -592,6 +606,10 @@ pub enum LineKind {
     Line,
     /// A config backup's show-config command.
     Show,
+    /// What a snippet with steps does (#162), a line of its preview: an
+    /// answer it gives, a pattern it stops at, or one step (what it sends,
+    /// waits for, keeps, and when it runs).
+    Step,
 }
 
 impl LineKind {
@@ -604,6 +622,7 @@ impl LineKind {
             Self::Paging => "paging",
             Self::Line => "line",
             Self::Show => "show",
+            Self::Step => "step",
         }
     }
 }
@@ -672,6 +691,11 @@ impl PlannedHost {
                 .get(index)
                 .map_or(HIDDEN_SECRET, String::as_str);
             out.push((LineKind::Line, shown.to_string(), line.clone()));
+        }
+        if let Some(steps) = &work.steps {
+            for (shown, step) in steps.shown.preview().into_iter().zip(steps.plan.preview()) {
+                out.push((LineKind::Step, shown, step));
+            }
         }
         if let Some(backup) = &work.backup {
             out.push((
@@ -744,11 +768,12 @@ impl JobPlan {
             .collect();
         for ((host, lines), differs) in self.hosts.iter_mut().zip(sent).zip(differs) {
             // Checked as sent, named as shown (a secret stays hidden); the
-            // enable secret is never a command.
+            // enable secret is never a command, and a step's preview line
+            // is checked by what it sends (below).
             host.guarded = host
                 .guard
                 .check(lines.iter().map(|(kind, _, sent)| match kind {
-                    LineKind::EnableSecret => "",
+                    LineKind::EnableSecret | LineKind::Step => "",
                     _ => sent.as_str(),
                 }))
                 .into_iter()
@@ -757,6 +782,22 @@ impl JobPlan {
                     ..hit
                 })
                 .collect();
+            if let Some(steps) = &host.work.steps {
+                let before = lines
+                    .iter()
+                    .filter(|(kind, _, _)| *kind != LineKind::Step)
+                    .count();
+                host.guarded.extend(
+                    steps
+                        .plan
+                        .guarded_in_preview(&steps.shown, &host.guard)
+                        .into_iter()
+                        .map(|hit| GuardHit {
+                            number: before + hit.number,
+                            ..hit
+                        }),
+                );
+            }
             host.lines = lines
                 .into_iter()
                 .map(|(kind, text, _)| PlannedLine { kind, text })
@@ -804,6 +845,13 @@ impl JobPlan {
             for (kind, _, text) in host.sent(missing) {
                 field(kind.tag());
                 field(&text);
+            }
+            // A snippet's steps exactly as filled (#162): every line,
+            // answer, pattern, wait, timeout, condition and value kept,
+            // and the prompt.
+            if let Some(steps) = host.work.steps.as_ref().filter(|_| !missing) {
+                field("\0steps");
+                field(&steps.plan.digest());
             }
             field(host.work.error_patterns.as_deref().unwrap_or("\0none"));
             field(host.work.pace.pager.as_deref().unwrap_or("\0none"));
@@ -975,6 +1023,9 @@ struct HostWork {
     /// hidden: what a failure reason and the kept output may show of them
     /// (#94). Equal to `lines` when there are none.
     shown_lines: Vec<String>,
+    /// For a snippet with steps (#162): the steps the core runs on the
+    /// host in place of lines; `None` while variables are missing.
+    steps: Option<JobSteps>,
     /// For a snippet that does not carry on after errors: the pattern of
     /// the platform's error lines (#156). `None`: nothing stops the host
     /// (carry on, or the platform has none).
@@ -1014,6 +1065,33 @@ struct HostWork {
     /// `None`: the host is reached over SSH, with `target`.
     console: Option<Console>,
 }
+
+/// The steps of a snippet a job runs on one host (#162), as planned for it.
+#[derive(Debug, Clone)]
+struct JobSteps {
+    /// Filled with the host's values and the job's answers: what runs.
+    plan: StepsPlan,
+    /// The same, the answers to secret-looking variables hidden (#94):
+    /// what pre-flight shows.
+    shown: StepsPlan,
+    /// The host's paste line delay, kept after a step that waits for
+    /// nothing.
+    line_delay: std::time::Duration,
+    /// The answers to secret-looking variables, kept out of the host's
+    /// output and failure reason should the device echo them.
+    secrets: Vec<String>,
+}
+
+impl PartialEq for JobSteps {
+    fn eq(&self, other: &Self) -> bool {
+        self.plan.digest() == other.plan.digest()
+            && self.shown.preview() == other.shown.preview()
+            && self.line_delay == other.line_delay
+            && self.secrets == other.secrets
+    }
+}
+
+impl Eq for JobSteps {}
 
 /// A telnet or serial session a job opens to a host (#134), as worked out
 /// at plan time: its target (a telnet one with its jump hosts, or a serial
@@ -1139,6 +1217,13 @@ impl HostWork {
             line.zeroize();
         }
         self.lines.clear();
+        // Its answers may hold secrets too (each plan wipes its lines and
+        // answers as it is dropped).
+        if let Some(mut steps) = self.steps.take() {
+            for secret in &mut steps.secrets {
+                secret.zeroize();
+            }
+        }
         if let Some(console) = &mut self.console {
             console.forget_logins();
         }
@@ -1266,6 +1351,10 @@ pub enum SkipReason {
     /// Fetching a file whose path (variables filled in) names no file.
     #[error("the path {path:?} to fetch names no file")]
     NoFetchFile { path: String },
+    /// A snippet with steps (#162) whose steps cannot be made ready for
+    /// the host (its platform's prompt pattern cannot be used, say).
+    #[error("the snippet's steps cannot run on it: {error}")]
+    Steps { error: String },
     /// Sending a file, and the destination uses host variables the host
     /// has no value for.
     #[error("the destination uses {}, which it has no value for", braced(.names))]
@@ -1371,10 +1460,6 @@ pub enum PlanError {
     /// A snippet step that the workspace does not have.
     #[error("there is no snippet called {0}")]
     NoSuchSnippet(String),
-    /// A snippet step whose snippet has steps (#23): those run on an open
-    /// session, not in a job.
-    #[error("the snippet {0} has steps, which run on an open session, not in a job")]
-    SnippetHasSteps(String),
     /// A script step whose script the workspace does not have.
     #[error("{0}")]
     NoSuchScript(#[from] ScriptError),
@@ -1565,31 +1650,37 @@ fn plan_hosts(
     let JobStep::Snippet { name, answers, .. } = step else {
         return Ok(plan);
     };
-    // Whatever hosts it runs on, none at all included.
-    if let Some(snippet) = workspace.snippet(name).filter(|s| s.steps.is_some()) {
-        return Err(PlanError::SnippetHasSteps(snippet.name.clone()));
-    }
     let step_answers = answers;
     let answers: Variables = answers.iter().collect();
+    // The secret-looking answers, and the answers again with those hidden,
+    // for what is shown and kept of them (#94).
+    let secret =
+        |name: &str, answer: &str| crate::import::is_secret_name(name) && !answer.is_empty();
+    let hidden: Variables = step_answers
+        .iter()
+        .map(|(name, answer)| {
+            (
+                name,
+                if secret(name, answer) {
+                    run::HIDDEN_SECRET
+                } else {
+                    answer.as_str()
+                },
+            )
+        })
+        .collect();
+    if workspace.snippet(name).is_some_and(|s| s.steps.is_some()) {
+        let secrets = step_answers
+            .iter()
+            .filter(|(name, answer)| secret(name, answer))
+            .map(|(_, answer)| answer.clone())
+            .collect();
+        plan_steps(workspace, name, &mut plan, &answers, &hidden, secrets)?;
+        return Ok(plan);
+    }
     let ids: Vec<Option<HostId>> = plan.hosts.iter().map(|h| Some(h.id.clone())).collect();
     match workspace.expand_snippet_for_each(name, &ids, &answers) {
         Ok(lines) => {
-            // The lines again with the secret-looking answers hidden, for
-            // what is kept of them (#94).
-            let hidden: Variables = step_answers
-                .iter()
-                .map(|(name, answer)| {
-                    let hide = crate::import::is_secret_name(name) && !answer.is_empty();
-                    (
-                        name,
-                        if hide {
-                            run::HIDDEN_SECRET
-                        } else {
-                            answer.as_str()
-                        },
-                    )
-                })
-                .collect();
             // Failing closed: if the second expansion cannot be made as
             // wanted, every line is shown as hidden whole.
             let mut shown = workspace
@@ -1607,14 +1698,87 @@ fn plan_hosts(
         }
         Err(ExpandError::Missing(missing)) => plan.missing_variables = missing.names,
         Err(ExpandError::NoSuchSnippet(name)) => return Err(PlanError::NoSuchSnippet(name)),
-        Err(ExpandError::HasSteps(name)) => return Err(PlanError::SnippetHasSteps(name)),
-        Err(ExpandError::NoSteps(_) | ExpandError::BadSteps { .. }) => {
-            unreachable!("expanding a snippet as lines never asks for its steps")
+        Err(ExpandError::HasSteps(_) | ExpandError::NoSteps(_) | ExpandError::BadSteps { .. }) => {
+            unreachable!("a snippet with steps is planned as steps")
         }
         // Every host that runs was just resolved.
         Err(ExpandError::NoSuchHost(_)) => unreachable!("a planned host is in the workspace"),
     }
     Ok(plan)
+}
+
+/// Fills the steps of the snippet `name` (#162) for each host of `plan`,
+/// with its own values and then `answers` (`hidden`: the same with the
+/// answers to secret-looking variables hidden, for what pre-flight shows),
+/// waiting for its platform's prompt. Without a value for every variable on
+/// every host, the variables some host lacks, once each in the snippet's
+/// order, are missing. A host its steps cannot be made ready for (its
+/// platform's prompt pattern cannot be used) is skipped with why.
+fn plan_steps(
+    workspace: &Workspace,
+    name: &str,
+    plan: &mut JobPlan,
+    answers: &Variables,
+    hidden: &Variables,
+    secrets: Vec<String>,
+) -> Result<(), PlanError> {
+    let mut missing: Vec<String> = Vec::new();
+    let mut hosts = Vec::with_capacity(plan.hosts.len());
+    for mut host in std::mem::take(&mut plan.hosts) {
+        let filled = workspace
+            .plan_snippet_steps(name, Some(&host.id), answers)
+            .and_then(|real| {
+                let shown = workspace.plan_snippet_steps(name, Some(&host.id), hidden)?;
+                Ok((real, shown))
+            });
+        match filled {
+            Ok((plan, shown)) => {
+                let line_delay = workspace
+                    .resolve_host(&host.id)
+                    .map_or(0, |resolved| resolved.settings.paste_line_delay.value);
+                host.work.steps = Some(JobSteps {
+                    plan,
+                    shown,
+                    line_delay: std::time::Duration::from_millis(u64::from(line_delay)),
+                    secrets: secrets.clone(),
+                });
+                hosts.push(host);
+            }
+            Err(ExpandError::Missing(lacking)) => {
+                missing.extend(lacking.names);
+                hosts.push(host);
+            }
+            Err(ExpandError::BadSteps { problem, .. }) => {
+                plan.production.retain(|id| *id != host.id);
+                let reason = SkipReason::Steps { error: problem };
+                plan.skipped.push(SkippedHost {
+                    id: host.id.clone(),
+                    name: host.name.clone(),
+                    message: reason.to_string(),
+                    reason,
+                });
+            }
+            Err(ExpandError::NoSuchSnippet(name)) => return Err(PlanError::NoSuchSnippet(name)),
+            // Every host that runs was just resolved; the snippet has steps.
+            Err(
+                ExpandError::NoSuchHost(_) | ExpandError::NoSteps(_) | ExpandError::HasSteps(_),
+            ) => {
+                unreachable!("a planned host's steps are planned")
+            }
+        }
+    }
+    plan.hosts = hosts;
+    if !missing.is_empty() {
+        let variables = workspace
+            .snippet(name)
+            .map(|snippet| snippet.variables())
+            .unwrap_or_default();
+        plan.missing_variables = variables
+            .into_iter()
+            .filter(|variable| missing.contains(variable))
+            .collect();
+    }
+    Ok(())
 }
 
 /// Plans the step of the kept run `run` again on its target, as the
@@ -1838,6 +2002,7 @@ fn runnable(
         disable_paging: given(&definition.disable_paging),
         lines: Vec::new(),
         shown_lines: Vec::new(),
+        steps: None,
         error_patterns: match step {
             JobStep::Snippet {
                 carry_on: false, ..
@@ -1942,6 +2107,7 @@ fn script_runnable(
         disable_paging: None,
         lines: Vec::new(),
         shown_lines: Vec::new(),
+        steps: None,
         error_patterns: None,
         pace: Pace::default(),
         backup: None,
@@ -2010,6 +2176,7 @@ fn enrich_runnable(
         disable_paging: None,
         lines: Vec::new(),
         shown_lines: Vec::new(),
+        steps: None,
         error_patterns: None,
         pace: Pace::default(),
         backup: None,
@@ -2118,6 +2285,7 @@ fn fetch_runnable(
         disable_paging: None,
         lines: Vec::new(),
         shown_lines: Vec::new(),
+        steps: None,
         error_patterns: None,
         pace: Pace::default(),
         backup: None,
@@ -2203,6 +2371,7 @@ fn file_runnable(
         disable_paging: None,
         lines: Vec::new(),
         shown_lines: Vec::new(),
+        steps: None,
         error_patterns: None,
         pace: Pace::default(),
         backup: None,

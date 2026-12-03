@@ -14,7 +14,9 @@ A job is one piece of work and one set of hosts.
 The work is one of:
 
 - a **snippet** from your workspace, sent line by line (see the snippet
-  editor for variables such as `{{interface}}`);
+  editor for variables such as `{{interface}}`), or, for a snippet with
+  steps, its steps run on each host (see
+  [Snippets with steps](#snippets-with-steps));
 - a **Python script** of your workspace, run once for all the hosts
   (see [Python scripts as jobs](#python-scripts-as-jobs));
 - **a file** from your computer, copied to each device (see
@@ -151,7 +153,8 @@ On each device a job:
 2. enters privileged mode, if the platform needs it (see
    [Platform definitions](#platform-definitions));
 3. turns paging off, if the platform needs it;
-4. sends the snippet one line at a time, waiting for the prompt after each.
+4. sends the snippet one line at a time, waiting for the prompt after each
+   (or runs its steps, see [Snippets with steps](#snippets-with-steps)).
 
 ### Pagers
 
@@ -199,6 +202,52 @@ There are two ways out when a snippet is expected to print a matching line:
 
 If a secret was typed for you (such as an enable password), it is hidden in
 the output as `********`.
+
+### Snippets with steps
+
+A snippet with steps (see [Snippets](snippets.md)) is never sent as lines.
+Each host runs its steps the way a terminal runs them: a line is sent, the
+step waits for what it waits for (the prompt, or a pattern of its own), the
+device's questions get the snippet's answers, a value a step keeps comes
+from that host's own output, and a step with **if** or **unless** runs or is
+skipped by what that host showed. The job logs in, enters privileged mode
+and turns paging off first, as for any snippet.
+
+The job tab shows the steps when you pick the snippet. In the pre-flight
+list, **Show lines** shows for each host the paging command and then what
+the steps do, one line each, with the host's values filled in (and
+`{{name}}` where a step's kept value goes): the answers, the stops, then
+each step. A line a step sends that can take a device down is named there,
+and Start waits for your yes as for any job. Production hosts are confirmed
+as for any job. What pre-flight showed is what runs: if the snippet's steps
+change after you looked (a line, a wait, a timeout, an answer, a condition),
+Start refuses and nothing is sent.
+
+A host fails at the step it reached, with the reason, and is sent nothing
+more, when:
+
+- one of the snippet's **stop** patterns shows;
+- a line its platform's error patterns match shows (unless **Carry on after
+  errors** is ticked; the snippet's own stops still apply then);
+- a wait runs out: the device asked something no answer of the snippet
+  matches, or never came back to its prompt;
+- a value a step was to keep does not show, or is refused (it would act on
+  the device: a blank, a pipe, a line break);
+- its session ends before the last step.
+
+The other hosts carry on. The run keeps each host's output, and the
+failure says at which step and after which line ("Stopped at step 2 (after
+"copy running-config startup-config"): ..."). A step's own timeout (30
+seconds unless the snippet says) is what a job waits for; the job's quiet
+time and longest command apply to the login, privileged mode and the paging
+command. A pager is not answered while steps run: the job turns paging off
+first, so on a platform with no paging command a `--More--` makes the step
+wait until its timeout, and the host fails there.
+
+A step that logs out (`exit`) ends the host as done when no step after it
+would run: there is none, or each has an **if** or **unless** that does not
+hold on what the device showed. A failure on a platform error line quotes
+the line the device printed.
 
 ![Per-device job output](../images/job-results.png)
 
@@ -501,4 +550,11 @@ Two things to know about the folders:
 - Kept runs are not encrypted and are never pruned.
 - A saved job takes a snippet or a script, never a config backup, a file
   send or a file fetch.
+- A job runs a snippet's steps on each host but does not show which step
+  each host is at while it runs: the result says where a host stopped.
+- While a snippet's steps run, a pager (`--More--`) is not answered: on a
+  platform without a paging command, the step waits until its timeout and
+  the host fails.
+  Steps run in a job were tested only against devices simulated inside the
+  tests.
 - A script job needs a Python interpreter set in Preferences.

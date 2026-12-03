@@ -22,10 +22,10 @@
 //!
 //! Everything else is the job's own rule, as in the app: an untrusted or
 //! changed host key or a login question fails the host with the reason
-//! (the run never asks), a snippet with steps is refused
-//! ([`PlanError::SnippetHasSteps`]), a variable without an answer is
-//! missing and the job cannot start, a workspace platform definition not
-//! approved on this computer refuses the start.
+//! (the run never asks), a snippet with steps runs its steps on each host
+//! (#162) under these same rules, a variable without an answer is missing
+//! and the job cannot start, a workspace platform definition not approved
+//! on this computer refuses the start.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -333,6 +333,13 @@ impl JobPlan {
             }
             field(host.work.error_patterns.as_deref().unwrap_or("\0none"));
             field(host.work.pace.pager.as_deref().unwrap_or("\0none"));
+            // A snippet's steps exactly as filled (#162): every wait,
+            // timeout, condition and kept value, and the prompt they wait
+            // for, the answers to secret-looking variables hidden.
+            if let Some(steps) = &host.work.steps {
+                field("\0steps");
+                field(&steps.shown.digest());
+            }
         }
         hash.finalize()
             .iter()

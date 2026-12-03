@@ -12,8 +12,8 @@ use tokio::time::Instant;
 use super::script::{self, ScriptOptions};
 use super::HOST_VAULT_LOCKED;
 use super::{
-    fetch, file, held::JobLogins, BackupWork, Console, EnableSecret, JobPlan, JobStep, PlannedHost,
-    TimeoutSource,
+    fetch, file, held::JobLogins, BackupWork, Console, EnableSecret, JobPlan, JobStep, JobSteps,
+    PlannedHost, TimeoutSource,
 };
 use crate::approvals::Approvals;
 use crate::configs::{ConfigStore, GitOutcome, SaveOutcome};
@@ -566,6 +566,9 @@ struct HostRunner {
     /// them (for a backup on login: since its session started
     /// connecting). `None`: not checked.
     logins_as_of: Option<u64>,
+    /// While a snippet's steps run (#162): the answers to secret-looking
+    /// variables, never kept in the output should the device echo them.
+    step_secrets: Vec<String>,
 }
 
 /// How long a pager line must stay the last thing shown before it is
@@ -813,6 +816,7 @@ impl HostRunner {
             answered_login: false,
             login_secret: None,
             logins_as_of: None,
+            step_secrets: Vec::new(),
         }
     }
 
@@ -1123,6 +1127,10 @@ impl HostRunner {
                 Err(error) => return failed(self.no_prompt_after(&quoted(command), error)),
             }
         }
+        // A snippet with steps: the core runs them (#162).
+        if let Some(steps) = &work.steps {
+            return self.run_steps(id, events, host, steps).await;
+        }
         // The prompt the snippet starts at: a line typed at any other (in a
         // configuration mode, say) may change it.
         let start = self.at.clone();
@@ -1170,6 +1178,120 @@ impl HostRunner {
             }
         }
         HostState::Done
+    }
+
+    /// Runs a snippet's steps on the host (#162), through the core's step
+    /// runner, taking the session's output as it goes; the host's final
+    /// state. The steps' stops, timeouts and kept values end the host as
+    /// they end a run on an open session (the reason says at which step,
+    /// after which line), and so does a line of output the platform's error
+    /// patterns match, unless the job carries on after errors. A run whose
+    /// device ended the session at its last step (a step that logs out) is
+    /// done.
+    async fn run_steps(
+        &mut self,
+        id: SessionId,
+        events: &mut SessionEvents,
+        host: &PlannedHost,
+        steps: &JobSteps,
+    ) -> HostState {
+        let mut plan = steps.plan.clone();
+        if let Some(pattern) = &host.work.error_patterns {
+            plan = match plan.stopping_at_error_lines(pattern) {
+                Ok(plan) => plan,
+                Err(reason) => return failed(format!("the platform {}: {reason}", host.platform)),
+            };
+        }
+        let errors = host.work.error_patterns.clone();
+        self.step_secrets = steps.secrets.clone();
+        let run = crate::steps::run_in_job(
+            self.manager.clone(),
+            id,
+            plan,
+            host.guard.clone(),
+            steps.line_delay,
+        );
+        tokio::pin!(run);
+        let mut closed = None;
+        let ended = loop {
+            tokio::select! {
+                ended = &mut run => break ended,
+                event = events.next() => match event {
+                    Some(SessionEvent::Output(bytes)) => self.take(events, &bytes),
+                    Some(SessionEvent::State(SessionState::Closed(reason))) => {
+                        closed = Some(reason);
+                    }
+                    Some(_) => {}
+                    // The session is gone: the run sees it end too.
+                    None => break (&mut run).await,
+                },
+            }
+        };
+        let (end, at_the_end) = match ended {
+            Ok(ended) => ended,
+            Err(reason) => return failed(self.hide_step_secrets(reason)),
+        };
+        if matches!(end, crate::steps::RunEnd::SessionEnded { .. }) && at_the_end {
+            // How it ended may come just after the run saw it.
+            if closed.is_none() {
+                closed = self.closed_within(events, CLOSE_WAIT).await;
+            }
+            if matches!(closed, Some(CloseReason::RemoteExited { .. })) {
+                return HostState::Done;
+            }
+        }
+        match end {
+            crate::steps::RunEnd::Finished => HostState::Done,
+            // A line the platform's error patterns match: say the line,
+            // not the patterns.
+            crate::steps::RunEnd::Stopped {
+                step,
+                line,
+                pattern,
+                shown,
+            } if errors.as_deref() == Some(pattern.as_str()) => {
+                let after = match line {
+                    Some(line) => format!(" (after \u{201c}{line}\u{201d})"),
+                    None => String::new(),
+                };
+                failed(self.hide_step_secrets(format!(
+                    "Stopped at step {}{after}: the device answered \u{201c}{}\u{201d}, which the platform {}'s error patterns match. Nothing more was sent.",
+                    step + 1,
+                    shown.trim(),
+                    host.platform
+                )))
+            }
+            end => failed(self.hide_step_secrets(end.message())),
+        }
+    }
+
+    /// Takes the session's output until it says it closed (why), at most
+    /// `within`.
+    async fn closed_within(
+        &mut self,
+        events: &mut SessionEvents,
+        within: Duration,
+    ) -> Option<CloseReason> {
+        let until = Instant::now() + within;
+        loop {
+            match tokio::time::timeout_at(until, events.next()).await {
+                Ok(Some(SessionEvent::Output(bytes))) => self.take(events, &bytes),
+                Ok(Some(SessionEvent::State(SessionState::Closed(reason)))) => return Some(reason),
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => return None,
+            }
+        }
+    }
+
+    /// `text` with the answers to secret-looking variables a snippet's
+    /// steps were given hidden (#94, #162).
+    fn hide_step_secrets(&self, mut text: String) -> String {
+        for secret in &self.step_secrets {
+            if !secret.is_empty() && text.contains(secret.as_str()) {
+                text = text.replace(secret.as_str(), HIDDEN_SECRET);
+            }
+        }
+        text
     }
 
     /// Sends the show-config command and keeps what it showed, without
@@ -1725,6 +1847,7 @@ impl HostRunner {
                 text = text.replace(&secret.0, HIDDEN_SECRET);
             }
         }
+        text = self.hide_step_secrets(text);
         if self.echo.is_some() {
             text = self.hide_echo(text);
         }
