@@ -17,8 +17,9 @@ use enodix_core::configs::{
 use enodix_core::credentials::{
     prepare_workspace, vault_file, vault_record_file, ActiveStore, AddressChange, AddressChanges,
     AgentAccess, AgentDecision, AgentEndpoint, AgentQuestion, AgentRequest, AgentServer,
-    FolderAccess, HostLogin, KeychainStore, LoginPlaces, MemoryStore, OlderVaultFile, ProfileDraft,
-    ProfileError, ProfileSummary, Profiles, Secrets, VaultError, VaultStatus,
+    FolderAccess, HostLogin, KeychainStore, LoginPlaces, MemoryStore, Moment, OlderVaultFile,
+    ProfileDraft, ProfileError, ProfileSummary, Profiles, Secrets, VaultError, VaultLocker,
+    VaultStatus,
 };
 use enodix_core::data_folders;
 use enodix_core::diff::DiffLine;
@@ -189,6 +190,11 @@ const FORWARDS_CHANGED_EVENT: &str = "forwards-changed";
 /// session saving a key's passphrase in it (#121): the Credentials view
 /// asks for the profiles again.
 const PROFILES_CHANGED_EVENT: &str = "profiles-changed";
+/// The vault was locked or unlocked (#96), sent to every window with its
+/// status now.
+const VAULT_CHANGED_EVENT: &str = "vault-changed";
+/// How often the idle lock (#96) looks whether it is time.
+const IDLE_LOCK_CHECK: std::time::Duration = std::time::Duration::from_secs(10);
 /// Told to every window as an XMODEM or YMODEM transfer on a serial
 /// session moves (#47), with the session's id and the transfer's status:
 /// the window showing the session updates its progress card.
@@ -1298,8 +1304,34 @@ fn vault_keychain(shell: State<'_, Shell>) -> bool {
 /// Unlocks the vault for as long as the app runs. The password is used for
 /// this call only.
 #[tauri::command]
-fn vault_unlock(shell: State<'_, Shell>, password: String) -> Result<(), VaultFailure> {
-    Ok(shell.credentials.unlock(&password)?)
+fn vault_unlock(
+    app: AppHandle,
+    shell: State<'_, Shell>,
+    password: String,
+) -> Result<(), VaultFailure> {
+    shell.credentials.unlock(&password)?;
+    let _ = app.emit(VAULT_CHANGED_EVENT, VaultStatus::Unlocked);
+    Ok(())
+}
+
+/// The app's vault locker (#96): the Lock command and the idle lock.
+struct VaultLock(Arc<VaultLocker>);
+
+/// Locks the vault now (#96): its key, what was read from it and the logins
+/// sessions keep for their reconnects are wiped; open sessions stay
+/// connected. Every window is told.
+#[tauri::command]
+fn vault_lock(app: AppHandle, lock: State<'_, VaultLock>) -> Result<VaultStatus, VaultFailure> {
+    lock.0.lock()?;
+    let _ = app.emit(VAULT_CHANGED_EVENT, VaultStatus::Locked);
+    Ok(VaultStatus::Locked)
+}
+
+/// The user gave a window input (#96): the idle lock waits again. The
+/// interface sends it at most every so often, never with what was typed.
+#[tauri::command]
+fn vault_user_input(lock: State<'_, VaultLock>) {
+    lock.0.input();
 }
 
 /// Turns the vault on, moving every workspace's profiles and secrets out of
@@ -2384,6 +2416,8 @@ fn keep_plan(
     target: JobTarget,
     plan: impl FnOnce(&Workspace, &Profiles<'_>) -> Result<JobPlan, String>,
 ) -> Result<ShownPlan, String> {
+    // A lock while it is worked out keeps nothing of it (#96).
+    let as_of = plans.lock().locks();
     let kept = {
         let guard = shell.workspace();
         let workspace = guard.as_ref().ok_or("no workspace is open")?;
@@ -2397,7 +2431,10 @@ fn keep_plan(
         }
     };
     let plan = kept.plan.clone();
-    let id = plans.lock().keep(kept);
+    let id = plans
+        .lock()
+        .keep_as_of(kept, as_of)
+        .map_err(|refused| refused.to_string())?;
     let digest = plan.digest();
     Ok(ShownPlan { id, digest, plan })
 }
@@ -3097,6 +3134,8 @@ async fn session_open(
     tabs.lock()
         .check_open(window, tab)
         .map_err(|error| error.to_string())?;
+    // A lock while the login is worked out keeps nothing of it (#96).
+    let logins_as_of = manager.logins_generation();
     let (made, options, record) = match target {
         ConnectTarget::Quick {
             host,
@@ -3245,9 +3284,10 @@ async fn session_open(
         }
     };
     let (id, events) = match made {
-        Made::Quick(target) => manager.open_with(target, size.into(), options),
-        Made::Host(session) => manager.open_host(session, size.into(), options),
-    };
+        Made::Quick(target) => manager.open_with_as_of(target, size.into(), options, logins_as_of),
+        Made::Host(session) => manager.open_host_as_of(session, size.into(), options, logins_as_of),
+    }
+    .map_err(|error| error.to_string())?;
     // Settled before it connects (a workspace host asks the user first):
     // the connected state says it again.
     let agent_forwarded = manager.agent_forwarded(id).unwrap_or(false);
@@ -3724,6 +3764,9 @@ struct ReconnectFailure {
     /// asks, and `login_address_accept` with its host before reconnecting
     /// with these changes as `confirmed`.
     confirm: Option<AddressChanges>,
+    /// The login is stored and the vault is locked (#96): the interface
+    /// asks for the master password, then reconnects.
+    locked: bool,
 }
 
 impl From<String> for ReconnectFailure {
@@ -3732,6 +3775,7 @@ impl From<String> for ReconnectFailure {
             reason,
             advice: None,
             confirm: None,
+            locked: false,
         }
     }
 }
@@ -3770,6 +3814,8 @@ async fn session_reconnect(
     let window = calling_window(&window)?;
     let session = SessionId(id);
     let failed = |error: enodix_core::session::SessionError| error.to_string();
+    // Read before the login is: a lock meanwhile refuses to keep it (#96).
+    let logins_as_of = manager.logins_generation();
     // A quick connection has no origin: it reconnects as made.
     let worked_out = match manager.origin(session).map_err(failed)? {
         None => None,
@@ -3796,6 +3842,7 @@ async fn session_reconnect(
                             ReconnectRefused::AddressToConfirm(changes) => Some(changes.clone()),
                             _ => None,
                         },
+                        locked: matches!(refused, ReconnectRefused::VaultLocked { .. }),
                     })
                 }
                 Ok(Reconnection::AsMade { note }) => Some((None, note)),
@@ -3816,13 +3863,19 @@ async fn session_reconnect(
     };
     let (events, note) = match worked_out {
         Some((Some((host, options)), note)) => (
-            manager.reconnect_host(session, host, size.into(), options),
+            manager.reconnect_host_as_of(session, host, size.into(), options, logins_as_of),
             Some(note),
         ),
         Some((None, note)) => (manager.reconnect(session, size.into()), Some(note)),
         None => (manager.reconnect(session, size.into()), None),
     };
-    let events = events.map_err(failed)?;
+    let events = events.map_err(|error| match error {
+        enodix_core::session::SessionError::VaultLocked => ReconnectFailure {
+            locked: true,
+            ..ReconnectFailure::from(error.to_string())
+        },
+        error => ReconnectFailure::from(error.to_string()),
+    })?;
     let note = note.filter(|note| !note.is_empty());
     let consumer = relays.start(
         SessionId(id),
@@ -4859,6 +4912,11 @@ fn adopt_preferences(
     app.state::<Configs>()
         .0
         .set_git_masking(next.config_git_mask_secrets);
+    if next.vault_lock_minutes != current.vault_lock_minutes {
+        if let Some(lock) = app.try_state::<VaultLock>() {
+            lock.0.set_idle_minutes(next.vault_lock_minutes);
+        }
+    }
     // Saved: from here on these are the preferences, whatever the frame does.
     *shell
         .log_preferences
@@ -5599,6 +5657,23 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             // Anti-idle strings are never sent to a multi-send member (#111).
             let tabs = Tabs::new();
             tabs.lock().share_group_with(manager.multi_send_sessions());
+            // Locking the vault drops the logins the sessions keep (#96).
+            let locker = Arc::new(VaultLocker::new(credentials.clone(), manager.clone()));
+            // The other places logins wait in: the job plans on screen and
+            // the Files tabs' connections to come.
+            let forgetting = app.handle().clone();
+            locker.on_lock(move || {
+                if let Some(plans) = forgetting.try_state::<JobPlans>() {
+                    plans.lock().forget_for_lock();
+                }
+                if let Some(files) = forgetting.try_state::<files::FileTabs>() {
+                    files.browsers.forget_logins();
+                }
+                // The backups on login, waiting at their question or not.
+                if let Some(configs) = forgetting.try_state::<Configs>() {
+                    configs.1.forget_logins();
+                }
+            });
             app.manage(manager);
             // A key's passphrase the user chose to save in the profile (#121)
             // goes where the profile's secrets go.
@@ -5678,7 +5753,17 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 preferences.log_folder.clone(),
                 preferences.log_file_name.clone(),
             );
+            locker.set_idle_minutes(preferences.vault_lock_minutes);
             app.manage(UserPreferences(Mutex::new(preferences)));
+            app.manage(VaultLock(locker.clone()));
+            // The idle lock (#96): the core says when it is time.
+            let idle = app.handle().clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(IDLE_LOCK_CHECK);
+                if locker.lock_if_idle(Moment::now()) {
+                    let _ = idle.emit(VAULT_CHANGED_EVENT, VaultStatus::Locked);
+                }
+            });
             let program_folder = std::env::current_exe()?
                 .parent()
                 .map(PathBuf::from)
@@ -5846,6 +5931,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             vault_older_file,
             vault_accept_file,
             vault_forget_missing,
+            vault_lock,
+            vault_user_input,
             workspace_open,
             workspace_folder_kind,
             workspace_folder_access,

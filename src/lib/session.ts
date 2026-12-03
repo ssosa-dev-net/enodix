@@ -430,6 +430,9 @@ export interface ReconnectFailure {
   advice: string | null;
   /** A stored password would go to a new address (#93): asked first. */
   confirm?: AddressChanges | null;
+  /** The login is stored and the vault is locked (#96): the master
+   * password is asked first. */
+  locked?: boolean;
 }
 
 /** A reconnect's failure as the closed state shows it. */
@@ -437,6 +440,7 @@ export function reconnectFailure(error: unknown): {
   reason: string;
   advice: string | null;
   confirm: AddressChanges | null;
+  locked: boolean;
 } {
   if (typeof error === "object" && error !== null && "reason" in error) {
     const failure = error as ReconnectFailure;
@@ -444,9 +448,10 @@ export function reconnectFailure(error: unknown): {
       reason: String(failure.reason),
       advice: failure.advice ?? null,
       confirm: failure.confirm ?? null,
+      locked: failure.locked ?? false,
     };
   }
-  return { reason: String(error), advice: null, confirm: null };
+  return { reason: String(error), advice: null, confirm: null, locked: false };
 }
 
 /** What the interface does with a session's events. */

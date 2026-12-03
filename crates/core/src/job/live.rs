@@ -133,8 +133,12 @@ pub struct LiveJobs {
 }
 
 impl LiveJobs {
-    /// Adds a job that has just started; returns its record.
-    pub fn start(&mut self, job: NewLiveJob) -> &LiveJob {
+    /// Adds a job that has just started; returns its record. The record
+    /// keeps the plan to show it, never the logins it runs with: they are
+    /// dropped here ([`JobPlan::forget_logins`], #96), so a job's record
+    /// holds no password however long its tab stays open.
+    pub fn start(&mut self, mut job: NewLiveJob) -> &LiveJob {
+        job.plan.forget_logins();
         self.jobs.push(LiveJob::new(job));
         self.jobs.last().expect("just added")
     }

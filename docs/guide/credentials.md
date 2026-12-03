@@ -229,10 +229,31 @@ back to Credential Manager).
 ### Locking and unlocking
 
 With the vault on, the app asks for the master password when it starts, on an
-unlock screen before anything else. It stays unlocked until you close the
-app; it does not lock itself while you are away. If you cannot remember the
-password, **Start over** on the unlock screen deletes the vault and every
-profile and secret in it, after asking. Your workspaces are not touched.
+unlock screen before anything else. If you cannot remember the password,
+**Start over** on the unlock screen deletes the vault and every profile and
+secret in it, after asking. Your workspaces are not touched.
+
+To lock it again while the app runs, click **Lock** beside "Vault unlocked" in
+the status line, or choose **Lock the vault** in the palette (Ctrl+K). To have
+it lock itself, set **Lock the vault after … minutes without input** under
+Preferences, Security (0, as it starts, is never; time the computer spends
+asleep counts). Locking wipes the master key and the profiles and secrets read
+from the vault from the app's memory, and drops the passwords it keeps to log
+in again later: for session reconnects (telnet and serial login answers and
+the backup on login too; a reconnect made after the lock backs up nothing), for
+the job pre-flights on screen
+(plan the job again), and for Files tabs on devices with SCP only (the tab
+offers **Unlock**). Scripts are told the vault is locked. Your open sessions
+stay connected. When a session ends, its reconnect asks for the master
+password first if its login is a stored profile, and asks for the password
+again if you typed it. **Unlock** in the status line (or **Unlock the vault**
+in the palette) types the master password again.
+
+What a lock does not reach: an open connection keeps the login it logged in
+with until it ends; a job already running finishes its hosts with the logins
+it started with; an `enodix-cli tunnel` chain runs in its own process and
+keeps what it read until it ends. The app does not lock yet when the computer
+locks or sleeps.
 
 ## How scripts get logins
 

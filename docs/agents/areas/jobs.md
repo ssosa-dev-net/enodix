@@ -390,7 +390,19 @@ PlanRefused>` (`Gone`: "this pre-flight is no longer current (the job
 confirmedProduction, parallel?, label }` checks `ready` before and after
   the interpreter check and `forget`s the plan once started;
   `job_plan_forget { plan }`; `Shell::open` (another workspace) clears
-  them. So the production question is enforced by the shell for the plan
+  them. The vault lock (#96) drops them too, through a `VaultLocker::on_lock`
+  hook: `forget_for_lock()` clears the plans and remembers their ids
+  (bounded), so `ready` on one says `PlanRefused::VaultLocked` ("the vault
+  was locked, and this pre-flight's logins with it: plan the job again")
+  rather than `Gone`. A job already running is not touched: it finishes
+  its hosts, queued ones included (`HostWork` wipes its target on drop).
+  A plan worked out while a lock comes is not kept: `KeptPlans::locks()`
+  read before planning, `keep_as_of(kept, as_of)` refuses with
+  `VaultLocked` (the shell's `keep_plan`). `LiveJobs::start` drops the
+  record's logins (`JobPlan::forget_logins`: each host's target, enable
+  secret and lines, wiped; `holds_logins()` says if any is left), so a
+  job's record holds no password however long its tab stays open
+  (`tests/kept_plans.rs`). So the production question is enforced by the shell for the plan
   started, not only by the Start button. Interface: `ShownPlan`
   (`jobs.ts`), `startJob(plan, confirmedProduction, parallel, label)`,
   `forgetPlan`; `JobDraft.shown` (the plan its pre-flight shows;

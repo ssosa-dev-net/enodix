@@ -11,8 +11,8 @@ Credential profiles, named secrets, the vault, the credential agent and the Cred
   owner's scope is not the open workspace's, the profile is gone or no
   longer uses that key file; a profile with a passphrase is left as it is.
   Remembered-until-close passphrases live in memory in
-  `session/passphrase.rs`, not in the store; the vault has no re-lock, so
-  nothing clears them but closing the app. After a save the shell's saver
+  `session/passphrase.rs`, not in the store; locking the vault (#96)
+  forgets them (`forget_key_passphrases`), else closing the app. After a save the shell's saver
   emits `profiles-changed` to every window; `followProfiles()`
   (`profiles.svelte.ts`) refetches on it, and the Credentials view also
   refetches each time it opens (it used to show the list fetched when
@@ -425,6 +425,53 @@ vault-new-repeat`, `[data-vault=change-confirm]`),
   fails one put; a Windows-only test holds the file open so it cannot be
   removed). Smoke: `vaultUpkeep` (after `vault`: change + restart, turn
   off + restart, turn on + profile + restart + start over).
+- Locking the vault while the app runs (#96, `src/credentials/locker.rs`;
+  part 1: on demand and on idle; "when the computer locks or sleeps" is
+  part 2, still open, and goes in the shell behind this API).
+  `ActiveStore::lock()` → `Ok(true)` Unlocked → Locked (the `Vault` is
+  dropped: its `Zeroizing` key and `Body`'s `Drop` wipe), `Ok(false)` if
+  locked already, `NoVault` off, `Missing`. `VaultLocker::new(Arc<ActiveStore>,
+  SessionManager)`: `lock()` = store lock + `SessionManager::forget_logins()`
+  + `forget_key_passphrases()` + every `on_lock(Fn)` hook, run after the
+  store is locked (the shell's: `JobPlans` → `KeptPlans::forget_for_lock`,
+  the Files tabs → `FileBrowsers::forget_logins`); idle:
+  `set_idle_minutes(n)` (0 never, clamped to `MAX_IDLE_LOCK_MINUTES` =
+  1440; resets the wait), `input()` / `input_at(Moment)`,
+  `lock_if_idle(now: Moment)`. `Moment { monotonic: Instant, wall:
+  SystemTime }` (`now()`, `after(d)`): either clock past the wait locks
+  (`Instant` does not count sleep on Linux); a wall clock set back counts
+  as no time.
+  Preference `vault_lock_minutes` (`vaultLockMinutes`, 0 by default).
+  `Profiles::vault_locked()`. The agent needs nothing new: a locked
+  `ActiveStore` already answers `locked`. Shell: `VaultLock` state,
+  `vault_lock` (→ `"locked"`, `VaultFailure` if off), `vault_user_input`,
+  a thread checking `lock_if_idle(Moment::now())` every `IDLE_LOCK_CHECK`
+  (10 s); the interface reports only real input (`userInput.ts`: a window
+  mounting is not input),
+  `adopt_preferences` sets the minutes; `vault_lock`, `vault_unlock` and the
+  idle lock emit `vault-changed` (status) to every window (`onVaultChanged`
+  in `vault.ts`; `followProfiles` refetches on it; `VaultSection` follows
+  it). Reconnects: `sessions.md`. Interface: `window.md`. Tests:
+  `tests/vault_lock.rs` (agent answers locked and again after unlock, off
+  refused, a session stays connected and its reconnect is `VaultLocked`
+  until unlocked, typed and quick-connect passwords asked again by the lock
+  alone, the idle clock and the wall clock, the hooks, a lock during a
+  reconnect's work-out, a remembered key passphrase asked again, a Files
+  tab's SCP login dropped, a telnet host's login answers dropped),
+  `tests/kept_plans.rs` (a plan dropped by the
+  lock refuses as `VaultLocked`), `src-tauri/src/tests/vault_lock.rs` (the
+  commands, `vault-changed`, `ReconnectFailure.locked`; it holds
+  `TestApp::owning_saver` because locking forgets the process's
+  remembered passphrases), `src/lib/VaultLock.test.ts`,
+  `TerminalSession.test.ts` ("a reconnect while the vault is locked"),
+  `FilesTabVaultLock.test.ts`. Smoke: `lockWhileRunning` (inside `vault`,
+  before `vaultUpkeep`; ends by setting the idle minutes in Preferences and
+  reading `vault_lock_minutes` back from `preferences.yaml`). Known limits
+  (in `docs/trust.md`): the copy of a target an open connection's task
+  holds is let go when it ends, not overwritten; a job running at the lock
+  finishes its hosts, queued ones included (`HostWork` wipes its target on
+  drop, no sooner: decided, not an oversight); `enodix-cli tunnel` chains
+  are another process and keep what they read from the agent.
 - Credential agent (#49, `src/credentials/agent.rs`).
   `AgentEndpoint::for_data_folder(dir)`: Windows
   `\\.\pipe\enodix-agent-<24 hex of the lower-cased absolute folder's

@@ -56,6 +56,14 @@ pub struct TypedLogin {
     pub password: String,
 }
 
+impl Drop for TypedLogin {
+    /// The password is overwritten in memory, not only let go (#96).
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.password.zeroize();
+    }
+}
+
 impl fmt::Debug for TypedLogin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TypedLogin")
@@ -162,6 +170,31 @@ impl HostOrigin {
         }
     }
 
+    /// The password of a typed login wiped and dropped (#96: the vault was
+    /// locked): a reconnect asks for it again. Whether there was one.
+    pub(super) fn forget_typed_password(&mut self) -> bool {
+        use zeroize::Zeroize;
+        match &mut self.login {
+            OriginLogin::Typed { login, .. } if !login.password.is_empty() => {
+                login.password.zeroize();
+                login.password.clear();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The telnet or serial login answers dropped (#96: the vault was
+    /// locked; `LoginAnswers` wipes its password and enable secret when
+    /// dropped): a reconnect
+    /// as made answers nothing, one worked out again reads the profile.
+    /// Whether they held a password.
+    pub(super) fn forget_login_answers(&mut self) -> bool {
+        self.login_answers
+            .take()
+            .is_some_and(|answers| answers.has_password() || answers.has_enable_secret())
+    }
+
     /// The transport the session uses.
     pub fn transport(&self) -> Transport {
         match self.login {
@@ -242,6 +275,11 @@ pub enum ReconnectRefused {
     /// confirms it first ([`Profiles::accept_address`]), then reconnects.
     #[error("{0}")]
     AddressToConfirm(AddressChanges),
+    /// The login comes from a credential profile (the host's, or a jump
+    /// host's), and the vault is locked (#96): the user unlocks it first,
+    /// then reconnects.
+    #[error("{name} logs in with a stored credential profile, and the vault is locked")]
+    VaultLocked { name: String },
 }
 
 fn transport_name(transport: &Transport) -> &'static str {
@@ -269,6 +307,9 @@ impl ReconnectRefused {
             Self::AddressToConfirm(_) => "Confirm the new address to send the stored password \
                 there, or connect from the Hosts view with a typed login."
                 .into(),
+            Self::VaultLocked { .. } => {
+                "Type the master password to unlock the vault, then it reconnects.".into()
+            }
             Self::Unusable { .. } => return None,
         })
     }
@@ -377,6 +418,10 @@ impl Reconnection {
         }
         let unusable = |reason| match reason {
             ProfileError::AddressChanged(changes) => ReconnectRefused::AddressToConfirm(changes),
+            // A profile that could not be read because the vault is locked.
+            ProfileError::Store(_) if profiles.vault_locked() => {
+                ReconnectRefused::VaultLocked { name: name.clone() }
+            }
             reason => ReconnectRefused::Unusable {
                 name: name.clone(),
                 reason,
@@ -483,6 +528,17 @@ impl Reconnection {
                             .map_err(unusable)?;
                         // What it was typed beside stays what decides.
                         session.origin.login = origin.login.clone();
+                        if login.password.is_empty() {
+                            // Dropped when the vault was locked (#96).
+                            if let SessionTarget::Ssh(target) = &mut session.target {
+                                target.auth = SshAuth::Prompt;
+                            }
+                            session.note = Some(
+                                "The password typed for this session was dropped when the \
+                                 vault was locked: type it again."
+                                    .into(),
+                            );
+                        }
                         session
                     }
                 }

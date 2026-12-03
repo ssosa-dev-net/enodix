@@ -677,6 +677,51 @@ ConnectionRefused | TimedOut { after, stage } | AuthenticationFailed`
   SFTP from the device: `NoSftp::ClosedBeforeReply`, which leads to the
   SCP fall back), not as a timeout: tried while doing #140, unchanged
   and untested. Not verified on a real device.
+- Logins kept for reconnects, and the vault lock (#96). `Entry` (the
+  manager's record of a session) wipes its target's passwords and key
+  passphrases on drop (`SessionTarget::wipe`), and `reconnect_host` wipes
+  the target it replaces; `TypedLogin` zeroizes its password on drop.
+  `SessionManager::forget_logins()` (called by `VaultLocker::lock`): every
+  entry's `SshAuth::Password` → `Prompt` (username kept), key passphrase →
+  `None`, jump hosts too, and a typed origin's password emptied
+  (`HostOrigin::forget_typed_password`), and a telnet or serial origin's
+  `LoginAnswers` (#131) dropped (`HostOrigin::forget_login_answers`; its
+  `Drop` wipes the password and, with `enter_enable`, the enable secret), so a reconnect as made answers nothing and
+  one worked out again is `VaultLocked`; returns how many held one. Open
+  connections are not touched. `Reconnection::work_out*`: a
+  `ProfileError::Store` while `Profiles::vault_locked()` →
+  `ReconnectRefused::VaultLocked { name }` (advice: the master password);
+  a typed origin with an empty password reconnects with `Prompt` and a note
+  ("dropped when the vault was locked"). Shell: `ReconnectFailure.locked`;
+  the pane asks with `VaultUnlockCard` and reconnects after the unlock
+  (`window.md`). An automatic reconnect refused so shows the same card.
+  The race between working a reconnect out (reading the profile) and
+  `reconnect_host` keeping the target is closed by a lock generation:
+  `logins_generation()` read before the work-out, then
+  `reconnect_host_as_of(.., as_of)`, which checks it under the sessions
+  lock (`forget_logins` bumps it under the same lock) and on a mismatch
+  wipes the new target and returns `SessionError::VaultLocked` (shell:
+  `ReconnectFailure.locked`). `reconnect_host` is the unchecked form.
+  The same check guards a new session: `open_with_as_of` and
+  `open_host_as_of` (the shell's `session_open` reads the generation
+  before working the target out). `forget_logins` also takes each entry's
+  `options.when_connected` (the backup on login: its `HostWork` holds the
+  profile target and enable secret), so a reconnect made as before backs
+  up nothing; one worked out again plans a new backup, which reads
+  nothing from a locked vault. The backup's own clones (the connection's,
+  a backup waiting at its question) keep its logins out of its `HostWork`
+  in a `Secrets` shared by every clone and held (weakly) by the
+  `LoginBackupGate`: `LoginBackupGate::forget_logins()` (the shell's lock
+  hook) wipes them, drops every waiting question and marks them
+  forgotten. A backup checks before asking, after the answer and just
+  before it runs (when the logins go into its work) that it was not
+  forgotten and that `ConnectedSession::vault_locked_since_connecting()`
+  (the generation the connection started with) is false; otherwise it
+  reports `Failed { reason: BACKUP_VAULT_LOCKED }` and sends nothing.
+  Tests: `tests/login_backup.rs`
+  (`a_lock_drops_the_backup_on_login_with_the_sessions_login`,
+  `a_backup_waiting_at_its_question_is_dropped_by_a_lock`,
+  `back_up_answered_after_a_lock_is_refused`), `tests/vault_lock.rs`.
 - Reconnecting a host with what it has now (#130, `session/origin.rs`;
   findings 11 and 13 of #116). A session to a workspace host is opened
   from `Profiles::host_session(id, HostWay::Ssh { typed } | Telnet |

@@ -32,6 +32,7 @@
   } from "./lib/SessionMenu.svelte";
   import SnippetVariables from "./lib/SnippetVariables.svelte";
   import StatusLine from "./lib/StatusLine.svelte";
+  import { followUserInput } from "./lib/userInput";
   import ButtonBar from "./lib/ButtonBar.svelte";
   import TerminalSession from "./lib/TerminalSession.svelte";
   import {
@@ -110,6 +111,9 @@
   }
 
   /** The tabs and panes, as the core keeps them; null until taken. */
+  // The idle lock of the vault (#96) counts this window's input too.
+  followUserInput();
+
   let layout = $state<Layout | null>(null);
   /** Each tab's session, by tab id. */
   let sessions = $state<Record<TabId, WindowSession>>({});

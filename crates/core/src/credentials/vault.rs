@@ -1536,6 +1536,27 @@ impl ActiveStore {
         }
     }
 
+    /// Locks the unlocked vault again (#96): its key and every profile and
+    /// secret read from it are wiped from memory (dropped, overwritten), and
+    /// from now on every store call is refused as locked, the credential
+    /// agent's included, until [`Self::unlock`]. Whether it was unlocked: a
+    /// locked vault stays locked (`Ok(false)`); with the vault off or its
+    /// file missing there is nothing to lock.
+    pub fn lock(&self) -> Result<bool, VaultError> {
+        self.notice_vault_turned_on();
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        match *state {
+            State::Off => Err(VaultError::NoVault),
+            State::Missing => Err(self.missing()),
+            State::Locked => Ok(false),
+            State::Unlocked(_) => {
+                // The vault (key and body) is wiped as it is dropped here.
+                *state = State::Locked;
+                Ok(true)
+            }
+        }
+    }
+
     /// Moves into `vault` whatever the keychain holds that it lacks, and
     /// empties the keychain: all under the lock, so that no other copy
     /// turns the vault off (filling the keychain) in between.

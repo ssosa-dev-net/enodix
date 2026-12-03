@@ -483,11 +483,19 @@ pub trait Connect: Send + Sync + 'static {
     fn no_sftp(&self) -> Option<NoSftp> {
         None
     }
+
+    /// Wipes and drops the login it connects with (#96: the vault was
+    /// locked); its later connections are refused. Nothing by default.
+    fn forget_login(&self) {}
 }
 
 impl Connect for Scp {
     fn no_sftp(&self) -> Option<NoSftp> {
         Some(Scp::no_sftp(self))
+    }
+
+    fn forget_login(&self) {
+        Scp::forget_login(self);
     }
 
     fn connect(&self) -> Connecting<'_> {
@@ -584,6 +592,14 @@ impl Link {
         match (&self.inner, &other.inner) {
             (LinkInner::Scp(this), LinkInner::Scp(other)) => Arc::ptr_eq(this, other),
             _ => false,
+        }
+    }
+
+    /// Wipes and drops the login an SCP link connects with (#96); an SFTP
+    /// link's connection is open and stays so.
+    pub(super) fn forget_login(&self) {
+        if let LinkInner::Scp(connect) = &self.inner {
+            connect.forget_login();
         }
     }
 
@@ -785,6 +801,24 @@ impl Transfers {
             entry.generation += 1;
         }
         self.pump(host);
+    }
+
+    /// Drops the logins the hosts' links keep for later connections (#96:
+    /// the vault was locked): an SCP link's transfers are refused from now
+    /// on ([`super::VAULT_LOCKED_LOGIN`]) until the host gets a new link.
+    /// Connections open now (SFTP, a transfer running) go on.
+    pub fn forget_logins(&self) {
+        let links: Vec<Link> = {
+            let state = self.state.lock().unwrap();
+            state
+                .hosts
+                .values()
+                .filter_map(|host| host.link.clone())
+                .collect()
+        };
+        for link in links {
+            link.forget_login();
+        }
     }
 
     /// Whether `host` has a link that is not known to be lost. Without

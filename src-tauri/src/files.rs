@@ -47,6 +47,8 @@ pub(super) async fn files_open(
     if calling_window(&window)? != WindowId::MAIN {
         return Err("the Files tab opens in the main window".into());
     }
+    // A lock while the login is read keeps nothing of it (#96).
+    let as_of = files.browsers.locks();
     let (target, moves) = with_open_profiles(&shell, |profiles| {
         // Before the target, which keeps a key login's new address (#93):
         // the host-key card says it.
@@ -72,7 +74,7 @@ pub(super) async fn files_open(
             .unwrap_or_default();
         (start, platform, check)
     };
-    let (id, mut events) = files.browsers.open_checking(
+    let (id, mut events) = files.browsers.open_checking_as_of(
         host.as_str(),
         target,
         files.known_hosts.clone(),
@@ -80,6 +82,7 @@ pub(super) async fn files_open(
         platform.as_ref(),
         check,
         moves,
+        as_of,
     );
     tauri::async_runtime::spawn(async move {
         while let Some(event) = events.recv().await {

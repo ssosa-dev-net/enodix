@@ -9,7 +9,8 @@ use enodix_core::credentials::{
     CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
 };
 use enodix_core::job::{
-    self, GuardAnswer, JobStep, JobTarget, KeptPlan, KeptPlans, PlanRefused, MAX_KEPT_PLANS,
+    self, GuardAnswer, JobEvent, JobReport, JobStep, JobTarget, KeptPlan, KeptPlans, LiveJobs,
+    NewLiveJob, PlanRefused, MAX_KEPT_PLANS,
 };
 use enodix_core::workspace::{HostId, Workspace};
 use tempfile::TempDir;
@@ -279,4 +280,79 @@ fn a_job_without_a_guarded_line_needs_no_such_yes() {
             },
         )
         .is_ok());
+}
+
+/// #96: locking the vault drops the plans on screen with the logins they
+/// hold; a Start of one says the vault was locked and asks to plan again,
+/// and a plan made after the lock starts as usual.
+#[test]
+fn a_lock_drops_the_plans_and_their_start_says_so() {
+    let (_temp, workspace, store) = workspace();
+    let mut plans = KeptPlans::new();
+    let before = plans.keep(kept(&workspace, &store, "Lab"));
+
+    assert_eq!(plans.forget_for_lock(), 1);
+
+    assert_eq!(plans.len(), 0);
+    let refused = plans.ready(before, &[], ANSWERED).unwrap_err();
+    assert_eq!(refused, PlanRefused::VaultLocked);
+    assert!(
+        refused.to_string().contains("plan the job again"),
+        "{refused}"
+    );
+    let after = plans.keep(kept(&workspace, &store, "Lab"));
+    assert!(plans.ready(after, &[], ANSWERED).is_ok());
+}
+
+/// A plan worked out just before a lock is not kept after it: its keeping
+/// is refused, as its start would be (#96).
+#[test]
+fn a_plan_worked_out_before_a_lock_is_not_kept_after_it() {
+    let (_temp, workspace, store) = workspace();
+    let mut plans = KeptPlans::new();
+    let as_of = plans.locks();
+    let worked_out = kept(&workspace, &store, "Lab");
+
+    plans.forget_for_lock();
+
+    assert_eq!(
+        plans.keep_as_of(worked_out, as_of),
+        Err(PlanRefused::VaultLocked)
+    );
+    assert!(plans.is_empty());
+    let as_of = plans.locks();
+    assert!(plans
+        .keep_as_of(kept(&workspace, &store, "Lab"), as_of)
+        .is_ok());
+}
+
+/// The record of a started job shows it, and holds none of the logins it
+/// runs with: neither while it runs nor once it has ended (#96).
+#[test]
+fn a_started_jobs_record_holds_no_login() {
+    let (_temp, workspace, store) = workspace();
+    let planned = kept(&workspace, &store, "Lab");
+    assert!(planned.plan.holds_logins());
+    let mut live = LiveJobs::default();
+
+    live.start(NewLiveJob {
+        id: 1,
+        workspace: "lab".into(),
+        run: "run-1".into(),
+        label: "Lab".into(),
+        target: planned.target.clone(),
+        plan: planned.plan.clone(),
+    });
+    live.record(
+        1,
+        &JobEvent::Finished(JobReport {
+            hosts: Vec::new(),
+            file: None,
+        }),
+    );
+
+    let record = live.job(1).unwrap();
+    assert!(record.finished);
+    assert_eq!(record.plan.hosts.len(), planned.plan.hosts.len());
+    assert!(!record.plan.holds_logins());
 }

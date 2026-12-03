@@ -45,6 +45,9 @@ export interface Preferences {
   reconnectRestoredTabs: boolean;
   /** Look for a newer version at start (off: no connection on its own). */
   checkForUpdates: boolean;
+  /** Minutes without input after which the vault locks itself (#96);
+   * 0: never. */
+  vaultLockMinutes: number;
   /** The side view the rail selected; `leftPanelWidth` is its width and
    * `leftPanelHidden` whether it is folded away. */
   sideView: SideView;
@@ -127,6 +130,7 @@ export const preferences = $state({
     guardOutsideProduction: true,
     reconnectRestoredTabs: false,
     checkForUpdates: true,
+    vaultLockMinutes: 0,
     sideView: "hosts",
     leftPanelWidth: PANEL_WIDTHS.left,
     leftPanelHidden: false,

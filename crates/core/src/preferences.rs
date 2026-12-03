@@ -298,6 +298,9 @@ pub struct Preferences {
     /// The app looks for a newer release once at start (see
     /// [`crate::update`]). Off, it makes no connection on its own.
     pub check_for_updates: bool,
+    /// Minutes without input after which the vault locks itself (#96),
+    /// `0..=MAX_IDLE_LOCK_MINUTES`; 0 (as it starts): never.
+    pub vault_lock_minutes: u32,
     /// The side view the rail shows (`left_panel_width` is its width and
     /// `left_panel_hidden` whether it is folded away).
     pub side_view: SideView,
@@ -373,6 +376,7 @@ impl Default for Preferences {
             guard_outside_production: true,
             reconnect_restored_tabs: false,
             check_for_updates: true,
+            vault_lock_minutes: 0,
             side_view: SideView::Hosts,
             left_panel_width: DEFAULT_LEFT_PANEL_WIDTH,
             left_panel_hidden: false,
@@ -432,6 +436,8 @@ impl Preferences {
                 .unwrap_or(defaults.reconnect_restored_tabs),
             check_for_updates: read(&mapping, "check_for_updates")
                 .unwrap_or(defaults.check_for_updates),
+            vault_lock_minutes: read_number(&mapping, "vault_lock_minutes", u32::MAX)
+                .unwrap_or(defaults.vault_lock_minutes),
             side_view: read(&mapping, "side_view").unwrap_or(defaults.side_view),
             left_panel_width: read_number(&mapping, "left_panel_width", u16::MAX)
                 .unwrap_or(defaults.left_panel_width),
@@ -501,6 +507,7 @@ impl Preferences {
             preferences.reconnect_restored_tabs.into(),
         );
         put("check_for_updates", preferences.check_for_updates.into());
+        put("vault_lock_minutes", preferences.vault_lock_minutes.into());
         put(
             "side_view",
             serde_norway::to_value(preferences.side_view).map_err(io::Error::other)?,
@@ -564,6 +571,9 @@ impl Preferences {
     pub fn normalized(mut self) -> Self {
         self.font_size = self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         self.scrollback = self.scrollback.min(MAX_SCROLLBACK);
+        self.vault_lock_minutes = self
+            .vault_lock_minutes
+            .min(crate::credentials::MAX_IDLE_LOCK_MINUTES);
         self.left_panel_width = self
             .left_panel_width
             .clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);

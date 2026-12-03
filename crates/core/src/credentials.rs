@@ -37,6 +37,7 @@ use crate::workspace::{Folder, HostId, JumpChainError, Protocol, ResolvedHost, W
 mod access;
 mod agent;
 mod keychain;
+mod locker;
 mod places;
 mod secrets;
 mod vault;
@@ -51,6 +52,7 @@ pub use agent::{
     AgentEndpoint, AgentError, AgentServer, AgentStore, HostCredentials, NamedSecret, AGENT_SOCKET,
 };
 pub use keychain::{CopiedEntries, KeychainStore, RemovedEntries};
+pub use locker::{Moment, VaultLocker, MAX_IDLE_LOCK_MINUTES};
 pub use places::{
     AddressChange, AddressChanges, FolderAccess, LoginPlace, LoginPlaces, LoginWay,
     FILE_NAME as LOGIN_PLACES_FILE,
@@ -661,6 +663,12 @@ impl<'a> Profiles<'a> {
     /// The workspace whose profiles these are.
     pub fn workspace(&self) -> &'a Workspace {
         self.workspace
+    }
+
+    /// Whether the profiles are kept in a vault that is locked now (#96):
+    /// nothing stored can be read until it is unlocked.
+    pub fn vault_locked(&self) -> bool {
+        self.store.vault_status() == VaultStatus::Locked
     }
 
     /// The stored profiles, by name ignoring case.

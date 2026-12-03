@@ -28,7 +28,7 @@
 //! [`SessionEvent::Backup`]: crate::session::SessionEvent::Backup
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -39,7 +39,7 @@ use crate::approvals::{Approvals, LoginBackupKey};
 use crate::configs::{ConfigStore, GitOutcome, SaveOutcome};
 use crate::credentials::{HostLogin, Profiles};
 use crate::platform::PlatformInUse;
-use crate::session::{ConnectedSession, SessionId, SshAuth, WhenConnected};
+use crate::session::{ConnectedSession, SessionId, SshAuth, SshTarget, WhenConnected};
 use crate::workspace::{HostId, Protocol, Workspace};
 
 /// How often a backup waiting for its question's answer looks whether its
@@ -144,7 +144,26 @@ pub enum LoginBackupDecision {
 pub struct LoginBackupGate {
     approvals: Approvals,
     waiting: Arc<Mutex<HashMap<SessionId, oneshot::Sender<LoginBackupDecision>>>>,
+    /// The logins of every backup planned through it that is still
+    /// around, for [`Self::forget_logins`].
+    held: Arc<Mutex<Vec<Weak<Mutex<Secrets>>>>>,
 }
+
+/// The logins a backup on login runs with, shared by its clones (the
+/// session's, its connection's, a running backup's) so that a lock wipes
+/// them all at once (#96).
+#[derive(Default)]
+struct Secrets {
+    /// The profile target for a second connection.
+    target: Option<SshTarget>,
+    enable_secret: Option<EnableSecret>,
+    /// Dropped for a lock: the backup does not run any more.
+    forgotten: bool,
+}
+
+/// Why a backup on login did not run after the vault was locked (#96).
+pub const BACKUP_VAULT_LOCKED: &str =
+    "the vault is locked, and the backup's login with it: it did not run; unlock the vault and reconnect to back up";
 
 /// [`LoginBackupGate::decide`] for a session whose backup asks nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -159,7 +178,33 @@ impl LoginBackupGate {
         Self {
             approvals,
             waiting: Arc::default(),
+            held: Arc::default(),
         }
+    }
+
+    /// Drops what every backup planned through it holds (#96: the vault
+    /// was locked): their logins are wiped, a question still waiting goes
+    /// unanswered, and none of them runs from then on
+    /// ([`BACKUP_VAULT_LOCKED`]).
+    pub fn forget_logins(&self) {
+        self.lock().clear();
+        let held: Vec<_> =
+            std::mem::take(&mut *self.held.lock().unwrap_or_else(PoisonError::into_inner));
+        for secrets in held.iter().filter_map(Weak::upgrade) {
+            let mut secrets = secrets.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(mut target) = secrets.target.take() {
+                target.wipe();
+            }
+            secrets.enable_secret = None;
+            secrets.forgotten = true;
+        }
+    }
+
+    /// Keeps `secrets` for [`Self::forget_logins`].
+    fn hold(&self, secrets: &Arc<Mutex<Secrets>>) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.retain(|kept| kept.strong_count() > 0);
+        held.push(Arc::downgrade(secrets));
     }
 
     /// The approvals it reads.
@@ -196,6 +241,8 @@ pub struct LoginBackup {
     /// What its approval covers.
     key: LoginBackupKey,
     gate: LoginBackupGate,
+    /// Its logins, out of `host`'s work until it runs.
+    secrets: Arc<Mutex<Secrets>>,
 }
 
 impl std::fmt::Debug for LoginBackup {
@@ -252,6 +299,12 @@ impl LoginBackup {
                 .filter(|target| crate::session::key_needing_passphrase(target).is_none()),
             SessionLogin::Typed => None,
         };
+        let secrets = Arc::new(Mutex::new(Secrets {
+            target,
+            enable_secret,
+            forgotten: false,
+        }));
+        gate.hold(&secrets);
         let key = LoginBackupKey {
             workspace: workspace_id.clone(),
             host: id.to_string(),
@@ -259,10 +312,11 @@ impl LoginBackup {
             port: host.settings.port.as_ref().map_or(22, |port| port.value),
             profile: profile.clone(),
         };
+        // Its logins stay in `secrets` until it runs.
         let work = HostWork {
-            target,
+            target: None,
             profile,
-            enable_secret,
+            enable_secret: None,
             prompt: definition.prompt.clone(),
             privilege_command: given(&definition.privilege_command),
             privilege_prompt: given(&definition.privilege_prompt),
@@ -315,6 +369,7 @@ impl LoginBackup {
             key,
             platform,
             gate: gate.clone(),
+            secrets,
         })
     }
 
@@ -339,6 +394,16 @@ impl LoginBackup {
         &self.key
     }
 
+    fn secrets(&self) -> std::sync::MutexGuard<'_, Secrets> {
+        self.secrets.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the vault was locked since `session` started connecting, or
+    /// its logins were dropped (#96): then it does not run.
+    fn locked(&self, session: &ConnectedSession) -> bool {
+        self.secrets().forgotten || session.vault_locked_since_connecting()
+    }
+
     /// Whether it may run without asking, as the approvals are now.
     fn approved(&self) -> bool {
         let approvals = self.gate.approvals();
@@ -354,11 +419,12 @@ impl LoginBackup {
             .flatten()
             .cloned()
             .collect();
+        let has_enable_secret = self.secrets().enable_secret.is_some();
         let enable_secret_of = work
-            .enable_secret
-            .as_ref()
-            .filter(|_| work.privilege_command.is_some() && work.privilege_prompt.is_some())
-            .and(work.profile.clone());
+            .profile
+            .clone()
+            .filter(|_| has_enable_secret)
+            .filter(|_| work.privilege_command.is_some() && work.privilege_prompt.is_some());
         LoginBackupQuestion {
             name: self.host.name.clone(),
             commands,
@@ -421,10 +487,24 @@ impl LoginBackup {
 
 impl WhenConnected for LoginBackup {
     fn connected(&self, session: ConnectedSession) {
-        let backup = self.clone();
+        let mut backup = self.clone();
         tokio::spawn(async move {
+            let refused = |session: &ConnectedSession| {
+                session.report_backup(LoginBackupOutcome::Failed {
+                    reason: BACKUP_VAULT_LOCKED.into(),
+                });
+            };
+            if backup.locked(&session) {
+                return refused(&session);
+            }
             if !backup.approved() {
-                match backup.ask(&session).await {
+                let decision = backup.ask(&session).await;
+                // A lock while it asked: whatever the answer, it does not
+                // run.
+                if backup.locked(&session) {
+                    return refused(&session);
+                }
+                match decision {
                     Some(LoginBackupDecision::Always) => {
                         if let Err(reason) = backup.approve() {
                             session.report_backup(LoginBackupOutcome::NotKept { reason });
@@ -436,6 +516,20 @@ impl WhenConnected for LoginBackup {
                     }
                     None => return,
                 }
+            }
+            // Its logins go into the work only now, after the last check;
+            // they are wiped with it when it ends.
+            {
+                let secrets = backup
+                    .secrets
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if secrets.forgotten || session.vault_locked_since_connecting() {
+                    drop(secrets);
+                    return refused(&session);
+                }
+                backup.host.work.target = secrets.target.clone();
+                backup.host.work.enable_secret = secrets.enable_secret.clone();
             }
             session.report_backup(LoginBackupOutcome::Started);
             let host_id = backup.host.id.clone();

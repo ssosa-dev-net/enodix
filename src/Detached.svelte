@@ -9,6 +9,7 @@
   import RunView from "./lib/RunView.svelte";
   import ConfigHistory from "./lib/ConfigHistory.svelte";
   import { startLiveJobs } from "./lib/jobs.svelte";
+  import { followUserInput } from "./lib/userInput";
   import {
     inventory,
     setWorkspace,
@@ -26,6 +27,9 @@
   import { dockBack, type DetachedView } from "./lib/windows";
   import { findHost } from "./lib/workspace";
   import WindowControls from "./lib/WindowControls.svelte";
+
+  // The idle lock of the vault (#96) counts this window's input too.
+  followUserInput();
 
   interface Props {
     /** What it shows. */

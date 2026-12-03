@@ -788,6 +788,35 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   closed while its link still connects refuses what is asked from then
   on, with the unattended reasons. The file job keeps `Link::scp(scp)`:
   `Scp`'s own `Connect` is unattended, unchanged.
+- The vault lock (#96) drops the SCP logins: `Scp` keeps its target behind
+  a `Mutex` and wipes it on drop; `Scp::forget_login()` wipes the
+  password (and key passphrase), sets it to `Prompt`, and marks it
+  forgotten (`login_forgotten()`), after which every connect, attended or
+  not, fails with `ConnectError::VaultLocked`, whose text is
+  `VAULT_LOCKED_LOGIN` ("the vault was locked, and the login kept for
+  these transfers with it: unlock it and connect again"). `Connect` has a
+  default no-op `forget_login`; `Transfers::forget_logins()` and
+  `FileBrowsers::forget_logins()` (the slots' links, then the engine's;
+  the browser sends `BrowserEvent::Lost { reason: VAULT_LOCKED_LOGIN }`)
+  are called by the shell's `VaultLocker::on_lock` hook. An open SFTP
+  connection is left connected, as sessions are. A browser still logging
+  in at a lock (`FileBrowsers` counts its locks, `forget_logins` bumps
+  the count first; each browser keeps the count it opened with): once the
+  login is made it closes the connection and fails with
+  `VAULT_LOCKED_WHILE_LOGGING_IN`; an SCP fall back that sees a lock
+  starts its `Scp` forgotten before the link is handed out, and a lock
+  while the link was being kept forgets it after (test:
+  `a_files_tab_logging_in_at_a_lock_keeps_nothing`; the fall back's own
+  window cannot be timed through the public API, so it has no test).
+  The shell's `files_open` reads `FileBrowsers::locks()` before the
+  profile target and opens with `open_checking_as_of(.., as_of)`
+  (`a_files_tab_whose_login_was_read_before_a_lock_keeps_nothing`). Interface: `FilesTab`
+  drops the login it typed on `vault-changed` "locked" and, while
+  `profiles.vault` is locked and the tab is lost, failed or transfer-only,
+  shows `[data-files-vault-locked]` with `[data-files-action=unlock]`
+  (a window `VaultUnlockCard`, then Reconnect). Tests:
+  `tests/vault_lock.rs` (`a_files_tabs_scp_login_is_dropped_on_lock`),
+  `src/lib/FilesTabVaultLock.test.ts`.
 - Known limits of the tab's transfers (#106): a host renamed while its tab is open
   keeps its transfers under the old id until the tab closes (they are
   closed by the ids the tab opened with); the main window's Destroyed
