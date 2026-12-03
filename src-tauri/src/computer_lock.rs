@@ -270,7 +270,9 @@ mod os {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use zbus::blocking::proxy::{Builder, SignalIterator};
     use zbus::blocking::{Connection, Proxy};
+    use zbus::proxy::CacheProperties;
     use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
     use super::{session_properties_event, ComputerEvent, Notify, LOGIND_SESSION};
@@ -312,7 +314,9 @@ mod os {
     }
 
     /// Connects and listens, each stream on its own thread. Where the
-    /// end of any stream is told.
+    /// end of any stream is told. Every subscription is made before any
+    /// thread starts: one refused leaves nothing running (the caller tries
+    /// again every few seconds).
     fn listen(notify: &Arc<Notify>) -> Result<Receiver<()>, String> {
         let bus = Connection::system().map_err(|error| format!("no system bus ({error})"))?;
         let manager = Proxy::new(&bus, LOGIND, MANAGER_PATH, MANAGER)
@@ -320,6 +324,15 @@ mod os {
         let sleeping = manager
             .receive_signal("PrepareForSleep")
             .map_err(|error| format!("logind's sleep signal ({error})"))?;
+        let session = match own_session(&manager) {
+            Some(path) => Some(session_streams(&bus, path)?),
+            None => {
+                eprintln!(
+                    "the computer locking is not watched, only sleep: this process is in no                      logind session"
+                );
+                None
+            }
+        };
         let (ends, ended) = mpsc::channel();
         let told = notify.clone();
         on_thread("computer-sleep", ends.clone(), move || {
@@ -330,29 +343,15 @@ mod os {
                 }
             }
         })?;
-        let Some(path) = own_session(&manager) else {
-            eprintln!(
-                "the computer locking is not watched, only sleep: this process is in no \
-                 logind session"
-            );
+        let Some((session, locking, changes)) = session else {
             return Ok(ended);
         };
-        let session = Proxy::new(&bus, LOGIND, path.clone(), LOGIND_SESSION)
-            .map_err(|error| format!("the session ({error})"))?;
-        let locking = session
-            .receive_signal("Lock")
-            .map_err(|error| format!("the session's lock ({error})"))?;
         let told = notify.clone();
         on_thread("computer-lock", ends.clone(), move || {
             for _ in locking {
                 told(ComputerEvent::Locked);
             }
         })?;
-        let changes = Proxy::new(&bus, LOGIND, path, PROPERTIES)
-            .and_then(|properties| {
-                properties.receive_signal_with_args("PropertiesChanged", &[(0, LOGIND_SESSION)])
-            })
-            .map_err(|error| format!("the session's properties ({error})"))?;
         let told = notify.clone();
         on_thread("computer-locked-hint", ends, move || {
             for signal in changes {
@@ -365,7 +364,8 @@ mod os {
                 };
                 let hint = match changed.get(LOCKED_HINT) {
                     Some(value) => bool::try_from(value).ok(),
-                    // Only said to have changed: read it.
+                    // Only said to have changed: read it (never a cached
+                    // value: the proxy caches nothing).
                     None if invalidated.iter().any(|name| name == LOCKED_HINT) => {
                         session.get_property::<bool>(LOCKED_HINT).ok()
                     }
@@ -377,6 +377,36 @@ mod os {
             }
         })?;
         Ok(ended)
+    }
+
+    /// The session at `path` (a proxy that caches no property), its `Lock`
+    /// signals and its `PropertiesChanged` of the session interface.
+    fn session_streams(
+        bus: &Connection,
+        path: OwnedObjectPath,
+    ) -> Result<
+        (
+            Proxy<'static>,
+            SignalIterator<'static>,
+            SignalIterator<'static>,
+        ),
+        String,
+    > {
+        let session = Builder::<Proxy<'static>>::new(bus)
+            .destination(LOGIND)
+            .and_then(|builder| builder.path(path.clone()))
+            .and_then(|builder| builder.interface(LOGIND_SESSION))
+            .and_then(|builder| builder.cache_properties(CacheProperties::No).build())
+            .map_err(|error| format!("the session ({error})"))?;
+        let locking = session
+            .receive_signal("Lock")
+            .map_err(|error| format!("the session's lock ({error})"))?;
+        let changes = Proxy::new(bus, LOGIND, path, PROPERTIES)
+            .and_then(|properties| {
+                properties.receive_signal_with_args("PropertiesChanged", &[(0, LOGIND_SESSION)])
+            })
+            .map_err(|error| format!("the session's properties ({error})"))?;
+        Ok((session, locking, changes))
     }
 
     /// Runs `listening` on a thread named `name`, telling `ends` when it
