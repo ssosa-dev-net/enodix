@@ -17,9 +17,9 @@ use crate::enrich::CollectedFacts;
 use crate::files::Hashes;
 use crate::logging::PlainText;
 use crate::session::{
-    AgentForwardingDecision, CloseReason, HostKeyDecision, HostKeyQuestion, LoginPrompt, OpenError,
-    SessionEvent, SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshTarget,
-    TerminalSize,
+    AgentForwardingDecision, CloseReason, HostKeyDecision, HostKeyQuestion, HostSession,
+    LoginPrompt, OpenError, OpenOptions, SessionEvent, SessionEvents, SessionId, SessionManager,
+    SessionState, SessionTarget, SshTarget, TerminalSize,
 };
 use crate::workspace::HostId;
 
@@ -498,6 +498,14 @@ struct HostRunner {
     session: Option<SessionId>,
     /// The line last sent, trimmed: a pager line is never the echo of it.
     last_sent: String,
+    /// The host logs in by the session's answers to the device's own
+    /// questions (telnet, #134): before the first prompt, a password
+    /// question is the login's, the session's to answer, not the job's.
+    answered_login: bool,
+    /// The password the session answers the login with (telnet, #134),
+    /// until the first prompt: what a device that echoes it shows is kept
+    /// as [`HIDDEN_SECRET`].
+    login_secret: Option<EnableSecret>,
 }
 
 /// How long a pager line must stay the last thing shown before it is
@@ -697,6 +705,8 @@ impl HostRunner {
             watch: None,
             session: None,
             last_sent: String::new(),
+            answered_login: false,
+            login_secret: None,
         }
     }
 
@@ -801,6 +811,16 @@ impl HostRunner {
             Ok(patterns) => patterns,
             Err(reason) => return failed(reason),
         };
+        self.answered_login = matches!(open, Open::Connect) && work.console.is_some();
+        if self.answered_login {
+            self.login_secret = work
+                .console
+                .as_ref()
+                .and_then(|console| console.origin.login_answers())
+                .and_then(|answers| answers.password())
+                .filter(|password| !password.trim().is_empty())
+                .map(|password| EnableSecret(password.to_string()));
+        }
         self.state(HostState::Connecting);
         if let Err(reason) = self.open(host, session, open).await {
             return failed(reason);
@@ -812,7 +832,10 @@ impl HostRunner {
         self.session = Some(id);
         self.state(HostState::Running);
 
-        match self.wait_for(events, &patterns, false, Expect::First).await {
+        let first = self.wait_for(events, &patterns, false, Expect::First).await;
+        // The login is over: what the device shows from now is its own.
+        self.login_secret = None;
+        match first {
             Ok(Shown::Prompt) => {}
             // A password question before the first prompt is the login's
             // (a second login in-band), never the privilege command's.
@@ -824,6 +847,12 @@ impl HostRunner {
             }
             Err(error) => {
                 return failed(match error {
+                    NoPrompt::TimedOut if self.answered_login => format!(
+                        "no prompt after logging in: the device showed nothing more for {}, and its last line is {:?} (were its login questions answered from the credential profile, and does the platform {}'s prompt pattern match?)",
+                        span(self.options.command_timeout),
+                        self.text.current_line().trim(),
+                        host.platform
+                    ),
                     NoPrompt::TimedOut => format!(
                         "no prompt after logging in: the device showed nothing more for {} (does the platform {}'s prompt pattern match?)",
                         span(self.options.command_timeout),
@@ -1161,6 +1190,22 @@ impl HostRunner {
                 .open(SessionTarget::Ssh(target), JOB_TERMINAL_SIZE)
         };
         let Open::Channel { of } = open else {
+            if let Some(console) = &host.work.console {
+                // Logged in by the session's answers to the device's
+                // questions, never logged, never asking (#134).
+                let telnet = HostSession {
+                    target: SessionTarget::Telnet(console.target.clone()),
+                    origin: console.origin.clone(),
+                    login: super::SessionLogin::Typed,
+                    note: None,
+                };
+                let (id, events) = session.insert(self.manager.open_host(
+                    telnet,
+                    JOB_TERMINAL_SIZE,
+                    OpenOptions::default(),
+                ));
+                return self.connect(*id, events).await;
+            }
             let Some(target) = &host.work.target else {
                 return Err("there is nothing to connect it with".into());
             };
@@ -1378,6 +1423,10 @@ impl HostRunner {
         if let Some(settle) = settle {
             return Some((Shown::Prompt, settle));
         }
+        // The login's password question, which the session answers.
+        if expect == Expect::First && self.answered_login {
+            return None;
+        }
         patterns
             .privilege_prompt
             .as_ref()
@@ -1401,7 +1450,10 @@ impl HostRunner {
             return;
         }
         // Complete lines: an echoed secret is whole in one of them.
-        if let Some(secret) = &self.typed_secret {
+        for secret in [&self.typed_secret, &self.login_secret]
+            .into_iter()
+            .flatten()
+        {
             if text.contains(&secret.0) {
                 text = text.replace(&secret.0, HIDDEN_SECRET);
             }

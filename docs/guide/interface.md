@@ -120,7 +120,9 @@ it, and the terminals in tabs and split panes.
   its own pre-flight lists, after its own production question. A
   pre-flight that is no longer current (another workspace was opened, or
   many jobs were planned since) refuses to start and offers Plan again.
-  Pre-flight also warns of a host whose host key the app has not trusted
+  In a snippet or backup job, a host reached over telnet is marked
+  **telnet (unencrypted)** in its
+  row. Pre-flight also warns of a host whose host key the app has not trusted
   yet, the device's or a jump host's on the way (every kind of job;
   for a script or fill-in job only hosts behind a jump host, which its
   tunnel reaches): the host stays in the list with the key named and "the

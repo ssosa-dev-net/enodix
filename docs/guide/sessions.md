@@ -967,8 +967,9 @@ and a serial line send what the terminal does, the keypad included. The Backspac
 - Telnet sends everything, passwords included, in the clear. Behind a jump
   host it goes through the jump host's SSH connection, so only the leg from
   the jump host to the device is in the clear; the **Unencrypted** marker
-  stays on. Jobs and scripts still do not reach telnet hosts behind a jump
-  host.
+  stays on. Snippet jobs and config backups reach telnet hosts behind a
+  jump host the same way ([Jobs](jobs.md#telnet-hosts)); scripts still do
+  not.
 - Session logs are plain text and not encrypted. They can hold secrets a
   device prints.
 - A session cannot move to another window while it is connecting, while a

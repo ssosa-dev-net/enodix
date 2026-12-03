@@ -292,16 +292,11 @@ async fn pre_flight_lists_skipped_hosts_with_their_reasons() {
         [
             (
                 "telnet.yaml",
-                &SkipReason::NotSsh {
+                &SkipReason::NoLoginAnswers {
                     protocol: Protocol::Telnet
                 }
             ),
-            (
-                "serial.yaml",
-                &SkipReason::NotSsh {
-                    protocol: Protocol::Serial
-                }
-            ),
+            ("serial.yaml", &SkipReason::SerialConsole),
             (
                 "unplatformed.yaml",
                 &SkipReason::NoPlatform { platform: None }

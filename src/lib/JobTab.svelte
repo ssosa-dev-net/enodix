@@ -815,6 +815,12 @@
                     >
                   {/if}
                 {/if}
+                {#if host.protocol === "telnet"}
+                  <span class="unencrypted" data-job-unencrypted
+                    >telnet (unencrypted): the login and everything sent go in
+                    the clear</span
+                  >
+                {/if}
                 {#if host.platformWarning}
                   <span class="host-key-warning" data-job-platform-warning
                     >{visible(host.platformWarning)}</span
@@ -1317,6 +1323,11 @@
   }
 
   .differs {
+    display: block;
+    color: var(--warning);
+  }
+
+  .unencrypted {
     display: block;
     color: var(--warning);
   }

@@ -25,6 +25,17 @@
 //! names it. One host's failure never stops the others. Job sessions are
 //! never logged and never touch open terminals (each is its own session).
 //!
+//! A snippet or config backup also runs on a host reached over telnet,
+//! directly or through its SSH jump hosts (#134), when its `answer_login`
+//! setting is on: the session answers the device's own username and
+//! password questions from the credential profile ([`crate::session`]'s
+//! login answers, #131), and the job then drives it as over SSH. The
+//! setting is the job's rule too: a job cannot type, so a telnet host
+//! without it is skipped ([`SkipReason::NoLoginAnswers`]) rather than left
+//! to time out at its username question. Pre-flight marks telnet hosts
+//! ([`PlannedHost::protocol`]): their login goes unencrypted. Serial
+//! consoles are skipped ([`SkipReason::SerialConsole`]).
+//!
 //! The [`JobStep::ConfigBackup`] step sends the definition's show-config
 //! command instead of a snippet and keeps what it showed (the command's
 //! echo and the final prompt left out) in a [`crate::configs::ConfigStore`]
@@ -65,7 +76,7 @@ use crate::files::{Algorithm, UploadCheck};
 use crate::guard::{CommandGuard, GuardHit};
 use crate::known_hosts::KnownHosts;
 use crate::platform::{ListedPlatform, PlatformDefinition, PlatformInUse};
-use crate::session::{SshAuth, SshTarget};
+use crate::session::{HostOrigin, JumpHost, SessionTarget, SshAuth, SshTarget, TelnetTarget};
 use crate::template::{Template, Variables};
 use crate::workspace::{
     EffectiveSettings, Environment, ExpandError, Folder, HostId, Protocol, ResolvedHost, SavedJob,
@@ -439,6 +450,12 @@ pub struct PlannedHost {
     /// The management address it is reached at (perhaps through jump
     /// hosts).
     pub address: String,
+    /// For a snippet or config backup job, which reaches the host itself:
+    /// how it does (#134). Pre-flight marks a host reached over telnet,
+    /// whose login and commands go unencrypted. `None` for a script, fill
+    /// in or file job (the script picks its own way; files go over SSH).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<Protocol>,
     /// The environment it is marked with; production hosts are confirmed
     /// before the job starts.
     pub environment: Option<Environment>,
@@ -842,19 +859,25 @@ impl KeyPlace {
     /// The keys `target`'s session checks: each jump host's, then the
     /// device's.
     fn of(target: &SshTarget) -> Vec<Self> {
-        target
-            .jump_hosts
+        let mut places = Self::of_jumps(&target.jump_hosts);
+        places.push(Self {
+            jump_host: None,
+            host: target.host.clone(),
+            port: target.port,
+        });
+        places
+    }
+
+    /// The keys a session through `jump_hosts` checks on the way: each
+    /// jump host's (a telnet device has none of its own, #134).
+    fn of_jumps(jump_hosts: &[JumpHost]) -> Vec<Self> {
+        jump_hosts
             .iter()
             .map(|jump| Self {
                 jump_host: Some(jump.name.clone()),
                 host: jump.host.clone(),
                 port: jump.port,
             })
-            .chain(std::iter::once(Self {
-                jump_host: None,
-                host: target.host.clone(),
-                port: target.port,
-            }))
             .collect()
     }
 
@@ -927,6 +950,19 @@ struct HostWork {
     /// run sends them: a job runs the host only if it is built in or
     /// approved ([`Approvals::trusts`]).
     platform: Option<PlatformInUse>,
+    /// For a host reached over telnet (#134): its session, which logs in
+    /// by answering the device's questions from the credential profile.
+    /// `None`: the host is reached over SSH, with `target`.
+    console: Option<Console>,
+}
+
+/// A telnet session a job opens to a host (#134), as worked out at plan
+/// time: its target (jump hosts included) and its origin, which carries
+/// the login answers (never entering enable mode: the job does that).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Console {
+    target: TelnetTarget,
+    origin: HostOrigin,
 }
 
 /// The definition's pager pattern and timeouts, as a host's run uses them.
@@ -1030,9 +1066,24 @@ pub enum SkipReason {
     /// reload, say).
     #[error("it is no longer in the workspace")]
     Gone,
-    /// Jobs only run over SSH.
-    #[error("it is reached over {}, and jobs only run over SSH", .protocol.as_str())]
+    /// A job that runs only over SSH (sending a file, filling in from
+    /// devices), and the host is reached another way.
+    #[error("it is reached over {}, and this job runs only over SSH", .protocol.as_str())]
     NotSsh { protocol: Protocol },
+    /// A snippet or config backup, and the host is reached over telnet
+    /// with its `answer_login` setting off (#134): the device asks for the
+    /// login in its output, and a job cannot type it.
+    #[error("it is reached over {} and does not answer the device's login questions from its credential profile (the Answer the login setting is off), and a job cannot type a login", .protocol.as_str())]
+    NoLoginAnswers { protocol: Protocol },
+    /// A snippet or config backup, and the host is reached on a serial
+    /// console: jobs do not run on serial consoles yet (#134).
+    #[error("it is reached on a serial console, and jobs do not run on serial consoles yet")]
+    SerialConsole,
+    /// A snippet or config backup over telnet, and the host's credential
+    /// profile logs in with a key or the agent (#134): it has no password
+    /// to answer the device's password question with.
+    #[error("it is reached over telnet, and its credential profile {profile} has no password (it logs in with a key or the agent) to answer the device's password question with")]
+    NoLoginPassword { profile: String },
     /// No platform applies to it, or the one that applies names no usable
     /// definition.
     #[error("{}", no_platform(.platform))]
@@ -1184,7 +1235,8 @@ pub enum PlanError {
 }
 
 /// Works out the pre-flight list of running `step` on `target`, connecting
-/// to nothing. A host runs if it is reached over SSH, a usable platform
+/// to nothing. A host runs if it is reached over SSH (or, for a snippet or
+/// config backup, over telnet with `answer_login` on), a usable platform
 /// definition applies to it, its credential profile is stored, and its jump
 /// hosts (if any) all have stored profiles too; every other host is
 /// skipped with the first of those reasons that applies.
@@ -1287,6 +1339,8 @@ fn plan_hosts(
                     id,
                     name: host.host.name.clone(),
                     address: host.host.address.clone(),
+                    protocol: matches!(step, JobStep::Snippet { .. } | JobStep::ConfigBackup)
+                        .then_some(host.settings.protocol.value),
                     environment,
                     platform,
                     platform_in_use: work.platform.clone(),
@@ -1494,9 +1548,14 @@ fn runnable(
 ) -> Result<(HostWork, String), SkipReason> {
     let id = &host.host.id;
     let protocol = host.settings.protocol.value;
-    if protocol != Protocol::Ssh {
-        return Err(SkipReason::NotSsh { protocol });
-    }
+    // Over telnet a job logs in only by the answers the session gives the
+    // device's login questions from the profile (#131): it cannot type.
+    let telnet = match protocol {
+        Protocol::Ssh => false,
+        Protocol::Telnet if host.settings.answer_login.value => true,
+        Protocol::Telnet => return Err(SkipReason::NoLoginAnswers { protocol }),
+        Protocol::Serial => return Err(SkipReason::SerialConsole),
+    };
     let listed = workspace
         .host_platform_listed(id)
         .ok_or_else(|| no_platform_reason(workspace, host))?;
@@ -1514,10 +1573,25 @@ fn runnable(
             retention: retention_of(&host.settings),
         }),
     };
-    let profile = match profiles.login_with(id, Protocol::Ssh).map_err(skip)? {
+    let profile = match profiles.login_with(id, protocol).map_err(skip)? {
         HostLogin::Profile { profile, .. } => profile,
         HostLogin::NotSetUp { profile } => return Err(SkipReason::ProfileNotSetUp { profile }),
         HostLogin::Moved(changes) => return Err(SkipReason::address_changed(&changes)),
+        HostLogin::Telnet if telnet => {
+            let named = host
+                .settings
+                .credential_profile
+                .as_ref()
+                .ok_or(SkipReason::NoProfile)?;
+            match profiles.profile(&named.value).map_err(skip)? {
+                Some(stored) => stored.name.clone(),
+                None => {
+                    return Err(SkipReason::ProfileNotSetUp {
+                        profile: named.value.clone(),
+                    })
+                }
+            }
+        }
         HostLogin::Prompt | HostLogin::Telnet | HostLogin::Serial => {
             return Err(SkipReason::NoProfile)
         }
@@ -1534,15 +1608,31 @@ fn runnable(
             jump_host: jump.name.clone(),
         });
     }
-    let target = profiles.profile_target(id).map_err(skip)?;
-    if let Some(key_file) = crate::session::key_needing_passphrase(&target) {
-        return Err(SkipReason::KeyNeedsPassphrase {
-            key_file: key_file.display().to_string(),
-        });
-    }
+    let (target, console, keys) = if telnet {
+        // Only the jump hosts have keys of their own to unlock.
+        let mut hops = host.ssh_target_with(String::new(), SshAuth::Prompt);
+        hops.jump_hosts = jump_hosts;
+        if let Some(key_file) = crate::session::key_needing_passphrase(&hops) {
+            return Err(SkipReason::KeyNeedsPassphrase {
+                key_file: key_file.display().to_string(),
+            });
+        }
+        let console = telnet_console(profiles, id)?;
+        let keys = KeyPlace::of_jumps(&console.target.jump_hosts);
+        (None, Some(console), keys)
+    } else {
+        let target = profiles.profile_target(id).map_err(skip)?;
+        if let Some(key_file) = crate::session::key_needing_passphrase(&target) {
+            return Err(SkipReason::KeyNeedsPassphrase {
+                key_file: key_file.display().to_string(),
+            });
+        }
+        let keys = KeyPlace::of(&target);
+        (Some(target), None, keys)
+    };
     let work = HostWork {
-        keys: KeyPlace::of(&target),
-        target: Some(target),
+        keys,
+        target,
         profile: Some(profile),
         enable_secret,
         prompt: definition.prompt.clone(),
@@ -1565,8 +1655,35 @@ fn runnable(
         upload_check: UploadCheck::Off,
         listed: None,
         platform: Some(PlatformInUse::from(listed)),
+        console,
     };
     Ok((work, definition.name.clone()))
+}
+
+/// The telnet session a job opens to the host `id` (#134): through its
+/// jump hosts, logging in with the answers its profile gives (the session
+/// never enters enable mode: the job does), never typing anti-idle text.
+fn telnet_console(profiles: &Profiles<'_>, id: &HostId) -> Result<Console, SkipReason> {
+    let session = profiles.job_telnet_session(id).map_err(skip)?;
+    let Some(answers) = session.origin.login_answers() else {
+        return Err(SkipReason::NoProfile);
+    };
+    // A key or agent profile answers only the username: the device's
+    // password question would wait the whole quiet time unanswered.
+    if !answers.has_password() {
+        return Err(SkipReason::NoLoginPassword {
+            profile: answers.profile.clone(),
+        });
+    }
+    let SessionTarget::Telnet(mut target) = session.target else {
+        unreachable!("a telnet session has a telnet target")
+    };
+    // A job never types anti-idle text (#111): only a terminal does.
+    target.anti_idle = None;
+    Ok(Console {
+        target,
+        origin: session.origin,
+    })
 }
 
 /// How `host` takes part in a script job (nothing to drive: the script
@@ -1610,6 +1727,7 @@ fn script_runnable(
         upload_check: UploadCheck::Off,
         listed: None,
         platform: None,
+        console: None,
     };
     let platform = host
         .settings
@@ -1676,6 +1794,7 @@ fn enrich_runnable(
         upload_check: UploadCheck::Off,
         listed: None,
         platform: None,
+        console: None,
     };
     Ok((work, definition.name.clone()))
 }
@@ -1796,6 +1915,7 @@ fn file_runnable(
         listed: listed.cloned(),
         definition,
         platform: from_definition,
+        console: None,
     };
     Ok((work, platform.unwrap_or_default()))
 }

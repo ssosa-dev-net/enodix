@@ -115,6 +115,13 @@ async fn lab_telnet_enable_answered() {
     lab_check(Check::TelnetEnableAnswered).await;
 }
 
+/// A config backup job over telnet, logged in by the stored answers (#134).
+#[tokio::test]
+#[ignore = "containerlab suite: needs a lab (npm run test:lab, docs/dev/containerlab.md)"]
+async fn lab_telnet_job() {
+    lab_check(Check::TelnetJob).await;
+}
+
 #[tokio::test]
 #[ignore = "containerlab suite: needs a lab (npm run test:lab, docs/dev/containerlab.md)"]
 async fn lab_paging() {
@@ -571,6 +578,52 @@ async fn every_check_passes_through_a_jump_host() {
         matches!(&outcome, Outcome::NotApplicable(why) if why.contains("not tunnelled")),
         "{outcome:?}"
     );
+}
+
+/// The telnet job check's own workspace and job (#134), against the
+/// in-process telnet device on the built-in `ios` platform: the lab helper
+/// plans, logs in with the stored answers, enters enable and keeps the
+/// configuration, as it does against a real device.
+#[tokio::test]
+async fn the_telnet_job_check_runs_against_the_in_process_device() {
+    let ssh = TestSshServer::start().await;
+    let telnet = TestTelnetServer::start().await;
+    let mut lab = loopback_lab(ssh.port(), Some(telnet.port()), None);
+    let device = &mut lab.devices[0];
+    device.definition = Some("ios".into());
+    device.enable_secret = Some(support::telnet::ENABLE_SECRET.into());
+    device.config_end = Some(regex::Regex::new("^end$").unwrap());
+    let run = LabRun::new(lab).unwrap();
+    let outcome = Check::TelnetJob.run(&run, &run.lab.devices[0]).await;
+    assert!(matches!(outcome, Outcome::Passed(_)), "{outcome:?}");
+    assert_eq!(telnet.logins().len(), 1);
+    assert_eq!(telnet.enables(), [support::telnet::ENABLE_SECRET]);
+}
+
+/// The telnet job check's password test (#134) on output as a cEOS lab
+/// gives it: the echoed username and the configuration's `username` line
+/// do not count as the password, a password equal to the username passes
+/// with a note, and a password really shown fails.
+#[test]
+fn the_telnet_job_check_tells_the_password_from_the_username() {
+    let output = "ceos1 login: labuser\nPassword:\nceos1>enable\nceos1#show running-config\nusername labuser secret sha512 $6$x\nend\nceos1#\n";
+    // As on the lab: the image's admin login, password = username.
+    let same = lab::password_shown(output, "labuser", "labuser").unwrap();
+    assert!(
+        same.contains("password equals the username: its absence cannot be checked"),
+        "{same}"
+    );
+    // A password inside the username is not shown by the username.
+    assert_eq!(lab::password_shown(output, "lab", "labuser").unwrap(), "");
+    assert_eq!(
+        lab::password_shown(output, "s3cret", "labuser").unwrap(),
+        ""
+    );
+    let leaked = format!("{output}Password: s3cret\n");
+    assert!(lab::password_shown(&leaked, "s3cret", "labuser").is_err());
+    // A password that holds the username still counts wherever it shows.
+    let leaked = format!("{output}labuser1\n");
+    assert!(lab::password_shown(&leaked, "labuser1", "labuser").is_err());
 }
 
 #[tokio::test]

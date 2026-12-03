@@ -642,6 +642,21 @@ impl Profiles<'_> {
         })
     }
 
+    /// A telnet session to the host `id` for a job (#134): as
+    /// [`Self::host_session`] reaches it by telnet (through its jump hosts,
+    /// with the login answers of its settings and profile), except that the
+    /// session never enters enable mode itself: the job does, as over SSH,
+    /// so that the command is never sent twice.
+    pub(crate) fn job_telnet_session(&self, id: &HostId) -> Result<HostSession, ProfileError> {
+        let mut session = self.host_session(id, HostWay::Telnet)?;
+        session.origin.login_answers = session
+            .origin
+            .login_answers
+            .take()
+            .map(LoginAnswers::without_enable);
+        Ok(session)
+    }
+
     /// An SSH session to `host` that asks for the username and password
     /// while connecting, jump hosts included.
     fn asked_session(&self, host: &ResolvedHost) -> Result<HostSession, ProfileError> {

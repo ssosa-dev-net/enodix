@@ -18,6 +18,8 @@
 //! | `hex <x>`   | prints the bytes of `x` as received, in hex              |
 //! | `binary`    | prints the bytes `A`, `0xFF`, `B` and a new line         |
 //! | `flood`     | prints [`FLOOD_LINE`] without end until Ctrl+C           |
+//! | `terminal length 0` | prints nothing (paging off, for jobs, #134)      |
+//! | `show running-config` | prints [`TELNET_CONFIG`] (for config backups, #134) |
 //! | `exit`      | closes the connection                                    |
 //! | other       | prints [`UNKNOWN_COMMAND`] and the line as received      |
 //!
@@ -58,6 +60,9 @@ pub const PASSWORD_PROMPT: &[u8] = b"Password: ";
 pub const BANNER: &[u8] = b"Test telnet device\r\n\r\n";
 pub const LOGIN_INCORRECT: &[u8] = b"\r\n% Login invalid\r\n\r\n";
 pub const UNKNOWN_COMMAND: &[u8] = b"% Unknown command: ";
+/// What `show running-config` prints (#134), lines ending in CR LF.
+pub const TELNET_CONFIG: &str =
+    "hostname test-telnet\r\n!\r\ninterface Ethernet1\r\n description uplink\r\n!\r\nend\r\n";
 
 const IAC: u8 = 255;
 const DONT: u8 = 254;
@@ -88,6 +93,9 @@ pub enum EchoMode {
     /// only while asking for the password, echoing nothing then, so the
     /// client stops its own echo: as old line-mode devices do.
     Line,
+    /// Like [`Self::Remote`], but echoes the password and the enable secret
+    /// too, as a badly behaved device does (#134).
+    Careless,
 }
 
 /// The pause between the pieces of a banner given in pieces.
@@ -313,7 +321,7 @@ async fn serve(
         stage: Stage::Username,
         line: Vec::new(),
         username: Vec::new(),
-        echoing: mode == EchoMode::Remote,
+        echoing: mode != EchoMode::Line,
         cols: 0,
         rows: 0,
         terminal_type: String::new(),
@@ -333,7 +341,7 @@ async fn serve(
         Vec::new()
     };
     greeting.extend_from_slice(&[IAC, WILL, SGA]);
-    if mode == EchoMode::Remote {
+    if mode != EchoMode::Line {
         greeting.extend_from_slice(&[IAC, WILL, ECHO]);
     }
     // The first piece goes with the negotiation, the question with the
@@ -524,7 +532,7 @@ impl Device {
             return Ok(true);
         }
         self.line.push(byte);
-        if self.echoing && !self.secret() {
+        if self.echoing && (!self.secret() || self.mode == EchoMode::Careless) {
             self.send(escape(&[byte])).await?;
         }
         Ok(true)
@@ -535,7 +543,7 @@ impl Device {
             return Ok(true);
         }
         let line = std::mem::take(&mut self.line);
-        if self.echoing && !self.secret() {
+        if self.echoing && (!self.secret() || self.mode == EchoMode::Careless) {
             self.send(b"\r\n".to_vec()).await?;
         }
         match self.stage {
@@ -646,6 +654,8 @@ impl Device {
                 self.flood = Some(start_flood(self.output.clone()));
                 return Ok(true);
             }
+            b"terminal length 0" => Vec::new(),
+            b"show running-config" => TELNET_CONFIG.as_bytes().to_vec(),
             b"exit" => return Ok(false),
             b"" => Vec::new(),
             other => escape(&[UNKNOWN_COMMAND, other, b"\r\n"].concat()),

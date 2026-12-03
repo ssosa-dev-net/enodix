@@ -114,6 +114,11 @@ export interface PlannedHost {
   id: string;
   name: string;
   address: string;
+  /**
+   * How it is reached, as its settings say (#134): pre-flight marks a host
+   * reached over telnet, whose login and commands go unencrypted.
+   */
+  protocol?: "ssh" | "telnet" | "serial";
   environment: Environment | null;
   /**
    * The platform definition that drives it (a script job: the platform as
