@@ -600,6 +600,32 @@ async fn the_telnet_job_check_runs_against_the_in_process_device() {
     assert_eq!(telnet.enables(), [support::telnet::ENABLE_SECRET]);
 }
 
+/// The telnet job check's password test (#134) on output as a cEOS lab
+/// gives it: the echoed username and the configuration's `username` line
+/// do not count as the password, a password equal to the username passes
+/// with a note, and a password really shown fails.
+#[test]
+fn the_telnet_job_check_tells_the_password_from_the_username() {
+    let output = "ceos1 login: labuser\nPassword:\nceos1>enable\nceos1#show running-config\nusername labuser secret sha512 $6$x\nend\nceos1#\n";
+    // As on the lab: the image's admin login, password = username.
+    let same = lab::password_shown(output, "labuser", "labuser").unwrap();
+    assert!(
+        same.contains("password equals the username: its absence cannot be checked"),
+        "{same}"
+    );
+    // A password inside the username is not shown by the username.
+    assert_eq!(lab::password_shown(output, "lab", "labuser").unwrap(), "");
+    assert_eq!(
+        lab::password_shown(output, "s3cret", "labuser").unwrap(),
+        ""
+    );
+    let leaked = format!("{output}Password: s3cret\n");
+    assert!(lab::password_shown(&leaked, "s3cret", "labuser").is_err());
+    // A password that holds the username still counts wherever it shows.
+    let leaked = format!("{output}labuser1\n");
+    assert!(lab::password_shown(&leaked, "labuser1", "labuser").is_err());
+}
+
 #[tokio::test]
 async fn telnet_behind_a_jump_host_is_checked_at_its_own_address() {
     // A lab reached through its server, whose telnet is published on an

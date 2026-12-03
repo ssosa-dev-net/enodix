@@ -2648,18 +2648,41 @@ async fn telnet_job(
             ));
         }
     }
-    for (what, secret) in [
-        ("password", Some(password)),
-        ("enable secret", device.enable_secret.as_deref()),
-    ] {
-        if secret.is_some_and(|secret| result.output.contains(secret)) {
-            return Err(format!("the job's output shows the {what}"));
+    if let Some(secret) = device.enable_secret.as_deref() {
+        if result.output.contains(secret) {
+            return Err("the job's output shows the enable secret".into());
         }
     }
+    let note = password_shown(&result.output, password, &device.username)?;
     Ok(format!(
-        "{} lines kept over telnet, last {last:?}",
+        "{} lines kept over telnet, last {last:?}{note}",
         kept.lines().count()
     ))
+}
+
+/// Whether the job's `output` shows the login `password` (#134), not
+/// counting where it is part of the `username` (the echo of the login, the
+/// configuration's `username <name>` line). A password equal to the
+/// username cannot be told from it: `Ok` with a note saying so. `Ok("")`:
+/// it is not shown.
+pub fn password_shown(output: &str, password: &str, username: &str) -> Result<String, String> {
+    if password.is_empty() {
+        return Ok(String::new());
+    }
+    if password == username {
+        return Ok("; password equals the username: its absence cannot be checked".into());
+    }
+    // A password holding the username would lose its own text: then every
+    // occurrence counts.
+    let rest = if username.is_empty() || password.contains(username) {
+        output.to_string()
+    } else {
+        output.replace(username, "")
+    };
+    if rest.contains(password) {
+        return Err("the job's output shows the password".into());
+    }
+    Ok(String::new())
 }
 
 async fn telnet_enable_answered(
