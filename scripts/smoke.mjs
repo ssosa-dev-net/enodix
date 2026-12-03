@@ -18138,44 +18138,59 @@ async function screensOf080({
       );
     }
     // The app has no key for the stand-in: the client fetched it, and the
-    // card asks about it over the tab.
-    const systemCard = shown("[data-host-key=first-use]");
-    await until(
-      "the stand-in's host key asked about in the system ssh tab",
-      async () =>
-        (await exists(`${systemCard} [data-decision=cancel]:not(:disabled)`)) ||
-        Promise.reject(
-          new Error(
-            `the pane shows ${JSON.stringify((await text(".centre")).slice(0, 300))}`,
+    // card asks about it over the tab. Only with a client that runs: the
+    // one lent to Windows Sandbox exits at once with 0xC0000135, a DLL not
+    // found (#265), so it fetches no key and the tab ends with the client's
+    // exit status.
+    if (systemSshRuns()) {
+      const systemCard = shown("[data-host-key=first-use]");
+      await until(
+        "the stand-in's host key asked about in the system ssh tab",
+        async () =>
+          (await exists(
+            `${systemCard} [data-decision=cancel]:not(:disabled)`,
+          )) ||
+          Promise.reject(
+            new Error(
+              `the pane shows ${JSON.stringify((await text(".centre")).slice(0, 300))}`,
+            ),
           ),
-        ),
-      30_000,
-    );
-    const asked = await text(systemCard);
-    if (!asked.includes("ssh-rsa") || !asked.includes("SHA256:")) {
-      fail(
-        `the system ssh host-key card lacks the type or fingerprint: ${asked}`,
+        30_000,
+      );
+      const asked = await text(systemCard);
+      if (!asked.includes("ssh-rsa") || !asked.includes("SHA256:")) {
+        fail(
+          `the system ssh host-key card lacks the type or fingerprint: ${asked}`,
+        );
+      }
+      await screenshot("system-ssh");
+      await mouseClick(evaluate, `${systemCard} [data-decision=cancel]`);
+      await until(
+        "the refused key said in the system ssh tab",
+        async () =>
+          `${await status()} ${await text(".centre")}`.includes(
+            "host key was not trusted",
+          ) ||
+          Promise.reject(
+            new Error(`the status says ${JSON.stringify(await status())}`),
+          ),
+      );
+      if (await exists("[data-host-key]")) {
+        fail("the host-key card stayed after Cancel");
+      }
+      await screenshot("system-ssh-not-trusted");
+      step(
+        "Open with the system ssh (insecure) replaced the failed tab with a local one marked Insecure, asked about the device's key first, and Cancel kept the client from connecting",
+      );
+    } else {
+      await screenshot("system-ssh");
+      step(
+        "Open with the system ssh (insecure) replaced the failed tab with a local one marked Insecure",
+      );
+      console.log(
+        "SKIPPED: the ssh client on the PATH does not run here (ssh -V fails), so its host-key card is not checked",
       );
     }
-    await screenshot("system-ssh");
-    await mouseClick(evaluate, `${systemCard} [data-decision=cancel]`);
-    await until(
-      "the refused key said in the system ssh tab",
-      async () =>
-        `${await status()} ${await text(".centre")}`.includes(
-          "host key was not trusted",
-        ) ||
-        Promise.reject(
-          new Error(`the status says ${JSON.stringify(await status())}`),
-        ),
-    );
-    if (await exists("[data-host-key]")) {
-      fail("the host-key card stayed after Cancel");
-    }
-    await screenshot("system-ssh-not-trusted");
-    step(
-      "Open with the system ssh (insecure) replaced the failed tab with a local one marked Insecure, asked about the device's key first, and Cancel kept the client from connecting",
-    );
     await leaveShown();
   } else {
     console.log(
@@ -18236,6 +18251,18 @@ async function screensOf080({
 function systemSshOnPath() {
   const finder = process.platform === "win32" ? "where.exe" : "which";
   return spawnSync(finder, ["ssh"], { stdio: "ignore" }).status === 0;
+}
+
+/** Whether the ssh client on the PATH runs at all (`ssh -V`): the one lent
+ * to Windows Sandbox is there but exits at once (#265). */
+function systemSshRuns() {
+  const run = spawnSync("ssh", ["-V"], { stdio: "ignore", timeout: 10_000 });
+  if (run.status !== 0) {
+    console.log(
+      `ssh -V: exit status ${run.status}${run.error ? ` (${run.error.message})` : ""}`,
+    );
+  }
+  return run.status === 0;
 }
 
 /** A host whose protocol is telnet opens a telnet session on double-click,

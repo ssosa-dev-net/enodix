@@ -1749,6 +1749,12 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
     key and holds nothing valid after it. The smoke step: the system ssh
     tab shows the card (`ssh-rsa`, `SHA256:`), Cancel, the status says
     "host key was not trusted", no card left. The client never logs in.
+    Only where `ssh -V` runs (`systemSshRuns`): the ssh lent to Windows
+    Sandbox exits with `0xC0000135` (#265, `testing.md`), so there the
+    step checks the tab and its marker only. Both the fetch
+    (`std::process`, the app's environment) and the session
+    (portable-pty, the registry's) add the target's variables and clear
+    none.
   - Not done: a changed key cannot be accepted from the tab (the user
     removes the old line from the app's `known_hosts`); a host whose
     trusted key is of another type than the device presents is refused
