@@ -419,6 +419,8 @@
     doing: string;
     /** The question last answered, if any. */
     answered: string | null;
+    /** The value last kept (#162), as `{{name}} = value`, if any. */
+    kept: string | null;
   } | null>(null);
   /** How the steps last run here ended, until dismissed. */
   let stepsEnded = $state<{
@@ -500,7 +502,14 @@
         return "the session is no longer connected";
     }
     stepsEnded = null;
-    stepsRun = { snippet, index: 0, count, doing: "Starting", answered: null };
+    stepsRun = {
+      snippet,
+      index: 0,
+      count,
+      doing: "Starting",
+      answered: null,
+      kept: null,
+    };
     try {
       await startSteps(
         id,
@@ -523,8 +532,20 @@
               count: event.count,
               doing: event.doing,
             };
+          } else if (event.kind === "skipped" && stepsRun) {
+            stepsRun = {
+              ...stepsRun,
+              index: event.index,
+              count: event.count,
+              doing: `skipped (${event.doing})`,
+            };
           } else if (event.kind === "answered" && stepsRun) {
             stepsRun = { ...stepsRun, answered: event.question };
+          } else if (event.kind === "kept" && stepsRun) {
+            stepsRun = {
+              ...stepsRun,
+              kept: `{{${event.name}}} = ${event.value}`,
+            };
           }
         },
       );
@@ -2544,6 +2565,8 @@
           {stepsRun.count}: {stepsRun.doing}{#if stepsRun.answered}<span
               class="answered"
               data-steps-answered>; answered {stepsRun.answered}</span
+            >{/if}{#if stepsRun.kept}<span class="answered" data-steps-kept
+              >; kept {stepsRun.kept}</span
             >{/if}</span
         >
         <span class="hint">Typing stops it</span>

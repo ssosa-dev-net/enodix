@@ -47,11 +47,21 @@ export type RunEnd =
       waitingFor: string;
     }
   | { kind: "calledOff"; step: number; line: string | null; by: CalledOff }
-  | { kind: "sessionEnded"; step: number; line: string | null };
+  | { kind: "sessionEnded"; step: number; line: string | null }
+  | {
+      kind: "notKept";
+      step: number;
+      line: string | null;
+      name: string;
+      pattern: string;
+    }
+  | { kind: "refused"; step: number; line: string | null; reason: string };
 
 /** What a run tells while it goes; `ended` is always the last. */
 export type RunEvent =
   | { kind: "step"; index: number; count: number; doing: string }
+  | { kind: "skipped"; index: number; count: number; doing: string }
+  | { kind: "kept"; index: number; name: string; value: string }
   | { kind: "answered"; index: number; question: string }
   | { kind: "ended"; end: RunEnd; message: string };
 
@@ -95,7 +105,8 @@ export function stopSteps(id: number) {
 
 /**
  * A snippet's steps as plain lines, as the snippets file reads (for
- * previews and the editor, which shows them but does not edit them).
+ * previews and the editor, which shows them but does not edit them): each
+ * step with its wait, its condition and the values it keeps (#162).
  */
 export function stepsText(steps: SnippetSteps): string {
   const lines: string[] = [];
@@ -111,7 +122,17 @@ export function stepsText(steps: SnippetSteps): string {
         : step.wait.kind === "nothing"
           ? "(no wait)"
           : `wait for ${step.wait.pattern}`;
-    lines.push([step.send ?? "", wait].filter((part) => part).join("  "));
+    const condition = step.condition
+      ? `${step.condition.kind} ${step.condition.pattern}`
+      : "";
+    const kept = (step.capture ?? []).map(
+      (capture) => `keep {{${capture.name}}} from ${capture.pattern}`,
+    );
+    lines.push(
+      [step.send ?? "", wait, condition, ...kept]
+        .filter((part) => part)
+        .join("  "),
+    );
   }
   return lines.join("\n");
 }
