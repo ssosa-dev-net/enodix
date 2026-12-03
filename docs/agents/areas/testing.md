@@ -224,7 +224,14 @@ The core's integration tests and their support, the interface tests, the contain
   Europe → Europe/Madrid, each setting something). `search.rs` and
   `filters.rs` use the `search` fixture (its `_filters.yaml` has two
   deliberately bad filters). `credentials.rs` uses `MemoryStore`;
-  `keychain.rs` (Windows only) writes real Credential Manager entries
+  `keychain.rs` (Windows, and Linux since #97: the session's Secret
+  Service; each test starts with `support::keychain::keychain_here()`,
+  which skips with "skipped: no keychain to test against (<reason>)" when
+  `KeychainStore::unavailable()`, or fails if `ENODIX_REQUIRE_KEYCHAIN` is
+  set; CI's Linux job and `test:linux` with `gnome-keyring-daemon`
+  installed run under `dbus-run-session` with a keyring unlocked by a
+  throwaway password, and set it; the size and sweep tests stay Windows
+  only, the sweep is a no-op on Linux) writes real keychain entries
   under a random `enodix-test-<hex>` prefix and deletes them on drop
   (check leftovers with `cargo run -p enodix-core --example
   credential_manager_race -- count`); since #138 it first sweeps

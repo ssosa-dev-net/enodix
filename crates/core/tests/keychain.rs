@@ -1,12 +1,16 @@
-//! The keychain credential store against the real Windows Credential
-//! Manager. Every entry these tests write is named with a throwaway
-//! `enodix-test-<random>` prefix and deleted when the test ends, pass or
-//! fail; nothing else in the user's keychain is read or changed.
+//! The keychain credential store against the real keychain: Windows'
+//! Credential Manager, or on Linux the Secret Service of the session
+//! (#97; without one these tests say so and pass, unless
+//! `ENODIX_REQUIRE_KEYCHAIN` is set, as in CI, which starts one). Every
+//! entry these tests write is named with a throwaway `enodix-test-<random>`
+//! prefix and deleted when the test ends, pass or fail; nothing else in the
+//! user's keychain is read or changed.
 //!
 //! Several processes using the keychain at once (#138) are played by this
 //! test binary run again as helpers (`support/processes.rs`); what killed
-//! test processes left is swept at the start (`support/keychain.rs`).
-#![cfg(windows)]
+//! test processes left in Credential Manager is swept at the start
+//! (`support/keychain.rs`).
+#![cfg(any(windows, target_os = "linux"))]
 
 mod support;
 
@@ -17,10 +21,12 @@ use std::time::Instant;
 use enodix_core::credentials::{
     vault_file, ActiveStore, AuthDraft, CredentialProfile, CredentialStore, KeychainStore,
     ProfileAuth, ProfileDraft, Profiles, RemovedEntries, SecretValue, Secrets, StoreContents,
-    Vault, VaultStatus,
+    Vault,
 };
 use enodix_core::workspace::Workspace;
-use support::keychain::{prefix_of, sweep_leftovers, LEFTOVER_AGE, TEST_PREFIX};
+#[cfg(windows)]
+use support::keychain::LEFTOVER_AGE;
+use support::keychain::{keychain_here, prefix_of, sweep_leftovers, TEST_PREFIX};
 use support::processes;
 
 const SCOPE_A: &str = r"C:\enodix-test\customer-a";
@@ -83,6 +89,9 @@ fn password_profile(name: &str, password: &str) -> CredentialProfile {
 
 #[test]
 fn profiles_are_written_read_listed_and_deleted() {
+    if !keychain_here() {
+        return;
+    }
     let keychain = TestKeychain::new();
     let store = &keychain.store;
     let key_profile = CredentialProfile {
@@ -136,6 +145,9 @@ fn profiles_are_written_read_listed_and_deleted() {
 
 #[test]
 fn each_scope_keeps_its_own_profiles() {
+    if !keychain_here() {
+        return;
+    }
     let keychain = TestKeychain::new();
     let store = &keychain.store;
 
@@ -158,8 +170,12 @@ fn each_scope_keeps_its_own_profiles() {
     assert!(store.list(r"C:\enodix-test\nobody").unwrap().is_empty());
 }
 
+#[cfg(windows)]
 #[test]
 fn a_profile_too_large_for_the_keychain_is_refused() {
+    if !keychain_here() {
+        return;
+    }
     let keychain = TestKeychain::new();
     let store = &keychain.store;
 
@@ -185,6 +201,9 @@ impl Drop for Cleanup<'_> {
 
 #[test]
 fn two_workspaces_with_a_profile_of_the_same_name_do_not_collide_in_the_keychain() {
+    if !keychain_here() {
+        return;
+    }
     let keychain = TestKeychain::new();
     let store = &keychain.store;
     let parent = tempfile::TempDir::new().unwrap();
@@ -222,6 +241,9 @@ fn two_workspaces_with_a_profile_of_the_same_name_do_not_collide_in_the_keychain
 
 #[test]
 fn secrets_are_written_read_listed_and_deleted_beside_profiles() {
+    if !keychain_here() {
+        return;
+    }
     let keychain = TestKeychain::new();
     let store = &keychain.store;
     let value = |scope: &str, name: &str| {
@@ -271,6 +293,9 @@ fn secrets_are_written_read_listed_and_deleted_beside_profiles() {
 
 #[test]
 fn a_workspace_keeps_its_secrets_in_the_keychain_and_leaves_nothing_behind() {
+    if !keychain_here() {
+        return;
+    }
     let keychain = TestKeychain::new();
     let store = &keychain.store;
     let parent = tempfile::TempDir::new().unwrap();
@@ -300,6 +325,9 @@ fn a_workspace_keeps_its_secrets_in_the_keychain_and_leaves_nothing_behind() {
 
 #[test]
 fn everything_is_listed_across_scopes_and_only_under_the_prefix() {
+    if !keychain_here() {
+        return;
+    }
     let keychain = TestKeychain::new();
     let other = TestKeychain::new();
     let store = &keychain.store;
@@ -357,6 +385,9 @@ fn nothing_left(store: &KeychainStore) {
 
 #[test]
 fn the_vault_moves_everything_out_of_the_real_keychain_and_back() {
+    if !keychain_here() {
+        return;
+    }
     let keychain = TestKeychain::new();
     let everything = fill(&keychain.store);
     let data = tempfile::TempDir::new().unwrap();
@@ -373,8 +404,12 @@ fn the_vault_moves_everything_out_of_the_real_keychain_and_back() {
     assert_eq!(keychain.store.contents().unwrap().sorted(), everything);
 }
 
+#[cfg(windows)]
 #[test]
 fn turning_off_with_a_profile_too_large_for_a_windows_credential_names_it_and_moves_nothing() {
+    if !keychain_here() {
+        return;
+    }
     let keychain = TestKeychain::new();
     let data = tempfile::TempDir::new().unwrap();
     let store = ActiveStore::new(Box::new(keychain.store.clone()), vault_file(data.path()));
@@ -392,12 +427,18 @@ fn turning_off_with_a_profile_too_large_for_a_windows_credential_names_it_and_mo
     assert!(error.contains("2560"), "{error}");
     assert!(error.contains("nothing was moved"), "{error}");
     nothing_left(&keychain.store);
-    assert_eq!(store.status(), VaultStatus::Unlocked);
+    assert_eq!(
+        store.status(),
+        enodix_core::credentials::VaultStatus::Unlocked
+    );
     assert_eq!(store.contents().unwrap().profiles.len(), 2);
 }
 
 #[test]
 fn copies_left_in_the_real_keychain_go_at_the_next_unlock_and_with_a_start_over() {
+    if !keychain_here() {
+        return;
+    }
     let keychain = TestKeychain::new();
     let everything = fill(&keychain.store);
     let data = tempfile::TempDir::new().unwrap();
@@ -428,6 +469,9 @@ fn copies_left_in_the_real_keychain_go_at_the_next_unlock_and_with_a_start_over(
 
 #[test]
 fn everything_under_the_prefix_is_removed_and_nothing_else() {
+    if !keychain_here() {
+        return;
+    }
     let suffix: u64 = rand::random();
     let prefix = format!("enodix-test-{suffix:016x}");
     let keychain = TestKeychain::with_prefix(prefix.clone());
@@ -502,8 +546,12 @@ fn a_test_entry_is_named_after_its_prefix_and_nothing_else_is_one() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn the_sweep_keeps_what_a_running_test_wrote() {
+    if !keychain_here() {
+        return;
+    }
     let keychain = TestKeychain::new();
     keychain
         .store
@@ -715,6 +763,9 @@ fn several_processes_use_the_keychain(processes: usize, rounds: usize) -> Vec<St
 
 #[test]
 fn several_processes_using_the_keychain_at_once_each_read_back_what_they_wrote() {
+    if !keychain_here() {
+        return;
+    }
     let problems = several_processes_use_the_keychain(4, 10);
     assert!(problems.is_empty(), "{problems:#?}");
 }
@@ -728,6 +779,9 @@ fn several_processes_using_the_keychain_at_once_each_read_back_what_they_wrote()
 #[test]
 #[ignore = "minutes of load on Credential Manager: run by hand"]
 fn several_processes_using_the_keychain_at_once_each_read_back_what_they_wrote_under_load() {
+    if !keychain_here() {
+        return;
+    }
     let number = |name: &str, default: usize| {
         std::env::var(name)
             .ok()
@@ -784,6 +838,9 @@ fn logins_of(store: &KeychainStore) -> StoreContents {
 
 #[test]
 fn a_former_prefix_and_the_current_one_never_share_an_entry() {
+    if !keychain_here() {
+        return;
+    }
     let (former, current) = renamed_keychains();
     put_logins(&former.store);
     assert_eq!(
@@ -809,6 +866,9 @@ fn a_former_prefix_and_the_current_one_never_share_an_entry() {
 /// the way (the profile, its user name, the secret, the name as written).
 #[test]
 fn the_entries_are_copied_read_back_then_removed_under_the_former_name() {
+    if !keychain_here() {
+        return;
+    }
     let (former, current) = renamed_keychains();
     put_logins(&former.store);
     let before = logins_of(&former.store);
@@ -840,6 +900,9 @@ fn the_entries_are_copied_read_back_then_removed_under_the_former_name() {
 /// the former one is neither copied over it nor removed.
 #[test]
 fn an_entry_already_under_the_current_name_is_kept() {
+    if !keychain_here() {
+        return;
+    }
     let (former, current) = renamed_keychains();
     put_logins(&former.store);
     current
@@ -864,6 +927,9 @@ fn an_entry_already_under_the_current_name_is_kept() {
 /// entries stay as they were, an entry of the current name's own stays.
 #[test]
 fn a_move_given_up_removes_only_its_copies() {
+    if !keychain_here() {
+        return;
+    }
     let (former, current) = renamed_keychains();
     put_logins(&former.store);
     let before = logins_of(&former.store);
@@ -887,6 +953,9 @@ fn a_move_given_up_removes_only_its_copies() {
 /// with the folders: after it, every login is under the current name only.
 #[test]
 fn the_move_of_the_name_takes_the_saved_logins_along() {
+    if !keychain_here() {
+        return;
+    }
     use enodix_core::data_folders::{
         take_over, Former, NameFolders, NameInUse, Takeover, FORMER_IDENTIFIERS,
     };
@@ -928,6 +997,9 @@ fn the_move_of_the_name_takes_the_saved_logins_along() {
 /// move too.
 #[test]
 fn saved_logins_alone_move_too() {
+    if !keychain_here() {
+        return;
+    }
     use enodix_core::data_folders::{
         take_over, Former, NameFolders, NameInUse, Takeover, FORMER_IDENTIFIERS,
     };

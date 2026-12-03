@@ -1211,6 +1211,19 @@ struct ProfilesView {
     /// Nothing can be stored until the vault is turned on: the system has
     /// no keychain the app can use (Linux).
     needs_vault: bool,
+    /// Why there is no keychain (on Linux, no Secret Service in this
+    /// session, #97), said plainly in the Credentials view; `None` when
+    /// there is one.
+    no_keychain: Option<String>,
+}
+
+/// Why the app keeps credentials without a keychain, if it does: the
+/// system's reason, or the smoke's `ENODIX_CREDENTIAL_STORE=none`.
+fn keychain_absence(store: &ActiveStore) -> Option<String> {
+    (!store.has_keychain()).then(|| {
+        KeychainStore::unavailable()
+            .unwrap_or_else(|| format!("{CREDENTIAL_STORE_VARIABLE}=none turns it off"))
+    })
 }
 
 /// Runs `action` on the open workspace's credential profiles and secrets
@@ -1231,6 +1244,7 @@ fn with_profiles<E: std::fmt::Display>(
         missing: profiles.missing().map_err(text)?,
         secrets: secrets.list().map_err(|error| error.to_string())?,
         needs_vault: shell.credentials.needs_vault(),
+        no_keychain: keychain_absence(&shell.credentials),
     })
 }
 

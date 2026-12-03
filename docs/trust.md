@@ -97,8 +97,31 @@ reported saved. Another program writing Credential Manager at the same
 moment can still undo a change a moment later, and the app cannot see
 or prevent that.
 
+### The Secret Service on Linux
+
+On Linux the keychain is the **Secret Service** of your desktop session
+(GNOME Keyring, or KWallet through its Secret Service interface), reached
+over the session's D-Bus. Each profile and each named secret is one item in
+your default keyring (normally the login keyring, unlocked when you log
+in), with the same name as on Windows in its `username` attribute, the part
+before the first `:` (`<identifier>` or `<identifier>.secret`) in its
+`service` attribute, and the same JSON as its secret. Seahorse ("Passwords
+and Keys") lists them. The keyring protects them with your login password
+on the disk; while it is unlocked, any program running as you in the
+session can ask it for them, as on Windows.
+
+The app looks for the Secret Service once at start (waiting at most 5
+seconds for it to answer). If none answers (a headless or SSH session, WSL,
+a desktop without a keyring) or it has no default keyring to write to, the
+app has no keychain: the Credentials view says so and why, and the vault is
+the only store. `enodix-cli` looks for it the same way, so
+run over SSH it may find no keychain where the app, on the desktop, has
+one: it then says so instead of reading nothing silently. If the keyring is
+locked, the desktop asks for its password when the app first reads it.
+
 `enodix-cli clear-keychain` removes every entry named `<identifier>:*`
-or `<identifier>.secret:*`, and those of the former names, `dev.enodix.app`
+or `<identifier>.secret:*` (on Linux, every item of those services), and
+those of the former names, `dev.enodix.app`
 (up to 0.8.1) and the `dev.enodix` of test builds that were never
 released, named the same way; the uninstaller runs it when you tick its
 data box.
@@ -323,12 +346,37 @@ or off.
 
 ### Linux
 
-The app has no Linux keychain support yet: the vault is the only store, so
-it must be turned on before any profile can be saved. The vault and its
-lock file are made readable by you alone (mode 0600) and the data folder
-`~/.local/share/<identifier>` yours alone (0700); a vault made by an
-earlier version is tightened so when it is unlocked. Linux is a supported
-platform; see `docs/guide/linux.md` for what that rests on.
+Without the vault, profiles and secrets go into the Secret Service (above).
+Where there is none, the vault is the only store, so it must be turned on
+before any profile can be saved. The vault and its lock file are made
+readable by you alone (mode 0600). Linux is a supported platform; see
+`docs/guide/linux.md` for what that rests on.
+
+## Files only you can read
+
+On Linux the data folder `~/.local/share/<identifier>` (and the one
+`ENODIX_DATA_DIR` names) is made yours alone (mode 0700) at every start,
+before anything is written in it, and the app creates what it writes there
+that may hold what a device said readable by you alone (0600) whatever
+your umask: session logs and their folders, job results, config versions
+and the notes beside them, `known_hosts` and its lock, the record of where
+logins went and of approvals. Session logs in a folder you chose in
+Preferences are created 0600 too, in folders 0700; the folder itself is
+yours and left as it is.
+
+An upgrade from a version that wrote these with the system's default
+permissions (usually 0644 files in 0755 folders) tightens them once: at the
+first start after the upgrade, beside the start, every file and folder under the data
+folder loses the group's and others' access (the owner's bits stay, so a
+program of the Python environment stays one), then a file `.private` in
+the data folder records that it was done, so later starts do not walk a
+large log tree again. Nothing is ever changed through a link: a link in the
+data folder is neither changed nor followed, and what it points to is left
+as it is. A file another user owns is left as it is too.
+
+On Windows the folders are left as they are: `%APPDATA%` and
+`%LOCALAPPDATA%` are in your profile, which other users cannot read
+already, and the app does not change their access lists.
 
 ## What is encrypted and what is not
 
@@ -338,7 +386,7 @@ readable by anyone who can read your files:
 | What                                      | Where                                                 | Encrypted                               |
 | ----------------------------------------- | ----------------------------------------------------- | --------------------------------------- |
 | Profiles and secrets, with the vault      | `<data folder>\credentials.vault`                     | Yes (see above)                         |
-| Profiles and secrets, without the vault   | Windows Credential Manager                            | By Windows, for your account            |
+| Profiles and secrets, without the vault   | Windows Credential Manager; on Linux the Secret Service | By the system, for your account       |
 | Session logs (on for every host by default) | `<local folder>\logs`, or the folder you chose in Preferences | No                          |
 | Kept job results (every host's output)    | `<local folder>\jobs`                                 | No                                      |
 | Config backups and their history          | `<local folder>\configs`                              | No                                      |
@@ -390,7 +438,7 @@ which asks the running app over its **credential agent**:
 The agent only answers: nothing can be listed, stored or changed through
 it. If the app is not running, or its vault is still locked,
 `enodix-cli` reads Credential Manager
-itself, or opens the vault after asking for the master password on the
+(on Linux the Secret Service) itself, or opens the vault after asking for the master password on the
 terminal (never on its command line or from the environment); with no
 terminal, as in a job the app runs, a locked vault is refused.
 

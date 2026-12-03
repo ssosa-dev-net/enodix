@@ -43,8 +43,9 @@ enodix-cli tunnel C:\Work\inventory --folder Europe/Madrid --port 830 --port 443
 `credentials` prints the login of the credential profile a host uses, and
 `secret` a named secret of the workspace, as JSON. They come from the
 running app when it is open and its vault unlocked; otherwise from the
-keychain, or from the vault after asking its master password on the
-terminal. A password is never taken from the command line or the
+keychain (Windows Credential Manager, on Linux the Secret Service of the
+session: none in an SSH session or WSL, and it says so), or from the vault
+after asking its master password on the terminal. A password is never taken from the command line or the
 environment, and nothing is written to disk.
 
 ## Open tunnels to hosts behind jump hosts
@@ -153,7 +154,8 @@ one run is never told apart from one that was deleted.
 
 `enodix-cli clear-keychain --yes` removes every saved login (credential
 profiles and named secrets, of every workspace) enodix keeps in Windows
-Credential Manager, under its name, under the name it had up to 0.8.1 and
+Credential Manager (on Linux, in the Secret Service of the session it runs
+in), under its name, under the name it had up to 0.8.1 and
 under the one only test builds had, and says how many. Without `--yes` it only says how many
 it would remove, and removes nothing. The vault is not touched. The
 uninstaller runs it when you tick the data box (see [Uninstall](install.md#uninstall)).

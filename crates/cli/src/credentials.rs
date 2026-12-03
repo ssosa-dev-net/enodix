@@ -165,9 +165,9 @@ pub fn clear_keychain(args: &[String]) -> Result<(), Failure> {
             "this runs for a script job, and removes no saved logins".into(),
         ));
     }
-    if !KeychainStore::is_supported() {
+    if let Some(reason) = KeychainStore::unavailable() {
         return print(&format!(
-            "{PRODUCT} keeps nothing in a keychain on this system: nothing removed\n"
+            "{PRODUCT} has no keychain here ({reason}): nothing removed\n"
         ));
     }
     let stores = keychains();
@@ -407,9 +407,10 @@ pub(crate) fn open_store() -> Result<Opened, Failure> {
     if vault_missing(&vault, &vault_record_file(&local_folder()?)) {
         return Err(vault_is_missing(&vault));
     }
-    if !KeychainStore::is_supported() {
+    // The same keychain the app uses, or none, for the same reason (#97).
+    if let Some(reason) = KeychainStore::unavailable() {
         return Err(Failure::Error(format!(
-            "no credentials are stored: on this system {PRODUCT} keeps them only in its vault, which is not turned on (Preferences, Security)"
+            "no credentials are stored: {PRODUCT} has no keychain here ({reason}), so it keeps them only in its vault, which is not turned on (Preferences, Security)"
         )));
     }
     Ok(Opened::Here(Box::new(keychain())))

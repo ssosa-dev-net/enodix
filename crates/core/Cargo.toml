@@ -75,6 +75,16 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# The Linux keychain (#97): the Secret Service (GNOME Keyring, KWallet) over
+# D-Bus, through the keyring project's store for it. Pure Rust (zbus and the
+# RustCrypto ciphers of its session): nothing of the desktop is needed to
+# build it, and zbus 5 is in the tree already (tauri-plugin-opener).
+# `secret-service` itself only to look for a default keyring first.
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring-core = "1"
+zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-crypto-rust"] }
+secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
+
 [features]
 # Builds the credential agent's escape tests (`tests/credential_agent_escapes.rs`),
 # off by default: that test binary starts processes through WMI and names a

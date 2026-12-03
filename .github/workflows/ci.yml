@@ -48,7 +48,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config \
             libudev-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
-            librsvg2-dev libxdo-dev libssl-dev lrzsz
+            librsvg2-dev libxdo-dev libssl-dev lrzsz gnome-keyring dbus
 
       - name: Rust (stable, with clippy and rustfmt)
         run: |
@@ -94,7 +94,23 @@ jobs:
         run: npm run test:ui
 
       - name: Tests
+        if: runner.os != 'Linux'
         run: cargo test --workspace --no-fail-fast
+
+      # On Linux the keychain is the Secret Service (#97): a session bus and
+      # a GNOME Keyring of the run's own, unlocked with a throwaway
+      # password; ENODIX_REQUIRE_KEYCHAIN makes the keychain tests fail
+      # rather than skip if it did not start.
+      - name: Tests (with a Secret Service)
+        if: runner.os == 'Linux'
+        env:
+          ENODIX_REQUIRE_KEYCHAIN: "1"
+        run: |
+          export XDG_DATA_HOME="$RUNNER_TEMP/keyring-data"
+          mkdir -p "$XDG_DATA_HOME"
+          dbus-run-session -- sh -c '
+            echo -n ci-throwaway | gnome-keyring-daemon --unlock --components=secrets >/dev/null &&
+            cargo test --workspace --no-fail-fast'
 
       # XMODEM and YMODEM against the real lrzsz through a relay on a pty: opt
       # in (#[ignore]) as it needs both programs, which this job installs.

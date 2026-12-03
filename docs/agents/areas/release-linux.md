@@ -167,14 +167,17 @@ quiet_command` starts the child with `setsid` on Unix (no controlling
   app and packages: #57).
 - Linux release (#57, `vault.rs`, `update.rs`, `scripts/release.mjs`,
   `scripts/release-linux.mjs`, `scripts/wsl.mjs`, `docs/linux.md`).
-  No Linux keychain: `KeychainStore::is_supported()` (= Windows);
+  No Linux keychain at first (since #97 the Secret Service, `credentials.md`;
+  `KeychainStore::is_supported()` = `unavailable().is_none()`, and what
+  follows holds where none answers);
   `ActiveStore::without_keychain(vault_file)` keeps credentials only in
   the vault (a private `NoKeychain` store: reads find nothing, puts fail
   "...turn on the vault to store..."); `has_keychain()`,
   `needs_vault()` (no keychain and `Off`); `turn_off` → `VaultError::
 NoKeychain` ("no other store", checked before the password);
   `start_over` → `Off` again. The cli, app closed and no vault, refuses
-  "keeps them only in its vault, which is not turned on". Updates:
+  "has no keychain here (<reason>), so it keeps them only in its vault,
+  which is not turned on" (#97: the reason added). Updates:
   `InstallKind::detect` is `Portable` off Windows (notify only); the
   shell registers the updater plugin only on Windows but still reads the
   check's address from `plugins.updater.endpoints`. Shell: store chosen

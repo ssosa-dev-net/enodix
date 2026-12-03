@@ -201,15 +201,19 @@ pencil replaces a value and the trash can deletes the secret.
 ## Where they are kept
 
 By default profiles and secrets go into **Windows Credential Manager**, for
-your account on this computer. Nothing to set up.
+your account on this computer; on **Linux**, into your desktop's **Secret
+Service** (GNOME Keyring or KWallet, normally the login keyring). Nothing to
+set up.
 
 If you prefer, the **vault** keeps them in one encrypted file behind a master
 password you choose. The line at the top of the Credentials view says which
 store is in use: kept in the keychain, kept in the vault (unlocked or
 locked).
 
-**Linux** has no keychain support, so the vault is the only store and must be
-on before a profile can be saved. The first time you save one, the app
+On **Linux** without a Secret Service (a headless or SSH session, WSL, a
+desktop without a keyring), the Credentials view says "No keychain is
+available here" and why, and the vault is the only store: it must be on
+before a profile can be saved. The first time you save one, the app
 explains this and offers **Turn on the vault…**; what you typed is kept
 meanwhile.
 
@@ -314,4 +318,6 @@ system keychain itself.
   another key, is passed over without a word (as by `ssh`); the key then
   logs in on its own. An expired certificate is offered, and the server
   refuses it.
-- On Linux the vault is the only store.
+- On Linux without a Secret Service in the session, the vault is the only
+  store. The app looks for one at start: a keyring started later is used
+  from the next start.

@@ -27,6 +27,7 @@ const listed = (hasPassphrase: boolean): ProfilesView => ({
   missing: [],
   secrets: [],
   needs_vault: false,
+  no_keychain: null,
 });
 
 let shell: FakeShell;
@@ -87,4 +88,28 @@ test("opened after a session saved the passphrase, the view shows it stored", as
   await settle();
 
   expect((await editForm()).placeholder).toBe("Unchanged");
+});
+
+// On Linux without a Secret Service (#97) the view says why there is no
+// keychain; with one it says nothing about it.
+test("without a keychain, the view says why", async () => {
+  const reason =
+    "no Secret Service (GNOME Keyring, KWallet) answers in this session";
+  shell.answer("profiles_list", () => ({
+    ...listed(false),
+    no_keychain: reason,
+  }));
+  shown = mount(CredentialsView, { target });
+  await settle();
+
+  const note = target.querySelector("[data-profiles-no-keychain]");
+  expect(note?.textContent).toContain(reason);
+  expect(note?.textContent).toContain("only in the vault");
+});
+
+test("with a keychain, nothing is said about one missing", async () => {
+  shown = mount(CredentialsView, { target });
+  await settle();
+
+  expect(target.querySelector("[data-profiles-no-keychain]")).toBeNull();
 });

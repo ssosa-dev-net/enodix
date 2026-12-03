@@ -8,8 +8,22 @@
 //! `<prefix>.secret:<scope>:<secret name in lower case>`: a profile's name
 //! always has `:` right after the prefix, so the two never meet, whatever
 //! the names. Its secret is the scope, the name as written and the value,
-//! as JSON. Other systems have no keychain support yet: every call fails
-//! with a [`StoreError`].
+//! as JSON.
+//!
+//! On Linux each entry is one item of the Secret Service (GNOME Keyring,
+//! KWallet), through the keyring project's Secret Service store
+//! (`zbus-secret-service-keyring-store`: pure Rust over D-Bus, nothing of
+//! the desktop needed to build it). An item has the same name as the
+//! Windows credential, kept in its `username` attribute, and the part
+//! before the first `:` (`<prefix>` or `<prefix>.secret`) in its `service`
+//! attribute, which is what a listing searches on; its secret is the same
+//! JSON. Items go to the default collection (the login keyring). A session
+//! with no Secret Service (headless, WSL), or one without a default
+//! collection, has no keychain: [`KeychainStore::unavailable`] says why,
+//! and the app keeps credentials only in the vault.
+//!
+//! Other systems have no keychain support yet: every call fails with a
+//! [`StoreError`].
 //!
 //! Credential Manager loses changes and hands back old values when
 //! several processes call it at the same moment, even for entries no
@@ -39,11 +53,20 @@ impl KeychainStore {
     }
 
     /// Whether this system has a keychain this store can use (Windows'
-    /// Credential Manager); elsewhere every call fails, and the app keeps
-    /// credentials only in the vault
+    /// Credential Manager; on Linux a Secret Service answering in this
+    /// session); elsewhere every call fails, and the app keeps credentials
+    /// only in the vault
     /// ([`ActiveStore::without_keychain`](super::ActiveStore::without_keychain)).
     pub fn is_supported() -> bool {
-        cfg!(windows)
+        Self::unavailable().is_none()
+    }
+
+    /// Why this system has no keychain this store can use, in a sentence
+    /// for the user; `None` when it has one. On Linux the Secret Service is
+    /// looked for once per process (waiting a few seconds at most for it to
+    /// answer), and the answer kept.
+    pub fn unavailable() -> Option<String> {
+        os::unavailable()
     }
 
     fn target(&self, scope: &str, name: &str) -> String {
@@ -221,9 +244,9 @@ pub struct RemovedEntries {
     pub secrets: usize,
 }
 
-/// What kind of entry is written: its comment in Credential Manager and
-/// what an error calls it.
-#[cfg_attr(not(windows), allow(dead_code))]
+/// What kind of entry is written: its comment in Credential Manager (in
+/// the Secret Service, its label) and what an error calls it.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 struct EntryKind {
     comment: &'static str,
     noun: &'static str,
@@ -406,8 +429,11 @@ impl CredentialStore for KeychainStore {
     }
 
     /// Each entry as it would be written, against what a Windows
-    /// credential holds.
+    /// credential holds. The Secret Service has no such bounds.
     fn check_fits(&self, contents: &StoreContents) -> Result<(), StoreError> {
+        if !cfg!(windows) {
+            return Ok(());
+        }
         for entry in &contents.profiles {
             let blob = encode(&entry.scope, &entry.profile)?;
             let what = format!(
@@ -470,6 +496,10 @@ mod os {
     use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
     use super::{Blob, EntryKind, StoreError};
+
+    pub fn unavailable() -> Option<String> {
+        None
+    }
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
@@ -720,9 +750,185 @@ mod os {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod os {
+    //! The Secret Service (GNOME Keyring, KWallet) over D-Bus, through the
+    //! keyring project's store for it. An entry's name is its `username`
+    //! attribute; what comes before the first `:` is its `service`
+    //! attribute, which listings search on (the Secret Service matches
+    //! attributes exactly: it has no patterns).
+
+    use std::collections::HashMap;
+    use std::sync::mpsc;
+    use std::sync::{Arc, OnceLock};
+    use std::time::Duration;
+
+    use keyring_core::api::CredentialStoreApi;
+    use keyring_core::{Entry, Error};
+    use zbus_secret_service_keyring_store::Store;
+
+    use super::{Blob, EntryKind, StoreError};
+
+    /// How long the Secret Service has to answer the first time it is
+    /// looked for: a bus that starts a service that hangs must not hold the
+    /// app's start for long.
+    const ANSWER_WAIT: Duration = Duration::from_secs(5);
+
+    /// The connection to the Secret Service, made once per process, or why
+    /// there is none.
+    fn store() -> &'static Result<Arc<Store>, String> {
+        static STORE: OnceLock<Result<Arc<Store>, String>> = OnceLock::new();
+        STORE.get_or_init(|| {
+            // On a thread of its own, so that it can be waited for at most
+            // `ANSWER_WAIT`.
+            let (sender, answer) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = sender.send(connect());
+            });
+            answer.recv_timeout(ANSWER_WAIT).unwrap_or_else(|_| {
+                Err(format!(
+                    "the Secret Service did not answer within {} s",
+                    ANSWER_WAIT.as_secs()
+                ))
+            })
+        })
+    }
+
+    /// Connects, and checks that there is a default collection to keep
+    /// entries in: without one (WSL, a bare session) the first write would
+    /// ask to create a keyring, with nobody there to answer.
+    fn connect() -> Result<Arc<Store>, String> {
+        use secret_service::blocking::SecretService;
+        use secret_service::EncryptionType;
+        let absent = |error: &dyn std::fmt::Display| {
+            format!("no Secret Service (GNOME Keyring, KWallet) answers in this session ({error})")
+        };
+        let service = SecretService::connect(EncryptionType::Dh).map_err(|e| absent(&e))?;
+        if let Err(error) = service.get_default_collection() {
+            return Err(format!(
+                "the Secret Service has no default keyring to keep them in ({error})"
+            ));
+        }
+        drop(service);
+        Store::new().map_err(|e| absent(&e))
+    }
+
+    pub fn unavailable() -> Option<String> {
+        store().as_ref().err().cloned()
+    }
+
+    fn connected() -> Result<&'static Arc<Store>, StoreError> {
+        store()
+            .as_ref()
+            .map_err(|reason| StoreError(format!("no keychain: {reason}")))
+    }
+
+    fn failure(action: &str, error: Error) -> StoreError {
+        StoreError(format!("cannot {action} the Secret Service item: {error}"))
+    }
+
+    /// The `service` attribute of an entry or a filter: what comes before
+    /// the first `:`.
+    fn service_of(name: &str) -> &str {
+        name.split_once(':').map_or(name, |(service, _)| service)
+    }
+
+    /// Every item whose name matches `filter` (`<service>:...*`), with its
+    /// name: searched by its `service`, then kept if its name starts with
+    /// the filter's text before the `*`.
+    fn matching(filter: &str) -> Result<Vec<(String, Entry)>, StoreError> {
+        let start = filter.strip_suffix('*').unwrap_or(filter);
+        let spec = HashMap::from([("service", service_of(filter))]);
+        let mut found = Vec::new();
+        for entry in connected()?.search(&spec).map_err(|e| failure("list", e))? {
+            let attributes = entry.get_attributes().map_err(|e| failure("list", e))?;
+            if let Some(name) = attributes.get("username") {
+                if name.starts_with(start) {
+                    found.push((name.clone(), entry));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    pub fn list(filter: &str) -> Result<Vec<Blob>, StoreError> {
+        matching(filter)?
+            .into_iter()
+            .map(|(_, entry)| {
+                entry
+                    .get_secret()
+                    .map(Blob::new)
+                    .map_err(|e| failure("read", e))
+            })
+            .collect()
+    }
+
+    pub fn targets(filter: &str) -> Result<Vec<String>, StoreError> {
+        Ok(matching(filter)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect())
+    }
+
+    fn entry(target: &str, label: Option<&str>) -> Result<Entry, StoreError> {
+        let modifiers = label.map(|label| HashMap::from([("label", label)]));
+        connected()?
+            .build(service_of(target), target, modifiers.as_ref())
+            .map_err(|e| failure("name", e))
+    }
+
+    pub fn read(target: &str) -> Result<Option<Blob>, StoreError> {
+        match entry(target, None)?.get_secret() {
+            Ok(secret) => Ok(Some(Blob::new(secret))),
+            Err(Error::NoEntry) => Ok(None),
+            Err(error) => Err(failure("read", error)),
+        }
+    }
+
+    /// Writes the item (replacing the one of the same name), then reads it
+    /// back: a change not kept is an error, never a save reported done.
+    pub fn write(
+        target: &str,
+        _username: &str,
+        kind: &EntryKind,
+        secret: &[u8],
+    ) -> Result<(), StoreError> {
+        let label = format!("{target}: {}", kind.comment);
+        entry(target, Some(&label))?
+            .set_secret(secret)
+            .map_err(|e| failure("write", e))?;
+        match read(target)? {
+            Some(kept) if *kept == *secret => Ok(()),
+            _ => Err(StoreError(format!(
+                "the Secret Service did not keep the change, so {} was not saved: try again",
+                kind.noun
+            ))),
+        }
+    }
+
+    /// Deletes the item, then looks for it: one still there is an error.
+    pub fn delete(target: &str) -> Result<bool, StoreError> {
+        match entry(target, None)?.delete_credential() {
+            Ok(()) => {}
+            Err(Error::NoEntry) => return Ok(false),
+            Err(error) => return Err(failure("delete", error)),
+        }
+        match read(target)? {
+            None => Ok(true),
+            Some(_) => Err(StoreError(
+                "the Secret Service did not keep the change: the item is still there".into(),
+            )),
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod os {
     use super::{Blob, EntryKind, StoreError};
+
+    pub fn unavailable() -> Option<String> {
+        Some("this system's keychain is not supported yet".into())
+    }
 
     fn unsupported() -> StoreError {
         StoreError("this system's keychain is not supported yet".into())

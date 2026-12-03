@@ -15,8 +15,17 @@ npm run test:linux
 runs, on Linux:
 
 1. `cargo clippy -p enodix-core -p enodix-cli --all-targets -- -D warnings`
-2. `cargo test -p enodix-core -p enodix-cli`
+2. `cargo test -p enodix-core -p enodix-cli`, inside a session bus of its
+   own with a GNOME Keyring of its own (unlocked with a throwaway
+   password) when `gnome-keyring-daemon` is installed, so that the
+   keychain tests run against a real Secret Service and must find it
+   (`ENODIX_REQUIRE_KEYCHAIN`); without it they say they were skipped.
+   `ENODIX_GNOME_KEYRING` names another program to start (from Windows,
+   pass it into WSL with `WSLENV=ENODIX_GNOME_KEYRING/u`).
 3. `npm run test:python` (`node scripts/test-python.mjs`)
+
+CI (`ci.yml`, Linux) installs `gnome-keyring` and runs the whole
+`cargo test --workspace` the same way.
 
 On Linux it runs in the checkout. On Windows it runs in WSL: the working
 tree is copied with rsync (following `.gitignore`, so no `target/`, no
@@ -41,6 +50,8 @@ apt-get install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
 # to check what the packages hold and add the AppImage's hook (the
 # release does):
 apt-get install rpm2cpio cpio squashfs-tools
+# a Secret Service for the keychain tests:
+apt-get install gnome-keyring dbus
 ```
 
 and as the user:
@@ -55,8 +66,10 @@ the first package build downloads the AppImage tools.
 
 ## What is skipped on Linux
 
-- `tests/keychain.rs` and the headless binary's keychain test: the
-  keychain store is Windows' Credential Manager only.
+- `tests/keychain.rs` and the headless binary's keychain tests, when no
+  Secret Service answers (see Checks); the Credential Manager ones (a
+  credential's size bounds, the sweep of what killed test processes
+  left) always.
 - `connection_errors::an_unreachable_network_is_reported`
   (ignored): it relies on Windows' handling of 240.0.0.0/4.
 - Pageant, the credential agent pipe's access list, and a vault file that

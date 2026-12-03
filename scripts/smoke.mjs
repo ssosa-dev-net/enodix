@@ -5015,6 +5015,16 @@ async function noKeychain({ current, vaultFile, step }) {
   await until("the Credentials view's vault note", () =>
     shown(`${profilesDialog} [data-profiles-needs-vault]`),
   );
+  // Why there is no keychain, said plainly (#97): on Linux, no Secret
+  // Service in the session; here the variable that turns it off.
+  const absent = await textOf(`${profilesDialog} [data-profiles-no-keychain]`);
+  if (
+    !/No keychain is available here/.test(absent) ||
+    !/ENODIX_CREDENTIAL_STORE=none/.test(absent) ||
+    !/only in the vault/.test(absent)
+  )
+    fail(`the Credentials view on the missing keychain: ${absent}`);
+  step("without a keychain, the Credentials view said why");
   await newProfile(ev);
   await fillForm(
     {
@@ -5050,6 +5060,8 @@ async function noKeychain({ current, vaultFile, step }) {
   if (!existsSync(vaultFile)) fail("no vault file after turning it on");
   if (await shown(`${profilesDialog} [data-profiles-needs-vault]`))
     fail("the vault note stayed after turning the vault on");
+  if (!(await shown(`${profilesDialog} [data-profiles-no-keychain]`)))
+    fail("the missing keychain went unsaid once the vault was on");
   await showSideView(ev, "hosts");
   step(
     "without a keychain, saving a profile offered the vault, and the profile went into it",

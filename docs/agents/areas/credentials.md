@@ -929,3 +929,82 @@ profile|secret]` (`[data-profile-action=delete]` /
   the Credentials view lists an
   unapproved folder's profiles (names only) though they are not used.
   Not verified: the smoke steps (written, not run in this lane).
+
+- The Linux keychain and files only you can read (#97).
+  `KeychainStore` on Linux (`credentials/keychain.rs`, `mod os` for
+  `target_os = "linux"`): the Secret Service through `keyring-core` 1 +
+  `zbus-secret-service-keyring-store` 1 (feature `rt-async-io-crypto-rust`:
+  pure Rust, zbus 5 over async-io as tauri-plugin-opener already has it, no
+  libdbus or OpenSSL at build time; the keyring crate's v4 `keyring`
+  facade has no search, so the store crate is used directly, as its docs
+  advise) and `secret-service` 5 only for the probe. An entry is an item
+  in the default collection, attributes `service` = the name up to the
+  first `:` (`<prefix>` / `<prefix>.secret`), `username` = the whole
+  Windows-style name (`<prefix>:<scope>:<lower name>`), label `<name>:
+  <comment>`, secret = the same JSON. A filter `X:...*` searches
+  `{service: X}` (exact: `<prefix>x` is another service) and keeps names
+  starting with the text before `*`. Writes and deletes are read back
+  (not kept → error), like Windows. `check_fits` is Windows only (no size
+  bounds). `KeychainStore::unavailable() -> Option<String>` (`is_supported`
+  = none): Windows `None`; Linux a probe made once per process
+  (`OnceLock`) on a thread of its own, waited for at most 5 s
+  (`ANSWER_WAIT`): `SecretService::connect` (no bus, no service →
+  "no Secret Service (GNOME Keyring, KWallet) answers in this session
+  (<error>)") then `get_default_collection` (none, as in WSL with
+  gnome-keyring but no login keyring → "the Secret Service has no default
+  keyring to keep them in"), then the store; other systems "not supported
+  yet". The shell's store choice and the cli's (`host_profile`, secrets,
+  `clear-keychain`) already went through `is_supported()`, so both follow;
+  the cli's refusal and `clear-keychain` now name the reason. Shell:
+  `ProfilesView.no_keychain` (`keychain_absence`: the reason, or
+  "ENODIX_CREDENTIAL_STORE=none turns it off" for the smoke's seam).
+  Interface: `CredentialsView` `[data-profiles-no-keychain]` "No keychain
+  is available here (<reason>), so profiles and secrets are kept only in
+  the vault." whenever there is none (vault on or off);
+  `[data-profiles-needs-vault]` now only says the vault is off and saving
+  offers to turn it on. Tests: `tests/keychain.rs` and the cli's three
+  keychain tests run on Linux against a real Secret Service
+  (`testing.md`); cli `with_the_app_closed_and_no_vault_it_points_to_the_vault`
+  and `clear_keychain_has_nothing_to_remove_without_a_keychain` run the
+  binary with `DBUS_SESSION_BUS_ADDRESS` pointing nowhere
+  (`run_without_keychain`); `CredentialsView.test.ts` (the note, and none
+  with a keychain); smoke `noKeychain` checks the note and its reason and
+  that it stays once the vault is on. Verified 2026-12-03 in WSL (Ubuntu
+  26.04) against gnome-keyring 50 extracted without root
+  (`apt-get download` + `dpkg -x`, `LD_LIBRARY_PATH`) under
+  `dbus-run-session`: all 18 keychain tests (4 processes at once
+  included) and the cli's 23. Not verified: KWallet, a locked login
+  keyring's unlock prompt on a real desktop, the app itself against a
+  Secret Service (WSLg has none), a Secret Service that hangs (the 5 s
+  bound).
+  Permissions (`crates/core/src/private.rs`, `enodix_core::private`, Unix
+  only; nothing on Windows: the profile folders already keep other users
+  out). `new_file(&mut OpenOptions)` (mode 0600 at creation), `write`
+  (`fs::write` with it), `make_folders` / `make_folder` (`DirBuilder` mode
+  0700 for what they create), `tighten(path)` (opened `O_NOFOLLOW |
+  O_NONBLOCK`, `fstat`, `fchmod` to `mode & !0o077`; a link → error,
+  nothing changed; not a file or folder → left), `private_folder(path)`
+  (created, then 0700 through an `O_NOFOLLOW | O_DIRECTORY` handle; a link
+  is left), `private_folders(&[..])` (every start, synchronously, in the
+  shell's `setup` before `data_folders::settle`: data, local and the app's
+  log folder), `tighten_tree(root)` (top-down, `DirEntry::file_type`, links
+  neither changed nor entered; failures collected) and
+  `tighten_once(&[..], record)` (unless `<local>/.private`
+  (`TIGHTENED_FILE`) holds `1\n`: walks each folder not inside one walked,
+  then writes the record 0600 even if some failed; the shell runs it on a
+  `std::thread` beside the start, failures to stderr). Created 0600 / 0700:
+  session logs and their folders (`logging.rs` `open_part`,
+  `create_host_folder`), job results (run folder, host files, `run.yaml`
+  and its temporary, the cleaned file, the #94 marker), config versions
+  and their folders, the unchanged note, `known_hosts` (and every
+  `known_hosts::write_atomically` user: approvals, login places) and its
+  lock; the vault's own `private` module now uses these (no following of
+  links). Not changed: exports, a git repository of config versions,
+  files a user downloads, the Python environment's own files (tightened by
+  the upgrade walk only). Tests: `tests/private_files.rs` (`#![cfg(unix)]`):
+  a session log, a job run, a config version and `known_hosts` are 0600 in
+  0700 folders; folders made private, a link left; the upgrade walk
+  tightens once (8 entries, an executable keeps x, links to a file and a
+  folder outside untouched, the record 0600, a second call walks nothing);
+  `tighten` on a link changes nothing. Not verified: a real upgrade of a
+  large data folder (the walk's time), the app's start on Linux with it.

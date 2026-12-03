@@ -31,9 +31,10 @@ ignore = [
   # (the same GTK 3 stack); nothing of it ships in enodix.
   { id = "RUSTSEC-2024-0370", reason = "build-time only, inside Tauri's GTK 3 stack; no replacement reachable" },
   # zvariant, zvariant_derive and zbus_names unmaintained: merged into zbus 6.
-  # enodix gets zbus 5 through tauri-plugin-opener on Linux, and the shell
-  # uses that same zbus 5 for logind's lock and sleep signals (#96): these
-  # go when the plugin moves to zbus 6 and the shell follows.
+  # enodix gets zbus 5 through tauri-plugin-opener on Linux; the shell
+  # uses that same zbus 5 for logind's lock and sleep signals (#96) and the
+  # core's Secret Service store (#97) too: these go when the plugin moves to
+  # zbus 6 and both follow.
   { id = "RUSTSEC-2026-0370", reason = "zvariant merged into zbus 6; zbus 5 comes with tauri-plugin-opener" },
   { id = "RUSTSEC-2026-0371", reason = "zbus_names merged into zbus 6; zbus 5 comes with tauri-plugin-opener" },
   { id = "RUSTSEC-2026-0372", reason = "zvariant_derive merged into zbus 6; zbus 5 comes with tauri-plugin-opener" },

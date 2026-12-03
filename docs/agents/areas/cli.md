@@ -137,9 +137,10 @@ secret <ws> <name>` prints `NamedSecret`, both pretty JSON, exit 1 with
   (#185; or `ENODIX_KEYCHAIN_PREFIX` and, if set,
   `ENODIX_FORMER_KEYCHAIN_PREFIXES`, separated by commas),
   the counts summed, and prints `removed <n>
-  credential profile(s) and <m> named secret(s) from the keychain`; off
-  Windows "keeps nothing in a keychain on this system: nothing removed",
-  exit 0, either way. Asks neither the running app nor the vault (the vault
+  credential profile(s) and <m> named secret(s) from the keychain`;
+  without a keychain (`KeychainStore::unavailable()`: on Linux no Secret
+  Service in the session, #97) "has no keychain here (<reason>): nothing
+  removed", exit 0, either way. Asks neither the running app nor the vault (the vault
   file goes with the data folder). The uninstaller runs it with `--yes`,
   only with the data box ticked. Tests (cli `credentials.rs`, always under
   a random `enodix-test-*` prefix): without `--yes` nothing removed and the
