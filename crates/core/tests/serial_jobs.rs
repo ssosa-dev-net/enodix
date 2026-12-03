@@ -15,7 +15,8 @@ use std::time::Duration;
 use enodix_core::configs::{ConfigStore, SaveOutcome};
 use enodix_core::credentials::{CredentialProfile, ProfileAuth};
 use enodix_core::job::{
-    self, console_left_logged_in, HostState, JobOptions, JobStep, LineKind, SkipReason,
+    self, console_left_logged_in, console_may_be_logged_in, HostState, JobEvent, JobOptions,
+    JobStep, LineKind, SkipReason,
 };
 use enodix_core::session::{
     OutputOptions, SerialParameters, SerialTarget, SessionManager, SessionState, SessionTarget,
@@ -57,7 +58,10 @@ fn serial_manager(ports: &VirtualSerialPorts) -> SessionManager {
 /// profile.
 fn lab(files: &[(&str, String)]) -> Lab {
     let mut all: Vec<(&str, String)> = files.to_vec();
-    all.push(("_snippets.yaml", "Show clock: show clock\n".into()));
+    all.push((
+        "_snippets.yaml",
+        "Show clock: show clock\nConfigure: configure terminal\nHang: hang\n".into(),
+    ));
     let lab = Lab::new(&all);
     lab.put(enabling());
     lab
@@ -366,4 +370,209 @@ fn pre_flight_leaves_out_consoles_a_job_cannot_log_in_to() {
         == SkipReason::NoLoginPassword {
             profile: "lab".into()
         }));
+}
+
+/// The terminal check is made just before the port is opened, not when the
+/// host starts waiting: a terminal closed while the host waits for a place
+/// among the hosts running at once no longer stands in its way (#134).
+#[tokio::test]
+async fn a_terminal_closed_while_the_host_waits_does_not_fail_it() {
+    let ports = VirtualSerialPorts::new();
+    let _first = TestConsole::start(ports.add("COM4", "USB Serial Port"));
+    let console = TestConsole::start(ports.add("COM3", "USB Serial Port"));
+    let lab = lab(&[
+        ("a-first.yaml", console_host("COM4", "")),
+        ("b-second.yaml", console_host("COM3", "")),
+    ]);
+    let manager = serial_manager(&ports);
+    let (terminal, mut events) = manager.open(
+        SessionTarget::Serial(SerialTarget {
+            port: "COM3".into(),
+            parameters: SerialParameters::default(),
+        }),
+        enodix_core::job::JOB_TERMINAL_SIZE,
+    );
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+
+    let plan = lab.plan(&folder(""), &snippet("Show clock"));
+    let options = JobOptions {
+        parallel: 1,
+        ..approved(&plan)
+    };
+    let job = job::start(&manager, plan, options).unwrap();
+    let closer = manager.clone();
+    let ran = follow(job, WITHIN, move |_, event| {
+        if let JobEvent::State { host, state } = event {
+            if host.as_str() == "a-first.yaml" && *state == HostState::Running {
+                closer.close(terminal).unwrap();
+            }
+        }
+    })
+    .await;
+    let states = ran.states();
+    assert!(
+        states[&HostId::new("b-second.yaml")].contains(&HostState::WaitingForPort {
+            port: "COM3".into()
+        }),
+        "{states:?}"
+    );
+    let second = ran.result("b-second.yaml");
+    assert_eq!(second.state, HostState::Done, "{}", second.output);
+    assert_eq!(console.logouts(), 1);
+}
+
+/// A terminal never opens a port a job holds: it is told a job is running
+/// there, whatever case it writes the name in on Windows, and the job's
+/// host goes on undisturbed (#134).
+#[tokio::test]
+async fn a_terminal_cannot_open_a_port_a_job_holds() {
+    let ports = VirtualSerialPorts::new();
+    let console = TestConsole::start(ports.add("COM3", "USB Serial Port"));
+    let lab = lab(&[("sw1.yaml", console_host("COM3", ""))]);
+    let manager = serial_manager(&ports);
+    let plan = lab.plan(&folder(""), &snippet("Show clock"));
+    let job = job::start(&manager, plan.clone(), approved(&plan)).unwrap();
+    let name = if cfg!(windows) { "com3" } else { "COM3" };
+    // Opened while the job's host runs on the port.
+    let terminal = Arc::new(std::sync::Mutex::new(None));
+    let opened = terminal.clone();
+    let opener = manager.clone();
+    let ran = follow(job, WITHIN, move |_, event| {
+        if let JobEvent::State {
+            state: HostState::Running,
+            ..
+        } = event
+        {
+            *opened.lock().unwrap() = Some(opener.open(
+                SessionTarget::Serial(SerialTarget {
+                    port: name.into(),
+                    parameters: SerialParameters::default(),
+                }),
+                enodix_core::job::JOB_TERMINAL_SIZE,
+            ));
+        }
+    })
+    .await;
+    let (_terminal, mut events) = terminal.lock().unwrap().take().expect("opened");
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    match next_state(&mut events).await {
+        SessionState::Closed(reason) => assert!(
+            reason
+                .to_string()
+                .contains(&format!("a job is running on {name}")),
+            "{reason}"
+        ),
+        other => panic!("the terminal opened: {other:?}"),
+    }
+    let result = ran.result("sw1.yaml");
+    assert_eq!(result.state, HostState::Done, "{}", result.output);
+    assert_eq!(console.logouts(), 1);
+}
+
+/// A host that ends with the console not at its prompt (a command still
+/// running) gets no logout typed into it; the output says the console may
+/// still be logged in (#134).
+#[tokio::test]
+async fn no_logout_is_sent_when_the_console_is_not_at_its_prompt() {
+    let ports = VirtualSerialPorts::new();
+    let console = TestConsole::start(ports.add("COM3", "USB Serial Port"));
+    let lab = lab(&[("sw1.yaml", console_host("COM3", ""))]);
+    let plan = lab.plan(&folder(""), &snippet("Hang"));
+    let options = JobOptions {
+        command_timeout: Duration::from_secs(2),
+        ..approved(&plan)
+    };
+    let ran = run(&serial_manager(&ports), plan, options, WITHIN).await;
+    let result = ran.result("sw1.yaml");
+    assert!(
+        matches!(result.state, HostState::Failed { .. }),
+        "{}",
+        result.output
+    );
+    assert!(
+        result.output.ends_with(&console_may_be_logged_in(
+            "COM3",
+            "the console was not at its prompt (its last line is \"working...\"), so \"exit\" was not sent"
+        )),
+        "{}",
+        result.output
+    );
+    assert!(!console.lines().iter().any(|(_, line)| line == "exit"));
+    assert_eq!(console.logouts(), 0);
+    assert!(console.logged_in());
+}
+
+/// A console the job leaves in configuration mode: `exit` only leaves the
+/// mode, the prompt comes back, and the output says the console may still
+/// be logged in (#134).
+#[tokio::test]
+async fn a_prompt_after_the_logout_says_the_console_may_still_be_logged_in() {
+    let ports = VirtualSerialPorts::new();
+    let console = TestConsole::start(ports.add("COM3", "USB Serial Port"));
+    let lab = lab(&[("sw1.yaml", console_host("COM3", ""))]);
+    let plan = lab.plan(&folder(""), &snippet("Configure"));
+    let ran = run(
+        &serial_manager(&ports),
+        plan.clone(),
+        approved(&plan),
+        WITHIN,
+    )
+    .await;
+    let result = ran.result("sw1.yaml");
+    assert_eq!(result.state, HostState::Done, "{}", result.output);
+    assert!(
+        result.output.ends_with(&console_may_be_logged_in(
+            "COM3",
+            "after \"exit\" it showed \"Switch#\""
+        )),
+        "{}",
+        result.output
+    );
+    assert!(console.logged_in());
+    assert_eq!(console.logouts(), 0);
+}
+
+/// The built-in logout commands are supplied in code, not in the
+/// definitions, so a workspace's changed built-in keeps its digest: IOS
+/// logs out with `exit`, Junos (whose `exit` may drop to a shell) has none,
+/// and pre-flight says which (#134).
+#[test]
+fn the_built_in_logout_commands_leave_the_definitions_alone() {
+    for platform in enodix_core::platform::built_in_platforms() {
+        assert_eq!(
+            platform.definition.logout_command, None,
+            "{}",
+            platform.definition.name
+        );
+    }
+    let lab = lab(&[
+        ("ios.yaml", console_host("COM3", "")),
+        (
+            "junos.yaml",
+            console_host("COM4", "").replace("platform: ios", "platform: junos"),
+        ),
+        (
+            "mine.yaml",
+            console_host("COM5", "").replace("platform: ios", "platform: mine"),
+        ),
+        (
+            "_platforms.yaml",
+            "mine:\n  prompt: '[>#]'\n  logout_command: logout\n".into(),
+        ),
+    ]);
+    let plan = lab.plan(&folder(""), &snippet("Show clock"));
+    let logouts: Vec<(&str, Option<&str>)> = plan
+        .hosts
+        .iter()
+        .map(|host| (host.id.as_str(), host.logout.as_deref()))
+        .collect();
+    assert_eq!(
+        logouts,
+        [
+            ("ios.yaml", Some("exit")),
+            ("junos.yaml", None),
+            ("mine.yaml", Some("logout"))
+        ]
+    );
 }

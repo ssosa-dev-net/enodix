@@ -103,11 +103,11 @@ pub use login::{
     NotAsking, SessionLogin, BACKUP_VAULT_LOCKED,
 };
 pub use run::{
-    check, console_left_logged_in, output_cut, start, HostResult, HostState, Job, JobCanceller,
-    JobEvent, JobOptions, JobReport, SentFile, StartError, DEFAULT_COMMAND_LIMIT,
-    DEFAULT_COMMAND_TIMEOUT, DEFAULT_OUTPUT_LIMIT, DEFAULT_PARALLEL, HIDDEN_SECRET,
-    JOB_TERMINAL_SIZE, MAX_PARALLEL, PROGRESS_EVERY, PROMPT_CHANGE_SETTLE, PROMPT_DOUBT_SETTLE,
-    PROMPT_SETTLE,
+    check, console_left_logged_in, console_may_be_logged_in, output_cut, start, HostResult,
+    HostState, Job, JobCanceller, JobEvent, JobOptions, JobReport, SentFile, StartError,
+    DEFAULT_COMMAND_LIMIT, DEFAULT_COMMAND_TIMEOUT, DEFAULT_OUTPUT_LIMIT, DEFAULT_PARALLEL,
+    HIDDEN_SECRET, JOB_TERMINAL_SIZE, MAX_PARALLEL, PROGRESS_EVERY, PROMPT_CHANGE_SETTLE,
+    PROMPT_DOUBT_SETTLE, PROMPT_SETTLE,
 };
 /// The reasons an unattended file connection gives for a refused question.
 pub(crate) use run::{host_key_refused, login_question_refused};
@@ -475,6 +475,11 @@ pub struct PlannedHost {
     /// on a port, and a port open in a terminal fails the host.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub serial_port: Option<String>,
+    /// For a host on a serial console: the line the job sends to log out
+    /// of it at the end (#134); `None` there: the console stays logged in,
+    /// and pre-flight says so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logout: Option<String>,
     /// The environment it is marked with; production hosts are confirmed
     /// before the job starts.
     pub environment: Option<Environment>,
@@ -1391,6 +1396,10 @@ fn plan_hosts(
                         .as_ref()
                         .and_then(Console::serial_port)
                         .map(str::to_string),
+                    logout: work
+                        .console
+                        .as_ref()
+                        .and_then(|console| console.logout.clone()),
                     environment,
                     platform,
                     platform_in_use: work.platform.clone(),
@@ -1672,7 +1681,7 @@ fn runnable(
                 key_file: key_file.display().to_string(),
             });
         }
-        let console = console_session(profiles, id, way, definition)?;
+        let console = console_session(profiles, id, way, listed)?;
         let keys = match &console.target {
             ConsoleTarget::Telnet(telnet) => KeyPlace::of_jumps(&telnet.jump_hosts),
             ConsoleTarget::Serial(_) => Vec::new(),
@@ -1722,12 +1731,13 @@ fn runnable(
 /// telnet through its jump hosts, logging in with the answers its profile
 /// gives (the session never enters enable mode: the job does), never
 /// typing anti-idle text; on a serial console, logging out at the end with
-/// `definition`'s logout command, if it has one.
+/// the platform's logout command, if it has one
+/// ([`crate::platform::logout_command`]).
 fn console_session(
     profiles: &Profiles<'_>,
     id: &HostId,
     way: HostWay,
-    definition: &PlatformDefinition,
+    listed: &ListedPlatform,
 ) -> Result<Console, SkipReason> {
     let session = profiles.job_console_session(id, way).map_err(skip)?;
     let Some(answers) = session.origin.login_answers() else {
@@ -1749,7 +1759,7 @@ fn console_session(
         }
         SessionTarget::Serial(serial) => (
             ConsoleTarget::Serial(serial),
-            given(&definition.logout_command),
+            crate::platform::logout_command(&listed.definition, listed.source),
         ),
         _ => unreachable!("a telnet or serial session"),
     };

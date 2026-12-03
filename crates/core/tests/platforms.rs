@@ -773,3 +773,34 @@ fn a_hosts_file_folder_follows_its_effective_platform() {
     assert_eq!(folder("n1.yaml"), None);
     assert_eq!(folder("missing.yaml"), None);
 }
+
+/// A blank `logout_command` is kept (#134): it clears the built-in default
+/// supplied in code, which nothing else could say.
+#[test]
+fn a_blank_logout_command_is_kept_to_clear_the_default() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("_platforms.yaml"),
+        "ios:\n  logout_command: ''\n",
+    )
+    .unwrap();
+    let workspace = enodix_core::workspace::Workspace::open(dir.path()).unwrap();
+    let ios = workspace
+        .platforms()
+        .iter()
+        .find(|listed| listed.definition.name == "ios")
+        .unwrap();
+    assert_eq!(ios.definition.logout_command.as_deref(), Some(""));
+    assert_eq!(
+        enodix_core::platform::logout_command(&ios.definition, ios.source),
+        None
+    );
+    let built = enodix_core::platform::built_in_platforms()
+        .into_iter()
+        .find(|listed| listed.definition.name == "ios")
+        .unwrap();
+    assert_eq!(
+        enodix_core::platform::logout_command(&built.definition, built.source).as_deref(),
+        Some("exit")
+    );
+}

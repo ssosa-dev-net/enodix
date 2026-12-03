@@ -157,8 +157,8 @@
       id: "logout-command",
       label: "Logout command",
       mono: true,
-      placeholder: "optional, e.g. exit",
-      note: "Sent at the end of a job on a host reached on a serial console: closing the port does not log out of the console. Without it, the job says it left the console logged in.",
+      placeholder: "optional, built in: exit on ios, eos and nxos",
+      note: "Sent at the end of a job on a host reached on a serial console: closing the port does not log out of the console. Left blank, the built-in platforms ios, eos and nxos use exit (to clear it, write logout_command: '' in the platforms file); with none, the job says it left the console logged in.",
     },
   ];
 

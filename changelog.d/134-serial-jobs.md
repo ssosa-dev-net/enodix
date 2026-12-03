@@ -4,14 +4,11 @@ New
   answers its login from its credential profile: the job wakes the console
   with Enter, logs in with the stored answers and goes on as over SSH.
   Hosts on the same port, in one job or in jobs running at once, take
-  turns; a port open in a terminal fails the host before anything is sent.
-  At the end the job logs out with the platform's new logout command
-  (`logout_command`: `exit`, `quit` on SR Linux), since closing the port
-  does not; without one it says the console was left logged in. Pre-flight
-  names the console's port and whether it logs out [134].
-
-Changed
-
-- The built-in platform definitions gained a logout command, so a
-  workspace that changes a built-in definition is asked to approve it
-  again once [134].
+  turns ("Waiting for COM3"); a port open in a terminal fails the host
+  before anything is sent, and a terminal cannot open a port a job holds.
+  At the end the job logs out, at the console's prompt only, with the
+  platform's logout command (`exit` on IOS, EOS and NX-OS; a new
+  `logout_command` in platform definitions sets or clears it), since
+  closing the port does not; otherwise it says the console may still be
+  logged in. Pre-flight names the console's port and whether it logs
+  out [134].

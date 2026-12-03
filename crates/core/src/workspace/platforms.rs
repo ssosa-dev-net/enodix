@@ -208,6 +208,17 @@ fn optional(value: Option<String>) -> Option<String> {
 /// Optional value `key` as kept: none when blank; the file folder, a
 /// path, without surrounding blanks (never meant), whoever wrote it.
 fn optional_value(key: &str, value: Option<String>) -> Option<String> {
+    // An empty logout command clears the built-in default supplied in code
+    // (#134): kept, as nothing else would say so.
+    if key == LOGOUT_COMMAND {
+        return value.map(|text| {
+            if text.trim().is_empty() {
+                String::new()
+            } else {
+                text
+            }
+        });
+    }
     let value = optional(value)?;
     Some(if key == FILE_FOLDER {
         value.trim().to_string()

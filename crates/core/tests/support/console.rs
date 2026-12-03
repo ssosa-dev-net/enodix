@@ -11,6 +11,8 @@
 //! | `terminal length 0`   | prints nothing                                 |
 //! | `show clock`          | prints [`CLOCK`]                               |
 //! | `show running-config` | prints [`CONSOLE_CONFIG`]                      |
+//! | `configure terminal`  | enters configuration mode: `Switch(config)#`, which `exit` or `end` leaves |
+//! | `hang`                | prints `working...` and no prompt              |
 //! | `exit`, `logout`      | logs out: prints [`LOGGED_OUT`], then waits for Enter again |
 //! | other                 | prints an IOS error line                       |
 //!
@@ -55,6 +57,8 @@ enum Stage {
 struct Seen {
     stage: Stage,
     privileged: bool,
+    /// In configuration mode (`configure terminal`).
+    configuring: bool,
     /// The username being logged in with.
     username: String,
     logins: Vec<(String, String)>,
@@ -78,6 +82,7 @@ impl TestConsole {
         let seen = Arc::new(Mutex::new(Seen {
             stage: Stage::Idle,
             privileged: false,
+            configuring: false,
             username: String::new(),
             logins: Vec::new(),
             enables: Vec::new(),
@@ -195,7 +200,9 @@ fn serve_open(mut stream: TcpStream, open: usize, seen: &Mutex<Seen>, stop: &Ato
 /// What the console says to `line` (Enter ended it), and how it moves on.
 fn answer(seen: &mut Seen, open: usize, line: &str) -> String {
     let prompt = |seen: &Seen| {
-        if seen.privileged {
+        if seen.configuring {
+            "Switch(config)#"
+        } else if seen.privileged {
             "Switch#"
         } else {
             "Switch>"
@@ -248,6 +255,15 @@ fn answer(seen: &mut Seen, open: usize, line: &str) -> String {
                     return format!("{echo}Password: ");
                 }
                 "terminal length 0" => String::new(),
+                "configure terminal" => {
+                    seen.configuring = true;
+                    String::new()
+                }
+                "exit" | "end" if seen.configuring => {
+                    seen.configuring = false;
+                    String::new()
+                }
+                "hang" => return format!("{echo}working..."),
                 "show clock" => format!("{CLOCK}\r\n"),
                 "show running-config" => CONSOLE_CONFIG.into(),
                 "exit" | "logout" => {

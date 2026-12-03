@@ -124,6 +124,11 @@ export interface PlannedHost {
    * time runs on a port, and a port open in a terminal fails the host.
    */
   serialPort?: string;
+  /**
+   * For a host on a serial console: the line the job logs out with at the
+   * end (#134); none: the console stays logged in.
+   */
+  logout?: string;
   environment: Environment | null;
   /**
    * The platform definition that drives it (a script job: the platform as
@@ -321,6 +326,8 @@ export interface JobPlan {
 
 export type HostState =
   | { kind: "waiting" }
+  /** A host on a serial console waiting for its port (#134). */
+  | { kind: "waitingForPort"; port: string }
   | { kind: "connecting" }
   | { kind: "running" }
   | { kind: "done" }
@@ -328,6 +335,16 @@ export type HostState =
   | { kind: "alreadyThere" }
   | { kind: "failed"; reason: string }
   | { kind: "cancelled" };
+
+/** A host's state for the user, `labels` naming each kind. */
+export function stateText(
+  state: HostState,
+  labels: Record<HostState["kind"], string>,
+): string {
+  return state.kind === "waitingForPort"
+    ? `Waiting for ${state.port}`
+    : labels[state.kind];
+}
 
 /** Whether a host has finished, one way or another. */
 export function isFinal(state: HostState): boolean {

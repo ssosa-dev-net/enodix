@@ -468,8 +468,10 @@ logout_command }`
   by `check()`, in the digest when set, in `PlatformReview` and the
   Platforms editor; none of the built-ins sets them, so the defaults of
   `session::login_answer` apply) (`logout_command`, #134: the line a job
-  sends at the end of a host on a serial console; built-ins `exit`, `quit`
-  on srlinux; jobs.md "Serial consoles")
+  sends at the end of a host on a serial console; unset in every built-in
+  definition, the defaults (`exit` on ios, eos, nxos) are supplied in code
+  by `platform::logout_command`; `''` is kept and clears them; jobs.md
+  "Serial consoles")
   (camelCase over IPC; patterns = `prompt`, `privilege_prompt`,
   `ignored_lines`, `error_patterns` (#156), `regex` syntax; `check()` names
   each bad one). `error_patterns` is one regex matched per output line of

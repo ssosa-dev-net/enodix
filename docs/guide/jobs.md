@@ -417,26 +417,39 @@ the session answers the login and the job goes on as over SSH.
 - **One host at a time per port.** Hosts on the same port, in one job or in
   jobs started at the same time, wait their turn: each gets the port once
   the one before has logged out and closed it. A host waiting for its port
-  stays **Waiting** and takes none of the job's places for hosts running at
-  once. (Waiting rather than skipping, so that two names for one device, or
-  a backup that starts while a snippet job runs, both finish.)
-- **A port open in a terminal is never shared or taken over.** The host
-  fails before anything is sent, saying so: close that session and run the
-  job again.
+  shows **Waiting for COM3** (its port) and takes none of the job's places
+  for hosts running at once. (Waiting rather than skipping, so that two
+  names for one device, or a backup that starts while a snippet job runs,
+  both finish.) On Windows `COM3` and `com3` are the same port.
+- **A port open in a terminal is never shared or taken over.** Just before
+  it opens the port, the job checks that no terminal has it; if one does,
+  the host fails before anything is sent, saying so: close that session and
+  run the job again. The other way round, a terminal that opens a port a
+  job holds or waits for is refused with "a job is running on COM3".
 - **Logging out.** Closing a serial port does not log out of the console:
   the next person on that console would find it logged in. At the end of a
-  host the job sends its platform's **Logout command** (`exit` on the
-  built-in platforms, `quit` on SR Linux), whether the host ended done,
-  failed or stopped, once it had logged in. A platform without one (cleared
-  in the workspace's definition, or a platform of the workspace's own that
-  sets none) leaves the console logged in, and the job says so at the end
-  of that host's output and in pre-flight. Set `logout_command` in its
-  definition (see [Inventory](inventory.md#_platformsyaml)).
+  host the job sends its platform's **Logout command**, whether the host
+  ended done, failed or stopped, once it had logged in, and only when the
+  console's last line is its prompt. A pager, a question, a command still
+  printing or a silent console would take the line for something else: the
+  job then sends nothing and says at the end of the host's output that the
+  console may still be logged in. It says so too when the console answers
+  the logout with a prompt again (a configuration mode that `exit` only
+  left) or with a login question.
+- The built-in platforms IOS, EOS and NX-OS log out with `exit`. SR Linux,
+  FRR and Junos have no logout command: whether `quit` or `exit` logs out
+  or only drops to a Linux shell depends on the account (vtysh started from
+  bash, Junos as root). Pre-flight warns for those, and the job says it
+  left the console logged in. Set `logout_command` in the platform's
+  definition to give one, or `logout_command: ''` to clear a built-in one
+  (see [Inventory](inventory.md#_platformsyaml)).
 - A wrong password is sent once, as over telnet, and nothing is sent to log
   out of a console that never logged in.
-- A console already logged in (by someone who left it so) gets the job's
-  Enter at its prompt, and the job runs from there. A console left in
-  configuration mode runs the job's lines there too: log consoles out.
+- A console someone left logged in in a terminal is used as it is: the
+  job's Enter lands at its prompt, which may already be privileged (`#`) or
+  in a configuration mode, the job's lines run there, and the job then logs
+  it out (from a configuration mode, `exit` may only leave the mode: the
+  output then says it may still be logged in).
 
 ## Send a file
 

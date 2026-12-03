@@ -1326,46 +1326,61 @@ NewLiveJob { id, workspace (root), run, label, target, plan })`,
 - Platform field `logout_command` (`platform.rs`, `LOGOUT_COMMAND`,
   `#[serde(default)]`; a command: `check()` refuses control and invisible
   characters; in the digest when set; `workspace/platforms.rs` `OPTIONAL`
-  has 16 keys; Platforms editor `#logout-command`, `PlatformReview`
-  "Logout command"). Built-ins: `exit` (eos, frr, ios, nxos, junos),
-  `quit` (srlinux), none verified on a console. Adding it to the built-ins
-  changes the digest of a workspace's changed built-in, so its approval is
-  asked again once (changelog says so).
+  has 16 keys, and `optional_value` keeps a blank `logout_command` as
+  `Some("")`, which clears the default; Platforms editor `#logout-command`
+  (a blank field cannot write `''`: the file can), `PlatformReview`
+  "Logout command"). The built-in default is supplied in code, not in the
+  definition (decided after review: so a workspace's changed built-in
+  keeps its digest and is not asked about again):
+  `BuiltInPlatform.logout_command` (`exit` for ios, eos, nxos; none for
+  srlinux, frr, junos, whose `quit`/`exit` may drop to a Linux shell),
+  resolved by `platform::logout_command(definition, source)` (own value,
+  `''` = none; else the built-in's for `BuiltIn`/`Changed`; `Workspace`
+  none). `PlannedHost.logout: Option<String>` carries the result;
+  pre-flight shows `[data-job-logout]` or warns `[data-job-no-logout]`.
 - One host at a time per port (decided: wait, not skip). `HostRunner::run`
-  takes `SessionManager::claim_serial_port(port)` (a per-manager map of
-  port name → `Arc<tokio::sync::Mutex<()>>`, `lock_owned`, FIFO) before
-  the `parallel` permit, so a waiting host holds no place and stays
-  `Waiting`; the claim is dropped after `finish` (logout, close, discard).
-  Hosts on one port in one job and hosts of jobs running at once (the
-  shell's jobs share the one manager) all queue. Why wait: two names for
-  one device and a backup started during a snippet job should both finish;
-  skipping would make the second job fail for nothing. Deadlock-free:
-  claims are taken before permits and never while holding one. A cancel
-  while waiting ends the host `Cancelled` (the wait is inside the select).
-- A port open in a terminal: after the claim, `serial_port_session(port)`
-  (pub: any open session, not discarded, whose target is `Serial` with that
-  port name, compared as written) must be `None`; else the host fails
-  `port_open_elsewhere` ("the serial port COM3 is open in a terminal, and a
-  job never shares a port or takes one over; nothing was sent ..."). Job
-  sessions never count: each is closed and discarded before its claim is
-  let go. Checked at the host's start, not at plan time (plan has no
-  manager). Race left: a terminal opening the port between the check and
-  the job's open gets the system's exclusive-open refusal, or the job does
-  (`OpenError::SerialPort`).
+  sends `HostState::WaitingForPort { port }` ("Waiting for COM3",
+  `stateText` in `jobs.ts`, JobTab and RunView), takes
+  `SessionManager::claim_serial_port(port)` (a per-manager map of
+  `port_key` → `Arc<tokio::sync::Mutex<()>>`, `lock_owned`, FIFO) before
+  the `parallel` permit, so a waiting host holds no place; the claim is
+  dropped after `finish` (logout, close, discard). Hosts on one port in one
+  job and hosts of jobs running at once (the shell's jobs share the one
+  manager) all queue. Why wait: two names for one device and a backup
+  started during a snippet job should both finish. Deadlock-free: claims
+  are taken before permits and never while holding one. A cancel while
+  waiting ends the host `Cancelled`.
+- `port_key` (`session/mod.rs`): trimmed, upper case on Windows (`COM3` =
+  `com3`), exact elsewhere; used by the claims map and
+  `serial_port_session`.
+- A port open in a terminal: after the permit, just before opening,
+  `serial_port_session(port)` (pub: any open session, not discarded, whose
+  serial port has the same `port_key`) must be `None`; else the host fails
+  `port_open_elsewhere` ("the serial port COM3 is open in a terminal, ...
+  nothing was sent ..."). Job sessions never count: each is closed and
+  discarded before its claim is let go. Not at plan time (plan has no
+  manager). The reverse: `Entry.job_claim` (set only by
+  `SessionManager::open_host_claimed`, crate-only, which the job uses for
+  serial); `start` refuses any other serial session (a terminal, a quick
+  connection, a reconnect) whose port is claimed or waited for
+  (`serial_port_claimed`: the mutex's `try_lock` fails) with
+  `OpenError::SerialPort { reason: "a job is running on COM3; ..." }`,
+  without touching the port.
 - Wake: `open` writes one `\r` after `Connected` for a serial console (the
   login watch takes CR/LF for no typing). A console that needs more than
   one Enter fails after the quiet time at the first prompt.
 - Logout: `finish` → `leave_console` before `close`, for a serial console
-  whose session is connected and that showed a prompt (`self.at`), whatever
-  the state (done, failed, cancelled). With `logout`: writes it, then takes
-  output until `LOGOUT_QUIET` (500 ms) after the last output or
-  `LOGOUT_WAIT` (5 s); the device's answer is kept in the output. Without:
-  appends `console_left_logged_in(platform, port)` ("[enodix: the platform
-  X has no logout command, so the console on P was left logged in: ...]")
-  to the output. A login that never reached a prompt sends nothing (it
-  would be typed at `Username:`). A cancel in the middle of a command types
-  the logout into whatever runs (known limit), and a console in a mode
-  where `exit` only leaves the mode (configuration) stays logged in.
+  that showed a prompt (`self.at`), whatever the state. No command →
+  `console_left_logged_in(platform, port)`. Port no longer connected →
+  `console_may_be_logged_in(port, why)`. The last line must be a prompt
+  (platform pattern, whole or at the end), not a pager
+  (`pager_shown`), not a login question (`login_question`: `user ?name`,
+  `login`, `user`, `password` then `:` at the end), not blank (silence or
+  output still running); otherwise nothing is sent and the may-be note is
+  added. Sent: takes output until `LOGOUT_QUIET` (500 ms) after the last
+  output or `LOGOUT_WAIT` (5 s); a prompt or login question as the last
+  line then adds the may-be note too ("after "exit" it showed ..."). Notes
+  go through `HostRunner::note` (the partial line flushed first).
 - Secrets: as telnet (login password masked until the first prompt, the
   session discarded at the end). Vault lock (#96 part 1, `be881779`) gap,
   not fixed here (#96 part 2): `JobPlan::forget_logins` wipes
@@ -1390,12 +1405,18 @@ NewLiveJob { id, workspace (root), run, label, target, plan })`,
 - Tests: `tests/serial_jobs.rs` over `support/console.rs` (`TestConsole`:
   an IOS-like console on a `VirtualDevice`, on a thread; silent until
   Enter, keeps its login across opens of the port; records logins,
-  enables, logouts and each line with the open number): snippet with
-  enable and logout, config backup, two hosts on one port in one job
-  (opens never interleave), two jobs at once on one port, a port open in a
-  terminal (quick serial session) fails the host and the terminal stays,
-  a cleared `logout_command` (note in the output, console still logged in,
-  the next job finds it logged in), a wrong password (no logout typed),
-  pre-flight reasons. Not verified: a real console or adapter (containerlab
+  enables, logouts and each line with the open number; `configure
+  terminal` → `Switch(config)#` where `exit` only leaves the mode; `hang`
+  prints a line and no prompt): snippet with enable and logout, config
+  backup, two hosts on one port in one job (opens never interleave), two
+  jobs at once on one port, a port open in a terminal fails the host and
+  the terminal stays, a terminal closed while the host waits for a place
+  (the check is just before opening), a terminal refused while a job holds
+  the port (lower-case name on Windows), a cleared `logout_command`, no
+  logout at a non-prompt (`hang`) and a may-be note after `exit` from
+  configuration mode, a wrong password (no logout typed), pre-flight
+  reasons and the built-in defaults (junos none, ios `exit`, built-in
+  definitions' `logout_command` unset). `tests/platforms.rs`: a blank
+  `logout_command` is kept. Not verified: a real console or adapter (containerlab
   has none; `docs/dev/containerlab.md` says so), the built-ins' logout
   commands, the smoke steps (written, not run in this lane).

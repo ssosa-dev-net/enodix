@@ -93,8 +93,11 @@ pub struct PlatformDefinition {
     pub password_prompt: Option<String>,
     /// The command that logs out of the device (`exit`): a job sends it at
     /// the end of a host it reached on a serial console (#134), since
-    /// closing the port leaves the console logged in. Not set: the job
-    /// says that it left the console logged in.
+    /// closing the port leaves the console logged in. Not set: the built-in
+    /// platform's default ([`BuiltInPlatform::logout_command`], supplied in
+    /// code, so that it is not part of the definition nor its digest); an
+    /// empty one clears that default. With none, the job says it left the
+    /// console logged in ([`logout_command`]).
     #[serde(default)]
     pub logout_command: Option<String>,
 }
@@ -395,6 +398,10 @@ pub struct BuiltInPlatform {
     pub guarded_commands: &'static [&'static str],
     pub username_prompt: Option<&'static str>,
     pub password_prompt: Option<&'static str>,
+    /// The line that logs out of a console of this platform (#134), when a
+    /// clean logout is known: the default of the definition's
+    /// `logout_command`. Not part of the definition (nor its digest), so
+    /// that a workspace's changed definition is not asked about again.
     pub logout_command: Option<&'static str>,
 }
 
@@ -424,7 +431,8 @@ impl BuiltInPlatform {
             guarded_commands: None,
             username_prompt: text(self.username_prompt),
             password_prompt: text(self.password_prompt),
-            logout_command: text(self.logout_command),
+            // Supplied in code (`logout_command()`), never in the definition.
+            logout_command: None,
         }
     }
 }
@@ -475,7 +483,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         checksum_algorithm: Some("sha256"),
         username_prompt: None,
         password_prompt: None,
-        logout_command: Some("quit"),
+        logout_command: None,
         // `Parsing error: Unknown token 'x'`, `Error: ...` (a refused path or commit).
         error_patterns: Some(r"^(Parsing error:|Error:)"),
         guarded_commands: &[
@@ -530,7 +538,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         checksum_algorithm: Some("sha256"),
         username_prompt: None,
         password_prompt: None,
-        logout_command: Some("exit"),
+        logout_command: None,
         // vtysh: `% Unknown command: x`, `% Command incomplete`.
         error_patterns: Some(
             r"^(% ?(Unknown|Command incomplete|Incomplete|Ambiguous|Invalid|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Unknown command)",
@@ -626,7 +634,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         checksum_algorithm: Some("sha256"),
         username_prompt: None,
         password_prompt: None,
-        logout_command: Some("exit"),
+        logout_command: None,
         // `syntax error, expecting <command>.`, `unknown command.`, `error: ...`.
         error_patterns: Some(
             r"^(error:|syntax error|unknown command|missing argument|statement not found|invalid (command|value))",
@@ -652,6 +660,23 @@ pub fn built_in_platforms() -> Vec<ListedPlatform> {
             error: None,
         })
         .collect()
+}
+
+/// The line a job sends to log out of a serial console of the platform
+/// `definition` from `source` (#134): its own `logout_command`, an empty
+/// one meaning none; else, for a built-in platform (changed or not), its
+/// default. Only IOS, EOS and NX-OS have one: `exit` there ends the
+/// console's exec session. SR Linux, FRR and Junos have none: whether
+/// `quit` or `exit` logs out or drops to a Linux shell depends on the
+/// account's login shell (vtysh started from bash, Junos's root).
+pub fn logout_command(definition: &PlatformDefinition, source: PlatformSource) -> Option<String> {
+    match &definition.logout_command {
+        Some(command) => Some(command.clone()).filter(|command| !command.trim().is_empty()),
+        None if source == PlatformSource::Workspace => None,
+        None => built_in_platform(&definition.name)
+            .and_then(|built| built.logout_command)
+            .map(str::to_string),
+    }
 }
 
 /// The built-in definition called `name` (ignoring case), if there is one.

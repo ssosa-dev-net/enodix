@@ -7,7 +7,7 @@ import { mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import JobTab from "./JobTab.svelte";
 import { addDraft, type JobKind } from "./jobTabs.svelte";
-import type { JobStep, ShownPlan } from "./jobs";
+import { stateText, type JobStep, type ShownPlan } from "./jobs";
 import type { PlatformInUse } from "./workspace";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
 
@@ -588,10 +588,6 @@ test("pre-flight marks a host reached over telnet as unencrypted (#134)", async 
 
 test("pre-flight names a serial console's port and whether it logs out (#134)", async () => {
   const plan = planned(1, SNIPPET, true);
-  const logsOut = {
-    ...MINE,
-    definition: { ...MINE.definition, logoutCommand: "exit" },
-  };
   plan.hosts = [
     { ...plan.hosts[0], protocol: "ssh" },
     {
@@ -600,7 +596,7 @@ test("pre-flight names a serial console's port and whether it logs out (#134)", 
       name: "sw1",
       protocol: "serial",
       serialPort: "COM3",
-      platformInUse: logsOut,
+      logout: "exit",
     },
     {
       ...plan.hosts[0],
@@ -636,4 +632,22 @@ test("pre-flight names a serial console's port and whether it logs out (#134)", 
     row("sw2.yaml").querySelector("[data-job-no-logout]")?.textContent,
   ).toContain("no logout command");
   expect(row("sw2.yaml").querySelector("[data-job-unencrypted]")).toBeNull();
+});
+
+test("a host waiting for its serial port says which (#134)", () => {
+  expect(
+    stateText(
+      { kind: "waitingForPort", port: "COM3" },
+      {
+        waiting: "Waiting",
+        waitingForPort: "Waiting for its port",
+        connecting: "Connecting",
+        running: "Running",
+        done: "Done",
+        alreadyThere: "Already there",
+        failed: "Failed",
+        cancelled: "Cancelled",
+      },
+    ),
+  ).toBe("Waiting for COM3");
 });

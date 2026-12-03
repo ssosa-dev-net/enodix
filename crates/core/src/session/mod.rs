@@ -1243,6 +1243,9 @@ struct Entry {
     connection: u64,
     /// What its latest connection writes in ([`SessionManager::encoding`]).
     encoding: Encoding,
+    /// A job's session on a serial port it has claimed (#134): the only
+    /// kind that may open a port a job holds.
+    job_claim: bool,
 }
 
 impl Drop for Entry {
@@ -1273,6 +1276,24 @@ struct SessionHandle {
     watchers: Arc<Watchers>,
     /// Where notes for its log go (#153).
     log_notes: Arc<LogNotes>,
+}
+
+/// A serial port's name as the system tells ports apart (#134): blanks
+/// around it dropped; ignoring case on Windows, where `COM3` and `com3` are
+/// the same port; exact elsewhere, where `/dev/ttyUSB0` is case sensitive.
+fn port_key(port: &str) -> String {
+    let port = port.trim();
+    if cfg!(windows) {
+        port.to_ascii_uppercase()
+    } else {
+        port.to_string()
+    }
+}
+
+/// Why a session cannot open the serial port `port` that a job holds
+/// (#134).
+fn port_held_by_job(port: &str) -> String {
+    format!("a job is running on {port}; open it again once the job has finished with it")
 }
 
 /// A job's turn on a serial port ([`SessionManager::claim_serial_port`]):
@@ -1443,7 +1464,7 @@ impl SessionManager {
         size: TerminalSize,
         options: OpenOptions,
     ) -> (SessionId, SessionEvents) {
-        self.add(target, options, None, None, None, size, None)
+        self.add(target, options, None, None, None, size, None, false)
             .expect("unchecked")
     }
 
@@ -1461,7 +1482,7 @@ impl SessionManager {
         options: OpenOptions,
         as_of: u64,
     ) -> Result<(SessionId, SessionEvents), SessionError> {
-        self.add(target, options, None, None, None, size, Some(as_of))
+        self.add(target, options, None, None, None, size, Some(as_of), false)
     }
 
     /// [`Self::open_host`], refused as [`Self::open_with_as_of`] is.
@@ -1482,6 +1503,7 @@ impl SessionManager {
             None,
             size,
             Some(as_of),
+            false,
         )
     }
 
@@ -1506,6 +1528,29 @@ impl SessionManager {
             None,
             size,
             None,
+            false,
+        )
+        .expect("unchecked")
+    }
+
+    /// [`Self::open_host`] for a job's session to a serial console whose
+    /// port the job holds ([`Self::claim_serial_port`], #134): the one
+    /// session that may open a port a job holds.
+    pub(crate) fn open_host_claimed(
+        &self,
+        session: HostSession,
+        size: TerminalSize,
+        options: OpenOptions,
+    ) -> (SessionId, SessionEvents) {
+        self.add(
+            session.target,
+            options,
+            Some(session.origin),
+            None,
+            None,
+            size,
+            None,
+            true,
         )
         .expect("unchecked")
     }
@@ -1560,6 +1605,7 @@ impl SessionManager {
                 None,
                 size,
                 None,
+                false,
             )
             .expect("unchecked"))
     }
@@ -1576,6 +1622,7 @@ impl SessionManager {
         copied: Option<Copied>,
         size: TerminalSize,
         as_of: Option<u64>,
+        job_claim: bool,
     ) -> Result<(SessionId, SessionEvents), SessionError> {
         // Under the sessions' lock, which `forget_logins` holds: no lock
         // can come between the check and the keeping.
@@ -1606,6 +1653,7 @@ impl SessionManager {
                 open: None,
                 connection: 0,
                 encoding: Encoding::Utf8,
+                job_claim,
             },
         );
         let entry = sessions.get_mut(&id).expect("just added");
@@ -1765,6 +1813,7 @@ impl SessionManager {
                 Some(copied),
                 size,
                 None,
+                false,
             )
             .expect("unchecked"))
     }
@@ -1811,22 +1860,35 @@ impl SessionManager {
             .serial_claims
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .entry(port.to_string())
+            .entry(port_key(port))
             .or_default()
             .clone();
         SerialPortClaim(turn.lock_owned().await)
     }
 
+    /// Whether a job holds the serial port `port`, or waits for it
+    /// ([`Self::claim_serial_port`]).
+    fn serial_port_claimed(&self, port: &str) -> bool {
+        self.inner
+            .serial_claims
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&port_key(port))
+            .is_some_and(|turn| turn.try_lock().is_err())
+    }
+
     /// The open session (not closed, not discarded) that holds the serial
     /// port `port`, if one does (#134): a terminal's, or a job's while it
-    /// runs a host there. Ports are told by their name as written.
+    /// runs a host there. Port names are compared as the system does
+    /// ([`port_key`]: `COM3` is `com3` on Windows).
     pub fn serial_port_session(&self, port: &str) -> Option<SessionId> {
+        let key = port_key(port);
         self.inner
             .sessions()
             .iter()
             .find(|(_, entry)| {
                 entry.open.is_some()
-                    && matches!(&entry.target, SessionTarget::Serial(serial) if serial.port == port)
+                    && matches!(&entry.target, SessionTarget::Serial(serial) if port_key(&serial.port) == key)
             })
             .map(|(id, _)| *id)
     }
@@ -1915,6 +1977,13 @@ impl SessionManager {
         let link_flow = flow.clone();
         let known_hosts = self.inner.known_hosts.clone();
         let serial_ports = self.inner.serial_ports.clone();
+        // A terminal (or a reconnect) never opens a port a job holds (#134).
+        let held_by_job = match &entry.target {
+            SessionTarget::Serial(serial) if !entry.job_claim => {
+                self.serial_port_claimed(&serial.port)
+            }
+            _ => false,
+        };
         let target = entry.target.clone();
         let log = entry.options.log.clone();
         let log_details = log
@@ -2031,6 +2100,12 @@ impl SessionManager {
                     ssh::run(target, known_hosts, &mut link).await
                 }
                 SessionTarget::Telnet(target) => telnet::run(target, known_hosts, &mut link).await,
+                SessionTarget::Serial(target) if held_by_job => {
+                    CloseReason::Failed(OpenError::SerialPort {
+                        reason: port_held_by_job(target.port.trim()),
+                        port: target.port.trim().to_string(),
+                    })
+                }
                 SessionTarget::Serial(target) => serial::run(target, serial_ports, &mut link).await,
                 SessionTarget::Local(target) => local::run(target, &mut link).await,
                 SessionTarget::SystemSsh(target) => {
