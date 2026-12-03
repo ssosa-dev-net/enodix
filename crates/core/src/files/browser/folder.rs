@@ -165,6 +165,9 @@ pub(super) struct StoredPlan {
     skipped: Vec<Skipped>,
     skipped_count: usize,
     not_enough_space: Option<NotEnoughSpace>,
+    /// Over SCP, the local folder whose files go one by one (no folder of
+    /// the plan stands for it): looked at again at the start.
+    scp_root: Option<PathBuf>,
 }
 
 pub(super) struct Run {
@@ -390,6 +393,7 @@ impl FileBrowsers {
             skipped: walk.skipped,
             skipped_count: walk.skipped_count,
             not_enough_space,
+            scp_root: scp.then(|| local.to_owned()),
         };
         let (files, folders) = (stored.files.len(), stored.folders.len());
         let (skipped, space) = (stored.skipped.clone(), stored.not_enough_space);
@@ -517,6 +521,7 @@ impl FileBrowsers {
             skipped: walk.skipped,
             skipped_count: walk.skipped_count,
             not_enough_space: None,
+            scp_root: None,
         };
         let (files, folders) = (stored.files.len(), stored.folders.len());
         let skipped = stored.skipped.clone();
@@ -573,12 +578,27 @@ impl FileBrowsers {
                 needed: space.needed,
             });
         }
+        if let Some(root) = &stored.scp_root {
+            if tokio::fs::symlink_metadata(root)
+                .await
+                .is_ok_and(|metadata| is_link(&metadata))
+            {
+                return Err(bad_name(
+                    "the folder has become a link since the plan, and links are not followed",
+                ));
+            }
+        }
         let mut failures = Vec::new();
         let mut broken: Vec<(String, String)> = Vec::new();
         match stored.direction {
             Direction::Upload => {
                 let browser = self.browser(stored.browser).ok();
                 for folder in &stored.folders {
+                    // Nothing under a folder that was not made is: a link's
+                    // folders would be made through it.
+                    if is_under(&broken, &folder.rel).is_some() {
+                        continue;
+                    }
                     // A folder the plan found may be a link by now: it is not
                     // followed.
                     if let Ok(metadata) = tokio::fs::symlink_metadata(&folder.local).await {
@@ -602,6 +622,11 @@ impl FileBrowsers {
             }
             Direction::Download => {
                 for folder in &stored.folders {
+                    // Not through a link or a folder that is not there: the
+                    // folders of a plan come parents first.
+                    if is_under(&broken, &folder.rel).is_some() {
+                        continue;
+                    }
                     if let Err(reason) = make_local(&folder.local).await {
                         broken.push((folder.rel.clone(), reason));
                     }
@@ -614,11 +639,6 @@ impl FileBrowsers {
                 reason: format!("the folder could not be made: {reason}"),
             });
         }
-        let under_broken = |rel: &str| {
-            broken
-                .iter()
-                .find(|(folder, _)| rel.starts_with(&format!("{folder}/")))
-        };
         let mut transfers = Vec::new();
         for file in stored.files {
             if stored.direction == Direction::Upload {
@@ -634,7 +654,7 @@ impl FileBrowsers {
                     continue;
                 }
             }
-            if let Some((folder, reason)) = under_broken(&file.rel) {
+            if let Some((folder, reason)) = is_under(&broken, &file.rel) {
                 failures.push(FolderFailure {
                     path: file.rel,
                     reason: format!("the folder {folder} could not be made: {reason}"),
@@ -650,7 +670,10 @@ impl FileBrowsers {
         let added = if transfers.is_empty() {
             Vec::new()
         } else {
-            self.add(stored.browser, transfers)?
+            // A file of a folder keeps no part: a failed or cancelled one
+            // leaves nothing hidden on the device, and does not push the
+            // tab's own resumable parts out of the engine's memory.
+            self.add_keeping(stored.browser, transfers, false)?
         };
         let run = FolderRunId(self.next_id());
         let (added, watches): (Vec<_>, Vec<_>) = added.into_iter().unzip();
@@ -753,18 +776,18 @@ impl FileBrowsers {
     }
 }
 
-/// Whether `metadata` is of a link: a symbolic link, or on Windows a
-/// junction or any other reparse point.
+/// Whether `metadata` (from `symlink_metadata`) is of a link: a symbolic
+/// link, or on Windows a junction (the standard library calls both links).
 fn is_link(metadata: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & REPARSE_POINT != 0 {
-            return true;
-        }
-    }
     metadata.file_type().is_symlink()
+}
+
+/// The folder of `broken` that `rel` is under, with why it was not made.
+fn is_under<'a>(broken: &'a [(String, String)], rel: &str) -> Option<(&'a str, &'a str)> {
+    broken
+        .iter()
+        .find(|(folder, _)| rel.starts_with(&format!("{folder}/")))
+        .map(|(folder, reason)| (folder.as_str(), reason.as_str()))
 }
 
 /// Makes the local folder `path` (its parent is there already: the folders

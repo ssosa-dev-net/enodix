@@ -76,7 +76,6 @@
     type Added,
     type BrowserEvent,
     type FolderPlan,
-    type FolderSummary,
     type Skipped,
     type Listing,
     type RemoteEntry,
@@ -84,6 +83,16 @@
     type TransferState,
     type TransferUpdate,
   } from "./files";
+  import {
+    ended as folderEnded,
+    finish as finishFolder,
+    left as folderLeft,
+    newFolderRun,
+    noteStarted,
+    noteState,
+    running as folderRunning,
+    type FolderRun,
+  } from "./folderRun";
   import { hostSafety, inventory } from "./inventory.svelte";
   import type {
     HostKeyDecision,
@@ -184,19 +193,6 @@
   /** The last folder run (#165): one row for the whole folder, counted
    * while it runs and summarised by the core when it ends. Its files are
    * not listed one by one. */
-  interface FolderRun {
-    name: string;
-    run: number | null;
-    total: number;
-    done: number;
-    failed: number;
-    cancelled: number;
-    /** The first failures seen while it ran. */
-    failures: { id: number; path: string; reason: string }[];
-    summary: FolderSummary | null;
-    /** Failures and skipped entries listed beyond the first few. */
-    expanded: boolean;
-  }
   let folderResult = $state<FolderRun | null>(null);
   const FOLDER_SHOWN = 10;
   let nameInput = $state<HTMLInputElement>();
@@ -287,14 +283,8 @@
     setActiveTransfers(
       counted,
       transfers.filter((row) => isActive(row.state)).length +
-        (folderResult && !folderResult.summary
-          ? Math.max(
-              1,
-              folderResult.total -
-                folderResult.done -
-                folderResult.failed -
-                folderResult.cancelled,
-            )
+        (folderResult && folderRunning(folderResult)
+          ? Math.max(1, folderLeft(folderResult))
           : 0),
     );
     // A host renamed meanwhile leaves no count behind.
@@ -635,37 +625,18 @@
    * is read again a few seconds apart while it runs and once at the end,
    * not at every file. */
   async function runFolder(plan: FolderPlan, anyway: boolean) {
+    // One run at a time: its row is the one on screen.
+    if (folderRunning(folderResult)) {
+      void discardFolderPlan(plan.id);
+      return;
+    }
     error = null;
-    const result: FolderRun = $state({
-      name: plan.name,
-      run: null,
-      total: plan.files,
-      done: 0,
-      failed: 0,
-      cancelled: 0,
-      failures: [],
-      summary: null,
-      expanded: false,
-    });
+    const result: FolderRun = $state(newFolderRun(plan.name, plan.files));
     folderResult = result;
-    const ended = new Set<number>();
     const names = new Map<number, string>();
     let refresh: ReturnType<typeof setTimeout> | null = null;
     const update = (each: TransferUpdate) => {
-      const state = each.state;
-      if (isActive(state) || ended.has(each.id)) return;
-      ended.add(each.id);
-      if (state.kind === "done") result.done += 1;
-      else if (state.kind === "cancelled") result.cancelled += 1;
-      else {
-        result.failed += 1;
-        if (result.failures.length < 200)
-          result.failures.push({
-            id: each.id,
-            path: names.get(each.id) ?? "",
-            reason: "reason" in state ? state.reason : "it did not go",
-          });
-      }
+      if (!noteState(result, each.id, each.state, names)) return;
       refresh ??= setTimeout(() => {
         refresh = null;
         void refreshListing();
@@ -673,16 +644,14 @@
     };
     try {
       const started = await startFolder(plan.id, anyway, update);
-      result.run = started.run;
-      result.total = started.added.length;
-      for (const each of started.added) names.set(each.id, each.name);
-      for (const each of result.failures)
-        if (!each.path) each.path = names.get(each.id) ?? "";
-      result.failed += started.failureCount;
-      for (const each of started.failures)
-        result.failures.push({ id: -1, ...each });
-      const summary = await folderSummary(started.run);
-      result.summary = summary;
+      noteStarted(result, started, names);
+      try {
+        finishFolder(result, await folderSummary(started.run));
+      } catch (reason) {
+        // The row ends with what it counted; the reason is said too.
+        error = String(reason);
+        finishFolder(result, null);
+      }
     } catch (reason) {
       error = String(reason);
       if (folderResult === result) folderResult = null;
@@ -1183,7 +1152,7 @@
         class="text"
         data-files-action="upload-folder"
         title="Upload a whole folder into this folder"
-        disabled={phase.kind !== "connected"}
+        disabled={phase.kind !== "connected" || folderRunning(folderResult)}
         onclick={chooseUploadFolder}
         ><Upload size={15} aria-hidden="true" />Upload folder</button
       >
@@ -1252,16 +1221,10 @@
         </p>
       {:else}
         <p data-files-folder-line>
-          Folder {result.name}: {result.done + result.failed + result.cancelled} of
-          {plural(result.total, "file")} ended ({result.done} done, {result.failed}
-          failed, {Math.max(
-            0,
-            result.total - result.done - result.failed - result.cancelled,
-          )} left)
+          Folder {result.name}: {folderEnded(result)} of {result.total} ended ({result.done}
+          done, {result.failed} failed, {folderLeft(result)} left)
         </p>
-        <progress
-          max={Math.max(1, result.total)}
-          value={result.done + result.failed + result.cancelled}
+        <progress max={Math.max(1, result.total)} value={folderEnded(result)}
         ></progress>
         <button
           type="button"
@@ -1371,7 +1334,7 @@
             type="button"
             data-files-action="send-folder"
             title="Send the files directly inside a folder, one by one, into the folder shown above"
-            disabled={!phase.folder}
+            disabled={!phase.folder || folderRunning(folderResult)}
             onclick={chooseUploadFolder}>Send folder files…</button
           >
           <button
@@ -1500,7 +1463,9 @@
                     <button
                       data-files-entry-action="download-folder"
                       title="Download this folder and everything in it"
-                      disabled={busy || phase.kind !== "connected"}
+                      disabled={busy ||
+                        phase.kind !== "connected" ||
+                        folderRunning(folderResult)}
                       onclick={() => chooseDownloadFolder(entry)}
                       >Download</button
                     >

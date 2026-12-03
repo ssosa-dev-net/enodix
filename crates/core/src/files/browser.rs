@@ -612,6 +612,18 @@ impl FileBrowsers {
         id: BrowserId,
         transfers: Vec<(String, Transfer)>,
     ) -> Result<Vec<(Added, TransferWatch)>, BrowseError> {
+        self.add_keeping(id, transfers, true)
+    }
+
+    /// As [`Self::add`]; `keep` says whether a failed or cancelled SFTP
+    /// transfer keeps its partial file to go on from (the tab's own do; a
+    /// folder's files do not).
+    fn add_keeping(
+        &self,
+        id: BrowserId,
+        transfers: Vec<(String, Transfer)>,
+        keep: bool,
+    ) -> Result<Vec<(Added, TransferWatch)>, BrowseError> {
         let (host, link, check) = self.link_checking(id)?;
         let scp = link.protocol() == Protocol::Scp;
         // A link the engine dropped (an SCP connection that failed) is
@@ -624,7 +636,7 @@ impl FileBrowsers {
             .into_iter()
             .map(|(name, transfer)| {
                 // The tab keeps a partial file to go on from (#164).
-                let transfer = transfer.keep_part(true);
+                let transfer = transfer.keep_part(keep);
                 let transfer = match transfer.direction {
                     Direction::Upload => transfer.checking(check.clone()),
                     Direction::Download => transfer,

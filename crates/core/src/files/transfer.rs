@@ -1133,6 +1133,10 @@ impl Transfers {
                     }
                     Outcome::Done(_) => None,
                 };
+                // Only a transfer that can be resumed is remembered: the files
+                // of a folder (and a file job's) keep no part, and would push
+                // the tab's own out of the last 64.
+                let part = part.filter(|_| queued.transfer.keep_part);
                 if let Some(part) = part {
                     let ended = Ended {
                         host: host.clone(),

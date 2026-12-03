@@ -505,24 +505,44 @@ async fn a_started_folder_can_be_cancelled_whole() {
     let summary = summary(&browsers, started.run).await;
     assert!(summary.cancelled >= 7, "{summary:?}");
     assert!(summary.done <= 1, "{summary:?}");
-    // Nothing queued ever started: at most the running file left a part
-    // (a tab keeps it to resume from).
+    // Nothing queued ever started, and the running file left no hidden part
+    // on the device (a folder's files keep none) and nothing to resume.
     let left = tree(&remote.path().join("top"));
     assert!(left.len() <= 1, "{:?}", left.keys());
+    assert!(!tree(remote.path())
+        .keys()
+        .any(|name| name.contains(".part")));
+    assert!(browsers.check_resume(started.added[0].id).await.is_err());
     // A finished run is nothing to cancel.
     assert_eq!(browsers.cancel_folder(started.run), 0);
 }
 
-#[cfg(unix)]
+/// Makes `link` a link to the folder `target`: a symbolic link, or on
+/// Windows a junction (what `mklink /J` makes, which needs no privilege).
+fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link.to_string_lossy().replace('/', "\\"))
+            .arg(target.to_string_lossy().replace('/', "\\"))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+}
+
 #[tokio::test]
-async fn nothing_is_written_through_a_link_in_the_chosen_folder() {
+async fn nothing_is_written_through_a_link_in_the_chosen_folder_or_under_it() {
     let remote = TempDir::new().unwrap();
     sample(remote.path());
     let outside = TempDir::new().unwrap();
     let into = TempDir::new().unwrap();
     // `top/sub` already exists here as a link to somewhere else.
     fs::create_dir(into.path().join("top")).unwrap();
-    std::os::unix::fs::symlink(outside.path(), into.path().join("top/sub")).unwrap();
+    link_dir(outside.path(), &into.path().join("top/sub"));
     let (_server, browsers, id) = connected(remote.path()).await;
     let plan = browsers
         .plan_download_folder(id, "/", "top", into.path())
@@ -530,16 +550,20 @@ async fn nothing_is_written_through_a_link_in_the_chosen_folder() {
         .unwrap();
     let (started, _) = browsers.start_folder(plan.id, false).await.unwrap();
     let summary = summary(&browsers, started.run).await;
+    // Neither `sub` nor `sub/deep` was made through the link.
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     assert_eq!(summary.done, 2, "{summary:?}");
     assert!(summary
         .failed
         .iter()
         .any(|failed| failed.path == "top/sub" && failed.reason.contains("link")));
+    assert!(summary
+        .failed
+        .iter()
+        .any(|failed| failed.path == "top/sub/deep/d.txt"));
     assert!(into.path().join("top/a.txt").exists());
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_folder_that_became_a_link_after_the_plan_is_not_followed_up() {
     let local = TempDir::new().unwrap();
@@ -551,12 +575,41 @@ async fn a_folder_that_became_a_link_after_the_plan_is_not_followed_up() {
     let plan = browsers.plan_upload_folder(id, &top, "/").await.unwrap();
     // After the yes was asked for: `sub` is swapped for a link.
     fs::remove_dir_all(top.join("sub")).unwrap();
-    std::os::unix::fs::symlink(outside.path(), top.join("sub")).unwrap();
+    link_dir(outside.path(), &top.join("sub"));
     let (started, _) = browsers.start_folder(plan.id, false).await.unwrap();
-    summary(&browsers, started.run).await;
+    let summary = summary(&browsers, started.run).await;
+    // Neither `sub` nor `sub/deep` was made on the device.
     assert!(!remote.path().join("top/sub").exists());
-    assert!(!remote.path().join("top/sub/secret.txt").exists());
     assert!(remote.path().join("top/a.txt").exists());
+    assert_eq!(summary.done, 2, "{summary:?}");
+    assert!(outside.path().join("secret.txt").exists());
+}
+
+#[tokio::test]
+async fn over_scp_a_folder_that_became_a_link_after_the_plan_sends_nothing() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    let top = sample(local.path());
+    let outside = TempDir::new().unwrap();
+    fs::write(outside.path().join("secret.txt"), b"secret").unwrap();
+    let server = TestSshServer::start().await;
+    server.serve_scp(remote.path());
+    let browsers = FileBrowsers::new();
+    let (id, mut events) =
+        browsers.open(HOST, server.target(), known_hosts(), Some("/".into()), None);
+    assert!(matches!(
+        next(&mut events).await,
+        BrowserEvent::TransferOnly { .. }
+    ));
+    let plan = browsers.plan_upload_folder(id, &top, "/").await.unwrap();
+    fs::remove_dir_all(&top).unwrap();
+    link_dir(outside.path(), &top);
+    let started = browsers.start_folder(plan.id, false).await;
+    assert!(
+        matches!(started, Err(BrowseError::BadName { .. })),
+        "{started:?}"
+    );
+    assert_eq!(fs::read_dir(remote.path()).unwrap().count(), 0);
 }
 
 #[cfg(unix)]

@@ -310,9 +310,11 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   walk did not find. `start_folder(plan, anyway) -> (FolderStarted, Vec<
   TransferWatch>)` makes the folders (upload: `Sftp::make_folder`, an
   existing folder is fine, a file in the way is a failure; download:
-  `create_dir_all`), then adds one `Transfer` per file through the
-  browser's `add` (so keep_part, the upload check, resume, size checks
-  and the per-file free-space check all apply; `Added.name` is the path
+  `make_local`, one `create_dir` at a time, parents first), then adds one
+  `Transfer` per file through the browser's `add_keeping(.., false)` (so the
+  upload check, size checks and the per-file free-space check apply, but
+  **no `keep_part`**: a failed or cancelled folder file leaves no hidden
+  `.part` on the device; `Added.name` is the path
   inside the folder with `/`). A folder that cannot be made fails the files
   under it (`FolderStarted.failures`), never the rest. `folder_summary(run)`
   (async, once per run) waits for each watch's outcome: done and bytes,
@@ -368,15 +370,29 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   differ only in case (`to_lowercase`, per folder, the first in name order is
   kept) are `Skipped`; a local name that is not text is skipped under a path
   made with its `Debug` form so keys stay unique. Links: `make_local` checks
-  each folder with `symlink_metadata` (`is_link`: a symbolic link, and on
-  Windows any reparse point such as a junction) and refuses to write
-  through one; an upload re-checks at start that each planned folder and
-  file is not a link now. Tests (the last three are Unix only and were not run on
-  Windows): case, the skip cap, cancelling a run, a link in the chosen
-  folder, a folder swapped for a link after the plan, names that are not
-  text. Known limits: a plan is a snapshot (a file changed since fails alone); a
-  folder run cannot be resumed file by file; the links test does not run
-  on Windows (no symlinks there); not tried on a lab device; over SCP the
+  each folder with `symlink_metadata` (`is_link` is exactly
+  `file_type().is_symlink()`, which the standard library is true for a
+  junction too, the same test in the plan and at the start; no
+  reparse-point attribute check, which would flag cloud placeholders) and
+  refuses to write through one. A folder under one that was not made is not
+  made either (`is_under`: `top/sub/deep` is never created through the
+  junction `top/sub`) and its files fail naming the folder. An upload
+  re-checks at start that each planned folder and file is not a link now,
+  and over SCP, where no folder of the plan stands for the local one
+  (`StoredPlan.scp_root`), the folder itself (`BadName`). The engine
+  remembers an ended transfer (`State.ended`) only if it has `keep_part`, so
+  folder files (and file jobs') no longer push the tab's own out of the
+  last 64. The tab's counting is `src/lib/folderRun.ts` (tested in
+  `folderRun.test.ts`: the total is the transfers plus the failures at the
+  start, a run with no summary from the core ends with its own counts, so
+  the row never stays on "running"); only one run at a time (the buttons are
+  disabled while one runs). Tests: case, the skip cap, cancelling a run (no
+  part, nothing to resume), a link or junction in the chosen folder and one
+  swapped in after the plan (symlink on Unix, `mklink /J` junction on
+  Windows, both run), the SCP folder swapped, names that are not text (Unix
+  only). Known limits: a plan is a snapshot (a file changed since fails
+  alone); a folder run cannot be resumed file by file; not tried on a lab
+  device; over SCP the
   folders inside are skipped, never made.
 - Shell (`src-tauri/src/files.rs`, managed `FileTabs { browsers,
   known_hosts }`, the same `KnownHosts` as the `SessionManager`):
