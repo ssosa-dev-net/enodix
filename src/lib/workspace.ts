@@ -554,12 +554,22 @@ export interface Snippet {
 export type StepWait =
   { kind: "prompt" } | { kind: "for"; pattern: string } | { kind: "nothing" };
 
+/** When a step runs (#162). */
+export type StepCondition =
+  { kind: "if"; pattern: string } | { kind: "unless"; pattern: string };
+
 /** A snippet's steps, as the snippets file holds them (#23). */
 export interface SnippetSteps {
   steps: {
     send: string | null;
     wait: StepWait;
     timeoutSecs: number | null;
+    /** Run only if, or unless, the pattern showed in the last output
+     * (#162); null or absent: always. */
+    condition?: StepCondition | null;
+    /** The values kept from the step's output, for `{{name}}` in the
+     * lines of later steps (#162). */
+    capture?: { name: string; pattern: string }[];
   }[];
   answers: { when: string; send: string }[];
   stops: string[];

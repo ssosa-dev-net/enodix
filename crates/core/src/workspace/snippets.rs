@@ -36,13 +36,17 @@
 //!     - send: "y"
 //!       wait: none                            # do not wait
 //!     - wait: prompt                          # only wait
+//!     - send: show version
+//!       capture: {version: /Version (\S+),/}  # kept for later lines (#162)
+//!     - send: echo {{version}}
+//!       if: /15\./                            # or `unless`: by the last output
 //! ```
 
 use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
 use super::scalar_text;
-use crate::steps::{Answer, Step, Steps, Wait, DEFAULT_WAIT_TIMEOUT_SECS};
+use crate::steps::{Answer, Capture, Condition, Step, Steps, Wait, DEFAULT_WAIT_TIMEOUT_SECS};
 use crate::template::{MissingVariables, Template, Variables};
 
 /// The file at the workspace root holding the snippets.
@@ -60,6 +64,12 @@ const WAIT: &str = "wait";
 const WAIT_PROMPT: &str = "prompt";
 /// A step's `wait` for nothing.
 const WAIT_NONE: &str = "none";
+/// A step run only if its pattern showed in the last output (#162).
+const IF: &str = "if";
+/// A step run only if its pattern did not show in the last output.
+const UNLESS: &str = "unless";
+/// The values a step keeps from its output: a mapping of names to patterns.
+const CAPTURE: &str = "capture";
 
 /// A named piece of text to send to a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,14 +279,41 @@ fn parse_step(item: &Value) -> Result<Step, String> {
     }
     let Value::Mapping(fields) = item else {
         return Err(format!(
-            "expected a line, or `{SEND}`, `{WAIT}` and `{TIMEOUT}`"
+            "expected a line, or `{SEND}`, `{WAIT}`, `{TIMEOUT}`, `{IF}`, `{UNLESS}` and `{CAPTURE}`"
         ));
     };
     let mut send = None;
     let mut wait = None;
     let mut timeout = None;
+    let mut condition = None;
+    let mut capture = Vec::new();
     for (key, value) in fields {
         match scalar_text(key).as_deref() {
+            Some(key @ (IF | UNLESS)) => {
+                if condition.is_some() {
+                    return Err(format!("a step has `{IF}` or `{UNLESS}`, not both"));
+                }
+                let pattern =
+                    scalar_text(value).ok_or_else(|| format!("`{key}` must be a pattern"))?;
+                condition = Some(if key == IF {
+                    Condition::If(pattern)
+                } else {
+                    Condition::Unless(pattern)
+                });
+            }
+            Some(CAPTURE) => {
+                let Value::Mapping(captures) = value else {
+                    return Err(format!(
+                        "`{CAPTURE}` must map each name to the pattern that finds its value"
+                    ));
+                };
+                for (name, pattern) in captures {
+                    let name = scalar_text(name).ok_or("names to keep must be text")?;
+                    let pattern = scalar_text(pattern)
+                        .ok_or_else(|| format!("the pattern for {name:?} must be text"))?;
+                    capture.push(Capture { name, pattern });
+                }
+            }
             Some(SEND) => {
                 send = Some(scalar_text(value).ok_or_else(|| format!("`{SEND}` must be text"))?);
             }
@@ -305,6 +342,8 @@ fn parse_step(item: &Value) -> Result<Step, String> {
         send,
         wait,
         timeout_secs: timeout,
+        condition,
+        capture,
     })
 }
 
@@ -453,10 +492,22 @@ fn write_steps(definition: &mut Mapping, steps: &Steps) {
         .steps
         .iter()
         .map(|step| {
-            if let (Some(line), Wait::Prompt, None) = (&step.send, &step.wait, step.timeout_secs) {
+            let plain = step.condition.is_none() && step.capture.is_empty();
+            if let (Some(line), Wait::Prompt, None, true) =
+                (&step.send, &step.wait, step.timeout_secs, plain)
+            {
                 return Value::from(line.as_str());
             }
             let mut fields = Mapping::new();
+            match &step.condition {
+                Some(Condition::If(pattern)) => {
+                    fields.insert(IF.into(), pattern.as_str().into());
+                }
+                Some(Condition::Unless(pattern)) => {
+                    fields.insert(UNLESS.into(), pattern.as_str().into());
+                }
+                None => {}
+            }
             if let Some(line) = &step.send {
                 fields.insert(SEND.into(), line.as_str().into());
             }
@@ -476,6 +527,19 @@ fn write_steps(definition: &mut Mapping, steps: &Steps) {
             }
             if let Some(seconds) = step.timeout_secs {
                 fields.insert(TIMEOUT.into(), u64::from(seconds).into());
+            }
+            if !step.capture.is_empty() {
+                let captures: Mapping = step
+                    .capture
+                    .iter()
+                    .map(|capture| {
+                        (
+                            capture.name.as_str().into(),
+                            capture.pattern.as_str().into(),
+                        )
+                    })
+                    .collect();
+                fields.insert(CAPTURE.into(), Value::Mapping(captures));
             }
             Value::Mapping(fields)
         })

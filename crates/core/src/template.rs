@@ -96,6 +96,53 @@ impl Template {
         }
         Ok(text)
     }
+
+    /// The template filled from `values`, but for the variables `later`
+    /// says are filled later (snippet steps' captured values, #162): those
+    /// stay as their names. If some others have no value, which ones.
+    pub(crate) fn fill_except(
+        &self,
+        values: &Variables,
+        later: impl Fn(&str) -> bool,
+    ) -> Result<Vec<Filled>, MissingVariables> {
+        let missing: Vec<String> = self
+            .variables()
+            .into_iter()
+            .filter(|name| !later(name) && values.get(name).is_none())
+            .collect();
+        if !missing.is_empty() {
+            return Err(MissingVariables { names: missing });
+        }
+        let mut filled: Vec<Filled> = Vec::new();
+        let push_text = |filled: &mut Vec<Filled>, text: &str| match filled.last_mut() {
+            Some(Filled::Text(last)) => last.push_str(text),
+            _ => filled.push(Filled::Text(text.to_string())),
+        };
+        for part in &self.parts {
+            match part {
+                Part::Text(literal) => push_text(&mut filled, literal),
+                Part::Variable(name) if later(name) => filled.push(Filled::Later(name.clone())),
+                Part::Variable(name) => {
+                    push_text(&mut filled, values.get(name).unwrap_or_default());
+                }
+            }
+        }
+        Ok(filled)
+    }
+}
+
+/// A piece of a template filled but for some variables
+/// ([`Template::fill_except`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Filled {
+    Text(String),
+    /// A variable filled later, by its name as written.
+    Later(String),
+}
+
+/// Whether two variable names are the same (case is ignored).
+pub(crate) fn same_variable(a: &str, b: &str) -> bool {
+    same_name(a.trim(), b.trim())
 }
 
 /// Values for variables, by name (ignoring case).

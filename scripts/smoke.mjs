@@ -7148,6 +7148,43 @@ async function snippetSteps({
     "a line with a character the host's encoding cannot hold was refused naming it, with no question and nothing sent",
   );
 
+  // A value kept from the output fills a later line, and a step whose
+  // condition does not hold is skipped (#162); the preview says both.
+  written("Smoke keep", [
+    "{send: size, wait: '/x\\d+\\s/', capture: {rows: '/x(\\d+)/'}}",
+    "{send: 'later 0 kept-{{rows}}', wait: '/kept-\\d+/'}",
+    "{send: size, wait: x, unless: kept-}",
+  ]);
+  await until("the snippet that keeps a value in the panel", () =>
+    exists(snippet("Smoke keep")),
+  );
+  await asked("Smoke keep");
+  const keepRows = await rows();
+  const keepExpected = [
+    "1. Send “size”, wait for “/x\\d+\\s/” (up to 30 s); then keep {{rows}} from “/x(\\d+)/”",
+    "2. Send “later 0 kept-{{rows}}”, wait for “/kept-\\d+/” (up to 30 s) ({{rows}} kept from the device, filled as it runs)",
+    "3. Unless the last output showed “kept-”: send “size”, wait for “x” (up to 30 s)",
+  ];
+  if (json(keepRows) !== json(keepExpected))
+    fail(`the steps' question shows ${json(keepRows)}`);
+  await clickOn("[data-steps=run]");
+  const kept = await ended("finished", "Smoke keep");
+  if (!kept.includes("Done: every step ran."))
+    fail(`the run that keeps a value ended with ${json(kept)}`);
+  const keptScreen = await screen();
+  const rowsShown = /\d+x(\d+)/.exec(keptScreen.split("$ size").at(-1) ?? "");
+  if (!rowsShown || !keptScreen.includes(`$ later 0 kept-${rowsShown[1]}`))
+    fail(
+      `the kept value did not fill the next line: ${json(keptScreen.slice(-300))}`,
+    );
+  if ((keptScreen.split("kept-").at(-1) ?? "").includes("$ size"))
+    fail("a step whose condition did not hold was sent");
+  await noError("after a run that kept a value");
+  await dismiss();
+  step(
+    "a value kept from a step's output filled the next line, and a step whose condition did not hold was skipped; the question showed both",
+  );
+
   rmSync(file);
   await until(
     "the stepped snippets gone from the panel",

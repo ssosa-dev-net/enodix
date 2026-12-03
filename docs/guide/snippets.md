@@ -114,6 +114,72 @@ Save the configuration:
 - **Variables** in the lines sent and the answers are filled as in any
   snippet; what the host does not have is asked first.
 
+### Keep a value, run a step only if
+
+A step can **keep** a value from what the device showed while it waited,
+for `{{name}}` in the lines of the steps after it. And a step can run only
+**if**, or **unless**, a pattern showed in the last output:
+
+```yaml
+Save if changed:
+  steps:
+    - send: show version
+      capture:                              # name: pattern
+        version: /Version (\S+),/
+    - send: show archive config differences
+    - send: write memory
+      unless: "!No changes were found"      # only if that did not show
+    - send: send log Saved on {{version}}
+```
+
+- **capture** maps names to patterns. A pattern's first group (the part in
+  brackets) is the value; without a group, the whole match. Blanks around
+  it are dropped. It is looked for in what the device showed during that
+  step's wait, from after the line's echo to where the wait ended. A
+  step that waits for nothing cannot keep a value.
+- If the pattern does not show, the run stops there: nothing more is sent.
+- A kept value is never asked for. Only the lines of later steps can use
+  it, not the answers, nor the line of the step that keeps it.
+- **if** and **unless** look at the **last output**: what the device showed
+  during the last step that ran and waited for something. A step skipped,
+  or a step that waits for nothing, leaves it as it was. The first step
+  cannot have a condition, nor a step after only steps that wait for
+  nothing; a step has one or the other, not both.
+- For a regular expression across lines, start it with `(?m)` (`^` and `$`
+  then match at each line) or `(?s)` (`.` then matches a line break).
+  A pattern is at most 1,024 characters.
+- The preview shows each condition, each value kept, and the lines with
+  their `{{name}}` still in them, saying which names are kept from the
+  device. A change to any of them after the preview stops the run, as any
+  change does.
+
+A kept value comes from the device, so the app does not trust it. It may
+hold only letters and digits (ASCII) and `. _ : / @ + , = -`: enough for a
+version, an interface, an address or a file name, and nothing that can
+change what a line does. The run stops, and nothing more is sent, when the
+value:
+
+- holds anything else: a blank (a new word), `|` `;` `&` `$` `(` `)`,
+  quotes, `\`, `<` `>`, `!`, `?` (the help key on most devices), a line
+  break, a tab or another control character, or a letter outside ASCII;
+- starts with `-`, which a command would take as an option;
+- is longer than 256 characters;
+- or would change which command that can take a device down (`reload`,
+  `write erase`) the line runs: one more, another, or none where the line
+  as previewed (and confirmed) had one.
+
+The value is never cut or cleaned to make it fit: what goes to the device is
+the value as kept, or nothing. The bar under the terminal says which step
+was skipped and what was kept.
+
+Within those characters, a kept value fills its place in the line as it
+is: it can still be any word, an address or a URL such as
+`ftp://192.0.2.9/image.bin`, whatever the device printed there. So write
+patterns narrowly, anchored to a label you know, such as
+`/(?m)^Cisco IOS Software.*Version ([\w.]+),/` rather than `/Version (\S+)/`,
+and keep values from your own devices' output rather than from text a
+neighbour or a user controls (an LLDP system name, a description).
+
 Click the snippet as any other. You first see what it will do, step by step,
 and **Run** it (the same rule as a paste: asked unless you turned **Ask
 before pasting more than one line** off, and always on a production host).
@@ -223,8 +289,10 @@ A snippet written badly is left out and reported as a problem on the file.
 - Plain snippets are sent line by line and the app does not wait for the
   device's prompt between lines. For a device that drops fast input, set a
   **Paste line delay (ms)** on the host, or give the snippet steps.
-- Variables are plain text substitution; there is no conditional or loop,
-  in steps either. Steps are written in `_snippets.yaml`, not in the editor.
+- Variables are plain text substitution. Steps can keep a value and run a
+  step if or unless a pattern showed, but there is no loop, no jump to
+  another step and no condition on a kept value. Steps are written in
+  `_snippets.yaml`, not in the editor.
 - Steps wait for the prompt, so a device that pages long output
   (`--More--`) waits there: start with `terminal length 0` (or your
   platform's command) as a step.

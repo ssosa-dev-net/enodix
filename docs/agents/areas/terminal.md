@@ -631,7 +631,85 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   Cancel, Run to the bar's "Done", Stop, typing, a snippet changed after the
   preview refused). Known limits: no paging handling (a
   `--More--` waits to the timeout), no editing of steps in the app, no
-  loops or conditions.
+  loops (conditions and kept values: next entry).
+- Kept values and conditions (#162 part 1; the editor, jobs and Record are
+  later parts). Format: a step mapping takes `capture: {name: pattern}`
+  (one or more) and `if: pattern` or `unless: pattern` (not both; a step
+  with either is always written back as a mapping). Model: `Step.condition:
+  Option<Condition::If|Unless(String)>`, `Step.capture: Vec<Capture{name,
+  pattern}>` (serde camelCase, both default; builders `only_if`, `unless`,
+  `capturing`), `Steps::keeps(name)` / `Step::keeps` (case ignored).
+  `Steps::problem()` adds: a condition on step 1, a capture on a `wait:
+  none` step, a capture name that is no variable name, a line using a kept
+  name at or before the first step that keeps it, an answer using one;
+  `fill` now refuses steps with a problem (`FillError::Invalid`).
+  `Steps::variables()` leaves kept names out (never asked). Filling:
+  `Template::fill_except(values, later)` (crate) → `Vec<Filled::Text|Later>`,
+  cut at the first line break (`one_line_parts`); `PlannedStep { send:
+  shown line with {{name}}, parts, condition: Option<(bool, Pattern)>,
+  captures }`; `lines()`, `guarded`, `unencodable` see the shown line.
+  Digest: a line with a kept part is hashed part by part (so a host value
+  spelled `{{version}}` differs), then per step `\0always|\0if|\0unless` +
+  pattern, the capture count, each lowercased name + pattern. Preview:
+  "2. Only if the last output showed “p”: send “…”, wait for …; then keep
+  {{v}} from “p”" ("Unless the last output showed …"). Runtime (`Runner`):
+  `last_output` = `Screen::since(mark, echo)`: from `Screen::mark()` (after
+  the line is sent; `dropped` + `from`, so it survives the 64 KiB trim) to
+  `Screen.ended` (set by `consume`), the echo of the step's line left out;
+  set only after a step that ran and waited (skipped and `wait: none` steps
+  keep the one before; empty before step 1). Condition false →
+  `RunEvent::Skipped{index,count,doing}`, nothing sent. After the wait,
+  each capture: `Pattern::keep` = group 1 if it took part else the whole
+  match, `trim()`; none or empty → `RunEnd::NotKept{step,line,name,
+  pattern}`; `unsafe_value(value, encoding)` (pub) → `RunEnd::Refused{step,
+  line,reason}`; else `kept.set` + `RunEvent::Kept{index,name,value}` (the
+  value is device output the terminal shows already). Before sending a line
+  with kept parts (`line_of`): a name not kept (its step skipped) →
+  `Refused`; any control char → `Refused` (second check); the filled line
+  hits the session's `CommandGuard` while the shown line does not →
+  `Refused` ("can take a device down"); the guard comes from
+  `Permission.guard`, the encoding is the open session's (as at start).
+  Injection decision (after review): refuse, never strip or cut. A kept
+  value is an allowlist, `kept_character` (pub): ASCII alphanumerics and
+  `. _ : / @ + , = -` only (no blank, `|;&$()` backtick, quotes, `\`,
+  `<>!#*~{}[]%^`, `?` the IOS help key, nothing outside ASCII so no
+  Cf/Zl/Zp or look-alikes; parentheses left out on purpose, so IOS
+  versions such as `15.2(4)M3` are refused: write the pattern to keep a part).
+  Order of checks in `unsafe_value`: over `MAX_KEPT_CHARS` (256), CR or
+  LF, `char::is_control`, unencodable in the session's encoding, the
+  allowlist, then a leading `-` (option injection: `ssh {{host}}` with
+  `-oProxyCommand=…`). No per-capture opt-in for a wider set (left for
+  later if needed); a value is still any word or URL within the allowlist,
+  so the guide tells users to anchor patterns to a known label. Guard:
+  `line_of` compares the commands the guard finds in the filled line and
+  in the shown line and refuses if they differ, each case worded: a new
+  hit, another command in place of the previewed one, or the previewed
+  one dropped ("would no longer run “rel[oad]”, the command previewed and
+  confirmed"; test with `reload {{when}}` kept as `cancel`, which
+  `NOT_GUARDED` leaves alone). Preview: a step whose
+  line uses kept values says "({{v}} kept from the device, filled as it
+  runs)". A condition whose earlier steps all `wait: none` is a problem.
+  Known limit: `Screen::since` leaves the echo out only when the output
+  starts with the line as sent; a long line the device wraps or redraws
+  (an inserted CR, spaces) is kept with its echo, so a capture or condition
+  can match text of the line itself (the same limit as the window's echo
+  skip for waits and stops). Patterns (all of them): at most
+  `MAX_PATTERN_CHARS` (1024) chars, compiled with `RegexBuilder`
+  `size_limit`/`dfa_size_limit` 1 MiB; the regex crate matches in linear
+  time, the text is at most `KEPT_TEXT`. No `/…/m` flag syntax: inline
+  `(?m)`/`(?s)`. Interface: `SnippetSteps` step `condition?`, `capture?`;
+  `stepsText` adds `if p` / `unless p` / `keep {{v}} from p`
+  (`steps.test.ts`); `RunEvent` `skipped` (bar: "skipped (…)") and `kept`
+  (bar `[data-steps-kept]` "; kept {{v}} = value"); `RunEnd` `notKept`,
+  `refused` (`[data-steps-ended=notKept|refused]`). Tests:
+  `tests/snippet_steps.rs` (file format and round trip, problems, preview
+  and digest, runs over SSH device mode: a kept value fills a later line,
+  if/unless with skipped steps, a value with a line break, a value that
+  makes `reload`, a pattern that does not show, a kept name whose step was
+  skipped, `unsafe_value`). Smoke: `snippetSteps` "Smoke keep" (the
+  preview's three lines, `size` kept into `later 0 kept-<rows>`, an
+  `unless` step skipped). Not done: the progress line taken for a prompt
+  (`Copying... 50%`, guide's Limits) is unchanged.
 - A paste stops a run whole (`StepRuns::user_input_of(targets, origin,
   paste)`, shell `session_input { .., paste }`). The interface sends each
   line of a paste as its own `session_input`, all with one id
