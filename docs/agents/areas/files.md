@@ -1191,7 +1191,7 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   transfer, a silent device given up and its upload removed, per-address
   cap, flood rate, bad packets, missing folder and taken port, machine
   addresses), `serve::names` unit test, `src-tauri/src/tests/tftp.rs`,
-  `src/lib/TftpPanel.test.ts`, smoke `tftpServer` (127.0.0.1:22731 with
+  `src/lib/TftpPanel.test.ts`, smoke `tftpServer` (127.0.0.1:22740 with
   any address, fetch, a `..` name refused, both in the log, Stop in the
   status line, then no reply).
 - Verified: the core, shell and interface tests on Windows. Not verified:

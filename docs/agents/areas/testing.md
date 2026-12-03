@@ -659,7 +659,7 @@ privilege|second_channel`. `LabRun` gives its workspace an id and writes
   does only the group exchange (`diffie-hellman-group-exchange-sha256`
   and `-sha1`) and sends a 1024-bit group (`ServerQuirks::send_group`,
   #83): the app refuses it even with legacy crypto on (the smoke's 22730,
-  in `screensOf080`). The smoke's 22731 (UDP, 127.0.0.1) is the TFTP
+  in `screensOf080`). The smoke's 22740 (UDP, 127.0.0.1) is the TFTP
   server it starts in `tftpServer` (#137); no test server of its own: the
   smoke is the device (`tftpGet`, node's `dgram`).
 - `scripts/linux-desktop-check.mjs` (`npm run test:linux-desktop`, #114) —

@@ -95,8 +95,9 @@ const TELNET_TLS_PORT = 22731;
 const TELNET_TLS_CA_PORT = 22732;
 // Where a workspace host's local port forward listens (the test's own).
 const FORWARD_PORT = 22729;
-// Where the temporary TFTP server listens (#137), on 127.0.0.1.
-const TFTP_PORT = 22731;
+// Where the temporary TFTP server listens (#137), on 127.0.0.1 (UDP): apart
+// from the run of TCP ports above, which other branches extend (22731, #133).
+const TFTP_PORT = 22740;
 const DEVTOOLS_PORT = 9333;
 // A port of this computer nobody listens on, for the refused connection.
 const CLOSED_PORT = 1;
