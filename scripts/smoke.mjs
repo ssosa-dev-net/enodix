@@ -7057,6 +7057,9 @@ async function recordSteps({ evaluate, screen, type, screenshot, step }) {
   const clickOn = (selector) => mouseClick(evaluate, selector);
   const recordingMark = `${SHOWN_SESSION} [data-recording]`;
   const editor = "[data-view=snippet] [data-snippet-recorded]";
+  // The recorded draft's own view: an earlier step leaves another snippet
+  // tab open (saved, no steps), and it comes first in the page.
+  const draftView = "[data-view=snippet]:has([data-snippet-recorded])";
   const focusTerminal = () =>
     evaluate(
       `document.querySelector(${json(`${SHOWN_SESSION} .xterm textarea`)}).focus()`,
@@ -7101,7 +7104,7 @@ async function recordSteps({ evaluate, screen, type, screenshot, step }) {
   if (await exists(recordingMark))
     fail("the header still says it records after Stop");
   const draft = await evaluate(`(() => {
-    const view = document.querySelector("[data-view=snippet]");
+    const view = document.querySelector(${json(draftView)});
     return {
       unsaved: view.hasAttribute("data-unsaved"),
       sends: [...view.querySelectorAll("[data-step-field=send]")].map(
@@ -7127,10 +7130,10 @@ async function recordSteps({ evaluate, screen, type, screenshot, step }) {
     "Stop opened the two commands as an unsaved snippet with steps, each waiting for the prompt seen after it",
   );
 
-  await clickOn("[data-snippet-cancel]");
+  await clickOn(`${draftView} [data-snippet-cancel]`);
   await until(
     "the recorded snippet's tab closed",
-    async () => !(await exists("[data-view=snippet]")),
+    async () => !(await exists(draftView)),
   );
   if (existsSync(file)) fail("closing the recorded draft wrote a snippet");
   step("Cancel closed the recorded draft and nothing was written");

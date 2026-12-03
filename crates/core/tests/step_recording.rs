@@ -650,6 +650,42 @@ async fn a_prompt_that_comes_in_pieces_is_waited_for_whole() {
 }
 
 #[tokio::test]
+async fn lines_typed_after_late_output_with_no_prompt_are_steps() {
+    // The smoke test's screen: a prompt, then words printed late by a
+    // stopped run, so recording starts with no prompt on the last line.
+    let server = TestSshServer::start_device("r1").await;
+    server.set_shell_start(vec![
+        (Duration::from_millis(20), b"r1# kept-23".to_vec()),
+        (
+            Duration::from_millis(100),
+            b"\r\nstay-a\r\nstay-b\r\n".to_vec(),
+        ),
+    ]);
+    let manager = SessionManager::new(known_hosts());
+    let (id, mut events) = manager.open(SessionTarget::Ssh(server.target()), SIZE);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    let shown = consume(events);
+    shown.wait_for("stay-b\r\n", 1).await;
+    let recordings = Recordings::new();
+    recordings.start(&manager, id, None).unwrap();
+    typed(&manager, &recordings, id, "show hostname\r");
+    shown.wait_for("r1# ", 2).await;
+    typed(&manager, &recordings, id, "echo hi\r");
+    shown.wait_for("r1# ", 3).await;
+
+    let recorded = recordings.stop(id).unwrap();
+    assert_eq!(
+        recorded.steps.steps,
+        vec![
+            Step::send("show hostname").waiting(whole_line("r1#")),
+            Step::send("echo hi").waiting(whole_line("r1#")),
+        ]
+    );
+    assert!(recorded.notes.is_empty(), "{:?}", recorded.notes);
+}
+
+#[tokio::test]
 async fn a_second_different_answer_to_a_question_is_dropped_and_said() {
     let (_server, manager, id, shown) = device(false).await;
     let recordings = Recordings::new();
