@@ -244,6 +244,9 @@ pub fn unprivileged_prompt(hostname: &str) -> Vec<u8> {
 pub const CONFIRM: &str = "[confirm]";
 /// What a device-mode shell prints, before the line, once `ask` is answered.
 pub const CONFIRMED: &str = "confirmed: ";
+/// The continuation prompt of a device-mode shell's `multiline`, shown for
+/// each line until one that is `.`.
+pub const CONTINUE: &[u8] = b"> ";
 
 /// The secret `enable` takes on a device-mode shell.
 pub const ENABLE_SECRET: &str = "enable sesame";
@@ -1785,6 +1788,8 @@ enum Waiting {
     Login { typed: Vec<u8> },
     /// The answer to `ask`'s question (echoed).
     Confirm { typed: Vec<u8> },
+    /// A line of `multiline`'s text at [`CONTINUE`] (echoed); `.` ends it.
+    Continue { typed: Vec<u8> },
     /// A key at [`MORE`]: `lines` output goes on with line `next`, up to
     /// line `last`.
     More { next: u32, last: u32 },
@@ -2309,6 +2314,12 @@ impl ScriptedShell {
                 session.data(channel, format!("{text} {CONFIRM}").into_bytes())?;
                 return Ok(());
             }
+            // Takes lines at [`CONTINUE`] until one that is `.`.
+            Some("multiline") if device => {
+                state.waiting = Waiting::Continue { typed: Vec::new() };
+                session.data(channel, CONTINUE.to_vec())?;
+                return Ok(());
+            }
             Some("disable") if device => state.privileged = false,
             Some("hang") if device => {
                 state.waiting = Waiting::Nothing;
@@ -2473,6 +2484,20 @@ impl ScriptedShell {
                 session.data(channel, prompt_for(&self.device, state.privileged))?;
             }
             Waiting::Confirm { typed } => {
+                typed.push(byte);
+                session.data(channel, vec![byte])?;
+            }
+            Waiting::Continue { typed } if byte == b'\r' => {
+                session.data(channel, b"\r\n".to_vec())?;
+                if typed.as_slice() == b"." {
+                    state.waiting = Waiting::Line;
+                    session.data(channel, prompt_for(&self.device, state.privileged))?;
+                } else {
+                    typed.clear();
+                    session.data(channel, CONTINUE.to_vec())?;
+                }
+            }
+            Waiting::Continue { typed } => {
                 typed.push(byte);
                 session.data(channel, vec![byte])?;
             }

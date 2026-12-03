@@ -52,9 +52,12 @@
 //!   the rest from a word known to follow it (`role`, `privilege`); after
 //!   `name=value` where the name ends with one of those words, `key` or
 //!   `community`, the value up to the next space or closing quote (in a
-//!   RouterOS command, one that starts with `/`, only that form counts). A line that ends inside such a value makes the next line, if
-//!   typed at a `>` continuation prompt, secret too. Each value is replaced
-//!   by `{{secret}}` (`_2` ...), and the draft's notes name the step.
+//!   RouterOS command, one that starts with `/`, only that form counts).
+//!   A line that ends inside such a value makes every line typed next at
+//!   a `>` continuation prompt secret too, until a line is typed at
+//!   another prompt (such as the one the value was typed at). Each value
+//!   is replaced by `{{secret}}` (`_2` ...), and the draft's notes name
+//!   the step.
 //! - A line edited with keys the recording cannot follow (Tab completion,
 //!   the arrows and history, other control keys) is taken from the device's
 //!   echo of it instead of from the keys.
@@ -297,9 +300,10 @@ struct Recorder {
     inline: usize,
     /// Where the last line sent started.
     last_sent: Option<usize>,
-    /// The last line sent ended inside a secret value: a line typed next
-    /// at a `>` continuation prompt goes on with it.
-    open_secret: bool,
+    /// A line sent ended inside a secret value: the prompt it was typed at.
+    /// Every line typed next at a `>` continuation prompt goes on with it,
+    /// until a line is typed at another prompt (that one, say).
+    open_secret: Option<String>,
     notes: Vec<String>,
 }
 
@@ -326,7 +330,7 @@ impl Recorder {
             secrets: Vec::new(),
             inline: 0,
             last_sent: None,
-            open_secret: false,
+            open_secret: None,
             notes: Vec::new(),
         }
     }
@@ -436,23 +440,27 @@ impl Recorder {
         let typed = Zeroizing::new(line.typed.trim().to_string());
         line.typed.zeroize();
         // A line typed at a continuation prompt after one that ended
-        // inside a secret value goes on with that value.
-        let continued = std::mem::take(&mut self.open_secret)
-            && before.trim_end().ends_with('>')
-            && !typed.is_empty();
+        // inside a secret value goes on with that value, as does every
+        // line after it until the prompt is another.
+        let opening = self.open_secret.take();
+        let continued = opening.as_deref().is_some_and(|opening| {
+            before.trim_end().ends_with('>') && before.trim() != opening.trim()
+        });
         // What goes in the draft: the text, or `None` for a secret.
-        let text: Option<Zeroizing<String>> =
-            if asked_secret || continued || (line.ahead && !typed.is_empty()) {
-                None
-            } else if line.unsure {
-                echoed.filter(|echoed| !echoed.is_empty() || typed.is_empty())
-            } else if typed.is_empty() {
-                Some(Zeroizing::new(String::new()))
-            } else if echoed.as_deref().map(String::as_str) == Some(typed.as_str()) {
-                Some(typed)
-            } else {
-                None
-            };
+        let text: Option<Zeroizing<String>> = if asked_secret
+            || (continued && !typed.is_empty())
+            || (line.ahead && !typed.is_empty())
+        {
+            None
+        } else if line.unsure {
+            echoed.filter(|echoed| !echoed.is_empty() || typed.is_empty())
+        } else if typed.is_empty() {
+            Some(Zeroizing::new(String::new()))
+        } else if echoed.as_deref().map(String::as_str) == Some(typed.as_str()) {
+            Some(typed)
+        } else {
+            None
+        };
         let question = !at_prompt && is_question(&before);
         let is_step = self.steps.is_empty() || !question;
         let place = if is_step {
@@ -463,6 +471,9 @@ impl Recorder {
         let send = match text {
             Some(text) => {
                 let (send, masked) = self.mask(&text);
+                if self.open_secret.is_some() {
+                    self.open_secret = Some(before.clone());
+                }
                 if masked > 0 {
                     self.notes.push(format!(
                         "{place}: {} after a word such as secret, password, key or community was \
@@ -480,13 +491,21 @@ impl Recorder {
                 if continued {
                     self.notes.push(format!(
                         "{place}: the line went on with a value after a word such as password \
-                         or secret on the line before, and was recorded as {{{{secret}}}}. \
+                         or secret on a line before, and was recorded as {{{{secret}}}}. \
                          Check the line."
                     ));
+                    // Each line its own value, not one answer to `>`.
+                    self.inline += 1;
+                    let name = self.new_name(format!("\0inline {}", self.inline), "secret");
+                    format!("{{{{{name}}}}}")
+                } else {
+                    format!("{{{{{}}}}}", self.secret_name(&before))
                 }
-                format!("{{{{{}}}}}", self.secret_name(&before))
             }
         };
+        if continued {
+            self.open_secret = opening;
+        }
         if is_step {
             if let Some(last) = self.steps.last_mut() {
                 last.wait = self.patterns.wait_for(&before);
@@ -511,7 +530,7 @@ impl Recorder {
         // A RouterOS command (`/ppp secret add ...`) names its values
         // `word=value`: a bare `secret` there is a menu.
         let (masked, open) = mask_text(text, text.trim_start().starts_with('/'));
-        self.open_secret = open;
+        self.open_secret = open.then(String::new);
         let mut out = String::new();
         let mut count = 0;
         let mut rest = masked.as_str();

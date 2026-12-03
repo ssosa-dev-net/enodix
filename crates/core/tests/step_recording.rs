@@ -24,7 +24,7 @@ use enodix_core::steps::{
 use enodix_core::template::Variables;
 use support::{
     device_prompt, known_hosts, next_state, output_ending_with, unprivileged_prompt, EchoStyle,
-    TestSshServer, CONFIRM, CONFIRMED, ENABLE_QUESTION, ENABLE_SECRET, WAIT,
+    TestSshServer, CONFIRM, CONFIRMED, CONTINUE, ENABLE_QUESTION, ENABLE_SECRET, WAIT,
 };
 use tokio::sync::mpsc;
 
@@ -490,22 +490,29 @@ async fn a_secret_to_the_end_of_the_line_is_masked_whole() {
 }
 
 #[tokio::test]
-async fn a_line_that_goes_on_with_a_secret_is_secret() {
-    // The unprivileged prompt ends in `>`, as a continuation prompt does.
-    let (_server, manager, id, shown) = device(true).await;
+async fn lines_that_go_on_with_a_secret_are_secret_until_the_prompt_returns() {
+    let (_server, manager, id, shown) = device(false).await;
+    let continuation = std::str::from_utf8(CONTINUE).unwrap();
     let recordings = Recordings::new();
     recordings.start(&manager, id, None).unwrap();
     typed(
         &manager,
         &recordings,
         id,
-        "username a password first-H4lf\r",
+        "multiline username a password first-H4lf\r",
     );
-    shown.wait_for("r1> ", 1).await;
-    typed(&manager, &recordings, id, "second-H4lf\r");
-    shown.wait_for("r1> ", 2).await;
+    shown.wait_for(continuation, 1).await;
+    for (at, line) in ["second-H4lf", "third-H4lf", "fourth-H4lf"]
+        .iter()
+        .enumerate()
+    {
+        typed(&manager, &recordings, id, &format!("{line}\r"));
+        shown.wait_for(continuation, at + 2).await;
+    }
+    typed(&manager, &recordings, id, ".\r");
+    shown.wait_for("r1# ", 1).await;
     typed(&manager, &recordings, id, "show clock\r");
-    shown.wait_for("r1> ", 3).await;
+    shown.wait_for("r1# ", 2).await;
 
     let recorded = recordings.stop(id).unwrap();
     let sends: Vec<String> = recorded
@@ -517,15 +524,22 @@ async fn a_line_that_goes_on_with_a_secret_is_secret() {
     assert_eq!(
         sends,
         vec![
-            "username a password {{secret}}",
+            "multiline username a password {{secret}}",
             "{{secret_2}}",
-            // A line not at the end of a secret is the line typed.
+            "{{secret_3}}",
+            "{{secret_4}}",
+            "{{secret_5}}",
+            // Back at the prompt: the line typed.
             "show clock",
         ]
     );
-    assert_eq!(recorded.notes.len(), 2, "{:?}", recorded.notes);
-    let text = format!("{recorded:?}");
-    assert!(!text.contains("H4lf"), "{text}");
+    assert_eq!(recorded.notes.len(), 5, "{:?}", recorded.notes);
+    for text in [
+        format!("{recorded:?}"),
+        serde_json::to_string(&recorded).unwrap(),
+    ] {
+        assert!(!text.contains("H4lf"), "{text}");
+    }
 }
 
 #[tokio::test]

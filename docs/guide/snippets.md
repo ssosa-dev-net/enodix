@@ -251,8 +251,9 @@ How the steps are made:
   or sent by a snippet. After `password`, `passwd`, `secret` or
   `psksecret` everything to the end of the line is masked (but the type
   words before the value, and `role` or `privilege` after it), as are
-  values such as `password=…` and `secret=…`; a line you type at a `>`
-  continuation prompt right after such a line is masked whole. The draft
+  values such as `password=…` and `secret=…`; the lines you type at a
+  `>` continuation prompt after such a line are masked whole, until the
+  device's prompt comes back. The draft
   lists each step masked this way: check
   it, since a value after a word the app does not know is kept as typed. You are asked for those variables, hidden,
   when the snippet runs. What you typed is kept only in memory while it

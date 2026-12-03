@@ -727,8 +727,10 @@ paste.rs` (no token, a made-up one, a spent one; production asks
   `AFTER_SECRET` (`role`, `privilege`); `name=value` where the name ends
   with those, `key` or `community`, up to a space or the closing quote; a
   line starting with `/` (RouterOS) takes only the `=` form and skips the
-  other rules. A line ending inside a value makes the next line, at a
-  prompt ending in `>`, `{{secret}}` (with a note). Platforms have no
+  other rules. A line ending inside a value makes every line after it
+  at a prompt ending in `>` (other than the one the value was typed at)
+  a fresh `{{secret_n}}` with a note, until a line comes at another
+  prompt (test server: device-mode `multiline`, `CONTINUE`, `.` ends). Platforms have no
   `secret` pattern, so these rules are the net for all. Typed text and the kept device text are
   `Zeroizing`, wiped when decided, on discard and on drop; the kept text is
   trimmed to what pending lines need (max 1 MiB). Shell:
