@@ -401,8 +401,16 @@ impl RunStore {
         let (id, folder) = create_unused(&parent, &stamp).map_err(io_error(&parent))?;
         active.insert((workspace.to_string(), id.clone()));
         drop(active);
-        // Only a hint for other processes: a run is recorded without it.
-        let running = hold_running(&folder).ok();
+        // What tells other processes it runs (#159): without it, the run
+        // could be deleted under them, so it does not start.
+        let running = match hold_running(&folder) {
+            Ok(running) => Some(running),
+            Err(error) => {
+                held(&self.active).remove(&(workspace.to_string(), id.clone()));
+                let _ = fs::remove_dir_all(&folder);
+                return Err(io_error(&folder.join(RUNNING_FILE))(error));
+            }
+        };
 
         let run_host = |id: &HostId, name: &str, address: &str| RunHost {
             id: id.clone(),

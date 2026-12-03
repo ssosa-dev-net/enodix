@@ -207,8 +207,10 @@ decided up front:
 it would be sent (guarded ones marked), the hosts left out and why, and the
 plan's **digest**, and connects to nothing (it reads the logins, to know who
 can run). The digest names exactly what would be done: the step, the hosts
-and their addresses, every line, and for a file job the file's name, size
-and time. It is the same from one run to the next until something changes.
+with their addresses, transport, login name and jump hosts, every line,
+where a file goes or comes from and how an upload is checked, and for a
+file job the file's name, size, time and content (its SHA-256: the run
+refuses to send other bytes, even at the same size and time). It is the same from one run to the next until something changes.
 
 ```powershell
 enodix-cli run C:\Work\inventory "Reset BGP" --plan --confirm-guarded

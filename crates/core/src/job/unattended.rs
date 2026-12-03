@@ -152,6 +152,7 @@ pub fn plan_unattended(
     }
     let mut planned = planned.unattended(allowed);
     planned.skipped.extend(left_out);
+    planned.pin_file()?;
     Ok(planned)
 }
 
@@ -204,6 +205,22 @@ pub fn plan_saved_within(
 }
 
 impl JobPlan {
+    /// Pins the content of the local file a file job sends (#159): its
+    /// SHA-256 is read now, goes into [`Self::review_digest`], and the run
+    /// refuses to send a file whose bytes differ, even at the same size and
+    /// time. Nothing for other jobs. Reads the whole file.
+    pub fn pin_file(&mut self) -> Result<(), PlanError> {
+        let Some(file) = self.file.as_mut() else {
+            return Ok(());
+        };
+        let hashes = crate::files::hash_file(&file.path).map_err(|error| PlanError::LocalFile {
+            path: file.path.display().to_string(),
+            reason: error.to_string(),
+        })?;
+        file.sha256 = Some(hashes.sha256);
+        Ok(())
+    }
+
     /// The plan with the hosts that nobody is there to confirm left out
     /// (skipped, with the reason, after those pre-flight skipped): the
     /// production hosts unless `allowed.production`, and the hosts whose
@@ -254,8 +271,12 @@ impl JobPlan {
     /// (unlike [`Self::digest`], which is keyed per process): the step
     /// (without secret-looking answers), and for each host that runs, in
     /// order, its id and address, every line as pre-flight shows it
-    /// (secrets hidden), its error patterns and pager pattern; for a file
-    /// job the file's name, size and modification time. A SHA-256, in hex.
+    /// (secrets hidden), where a file goes or comes from and how an upload
+    /// is checked (the command, the path in place), its transport, serial
+    /// port, credential profile and username, every jump host and port on
+    /// its way, its error patterns and pager pattern; for a file job the
+    /// file's name, size, modification time and pinned SHA-256
+    /// ([`Self::pin_file`]). A SHA-256, in hex.
     /// A teammate's change to the snippet, the saved job, a host's
     /// platform or the hosts in the target gives another one. No secret
     /// goes into it.
@@ -277,6 +298,7 @@ impl JobPlan {
                 .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or_else(|| "\0none".to_string(), |at| at.as_nanos().to_string());
             field(&modified);
+            field(file.sha256.as_deref().unwrap_or("\0not pinned"));
         }
         for host in &self.hosts {
             field("\0host");
@@ -285,6 +307,29 @@ impl JobPlan {
             for line in &host.lines {
                 field(line.kind.tag());
                 field(&line.text);
+            }
+            // Where a file goes or comes from, and how an upload is
+            // checked: a file job sends no lines, and a host variable
+            // changes these.
+            field(host.destination.as_deref().unwrap_or("\0none"));
+            field(host.fetch_from.as_deref().unwrap_or("\0none"));
+            field(host.fetch_into.as_deref().unwrap_or("\0none"));
+            field(&serde_json::to_string(&host.verification).expect("it serialises"));
+            // How it is reached and logged in to.
+            field(&format!("{:?}", host.protocol));
+            field(host.serial_port.as_deref().unwrap_or("\0none"));
+            field(host.work.profile.as_deref().unwrap_or("\0none"));
+            let username = host
+                .work
+                .target
+                .as_ref()
+                .map(|target| target.username.as_str());
+            field(username.unwrap_or("\0none"));
+            for place in &host.work.keys {
+                field("\0place");
+                field(place.jump_host.as_deref().unwrap_or("\0device"));
+                field(&place.host);
+                field(&place.port.to_string());
             }
             field(host.work.error_patterns.as_deref().unwrap_or("\0none"));
             field(host.work.pace.pager.as_deref().unwrap_or("\0none"));

@@ -162,6 +162,17 @@ fn planned_hashes(file: &PlannedFile) -> Result<Hashes, Reference> {
     unchanged()?;
     let hashes = hash_file(&file.path).map_err(|error| Reference::Unreadable(error.to_string()))?;
     unchanged()?;
+    // Its content pinned when it was planned (#159): the same size and
+    // time do not make other bytes the planned file.
+    if file
+        .sha256
+        .as_ref()
+        .is_some_and(|pinned| *pinned != hashes.sha256)
+    {
+        return Err(Reference::Changed(
+            "its content is not the content it had when it was planned".into(),
+        ));
+    }
     Ok(hashes)
 }
 
@@ -371,6 +382,20 @@ impl Sender {
         if let Some(platform) = &host.work.platform {
             if !self.approvals.trusts(platform) {
                 let reason = super::platform_not_approved(platform, "nothing was sent to it");
+                return self.finish(host, HostState::Failed { reason }, None);
+            }
+        }
+        // A pinned file (#159) is checked before anything is sent: other
+        // bytes in its place never reach the device.
+        if self.file.sha256.is_some() {
+            let reference = tokio::select! {
+                reference = planned_reference(self.reference.clone()) => reference,
+                () = cancelled(&mut cancel) => {
+                    return self.finish(host, HostState::Cancelled, None);
+                }
+            };
+            if let Some(Err(Reference::Changed(how))) = reference.as_deref() {
+                let reason = changed_before(how);
                 return self.finish(host, HostState::Failed { reason }, None);
             }
         }

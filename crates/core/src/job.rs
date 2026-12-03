@@ -263,6 +263,10 @@ pub struct PlannedFile {
     /// is still the one planned (#137).
     #[serde(skip)]
     modified: Option<std::time::SystemTime>,
+    /// Its SHA-256 when the plan pinned its content
+    /// ([`JobPlan::pin_file`], #159): the run refuses to send other bytes.
+    #[serde(skip)]
+    sha256: Option<String>,
 }
 
 /// How many hosts a file job sends to at once when the run says nothing
@@ -2042,6 +2046,7 @@ fn local_file(path: &str) -> Result<PlannedFile, PlanError> {
         size: metadata.len(),
         path: full,
         modified: metadata.modified().ok(),
+        sha256: None,
     })
 }
 

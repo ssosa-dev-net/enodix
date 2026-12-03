@@ -1616,3 +1616,19 @@ NewLiveJob { id, workspace (root), run, label, target, plan })`,
   `the_review_digest_names_what_would_be_sent`), `tests/job_results.rs`
   (`a_run_another_process_records_counts_as_running`,
   `an_unattended_run_stopped_is_kept_as_interrupted`).
+- Re-review (#159): `review_digest` also covers each running host's
+  `destination`, `fetch_from`, `fetch_into`, `verification` (the checksum
+  command with the path in place), `protocol`, `serial_port`, profile name,
+  login username and every `KeyPlace` (jump host, address, port), and the
+  file's pinned SHA-256. `JobPlan::pin_file()` (called by
+  `plan_unattended`; the app's pre-flight does not hash) reads the local
+  file's SHA-256 into `PlannedFile::sha256`; `planned_hashes` refuses other
+  bytes (`Reference::Changed`), and a host of a pinned file waits for that
+  check before it connects (`file.rs` `Sender::run`), so other bytes at the
+  same size and time are never sent. `RunStore::begin` now fails (and
+  removes the folder) when `RUNNING_FILE` cannot be held. Tests:
+  `tests/unattended_jobs.rs`
+  `a_host_variable_that_moves_a_file_changes_the_digest`,
+  `tests/edge_job_kinds.rs`
+  `a_pinned_file_rewritten_at_the_same_size_and_time_is_not_sent`, cli
+  `the_json_shapes_of_a_snippet_a_failure_and_guarded_lines_are_a_contract`.

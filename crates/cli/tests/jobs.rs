@@ -1038,3 +1038,48 @@ impl russh::server::Handler for Shell {
         Ok(())
     }
 }
+
+/// More of the JSON contract: a snippet step, a failed host's state and a
+/// guarded host's reason, as scripts read them.
+#[test]
+fn the_json_shapes_of_a_snippet_a_failure_and_guarded_lines_are_a_contract() {
+    let broken = Device::start_broken("r2");
+    let setup = Setup::new(&[
+        ("Site/r2.yaml", host(&broken, "")),
+        ("Site/r3.yaml", host(&broken, "")),
+        ("_snippets.yaml", "Mixed: \"{{line}}\"\n".into()),
+        (
+            "_jobs.yaml",
+            "Mixed:\n  snippet: Mixed\n  folder: Site\n".into(),
+        ),
+    ]);
+    fs::write(
+        setup.workspace.join("Site/r2.yaml"),
+        host(&broken, "custom:\n  line: echo hello\n"),
+    )
+    .unwrap();
+    fs::write(
+        setup.workspace.join("Site/r3.yaml"),
+        host(&broken, "custom:\n  line: clear ip bgp *\n"),
+    )
+    .unwrap();
+    setup.trust(DEVICE_KEY, &[broken.port]);
+    let _app = setup.serve();
+
+    let output = setup.run("run", &["Mixed", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let summary = json(&output);
+    assert_eq!(
+        summary["step"],
+        serde_json::json!({"kind": "snippet", "name": "Mixed", "answers": {}, "carryOn": false})
+    );
+    let failed = entry(&summary, "hosts", "Site/r2.yaml");
+    assert_eq!(fields(&failed["state"]), ["kind", "reason"]);
+    assert_eq!(failed["state"]["kind"], "failed");
+    assert!(failed["state"]["reason"].is_string());
+    let guarded = entry(&summary, "skipped", "Site/r3.yaml");
+    assert_eq!(
+        guarded["reason"],
+        serde_json::json!({"kind": "guarded", "lines": ["clear ip bgp *"]})
+    );
+}

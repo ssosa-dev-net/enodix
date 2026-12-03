@@ -424,3 +424,56 @@ Secret: \"echo {{password}}\"
     .review_digest();
     assert_ne!(fewer, digest(&changed, &hello));
 }
+
+/// A file job sends no lines: where the file goes (or comes from) is in
+/// the review digest, so a host variable that moves it changes the digest
+/// (#159).
+#[test]
+fn a_host_variable_that_moves_a_file_changes_the_digest() {
+    let lab = Lab::new();
+    let local = lab._temp.path().join("image.bin");
+    fs::write(&local, b"image").unwrap();
+    let all = Unattended {
+        production: true,
+        guarded: true,
+        guard_outside_production: true,
+    };
+    let digest = |step: &JobStep| {
+        let workspace = Workspace::open(lab.workspace.root()).unwrap();
+        let plan = job::plan_unattended(
+            &workspace,
+            &Profiles::new(&lab.store, &workspace),
+            &JobTarget::Hosts {
+                ids: vec![HostId::new("Site/r1.yaml")],
+            },
+            step,
+            None,
+            &all,
+        )
+        .unwrap();
+        assert_eq!(ids(&plan), ["Site/r1.yaml"], "{:?}", plan.skipped);
+        plan.review_digest()
+    };
+    let send = JobStep::SendFile {
+        file: local.to_string_lossy().into_owned(),
+        destination: "/flash/{{site}}".into(),
+        overwrite: true,
+    };
+    let fetch = JobStep::FetchFile {
+        path: "/flash/{{site}}.cfg".into(),
+        folder: lab
+            ._temp
+            .path()
+            .join("fetched")
+            .to_string_lossy()
+            .into_owned(),
+        overwrite: false,
+    };
+    let r1 = lab.workspace.root().join("Site/r1.yaml");
+    fs::write(&r1, format!("{HOST}site: madrid\n")).unwrap();
+    let (sent, fetched) = (digest(&send), digest(&fetch));
+    assert_eq!(digest(&send), sent);
+    fs::write(&r1, format!("{HOST}site: bilbao\n")).unwrap();
+    assert_ne!(digest(&send), sent);
+    assert_ne!(digest(&fetch), fetched);
+}
