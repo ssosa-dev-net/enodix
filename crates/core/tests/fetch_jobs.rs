@@ -220,6 +220,9 @@ async fn each_host_file_lands_in_its_own_folder_with_its_size_and_checksums_kept
     let planned = plan(&workspace, &store, &folder("Site"), &step);
     assert!(planned.ready());
     assert_eq!(planned.default_parallel, job::DEFAULT_FILE_PARALLEL);
+    // Planning again with the job's settings (as the app does) keeps it.
+    let again = planned.clone().with_settings(&Default::default()).unwrap();
+    assert_eq!(again.default_parallel, job::DEFAULT_FILE_PARALLEL);
     assert_eq!(
         planned.hosts[0].fetch_from.as_deref(),
         Some("/flash/r1-tech.tgz")

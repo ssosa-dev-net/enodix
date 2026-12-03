@@ -294,11 +294,13 @@ impl JobPlan {
     /// of range.
     pub fn with_settings(mut self, settings: &JobSettings) -> Result<Self, PlanError> {
         settings.check().map_err(PlanError::Settings)?;
-        self.default_parallel = settings.parallel.unwrap_or(if self.file.is_some() {
-            DEFAULT_FILE_PARALLEL
-        } else {
-            DEFAULT_PARALLEL
-        });
+        self.default_parallel = settings.parallel.unwrap_or(
+            if self.file.is_some() || matches!(self.step, JobStep::FetchFile { .. }) {
+                DEFAULT_FILE_PARALLEL
+            } else {
+                DEFAULT_PARALLEL
+            },
+        );
         for host in &mut self.hosts {
             if host.timeouts.is_some() {
                 host.timeouts = Some(HostTimeouts::resolve(&host.work.pace, settings));
