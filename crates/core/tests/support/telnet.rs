@@ -285,6 +285,7 @@ impl TestTelnetServer {
             jump_hosts: Vec::new(),
             terminal_type: TerminalType::default(),
             tls: None,
+            proxy: None,
         }
     }
 }

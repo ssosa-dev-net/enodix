@@ -13,7 +13,8 @@
     type Item,
   } from "./inventory.svelte";
   import { tick } from "svelte";
-  import { profileNames } from "./profiles.svelte";
+  import { profileNames, profiles } from "./profiles.svelte";
+  import { proxyProblem } from "./proxy";
   import { openView } from "./views";
   import { serialPorts, type SerialPortInfo } from "./session";
   import {
@@ -237,6 +238,39 @@
       note:
         "Another host of the workspace, named by its id (folder and file, " +
         "as the list offers).",
+    },
+    {
+      key: "proxy",
+      label: "Proxy",
+      input: { kind: "text" },
+      own: (s) => s.proxy ?? "",
+      set: (s, v) => ({ ...s, proxy: toText(v) }),
+      effective: (e) => e.proxy,
+      unset: "none (direct)",
+      validate: proxyProblem,
+      note:
+        "A SOCKS5 or HTTP proxy this computer connects through: " +
+        "socks5://host:port or http://host:port, or off to connect directly " +
+        "whatever a folder says. It carries the first connection only: to the " +
+        "host, or to its first jump host. The device's name is looked up by " +
+        "the proxy. SSH, telnet, files, jobs and script tunnels all use it; " +
+        "the system's ssh client only behind a jump host.",
+    },
+    {
+      key: "proxy_login",
+      label: "Proxy login",
+      input: { kind: "text", list: "secret-names" },
+      own: (s) => s.proxy_login ?? "",
+      set: (s, v) => ({ ...s, proxy_login: toText(v) }),
+      effective: (e) => e.proxy_login,
+      unset: "none",
+      note:
+        "The name of a secret in the Credentials view holding the proxy's " +
+        "login as username:password; the login itself is never written in " +
+        "the workspace. Both SOCKS5 and HTTP proxies are sent it " +
+        "unencrypted: anyone on the network between this computer and the " +
+        "proxy can read it (the SSH session itself stays encrypted). Use a " +
+        "login that is only for the proxy.",
     },
     {
       key: "legacy_crypto",
@@ -1196,6 +1230,11 @@
   </datalist>
   <datalist id="credential-profiles">
     {#each profileNames() as name (name)}
+      <option value={name}></option>
+    {/each}
+  </datalist>
+  <datalist id="secret-names">
+    {#each profiles.view.secrets as name (name)}
       <option value={name}></option>
     {/each}
   </datalist>

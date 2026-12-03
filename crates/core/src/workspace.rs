@@ -42,8 +42,9 @@ use crate::highlight::{HighlightRule, HighlightSource, Highlighter, ListedRule};
 use crate::names;
 use crate::platform::{ListedPlatform, PlatformDefinition, PlatformName, PlatformSource};
 use crate::session::{
-    AntiIdle, Keepalive, SerialParameters, SerialTarget, SshAuth, SshTarget, TelnetTarget,
-    TelnetTls, DEFAULT_SSH_PORT, DEFAULT_TELNET_PORT, DEFAULT_TELNET_TLS_PORT,
+    AntiIdle, Keepalive, Proxy, ProxyAddress, ProxySetting, SerialParameters, SerialTarget,
+    SshAuth, SshTarget, TelnetTarget, TelnetTls, DEFAULT_SSH_PORT, DEFAULT_TELNET_PORT,
+    DEFAULT_TELNET_TLS_PORT,
 };
 use crate::template::{MissingVariables, Variables};
 
@@ -94,8 +95,8 @@ use settings::{
     CREDENTIAL_PROFILE, DELETE_KEY, ENCODING, ENTER_ENABLE, ENTER_SENDS, ENVIRONMENT, FORWARDS,
     JUMP_HOST, KEEPALIVE, KEEPALIVE_MAX, LEGACY_CRYPTO, LOCAL_ECHO, LOGGING, LOG_ACTIONS,
     LOG_HEADER, LOG_KEEP_DAYS, LOG_MAX_SIZE, LOG_RAW, LOG_ROTATE_DAILY, LOG_TIMESTAMPS,
-    LOG_TIME_ZONE, PASTE_LINE_DELAY, PASTE_WAIT_PROMPT, PLATFORM, PORT, PROTOCOL, SERIAL,
-    TELNET_TLS, TERMINAL_TYPE, TLS_CA_FILE, VERIFY_UPLOADS, WEB_LINKS,
+    LOG_TIME_ZONE, PASTE_LINE_DELAY, PASTE_WAIT_PROMPT, PLATFORM, PORT, PROTOCOL, PROXY,
+    PROXY_LOGIN, SERIAL, TELNET_TLS, TERMINAL_TYPE, TLS_CA_FILE, VERIFY_UPLOADS, WEB_LINKS,
 };
 pub use settings::{
     BackspaceKey, DeleteKey, Effective, EffectiveSerial, EffectiveSettings, Encoding, EnterSends,
@@ -131,13 +132,15 @@ const CUSTOM: &str = "custom";
 /// Where the app puts a built-in key that a host file does not have yet:
 /// right after the nearest key before it in this list that the file has.
 /// Keys the app does not know stay where they are.
-pub const HOST_KEY_ORDER: [&str; 55] = [
+pub const HOST_KEY_ORDER: [&str; 57] = [
     NAME,
     ADDRESS,
     PROTOCOL,
     PORT,
     CREDENTIAL_PROFILE,
     JUMP_HOST,
+    PROXY,
+    PROXY_LOGIN,
     LEGACY_CRYPTO,
     AGENT_FORWARDING,
     ANSWER_LOGIN,
@@ -190,7 +193,7 @@ pub const HOST_KEY_ORDER: [&str; 55] = [
 ];
 
 /// The same for a folder's settings file.
-pub const FOLDER_KEY_ORDER: [&str; 43] = [
+pub const FOLDER_KEY_ORDER: [&str; 45] = [
     DESCRIPTION,
     TAGS,
     PLATFORM,
@@ -198,6 +201,8 @@ pub const FOLDER_KEY_ORDER: [&str; 43] = [
     PORT,
     CREDENTIAL_PROFILE,
     JUMP_HOST,
+    PROXY,
+    PROXY_LOGIN,
     LEGACY_CRYPTO,
     AGENT_FORWARDING,
     ANSWER_LOGIN,
@@ -523,6 +528,19 @@ impl ResolvedHost {
             keepalive_max: self.settings.keepalive_max.value,
             anti_idle: self.anti_idle(),
             terminal_type: self.settings.terminal_type.value,
+            proxy: self.proxy_address().map(Proxy::new),
+        }
+    }
+
+    /// The proxy its first hop goes through (#127), as its `proxy` setting
+    /// says, without a login (a named secret: connect through
+    /// [`crate::credentials::Profiles`], which adds it). `None`: unset or
+    /// `off`, connected directly. The setting was checked when the
+    /// workspace was read.
+    pub fn proxy_address(&self) -> Option<ProxyAddress> {
+        match ProxySetting::parse(&self.settings.proxy.as_ref()?.value) {
+            Ok(ProxySetting::Through(address)) => Some(address),
+            Ok(ProxySetting::Off) | Err(_) => None,
         }
     }
 
@@ -563,6 +581,7 @@ impl ResolvedHost {
                 enter_sends: self.settings.enter_sends.value,
                 local_echo: self.settings.local_echo.value,
             },
+            proxy: self.proxy_address().map(Proxy::new),
         }
     }
 

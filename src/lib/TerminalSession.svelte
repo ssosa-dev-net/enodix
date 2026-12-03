@@ -2354,6 +2354,16 @@
         title="Reached through the jump host {jumpHost}">via {jumpHost}</span
       >
     {/if}
+    {#if session?.record.proxy}
+      {@const proxy = session.record.proxy}
+      <span
+        class="detail"
+        data-session-proxy={proxy}
+        title={jumpHost
+          ? `The first jump host is reached through the proxy ${proxy}`
+          : `Reached through the proxy ${proxy}`}>via proxy {proxy}</span
+      >
+    {/if}
     {#if session}
       <span class="protocol" data-session-protocol={session.transport}
         >{TRANSPORT_NAMES[session.transport]}</span

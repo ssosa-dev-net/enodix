@@ -104,7 +104,12 @@ and reached through loopback tunnels (:func:`enodix.tunnels`, opened by
 device's host key against the keys the app trusts (the plugins above). A host that cannot be
 tunnelled keeps its own address and gets ``enodix.tunnel_error``, and a
 warning names it: a telnet host with a jump host too (only SSH is
-tunnelled), even when no tunnel is opened.
+tunnelled), even when no tunnel is opened. A host reached through a proxy
+(the export's ``proxy``, #127) is tunnelled the same way, with or without
+jump hosts; one that is not (a telnet or raw host, a failed tunnel, or
+tunnels off) is never connected to directly: its ``hostname`` and
+``port`` are ``None`` and it gets no login, so its tasks fail, and
+``enodix.tunnel_error`` says why.
 """
 
 from __future__ import annotations
@@ -368,7 +373,10 @@ def build_inventory(
         error = host.data["enodix"]["tunnel_error"]
         if error:
             refused.append(f"{host.name} ({error})")
-        if host.data["enodix"]["login_withheld"]:
+        # A proxied host with no tunnel has no address: its reason is the
+        # tunnel's, not a host key.
+        cut_off = bool(exported_host.get("proxy")) and host.data["enodix"]["tunnel"] is None
+        if host.data["enodix"]["login_withheld"] and not cut_off:
             unchecked.append(host.name)
         data = host.data["enodix"]
         if (
@@ -410,8 +418,9 @@ def build_inventory(
         )
     if refused:
         LOG.warning(
-            "%d host(s) behind jump hosts could not be tunnelled and keep their own address "
-            "(enodix.tunnel_error): %s",
+            "%d host(s) behind jump hosts or a proxy could not be tunnelled (enodix.tunnel_error); "
+            "those behind jump hosts keep their own address, those behind a proxy get none and "
+            "no login, so their tasks fail: %s",
             len(refused),
             "; ".join(refused),
         )
@@ -462,6 +471,10 @@ def _host(
             data[field] = exported[field]
     data["tags"] = list(exported["tags"])
     listening = "port" in tunnel
+    # Reached through a proxy and not tunnelled (#127): never connected to
+    # directly, which would skip the proxy and look its name up here. It
+    # gets no address, no port and no login; its tasks fail.
+    cut_off = bool(exported.get("proxy")) and not listening
     data["enodix"] = {
         "id": exported["id"],
         "name": exported["name"],
@@ -495,7 +508,7 @@ def _host(
     unchecked: List[str] = []
     host_username: Optional[str] = None
     host_password: Optional[str] = None
-    if login is None:
+    if login is None or cut_off:
         pass
     elif not ssh:
         # Telnet and serial have no host key to check: the login stays on
@@ -530,17 +543,19 @@ def _host(
     data["enodix"]["login_plugins"] = granted
     data["enodix"]["unchecked_plugins"] = unchecked
     data["enodix"]["login_withheld"] = (
-        _withheld_reason("host_keys" in exported)
+        f"it is reached through a proxy and not tunnelled: {tunnel.get('error') or 'no tunnel'}"
+        if login is not None and cut_off
+        else _withheld_reason("host_keys" in exported)
         if login is not None and ssh and not granted
         else None
     )
     folder = exported["folder"]
     return Host(
         name=exported["id"],
-        hostname=tunnel["address"] if listening else exported["address"],
+        hostname=tunnel["address"] if listening else None if cut_off else exported["address"],
         username=host_username,
         password=host_password,
-        port=tunnel["port"] if listening else settings["port"],
+        port=tunnel["port"] if listening else None if cut_off else settings["port"],
         platform=settings["platform"],
         groups=ParentGroups([groups[folder]] if folder in groups else []),
         data=data,

@@ -219,6 +219,16 @@ The tunnels close when the script ends, however it ends, killed included
 (the binary serves only while the pipe the plugin holds stays open).
 `enodix.tunnels(...)` opens them without Nornir.
 
+A host the app reaches through a proxy (its first hop's `proxy` setting,
+in the export as `proxy`) is tunnelled the same way, even with no jump
+host: each connection to its tunnel goes through the proxy, never
+directly. It is marked `enodix.behind_jump_host` too. Unlike a host behind
+jump hosts, one behind a proxy that is not tunnelled (a telnet or raw host,
+a tunnel that failed, or `tunnels=False`) does not keep its own address:
+its `hostname` and `port` are `None` and it gets no login, so its tasks
+fail rather than connect around the proxy, and `enodix.tunnel_error` says
+why.
+
 Nothing is asked and nothing is trusted on your behalf. A host is not
 tunnelled, keeps its own address and carries the reason in
 `enodix.tunnel_error` (and a warning names it) when:

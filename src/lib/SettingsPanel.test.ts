@@ -1,0 +1,205 @@
+// The host editor's proxy settings (#127): the proxy a host inherits is
+// shown with where it comes from; one the host sets is checked before it is
+// saved (a login written in it, an https:// proxy, no port), and saved as
+// typed; the proxy login names a secret, offered from the Credentials
+// view's secrets. A proxy put in front of a saved login, or a proxy login
+// going to another proxy, is said as the core says it (#93).
+
+import { flushSync, mount, unmount } from "svelte";
+import { afterEach, expect, test } from "vitest";
+import SettingsPanel from "./SettingsPanel.svelte";
+import { profiles } from "./profiles.svelte";
+import {
+  addressChangeText,
+  type AddressChange,
+  type LoginPlace,
+} from "./credentials";
+import { proxyOf, proxyProblem } from "./proxy";
+import type { EffectiveSettings, Settings } from "./workspace";
+import { fakeShell, settle } from "../test/shell";
+
+let component: ReturnType<typeof mount> | null = null;
+
+afterEach(() => {
+  if (component) unmount(component);
+  component = null;
+  profiles.view.secrets = [];
+});
+
+/** `fields` over settings in which nothing else is set. */
+function nothingElse<T extends object>(fields: Partial<T>, lists: object): T {
+  return new Proxy({ ...lists, ...fields } as T, {
+    get: (target, key) =>
+      key in target
+        ? target[key as keyof T]
+        : key === "then"
+          ? undefined
+          : null,
+  });
+}
+
+const own = (fields: Partial<Settings>) =>
+  nothingElse<Settings>(fields, {
+    web_links: [],
+    forwards: [],
+    buttons: [],
+    serial: nothingElse({}, {}),
+  });
+
+const effective = (fields: Partial<EffectiveSettings>) =>
+  nothingElse<EffectiveSettings>(fields, {
+    protocol: { value: "ssh", origin: { kind: "default" } },
+    web_links: [],
+    forwards: [],
+    buttons: [],
+    tags: [],
+    serial: nothingElse({}, {}),
+  });
+
+/** What `onchange` was asked to save, latest last. */
+let saved: Settings[] = [];
+
+async function start(settings: Settings, applied: EffectiveSettings) {
+  document.body.innerHTML = "";
+  saved = [];
+  const shell = fakeShell();
+  shell.answer("serial_ports", () => []);
+  const target = document.body.appendChild(document.createElement("div"));
+  component = mount(SettingsPanel, {
+    target,
+    props: {
+      item: { kind: "host", id: "Site/r1.yaml" },
+      settings,
+      effective: applied,
+      hostIds: [],
+      part: "connection",
+      onchange: async (change: (current: Settings) => Settings) => {
+        saved.push(change(settings));
+      },
+    },
+  });
+  flushSync();
+  await settle();
+}
+
+const text = (selector: string) =>
+  document.querySelector(selector)?.textContent?.replace(/\s+/g, " ").trim() ??
+  "";
+const field = (key: string) =>
+  document.querySelector<HTMLInputElement>(`[name="setting-${key}"]`)!;
+
+async function type(key: string, value: string) {
+  const input = field(key);
+  input.value = value;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  input.dispatchEvent(new Event("change", { bubbles: true }));
+  flushSync();
+  await settle();
+}
+
+test("a proxy inherited from a folder shows with its origin", async () => {
+  await start(
+    own({}),
+    effective({
+      proxy: {
+        value: "socks5://proxy.example:1080",
+        origin: { kind: "folder", path: "Site" },
+      },
+    }),
+  );
+  expect(document.querySelector("[data-setting=proxy]")).not.toBeNull();
+  const chip = text("[data-inherited=proxy]");
+  expect(chip).toContain("socks5://proxy.example:1080");
+  expect(chip).toContain("Inherited from Site");
+  // Without one anywhere, it says the connection is direct.
+  expect(text("[data-inherited=proxy_login]")).toContain("none");
+});
+
+test("a proxy the host sets is checked before it is saved", async () => {
+  await start(
+    own({ proxy: "http://10.0.0.1:3128" }),
+    effective({
+      proxy: { value: "http://10.0.0.1:3128", origin: { kind: "host" } },
+    }),
+  );
+  expect(field("proxy").value).toBe("http://10.0.0.1:3128");
+
+  for (const [value, says] of [
+    ["socks5://alice:secret@proxy:1080", "Proxy login"],
+    ["https://proxy:443", "not supported"],
+    ["socks5://proxy", "socks5://host:port"],
+  ]) {
+    await type("proxy", value);
+    expect(text("[data-setting-error=proxy]")).toContain(says);
+    expect(text("[data-setting-error=proxy]")).not.toContain("secret@");
+  }
+  expect(saved).toHaveLength(0);
+
+  await type("proxy", "socks5://[2001:db8::1]:1080");
+  expect(document.querySelector("[data-setting-error=proxy]")).toBeNull();
+  expect(saved.at(-1)?.proxy).toBe("socks5://[2001:db8::1]:1080");
+
+  await type("proxy", "off");
+  expect(saved.at(-1)?.proxy).toBe("off");
+});
+
+test("the proxy login names a secret, offered from the stored ones", async () => {
+  profiles.view.secrets = ["corp-proxy", "netbox-token"];
+  await start(own({ proxy: "http://10.0.0.1:3128" }), effective({}));
+  const list = field("proxy_login").getAttribute("list");
+  const offered = [
+    ...document.querySelectorAll<HTMLOptionElement>(`datalist#${list} option`),
+  ].map((option) => option.value);
+  expect(offered).toEqual(["corp-proxy", "netbox-token"]);
+
+  await type("proxy_login", "corp-proxy");
+  expect(saved.at(-1)?.proxy_login).toBe("corp-proxy");
+});
+
+test("the header shows a proxy, and not one turned off", () => {
+  const at = (value: string) =>
+    effective({ proxy: { value, origin: { kind: "host" } } });
+  expect(proxyOf(at("socks5://proxy:1080"))).toBe("socks5://proxy:1080");
+  expect(proxyOf(at("off"))).toBeNull();
+  expect(proxyOf(effective({}))).toBeNull();
+  expect(proxyOf(null)).toBeNull();
+  expect(proxyProblem("")).toBeNull();
+  expect(proxyProblem("HTTP://proxy.example:8080/")).toBeNull();
+  expect(proxyProblem("socks5://proxy:0")).toContain("1 to 65535");
+});
+
+test("a proxy put in front of a saved login is said as the core says it", () => {
+  const change = (
+    was: LoginPlace,
+    now: LoginPlace,
+    way: AddressChange["way"] = "ssh",
+  ): AddressChange => ({
+    host: "r1.yaml",
+    name: way === "proxy" ? "corp-proxy" : "r1",
+    profile: "lab",
+    was,
+    now,
+    sendsSecret: true,
+    jumpHost: false,
+    way,
+  });
+  const direct = { address: "10.0.0.1", port: 22 };
+  const through = { ...direct, via: "socks5://proxy:1080" };
+  expect(addressChangeText(change(direct, through))).toBe(
+    "r1 was 10.0.0.1 directly and is now 10.0.0.1 through the proxy socks5://proxy:1080",
+  );
+  expect(
+    addressChangeText(change(direct, { address: "10.0.0.2", port: 22 })),
+  ).toBe("r1 was 10.0.0.1 and is now 10.0.0.2");
+  expect(
+    addressChangeText(
+      change(
+        { address: "socks5://proxy:1080", port: 1080 },
+        { address: "socks5://evil:1080", port: 1080 },
+        "proxy",
+      ),
+    ),
+  ).toBe(
+    "the proxy login corp-proxy went to the proxy socks5://proxy:1080 and would now go to the proxy socks5://evil:1080",
+  );
+});

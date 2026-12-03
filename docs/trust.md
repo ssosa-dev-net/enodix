@@ -691,6 +691,7 @@ with other text, at most 1024 bytes at once).
 | Installing an update                   | You, with **Install and restart**                                     | The release server                                             |
 | An SSH or telnet session (telnet over TLS too) | You                                                           | The host's address and port                                    |
 | A jump host                            | You, by opening a session through it                                  | Each jump host in turn; the device through the last one        |
+| A proxy (a host's `proxy` setting)     | You, by opening a session, a Files tab, a job or a tunnel to a host that sets it | The proxy, which connects onwards to the host (or its first jump host) |
 | Back up on login                       | You, by logging in to a host that has it                              | The same device (a second channel or connection)               |
 | A Files tab, a file job                | You                                                                   | The host over SSH (SFTP, or SCP)                               |
 | A job (snippet, config backup)         | You, with **Start**                                                   | Each host of the job                                           |
@@ -706,7 +707,45 @@ with other text, at most 1024 bytes at once).
 | Serial                                 | You                                                                   | The COM port, not the network                                  |
 
 Names (a host's address written as a name) are looked up through the
-system's resolver when a connection is made.
+system's resolver when a connection is made, except behind a proxy: then
+only the proxy's own name is looked up here, and the host's name is sent
+to the proxy for it to look up.
+
+### Proxies
+
+A host or folder's `proxy` setting (`socks5://host:port` or
+`http://host:port`) sends the first connection of every session, Files tab,
+job and script tunnel through the proxy: the proxy of the first host this
+computer connects to (the host itself, or its first jump host, whose own
+`proxy` then counts, not the host's). Scripts and the Nornir plugin never
+connect to a proxied host directly: they go through the app's tunnel,
+which goes through the proxy, and a telnet or raw host behind a proxy is
+refused to them. The proxy sees which host and port you reach and when, and
+carries the bytes; for SSH those are encrypted end to end, and the host key
+is checked as without a proxy, so a proxy cannot read or change an SSH
+session unnoticed. Telnet and raw TCP through a proxy stay in the clear, as
+they are without one.
+
+The proxy's login, if it wants one, is a named secret (`proxy_login` names
+it; the secret holds `username:password`), kept where your other logins are
+and never in the workspace. **It crosses the network to the proxy
+unencrypted**, whichever kind of proxy: SOCKS5 sends the username and
+password as they are (RFC 1929), HTTP as a Basic login (base64, not
+encryption). It goes only to the proxy, never to the device. We chose to
+say so here and beside the setting rather than to ask before sending it
+over `http://`: SOCKS5 sends it just as openly, so asking for one kind
+only would suggest the other is safe, and neither offers a way to encrypt
+it (an HTTPS proxy, TLS to the proxy, is not supported). Use a login that
+is only for the proxy.
+
+A workspace's writer chooses the proxy, as they choose the hosts'
+addresses, so the check of a moved login covers proxies too. A proxy login
+is remembered by its secret's name with the proxy it went to: sent to
+another proxy, from whichever host names it, it waits for your yes. A host
+whose stored password (or a telnet login answered from its profile) went
+there directly, or through another proxy, waits for your yes before it goes
+through a new one. Nothing is sent to the proxy before that. The first use
+of a secret or a host is not asked about, as for a credential profile.
 
 ### The update check
 
@@ -1096,7 +1135,9 @@ check imports nothing before it has taken that folder off Python's path.
 - **A workspace from someone else.** Its web links can point anywhere and
   send a host's address and other fields to that address when you click
   them. Its jump hosts are machines your sessions pass through, and they
-  get the jump host's login. Its port forwards open ports on this computer
+  get the jump host's login. Its proxies see where your sessions go, and
+  are sent the proxy login its `proxy_login` names (a secret of yours for
+  that workspace), unencrypted (see [Proxies](#proxies)). Its port forwards open ports on this computer
   while a session to the host is open. Its remote forwards only ask: one
   would let the device reach a service through this computer, and it opens
   only once you say so on this computer. Its **Agent forwarding** setting

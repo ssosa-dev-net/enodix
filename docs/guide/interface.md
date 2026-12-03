@@ -66,7 +66,7 @@ it, and the terminals in tabs and split panes.
   follows the selection and goes back to the tree with "Back to the tree"
   or Escape. It shows one item only: it closes when several hosts are
   selected. A host shows as a summary that fits the sheet without
-  scrolling: name, environment, address, jump host, Connect (and the
+  scrolling: name, environment, address, jump host and proxy, Connect (and the
   other protocols), the Open, Run and More menus, a short list (vendor,
   model, site, platform, credential profile) and Edit host (Ctrl+Shift+E),
   which opens the host editor tab with every field.
@@ -96,7 +96,7 @@ it, and the terminals in tabs and split panes.
 - **Terminal area**: tabs and split panes. A tab holds a session or a view.
   A session's tab can be renamed, is marked when it printed or rang while not
   shown, and a pane with several tabs has a list of them (see Sessions).
-  Each session has one header line (role, name, address, jump host,
+  Each session has one header line (role, name, address, jump host, proxy,
   protocol, markers, status) and a menu with its actions; the same menu is
   the tab's context menu. Its **Hex view** entry opens a panel below the
   terminal with the last 64 KiB the session received, from then on, as
@@ -346,7 +346,7 @@ it, and the terminals in tabs and split panes.
   the address for a name that does not resolve, the Port setting for a
   refused port, the username and password (and the Credentials view) for a
   refused login, the agent for an agent login; a jump host's failure
-  says it is the jump host's. A device that stops answering is named
+  says it is the jump host's, and a proxy's names the proxy. A device that stops answering is named
   with the step it stopped at: no TCP connection to the address
   and port (through which jump host, if one), connected but no SSH
   identification line, no key exchange, no answer to the login, no

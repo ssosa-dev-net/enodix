@@ -200,6 +200,8 @@ pub struct SystemSshJumps {
     /// How long the last jump host may take to reach the device (the
     /// device's connect timeout).
     pub connect_timeout: Duration,
+    /// The proxy the first jump host is reached through (#127), if any.
+    pub proxy: Option<super::Proxy>,
 }
 
 /// The system's ssh client for one device, as a session runs it
@@ -304,6 +306,14 @@ const SCAN_POLL: Duration = Duration::from_millis(50);
 const STALE_AFTER: Duration = Duration::from_secs(10 * 60);
 
 impl SystemSshTarget {
+    /// The proxy its first jump host is reached through, if any.
+    pub(super) fn proxy_mut(&mut self) -> Option<&mut super::Proxy> {
+        self.host
+            .jumps
+            .as_mut()
+            .and_then(|jumps| jumps.proxy.as_mut())
+    }
+
     /// The command for the session, to start in `folder` (the session's
     /// private folder, holding [`KNOWN_HOSTS_FILE`]): the client with the
     /// outdated algorithms allowed, checking the host key strictly against
@@ -612,7 +622,13 @@ impl Route {
         let (prompter, asker, replies) = link.askers();
         let asker = std::sync::Arc::new(tokio::sync::Mutex::new(asker));
         let connected = tokio::select! {
-            connected = open_jump_chain(&jumps.jump_hosts, known_hosts, &asker, prompter) => connected,
+            connected = open_jump_chain(
+                &jumps.jump_hosts,
+                jumps.proxy.as_ref(),
+                known_hosts,
+                &asker,
+                prompter,
+            ) => connected,
             () = link.close_requested(&replies) => return Err(CloseReason::ClosedLocally),
         };
         Ok(Self {

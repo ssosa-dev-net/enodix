@@ -167,6 +167,11 @@ export interface Settings {
   telnet_tls: boolean | null;
   /** The CA file telnet over TLS checks certificates against (#133). */
   tls_ca_file: string | null;
+  /** The proxy the first hop goes through (#127): `socks5://host:port`,
+   * `http://host:port`, or `off`. */
+  proxy: string | null;
+  /** The named secret holding the proxy's login (#127). */
+  proxy_login: string | null;
   /** The kind of device (`eos`, `srlinux`, ...); any text. */
   platform: string | null;
   web_links: WebLink[];
@@ -263,6 +268,10 @@ export interface EffectiveSettings {
   telnet_tls: Effective<boolean>;
   /** `null`: the system's certificate authorities. */
   tls_ca_file: Effective<string> | null;
+  /** `null`: connected directly, as `off` is. */
+  proxy: Effective<string> | null;
+  /** `null`: the proxy is sent no login. */
+  proxy_login: Effective<string> | null;
   platform: Effective<string> | null;
   web_links: Effective<WebLink>[];
   forwards: Effective<ForwardSetting>[];

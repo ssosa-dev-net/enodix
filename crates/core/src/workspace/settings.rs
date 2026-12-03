@@ -60,6 +60,8 @@ pub(super) const ENTER_SENDS: &str = "enter_sends";
 pub(super) const LOCAL_ECHO: &str = "local_echo";
 pub(super) const TELNET_TLS: &str = "telnet_tls";
 pub(super) const TLS_CA_FILE: &str = "tls_ca_file";
+pub(super) const PROXY: &str = "proxy";
+pub(super) const PROXY_LOGIN: &str = "proxy_login";
 pub(super) const PLATFORM: &str = "platform";
 pub(super) const SERIAL: &str = "serial";
 pub(super) const WEB_LINKS: &str = "web_links";
@@ -263,6 +265,14 @@ pub struct Settings {
     /// checks the device's certificate against, instead of the system's
     /// (#133): a path, relative to the workspace folder unless absolute.
     pub tls_ca_file: Option<String>,
+    /// The SOCKS5 or HTTP proxy this computer reaches the host (or its
+    /// first jump host) through, as written: `socks5://host:port`,
+    /// `http://host:port`, or `off` to connect directly whatever a folder
+    /// says (#127; checked by [`crate::session::ProxySetting::parse`]).
+    pub proxy: Option<String>,
+    /// The name of the secret holding the proxy's login
+    /// (`username:password`); never the login itself (#127).
+    pub proxy_login: Option<String>,
     /// The kind of device (`eos`, `srlinux`, ...), as written; any text.
     pub platform: Option<String>,
     /// Links set here, in file order; names are unique.
@@ -680,6 +690,10 @@ pub struct EffectiveSettings {
     pub telnet_tls: Effective<bool>,
     /// `None`: the system's certificate authorities.
     pub tls_ca_file: Option<Effective<String>>,
+    /// `None`: connected directly (as `off`).
+    pub proxy: Option<Effective<String>>,
+    /// `None`: the proxy is sent no login.
+    pub proxy_login: Option<Effective<String>>,
     pub platform: Option<Effective<String>>,
     /// Merged by name: the order a name first appears, from the root down.
     pub web_links: Vec<Effective<WebLink>>,
@@ -832,6 +846,8 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         local_echo: or_default(nearest(levels, |s| s.local_echo), LocalEcho::default()),
         telnet_tls: or_default(nearest(levels, |s| s.telnet_tls), false),
         tls_ca_file: nearest(levels, |s| s.tls_ca_file.clone()),
+        proxy: nearest(levels, |s| s.proxy.clone()),
+        proxy_login: nearest(levels, |s| s.proxy_login.clone()),
         platform: nearest(levels, |s| s.platform.clone()),
         web_links,
         forwards,
@@ -930,12 +946,44 @@ pub(super) fn settings_from_document(document: &Mapping) -> Result<Settings, Str
         // Read as host files always did: a number is its text, blank unset.
         telnet_tls: read_flag(document, TELNET_TLS)?,
         tls_ca_file: detail_text(document, TLS_CA_FILE)?,
+        proxy: read_proxy(document)?,
+        proxy_login: read_proxy_login(document)?,
         platform: detail_text(document, PLATFORM)?,
         web_links: read_web_links(document)?,
         forwards: read_forwards(document)?,
         buttons: read_buttons(document)?,
         serial,
     })
+}
+
+/// A `proxy` setting (#127), checked; `off` (or `false`, as some YAML
+/// readers turn an unquoted off) kept as `off`.
+fn read_proxy(document: &Mapping) -> Result<Option<String>, String> {
+    let text = match document.get(PROXY) {
+        Some(Value::Bool(false)) => Some("off".to_owned()),
+        _ => detail_text(document, PROXY)?,
+    };
+    text.map(|text| checked_proxy(&text).map_err(|problem| format!("`{PROXY}`: {problem}")))
+        .transpose()
+}
+
+/// A proxy setting as it is kept: `off`, or the proxy as written (its
+/// scheme in lower case); else why it cannot be one.
+fn checked_proxy(text: &str) -> Result<String, String> {
+    Ok(match crate::session::ProxySetting::parse(text)? {
+        crate::session::ProxySetting::Off => "off".to_owned(),
+        crate::session::ProxySetting::Through(address) => address.to_string(),
+    })
+}
+
+/// A `proxy_login` setting (#127): the name of a secret.
+fn read_proxy_login(document: &Mapping) -> Result<Option<String>, String> {
+    let name = optional_text(document, PROXY_LOGIN)?;
+    if let Some(name) = &name {
+        crate::credentials::validate_secret_name(name)
+            .map_err(|problem| format!("`{PROXY_LOGIN}` names no secret: {problem}"))?;
+    }
+    Ok(name)
 }
 
 pub(super) fn read_port(document: &Mapping) -> Result<Option<u16>, String> {
@@ -1333,6 +1381,16 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
             "the size at which a session log starts a new file",
         )));
     }
+    let proxy = normalize(edit.proxy.as_deref())
+        .map(|text| checked_proxy(&text))
+        .transpose()
+        .map_err(|problem| EditError::Invalid(format!("the proxy: {problem}")))?;
+    let proxy_login = normalize(edit.proxy_login.as_deref());
+    if let Some(name) = &proxy_login {
+        crate::credentials::validate_secret_name(name).map_err(|problem| {
+            EditError::Invalid(format!("the proxy login names no secret: {problem}"))
+        })?;
+    }
     let serial = &edit.serial;
     if serial.baud_rate == Some(0) {
         return invalid("the baud rate must be a positive whole number");
@@ -1404,6 +1462,8 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
         jump_host: normalize(edit.jump_host.as_deref()),
         platform: normalize(edit.platform.as_deref()),
         tls_ca_file: normalize(edit.tls_ca_file.as_deref()),
+        proxy,
+        proxy_login,
         anti_idle_send: edit.anti_idle_send.clone().filter(|text| !text.is_empty()),
         web_links,
         forwards,
@@ -1487,6 +1547,8 @@ pub(super) fn apply_settings(
         (JUMP_HOST, &current.jump_host, &edit.jump_host),
         (PLATFORM, &current.platform, &edit.platform),
         (TLS_CA_FILE, &current.tls_ca_file, &edit.tls_ca_file),
+        (PROXY, &current.proxy, &edit.proxy),
+        (PROXY_LOGIN, &current.proxy_login, &edit.proxy_login),
     ] {
         update(
             key,

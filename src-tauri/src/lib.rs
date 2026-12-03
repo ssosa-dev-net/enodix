@@ -3488,11 +3488,9 @@ async fn session_open(
                 let profiles = guard.as_ref().map(|workspace| shell.profiles(workspace));
                 quick_ssh_target(profiles.as_ref(), quick).map_err(|error| error.to_string())?
             };
-            (
-                Made::Quick(SessionTarget::Ssh(target)),
-                quick_options(log),
-                SessionRecord::new(&name, &title),
-            )
+            let target = SessionTarget::Ssh(target);
+            let record = SessionRecord::new(&name, &title).through(&target);
+            (Made::Quick(target), quick_options(log), record)
         }
         ConnectTarget::QuickTelnet {
             host,
@@ -3512,11 +3510,9 @@ async fn session_open(
                 let profiles = guard.as_ref().map(|workspace| shell.profiles(workspace));
                 quick_telnet_target(profiles.as_ref(), quick).map_err(|error| error.to_string())?
             };
-            (
-                Made::Quick(SessionTarget::Telnet(target)),
-                quick_options(log),
-                SessionRecord::new(&name, &title),
-            )
+            let target = SessionTarget::Telnet(target);
+            let record = SessionRecord::new(&name, &title).through(&target);
+            (Made::Quick(target), quick_options(log), record)
         }
         ConnectTarget::QuickSerial { port, parameters } => {
             let log = Some(quick_log(&shell, &port, ticket.as_deref()));
@@ -3570,8 +3566,9 @@ async fn session_open(
                     .unwrap_or_else(|| SessionRecord::new(&name, &title))
                     .insecure(SYSTEM_SSH_WARNING);
             // The header says which jump host it goes through, as an SSH
-            // session's does.
+            // session's does, and the proxy the first one is reached through.
             record.jump_host = jump_host;
+            record = record.through(&target);
             // Logged like any session (#129, #151): what the terminal shows.
             // The target gives the header the host's address and port, the
             // protocol "system ssh" and the client it runs.
@@ -3742,8 +3739,10 @@ fn host_made(
         .map_err(|error| error.to_string())?;
     let options = host_options(shell, configs, &profiles, &session, ticket);
     let transport = session.target.transport();
+    // The proxy the header shows is the one the target goes through.
     let record = SessionRecord::for_host(workspace, &id, transport, name, title)
-        .unwrap_or_else(|| SessionRecord::new(name, title));
+        .unwrap_or_else(|| SessionRecord::new(name, title))
+        .through(&session.target);
     Ok((Made::Host(session), options, record))
 }
 

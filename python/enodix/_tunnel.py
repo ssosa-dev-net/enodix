@@ -240,22 +240,31 @@ TELNET_REASON = "it is reached over telnet through a jump host, and only SSH is 
 
 
 def no_chain_reason(host: Mapping[str, Any]) -> str:
-    """:data:`TELNET_REASON`, naming raw TCP for a raw host (#133)."""
+    """:data:`TELNET_REASON`, naming raw TCP for a raw host (#133), and the
+    proxy for one reached through a proxy alone (#127)."""
     settings = host.get("settings") or {}
-    return TELNET_REASON.replace("telnet", "raw TCP") if settings.get("protocol") == "raw" else TELNET_REASON
+    reason = TELNET_REASON
+    if host.get("proxy") and not settings.get("jump_host"):
+        reason = reason.replace("a jump host", "a proxy")
+    return reason.replace("telnet", "raw TCP") if settings.get("protocol") == "raw" else reason
 
 
 def behind(host: Mapping[str, Any]) -> bool:
     """Whether the exported host is reached through jump hosts (a broken
-    chain included)."""
-    return bool(host["jump_hosts"] or host["jump_chain_error"])
+    chain included), or is an SSH host reached through a proxy (#127): the
+    tunnels carry it, and it is never connected to directly."""
+    settings = host.get("settings") or {}
+    proxied = settings.get("protocol") == "ssh" and bool(host.get("proxy"))
+    return bool(host["jump_hosts"] or host["jump_chain_error"] or proxied)
 
 
 def _behind_any(host: Mapping[str, Any]) -> bool:
-    """:func:`behind`, or a telnet or raw host with a jump host (the export
-    gives those no chain: only SSH is tunnelled)."""
+    """:func:`behind`, or a telnet or raw host with a jump host or a proxy
+    (the export gives those no chain: only SSH is tunnelled)."""
     settings = host.get("settings") or {}
-    return behind(host) or (settings.get("protocol") in ("telnet", "raw") and bool(settings.get("jump_host")))
+    return behind(host) or (
+        settings.get("protocol") in ("telnet", "raw") and bool(settings.get("jump_host") or host.get("proxy"))
+    )
 
 
 def answer(
@@ -275,15 +284,15 @@ def answer(
         return Endpoint(host["address"], port)
     if tunnel is None:
         why = missing if behind(host) else no_chain_reason(host)
-        raise Unreachable(f"{name} is behind jump hosts and not tunnelled: {why}")
+        raise Unreachable(f"{name} is behind jump hosts or a proxy and not tunnelled: {why}")
     if "error" in tunnel:
-        raise Unreachable(f"{name} is behind jump hosts and not tunnelled: {tunnel['error']}")
+        raise Unreachable(f"{name} is behind jump hosts or a proxy and not tunnelled: {tunnel['error']}")
     if port == settings.get("port"):
         return Endpoint(tunnel["address"], tunnel["port"])
     loopback = (tunnel.get("extra_ports") or {}).get(port)
     if loopback is None:
         raise Unreachable(
-            f"{name} is behind jump hosts and port {port} was not named when the tunnels "
+            f"{name} is behind jump hosts or a proxy and port {port} was not named when the tunnels "
             "were opened (ports=...)"
         )
     return Endpoint(tunnel["address"], loopback)

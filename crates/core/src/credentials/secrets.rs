@@ -158,7 +158,7 @@ impl<'a> Secrets<'a> {
 
 /// Names: letters, digits, `-`, `_` and `.` (ASCII), at most
 /// [`MAX_SECRET_NAME`].
-fn validate_name(name: &str) -> Result<(), SecretError> {
+pub(crate) fn validate_name(name: &str) -> Result<(), SecretError> {
     if name.is_empty() {
         return Err(SecretError::Invalid("a secret needs a name".into()));
     }

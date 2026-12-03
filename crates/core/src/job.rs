@@ -1109,7 +1109,7 @@ struct Console {
 /// Where a [`Console`] connects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ConsoleTarget {
-    Telnet(TelnetTarget),
+    Telnet(Box<TelnetTarget>),
     Serial(SerialTarget),
 }
 
@@ -1140,7 +1140,7 @@ impl Console {
     /// The session's target.
     fn session_target(&self) -> SessionTarget {
         match &self.target {
-            ConsoleTarget::Telnet(telnet) => SessionTarget::Telnet(telnet.clone()),
+            ConsoleTarget::Telnet(telnet) => SessionTarget::Telnet(telnet.as_ref().clone()),
             ConsoleTarget::Serial(serial) => SessionTarget::Serial(serial.clone()),
         }
     }
@@ -2051,7 +2051,7 @@ fn console_session(
             // A job never types anti-idle text (#111): only a terminal does.
             telnet.anti_idle = None;
             // Closing the connection ends the device's line.
-            (ConsoleTarget::Telnet(telnet), None)
+            (ConsoleTarget::Telnet(Box::new(telnet)), None)
         }
         SessionTarget::Serial(serial) => (
             ConsoleTarget::Serial(serial),

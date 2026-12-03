@@ -40,7 +40,15 @@ tunnel_ports, allow_unchecked_host_keys)`: host
   group data `tags` (own) + `description`; host data = custom fields, then
   set built-in fields (win over custom), `tags` (effective), `enodix`
   (`id, name, folder, folders, settings, login, jump_hosts (ids),
-jump_chain_error, behind_jump_host, withheld, custom`); `tags`/`enodix`
+jump_chain_error, behind_jump_host, withheld, custom`; `behind_jump_host`
+  is also true for a host reached through a proxy, #127: `_tunnel.behind`
+  counts an SSH host with the export's `proxy`, `_behind_any` a telnet or
+  raw one, so neither is ever given its own address: in `_host` a host
+  with the export's `proxy` and no listening tunnel (telnet or raw, a
+  failed tunnel, `tunnels=False`) gets `hostname` and `port` `None`, no
+  login and no connection options, `login_withheld` saying why, and is
+  left out of the host-key warning; `test_tunnels.py` `ProxyTunnels`
+  covers the three cases); `tags`/`enodix`
   are reserved (and since #60 `tunnel`, `tunnel_error`, since #93 `ports` in `enodix`). Logins asked once per profile name (lower-cased) through
   `credentials` of its first host; any failure raises naming the host and
   profile (no partial inventory). Password → `username`/`password`; key →

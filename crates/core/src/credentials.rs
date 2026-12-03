@@ -29,8 +29,8 @@ use std::sync::{Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 
 use crate::session::{
-    AgentKeyChoice, JumpHost, KeyOwner, SerialTarget, SshAgent, SshAuth, SshTarget, SystemSshHost,
-    SystemSshJumps, TelnetTarget, DEFAULT_SSH_PORT,
+    AgentKeyChoice, JumpHost, KeyOwner, Proxy, ProxyLogin, SerialTarget, SshAgent, SshAuth,
+    SshTarget, SystemSshHost, SystemSshJumps, TelnetTarget, DEFAULT_SSH_PORT,
 };
 use crate::workspace::{Folder, HostId, JumpChainError, Protocol, ResolvedHost, Workspace};
 
@@ -57,6 +57,7 @@ pub use places::{
     AddressChange, AddressChanges, FolderAccess, LoginPlace, LoginPlaces, LoginWay,
     FILE_NAME as LOGIN_PLACES_FILE,
 };
+pub(crate) use secrets::validate_name as validate_secret_name;
 pub use secrets::{SecretError, SecretValue, Secrets, MAX_SECRET_NAME};
 pub use vault::{
     vault_file, vault_missing, vault_record_file, ActiveStore, KdfParams, OlderVaultFile, Vault,
@@ -943,6 +944,7 @@ impl<'a> Profiles<'a> {
             }
         };
         target.jump_hosts = self.jump_hosts(id)?;
+        target.proxy = self.proxy_of(&host)?;
         Ok(target)
     }
 
@@ -957,7 +959,51 @@ impl<'a> Profiles<'a> {
         let host = self.resolve(id)?;
         let mut target = host.ssh_target(username, password);
         target.jump_hosts = self.jump_hosts(id)?;
+        target.proxy = self.proxy_of(&host)?;
         Ok(target)
+    }
+
+    /// The proxy the host `id`'s first hop goes through (#127): its
+    /// `proxy` setting, with the login its `proxy_login` secret holds;
+    /// `None` when unset or `off`. Refused when the secret is not stored
+    /// here, or holds no `username:password`.
+    pub fn proxy(&self, id: &HostId) -> Result<Option<Proxy>, ProfileError> {
+        self.proxy_of(&self.resolve(id)?)
+    }
+
+    /// [`Self::proxy`] for `host`: the proxy of its first hop
+    /// ([`Workspace::first_hop`]: its first jump host, else itself), with
+    /// that hop's `proxy_login`. A proxy login going to another proxy than
+    /// it last went to waits for the user's yes
+    /// ([`ProfileError::AddressChanged`], #93).
+    pub(crate) fn proxy_of(&self, host: &ResolvedHost) -> Result<Option<Proxy>, ProfileError> {
+        let first = self.workspace.first_hop(host);
+        let Some(address) = first.proxy_address() else {
+            return Ok(None);
+        };
+        let mut proxy = Proxy::new(address);
+        let Some(secret) = first.settings.proxy_login.as_ref() else {
+            return Ok(Some(proxy));
+        };
+        let name = &secret.value;
+        self.refuse_unapproved()?;
+        if let Some(leg) = self.proxy_leg(host) {
+            self.settle_legs(&host.host.id, &[leg])?;
+        }
+        let host = &first;
+        let mut value = self.store.get_secret(&self.scope, name)?.ok_or_else(|| {
+            ProfileError::Invalid(format!(
+                "{}: the proxy login is the secret {name}, which is not stored on this computer: add it in the Credentials view's Secrets, as username:password",
+                host.host.id
+            ))
+        })?;
+        let login = ProxyLogin::from_secret(name, value.expose());
+        value.wipe();
+        proxy.login =
+            Some(login.map_err(|problem| {
+                ProfileError::Invalid(format!("{}: {problem}", host.host.id))
+            })?);
+        Ok(Some(proxy))
     }
 
     /// The target for reaching the host `id` by telnet, whatever protocol
@@ -965,8 +1011,10 @@ impl<'a> Profiles<'a> {
     /// through its jump hosts (as [`Profiles::jump_hosts`]): the last one
     /// opens the TCP connection to the device.
     pub fn telnet_target(&self, id: &HostId) -> Result<TelnetTarget, ProfileError> {
-        let mut target = self.resolve(id)?.telnet_target();
+        let host = self.resolve(id)?;
+        let mut target = host.telnet_target();
         target.jump_hosts = self.jump_hosts(id)?;
+        target.proxy = self.proxy_of(&host)?;
         // A CA file is relative to the workspace folder (#133), and stays
         // in it.
         if let Some(file) = target.tls.as_mut().and_then(|tls| tls.ca_file.as_mut()) {
@@ -1026,11 +1074,21 @@ impl<'a> Profiles<'a> {
     pub fn system_ssh_host(&self, id: &HostId) -> Result<SystemSshHost, ProfileError> {
         let host = self.resolve(id)?;
         let jump_hosts = self.jump_hosts(id)?;
+        let proxy = self.proxy_of(&host)?;
+        if jump_hosts.is_empty() {
+            if let Some(proxy) = &proxy {
+                return Err(ProfileError::Invalid(format!(
+                    "{id} is reached through the proxy {proxy}, which the system's ssh client \
+                     is not taken through: open it with the app's own SSH, or behind a jump host"
+                )));
+            }
+        }
         let jumps = (!jump_hosts.is_empty()).then(|| SystemSshJumps {
             jump_hosts,
             connect_timeout: std::time::Duration::from_secs(
                 host.settings.connect_timeout.value.into(),
             ),
+            proxy,
         });
         let profile = match host.settings.credential_profile.as_ref() {
             Some(named) => self.profile(&named.value)?,
@@ -1154,7 +1212,7 @@ impl<'a> Profiles<'a> {
         // telnet or serial login answered from the profile (#131), else SSH.
         let own = shown
             .iter()
-            .find(|change| !change.jump_host && change.host == *id)
+            .find(|change| !change.jump_host && change.way != LoginWay::Proxy && change.host == *id)
             .map_or(LoginWay::Ssh, |change| change.way);
         let legs = self.legs(&host, Some(own), own != LoginWay::Serial)?;
         // What the card shows: the changes that send a secret. A key or
@@ -1201,18 +1259,52 @@ impl<'a> Profiles<'a> {
         if self.places.is_none() {
             return Ok(legs);
         }
+        // The first hop's place is through its proxy (#127): a proxy put
+        // in front of a login that sends a secret waits for a yes too.
+        let first = self.workspace.first_hop(host);
+        let via = |hop: &ResolvedHost| {
+            (hop.host.id == first.host.id)
+                .then(|| first.proxy_address().map(|proxy| proxy.to_string()))
+                .flatten()
+        };
         if let Some(way) = own {
-            legs.extend(self.leg(host, way, false)?);
+            let via = if way == LoginWay::Serial {
+                None
+            } else {
+                via(host)
+            };
+            legs.extend(self.leg(host, way, false, via)?);
         }
         if !jumps {
             return Ok(legs);
         }
         if let Ok(chain) = self.workspace.jump_chain(host) {
             for jump in &chain {
-                legs.extend(self.leg(jump, LoginWay::Ssh, true)?);
+                legs.extend(self.leg(jump, LoginWay::Ssh, true, via(jump))?);
             }
         }
+        if own != Some(LoginWay::Serial) {
+            legs.extend(self.proxy_leg(host));
+        }
         Ok(legs)
+    }
+
+    /// The proxy login on the way to `host` (#127): the secret its first
+    /// hop's `proxy_login` names, going to that hop's proxy. Kept by the
+    /// secret's name ([`LoginWay::Proxy`]).
+    fn proxy_leg(&self, host: &ResolvedHost) -> Option<Leg> {
+        let first = self.workspace.first_hop(host);
+        let proxy = first.proxy_address()?;
+        let secret = first.settings.proxy_login.as_ref()?.value.trim().to_owned();
+        Some(Leg {
+            host: HostId::new(secret.clone()),
+            name: secret.clone(),
+            profile: secret,
+            now: LoginPlace::new(proxy.to_string(), proxy.port),
+            sends_secret: true,
+            jump_host: false,
+            way: LoginWay::Proxy,
+        })
     }
 
     fn leg(
@@ -1220,7 +1312,11 @@ impl<'a> Profiles<'a> {
         host: &ResolvedHost,
         way: LoginWay,
         jump_host: bool,
+        via: Option<String>,
     ) -> Result<Option<Leg>, ProfileError> {
+        if way == LoginWay::Proxy {
+            return Ok(None);
+        }
         let Some(named) = host.settings.credential_profile.as_ref() else {
             return Ok(None);
         };
@@ -1253,7 +1349,9 @@ impl<'a> Profiles<'a> {
                         return Ok(None);
                     }
                 },
-            },
+                LoginWay::Proxy => unreachable!("a proxy login has no profile"),
+            }
+            .through(via),
             sends_secret: enable || matches!(profile.auth, ProfileAuth::Password { .. }),
             jump_host,
             way,
@@ -1315,22 +1413,27 @@ impl<'a> Profiles<'a> {
         own: Option<LoginWay>,
         jumps: bool,
     ) -> Result<(), ProfileError> {
+        let legs = self.legs(host, own, jumps)?;
+        self.settle_legs(&host.host.id, &legs)
+    }
+
+    /// [`Self::settle`] for the logins `legs` on the way to the host `id`.
+    fn settle_legs(&self, id: &HostId, legs: &[Leg]) -> Result<(), ProfileError> {
         let Some(places) = &self.places else {
             return Ok(());
         };
-        let legs = self.legs(host, own, jumps)?;
         let waiting: Vec<AddressChange> = self
-            .changes_of(&legs)
+            .changes_of(legs)
             .into_iter()
             .filter(|change| change.sends_secret)
             .collect();
         if !waiting.is_empty() {
             return Err(ProfileError::AddressChanged(AddressChanges {
-                host: host.host.id.clone(),
+                host: id.clone(),
                 changes: waiting,
             }));
         }
-        for leg in &legs {
+        for leg in legs {
             let known = places
                 .last_by(&self.scope, &leg.host, leg.way)
                 .is_some_and(|was| was.same(&leg.now));

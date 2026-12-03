@@ -1,4 +1,4 @@
-//! Loopback tunnels to hosts behind jump hosts, for scripts.
+//! Loopback tunnels to hosts behind jump hosts or a proxy, for scripts.
 //!
 //! Python libraries (Netmiko, scrapli, NAPALM) make their own SSH
 //! connections and know nothing of the app's jump hosts. The headless
@@ -7,6 +7,12 @@
 //! profile or agent logins, legacy crypto and connect timeouts of each
 //! hop), and listens on a loopback port per host; the inventory plugin
 //! hands the library `127.0.0.1` and that port.
+//!
+//! A host reached through a proxy (#127) is tunnelled the same way: its
+//! connections go through the proxy its first hop is reached through
+//! (with no jump hosts, each connection the tunnel accepts is carried
+//! through the proxy straight to the device), never directly, since the
+//! library knows nothing of the proxy either.
 //!
 //! [`plan`] works out, connecting to nothing, which hosts are behind jump
 //! hosts and which of them cannot be tunnelled ([`Planned::Refused`]: a
@@ -52,7 +58,9 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::credentials::Profiles;
 use crate::known_hosts::KnownHosts;
-use crate::session::{open_jump_chain_unattended, JumpConnections, JumpHost, SshAuth};
+use crate::session::{
+    connect_through_proxy, open_jump_chain_unattended, JumpConnections, JumpHost, Proxy, SshAuth,
+};
 use crate::workspace::{HostId, Protocol, ResolvedHost, Workspace};
 
 /// How much of one tunnel's output may wait for its reader by default.
@@ -84,8 +92,12 @@ pub struct TunnelRequest {
     pub port: u16,
     /// The device's other ports to tunnel too, ascending, without `port`.
     pub ports: Vec<u16>,
-    /// The chain, in connect order; at least one.
+    /// The chain, in connect order; empty only for a host reached
+    /// through a proxy alone (#127).
     pub jump_hosts: Vec<JumpHost>,
+    /// The proxy the first hop (the first jump host, else the device) is
+    /// reached through (#127), if any.
+    pub proxy: Option<Proxy>,
     /// The device's trusted host keys (`<type> <base64>`, as in a
     /// known-hosts file), for the library to check it by.
     pub host_keys: Vec<String>,
@@ -147,8 +159,17 @@ pub fn plan(
             host: id.clone(),
             reason,
         };
+        let proxied = host.proxy_address().is_some();
         let planned = match workspace.jump_chain(&host) {
-            Ok(chain) if chain.is_empty() => continue,
+            Ok(chain) if chain.is_empty() && !proxied => continue,
+            Ok(chain)
+                if chain.is_empty() && matches!(protocol, Protocol::Telnet | Protocol::Raw) =>
+            {
+                refused(format!(
+                    "it is reached over {} through a proxy, and only SSH is tunnelled",
+                    protocol.as_str()
+                ))
+            }
             _ if matches!(protocol, Protocol::Telnet | Protocol::Raw) => refused(format!(
                 "it is reached over {} through a jump host, and only SSH is tunnelled",
                 protocol.as_str()
@@ -172,23 +193,24 @@ pub fn plan(
 }
 
 /// Those of `ids` that [`plan`] would list (behind jump hosts, a broken
-/// chain included; serial hosts and ids the workspace lacks left out),
-/// worked out without a credential store.
+/// chain included, or reached through a proxy (#127); serial hosts and ids
+/// the workspace lacks left out), worked out without a credential store.
 pub fn behind_jump_hosts(workspace: &Workspace, ids: &[HostId]) -> Vec<HostId> {
     ids.iter()
         .filter(|id| {
             workspace.resolve_host(id).is_some_and(|host| {
                 host.settings.protocol.value != Protocol::Serial
-                    && workspace
-                        .jump_chain(&host)
-                        .map_or(true, |chain| !chain.is_empty())
+                    && (host.proxy_address().is_some()
+                        || workspace
+                            .jump_chain(&host)
+                            .map_or(true, |chain| !chain.is_empty()))
             })
         })
         .cloned()
         .collect()
 }
 
-/// The tunnel to the SSH host `host`, behind a working chain.
+/// The tunnel to the SSH host `host`, behind a working chain or a proxy.
 fn request(
     profiles: &Profiles<'_>,
     known_hosts: &KnownHosts,
@@ -240,6 +262,7 @@ fn request(
         port: target.port,
         ports: Vec::new(),
         jump_hosts,
+        proxy: profiles.proxy(id).map_err(|error| error.to_string())?,
         host_keys,
         connect_timeout: target.connect_timeout,
     })
@@ -301,11 +324,26 @@ type Report = Arc<dyn Fn(TunnelEvent) + Send + Sync>;
 /// One chain's jump hosts and, once connected, its connections.
 struct Chain {
     jump_hosts: Vec<JumpHost>,
+    proxy: Option<Proxy>,
     connected: Mutex<Option<Arc<JumpConnections>>>,
 }
 
 fn names(jump_hosts: &[JumpHost]) -> Vec<String> {
     jump_hosts.iter().map(|jump| jump.name.clone()).collect()
+}
+
+/// What tells one chain from another: its jump hosts' names, and the
+/// proxy the first is reached through (#127), so that hosts behind the
+/// same jump hosts through different proxies do not share a chain.
+fn chain_key(request: &TunnelRequest) -> Vec<String> {
+    let mut key = names(&request.jump_hosts);
+    if let Some(proxy) = &request.proxy {
+        key.push(format!("proxy {proxy}"));
+        if let Some(login) = &proxy.login {
+            key.push(format!("proxy login {}", login.secret));
+        }
+    }
+    key
 }
 
 /// Running tunnels. Dropping them stops them: the listeners close, and so
@@ -329,19 +367,30 @@ impl Tunnels {
         let mut chains: HashMap<Vec<String>, Arc<Chain>> = HashMap::new();
         for planned in &plan.hosts {
             if let Planned::Ready(request) = planned {
-                chains.entry(names(&request.jump_hosts)).or_insert_with(|| {
+                chains.entry(chain_key(request)).or_insert_with(|| {
                     Arc::new(Chain {
                         jump_hosts: request.jump_hosts.clone(),
+                        proxy: request.proxy.clone(),
                         connected: Mutex::new(None),
                     })
                 });
             }
         }
         let mut attempts = JoinSet::new();
-        for (key, chain) in &chains {
+        // A proxy alone has no chain to connect beforehand: each
+        // connection goes through it on its own.
+        for (key, chain) in chains
+            .iter()
+            .filter(|(_, chain)| !chain.jump_hosts.is_empty())
+        {
             let (key, chain, known_hosts) = (key.clone(), chain.clone(), known_hosts.clone());
             attempts.spawn(async move {
-                let opened = open_jump_chain_unattended(&chain.jump_hosts, &known_hosts).await;
+                let opened = open_jump_chain_unattended(
+                    &chain.jump_hosts,
+                    chain.proxy.as_ref(),
+                    &known_hosts,
+                )
+                .await;
                 let failure = match opened {
                     Ok(connections) => {
                         *chain.connected.lock().await = Some(Arc::new(connections));
@@ -371,7 +420,7 @@ impl Tunnels {
                 }
                 Planned::Ready(request) => request,
             };
-            let key = names(&request.jump_hosts);
+            let key = chain_key(&request);
             if let Some(Some(reason)) = failures.get(&key) {
                 status.push(TunnelStatus {
                     host: request.host,
@@ -494,7 +543,7 @@ async fn connected(
         return Ok(connections.clone());
     }
     let names = names(&chain.jump_hosts);
-    match open_jump_chain_unattended(&chain.jump_hosts, known_hosts).await {
+    match open_jump_chain_unattended(&chain.jump_hosts, chain.proxy.as_ref(), known_hosts).await {
         Ok(connections) => {
             let connections = Arc::new(connections);
             *connected = Some(connections.clone());
@@ -523,6 +572,21 @@ async fn carry(
     options: TunnelOptions,
     report: &Report,
 ) -> Result<(), String> {
+    if chain.jump_hosts.is_empty() {
+        // Through the proxy alone (#127): never directly.
+        let Some(proxy) = chain.proxy.as_ref() else {
+            return Err("it has neither a jump host nor a proxy to go through".into());
+        };
+        let device = connect_through_proxy(
+            proxy,
+            &request.address,
+            device_port,
+            request.connect_timeout,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        return pump_socket(socket, device).await;
+    }
     let connections = connected(chain, known_hosts, report)
         .await
         .map_err(|reason| format!("not connected: {reason}"))?;
@@ -535,6 +599,28 @@ async fn carry(
         return Err(format!("the connection to the jump host {name} was lost"));
     }
     carried
+}
+
+/// Moves bytes both ways between `socket` and the device's connection
+/// `device` (through a proxy) until both sides end.
+async fn pump_socket(mut socket: TcpStream, mut device: TcpStream) -> Result<(), String> {
+    let _ = socket.set_nodelay(true);
+    let _ = device.set_nodelay(true);
+    match tokio::io::copy_bidirectional(&mut socket, &mut device).await {
+        Ok(_) => Ok(()),
+        // The program going away is nothing to report.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(format!("the connection broke: {error}")),
+    }
 }
 
 /// Moves bytes both ways between `socket` and `channel` until the device

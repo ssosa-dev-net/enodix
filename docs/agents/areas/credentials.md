@@ -92,7 +92,14 @@ value}` JSON. `Secrets::new(store, &ws)`: `list` (names only, sorted
   ignoring case), `add` (`SecretError::AlreadyExists`), `replace` (keeps
   the first spelling; `NotFound`), `delete`, `get` → `SecretValue`
   (`expose()`; `Debug` hides it) for later consumers (bridge, NetBox):
-  **nothing in the shell or interface calls `get`**. `prepare_workspace`
+  **nothing in the shell or interface calls `get`**. The core reads one
+  for a proxy login (#127): `Profiles::proxy_of` takes the secret a host's
+  `proxy_login` names (`username:password`) from the store under the
+  workspace's scope, refused while the folder is not approved, and kept
+  by #93 as a `LoginWay::Proxy` place (the proxy it went to; another proxy
+  waits for `accept_address`); `LoginPlace.via` adds the proxy to the first
+  hop's place (`sessions.md` "Proxies"); the host editor offers the names
+  (`datalist#secret-names`, from `profiles.view.secrets`). `prepare_workspace`
   moves secrets from the path scope too. Shell: `ProfilesView.secrets`
   (names), `secret_save { name, value, replace }`, `secret_delete`.
   Interface: the Credentials view's Secrets list (`[data-secrets]`, rows

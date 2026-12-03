@@ -7,7 +7,8 @@ File connections (a login with no terminal) and SFTP on them: what the Files tab
   terminal session does: `ssh::open_connection` and `open_shell` share
   `connect_device`, and the file connection stops before `start_shell` (the jump chain, host-key checks, the login flow, legacy
   crypto, connect timeouts, keepalives all come from `connect_jumps` /
-  `connect`). Build the target with `Profiles::profile_target` /
+  `connect`; so does the host's proxy for the first hop, #127,
+  `sessions.md` "Proxies"). Build the target with `Profiles::profile_target` /
   `prompted_target`, as for a session. Two ways to open:
   - attended: `FileConnection::open(target, known_hosts) -> Opening`
     (returns at once; needs a runtime). `Opening::next()` gives

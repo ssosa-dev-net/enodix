@@ -22,6 +22,7 @@ mod origin;
 mod output;
 mod output_watch;
 mod passphrase;
+mod proxy;
 mod record;
 mod recording;
 mod relay;
@@ -84,6 +85,10 @@ use output_watch::Watchers;
 pub use output_watch::{OutputWatch, WATCH_LIMIT};
 pub use passphrase::{
     forget_key_passphrases, key_needing_passphrase, on_save_key_passphrase, PASSPHRASE_ATTEMPTS,
+};
+pub(crate) use proxy::connect as connect_through_proxy;
+pub use proxy::{
+    Proxy, ProxyAddress, ProxyFailure, ProxyKind, ProxyLogin, ProxySetting, PROXY_RULE,
 };
 pub use record::{SessionRecord, SessionRecords};
 pub use relay::{Attached, Consumer, ConsumerGone, ConsumerKey, HandoverError, Relay, Reported};
@@ -177,29 +182,65 @@ impl SessionTarget {
         for auth in self.logins() {
             auth.wipe();
         }
+        if let Some(login) = self.proxy_login() {
+            login.wipe();
+        }
     }
 
     /// The logins it holds dropped (#96): wiped, a password replaced by
     /// asking for it while connecting (the username kept), a key's
-    /// passphrase by none (asked if the key needs one).
+    /// passphrase by none (asked if the key needs one), a proxy's
+    /// password by none (the proxy is then not connected through).
     pub(crate) fn forget_secrets(&mut self) {
         for auth in self.logins() {
             auth.forget_secret();
         }
+        if let Some(login) = self.proxy_login() {
+            login.forget();
+        }
     }
 
-    /// Whether it holds a password or a key passphrase.
+    /// Whether it holds a password or a key passphrase, or a proxy's
+    /// password.
     fn holds_secret(&mut self) -> bool {
-        self.logins().into_iter().any(|auth| {
-            matches!(
-                auth,
-                SshAuth::Password(_)
-                    | SshAuth::PrivateKey {
-                        passphrase: Some(_),
-                        ..
-                    }
-            )
-        })
+        self.proxy_login()
+            .is_some_and(|login| login.holds_password())
+            || self.logins().into_iter().any(|auth| {
+                matches!(
+                    auth,
+                    SshAuth::Password(_)
+                        | SshAuth::PrivateKey {
+                            passphrase: Some(_),
+                            ..
+                        }
+                )
+            })
+    }
+
+    /// The proxy its first hop goes through (#127), as it connects: what
+    /// the session header shows.
+    pub fn proxy(&self) -> Option<&Proxy> {
+        match self {
+            Self::Ssh(target) => target.proxy.as_ref(),
+            Self::Telnet(target) | Self::Raw(target) => target.proxy.as_ref(),
+            Self::SystemSsh(target) => target
+                .host
+                .jumps
+                .as_ref()
+                .and_then(|jumps| jumps.proxy.as_ref()),
+            Self::Serial(_) | Self::Local(_) => None,
+        }
+    }
+
+    /// The login of the proxy its first hop goes through, if it has one.
+    fn proxy_login(&mut self) -> Option<&mut ProxyLogin> {
+        let proxy = match self {
+            Self::Ssh(target) => target.proxy.as_mut(),
+            Self::Telnet(target) | Self::Raw(target) => target.proxy.as_mut(),
+            Self::SystemSsh(target) => target.proxy_mut(),
+            Self::Serial(_) | Self::Local(_) => None,
+        };
+        proxy.and_then(|proxy| proxy.login.as_mut())
     }
 
     fn logins(&mut self) -> Vec<&mut SshAuth> {
@@ -222,6 +263,9 @@ impl SshTarget {
         for jump in &mut self.jump_hosts {
             jump.auth.wipe();
         }
+        if let Some(login) = self.proxy.as_mut().and_then(|proxy| proxy.login.as_mut()) {
+            login.wipe();
+        }
     }
 }
 
@@ -232,20 +276,30 @@ impl TelnetTarget {
         for jump in &mut self.jump_hosts {
             jump.auth.forget_secret();
         }
+        if let Some(login) = self.proxy.as_mut().and_then(|proxy| proxy.login.as_mut()) {
+            login.forget();
+        }
     }
 
-    /// Whether a jump host holds a password or a key passphrase.
+    /// Whether a jump host holds a password or a key passphrase, or the
+    /// proxy a password.
     pub(crate) fn holds_secret(&self) -> bool {
-        self.jump_hosts.iter().any(|jump| {
-            matches!(
-                jump.auth,
-                SshAuth::Password(_)
-                    | SshAuth::PrivateKey {
-                        passphrase: Some(_),
-                        ..
-                    }
-            )
-        })
+        let proxy = self
+            .proxy
+            .as_ref()
+            .and_then(|proxy| proxy.login.as_ref())
+            .is_some_and(ProxyLogin::holds_password);
+        proxy
+            || self.jump_hosts.iter().any(|jump| {
+                matches!(
+                    jump.auth,
+                    SshAuth::Password(_)
+                        | SshAuth::PrivateKey {
+                            passphrase: Some(_),
+                            ..
+                        }
+                )
+            })
     }
 }
 
@@ -346,6 +400,10 @@ pub struct SshTarget {
     pub anti_idle: Option<AntiIdle>,
     /// The terminal type announced in the pty request.
     pub terminal_type: TerminalType,
+    /// The SOCKS5 or HTTP proxy the first hop's TCP connection goes
+    /// through (#127): to the first jump host if there are any, else to
+    /// the target. `None`: connected directly.
+    pub proxy: Option<Proxy>,
 }
 
 /// A telnet server (or, in [`SessionTarget::Raw`], a raw TCP port).
@@ -372,6 +430,9 @@ pub struct TelnetTarget {
     /// Telnet over TLS (#133): `None` is plain telnet. A raw session
     /// ([`SessionTarget::Raw`]) never uses it.
     pub tls: Option<TelnetTls>,
+    /// The proxy the first hop's TCP connection goes through (#127), as
+    /// [`SshTarget::proxy`].
+    pub proxy: Option<Proxy>,
 }
 
 /// How a telnet session over TLS checks the device's certificate (#133):
@@ -954,6 +1015,13 @@ pub enum OpenError {
         name: String,
         error: Box<OpenError>,
     },
+    /// The proxy the first hop goes through failed (#127): `proxy` as its
+    /// setting writes it (never with a login), `failure` how.
+    #[error("the proxy {proxy} {failure}")]
+    Proxy {
+        proxy: String,
+        failure: ProxyFailure,
+    },
 }
 
 /// The step of opening a session at which the device (or the jump host
@@ -1004,6 +1072,14 @@ pub enum ConnectStage {
     /// not finish (#133).
     #[error("connected, but the TLS handshake did not finish")]
     Tls,
+    /// The proxy did not connect onwards to `host` on `port` (#127): it
+    /// was not reached, or did not answer its handshake.
+    #[error("no connection to {host} port {port} through the proxy {proxy}")]
+    Proxy {
+        proxy: String,
+        host: String,
+        port: u16,
+    },
 }
 
 /// Why logging in with an SSH agent did not work.
@@ -1143,6 +1219,11 @@ impl ConnectStage {
                 telnet port, say), or the device is slow to compute the handshake: try a longer \
                 Connect timeout."
                 .into(),
+            Self::Proxy { proxy, .. } => format!(
+                "Check the Proxy setting ({proxy}), that the proxy is up and reachable from \
+                 this computer, and that it can reach the device; a slow one may need a longer \
+                 Connect timeout."
+            ),
         }
     }
 }
@@ -1165,9 +1246,13 @@ impl OpenError {
             // TACACS+) that counts each try against the account.
             Self::TimedOut { stage, .. } => matches!(
                 stage,
-                ConnectStage::Tcp { .. } | ConnectStage::Identification | ConnectStage::KeyExchange
+                ConnectStage::Tcp { .. }
+                    | ConnectStage::Proxy { .. }
+                    | ConnectStage::Identification
+                    | ConnectStage::KeyExchange
             ),
             Self::JumpHost { error, .. } => error.allows_auto_reconnect(),
+            Self::Proxy { failure, .. } => failure.allows_auto_reconnect(),
             _ => false,
         }
     }
@@ -3364,6 +3449,7 @@ impl Link {
 /// that asks questions. The reason names the key or the questions.
 pub(crate) async fn open_jump_chain_unattended(
     jump_hosts: &[JumpHost],
+    proxy: Option<&Proxy>,
     known_hosts: &KnownHosts,
 ) -> Result<JumpConnections, String> {
     let (events, mut asked) = mpsc::unbounded_channel();
@@ -3390,6 +3476,7 @@ pub(crate) async fn open_jump_chain_unattended(
     };
     let error = match ssh::open_jump_chain(
         jump_hosts,
+        proxy,
         known_hosts,
         &Arc::new(tokio::sync::Mutex::new(asker)),
         prompter,

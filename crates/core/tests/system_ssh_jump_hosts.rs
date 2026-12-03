@@ -58,6 +58,7 @@ fn device_behind(port: u16, jump_hosts: Vec<JumpHost>) -> SystemSshHost {
         jumps: Some(SystemSshJumps {
             jump_hosts,
             connect_timeout: Duration::from_secs(5),
+            proxy: None,
         }),
     }
 }
