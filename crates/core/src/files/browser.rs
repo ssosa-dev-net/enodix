@@ -173,6 +173,8 @@ struct Slot {
     /// Its SCP transfers send the file's time too (`scp -p`). Off as it
     /// starts: a device's `scp` may refuse the flag (#167).
     keep_times_scp: Arc<AtomicBool>,
+    /// The window whose tab it serves, once named ([`FileBrowsers::set_owner`]).
+    owner: Option<u64>,
 }
 
 impl Drop for Slot {
@@ -535,9 +537,70 @@ impl FileBrowsers {
                 check,
                 keep_times: Arc::new(AtomicBool::new(true)),
                 keep_times_scp: Arc::new(AtomicBool::new(false)),
+                owner: None,
             },
         );
         (id, events)
+    }
+
+    /// Names the window (any number the caller keeps) whose Files tab the
+    /// browser serves (#167), so that closing one window's tab or the window
+    /// itself leaves the browsers of another window's tab to the same host
+    /// alone ([`Self::close_host_of`], [`Self::close_owner`]).
+    pub fn set_owner(&self, id: BrowserId, owner: u64) {
+        if let Some(slot) = self.slots().get_mut(&id) {
+            slot.owner = Some(owner);
+        }
+    }
+
+    /// The host's Files tab of `owner` closed (#167): as
+    /// [`Self::close_host`] when no other owner has a browser on the host,
+    /// else only `owner`'s browsers close. The host's transfers are shared
+    /// by its tabs (one engine per host), so those of the closing tab keep
+    /// going while another tab to the host stays.
+    pub fn close_host_of(&self, host: &str, owner: u64) {
+        let (mine, others): (Vec<BrowserId>, bool) = {
+            let slots = self.slots();
+            let mut mine = Vec::new();
+            let mut others = false;
+            for (id, slot) in slots.iter().filter(|(_, slot)| slot.host == host) {
+                if slot.owner == Some(owner) {
+                    mine.push(*id);
+                } else {
+                    others = true;
+                }
+            }
+            (mine, others)
+        };
+        if others {
+            for id in mine {
+                self.close(id);
+            }
+        } else {
+            self.close_host(host);
+        }
+    }
+
+    /// The window `owner` is gone (#167): every host it had a browser on is
+    /// closed for it ([`Self::close_host_of`]).
+    pub fn close_owner(&self, owner: u64) {
+        let hosts: HashSet<String> = self
+            .slots()
+            .values()
+            .filter(|slot| slot.owner == Some(owner))
+            .map(|slot| slot.host.clone())
+            .collect();
+        for host in hosts {
+            self.close_host_of(&host, owner);
+        }
+    }
+
+    /// How many browsers `owner`'s tabs have open (#167).
+    pub fn owned_by(&self, owner: u64) -> usize {
+        self.slots()
+            .values()
+            .filter(|slot| slot.owner == Some(owner))
+            .count()
     }
 
     fn command(&self, id: BrowserId, command: Command) {

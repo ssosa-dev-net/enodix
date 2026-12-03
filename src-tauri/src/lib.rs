@@ -4495,7 +4495,7 @@ fn layout_reset(
     // runtime, so that a cancelled upload removes its partial file first).
     {
         let _runtime = tauri::async_runtime::handle().inner().enter();
-        files.browsers.close_all();
+        files.browsers.close_owner(WindowId::MAIN.0);
     }
     let view = {
         let mut windows = tabs.lock();
@@ -4628,7 +4628,7 @@ fn layout_restore(
     // Files tabs of the layout replaced close their connections.
     {
         let _runtime = tauri::async_runtime::handle().inner().enter();
-        files.browsers.close_all();
+        files.browsers.close_owner(WindowId::MAIN.0);
     }
     let (restored, released, layout) = {
         let mut windows = tabs.lock();
@@ -6321,6 +6321,10 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 window.state::<files::FileTabs>().browsers.close_all();
                 close_detached(window.app_handle());
             } else {
+                // Its Files tabs' connections go with it (#167).
+                if let Some(id) = session_windows::window_of(window.label()) {
+                    window.state::<files::FileTabs>().browsers.close_owner(id.0);
+                }
                 session_windows::destroyed(window.app_handle(), window.label());
             }
         })
@@ -6394,6 +6398,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_windows::main_window_connect,
             session_windows::main_window_close,
             session_windows::session_windows_live,
+            session_windows::session_windows_files,
+            session_windows::files_activity,
             session_windows::session_windows_close_workspace,
             session_snippet_expand,
             snippet_buttons,

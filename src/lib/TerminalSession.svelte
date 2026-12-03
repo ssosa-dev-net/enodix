@@ -1294,8 +1294,7 @@
       list.push({
         id: "files",
         label: "Files",
-        title:
-          "Browse this host's files over SFTP, in a tab of the main window",
+        title: "Browse this host's files over SFTP, in a tab of this window",
         run: onfiles,
       });
     }

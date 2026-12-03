@@ -320,13 +320,11 @@ impl Layout {
                     let tab = &tidy_saved_label(tab);
                     let (kind, production) = match tab {
                         SavedTab::View { view, subject } => {
-                            if !self.views {
+                            let view = View::new(view.clone(), subject.clone());
+                            if !self.allows_view(&view) {
                                 continue;
                             }
-                            (
-                                TabKind::View(View::new(view.clone(), subject.clone())),
-                                false,
-                            )
+                            (TabKind::View(view), false)
                         }
                         SavedTab::Unknown => {
                             *dropped += 1;

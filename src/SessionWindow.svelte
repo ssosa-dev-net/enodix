@@ -2,7 +2,10 @@
   // A session window (#84, #85): sessions moved out of the main window, on
   // any monitor. The app's own frame (#80) with tabs and split panes, as
   // in the main window, each session with its header and terminal, and
-  // the status line; no rail, side views, connect view or view tabs. Its
+  // the status line; no rail, side views, connect view or view tabs but
+  // Files (#167): a host's Files tab opens here, with a connection of its
+  // own (the session's menu, "Files"), and closing the window asks about
+  // its transfers and unsaved text as the main window's tab does. Its
   // sessions take part in the app's multi-send group (#87): they join and
   // leave here, show its marker and size, and a paste in a member is
   // planned and asked here for every member, wherever it is. What it
@@ -17,6 +20,11 @@
   import { tick, untrack } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { listen } from "@tauri-apps/api/event";
+  import Lazy from "./lib/Lazy.svelte";
+  import * as views from "./lib/viewLoaders";
+  import { VIEWS } from "./lib/views";
+  import { activeTransfers, unsavedEdit } from "./lib/fileTransfers.svelte";
+  import { followProfiles, refreshProfiles } from "./lib/profiles.svelte";
   import CommandPalette from "./lib/CommandPalette.svelte";
   import ConfirmClose from "./lib/ConfirmClose.svelte";
   import ConfirmCloseWindow from "./lib/ConfirmCloseWindow.svelte";
@@ -38,6 +46,7 @@
   import {
     editLayout,
     panesOf,
+    viewOf,
     type Layout,
     type LayoutEdit,
     type TabId,
@@ -95,6 +104,7 @@
     onAnswerCheck,
     onSnippetSend,
     onTabArrived,
+    reportFilesActivity,
     sayAnswering,
     terminalUsed,
     openSessionWindow,
@@ -156,9 +166,17 @@
   } | null>(null);
   /** Closing the window, waiting for the user to dock back, close or
    * cancel (#88): the names of its live sessions. */
-  let closingWindow = $state<{ live: string[]; production: boolean } | null>(
-    null,
-  );
+  let closingWindow = $state<{
+    live: string[];
+    production: boolean;
+    /** Transfers its Files tabs have running or waiting (#167). */
+    transfers: number;
+    /** Its Files tabs holding text edited and not saved (#167). */
+    edits: number;
+  } | null>(null);
+  /** A Files tab whose closing would cancel its transfers or drop unsaved
+   * text, waiting for the user's yes (#167). */
+  let closingFiles = $state<{ tab: TabId; host: string } | null>(null);
   /** Whether the palette is open (#88). */
   let palette = $state(false);
   /** Tabs opened here whose record was fetched from the app (#88). */
@@ -296,6 +314,49 @@
   );
   /** Every tab, in reading order. */
   const tabOrder = $derived(panes.flatMap((pane) => pane.tabs));
+  /** The Files tabs (#167): each with the host whose files it shows. */
+  const viewTabs = $derived(
+    layout
+      ? Object.keys(layout.kinds).flatMap((key) => {
+          const tab = Number(key);
+          const shows = viewOf(layout!, tab);
+          return shows ? [{ tab, ...shows }] : [];
+        })
+      : [],
+  );
+  /** The tabs showing sessions, in reading order. */
+  const sessionTabs = $derived(
+    tabOrder.filter((tab) => !layout || !viewOf(layout, tab)),
+  );
+
+  /** What closing the window would lose in its Files tabs (#167). */
+  function filesAtStake(): { transfers: number; edits: number } {
+    let transfers = 0;
+    let edits = 0;
+    for (const item of viewTabs) {
+      if (item.view !== "files" || !item.subject) continue;
+      transfers += activeTransfers(item.subject);
+      if (unsavedEdit(item.subject)) edits += 1;
+    }
+    return { transfers, edits };
+  }
+
+  // The core keeps what each Files tab would lose, for the app's quit
+  // question (#167); it forgets a tab's with the tab.
+  const reported = new Map<TabId, string>();
+  $effect(() => {
+    for (const item of viewTabs) {
+      if (item.view !== "files" || !item.subject) continue;
+      const transfers = activeTransfers(item.subject);
+      const unsaved = unsavedEdit(item.subject);
+      const said = `${transfers}/${unsaved}`;
+      if (reported.get(item.tab) === said) continue;
+      reported.set(item.tab, said);
+      void reportFilesActivity(item.tab, transfers, unsaved).catch(() => {});
+    }
+    for (const tab of [...reported.keys()])
+      if (!viewTabs.some((item) => item.tab === tab)) reported.delete(tab);
+  });
 
   /** The active pane follows the keyboard (#141), as App's `followKeys`. */
   function followKeys() {
@@ -362,6 +423,18 @@
 
   /** Closes `tab`, first asking if its session is still live. */
   function closeTab(tab: TabId) {
+    const shows = layout ? viewOf(layout, tab) : null;
+    if (shows) {
+      // A Files tab with transfers running or text not saved asks first.
+      if (
+        shows.view === "files" &&
+        shows.subject &&
+        (activeTransfers(shows.subject) > 0 || unsavedEdit(shows.subject))
+      )
+        closingFiles = { tab, host: shows.subject };
+      else closeNow(tab);
+      return;
+    }
     if (!sessions[tab]) return;
     if (tabState(tab) !== "disconnected") {
       closing = tab;
@@ -381,6 +454,37 @@
     closing = null;
     if (tab !== null) closeNow(tab);
   }
+
+  /** Opens `host`'s Files tab in this window (#167), with a connection of
+   * its own: the page reads the workspace the app has open (it is not told
+   * when the main window switches) and the profiles first, as the tab
+   * needs them. */
+  async function openFiles(host: string) {
+    try {
+      const open = await currentWorkspace();
+      if (open === null) {
+        error = "Open a workspace in the main window first.";
+        return;
+      }
+      if (open.root !== inventory.workspace?.root) setWorkspace(open);
+      else inventory.workspace = open;
+    } catch (reason) {
+      error = `Cannot read the workspace: ${reason}`;
+      return;
+    }
+    void followProfiles();
+    void refreshProfiles();
+    await edit(
+      { kind: "openView", view: "files", subject: host },
+      undefined,
+      false,
+    );
+  }
+
+  // The Files tab's question goes with the tab (#167).
+  $effect(() => {
+    if (closingFiles && !placement.has(closingFiles.tab)) closingFiles = null;
+  });
 
   // A session that ends while its closing waits needs no confirmation.
   $effect(() => {
@@ -441,7 +545,7 @@
   /** Why Dock all back cannot happen now (a session that must stay), or
    * null. */
   function dockAllRefusal(): string | null {
-    for (const tab of tabOrder) {
+    for (const tab of sessionTabs) {
       const terminal = terminals[tab];
       // (moveRefusal's null means it may move: not `??`.)
       const refusal = terminal ? terminal.moveRefusal() : "Not yet";
@@ -458,8 +562,8 @@
    * moves unless all can. Returns the tabs left here.
    */
   async function dockEvery(partly: boolean): Promise<TabId[]> {
-    if (moving) return [...tabOrder];
-    if (!partly && dockAllRefusal() !== null) return [...tabOrder];
+    if (moving) return [...sessionTabs];
+    if (!partly && dockAllRefusal() !== null) return [...sessionTabs];
     moving = true;
     const given: { tab: TabId; terminal: TerminalSession; docking: Docking }[] =
       [];
@@ -468,7 +572,7 @@
       for (const each of given) await each.terminal.takeBack().catch(() => {});
     };
     try {
-      for (const tab of tabOrder) {
+      for (const tab of sessionTabs) {
         const terminal = terminals[tab];
         if (!terminal || terminal.moveRefusal() !== null) continue;
         const handed = await terminal.handOver();
@@ -479,12 +583,12 @@
             docking: { tab, id: handed.id, snapshot: handed.snapshot },
           });
       }
-      const left = tabOrder.filter(
+      const left = sessionTabs.filter(
         (tab) => !given.some((each) => each.tab === tab),
       );
       if (given.length === 0 || (!partly && left.length > 0)) {
         await takeBackAll();
-        return [...tabOrder];
+        return [...sessionTabs];
       }
       try {
         const shown = await dockAll(given.map((each) => each.docking));
@@ -493,7 +597,7 @@
       } catch (reason) {
         await takeBackAll();
         error = `The sessions could not dock back: ${reason}`;
-        return [...tabOrder];
+        return [...sessionTabs];
       }
     } finally {
       moving = false;
@@ -717,18 +821,23 @@
   void getCurrentWindow().onCloseRequested(async (event) => {
     event.preventDefault();
     if (closingWindow || moving) return;
-    const live = tabOrder.filter((tab) => tabState(tab) !== "disconnected");
-    if (live.length === 0) {
+    const live = sessionTabs.filter((tab) => tabState(tab) !== "disconnected");
+    // Files tabs count too (#167): transfers running, text not saved.
+    const { transfers, edits } = filesAtStake();
+    if (live.length === 0 && transfers === 0 && edits === 0) {
       await closeSessionWindow();
       return;
     }
     tabMenu = null;
     palette = false;
+    closingFiles = null;
     closingWindow = {
       live: live.map((tab) => sessions[tab]?.record.name ?? "A session"),
       production: live.some(
         (tab) => sessions[tab]?.record.safety.environment === "production",
       ),
+      transfers,
+      edits,
     };
   });
 
@@ -743,7 +852,7 @@
     closing = null;
     const mark = keyMark();
     await tick();
-    const reasons = tabOrder
+    const reasons = sessionTabs
       .map((tab) => {
         const terminal = terminals[tab];
         // (moveRefusal's null means it may move: not `??`.)
@@ -759,6 +868,10 @@
       error = `${count} could not dock back, so the window stays open. ${reasons.join("; ")}`;
       void edit({ kind: "activate", tab: left[0] }, undefined, false);
       requestKeys(mark);
+    } else {
+      // The window closes with its last session; one still showing a Files
+      // tab (the user answered for it) is closed here (#167).
+      void closeSessionWindow().catch((reason) => (error = String(reason)));
     }
   }
 
@@ -873,7 +986,7 @@
 
   /** The moves offered for `tab`'s session. */
   function movesOf(tab: TabId): SessionMove[] {
-    const several = tabOrder.length > 1;
+    const several = sessionTabs.length > 1;
     return [
       {
         id: "dock",
@@ -913,6 +1026,23 @@
 
   const handlers: PaneHandlers = {
     tab(tab) {
+      const shows = layout ? viewOf(layout, tab) : null;
+      if (shows) {
+        const name = VIEWS[shows.view].title(shows.subject);
+        return {
+          view: shows.view,
+          name,
+          title: name,
+          role: null,
+          // A host's Files tab is coloured as its sessions are.
+          environment:
+            shows.view === "files" && shows.subject
+              ? (hostSafety(shows.subject)?.environment ?? null)
+              : null,
+          state: "connected",
+          member: false,
+        };
+      }
       const session = sessions[tab];
       if (!session) return null;
       return {
@@ -989,7 +1119,13 @@
       (event.code === "Digit0" || event.code === "Numpad0")
     )
       return () => void zoomFont("reset");
-    if (closing !== null || closingWindow !== null || palette) return null;
+    if (
+      closing !== null ||
+      closingFiles !== null ||
+      closingWindow !== null ||
+      palette
+    )
+      return null;
     const tab = activeTab;
     if (!event.shiftKey && letter("K")) return () => void openPalette();
     if (
@@ -1046,6 +1182,7 @@
         {@const shown = !!place?.shown && rect !== undefined}
         {@const focused = shown && place?.pane === layout.activePane}
         {@const record = session.record}
+        {@const sessionHost = record.host}
         <div
           class="slot"
           data-tab={tab}
@@ -1093,9 +1230,9 @@
             ondetails={record.host === null
               ? undefined
               : () => void ask(tab, { kind: "details" })}
-            onfiles={record.host === null
+            onfiles={sessionHost === null
               ? undefined
-              : () => void ask(tab, { kind: "files" })}
+              : () => void openFiles(sessionHost)}
             onpasswordlogin={record.host === null
               ? undefined
               : async (reason) => {
@@ -1148,6 +1285,71 @@
           {/if}
         </div>
       {/each}
+      {#each viewTabs as item (item.tab)}
+        {@const place = placement.get(item.tab)}
+        {@const rect = place ? rects[place.pane] : undefined}
+        <div
+          class="slot view"
+          data-tab={item.tab}
+          data-pane={place?.pane}
+          data-view-slot={item.view}
+          data-view-active={(place?.shown &&
+            place.pane === layout.activePane) ||
+            undefined}
+          hidden={!place?.shown || rect === undefined}
+          style:left="{rect?.left ?? 0}px"
+          style:top="{rect?.top ?? 0}px"
+          style:width="{rect?.width ?? 0}px"
+          style:height="{rect?.height ?? 0}px"
+          onfocusin={() => {
+            if (
+              place &&
+              (place.pane !== layout?.activePane || pendingEdits > 0)
+            )
+              void edit(
+                { kind: "activatePane", pane: place.pane },
+                undefined,
+                false,
+              );
+          }}
+        >
+          {#if item.view === "files" && item.subject && inventory.workspace}
+            <Lazy load={views.loadFilesTab} props={{ host: item.subject }} />
+          {/if}
+        </div>
+      {/each}
+      {#if closingFiles}
+        {@const question = closingFiles}
+        {@const pane = placement.get(question.tab)?.pane}
+        {@const rect = pane === undefined ? undefined : rects[pane]}
+        <div
+          class="question"
+          data-pane-dialog={pane}
+          style:left={rect ? `${rect.left}px` : "0"}
+          style:top={rect ? `${rect.top}px` : "0"}
+          style:width={rect ? `${rect.width}px` : "100%"}
+          style:height={rect ? `${rect.height}px` : "100%"}
+        >
+          <ConfirmClose
+            name={VIEWS.files.title(question.host)}
+            state="connected"
+            environment={hostSafety(question.host)?.environment ?? null}
+            files
+            transfers={activeTransfers(question.host)}
+            unsaved={unsavedEdit(question.host)}
+            onclose={() => {
+              // Read before clearing: `question` follows `closingFiles`.
+              const tab = question.tab;
+              closingFiles = null;
+              closeNow(tab);
+            }}
+            oncancel={() => {
+              closingFiles = null;
+              requestKeys();
+            }}
+          />
+        </div>
+      {/if}
       {#if joining}
         {@const question = joining}
         {@const pane = placement.get(question.tab)?.pane}
@@ -1240,6 +1442,8 @@
   <ConfirmCloseWindow
     live={question.live}
     production={question.production}
+    transfers={question.transfers}
+    edits={question.edits}
     ondock={() => void closeByDocking()}
     onclosesessions={closeWithSessions}
     oncancel={() => {
@@ -1295,6 +1499,10 @@
     min-width: 0;
     min-height: 0;
     overflow: hidden;
+  }
+
+  .slot.view {
+    background: var(--bg);
   }
 
   /* A question about one pane's tab, over that pane's body only (#74). */

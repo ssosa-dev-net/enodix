@@ -11886,20 +11886,202 @@ async function filesTab({
       "closing a Files tab closes its connection (the server sees it go); the terminal is unaffected",
     );
 
-    // From a session window: the tab opens in the main window.
-    const window = await moveToNewWindow(evaluate, "files-r1");
-    await sessionAction(window.evaluate, "files", SHOWN_SESSION);
-    await listed(r1, "/flash");
-    if (await window.evaluate(`!!document.querySelector("[data-view=files]")`))
-      fail("the Files tab opened in the session window");
-    await sessionAction(window.evaluate, "dock", SHOWN_SESSION);
-    window.devtools.close();
+    // From a session window (#167): the Files tab opens in that window,
+    // with a connection of its own and the tab's features; an upload there;
+    // closing the window asks while a transfer runs.
+    const there = await moveToNewWindow(evaluate, "files-r1");
+    const inWindow = (expression) => there.evaluate(expression);
+    const windowTab = tabOf(r1);
+    const windowState = () =>
+      inWindow(
+        `document.querySelector(${json(windowTab)})?.dataset.filesState ?? null`,
+      );
+    const windowFolder = () =>
+      inWindow(
+        `document.querySelector(${json(`${windowTab} [data-files-folder]`)})?.dataset.filesFolder ?? null`,
+      );
+    const windowNames = () =>
+      inWindow(
+        `[...document.querySelectorAll(${json(`${windowTab} [data-files-entry]`)})].map((r) => r.dataset.filesEntry)`,
+      );
+    const windowTransfers = () =>
+      inWindow(
+        `[...document.querySelectorAll(${json(`${windowTab} [data-transfer]`)})].map((r) => r.dataset.transferState)`,
+      );
+    const windowTabs = () => tabsIn(there.evaluate);
+    const terminalTab = (await windowTabs()).find(
+      (each) => each.name === "files-r1",
+    ).id;
+    // Types into the window's page, as the keyboard does.
+    const typeInWindow = async (text) => {
+      for (const char of text) {
+        const key =
+          char === "\r"
+            ? { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }
+            : { key: char };
+        await there.devtools.send("Input.dispatchKeyEvent", {
+          type: "keyDown",
+          text: char,
+          ...key,
+        });
+        await there.devtools.send("Input.dispatchKeyEvent", {
+          type: "keyUp",
+          ...key,
+        });
+      }
+    };
+    // The terminal is shown and given the keys back before typing in it.
+    const windowTerminal = async (command, expect) => {
+      await mouseClick(there.evaluate, `[role=tab][data-tab="${terminalTab}"]`);
+      await until("the window's terminal shown", () =>
+        inWindow(
+          `!!document.querySelector('.slot[data-tab="${terminalTab}"][data-active]')`,
+        ),
+      );
+      await inWindow(
+        `document.querySelector('.slot[data-tab="${terminalTab}"] .terminal textarea').focus()`,
+      );
+      await typeInWindow(`${command}\r`);
+      await until(`${expect} in the window's terminal`, async () =>
+        (
+          await screenOf(there.evaluate, `.slot[data-tab="${terminalTab}"]`)
+        ).includes(expect),
+      );
+    };
+    const showWindowFiles = async () => {
+      const files = await inWindow(
+        `document.querySelector(${json(windowTab)})?.closest(".slot")?.dataset.tab ?? null`,
+      );
+      await mouseClick(there.evaluate, `[role=tab][data-tab="${files}"]`);
+      await until("the window's Files tab shown", () =>
+        inWindow(
+          `!!document.querySelector('.slot[data-tab="${files}"]:not([hidden])')`,
+        ),
+      );
+    };
+    // Files dropped on the window's Files tab, as Tauri delivers them.
+    const dropInWindow = async (paths) => {
+      const position = await inWindow(`(() => {
+        const box = document.querySelector(${json(windowTab)}).getBoundingClientRect();
+        const ratio = window.devicePixelRatio || 1;
+        return { x: (box.left + box.width / 2) * ratio, y: (box.top + box.height / 2) * ratio };
+      })()`);
+      for (const [event, payload] of [
+        ["tauri://drag-enter", { paths, position }],
+        ["tauri://drag-over", { position }],
+        ["tauri://drag-drop", { paths, position }],
+      ])
+        await inWindow(
+          `window.__TAURI_INTERNALS__.invoke("plugin:event|emit_to", { target: { kind: "Webview", label: ${json(there.label)} }, event: ${json(event)}, payload: ${json(payload)} })`,
+        );
+    };
+    const windowUp = join(userData, "window-up.cfg");
+    const windowBig = join(userData, "window-big.bin");
+    writeFileSync(windowUp, "hostname window-up\n");
+    writeFileSync(windowBig, Buffer.alloc(8 * 1024 * 1024, 7));
+
+    await sessionAction(there.evaluate, "files", SHOWN_SESSION);
     await until(
-      `${window.label} closed`,
-      async () => !(await windowOpen(window.label)),
+      "files-r1 listed in the session window",
+      async () =>
+        (await windowState()) === "connected" &&
+        (await windowFolder()) === "/flash",
     );
-    await closeFilesTab(r1);
-    step("from a session window the Files tab opens in the main window");
+    if (await exists(tabOf(r1))) fail("the main window showed the Files tab");
+    if (!(await windowNames()).includes("boot.bin"))
+      fail(`the window lists ${json(await windowNames())}`);
+    if (
+      !(await inWindow(
+        `!!document.querySelector(${json(`${windowTab} [data-files-action=upload]`)}) && !!document.querySelector(${json(`${windowTab} [data-files-action=upload-folder]`)})`,
+      ))
+    )
+      fail("the window's Files tab lacks the upload buttons");
+    step(
+      "from a session window the Files tab opens in that window with a listing of its own, not in the main window",
+    );
+
+    await dropInWindow([windowUp]);
+    await until("the upload in the session window done", async () =>
+      (await windowTransfers()).includes("done"),
+    );
+    if (
+      readFileSync(join(sftpFolder, "flash/window-up.cfg"), "utf8") !==
+      "hostname window-up\n"
+    )
+      fail("window-up.cfg did not reach the device");
+    await until("window-up.cfg listed in the window", async () =>
+      (await windowNames()).includes("window-up.cfg"),
+    );
+    rmSync(join(sftpFolder, "flash/window-up.cfg"));
+    step(
+      "an upload dropped on the Files tab of a session window reached the device and shows in its listing",
+    );
+
+    // A transfer held part way: closing the window asks about it.
+    await windowTerminal("hold sftp 1048576", "sftp held from 1048576");
+    await showWindowFiles();
+    const doneBefore = (await windowTransfers()).length;
+    await dropInWindow([windowBig]);
+    await until(
+      "the big upload running in the window",
+      async () =>
+        (await windowTransfers()).length > doneBefore &&
+        (await windowTransfers()).at(-1) === "running",
+    );
+    await closeWithButton(there.evaluate);
+    await until("the close question with the transfer", () =>
+      inWindow(
+        `document.querySelector("[data-confirm-close-window]")?.dataset.closeWindowTransfers === "1"`,
+      ),
+    );
+    const askedClose = await inWindow(
+      `document.querySelector("[data-confirm-close-window]").textContent`,
+    );
+    if (!/1 transfer is running or waiting in Files tabs/.test(askedClose))
+      fail(`the close question says: ${askedClose}`);
+    if (screenshot) await screenshot("session-window-files-close-question");
+    await mouseClick(there.evaluate, `[data-close-window=cancel]`);
+    await until(
+      "the close question gone",
+      async () =>
+        !(await inWindow(
+          `!!document.querySelector("[data-confirm-close-window]")`,
+        )),
+    );
+    await sleep(500);
+    if (!(await windowOpen(there.label)))
+      fail("Cancel closed the session window");
+    if ((await windowTransfers()).at(-1) !== "running")
+      fail("Cancel did not leave the transfer running");
+    step(
+      "closing a session window while its Files tab has a transfer running asked, naming it; Cancel kept the window and the transfer going",
+    );
+
+    await windowTerminal("release sftp", "sftp released");
+    await until(
+      "the big upload done",
+      async () => (await windowTransfers()).at(-1) === "done",
+    );
+    rmSync(join(sftpFolder, "flash/window-big.bin"), { force: true });
+    // With nothing to lose, only the session is asked about: Dock back
+    // closes the window with its Files tab, the terminal comes back.
+    await closeWithButton(there.evaluate);
+    await until("the close question for the session", () =>
+      inWindow(
+        `document.querySelector("[data-confirm-close-window]")?.dataset.closeWindowTransfers === "0"`,
+      ),
+    );
+    await mouseClick(there.evaluate, `[data-close-window=dock]`, {
+      mayClose: true,
+    });
+    there.devtools.close();
+    await until(
+      `${there.label} closed`,
+      async () => !(await windowOpen(there.label)),
+    );
+    step(
+      "once the transfer ended the window's close question was about the session only; Dock back closed the window with its Files tab",
+    );
 
     // Not offered: telnet and serial hosts, quick connections.
     for (const host of ["Files/files-telnet.yaml", "Files/files-serial.yaml"]) {

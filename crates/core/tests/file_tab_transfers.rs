@@ -998,3 +998,114 @@ async fn closing_the_browser_with_a_question_open_cancels_the_transfer_and_the_n
     browsers.close_host(HOST);
     assert!(matches!(last(third).await, TransferState::Cancelled { .. }));
 }
+
+// Two Files tabs to one host, one in each window (#167).
+
+/// A second browser on the same server and host, as another window's tab.
+async fn second_tab(server: &TestSshServer, browsers: &FileBrowsers) -> BrowserId {
+    let (id, mut events) =
+        browsers.open(HOST, server.target(), known_hosts(), Some("/".into()), None);
+    assert!(matches!(
+        next(&mut events).await,
+        BrowserEvent::Connected { .. }
+    ));
+    // Kept: its events are not read again, and dropping the receiver would
+    // end it.
+    std::mem::forget(events);
+    id
+}
+
+#[tokio::test]
+async fn two_tabs_to_one_host_share_its_limit_whichever_window_they_are_in() {
+    let remote = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    for n in 0..4 {
+        fs::write(local.path().join(format!("f{n}.bin")), b"some bytes").unwrap();
+    }
+    let (server, browsers, first, _events) = connected(remote.path()).await;
+    let second = second_tab(&server, &browsers).await;
+    browsers.set_owner(first, 1);
+    browsers.set_owner(second, 2);
+    browsers.set_parallel(first, 2);
+    assert_eq!(browsers.parallel(second), 2, "the limit is the host's");
+    server.sftp_quirks().hold_from(0);
+
+    let mut watches = Vec::new();
+    for (id, names) in [
+        (first, ["f0.bin", "f1.bin"]),
+        (second, ["f2.bin", "f3.bin"]),
+    ] {
+        for name in names {
+            let added = browsers
+                .upload(id, "/", vec![local.path().join(name)])
+                .unwrap();
+            watches.extend(added.into_iter().map(|(_, watch)| watch));
+        }
+    }
+
+    // Two run at once, whichever tab asked; the other two wait.
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let running = watches
+                .iter()
+                .filter(|watch| {
+                    matches!(
+                        TransferState::from(&watch.status()),
+                        TransferState::Running { .. }
+                    )
+                })
+                .count();
+            if running == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("two uploads run");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let waiting = watches
+        .iter()
+        .filter(|watch| matches!(TransferState::from(&watch.status()), TransferState::Waiting))
+        .count();
+    assert_eq!(waiting, 2);
+    server.sftp_quirks().release();
+    for watch in watches {
+        assert!(matches!(last(watch).await, TransferState::Done { .. }));
+    }
+}
+
+#[tokio::test]
+async fn closing_one_windows_tab_leaves_the_other_windows_tab_to_the_host_connected() {
+    let remote = TempDir::new().unwrap();
+    fs::write(remote.path().join("a.txt"), b"a").unwrap();
+    let (server, browsers, first, _events) = connected(remote.path()).await;
+    let second = second_tab(&server, &browsers).await;
+    browsers.set_owner(first, 1);
+    browsers.set_owner(second, 2);
+    assert_eq!(browsers.owned_by(1), 1);
+
+    browsers.close_host_of(HOST, 1);
+
+    assert_eq!(browsers.owned_by(1), 0);
+    assert_eq!(browsers.owned_by(2), 1, "the other window's tab stays");
+    assert!(browsers.list(second, "/", "").await.is_ok());
+
+    browsers.close_host_of(HOST, 2);
+    assert_eq!(browsers.owned_by(2), 0);
+}
+
+#[tokio::test]
+async fn a_window_going_away_closes_only_its_own_browsers() {
+    let remote = TempDir::new().unwrap();
+    let (server, browsers, first, _events) = connected(remote.path()).await;
+    let second = second_tab(&server, &browsers).await;
+    browsers.set_owner(first, 1);
+    browsers.set_owner(second, 2);
+
+    browsers.close_owner(2);
+
+    assert_eq!(browsers.owned_by(2), 0);
+    assert_eq!(browsers.owned_by(1), 1);
+    assert!(browsers.list(first, "/", "").await.is_ok());
+}

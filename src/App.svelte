@@ -75,6 +75,7 @@
     closeMainWindow,
     closeWorkspaceSessionsElsewhere,
     liveInSessionWindows,
+    filesInSessionWindows,
     onBackUpHost,
     onDockConfigs,
     onDockRun,
@@ -1877,12 +1878,13 @@
       return;
     const elsewhere = await liveInSessionWindows();
     const live = liveSessions + elsewhere;
-    // Files tabs are in this window only (#106).
-    const transfers = activeTransfers();
+    // Files tabs: this window's (#106), and the session windows' (#167).
+    const remote = await filesInSessionWindows();
+    const transfers = activeTransfers() + remote.transfers;
     // Jobs of every workspace: the shell keeps them all.
     const jobs = runningCount() + runningCount(true);
     // And the text edited in a Files tab and not saved (#167).
-    const edits = unsavedEdits();
+    const edits = unsavedEdits() + remote.edits;
     if (live + transfers + jobs + edits === 0) await closeMainWindow();
     else quitting = { live, elsewhere, transfers, jobs, edits };
   });
@@ -1955,8 +1957,12 @@
     // Those in session windows are asked about alike (#88).
     const elsewhere = current ? await liveInSessionWindows(current.root) : 0;
     // Files tabs close with the workspace, cancelling their transfers.
-    const transfers = current ? activeTransfers() : 0;
-    const edits = current ? unsavedEdits() : 0;
+    // The session windows' too (#167).
+    const remote = current
+      ? await filesInSessionWindows()
+      : { transfers: 0, edits: 0 };
+    const transfers = current ? activeTransfers() + remote.transfers : 0;
+    const edits = current ? unsavedEdits() + remote.edits : 0;
     let choice: "keep" | "close" | "cancel" = "keep";
     if (current && live.length + elsewhere + transfers + edits > 0) {
       choice = await new Promise((decide) => {
@@ -2393,10 +2399,6 @@
     }
     if (request.kind === "details") {
       showDetails({ kind: "host", id: host.id });
-      return;
-    }
-    if (request.kind === "files") {
-      openFiles(host.id);
       return;
     }
     // A session window's failed tab (#129): the system ssh tab opens

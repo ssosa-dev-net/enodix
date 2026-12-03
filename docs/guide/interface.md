@@ -177,8 +177,9 @@ it, and the terminals in tabs and split panes.
   **Receive…** or **Send…**, or **Refuse** ([ZMODEM](sessions.md#zmodem)).
 - **Files tab**: an SSH host's files, titled "Files" and the host's name,
   opened from the host's details sheet, the tree's context menu, and a
-  session's menu or its tab's menu. It lives in the main window only: from
-  a session window it opens there, and the main window comes forward. It is
+  session's menu or its tab's menu. It opens in the window you asked in,
+  the main window or a session window, each Files tab with a connection of
+  its own. It is
   not offered for telnet or serial hosts, quick connections or local shells; asking
   again shows the open tab. Its toolbar holds Upload, Upload folder,
   Synchronise… (a dialog over the tab that compares a local folder with the
@@ -209,7 +210,12 @@ it, and the terminals in tabs and split panes.
   window has tabs and split panes like the main window (split right or
   down, close pane, drag tabs between panes; the tab shortcuts work on
   its own tabs), each session with its header and terminal, and the
-  status line; no rail, side views or new-tab button. Its
+  status line; no rail, side views or new-tab button, and no view tabs but
+  Files: a session's "Files" opens the host's Files tab in that window.
+  Closing the window while its Files tabs have transfers running or text
+  edited and not saved asks too (with only those to ask about, "Close this
+  window?" with Cancel and Close). Switching workspace closes the Files tabs
+  of session windows. Its
   title names the session of its active tab. Duplicate there opens the
   new session beside the original, in that window. "Dock back" (its
   menu, Ctrl+Shift+N) returns one session to a tab of the main window;
@@ -417,4 +423,5 @@ connection it can make are in [Trust and privacy](../trust.md).
   Win+Z and the Win+arrow keys still work.
 - Session windows have been tried on Windows; on Linux they are built but
   not yet tried on a desktop.
-- A Files tab lives in the main window only.
+- A Files tab does not move to another window: close it and open it where
+  you want it.
