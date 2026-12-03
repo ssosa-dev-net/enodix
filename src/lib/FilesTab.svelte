@@ -2269,9 +2269,21 @@
 
   .bar {
     display: flex;
-    flex-wrap: wrap;
     gap: var(--space-1-5);
     align-items: center;
+    /* One row, scrolled sideways when narrow: a wrapped toolbar took the
+       height the panes' listings need (800x520). */
+    overflow-x: auto;
+    scrollbar-width: thin;
+    flex: none;
+  }
+
+  .bar > :global(*) {
+    flex-shrink: 0;
+  }
+
+  .bar > input {
+    flex-shrink: 1;
   }
 
   .bar input {
@@ -2327,7 +2339,9 @@
 
   .panes {
     flex: 1;
-    min-height: 0;
+    /* The listings stay usable whatever is above and below them; the
+       transfers list gives way (the tab scrolls its own overflow). */
+    min-height: 9rem;
     display: flex;
     gap: var(--space-3);
   }
@@ -2471,7 +2485,7 @@
   }
 
   .transfers {
-    flex: none;
+    flex: 0 1 auto;
     max-height: 40%;
     display: grid;
     grid-template-rows: auto 1fr;
