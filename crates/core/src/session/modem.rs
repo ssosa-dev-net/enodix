@@ -1,4 +1,5 @@
-//! XMODEM and YMODEM file transfers on a serial session (#47).
+//! XMODEM and YMODEM file transfers on a serial session (#47), and
+//! ZMODEM on serial and SSH sessions (#135, `zmodem.rs`).
 //!
 //! The protocols are the ones consoles still speak to load an image or a
 //! config over the console port: XMODEM with its checksum, its CRC-16 and
@@ -27,6 +28,10 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use super::SessionError;
+
+mod zmodem;
+
+pub(super) use zmodem::OfferWatch;
 
 const SOH: u8 = 0x01;
 const STX: u8 = 0x02;
@@ -83,6 +88,9 @@ pub enum ModemProtocol {
     /// YMODEM batch: a header block with each file's name and size, 1 KiB
     /// blocks with CRC-16, any number of files.
     Ymodem,
+    /// ZMODEM (`sz`, `rz`): streamed data with CRC-32 (or CRC-16), each
+    /// file's name and size, any number of files, resumed where it stopped.
+    Zmodem,
 }
 
 impl ModemProtocol {
@@ -93,7 +101,13 @@ impl ModemProtocol {
             Self::XmodemCrc => "XMODEM-CRC",
             Self::Xmodem1k => "XMODEM-1K",
             Self::Ymodem => "YMODEM",
+            Self::Zmodem => "ZMODEM",
         }
+    }
+
+    /// Whether it sends several files at once.
+    fn several(self) -> bool {
+        matches!(self, Self::Ymodem | Self::Zmodem)
     }
 
     fn batch(self) -> bool {
@@ -109,6 +123,12 @@ pub struct TransferRequest {
     pub action: TransferAction,
     #[serde(default)]
     pub timeouts: TransferTimeouts,
+    /// ZMODEM receiving: a file cut short is kept (as `.<name>.part` in
+    /// the folder) and the next receive of the same name goes on from
+    /// where it stopped. Off, a file cut short is removed, as with the
+    /// other protocols, and a part file left before is never touched.
+    #[serde(default)]
+    pub resume: bool,
 }
 
 /// Which way a transfer goes, and its files.
@@ -119,8 +139,8 @@ pub enum TransferAction {
     /// YMODEM.
     Send(Vec<PathBuf>),
     /// Receives from the device into this file (XMODEM, which sends no
-    /// name) or this folder (YMODEM, each file under the name the device
-    /// gives, never replacing a file already there).
+    /// name) or this folder (YMODEM and ZMODEM, each file under the name
+    /// the device gives, never replacing a file already there).
     Receive(PathBuf),
 }
 
@@ -225,6 +245,13 @@ pub struct TransferStatus {
     /// The files written, receiving (in full: a file cut short by a
     /// cancel or a failure is removed).
     pub saved: Vec<PathBuf>,
+    /// ZMODEM: files refused or skipped, each as `name: why` (a receive
+    /// refuses a name that is not a plain file name; a device's `rz` may
+    /// skip a file it has).
+    pub skipped: Vec<String>,
+    /// ZMODEM receiving with [`TransferRequest::resume`]: the part file a
+    /// file cut short was kept in, to go on with next time.
+    pub kept: Vec<PathBuf>,
 }
 
 /// Why a transfer did not start.
@@ -232,8 +259,11 @@ pub struct TransferStatus {
 pub enum TransferError {
     #[error(transparent)]
     Session(#[from] SessionError),
-    /// Only serial sessions transfer files.
-    #[error("files are transferred with XMODEM and YMODEM on serial sessions only")]
+    /// XMODEM and YMODEM run on serial sessions only, ZMODEM on serial
+    /// and SSH sessions.
+    #[error(
+        "XMODEM and YMODEM transfer files on serial sessions only, ZMODEM on serial and SSH sessions"
+    )]
     Unsupported,
     /// The session runs a transfer already.
     #[error("a transfer is already running on this session")]
@@ -242,7 +272,7 @@ pub enum TransferError {
     #[error("there is no file to send")]
     NothingToSend,
     /// Several files with XMODEM, which has no file names.
-    #[error("{0} sends one file at a time; YMODEM sends several")]
+    #[error("{0} sends one file at a time; YMODEM and ZMODEM send several")]
     OneFileOnly(&'static str),
     /// A file to send that cannot be read, or a place to receive into that
     /// cannot be written.
@@ -294,7 +324,7 @@ fn packet(number: u8, data: &[u8], crc: bool) -> Vec<u8> {
 }
 
 /// The cancel sequence: CAN bytes, then backspaces over them.
-fn cancel_sequence() -> Vec<u8> {
+pub(super) fn cancel_sequence() -> Vec<u8> {
     let mut bytes = vec![CAN; CANCEL_LENGTH];
     bytes.extend_from_slice(&[BS; CANCEL_LENGTH]);
     bytes
@@ -316,11 +346,24 @@ pub(super) struct Transfer {
     cancels: usize,
     /// Bytes that came after the transfer ended: the terminal's again.
     leftover: Vec<u8>,
+    /// What the device sent that is not read yet: reading stops while
+    /// `output` holds [`OUTPUT_ROOM`] or more, so a device whose every
+    /// short header asks for a window of data cannot make the session queue
+    /// without end (#135). At most what one read of the line brought.
+    unread: Vec<u8>,
+    /// How much of `unread` is read.
+    unread_at: usize,
 }
+
+/// What a transfer queues for the device before it reads on: a ZMODEM
+/// window, escaped (at most twice its size), and some.
+pub(super) const OUTPUT_ROOM: usize = 32 * 1024;
 
 enum Side {
     Send(Sender),
     Receive(Box<Receiver>),
+    ZmodemSend(Box<zmodem::Sender>),
+    ZmodemReceive(Box<zmodem::Receiver>),
 }
 
 impl Transfer {
@@ -333,7 +376,7 @@ impl Transfer {
                 if paths.is_empty() {
                     return Err(TransferError::NothingToSend);
                 }
-                if paths.len() > 1 && !protocol.batch() {
+                if paths.len() > 1 && !protocol.several() {
                     return Err(TransferError::OneFileOnly(protocol.name()));
                 }
                 let total = paths.len();
@@ -341,10 +384,29 @@ impl Transfer {
                     .iter()
                     .map(|path| SendFile::open(path))
                     .collect::<Result<Vec<_>, _>>()?;
+                let side = if protocol == ModemProtocol::Zmodem {
+                    // Its positions are 32 bits.
+                    if let Some((path, _)) = paths
+                        .iter()
+                        .zip(&files)
+                        .find(|(_, file)| file.size > u64::from(u32::MAX))
+                    {
+                        return Err(file_error(path, "larger than the 4 GiB ZMODEM can send"));
+                    }
+                    Side::ZmodemSend(Box::new(zmodem::Sender::new(files)))
+                } else {
+                    Side::Send(Sender::new(files))
+                };
+                (side, TransferDirection::Send, Some(total))
+            }
+            TransferAction::Receive(to) if protocol == ModemProtocol::Zmodem => {
+                if !to.is_dir() {
+                    return Err(file_error(&to, "not a folder"));
+                }
                 (
-                    Side::Send(Sender::new(files)),
-                    TransferDirection::Send,
-                    Some(total),
+                    Side::ZmodemReceive(Box::new(zmodem::Receiver::new(to, request.resume))),
+                    TransferDirection::Receive,
+                    None,
                 )
             }
             TransferAction::Receive(to) => (
@@ -370,12 +432,16 @@ impl Transfer {
                 blocks: 0,
                 retries: 0,
                 saved: Vec::new(),
+                skipped: Vec::new(),
+                kept: Vec::new(),
             },
             output: Vec::new(),
             changed: true,
             deadline: Instant::now(),
             cancels: 0,
             leftover: Vec::new(),
+            unread: Vec::new(),
+            unread_at: 0,
         })
     }
 
@@ -400,6 +466,8 @@ impl Transfer {
                 receiver.asking_since = now;
                 receiver.ask(self, now);
             }
+            Side::ZmodemSend(sender) => sender.start(self, now),
+            Side::ZmodemReceive(receiver) => receiver.start(self, now),
         }
         self.side = side;
         self.changed = true;
@@ -410,20 +478,45 @@ impl Transfer {
         self.deadline
     }
 
-    /// What the device sent.
+    /// What the device sent: read as far as the room for output allows,
+    /// the rest kept for [`Transfer::read_on`]. The sessions give it more
+    /// only once [`Transfer::wants_input`], so what it keeps is at most one
+    /// read of the line.
     pub(super) fn received(&mut self, bytes: &[u8], now: Instant) {
+        self.unread.drain(..self.unread_at);
+        self.unread_at = 0;
+        self.unread.extend_from_slice(bytes);
+        self.read_on(now);
+    }
+
+    /// Whether all the device sent is read: the session reads the line
+    /// again only then (and once what the transfer said is on its way).
+    pub(super) fn wants_input(&self) -> bool {
+        self.unread_at >= self.unread.len()
+    }
+
+    /// Reads on in what the device sent, until it is all read or the output
+    /// waiting for the device is [`OUTPUT_ROOM`] or more. The session calls
+    /// it once it has written that output.
+    pub(super) fn read_on(&mut self, now: Instant) {
+        if self.wants_input() {
+            return;
+        }
         let mut side = std::mem::replace(&mut self.side, Side::Send(Sender::new(Vec::new())));
-        for (at, &byte) in bytes.iter().enumerate() {
+        while self.unread_at < self.unread.len() && self.output.len() < OUTPUT_ROOM {
             if self.ended() {
-                self.leftover.extend_from_slice(&bytes[at..]);
                 break;
             }
+            let byte = self.unread[self.unread_at];
+            self.unread_at += 1;
             match &mut side {
                 Side::Send(sender) => sender.byte(self, byte, now),
                 Side::Receive(receiver) => receiver.byte(self, byte, now),
+                Side::ZmodemSend(sender) => sender.byte(self, byte, now),
+                Side::ZmodemReceive(receiver) => receiver.byte(self, byte, now),
             }
         }
-        if !self.ended() {
+        if !self.ended() && self.wants_input() {
             if let Side::Receive(receiver) = &mut side {
                 receiver.after_input(self, now);
             }
@@ -441,6 +534,8 @@ impl Transfer {
         match &mut side {
             Side::Send(sender) => sender.timed_out(self, now),
             Side::Receive(receiver) => receiver.timed_out(self, now),
+            Side::ZmodemSend(sender) => sender.timed_out(self, now),
+            Side::ZmodemReceive(receiver) => receiver.timed_out(self, now),
         }
         self.side = side;
         self.close_if_ended();
@@ -453,6 +548,16 @@ impl Transfer {
         }
         self.output.extend(cancel_sequence());
         self.end(TransferState::Cancelled { by_device: false });
+        self.close_if_ended();
+    }
+
+    /// The session gives up on the device (it sends far more than it
+    /// takes): it is told to stop.
+    pub(super) fn give_up(&mut self, reason: impl Into<String>) {
+        if self.ended() {
+            return;
+        }
+        self.fail(reason);
         self.close_if_ended();
     }
 
@@ -473,6 +578,25 @@ impl Transfer {
 
     pub(super) fn ended(&self) -> bool {
         self.status.state.ended()
+    }
+
+    /// A file refused or skipped (ZMODEM); the list stays short.
+    fn skip(&mut self, what: String) {
+        if self.status.skipped.len() < 100 {
+            self.status.skipped.push(what);
+        }
+        self.changed = true;
+    }
+
+    /// What the engine holds of the device's bytes (for the tests).
+    #[cfg(test)]
+    fn held(&self) -> usize {
+        let decoder = match &self.side {
+            Side::ZmodemSend(sender) => sender.held(),
+            Side::ZmodemReceive(receiver) => receiver.held(),
+            Side::Send(_) | Side::Receive(_) => 0,
+        };
+        decoder + self.leftover.capacity()
     }
 
     fn send(&mut self, bytes: &[u8]) {
@@ -526,8 +650,21 @@ impl Transfer {
         if !self.ended() {
             return;
         }
-        if let Side::Receive(receiver) = &mut self.side {
-            receiver.discard_unfinished();
+        // What came after the end is the terminal's.
+        if let Some(rest) = self.unread.get(self.unread_at..) {
+            self.leftover.extend_from_slice(rest);
+        }
+        self.unread.clear();
+        self.unread_at = 0;
+        match &mut self.side {
+            Side::Receive(receiver) => receiver.discard_unfinished(),
+            Side::ZmodemReceive(receiver) => {
+                if let Some(kept) = receiver.discard_unfinished() {
+                    self.status.kept.push(kept);
+                    self.changed = true;
+                }
+            }
+            Side::Send(_) | Side::ZmodemSend(_) => {}
         }
     }
 }

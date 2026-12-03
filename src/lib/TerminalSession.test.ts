@@ -2935,3 +2935,76 @@ describe("a login answered from the credential profile (#131)", () => {
     expect(marker()).toBeNull();
   });
 });
+
+describe("a ZMODEM offer (#135)", () => {
+  const offer = () =>
+    document.querySelector<HTMLElement>("[data-zmodem-offer]");
+  const form = () => document.querySelector<HTMLElement>("[data-modem-form]");
+
+  test("is asked, for this session only, and starts nothing by itself", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await shell.emit("session-zmodem-offer", {
+      id: ID + 1,
+      direction: "receive",
+    });
+    await settle();
+    expect(offer()).toBeNull();
+
+    await shell.emit("session-zmodem-offer", { id: ID, direction: "receive" });
+    await settle();
+    expect(offer()?.dataset.zmodemOffer).toBe("receive");
+    expect(offer()?.textContent).toContain("sz");
+    const started = () =>
+      shell.calls.filter((call) => call.command === "session_transfer_start");
+    expect(started()).toEqual([]);
+
+    // Yes opens the form, set for ZMODEM and the only protocol over SSH;
+    // nothing is received until the user starts it there.
+    offer()!.querySelector<HTMLButtonElement>("[data-zmodem-accept]")!.click();
+    await settle();
+    expect(offer()).toBeNull();
+    expect(form()?.dataset.modemForm).toBe("receive");
+    const protocols = [
+      ...form()!.querySelectorAll<HTMLOptionElement>(
+        "[data-modem-protocol] option",
+      ),
+    ].map((option) => option.value);
+    expect(protocols).toEqual(["zmodem"]);
+    expect(form()!.querySelector("[data-modem-resume]")).not.toBeNull();
+    expect(started()).toEqual([]);
+  });
+
+  test("refused, the device is told to stop", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await shell.emit("session-zmodem-offer", { id: ID, direction: "send" });
+    await settle();
+    expect(offer()?.textContent).toContain("rz");
+    offer()!.querySelector<HTMLButtonElement>("[data-zmodem-refuse]")!.click();
+    await settle();
+    expect(offer()).toBeNull();
+    expect(
+      shell.calls.filter((call) => call.command === "session_zmodem_refuse"),
+    ).toEqual([expect.objectContaining({ args: { id: ID } })]);
+  });
+
+  test("closed by itself (the program is over), the bar goes", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    await shell.emit("session-zmodem-offer", { id: ID, direction: "receive" });
+    await settle();
+    expect(offer()).not.toBeNull();
+    // Another session's offer closing leaves this one.
+    await shell.emit("session-zmodem-offer", { id: ID + 1, direction: null });
+    await settle();
+    expect(offer()).not.toBeNull();
+    await shell.emit("session-zmodem-offer", { id: ID, direction: null });
+    await settle();
+    expect(offer()).toBeNull();
+    // Nothing was refused: the device is not told anything.
+    expect(
+      shell.calls.filter((call) => call.command === "session_zmodem_refuse"),
+    ).toEqual([]);
+  });
+});

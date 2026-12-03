@@ -23,17 +23,17 @@
 use std::future::Future;
 use std::io;
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 use super::login_answer;
-use super::modem::Transfer;
+use super::modem::{cancel_sequence, OfferWatch, Transfer};
 use super::output::Flow;
 use super::{CloseReason, Command, Link, OpenError, SessionEvent, SessionState, TransferError};
 use crate::workspace::{
@@ -541,11 +541,26 @@ pub(super) async fn run(
     }
     let stop = Arc::new(AtomicBool::new(false));
     let (jobs, queued) = std_mpsc::channel();
+    let jobs = Writer {
+        jobs,
+        pending: Arc::new(AtomicUsize::new(0)),
+    };
+    let written = Arc::new(Notify::new());
     let (write_failed_tx, mut write_failed) = mpsc::unbounded_channel();
     let stopping = stop.clone();
+    let done = (jobs.pending.clone(), written.clone());
     let spawned = thread::Builder::new()
         .name(format!("serial writer {port}"))
-        .spawn(move || write_port(writer, &queued, &write_failed_tx, &stopping, finished_tx));
+        .spawn(move || {
+            write_port(
+                writer,
+                &queued,
+                &write_failed_tx,
+                &stopping,
+                &done,
+                finished_tx,
+            );
+        });
     if let Err(error) = spawned {
         // Dropping `output` stops the reader; wait until it let go.
         drop(output);
@@ -558,12 +573,41 @@ pub(super) async fn run(
         port: port.clone(),
         reason: error.to_string(),
     };
-    // An XMODEM or YMODEM transfer (#47): while it runs, what the device
-    // sends is its, and typed input and breaks wait in `held`.
+    // An XMODEM, YMODEM or ZMODEM transfer (#47, #135): while it runs, what
+    // the device sends is its, and typed input and breaks wait in `held`.
     let mut transfer: Option<Box<Transfer>> = None;
+    // A transfer asked for while input was still queued for the port: it
+    // starts once that is written, so nothing typed before it lands in its
+    // stream.
+    let mut starting: Option<Box<Transfer>> = None;
+    // A device's `sz` or `rz` starting, offered to the user (#135).
+    let mut offers = OfferWatch::default();
     let mut held: Vec<Job> = Vec::new();
     let mut login = link.login_watch();
     let reason = loop {
+        if jobs.idle() {
+            if let Some(mut new) = starting.take() {
+                new.start(Instant::now());
+                transfer = Some(new);
+            } else if let Some(running) = &mut transfer {
+                // What it said is written: it reads on in what the device
+                // sent.
+                running.read_on(Instant::now());
+            }
+            if !pump(&mut transfer, &mut held, &jobs, link) {
+                break CloseReason::ClosedLocally;
+            }
+        }
+        // While a transfer runs, what the device sent is taken only once
+        // all it sent before is read and all the transfer said is written:
+        // a device that never takes what it asks for cannot make the
+        // session hold more and more (the reader stops at the window of
+        // flow control).
+        let may_take = transfer
+            .as_ref()
+            .is_none_or(|running| running.wants_input() && jobs.idle());
+        let waiting = !jobs.idle() && (transfer.is_some() || starting.is_some());
+        let offer_due = offers.deadline().map(tokio::time::Instant::from_std);
         let deadline = transfer
             .as_ref()
             .map(|transfer| tokio::time::Instant::from_std(transfer.deadline()));
@@ -586,8 +630,12 @@ pub(super) async fn run(
                 }
             }
             command = link.command() => match command {
-                Command::Write(bytes) if transfer.is_some() => held.push(Job::Write(bytes)),
-                Command::Break if transfer.is_some() => held.push(Job::Break),
+                Command::Write(bytes) if transfer.is_some() || starting.is_some() => {
+                    held.push(Job::Write(bytes));
+                }
+                Command::Break if transfer.is_some() || starting.is_some() => {
+                    held.push(Job::Break);
+                }
                 Command::Write(bytes) => {
                     if let Some(watch) = &mut login {
                         watch.typed(&bytes.bytes);
@@ -597,18 +645,31 @@ pub(super) async fn run(
                 Command::Break => {
                     let _ = jobs.send(Job::Break);
                 }
-                Command::Transfer { transfer: mut new, reply } => {
-                    if transfer.is_some() {
+                Command::Transfer { transfer: new, reply } => {
+                    if transfer.is_some() || starting.is_some() {
                         let _ = reply.send(Err(TransferError::Running));
                     } else {
-                        new.start(Instant::now());
+                        offers.started();
                         let _ = reply.send(Ok(()));
-                        transfer = Some(new);
+                        starting = Some(new);
                     }
                 }
                 Command::CancelTransfer => {
-                    if let Some(transfer) = &mut transfer {
+                    if let Some(mut new) = starting.take() {
+                        // Never started: ended here (the device is told,
+                        // as it may be waiting).
+                        new.cancel();
+                        transfer = Some(new);
+                    } else if let Some(transfer) = &mut transfer {
                         transfer.cancel();
+                    }
+                }
+                Command::RefuseZmodem => {
+                    if transfer.is_none()
+                        && starting.is_none()
+                        && offers.refused(Instant::now())
+                    {
+                        let _ = jobs.send(Job::Write(super::Input::free(cancel_sequence())));
                     }
                 }
                 // A serial line has no window size, and asks nothing.
@@ -619,7 +680,7 @@ pub(super) async fn run(
                 | Command::OpenChannel { .. } => {}
                 Command::Close => break CloseReason::ClosedLocally,
             },
-            read = output.recv() => match read {
+            read = output.recv(), if may_take => match read {
                 Some(Ok(bytes)) => match &mut transfer {
                     Some(transfer) => {
                         // Consumed here: the terminal never sees it.
@@ -630,20 +691,37 @@ pub(super) async fn run(
                         if let Some(watch) = &mut login {
                             watch.output(&bytes, Instant::now());
                         }
+                        let offer = offers.output(&bytes, Instant::now());
                         if !link.forward_counted(bytes) {
                             break CloseReason::ClosedLocally;
+                        }
+                        if offers.take_closed() {
+                            link.report(SessionEvent::ZmodemOfferClosed);
+                        }
+                        if let Some(direction) = offer {
+                            link.report(SessionEvent::ZmodemOffer(direction));
                         }
                     }
                 },
                 Some(Err(error)) => break lost(error),
                 None => break lost(io::Error::other("reading it stopped")),
             },
+            // An open offer closes once the device stayed quiet.
+            () = sleep_until(offer_due), if offer_due.is_some() => {
+                offers.tick(Instant::now());
+                if offers.take_closed() {
+                    link.report(SessionEvent::ZmodemOfferClosed);
+                }
+            }
             () = sleep_until(deadline), if deadline.is_some() => {
                 if let Some(transfer) = &mut transfer {
                     transfer.tick(Instant::now());
                 }
             },
             Some(error) = write_failed.recv() => break lost(error),
+            // The writer finished something: the top of the loop looks
+            // again.
+            () = written.notified(), if waiting => {}
         }
         if !pump(&mut transfer, &mut held, &jobs, link) {
             break CloseReason::ClosedLocally;
@@ -651,6 +729,9 @@ pub(super) async fn run(
     };
     // A transfer cut short by the session's end: the device is told, and
     // a file half received goes.
+    if transfer.is_none() {
+        transfer = starting.take();
+    }
     if let Some(running) = &mut transfer {
         running.cancel();
         let _ = pump(&mut transfer, &mut held, &jobs, link);
@@ -681,7 +762,7 @@ pub(super) async fn run(
 fn pump(
     transfer: &mut Option<Box<Transfer>>,
     held: &mut Vec<Job>,
-    jobs: &std_mpsc::Sender<Job>,
+    jobs: &Writer,
     link: &mut Link,
 ) -> bool {
     let Some(running) = transfer else {
@@ -703,6 +784,26 @@ fn pump(
         let _ = jobs.send(job);
     }
     leftover.is_empty() || link.output(leftover)
+}
+
+/// The queue of the writer thread, and how many of its jobs are not done.
+struct Writer {
+    jobs: std_mpsc::Sender<Job>,
+    pending: Arc<AtomicUsize>,
+}
+
+impl Writer {
+    fn send(&self, job: Job) -> Result<(), std_mpsc::SendError<Job>> {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        self.jobs.send(job).inspect_err(|_| {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+        })
+    }
+
+    /// Whether all that was queued is written.
+    fn idle(&self) -> bool {
+        self.pending.load(Ordering::SeqCst) == 0
+    }
 }
 
 async fn sleep_until(deadline: Option<tokio::time::Instant>) {
@@ -800,6 +901,7 @@ fn write_port(
     queued: &std_mpsc::Receiver<Job>,
     failed: &mpsc::UnboundedSender<io::Error>,
     stop: &AtomicBool,
+    (pending, written): &(Arc<AtomicUsize>, Arc<Notify>),
     _finished: mpsc::Sender<()>,
 ) {
     while let Ok(job) = queued.recv() {
@@ -812,6 +914,8 @@ fn write_port(
             }
             Job::Break => send_break(line.as_mut()),
         };
+        pending.fetch_sub(1, Ordering::SeqCst);
+        written.notify_one();
         if let Err(error) = done {
             let _ = failed.send(error);
             return;

@@ -61,7 +61,10 @@
   import {
     cancelTransfer,
     followTransfers,
+    followZmodemOffers,
     protocolName,
+    protocolsFor,
+    refuseZmodem,
     startTransfer,
     transferEnded,
     baseName,
@@ -559,6 +562,40 @@
 
   /** The XMODEM or YMODEM form asked for from the menu (#47), if open. */
   let transferAsk = $state<"send" | "receive" | null>(null);
+  /** The protocol the form starts with: ZMODEM when the device offered it
+   * (#135) or the session speaks nothing else. */
+  let transferProtocol = $state<ModemProtocol>("xmodem1k");
+  /** A device's `sz` (receive) or `rz` (send) that announced itself and
+   * waits for the user's answer (#135). */
+  let zmodemOffer = $state<"send" | "receive" | null>(null);
+  const transferProtocols = $derived(protocolsFor(session?.transport ?? ""));
+
+  function askTransfer(
+    direction: "send" | "receive",
+    protocol?: ModemProtocol,
+  ) {
+    transferProtocol =
+      protocol ??
+      (transferProtocols.includes("xmodem1k")
+        ? "xmodem1k"
+        : (transferProtocols[0] ?? "zmodem"));
+    transferAsk = direction;
+  }
+
+  /** Takes up the device's offer: the form, set for ZMODEM. */
+  function acceptZmodem() {
+    if (zmodemOffer === null) return;
+    askTransfer(zmodemOffer, "zmodem");
+    zmodemOffer = null;
+  }
+
+  /** Turns the offer down: the device's program is told to stop. */
+  function refuseOffer() {
+    const id = session?.id;
+    zmodemOffer = null;
+    if (id !== undefined) void refuseZmodem(id).catch(() => {});
+    xterm?.focus();
+  }
   /** The serial transfer running on the session, or the last one, until
    * dismissed. */
   let transfer = $state<TransferStatus | null>(null);
@@ -584,22 +621,36 @@
       if (gone) stop();
       else unlisten = stop;
     });
+    let offersUnlisten: (() => void) | null = null;
+    void followZmodemOffers(id, (direction) => {
+      // Closed by itself (the program is over): the bar goes.
+      if (direction === null) zmodemOffer = null;
+      // Not while a transfer or its form is up: the device repeats itself.
+      else if (transferAsk === null && !transferRunning)
+        zmodemOffer = direction;
+    }).then((stop) => {
+      if (gone) stop();
+      else offersUnlisten = stop;
+    });
     return () => {
       gone = true;
       unlisten?.();
       answersUnlisten?.();
+      offersUnlisten?.();
     };
   });
 
   async function beginTransfer(
     protocol: ModemProtocol,
     action: TransferAction,
+    resume: boolean,
   ): Promise<string | null> {
     const id = session?.id;
     if (id === undefined || status.state !== "connected")
       return "The session is no longer connected.";
     try {
-      await startTransfer(id, protocol, action);
+      await startTransfer(id, protocol, action, resume);
+      zmodemOffer = null;
     } catch (reason) {
       return String(reason);
     }
@@ -642,15 +693,29 @@
         const where = first
           ? `: ${status.saved.map(baseName).join(", ")} in ${folder}`
           : "";
-        return `${how} ${status.direction === "send" ? "sent" : "received"} ${files} (${sizeText(status.bytes)})${where}`;
+        return `${how} ${status.direction === "send" ? "sent" : "received"} ${files} (${sizeText(status.bytes)})${where}${skippedText(status)}`;
       }
       case "cancelled":
         return status.state.byDevice
-          ? `${how}: the device cancelled the transfer`
-          : `${how}: transfer cancelled`;
+          ? `${how}: the device cancelled the transfer${keptText(status)}`
+          : `${how}: transfer cancelled${keptText(status)}`;
       case "failed":
-        return `${how}: ${status.state.reason}`;
+        return `${how}: ${status.state.reason}${skippedText(status)}${keptText(status)}`;
     }
+  }
+
+  /** The files a ZMODEM transfer refused or the device skipped. */
+  function skippedText(status: TransferStatus): string {
+    const skipped = status.skipped ?? [];
+    return skipped.length === 0 ? "" : `; skipped ${skipped.join("; ")}`;
+  }
+
+  /** The part files a ZMODEM receive kept to go on with. */
+  function keptText(status: TransferStatus): string {
+    const kept = status.kept ?? [];
+    return kept.length === 0
+      ? ""
+      : `; kept ${kept.map(baseName).join(", ")} to resume`;
   }
 
   /** How far the current file is, from 0 to 1; null: not known. */
@@ -1300,8 +1365,9 @@
         },
       });
     }
-    // XMODEM and YMODEM, on the console port only (#47).
-    if (session?.transport === "serial" && status.state === "connected") {
+    // XMODEM and YMODEM on the console port (#47), ZMODEM there and over
+    // SSH (#135).
+    if (transferProtocols.length > 0 && status.state === "connected") {
       if (transferRunning) {
         list.push({
           id: "cancel-transfer",
@@ -1317,10 +1383,13 @@
           list.push({
             id: `${direction}-file`,
             label: direction === "send" ? "Send file…" : "Receive file…",
-            title: "With XMODEM or YMODEM, over the console line",
+            title:
+              session?.transport === "serial"
+                ? "With XMODEM, YMODEM or ZMODEM, over the console line"
+                : "With ZMODEM: the device's rz or sz",
             attributes: { [`data-${direction}-file`]: "" },
             run: () => {
-              transferAsk = direction;
+              askTransfer(direction);
               back();
             },
           });
@@ -2593,6 +2662,19 @@
         </button>
       </div>
     {/if}
+    {#if zmodemOffer && !transferRunning && status.state === "connected"}
+      <div class="transfer offer" role="alert" data-zmodem-offer={zmodemOffer}>
+        <span class="reason"
+          >{zmodemOffer === "receive"
+            ? "The device started sz to send files with ZMODEM. Receive them?"
+            : "The device started rz to receive files with ZMODEM. Send it files?"}</span
+        >
+        <button data-zmodem-accept onclick={acceptZmodem}
+          >{zmodemOffer === "receive" ? "Receive…" : "Send…"}</button
+        >
+        <button data-zmodem-refuse onclick={refuseOffer}>Refuse</button>
+      </div>
+    {/if}
     {#if transfer}
       <div
         class="transfer"
@@ -2821,6 +2903,8 @@
       <ModemTransfer
         direction={transferAsk}
         target={name}
+        protocols={transferProtocols}
+        initial={transferProtocol}
         onstart={beginTransfer}
         oncancel={() => {
           transferAsk = null;

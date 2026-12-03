@@ -11,8 +11,9 @@ use std::time::Duration;
 
 use enodix_core::credentials::{HostLogin, MemoryStore, Profiles};
 use enodix_core::session::{
-    CloseReason, HostWay, LineOptions, SessionEvents, SessionId, SessionManager, SessionState,
-    SessionTarget, TerminalSize, Transport,
+    CloseReason, HostWay, LineOptions, ModemProtocol, SessionEvents, SessionId, SessionManager,
+    SessionState, SessionTarget, TerminalSize, TransferAction, TransferError, TransferRequest,
+    TransferTimeouts, Transport,
 };
 use enodix_core::workspace::{EnterSends, HostId, LocalEcho, Workspace};
 use support::raw::{RawDevice, DO, ECHO, IAC, WILL};
@@ -84,6 +85,28 @@ async fn a_raw_session_carries_the_bytes_as_they_are_without_negotiating() {
 
     manager.close(id).unwrap();
     while !matches!(next_state(&mut events).await, SessionState::Closed(_)) {}
+}
+
+/// No file transfer over raw TCP (#135): its session is the telnet one,
+/// which holds none.
+#[tokio::test]
+async fn a_raw_session_takes_no_file_transfer() {
+    let (device, manager, id, _events) = raw_session(b"$ ", LineOptions::default()).await;
+    let folder = tempfile::tempdir().unwrap();
+    let refused = manager
+        .start_transfer(
+            id,
+            TransferRequest {
+                protocol: ModemProtocol::Zmodem,
+                action: TransferAction::Receive(folder.path().into()),
+                timeouts: TransferTimeouts::default(),
+                resume: false,
+            },
+        )
+        .await;
+    assert_eq!(refused, Err(TransferError::Unsupported));
+    assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
+    assert_eq!(device.received(), Vec::<u8>::new());
 }
 
 #[tokio::test]

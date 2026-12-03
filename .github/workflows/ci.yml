@@ -114,7 +114,7 @@ jobs:
             printf %s "$ENODIX_TEST_KEYRING_PASSWORD" | gnome-keyring-daemon --unlock --components=secrets >/dev/null &&
             cargo test --workspace --no-fail-fast'
 
-      # XMODEM and YMODEM against the real lrzsz through a relay on a pty: opt
+      # XMODEM, YMODEM and ZMODEM against the real lrzsz through a relay on a pty: opt
       # in (#[ignore]) as it needs both programs, which this job installs.
       - name: Serial transfers against lrzsz
         if: runner.os == 'Linux'
@@ -122,7 +122,7 @@ jobs:
         run: |
           cargo test -p enodix-core --test serial_lrzsz -- --ignored | tee lrzsz.log
           # Un-ignored or renamed tests would run none and stay green.
-          grep -q "test result: ok. 8 passed; 0 failed; 0 ignored" lrzsz.log
+          grep -q "test result: ok. 11 passed; 0 failed; 0 ignored" lrzsz.log
 
       # Off in every other build (the `escape-tests` feature of enodix-core):
       # this test binary starts processes through WMI and names a false

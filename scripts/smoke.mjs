@@ -3219,6 +3219,8 @@ async function main() {
   );
   step("full-screen program output is handled");
 
+  await zmodemOffers({ type, evaluate, screen, screenshot, step });
+
   await inputOrigins({ type, evaluate, mouse, centreOf, devtools, step });
 
   // Resizing the window resizes the remote terminal.
@@ -3364,6 +3366,9 @@ async function main() {
       "hex-view",
       "disconnect",
       "multi-send",
+      // ZMODEM to and from the device's rz and sz (#135).
+      "send-file",
+      "receive-file",
     ])
   ) {
     fail(`the header's menu offers ${JSON.stringify(headerEntries)}`);
@@ -18868,6 +18873,36 @@ async function telnet({
   await until(
     "the telnet host gone from the tree",
     async () => !(await exists(hostRow)),
+  );
+}
+
+/** ZMODEM (#135): a device's `sz` (the test server's shell runs it as a
+ * device of `support::zmodem`) is offered under the terminal, and nothing
+ * starts by itself; Refuse tells the program to stop and its prompt
+ * returns. One offer only: after a refusal none follows for half a minute,
+ * whichever way (the interface tests cover the bar for `rz`). Taking an
+ * offer up opens a native folder or file dialog, which the smoke test
+ * cannot drive: the core's tests cover the transfers themselves. */
+async function zmodemOffers({ type, evaluate, screen, screenshot, step }) {
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${JSON.stringify(selector)})`);
+  // The screen ends at a prompt: the device's program is gone.
+  const atPrompt = async () => (await screen()).trimEnd().endsWith("test-ssh$");
+  await type("sz\r");
+  const offer = `${SHOWN_SESSION} [data-zmodem-offer=receive]`;
+  await until("the offer for sz", () => exists(offer));
+  if (await exists(`${SHOWN_SESSION} [data-transfer]`)) {
+    fail("sz started a transfer by itself");
+  }
+  if (await exists("[data-modem-form]")) {
+    fail("sz opened the transfer form by itself");
+  }
+  await screenshot("zmodem-offer");
+  await mouseClick(evaluate, `${offer} [data-zmodem-refuse]`);
+  await until("the offer for sz gone", async () => !(await exists(offer)));
+  await until("the prompt after refusing sz", atPrompt);
+  step(
+    "a device's sz is offered under the terminal, starts nothing, and Refuse stops it",
   );
 }
 

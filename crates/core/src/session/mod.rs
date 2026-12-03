@@ -514,12 +514,27 @@ pub enum SessionEvent {
     /// connection through one that failed), and empty when the connection
     /// ends. [`SessionManager::forwards`] gives the same list.
     Forwards(Vec<ForwardStatus>),
-    /// How the XMODEM or YMODEM transfer started with
+    /// How the XMODEM, YMODEM or ZMODEM transfer started with
     /// [`SessionManager::start_transfer`] stands: sent as it starts, as
     /// blocks go through, and once when it ends (its state then says how).
     /// While it runs, the device's output goes to the transfer, not to
     /// [`SessionEvent::Output`].
     Transfer(TransferStatus),
+    /// The device started ZMODEM's `sz` (the app would
+    /// [`TransferDirection::Receive`]) or `rz` (it would
+    /// [`TransferDirection::Send`]) on a serial or SSH session with no
+    /// transfer running: its whole announcement, with a right CRC, came in
+    /// the output (#135). Only an offer: nothing happens until the user
+    /// starts the transfer ([`SessionManager::start_transfer`]) or turns
+    /// it down ([`SessionManager::refuse_zmodem`]). No other offer follows
+    /// within 30 seconds of it or of a refusal, as the device's program
+    /// repeats itself.
+    ZmodemOffer(TransferDirection),
+    /// The open [`SessionEvent::ZmodemOffer`] closed by itself: the
+    /// device's program is over (it printed text again, such as its
+    /// prompt) or it went quiet for 15 seconds. Refusing it would send
+    /// nothing now; the window drops it.
+    ZmodemOfferClosed,
     /// A telnet or serial session answered a login question of the device
     /// from the host's credential profile (#131): sent after each answer,
     /// saying which questions were answered so far. Never the secret.
@@ -2586,13 +2601,18 @@ impl SessionManager {
     }
 
     /// Starts sending or receiving files with XMODEM or YMODEM on the
-    /// connected serial session `id` (#47). Its files are opened (or the
-    /// file to receive into created) before it returns: a problem with them
-    /// is the error. From then on, until it ends, the device's output goes
-    /// to the transfer and input written to the session waits; progress
-    /// arrives as [`SessionEvent::Transfer`]. Telnet and SSH sessions
-    /// refuse ([`TransferError::Unsupported`]), and so does a session
-    /// running a transfer already.
+    /// connected serial session `id` (#47), or with ZMODEM on a serial or
+    /// SSH session (#135). Its files are opened (or the file to receive
+    /// into created) before it returns: a problem with them is the error.
+    /// From then on, until it ends, the device's output goes to the
+    /// transfer and input written to the session waits; progress arrives
+    /// as [`SessionEvent::Transfer`]. Other sessions refuse
+    /// ([`TransferError::Unsupported`]), and so does a session running a
+    /// transfer already.
+    ///
+    /// This is the only way a file is written from what a device sends:
+    /// a device's `sz` showing up in the output is only offered
+    /// ([`SessionEvent::ZmodemOffer`]), never acted on.
     pub async fn start_transfer(
         &self,
         id: SessionId,
@@ -2601,7 +2621,14 @@ impl SessionManager {
         let commands = {
             let sessions = self.inner.sessions();
             let entry = sessions.get(&id).ok_or(SessionError::NotFound)?;
-            if entry.target.transport() != Transport::Serial {
+            let supported = match entry.target.transport() {
+                Transport::Serial => true,
+                Transport::Ssh => request.protocol == ModemProtocol::Zmodem,
+                // Raw TCP (#133) is binary-clean but runs in the telnet
+                // loop, which holds no transfer: refused as telnet is.
+                Transport::Telnet | Transport::Raw | Transport::Local => false,
+            };
+            if !supported {
                 return Err(TransferError::Unsupported);
             }
             let session = open_session(&sessions, id)?;
@@ -2626,6 +2653,14 @@ impl SessionManager {
     /// removed, and the terminal gets the line back.
     pub fn cancel_transfer(&self, id: SessionId) -> Result<(), SessionError> {
         self.send(id, Command::CancelTransfer)
+    }
+
+    /// Turns down the ZMODEM transfer session `id` offered
+    /// ([`SessionEvent::ZmodemOffer`]): the device's `sz` or `rz` is sent
+    /// the cancel, so it stops waiting, and the next one is offered again.
+    /// Nothing is sent if no offer is waiting.
+    pub fn refuse_zmodem(&self, id: SessionId) -> Result<(), SessionError> {
+        self.send(id, Command::RefuseZmodem)
     }
 
     /// Closes the session. The `Closed` state follows on its event stream.
@@ -2720,14 +2755,17 @@ enum Command {
         forward_agent: bool,
         reply: tokio::sync::oneshot::Sender<Result<ssh::OpenedChannel, OpenError>>,
     },
-    /// An XMODEM or YMODEM transfer, on a serial line; other transports
-    /// drop the reply.
+    /// A file transfer: XMODEM and YMODEM on a serial line, ZMODEM there
+    /// and on SSH; other transports drop the reply.
     Transfer {
         transfer: Box<modem::Transfer>,
         reply: tokio::sync::oneshot::Sender<Result<(), TransferError>>,
     },
     /// Stops the transfer running, if any.
     CancelTransfer,
+    /// Turns down the ZMODEM transfer the device offered: it is sent the
+    /// cancel, if an offer is waiting.
+    RefuseZmodem,
     Close,
 }
 
@@ -2855,7 +2893,8 @@ impl Link {
                 | Command::Break
                 | Command::OpenChannel { .. }
                 | Command::Transfer { .. }
-                | Command::CancelTransfer => {}
+                | Command::CancelTransfer
+                | Command::RefuseZmodem => {}
             }
         }
     }

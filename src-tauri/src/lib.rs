@@ -70,8 +70,8 @@ use enodix_core::session::{
     LoginAnswered, LoginPrompt, NegotiatedAlgorithms, OpenOptions, OutputOptions, QuestionId,
     ReconnectRefused, Reconnection, SerialParameters, SerialPortInfo, SerialPorts, SerialTarget,
     SessionEvent, SessionId, SessionManager, SessionRecord, SessionRecords, SessionRelays,
-    SessionState, SessionTarget, SshAgent, TerminalSize, TerminalType, TransferRequest,
-    TransferStatus, Transport, TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
+    SessionState, SessionTarget, SshAgent, TerminalSize, TerminalType, TransferDirection,
+    TransferRequest, TransferStatus, Transport, TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
 };
 use enodix_core::steps::StepRuns;
 use enodix_core::template::Variables;
@@ -197,10 +197,16 @@ const PROFILES_CHANGED_EVENT: &str = "profiles-changed";
 const VAULT_CHANGED_EVENT: &str = "vault-changed";
 /// How often the idle lock (#96) looks whether it is time.
 const IDLE_LOCK_CHECK: std::time::Duration = std::time::Duration::from_secs(10);
-/// Told to every window as an XMODEM or YMODEM transfer on a serial
-/// session moves (#47), with the session's id and the transfer's status:
+/// Told to every window as an XMODEM, YMODEM or ZMODEM transfer on a
+/// session moves (#47, #135), with the session's id and the transfer's status:
 /// the window showing the session updates its progress card.
 const TRANSFER_EVENT: &str = "session-transfer";
+/// Told to every window when a device's ZMODEM `sz` or `rz` announced
+/// itself on a session (#135), with the session's id and the direction the
+/// app would take: the window showing it offers the transfer. A `null`
+/// direction says the offer closed by itself (the device's program is
+/// over): the window drops it.
+const ZMODEM_OFFER_EVENT: &str = "session-zmodem-offer";
 /// Told to every window when a telnet or serial session answered a login
 /// question of its device from the credential profile (#131), with the
 /// session's id and what was answered (never the secret): the window
@@ -219,6 +225,14 @@ struct LoginAnsweredMessage {
 struct TransferMessage {
     id: u64,
     status: TransferStatus,
+}
+
+/// A ZMODEM offer, as [`ZMODEM_OFFER_EVENT`] carries it.
+#[derive(Clone, Serialize)]
+struct ZmodemOfferMessage {
+    id: u64,
+    /// `None` once the offer closed.
+    direction: Option<TransferDirection>,
 }
 
 /// The main window's label; a detached run window's is this prefix and
@@ -4039,6 +4053,22 @@ impl Consumer for Channels {
                 let _ = self.app.emit(TRANSFER_EVENT, message);
                 Ok(())
             }
+            SessionEvent::ZmodemOffer(direction) => {
+                let message = ZmodemOfferMessage {
+                    id: self.session.0,
+                    direction: Some(direction),
+                };
+                let _ = self.app.emit(ZMODEM_OFFER_EVENT, message);
+                Ok(())
+            }
+            SessionEvent::ZmodemOfferClosed => {
+                let message = ZmodemOfferMessage {
+                    id: self.session.0,
+                    direction: None,
+                };
+                let _ = self.app.emit(ZMODEM_OFFER_EVENT, message);
+                Ok(())
+            }
             SessionEvent::LoginAnswered(answered) => {
                 let message = LoginAnsweredMessage {
                     id: self.session.0,
@@ -5097,7 +5127,8 @@ fn session_break(manager: State<'_, SessionManager>, id: u64) -> Result<(), Stri
         .map_err(|error| error.to_string())
 }
 
-/// Starts an XMODEM or YMODEM transfer on the serial session `id` (#47);
+/// Starts an XMODEM or YMODEM transfer on the serial session `id` (#47), or
+/// a ZMODEM one on a serial or SSH session (#135);
 /// its progress arrives as `session-transfer` events.
 #[tauri::command]
 async fn session_transfer_start(
@@ -5116,6 +5147,15 @@ async fn session_transfer_start(
 fn session_transfer_cancel(manager: State<'_, SessionManager>, id: u64) -> Result<(), String> {
     manager
         .cancel_transfer(SessionId(id))
+        .map_err(|error| error.to_string())
+}
+
+/// Turns down the ZMODEM transfer the session `id` offered (#135): the
+/// device's `sz` or `rz` is told to stop.
+#[tauri::command]
+fn session_zmodem_refuse(manager: State<'_, SessionManager>, id: u64) -> Result<(), String> {
+    manager
+        .refuse_zmodem(SessionId(id))
         .map_err(|error| error.to_string())
 }
 
@@ -6415,6 +6455,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_break,
             session_transfer_start,
             session_transfer_cancel,
+            session_zmodem_refuse,
             session_forwards,
             forwards_list,
             forward_stop,

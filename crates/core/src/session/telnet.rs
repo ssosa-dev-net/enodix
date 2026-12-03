@@ -273,7 +273,8 @@ pub(super) async fn run(
                 | Command::AgentForwarding(_)
                 | Command::OpenChannel { .. }
                 | Command::Transfer { .. }
-                | Command::CancelTransfer => {}
+                | Command::CancelTransfer
+                | Command::RefuseZmodem => {}
                 Command::Close => break CloseReason::ClosedLocally,
             },
             // Output is read only while the consumer is less than a window

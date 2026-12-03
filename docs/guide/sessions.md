@@ -838,21 +838,25 @@ font and scrollback as any session, and follows the pane's size.
 ## Files over the console line
 
 A serial session can send a file to the device, or receive one from it, with
-XMODEM or YMODEM: the way to load an image into a router's ROMMON or a
-switch's boot loader when the network is not up yet. **Send file…** and
-**Receive file…** are in the session's menu while it is connected.
+XMODEM, YMODEM or ZMODEM: the way to load an image into a router's ROMMON or
+a switch's boot loader when the network is not up yet. **Send file…** and
+**Receive file…** are in the session's menu while it is connected. An SSH
+session speaks ZMODEM too (see [ZMODEM](#zmodem) below).
 
 1. Pick the protocol. **XMODEM-1K** (1 KiB blocks with a CRC) is what most
    boot loaders take; **XMODEM-CRC** and **XMODEM** (128-byte blocks, with a
    CRC or a plain checksum) are for older devices; **YMODEM** sends each
-   file's name and size, and several files at once.
-2. Choose the file to send (several for YMODEM), or where to receive: a
-   file name for XMODEM, which sends no name, or a folder for YMODEM.
+   file's name and size, and several files at once; **ZMODEM** is what `sz`
+   and `rz` speak on Linux-based devices.
+2. Choose the file to send (several for YMODEM and ZMODEM), or where to
+   receive: a file name for XMODEM, which sends no name, or a folder for
+   YMODEM and ZMODEM.
 3. Sending, start the device's receive first (for example `xmodem -c` or
    `copy xmodem: flash:`), then **Start**. Receiving, **Start** first, then
    the device's send. A device waiting to receive asks every few seconds,
    and until you press **Start** the terminal shows what it asks with: a
-   run of `C`s is normal.
+   run of `C`s is normal. With ZMODEM the device always goes first (its
+   `rz` or `sz`), and the session offers the transfer: see [ZMODEM](#zmodem).
 
 A bar under the terminal shows the file, the bytes moved, the blocks and the
 retries, and has **Cancel**, which tells the device to stop as the protocol
@@ -882,8 +886,55 @@ and what you typed meanwhile goes out then.
   file that exists replaces it only once the transfer completes (it is
   written as `.<name>.part` beside it meanwhile). A YMODEM file that ends
   before the size its header gave is not kept.
-- ZMODEM and Kermit are not supported, nor transfers over telnet or SSH (use
-  the [Files tab](files.md) for SSH hosts).
+- Kermit is not supported, nor transfers over telnet. Over SSH only ZMODEM
+  runs (the [Files tab](files.md) moves files on SSH hosts without it).
+
+### ZMODEM
+
+ZMODEM is what `sz` (send) and `rz` (receive) speak, from lrzsz, on
+Linux-based network devices, servers and many terminal servers. It works on
+serial and SSH sessions, sends any number of files with their names and
+sizes, checks each piece with a 32-bit CRC, and goes on where it stopped.
+
+- **The device starts it.** Type `sz config.txt` on the device to get a
+  file, or `rz` to give it one. The session notices the program starting
+  and asks under the terminal: *The device started sz to send files with
+  ZMODEM. Receive them?* **Receive…** (or **Send…**) opens the form set
+  for ZMODEM, where you choose the folder or the files and press **Start**;
+  **Refuse** tells the device's program to stop. Nothing is written before
+  you press Start: a device cannot make the app save a file by itself.
+  Only the program's full announcement makes the offer, not stray bytes
+  that look like a part of it, and no other offer follows for half a
+  minute (nor after you refuse one). Once the program is over (the
+  device prints its prompt again, or stays quiet for 15 seconds), the
+  question goes away by itself, and nothing more is sent to the device.
+- **Or start from the menu.** **Send file…** or **Receive file…** with
+  ZMODEM works too, once `rz` or `sz` runs on the device: what you type is
+  held while a transfer runs, so start the device's program first.
+- **File names stay in the folder.** A name the device gives is used only
+  if it is a plain file name: one with a folder in it (`/`, `\`, `..`), a
+  drive (`C:`), a Windows device name (`NUL`, `COM1`), control characters
+  or `<>:"|?*`, invisible characters (such as one that turns text right to
+  left, so that `exe.pdf` shows), a trailing dot or blank, or more than
+  236 bytes is skipped, and the bar lists it; the other files still
+  come. A file never replaces one already there: `config.txt` becomes
+  `config (2).txt`. A device that asks to run a command on your computer
+  (ZMODEM can) has the transfer cancelled.
+- **Resuming.** Sending, a device that already has the start of the file
+  (`rz` with resume) is sent the rest only. Receiving, tick **Keep a file
+  cut short, and go on with it the next time it is sent**: a file cut short
+  is then kept as `.<name>.<key>.part` in the folder (the key stands for
+  the size and date the device gave), and the next receive with the box
+  ticked of the same name, size and date asks the device for the rest. A
+  file of that name with another size or date starts afresh, and the part
+  file is left alone. Without the box, a file cut short is removed and a
+  part file left from before is not touched.
+- **Damage and timeouts.** A damaged piece makes the app ask for the file
+  again from where it stands, up to 10 times in a row; a device that
+  stops for 10 seconds at a time, or does not start within a minute, ends
+  it with the reason. **Cancel** sends the device the cancel bytes.
+- **Limits.** Files of up to 4 GiB (ZMODEM's own). Not over telnet or
+  raw TCP sessions.
 
 ## Agent forwarding
 

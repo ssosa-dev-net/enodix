@@ -165,8 +165,12 @@ it, and the terminals in tabs and split panes.
   devices and a folder on this computer, then shows a pre-flight list and a
   per-host result; each host's file goes into a folder of its name.
 - **Send file… / Receive file…** in a connected serial session's menu move a
-  file over the console line with XMODEM or YMODEM; a bar under its terminal
-  shows the progress and has Cancel ([Sessions](sessions.md#files-over-the-console-line)).
+  file over the console line with XMODEM, YMODEM or ZMODEM, and in an SSH
+  session's with ZMODEM (telnet, raw TCP and local sessions have neither
+  entry); a bar under its terminal shows the progress and has
+  Cancel ([Sessions](sessions.md#files-over-the-console-line)). When the
+  device starts `sz` or `rz`, a bar under the terminal offers the transfer:
+  **Receive…** or **Send…**, or **Refuse** ([ZMODEM](sessions.md#zmodem)).
 - **Files tab**: an SSH host's files, titled "Files" and the host's name,
   opened from the host's details sheet, the tree's context menu, and a
   session's menu or its tab's menu. It lives in the main window only: from
