@@ -3079,7 +3079,11 @@ Part 1 of #133. Part 2 (telnet over TLS) is the next section.
   (16 MiB, argument files) or `MAX_PROGRAM` (512 MiB), by its length and
   again while reading; only `is_file()` paths are hashed (no devices,
   pipes). Known false refusals (documented in the user guide, with the
-  wrap-in-a-script workaround): `pod/%h`, a CIDR, `host:/x`, `~/...`. Words (`user@bastion`, `%h:%p`, `[%h]:%p`, `a,b`,
+  wrap-in-a-script workaround): `pod/%h`, a CIDR, `host:x/y` (`host:/x`
+  on Windows), `~/...`. A drive colon (Windows only) is one letter alone
+  at the piece's start or after `-X`; elsewhere every `:` cuts, so
+  `--config:/etc/x` names `/etc/x` on Unix. The drive-relative program
+  check is Windows only too. Words (`user@bastion`, `%h:%p`, `[%h]:%p`, `a,b`,
   `proxy:1080`, `TCP:%h:%p`, `portNumber=%p`) give nothing. `fingerprint`
   (blocking thread) then hashes the program, refuses an argument in which
   a refused folder appears as a whole folder (`holds_folder`: the match

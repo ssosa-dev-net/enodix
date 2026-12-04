@@ -530,7 +530,8 @@ fn refuse_program_text(program: &str) -> Result<(), String> {
             "the program {program} is on a network share or a device path, which is never opened: install it on this computer"
         ));
     }
-    if !Path::new(program).is_absolute() && program.contains(':') {
+    // Windows only: elsewhere `:` is a plain character of a file name.
+    if cfg!(windows) && !Path::new(program).is_absolute() && program.contains(':') {
         return Err(format!(
             "the program {program} holds a `:` without being a full path (`C:relay` is read against that drive's current folder, and `C:COM1` is a device): write its full path, or a bare name found on the PATH"
         ));
@@ -600,8 +601,23 @@ fn arg_paths(arg: &str) -> Result<Vec<&str>, String> {
         let mut end = arg.len();
         for (at, c) in rest.char_indices() {
             let at = start + at;
-            let drive_colon =
-                c == ':' && at > 0 && bytes[at - 1].is_ascii_alphabetic() && is_sep(at + 1);
+            // A drive letter's `:` (Windows only): one letter, alone at the
+            // piece's start or after an option's dashes and one glued
+            // letter (`C:\x`, `-FC:\x`), then a separator. `--config:/x`
+            // and `host:/x` are cut there.
+            let drive_colon = cfg!(windows)
+                && c == ':'
+                && at > start
+                && bytes[at - 1].is_ascii_alphabetic()
+                && is_sep(at + 1)
+                && {
+                    let before = &arg[start..at - 1];
+                    let option = before.trim_start_matches('-');
+                    option.is_empty()
+                        || (option.len() < before.len()
+                            && option.len() == 1
+                            && option.as_bytes()[0].is_ascii_alphabetic())
+                };
             if matches!(c, '=' | '@' | ',') || (c == ':' && !drive_colon) {
                 end = at;
                 break;
@@ -1411,10 +1427,15 @@ mod tests {
 
     #[test]
     fn words_quotes_and_percent_sequences() {
+        // A full path with a space, as this system writes one.
+        let program = if cfg!(windows) {
+            r"C:\Program Files\x\relay.exe"
+        } else {
+            "/opt/relay tools/relay"
+        };
         let spec =
-            ProxyCommandSpec::parse(r#"  "C:\Program Files\x\relay.exe" -W %h:%p 'a b' %%  "#)
-                .unwrap();
-        assert_eq!(spec.program, r"C:\Program Files\x\relay.exe");
+            ProxyCommandSpec::parse(&format!(r#"  "{program}" -W %h:%p 'a b' %%  "#)).unwrap();
+        assert_eq!(spec.program, program);
         assert_eq!(spec.args, ["-W", "%h:%p", "a b", "%%"]);
         assert_eq!(
             spec.substitute("r1.example", 22, Some("admin")).unwrap(),
@@ -1422,7 +1443,7 @@ mod tests {
         );
         assert_eq!(
             spec.to_string(),
-            r#""C:\Program Files\x\relay.exe" -W %h:%p "a b" %%"#
+            format!(r#""{program}" -W %h:%p "a b" %%"#)
         );
         assert_eq!(ProxyCommandSpec::parse(&spec.to_string()).unwrap(), spec);
     }
@@ -1681,12 +1702,29 @@ mod tests {
             // way around: a script at an absolute path).
             "pod/%h",
             "10.0.0.0/8",
-            "host:/x",
             "host:x/y",
         ] {
             let refused = arg_paths(arg).unwrap_err();
             assert!(refused.contains("absolute path"), "{arg}: {refused}");
             assert!(ProxyCommandSpec::parse(&format!("relay {arg}")).is_err());
+        }
+        // `host:/x` names `/x`: absolute elsewhere, relative to the drive
+        // on Windows.
+        if cfg!(windows) {
+            assert!(arg_paths("host:/x").is_err());
+        } else {
+            assert_eq!(arg_paths("host:/x"), Ok(vec!["/x"]));
+        }
+        // An option glued to an absolute path with `:` names that path, on
+        // either system; a drive letter is one letter, alone.
+        if cfg!(windows) {
+            assert_eq!(arg_paths(r"--config:C:\x\y"), Ok(vec![r"C:\x\y"]));
+            assert_eq!(arg_paths(r"-FC:\x\y"), Ok(vec![r"C:\x\y"]));
+            assert_eq!(arg_paths(r"C:\x\y"), Ok(vec![r"C:\x\y"]));
+            assert!(arg_paths("--config:/x").is_err());
+        } else {
+            assert_eq!(arg_paths("--config:/etc/x"), Ok(vec!["/etc/x"]));
+            assert_eq!(arg_paths("TCP:/run/x.sock"), Ok(vec!["/run/x.sock"]));
         }
     }
 
@@ -1831,17 +1869,22 @@ mod tests {
 
     /// A drive-relative program (`C:relay`, read against that drive's
     /// current folder; `C:COM1`, a device) is refused from its text; a
-    /// full path and a bare name are not.
+    /// full path and a bare name are not. Windows only: elsewhere `:` is
+    /// a plain character of a name.
     #[test]
     fn a_drive_relative_program_is_refused() {
         for program in ["C:relay", "C:relay.exe", "C:COM1", "c:nul", "relay:x"] {
-            let refused = refuse_program_text(program).unwrap_err();
-            assert!(refused.contains("holds a `:`"), "{program}: {refused}");
-            assert!(resolve_program(program).is_err(), "{program}");
-            assert!(
-                ProxyCommandSpec::parse(&format!("{program} %h %p")).is_err(),
-                "{program}"
-            );
+            if cfg!(windows) {
+                let refused = refuse_program_text(program).unwrap_err();
+                assert!(refused.contains("holds a `:`"), "{program}: {refused}");
+                assert!(resolve_program(program).is_err(), "{program}");
+                assert!(
+                    ProxyCommandSpec::parse(&format!("{program} %h %p")).is_err(),
+                    "{program}"
+                );
+            } else {
+                assert_eq!(refuse_program_text(program), Ok(()), "{program}");
+            }
         }
         assert!(ProxyCommandSpec::parse("ssh -W %h:%p bastion").is_ok());
         if cfg!(windows) {

@@ -872,7 +872,7 @@ are not meant as paths are refused as relative ones:
 
 - `kubectl exec pod/%h` (a resource name with a `/`);
 - a network in CIDR form, such as `10.0.0.0/8`;
-- an scp-style `host:/x` or `host:x/y`;
+- an scp-style `host:x/y` (and, on Windows, `host:/x`);
 - `~/.ssh/...` and any other path starting with `~`.
 
 For these, put the call in a script at an absolute path outside the
