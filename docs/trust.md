@@ -844,7 +844,8 @@ anything. So:
   and its arguments itself, quotes kept whole, no escapes, and refuses
   `| & ; < > ( ) $` `` ` `` `^ !`, line breaks and control characters, a
   `%` sequence other than `%h`, `%p`, `%r` and `%%`, and a program written
-  as a relative path. The host, port and user put in for `%h`, `%p` and
+  as a relative path (a drive-relative `C:relay` included: a `:` in a
+  program that is not a full path is refused). The host, port and user put in for `%h`, `%p` and
   `%r` stay one argument each and must be plain ASCII from a short list
   (a host: letters, digits and `. _ : [ ] -`; a port: digits; a user:
   letters, digits and `. _ @ -`), so that nothing turns into a quote, a

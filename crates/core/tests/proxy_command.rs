@@ -441,6 +441,46 @@ async fn a_changed_command_asks_again() {
     assert_eq!(server.logins(), 0);
 }
 
+/// One plain argument added anywhere to an approved command (as the smoke
+/// test's `--again`) is another command: asked about, and never run on
+/// Cancel.
+#[tokio::test]
+async fn one_added_argument_asks_again_and_never_runs_on_cancel() {
+    let server = TestSshServer::start().await;
+    trust(&server);
+    let temp = TempDir::new().unwrap();
+    let pid_file = temp.path().join("relay.pid");
+    let approved = format!("--pid-file \"{}\"", pid_file.display());
+    let approvals = Approvals::in_memory();
+    approvals
+        .approve_proxy_command(key_of(&command(&approved)))
+        .unwrap();
+    let changed = format!("{approved} --linger");
+    let (_temp, workspace) = workspace(&[("r1.yaml", device_host(&server, &setting(&changed)))]);
+    let store = store(&workspace);
+    let target = Profiles::new(&store, &workspace)
+        .profile_target(&HostId::new("r1.yaml"))
+        .unwrap();
+    let manager = manager(&approvals);
+    let (id, mut events) = open(&manager, target).await;
+    let question = next_host_key_question(&mut events).await;
+    let asked = question.proxy_command.as_ref().unwrap();
+    assert!(asked.args.iter().any(|arg| arg == "--linger"), "{asked:?}");
+    assert!(
+        !pid_file.exists(),
+        "the changed command ran before the answer"
+    );
+    manager
+        .decide_host_key_question(id, question.id, HostKeyDecision::Cancel)
+        .unwrap();
+    assert_eq!(
+        proxy_failure(&failure(&mut events).await),
+        ProxyFailure::CommandDenied
+    );
+    assert!(!pid_file.exists(), "the changed command ran on Cancel");
+    assert_eq!(server.logins(), 0);
+}
+
 /// An approval covers the program's bytes, not only its path: a program
 /// replaced at the same path after "Always run" asks again in a terminal,
 /// and never runs where nobody is asked.

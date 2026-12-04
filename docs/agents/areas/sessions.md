@@ -3066,8 +3066,12 @@ Part 1 of #133. Part 2 (telnet over TLS) is the next section.
   on Windows, `NUL` for `/dev/null`), or an absolute one naming a Windows
   device (`device_name`: `CON PRN AUX NUL COM0-9 LPT0-9 CONIN$ CONOUT$`,
   superscript digits too, any extension; Windows only); it returns the
-  absolute pieces. `refuse_program_text` does the network and device
-  checks for the program. Refused folders that are network or device
+  absolute pieces. `refuse_program_text` does the network, device and
+  drive-relative (`:` in a program that is not absolute: `C:relay`,
+  `C:COM1`) checks for the program. The smoke's changed-command step waits
+  for live reload to show `--again` in the details before opening (it once
+  opened the still-approved command, a race), and `askedToRun` fails at
+  once if the relay starts before the card. Refused folders that are network or device
   paths (a workspace `log_folder` of `\\server\s`) are kept as text by
   `app_folder` (`text_only`), never canonicalized; `inside` compares
   `comparable` text a whole folder at a time (`\\?\UNC\x` read as

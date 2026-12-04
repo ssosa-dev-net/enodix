@@ -530,6 +530,11 @@ fn refuse_program_text(program: &str) -> Result<(), String> {
             "the program {program} is on a network share or a device path, which is never opened: install it on this computer"
         ));
     }
+    if !Path::new(program).is_absolute() && program.contains(':') {
+        return Err(format!(
+            "the program {program} holds a `:` without being a full path (`C:relay` is read against that drive's current folder, and `C:COM1` is a device): write its full path, or a bare name found on the PATH"
+        ));
+    }
     if let Some(device) = device_name(program) {
         return Err(format!(
             "the program {program} names the Windows device {device}, which is never opened"
@@ -1822,6 +1827,28 @@ mod tests {
         drop(file);
         let (_, files) = fingerprint(&program, &[fits.display().to_string()], &[]).unwrap();
         assert_eq!(files.len(), 1);
+    }
+
+    /// A drive-relative program (`C:relay`, read against that drive's
+    /// current folder; `C:COM1`, a device) is refused from its text; a
+    /// full path and a bare name are not.
+    #[test]
+    fn a_drive_relative_program_is_refused() {
+        for program in ["C:relay", "C:relay.exe", "C:COM1", "c:nul", "relay:x"] {
+            let refused = refuse_program_text(program).unwrap_err();
+            assert!(refused.contains("holds a `:`"), "{program}: {refused}");
+            assert!(resolve_program(program).is_err(), "{program}");
+            assert!(
+                ProxyCommandSpec::parse(&format!("{program} %h %p")).is_err(),
+                "{program}"
+            );
+        }
+        assert!(ProxyCommandSpec::parse("ssh -W %h:%p bastion").is_ok());
+        if cfg!(windows) {
+            assert!(ProxyCommandSpec::parse(r"C:\Tools\relay.exe %h %p").is_ok());
+        } else {
+            assert!(ProxyCommandSpec::parse("/usr/bin/nc %h %p").is_ok());
+        }
     }
 
     /// The relative-path refusal says what to write instead.

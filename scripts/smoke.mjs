@@ -20348,11 +20348,22 @@ async function telnet({
       ? readFileSync(relayLog, "utf8").split("\n").filter(Boolean)
       : [];
   const commandCard = `${SHOWN_SESSION} [data-proxy-command]`;
+  // Asked about before anything runs: a relay start while waiting for the
+  // card is a command run without asking.
   const askedToRun = async () => {
+    const startedBefore = relayStarts().length;
     await doubleClick(hostRow);
-    await until("the proxy command card, its buttons ready", () =>
-      exists(`${commandCard} [data-decision=cancel]:not(:disabled)`),
+    await until(
+      "the proxy command card, its buttons ready",
+      async () =>
+        relayStarts().length !== startedBefore ||
+        exists(`${commandCard} [data-decision=cancel]:not(:disabled)`),
     );
+    if (relayStarts().length !== startedBefore) {
+      fail(
+        `the proxy command ran without asking: ${relayStarts().slice(startedBefore)}`,
+      );
+    }
     const program = (
       await text(`${commandCard} [data-proxy-command-program]`)
     ).trim();
@@ -20433,7 +20444,22 @@ async function telnet({
   // Changed (another argument): asked again, and Cancel runs nothing.
   const startedBefore = relayStarts().length;
   writeFileSync(hostFile, relayHost(" --again"));
+  // Opened only once live reload has read the changed file: before that,
+  // the host is still the approved command, which rightly runs.
+  await mouseClick(evaluate, hostRow);
+  await showDetails(evaluate);
+  await until("the changed proxy command in the host's details", async () =>
+    (await text(".side [data-details-proxy]")).includes("--again"),
+  );
   await askedToRun();
+  const changedArgs = await evaluate(
+    `[...document.querySelectorAll(${JSON.stringify(`${commandCard} [data-proxy-command-arg]`)})].map((arg) => arg.textContent)`,
+  );
+  if (!changedArgs.includes("--again")) {
+    fail(
+      `the card for the changed command shows ${JSON.stringify(changedArgs)}`,
+    );
+  }
   await mouseClick(evaluate, `${commandCard} [data-decision=cancel]`);
   await until("the session refused for the changed proxy command", async () =>
     (await text(`${SHOWN_SESSION} [data-session-ended]`)).includes(
