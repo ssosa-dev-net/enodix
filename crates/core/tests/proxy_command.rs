@@ -684,6 +684,44 @@ fn network_and_relative_paths_are_refused_from_the_text() {
         .is_some());
 }
 
+/// A workspace whose `log_folder` is on a share (`\\server\share`) never
+/// makes the app look at it while checking a command against the
+/// workspace's folders: looking would send this user's Windows login to
+/// the server the workspace's writer named. The share here does not
+/// exist, so a look would take seconds; the host opens at once.
+#[tokio::test]
+async fn a_log_folder_on_a_share_is_never_looked_at() {
+    let server = TestSshServer::start().await;
+    trust(&server);
+    let (_temp, workspace) = workspace(&[
+        (
+            "_workspace.yaml",
+            "log_folder: '\\\\example.invalid\\s'\n".to_owned(),
+        ),
+        ("r1.yaml", device_host(&server, &setting(""))),
+    ]);
+    assert_eq!(
+        workspace.suggested_log_folder().as_deref(),
+        Some(r"\\example.invalid\s")
+    );
+    let store = store(&workspace);
+    let approvals = Approvals::in_memory();
+    approvals
+        .approve_proxy_command(key_of(&command("")))
+        .unwrap();
+    let target = Profiles::new(&store, &workspace)
+        .profile_target(&HostId::new("r1.yaml"))
+        .unwrap();
+    let manager = manager(&approvals);
+
+    let started = std::time::Instant::now();
+    let (_id, mut events) = open(&manager, target).await;
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(1), "took {took:?}");
+    assert_eq!(server.logins(), 1);
+}
+
 /// The command starts in a folder of its own (the home folder; on Windows
 /// the temporary one if home is in the workspace), never the app's current
 /// folder, which may be the workspace: what it loads by a relative name is

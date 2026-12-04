@@ -635,7 +635,10 @@ Both are in **Preferences → Session logs**, and are per computer.
   app's own folder (`logs` in its local data folder). Logs are kept below it,
   in a folder per workspace.
 - A workspace can **suggest** a log folder with a `log_folder` line in its
-  `_workspace.yaml` (a full path). Logs can hold secrets, so a folder a
+  `_workspace.yaml` (a full path on this computer: a network share such as
+  `\\server\logs` is refused, as merely looking at it would send your
+  Windows login to that server; set a share as your own folder in
+  Preferences instead). Logs can hold secrets, so a folder a
   workspace chose is not used until you say yes: Preferences shows the
   suggestion with **Use this folder**, and your yes is for that workspace and
   that exact path (a changed path asks again). Your own folder always wins.
@@ -849,16 +852,35 @@ inside the workspace's folder (or its suggested log folder), an argument
 naming a path there (a script for an interpreter), and a batch file
 (`.bat`, `.cmd`, which run through `cmd.exe`) are refused. A path in an
 argument must be absolute (`-F C:\Users\me\.ssh\relay_config`, not
-`-F .ssh\relay_config` or `-F ~/.ssh/relay_config`), and a program or path
-on a network share (`\\server\share\...`) is refused without being opened:
-install it on this computer. A file an argument names (a script, a CA file,
-a key) is hashed into the approval, so when that file changes the app asks
-again, and jobs, config backups and script tunnels fail on that host until
-you approve the command again. A value put in
+`-F .ssh\relay_config` or `-F ~/.ssh/relay_config`: `~` is not expanded, so
+write `C:\Users\me\.ssh\id_ed25519`; on Windows write `NUL`, not
+`/dev/null`). A program or path on a network share (`\\server\share\...`)
+is refused without being opened: install it on this computer. So is a path
+naming a Windows device (`COM1`, `LPT1`, `CON`, `PRN`, `AUX`, `NUL`, with
+or without an extension), which would open the device; a bare `NUL`
+argument is fine. A file an argument names (a script, a CA file, a key) is
+hashed into the approval, so when that file changes the app asks again,
+and jobs, config backups and script tunnels fail on that host until you
+approve the command again. Such a file may be up to 16 MiB. A value put in
 for `%h`, `%p` or `%r` must be plain ASCII (a host: letters, digits and
 `. _ : [ ] -`; a port: digits; a user: letters, digits and `. _ @ -`) and
 must not start an argument with `-`; any other is refused rather than
 passed on.
+
+The app reads a path from an argument's text alone, so a few arguments that
+are not meant as paths are refused as relative ones:
+
+- `kubectl exec pod/%h` (a resource name with a `/`);
+- a network in CIDR form, such as `10.0.0.0/8`;
+- an scp-style `host:/x` or `host:x/y`;
+- `~/.ssh/...` and any other path starting with `~`.
+
+For these, put the call in a script at an absolute path outside the
+workspace and name that script in the proxy command, such as
+`powershell -NoProfile -File C:\Users\me\bin\relay.ps1 %h %p` (or, on
+Linux and macOS, an executable script as the program itself). The script
+is hashed into the approval like any file an argument names, so editing it
+asks again.
 
 A workspace's writer chooses the command, and it runs as you, so it runs
 only once you approve it on this computer. The first time, the session's

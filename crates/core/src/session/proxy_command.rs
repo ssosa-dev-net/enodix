@@ -144,11 +144,7 @@ impl ProxyCommandSpec {
                     .into(),
             );
         }
-        if is_network_path(&program) {
-            return Err(format!(
-                "the proxy command's program `{program}` is on a network share or a device path, which is never opened: install it on this computer"
-            ));
-        }
+        refuse_program_text(&program)?;
         if !Path::new(&program).is_absolute() && program.contains(['/', '\\']) {
             return Err(format!(
                 "the proxy command's program `{program}` is a relative path: write its full path, or a bare name found on the PATH"
@@ -442,28 +438,42 @@ fn real_path(path: &Path, base: &Path) -> PathBuf {
 }
 
 /// The first of `folders` (as real paths, also one not made yet) that
-/// `real` is in.
+/// `real` is in, compared as [`comparable`] text, a whole folder at a
+/// time (`c:/wsx` is not in `c:/ws`).
 fn inside(real: &Path, folders: &[PathBuf]) -> Option<PathBuf> {
+    let real = comparable(&real.display().to_string());
     folders
         .iter()
         .map(|folder| app_folder(folder))
-        .find(|folder| real.starts_with(folder))
+        .find(|folder| {
+            let folder = comparable(&folder.display().to_string());
+            real.strip_prefix(folder.trim_end_matches('/'))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
 }
 
 /// The real path of one of the app's own folders (the workspace's), a
 /// relative one read against the app's current folder, as the app reads it.
+/// A network or device path (a workspace's `log_folder` of
+/// `\\server\share`) is kept as written and never looked at: looking
+/// would send this user's Windows login to that server.
 fn app_folder(folder: &Path) -> PathBuf {
+    if text_only(&folder.display().to_string()) {
+        return folder.to_path_buf();
+    }
     real_path(folder, &std::env::current_dir().unwrap_or_default())
 }
 
 /// `text` as paths are compared in arguments: `/` for `\`, the `\\?\`
-/// prefix of a real path dropped, and in lower case on Windows (whose
-/// file names ignore case).
+/// prefix of a real path dropped (`\\?\UNC\server` read as
+/// `\\server`), and in lower case on Windows (whose file names ignore
+/// case).
 fn comparable(text: &str) -> String {
-    let text = text
-        .strip_prefix(r"\\?\")
-        .unwrap_or(text)
-        .replace('\\', "/");
+    let text = match text.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => text.strip_prefix(r"\\?\").unwrap_or(text).to_owned(),
+    };
+    let text = text.replace('\\', "/");
     if cfg!(windows) {
         text.to_lowercase()
     } else {
@@ -475,11 +485,63 @@ fn comparable(text: &str) -> String {
 /// `//server/share`, `\\?\UNC\...`, `\\.\pipe\...`): never opened, not
 /// even to look at it, as opening one sends this user's Windows login to
 /// whatever server it names.
-fn is_network_path(text: &str) -> bool {
+pub(crate) fn is_network_path(text: &str) -> bool {
     text.starts_with(r"\\")
         || text.starts_with("//")
         || text.starts_with(r"\/")
         || text.starts_with(r"/\")
+}
+
+/// The part of the path `text` that is a Windows device name (`NUL`,
+/// `CON`, `PRN`, `AUX`, `COM1`-`COM9`, `LPT1`-`LPT9`, `CONIN$`, `CONOUT$`),
+/// with or without an extension (`nul.txt`): opening such a path opens the
+/// device (a serial port, a printer, the console), so it is never opened.
+/// Always `None` elsewhere than on Windows, where these are plain names.
+pub(crate) fn device_name(text: &str) -> Option<&str> {
+    if !cfg!(windows) {
+        return None;
+    }
+    text.split(['/', '\\']).find(|part| {
+        let stem = part
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches([' ', ':'])
+            .to_ascii_uppercase();
+        let numbered = ["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(prefix).is_some_and(|number| {
+                let mut chars = number.chars();
+                matches!(chars.next(), Some('0'..='9' | '¹' | '²' | '³')) && chars.next().is_none()
+            })
+        });
+        numbered
+            || matches!(
+                stem.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            )
+    })
+}
+
+/// Why the program as written (`program`) is refused before anything is
+/// looked at: a network or device path, or a Windows device name.
+fn refuse_program_text(program: &str) -> Result<(), String> {
+    if is_network_path(program) {
+        return Err(format!(
+            "the program {program} is on a network share or a device path, which is never opened: install it on this computer"
+        ));
+    }
+    if let Some(device) = device_name(program) {
+        return Err(format!(
+            "the program {program} names the Windows device {device}, which is never opened"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the folder `text` is compared as text only, never looked at:
+/// a network or device path, or one naming a Windows device.
+fn text_only(text: &str) -> bool {
+    is_network_path(text) || device_name(text).is_some()
 }
 
 /// The length of the URL scheme and `://` at the start of `text`
@@ -561,7 +623,17 @@ fn arg_paths(arg: &str) -> Result<Vec<&str>, String> {
         let separator = path.contains(['/', '\\']);
         if path.starts_with('~') || (separator && !Path::new(path).is_absolute()) {
             return Err(format!(
-                "the argument {arg} holds a relative path: write it as an absolute path (C:\\..., /...), which the approval can cover"
+                "the argument {arg} holds a relative path, which the command would read against a folder the app does not check: write it as an absolute path, which the approval can cover ({})",
+                if cfg!(windows) {
+                    r"`~` is not expanded: write C:\Users\<you>\.ssh\id_ed25519; for /dev/null write NUL"
+                } else {
+                    "`~` is not expanded: write /home/<you>/.ssh/id_ed25519"
+                }
+            ));
+        }
+        if let Some(device) = device_name(path).filter(|_| separator) {
+            return Err(format!(
+                "the argument {arg} names the Windows device {device}, which is never opened: to discard, write NUL on its own"
             ));
         }
         if separator {
@@ -602,8 +674,14 @@ fn fingerprint(
         .iter()
         .map(|arg| arg_paths(arg))
         .collect::<Result<_, _>>()?;
-    let sha256 = program_hash(program)
-        .map_err(|error| format!("the program could not be read to check it: {error}"))?;
+    let sha256 = file_hash(program, MAX_PROGRAM).map_err(|error| match error {
+        Hashed::TooLarge => format!(
+            "the program {} is larger than {} MiB, more than is read to check it",
+            program.display(),
+            MAX_PROGRAM >> 20
+        ),
+        Hashed::Failed(error) => format!("the program could not be read to check it: {error}"),
+    })?;
     let refusal = |arg: &str, folder: &Path| {
         format!(
             "the argument {arg} names a path inside a folder the workspace holds or names ({}), where whoever writes the workspace could replace it: keep what the command reads elsewhere",
@@ -639,9 +717,17 @@ fn fingerprint(
                 return Err(refusal(arg, &folder));
             }
             let path = real.display().to_string();
+            // Only a regular file: never a device or a pipe, which could
+            // be read for ever.
             if real.is_file() && !files.iter().any(|file| file.path == path) {
-                let sha256 = program_hash(&real).map_err(|error| {
-                    format!("the file {named} could not be read to check it: {error}")
+                let sha256 = file_hash(&real, MAX_NAMED_FILE).map_err(|error| match error {
+                    Hashed::TooLarge => format!(
+                        "the file {named} is larger than {} MiB, more than a file a proxy command's arguments name may be (each is read to check it whenever the host opens): name a smaller one, or call the command from a script",
+                        MAX_NAMED_FILE >> 20
+                    ),
+                    Hashed::Failed(error) => {
+                        format!("the file {named} could not be read to check it: {error}")
+                    }
                 })?;
                 files.push(ArgumentFile { path, sha256 });
             }
@@ -650,18 +736,41 @@ fn fingerprint(
     Ok((sha256, files))
 }
 
+/// The most of a file an argument names that is read to hash it: opening a
+/// host never stalls on a huge file.
+const MAX_NAMED_FILE: u64 = 16 << 20;
+/// The most of a program that is read to hash it (an interpreter such as
+/// `node` is tens of MiB).
+const MAX_PROGRAM: u64 = 512 << 20;
+
+/// Why a file was not hashed.
+enum Hashed {
+    TooLarge,
+    Failed(io::Error),
+}
+
 /// `SHA256:` and the hash of the file at `path`, upper-case hexadecimal,
-/// colon separated (as a CA file's).
-fn program_hash(path: &Path) -> io::Result<String> {
+/// colon separated (as a CA file's); refused when it holds more than
+/// `limit` bytes (checked first, and again while reading, in case it grows).
+fn file_hash(path: &Path, limit: u64) -> Result<String, Hashed> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
+    let file = std::fs::File::open(path).map_err(Hashed::Failed)?;
+    if file.metadata().map_err(Hashed::Failed)?.len() > limit {
+        return Err(Hashed::TooLarge);
+    }
+    let mut file = file.take(limit + 1);
     let mut hash = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
     loop {
-        let read = file.read(&mut buffer)?;
+        let read = file.read(&mut buffer).map_err(Hashed::Failed)?;
         if read == 0 {
             break;
+        }
+        total += read as u64;
+        if total > limit {
+            return Err(Hashed::TooLarge);
         }
         hash.update(&buffer[..read]);
     }
@@ -714,11 +823,7 @@ pub struct ProxyCommandQuestion {
 /// is refused without being looked at.
 pub fn resolve_program(program: &str) -> Result<PathBuf, String> {
     let path = Path::new(program);
-    if is_network_path(program) {
-        return Err(format!(
-            "the program {program} is on a network share or a device path, which is never opened: install it on this computer"
-        ));
-    }
+    refuse_program_text(program)?;
     if path.is_absolute() {
         return if is_program(path) {
             Ok(path.to_path_buf())
@@ -1059,12 +1164,8 @@ pub(crate) async fn open(
     let argv = spec
         .substitute(host, port, user)
         .map_err(|reason| failed(ProxyFailure::CommandRefused(reason)))?;
-    if is_network_path(&spec.program) {
-        return Err(failed(ProxyFailure::CommandRefused(format!(
-            "the program {} is on a network share or a device path, which is never opened: install it on this computer",
-            spec.program
-        ))));
-    }
+    refuse_program_text(&spec.program)
+        .map_err(|reason| failed(ProxyFailure::CommandRefused(reason)))?;
     for arg in &argv {
         arg_paths(arg).map_err(|reason| failed(ProxyFailure::CommandRefused(reason)))?;
     }
@@ -1571,6 +1672,12 @@ mod tests {
             "k=v,cfg=ws/x",
             "a=b=./x",
             "--config:ws\\x",
+            // Known false refusals (the user guide lists them, with the
+            // way around: a script at an absolute path).
+            "pod/%h",
+            "10.0.0.0/8",
+            "host:/x",
+            "host:x/y",
         ] {
             let refused = arg_paths(arg).unwrap_err();
             assert!(refused.contains("absolute path"), "{arg}: {refused}");
@@ -1618,6 +1725,114 @@ mod tests {
             assert!(refused.contains("never opened"), "{program}: {refused}");
         }
         assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    /// A workspace folder on a share (a `log_folder` of `\\server\share`)
+    /// is compared as text and never looked at: a program, an argument
+    /// and the working folder are checked against it at once.
+    #[test]
+    fn a_folder_on_a_share_is_compared_as_text() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let program = temp.path().join("relay.exe");
+        std::fs::write(&program, "x").unwrap();
+        let shares = [
+            PathBuf::from(r"\\enodix-no-such-host.invalid\s"),
+            PathBuf::from("//enodix-no-such-host.invalid/s"),
+            PathBuf::from(r"\\?\UNC\enodix-no-such-host.invalid\s"),
+        ];
+        let started = std::time::Instant::now();
+        for share in &shares {
+            assert_eq!(app_folder(share), *share);
+            refuse_program(&program, std::slice::from_ref(share)).unwrap();
+            working_folder(std::slice::from_ref(share)).unwrap();
+            fingerprint(&program, &["-W".into()], std::slice::from_ref(share)).unwrap();
+        }
+        assert!(started.elapsed() < Duration::from_millis(500));
+        // A share that answers would come back as `\\?\UNC\...` if it were
+        // looked at (a lookup of one that does not exist can fail fast, so
+        // timing alone would not show it): kept exactly as written.
+        let local = PathBuf::from(r"\\localhost\C$\Windows");
+        assert_eq!(app_folder(&local), local);
+        assert_eq!(app_folder(&local.join("logs")), local.join("logs"));
+        // A real path through the share's verbatim form is inside it.
+        assert!(inside(
+            Path::new(r"\\?\UNC\enodix-no-such-host.invalid\s\x.exe"),
+            &shares[..1]
+        )
+        .is_some());
+        assert!(inside(
+            Path::new(r"\\?\UNC\enodix-no-such-host.invalid\sx\x.exe"),
+            &shares[..1]
+        )
+        .is_none());
+    }
+
+    /// A Windows device name in a path (the program's, an argument's, a
+    /// folder's) is refused from the text: opening `COM1` opens a serial
+    /// port. A bare `NUL` argument (to discard) is a word, not a path.
+    #[test]
+    fn windows_device_names_are_never_opened() {
+        let named = [
+            r"C:\x\COM1",
+            r"C:\x\com9.txt",
+            r"C:\x\LPT1\y",
+            r"C:\NUL",
+            r"C:\x\nul.txt",
+            r"C:\x\CON",
+            r"C:\x\aux.log",
+            r"C:\x\PRN ",
+            "C:/x/COM¹",
+        ];
+        for path in named {
+            assert_eq!(device_name(path).is_some(), cfg!(windows), "{path}");
+        }
+        for path in [r"C:\x\COM10", r"C:\x\console", r"C:\x\nullable", r"C:\comx"] {
+            assert_eq!(device_name(path), None, "{path}");
+        }
+        if cfg!(windows) {
+            let refused = arg_paths(r"-FC:\x\COM1").unwrap_err();
+            assert!(refused.contains("never opened"), "{refused}");
+            let refused = resolve_program(r"C:\x\NUL.exe").unwrap_err();
+            assert!(refused.contains("never opened"), "{refused}");
+            assert!(ProxyCommandSpec::parse(r"C:\x\COM1.exe %h").is_err());
+            assert_eq!(app_folder(Path::new(r"C:\x\COM1")), Path::new(r"C:\x\COM1"));
+        }
+        assert_eq!(arg_paths("NUL"), Ok(Vec::new()));
+        assert_eq!(arg_paths("UserKnownHostsFile=NUL"), Ok(Vec::new()));
+    }
+
+    /// A file an argument names is hashed only up to 16 MiB: a larger one
+    /// is refused, saying so, rather than stalling the open.
+    #[test]
+    fn a_huge_named_file_is_refused() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let program = temp.path().join("relay.exe");
+        std::fs::write(&program, "x").unwrap();
+        let huge = temp.path().join("huge.bin");
+        let file = std::fs::File::create(&huge).unwrap();
+        file.set_len(MAX_NAMED_FILE + 1).unwrap();
+        drop(file);
+        let started = std::time::Instant::now();
+        let refused = fingerprint(&program, &[format!("-F{}", huge.display())], &[]).unwrap_err();
+        assert!(refused.contains("larger than 16 MiB"), "{refused}");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let fits = temp.path().join("fits.bin");
+        let file = std::fs::File::create(&fits).unwrap();
+        file.set_len(MAX_NAMED_FILE).unwrap();
+        drop(file);
+        let (_, files) = fingerprint(&program, &[fits.display().to_string()], &[]).unwrap();
+        assert_eq!(files.len(), 1);
+    }
+
+    /// The relative-path refusal says what to write instead.
+    #[test]
+    fn the_relative_path_refusal_names_the_fix() {
+        let refused = arg_paths("-F~/.ssh/id_ed25519").unwrap_err();
+        assert!(refused.contains("`~` is not expanded"), "{refused}");
+        if cfg!(windows) {
+            let refused = arg_paths("-o UserKnownHostsFile=/dev/null").unwrap_err();
+            assert!(refused.contains("write NUL"), "{refused}");
+        }
     }
 
     /// A folder not made yet (a log folder nobody has written to) is still

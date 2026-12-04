@@ -777,7 +777,10 @@ anything. So:
   a command one of whose files changed meanwhile is not run. Nothing is
   started before the answer. A file the command itself writes each time
   (a log named in its arguments) therefore asks each time: name its
-  folder instead.
+  folder instead. Only regular files are read (never a device or a pipe),
+  and only up to 16 MiB for a file an argument names and 512 MiB for the
+  program: a larger one is refused, saying so, so opening a host never
+  stalls on reading it.
 - **Only absolute paths.** An argument holding a relative path (text with
   a `/` or `\` that is not an absolute path, or starting with `~`, glued
   to an option or after a `=`, `:`, `@` or `,` too, such as
@@ -786,14 +789,23 @@ anything. So:
   app does not check. A URL (`https://host/x`, `ssh://host`) is not a path
   and is never opened; a `file:` URL is refused (write the file's path).
   Words such as `user@bastion`, `%h:%p`, `[%h]:%p`, `a,b`, `proxy:1080`,
-  `TCP:%h:%p` or `portNumber=%p` are not paths.
+  `TCP:%h:%p` or `portNumber=%p` are not paths. Some text that is not
+  meant as a path is refused too (`pod/%h`, `10.0.0.0/8`, `host:x/y`): the
+  user guide gives the way around it, a script at an absolute path.
 - **Never a network share or a device path.** A program or an argument
   given as `\\server\share\...`, `//server/...`, `\\?\UNC\...` or
   `\\.\...` (anywhere in an argument, glued or not) is refused from its
   text alone, approved or not, without ever being opened: on Windows,
   merely looking at a file on a share sends the server your Windows login
   (its hash), which the workspace's writer could collect. Install the
-  program and its files on this computer.
+  program and its files on this computer. A workspace folder the checks
+  compare against (its suggested log folder) that is on a share is
+  compared as text and never looked at either, and the log settings refuse
+  such a suggestion outright. On Windows, a path naming a device (`COM1`
+  to `COM9`, `LPT1` to `LPT9`, `CON`, `PRN`, `AUX`, `NUL`, with or without
+  an extension) is refused the same way, before anything opens it: it
+  would open the device, a serial port say. A bare `NUL` argument is not a
+  path and stays allowed.
 - **Never a file the workspace could replace.** A program inside the
   workspace's folder, or the log folder it suggests, is refused, approved
   or not (symbolic links followed): whoever writes the workspace could
@@ -1293,7 +1305,11 @@ check imports nothing before it has taken that folder off Python's path.
   the workspace suggests (`log_folder` in `_workspace.yaml`) is approved the
   same way, for that workspace and that exact path: session logs can hold
   secrets, so they are never written where a workspace says without your yes,
-  and your own folder in Preferences always wins. What a
+  and your own folder in Preferences always wins. A suggested folder on a
+  network share or a device path (`\\server\share`, `//server/share`,
+  `\\?\UNC\...`, `\\.\...`) is refused from its text and never looked at,
+  approved or not: looking would send your Windows login to whatever server
+  the workspace named. What a
   workspace can still cause: the snippets you choose to run send what
   they say, and a built-in definition's commands are sent to a host whose
   backup on login you approved. Its platforms' file folders, approved or

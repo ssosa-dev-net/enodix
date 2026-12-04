@@ -1349,7 +1349,10 @@ logging]` (secrets warning) in SettingsPanel, `[data-log-failed]` bar in
     workspace's `log_folder` from `_workspace.yaml` only if approved
     (`Approvals::log_folder_approved(LogFolderKey { workspace id, path })`,
     `approve_suggestion(ws, shown, approvals)` refuses a path other than
-    the one shown, a relative one or a workspace with no id); else the
+    the one shown, a relative one, one on a network share or a device path
+    or naming a Windows device (`network_problem`, from the text, via
+    `session::is_network_path` / `device_name`; the user's own folder may
+    be on a share) or a workspace with no id); else the
     default. Never a silent write to a workspace-chosen path. The shell's
     `Shell::log_folder(Option<&Workspace>)` builds the `LogFolder` for each
     open (`LogFolder::with_root` + `with_name_template`; no workspace lock
@@ -3059,8 +3062,20 @@ Part 1 of #133. Part 2 (telnet over TLS) is the next section.
   `scheme://` URL to the next `,` (`url_scheme`; a `file:` URL is
   refused), strips leading `-` and one glued option letter, and refuses a
   piece that is a network path, starts with `~`, or holds a separator
-  without being absolute ("write it as an absolute path"); it returns the
-  absolute pieces. Words (`user@bastion`, `%h:%p`, `[%h]:%p`, `a,b`,
+  without being absolute ("write it as an absolute path", naming `~` and,
+  on Windows, `NUL` for `/dev/null`), or an absolute one naming a Windows
+  device (`device_name`: `CON PRN AUX NUL COM0-9 LPT0-9 CONIN$ CONOUT$`,
+  superscript digits too, any extension; Windows only); it returns the
+  absolute pieces. `refuse_program_text` does the network and device
+  checks for the program. Refused folders that are network or device
+  paths (a workspace `log_folder` of `\\server\s`) are kept as text by
+  `app_folder` (`text_only`), never canonicalized; `inside` compares
+  `comparable` text a whole folder at a time (`\\?\UNC\x` read as
+  `\\x`). `file_hash(path, limit)` refuses a file over `MAX_NAMED_FILE`
+  (16 MiB, argument files) or `MAX_PROGRAM` (512 MiB), by its length and
+  again while reading; only `is_file()` paths are hashed (no devices,
+  pipes). Known false refusals (documented in the user guide, with the
+  wrap-in-a-script workaround): `pod/%h`, a CIDR, `host:/x`, `~/...`. Words (`user@bastion`, `%h:%p`, `[%h]:%p`, `a,b`,
   `proxy:1080`, `TCP:%h:%p`, `portNumber=%p`) give nothing. `fingerprint`
   (blocking thread) then hashes the program, refuses an argument in which
   a refused folder appears as a whole folder (`holds_folder`: the match

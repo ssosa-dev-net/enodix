@@ -557,6 +557,40 @@ fn a_folder_that_is_not_a_full_path_is_never_used() {
     assert!(approve_suggestion(&workspace, "logs/here", &approvals).is_err());
 }
 
+/// A workspace may not suggest a folder on a network share (looking at it
+/// would send this user's Windows login to the server it names): never
+/// used, never approved. The user's own folder may be on one.
+#[test]
+fn a_workspace_never_suggests_a_folder_on_a_share() {
+    let default = TempDir::new().unwrap();
+    let approvals = Approvals::in_memory();
+    for share in [
+        r"\\example.invalid\s",
+        "//example.invalid/s",
+        r"\\?\UNC\example.invalid\s",
+        r"\\.\pipe\logs",
+    ] {
+        let (_temp, workspace) = workspace(&[(
+            "_workspace.yaml",
+            format!("id: {ID_A}\nlog_folder: '{share}'\n"),
+        )]);
+        let root = choose_root(default.path(), "", Some(&workspace), &approvals);
+        assert_eq!(root.source, LogRootSource::Default);
+        let problem = root.suggestion.unwrap().problem.unwrap();
+        assert!(problem.contains("network share"), "{share}: {problem}");
+        let error = approve_suggestion(&workspace, share, &approvals).unwrap_err();
+        assert!(error.contains("network share"), "{share}: {error}");
+        assert_eq!(
+            choose_root(default.path(), "", Some(&workspace), &approvals).source,
+            LogRootSource::Default
+        );
+    }
+    let own = choose_root(default.path(), r"\\example.invalid\mine", None, &approvals);
+    if cfg!(windows) {
+        assert_eq!(own.source, LogRootSource::Preference);
+    }
+}
+
 /// A long name in a script that takes three bytes a character still gives a
 /// name a file system takes (ext4 allows 255 bytes).
 #[test]
