@@ -742,12 +742,15 @@ impl FileBrowsers {
         }
     }
 
-    /// Forgets the transfers that ended, and the entries left empty, so a
+    /// Forgets the transfers that are done or forgotten, and the entries left empty, so a
     /// long-lived tab's list stays small.
     fn prune_owned(&self) {
         let mut owned = self.owned();
         for ids in owned.values_mut() {
-            ids.retain(|id| self.transfers.is_active(*id));
+            // A failed or cancelled one that can still be resumed keeps its tab.
+            ids.retain(|id| {
+                self.transfers.is_active(*id) || self.transfers.ended_transfer(*id).is_some()
+            });
         }
         owned.retain(|_, ids| !ids.is_empty());
     }

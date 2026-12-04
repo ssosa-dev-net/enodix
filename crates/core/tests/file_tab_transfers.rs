@@ -1302,3 +1302,75 @@ async fn a_tab_of_another_window_mid_reconnect_keeps_its_waiting_transfers_when_
     browsers.close_host_of(HOST, 2);
     assert_eq!(browsers.owned_by(2), 0);
 }
+
+#[tokio::test]
+async fn a_resumed_transfer_still_belongs_to_its_tab_after_a_prune() {
+    let remote = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    fs::write(local.path().join("big.bin"), vec![3u8; 2 * 1024 * 1024]).unwrap();
+    fs::write(local.path().join("small.bin"), b"small").unwrap();
+    let (server, browsers, other_window, _events) = connected(remote.path()).await;
+    let first = second_tab(&server, &browsers).await;
+    browsers.set_owner(first, 1);
+    browsers.set_owner(other_window, 2);
+    server.sftp_quirks().hold_from(512 * 1024);
+    let (big, mut watch) = browsers
+        .upload(first, "/", vec![local.path().join("big.bin")])
+        .unwrap()
+        .pop()
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        while !matches!(
+            TransferState::from(&watch.status()),
+            TransferState::Running { done, .. } if done > 0
+        ) {
+            watch.changed().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // The tab reconnects: the transfer fails, keeping its partial file.
+    browsers.close(first);
+    server.sftp_quirks().release();
+    let end = last(watch).await;
+    assert!(
+        matches!(
+            end,
+            TransferState::Failed {
+                resumable: true,
+                ..
+            }
+        ),
+        "{end:?}"
+    );
+    let reconnected = second_tab(&server, &browsers).await;
+    browsers.set_owner(reconnected, 1);
+
+    // Another transfer is added, which prunes; then the first is resumed.
+    let (_, small) = browsers
+        .upload(reconnected, "/", vec![local.path().join("small.bin")])
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(matches!(last(small).await, TransferState::Done { .. }));
+    server.sftp_quirks().hold_from(512 * 1024);
+    let (_, mut again) = browsers.resume(big.id).unwrap();
+    tokio::time::timeout(WAIT, async {
+        while !matches!(
+            TransferState::from(&again.status()),
+            TransferState::Running { .. }
+        ) {
+            again.changed().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    browsers.close_host_of(HOST, 1);
+    server.sftp_quirks().release();
+
+    let end = last(again).await;
+    assert!(matches!(end, TransferState::Cancelled { .. }), "{end:?}");
+    assert!(browsers.list(other_window, "/", "").await.is_ok());
+}
