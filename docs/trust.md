@@ -766,36 +766,55 @@ anything. So:
   like agent forwarding's, is not asked again in that tab). The approval
   covers the resolved program, the hash of its bytes and the arguments as
   written (`%h`, `%p`, `%r` and all), and every existing file an argument
-  names (a script an interpreter runs, such as `node relay.mjs`; also a
-  path glued to an option or a prefix: `-F/x/config`, `@/x/args`,
-  `--config:/x`, `file:///x`, after a `=`, `:`, `@` or `,`, or from a drive
-  letter, `\\` or `/` on), each with the hash of its bytes:
-  a change to any of them (another file put at the same path, an edited
-  script), or the same name found elsewhere on the `PATH`, asks again.
+  names (a script an interpreter runs, such as `node C:\x\relay.mjs`;
+  also a path glued to an option or a prefix: `-F/x/config`, `@/x/args`,
+  `--config:/x`, after a `=`, `:`, `@` or `,`, or from a drive letter or
+  `/` on), each with the hash of its bytes: a change to any of them
+  (another file put at the same path, an edited script, a renewed CA
+  file), or the same name found elsewhere on the `PATH`, asks again, and
+  where nobody is asked the command is refused until you approve it again.
   The program and those files are hashed again just before it starts, and
   a command one of whose files changed meanwhile is not run. Nothing is
   started before the answer. A file the command itself writes each time
   (a log named in its arguments) therefore asks each time: name its
   folder instead.
+- **Only absolute paths.** An argument holding a relative path (text with
+  a `/` or `\` that is not an absolute path, or starting with `~`, glued
+  to an option or after a `=`, `:`, `@` or `,` too, such as
+  `-FDocuments/ws/ssh_config` or `-F~/ws/ssh_config`) is refused, asking
+  for the absolute path: the command would read it against a folder the
+  app does not check. A URL (`https://host/x`, `ssh://host`) is not a path
+  and is never opened; a `file:` URL is refused (write the file's path).
+  Words such as `user@bastion`, `%h:%p`, `[%h]:%p`, `a,b`, `proxy:1080`,
+  `TCP:%h:%p` or `portNumber=%p` are not paths.
+- **Never a network share or a device path.** A program or an argument
+  given as `\\server\share\...`, `//server/...`, `\\?\UNC\...` or
+  `\\.\...` (anywhere in an argument, glued or not) is refused from its
+  text alone, approved or not, without ever being opened: on Windows,
+  merely looking at a file on a share sends the server your Windows login
+  (its hash), which the workspace's writer could collect. Install the
+  program and its files on this computer.
 - **Never a file the workspace could replace.** A program inside the
   workspace's folder, or the log folder it suggests, is refused, approved
   or not (symbolic links followed): whoever writes the workspace could
   swap it. So is an argument in which the path of one of those folders
-  appears anywhere (glued to an option or not, either slash, any case on
-  Windows), or that names a path inside one, whether the file or the
-  folder exists yet or not (an interpreter's script, a configuration): the
-  approved interpreter would run whatever the workspace puts there. So is
-  a batch file (`.bat`, `.cmd`, by its path or found through `PATHEXT`):
-  Windows runs it through `cmd.exe`, a shell. Only an absolute path, or
-  text holding a `/` or `\`, counts as a path: a plain word such as
-  `bastion` never does, whatever exists by that name, so the app and
-  `enodix-cli` key the same command the same way.
+  appears as a whole folder (glued to an option or not, either slash, any
+  case on Windows; `C:\wsx` is not inside `C:\ws`), or that names a path
+  inside one, whether the file or the folder exists yet or not (an
+  interpreter's script, a configuration): the approved interpreter would
+  run whatever the workspace puts there. So is a batch file (`.bat`,
+  `.cmd`, by its path or found through `PATHEXT`): Windows runs it through
+  `cmd.exe`, a shell. A plain word such as `bastion` is never a path,
+  whatever exists by that name, so the app and `enodix-cli` key the same
+  command the same way.
 - **It starts in a folder of its own.** The program starts in your home
-  folder (or the system's temporary folder, if the home folder is inside
-  the workspace), never the app's current folder, which may be the
-  workspace; its relative arguments are read against that folder too. So
-  `python -m relay`, `node relay`, a default configuration file or a
-  library looked up in the current folder is never the workspace's.
+  folder, never the app's current folder, which may be the workspace. If
+  the home folder is inside the workspace, it starts in the system's
+  temporary folder on Windows (which is yours alone there); on Linux and
+  macOS, where `/tmp` is shared with every user, it is refused instead
+  (open the workspace from elsewhere). So `python -m relay`, `node relay`,
+  a default configuration file or a library looked up in the current
+  folder is never the workspace's.
 - **What it cannot cover.** There is a short window between the last
   check of the program and its files and the start, in which a program
   running as you could still swap them; and an interpreter that reads its

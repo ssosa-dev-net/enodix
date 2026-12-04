@@ -847,9 +847,14 @@ so a Windows path's backslashes stay as written. The program is a full path
 or a bare name found on the `PATH` (never the current folder); a program
 inside the workspace's folder (or its suggested log folder), an argument
 naming a path there (a script for an interpreter), and a batch file
-(`.bat`, `.cmd`, which run through `cmd.exe`) are refused. A file outside
-the workspace that an argument names is part of the approval: changed, it
-asks again. A value put in
+(`.bat`, `.cmd`, which run through `cmd.exe`) are refused. A path in an
+argument must be absolute (`-F C:\Users\me\.ssh\relay_config`, not
+`-F .ssh\relay_config` or `-F ~/.ssh/relay_config`), and a program or path
+on a network share (`\\server\share\...`) is refused without being opened:
+install it on this computer. A file an argument names (a script, a CA file,
+a key) is hashed into the approval, so when that file changes the app asks
+again, and jobs, config backups and script tunnels fail on that host until
+you approve the command again. A value put in
 for `%h`, `%p` or `%r` must be plain ASCII (a host: letters, digits and
 `. _ : [ ] -`; a port: digits; a user: letters, digits and `. _ @ -`) and
 must not start an argument with `-`; any other is refused rather than

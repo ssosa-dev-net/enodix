@@ -575,10 +575,6 @@ async fn a_workspace_file_named_in_an_argument_is_refused() {
         format!("\"-F{}\"", script.display()),
         format!("\"@{}\"", script.display()),
         format!("\"--config:{}\"", script.display()),
-        format!(
-            "\"file:///{}\"",
-            script.display().to_string().replace('\\', "/")
-        ),
         format!("\"k=v,cfg={}\"", script.display()),
     ] {
         let options = format!("--pid-file \"{}\" {named}", pid_file.display());
@@ -605,9 +601,93 @@ async fn a_workspace_file_named_in_an_argument_is_refused() {
     assert_eq!(server.logins(), 0);
 }
 
-/// The command starts in a folder of its own (the home folder, else the
-/// temporary one), never the app's current folder, which may be the
-/// workspace: what it loads by a relative name is never the workspace's.
+/// A program or an argument on a network share or a device path is
+/// refused from the text alone, when the workspace is read: nothing asks
+/// the server named (which would send it this user's Windows login), so
+/// a host that does not exist costs no lookup. The host is not loaded,
+/// so it never connects without its command either. A relative path is
+/// refused the same way, asking for an absolute one; a URL is not a path.
+#[test]
+fn network_and_relative_paths_are_refused_from_the_text() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("paths");
+    fs::create_dir_all(&root).unwrap();
+    let share = "enodix-no-such-host.invalid";
+    let refused = [
+        (
+            "program.yaml",
+            format!(r"\\{share}\tools\relay.exe %h %p"),
+            "never opened",
+        ),
+        (
+            "slashes.yaml",
+            format!("//{share}/tools/relay %h %p"),
+            "never opened",
+        ),
+        (
+            "argument.yaml",
+            format!(r"ssh -F \\{share}\cfg\ssh_config -W %h:%p bastion"),
+            "never opened",
+        ),
+        (
+            "glued.yaml",
+            format!(r"ssh -F\\?\UNC\{share}\cfg\x -W %h:%p bastion"),
+            "never opened",
+        ),
+        (
+            "relative.yaml",
+            "ssh -FDocuments/ws/ssh_config -W %h:%p bastion".into(),
+            "absolute path",
+        ),
+        (
+            "home.yaml",
+            "ssh -F~/Documents/ws/ssh_config -W %h:%p bastion".into(),
+            "absolute path",
+        ),
+    ];
+    for (file, command, _) in &refused {
+        fs::write(
+            root.join(file),
+            format!("address: 10.0.0.1\nproxy_command: '{command}'\n"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("fine.yaml"),
+        "address: 10.0.0.1\nproxy_command: 'relay https://proxy.example/x -W [%h]:%p -J a,b user@bastion proxy:1080 TCP:%h:%p portNumber=%p'\n",
+    )
+    .unwrap();
+
+    let started = std::time::Instant::now();
+    let workspace = Workspace::open(&root).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let problems: Vec<String> = workspace
+        .problems()
+        .iter()
+        .map(|problem| format!("{problem:?}"))
+        .collect();
+    assert_eq!(problems.len(), refused.len(), "{problems:?}");
+    for (file, _, reason) in &refused {
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains(file) && problem.contains(reason)),
+            "{file}: {problems:?}"
+        );
+        assert!(workspace.resolve_host(&HostId::new(*file)).is_none());
+    }
+    assert!(workspace
+        .resolve_host(&HostId::new("fine.yaml"))
+        .unwrap()
+        .settings
+        .proxy_command
+        .is_some());
+}
+
+/// The command starts in a folder of its own (the home folder; on Windows
+/// the temporary one if home is in the workspace), never the app's current
+/// folder, which may be the workspace: what it loads by a relative name is
+/// never the workspace's.
 #[tokio::test]
 async fn the_command_starts_outside_the_apps_folder() {
     let server = TestSshServer::start().await;

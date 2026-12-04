@@ -9,8 +9,10 @@ New
   It never runs in a shell: the app splits it into a program and its
   arguments, and refuses shell characters. It runs only once you approve
   that exact program and those arguments on this computer (**Run once**
-  for the tab, **Always run** remembered outside the workspace); a change
-  asks again, and jobs, script tunnels and quick connections never ask.
+  for the tab, **Always run** remembered outside the workspace); a change,
+  to the program or to a file an argument names, asks again, and jobs,
+  script tunnels and quick connections never ask. Paths in its arguments
+  must be absolute, and a program or file on a network share is refused.
   It runs with no window, ends with the session or at the connect timeout,
   and a failing command's error output is shown in the session's error.
   The system ssh tab refuses a host with one and no jump host [127].

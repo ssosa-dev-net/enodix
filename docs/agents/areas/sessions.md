@@ -3049,22 +3049,31 @@ Part 1 of #133. Part 2 (telnet over TLS) is the next section.
   program: resolved full path, sha256: "SHA256:" + the file's hash
   (upper-case hex, colon separated, as `CaFileKey`; an older entry without
   one reads as `""` and asks again), args: as written, files:
-  `Vec<ArgumentFile { path, sha256 }>` }`. `fingerprint` (blocking
-  thread) hashes the program and, for each substituted argument, the
-  paths it names (`named_paths`: the whole argument, every part from a
-  drive letter, `\\` or `/`, and every part after `=`, `:`, `@` or `,`;
-  only those absolute or holding `/` or `\`, never a plain word, whatever
-  exists, so the app and the CLI key alike), read against the working
-  folder: one under the refused folders (`real_path`: symbolic links
-  followed, a missing file placed under its deepest existing folder;
-  `inside` uses `app_folder`, so a folder not made yet still counts) is
-  `CommandRefused`, an existing file is hashed into `files`. Before that,
-  an argument in which a refused folder's path appears anywhere
-  (`comparable`: `/` for `\`, no `\\?\`, lower case on Windows; as
-  written and as its real path) is refused. The child starts in
-  `working_folder` (home, else the temporary folder, never one inside the
-  refused folders; `Command::current_dir`), never the app's current
-  folder. Run before the lookup and again just
+  `Vec<ArgumentFile { path, sha256 }>` }`. Text checks first, with no
+  file I/O (round 4 of the review: a UNC lookup sends the NTLM hash):
+  `is_network_path` (`\\`, `//`, `\/`, `/\` at the start: also `\\?\UNC`
+  and `\\.\`) refuses the program in `parse`, `resolve_program` and
+  `open`; `arg_paths(arg)` (also in `parse`, so such a setting is a
+  workspace problem and the host is not loaded) splits an argument into
+  pieces at `=`, `@`, `,` and a `:` that is not a drive colon, skips a
+  `scheme://` URL to the next `,` (`url_scheme`; a `file:` URL is
+  refused), strips leading `-` and one glued option letter, and refuses a
+  piece that is a network path, starts with `~`, or holds a separator
+  without being absolute ("write it as an absolute path"); it returns the
+  absolute pieces. Words (`user@bastion`, `%h:%p`, `[%h]:%p`, `a,b`,
+  `proxy:1080`, `TCP:%h:%p`, `portNumber=%p`) give nothing. `fingerprint`
+  (blocking thread) then hashes the program, refuses an argument in which
+  a refused folder appears as a whole folder (`holds_folder`: the match
+  must be followed by `/` or the end; `comparable`: `/` for `\`, no
+  `\\?\`, lower case on Windows; as written and as its real path), and
+  for each absolute piece: one under the refused folders (`real_path`:
+  symbolic links followed, a missing file placed under its deepest
+  existing folder; `inside` uses `app_folder`, so a folder not made yet
+  still counts) is `CommandRefused`, an existing file is hashed into
+  `files`. The child starts in `working_folder` (home; if home is inside
+  the refused folders, the temporary folder on Windows and an error on
+  Unix, where `/tmp` is shared; `Command::current_dir`), never the app's
+  current folder. Run before the lookup and again just
   before `start`: a mismatch is `CommandRefused` ("changed since it was
   checked"), nothing run. A file the command rewrites each run asks each
   time (the smoke relay is given its folder, not its log). `open` checks
@@ -3122,9 +3131,12 @@ Part 1 of #133. Part 2 (telnet over TLS) is the next section.
   again (and refused unattended, nothing started), a program inside the
   workspace refused though approved, an argument naming a workspace file
   (existing, after `=`, or not yet made) refused, a script outside the
-  workspace changed after Always run asking again (refused unattended). Unit tests in `proxy_command.rs` for
-  parsing, substitution (the ASCII allowlist), batch files and the
-  workspace's folders. Interface: `HostKeyCheck.test.ts` (the card),
+  workspace changed after Always run asking again (refused unattended),
+  UNC programs and arguments and relative paths refused when the workspace
+  is read (fast, on a `.invalid` host). Unit tests in `proxy_command.rs`
+  for parsing, substitution (the ASCII allowlist), batch files, the
+  workspace's folders (component boundary), `arg_paths` (allowed words,
+  relative and network paths, URLs) and the working folder. Interface: `HostKeyCheck.test.ts` (the card),
   `SettingsPanel.test.ts` (the field, `proxyCommandProblem`, `proxyOf`,
   `addressChangeText`).
 - **Markers.** The card: `[data-proxy-command]` on the host-key card
