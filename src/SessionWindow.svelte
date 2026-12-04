@@ -474,11 +474,9 @@
     }
     void followProfiles();
     void refreshProfiles();
-    await edit(
-      { kind: "openView", view: "files", subject: host },
-      undefined,
-      false,
-    );
+    // Asked for the keys as any tab opening: the terminal holding them would
+    // otherwise pull the active pane back (followKeys) and hide the tab.
+    await edit({ kind: "openView", view: "files", subject: host });
   }
 
   // The Files tab's question goes with the tab (#167).

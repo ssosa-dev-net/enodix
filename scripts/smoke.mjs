@@ -11981,6 +11981,21 @@ async function filesTab({
     writeFileSync(windowBig, Buffer.alloc(8 * 1024 * 1024, 7));
 
     await sessionAction(there.evaluate, "files", SHOWN_SESSION);
+    // Opening Files selects and shows its tab, as in the main window.
+    await until("the window's Files tab selected and shown", () =>
+      inWindow(`(() => {
+        const slot = document.querySelector(${json(windowTab)})?.closest(".slot");
+        if (!slot) return false;
+        const tab = document.querySelector('[role=tab][data-tab="' + slot.dataset.tab + '"]');
+        const box = slot.getBoundingClientRect();
+        return (
+          tab?.getAttribute("aria-selected") === "true" &&
+          !slot.hidden &&
+          box.width > 0 &&
+          box.height > 0
+        );
+      })()`),
+    );
     await until(
       "files-r1 listed in the session window",
       async () =>
