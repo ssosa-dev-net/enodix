@@ -658,10 +658,23 @@ Folder | Link | Other, size, modified, permissions: "rwxr-xr-x" }>`
   `files_check_resume { transfer }` (the `ResumeOffer`), `files_resume {
   transfer, onUpdate }` (the new `Added`), `files_cancel_transfer { transfer }`, `files_close_host { host }`
   (async: the core waits on the runtime; `layout_reset` enters the
-  runtime for `close_all`).
-  `layout_reset` (the main page loaded afresh) and the main window's
-  `Destroyed` call `close_all`. `MainRequest::Files` (a session window's
-  `main_window_request { kind: files }`) opens the tab in main.
+  runtime for `close_owner`).
+  `layout_reset` (the main page loaded afresh) and `layout_restore` call
+  `close_owner(MAIN)`; the main window's `Destroyed` calls `close_all`.
+  A Files tab opens in a session window too (#167 part 6): `files_open`
+  tags the browser with the calling window (`FileBrowsers::set_owner`, the
+  `WindowId`'s number), `files_close_host` is `close_host_of(host, owner)`:
+  the host's browsers and transfers close when no other window has a
+  browser on it, else only the owner's browsers close and only the transfers
+  they added are cancelled (`FileBrowsers.owned`, recorded in `add_with` and
+  `resume_with`; `Transfers::cancel_closing` drops the kept part, then the
+  browsers drop once those are done and the partial files removed). A session
+  window's `Destroyed` is `close_owner(window)` entered on the runtime. The transfer engine is per host, so two tabs to one
+  host (one in each window) share its limit (`tests/file_tab_transfers.rs`).
+  `MainRequest::Files` is gone (a session window opens its own tab).
+  `files_activity { tab, transfers, unsaved }` and `session_windows_files`
+  carry what a window's Files tabs would lose to the core's layout and back
+  (see `window.md`, "Files in a session window").
 - Interface: `src/lib/files.ts` (IPC, `sizeText`, `timeText`),
   `FilesTab.svelte` (the view `files`, subject the host id; see
   `window.md`).

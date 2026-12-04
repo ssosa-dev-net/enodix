@@ -317,8 +317,6 @@ export type MainRequest =
   | { kind: "details" }
   | { kind: "passwordLogin"; reason: string }
   | { kind: "connect" }
-  /** Open the host's Files tab, which lives in the main window (#103). */
-  | { kind: "files" }
   /** Open the host with the system's ssh client, in the main window
    * (#129): the app's SSH could not negotiate with the device. */
   | { kind: "systemSsh" };
@@ -366,6 +364,34 @@ export async function liveInSessionWindows(
   }
 }
 
+/** What the Files tabs of the session windows have that closing them would
+ * lose (#167): transfers running or waiting, and tabs with unsaved text. */
+export interface FilesActivity {
+  transfers: number;
+  edits: number;
+}
+
+/** What the session windows' Files tabs have to lose, as the closing
+ * questions add it to the main window's own; none if it cannot be told. */
+export async function filesInSessionWindows(): Promise<FilesActivity> {
+  try {
+    return await invoke<FilesActivity>("session_windows_files");
+  } catch {
+    return { transfers: 0, edits: 0 };
+  }
+}
+
+/** Tells the core what this window's Files tab `tab` would lose if it
+ * closed (#167), for the app's quit question; the core forgets it with the
+ * tab. */
+export function reportFilesActivity(
+  tab: TabId,
+  transfers: number,
+  unsaved: boolean,
+) {
+  return invoke<void>("files_activity", { tab, transfers, unsaved });
+}
+
 /** Where `live` sessions are, `elsewhere` of them in session windows, as
  * the closing questions add it after their count (#88). */
 export function inSessionWindows(live: number, elsewhere: number): string {
@@ -379,6 +405,12 @@ export function inSessionWindows(live: number, elsewhere: number): string {
  * workspace at `workspace` (#88: switched away from, closing them). */
 export function closeWorkspaceSessionsElsewhere(workspace: string) {
   return invoke<void>("session_windows_close_workspace", { workspace });
+}
+
+/** Closes the Files tabs of every session window (#167): the main window
+ * switched workspace, whatever it chose about the sessions. */
+export function closeSessionWindowFiles() {
+  return invoke<void>("session_windows_close_files");
 }
 
 /** Closes the main window, and so every window (#88). */

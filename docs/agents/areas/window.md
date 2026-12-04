@@ -275,8 +275,9 @@ refuses is shown production from then on). A host the workspace no longer has
   `Layout` per `WindowId` (`WindowId::MAIN` always, never closed:
   `LayoutError::MainWindow`) and the app's multi-send group
   (`terminal.md`). `open_session_window` adds a window whose layout is
-  `Layout::for_session_window()` (`open_view` → `LayoutError::NoViewTabs`,
-  `shows_views()` false), `close_window`, `reset(window)` (afresh, same
+  `Layout::for_session_window()` (`open_view` of any view but Files →
+  `LayoutError::NoViewTabs`, `shows_views()` false, `allows_view(&View)`
+  true for `FILES_VIEW` only, #167), `close_window`, `reset(window)` (afresh, same
   kind; its tabs leave the group), `layout(window)`, `layout_mut(window)`
   → `LayoutMut` (derefs to `Layout`; when dropped the group forgets the
   tabs the edit closed, raising every window's revision if one was a
@@ -1387,16 +1388,16 @@ split-right|split-down|close-pane` (new tab and multi-send only where
   there too, not run on a desktop) but no engine-gone report.
 - The Files tab (#103; core and shell in `files.md`). View `files`,
   subject the host id (`VIEWS.files`: "Files <name>", `FolderOpen`), one
-  per host (`openView`, so asking again shows it), main window only (the
-  core refuses views in session windows; `files_open` refuses other
-  windows). Its tab gets the host's environment in `handlers.tab` (colour
+  per host per window (`openView`, so asking again shows it); since #167 a
+  session window shows it too (see "Files in a session window" below).
+  Its tab gets the host's environment in `handlers.tab` (colour
   and PROD mark as a session tab). Opened by `openFiles(id)`
   (`inventory.svelte.ts`) from the details sheet's `[data-open-files]` and
   the context menu's `[data-menu=files]` (both only once the host's
   resolved protocol is ssh), and `TerminalSession`'s `onfiles` action
   `[data-session-action=files]` (only for an SSH transport; App passes it
-  for a host of the open workspace; `SessionWindow` asks main with `{kind:
-  files}`). A workspace switch closes Files tabs; a host renamed or moved
+  for a host of the open workspace; `SessionWindow` opens the tab itself,
+  `MainRequest::Files` is gone). A workspace switch closes Files tabs; a host renamed or moved
   retargets its tab (`retargetView`, as for configs) and its connection
   stays. `FilesTab.svelte` (`[data-view=files][data-host][data-files-state=
   connecting|credentials|connected|transfer-only|failed|lost]`; the free-space
@@ -1523,10 +1524,67 @@ split-right|split-down|close-pane` (new tab and multi-send only where
   focused, cancel and confirm); a session's menu and tab menu; `cut sftp`
   in that terminal giving both tabs' reason, Reconnect; `show sftp`
   counting 2, 1, 0 as tabs close, the terminal connected; from a session
-  window; telnet, serial and quick connection not offered. Not covered: a
+  window (#167: the tab opens in that window, listing, a dropped upload, the
+  close question with a held transfer, Cancel, Dock back; see below);
+  telnet, serial and quick connection not offered. Not covered: a
   device without SFTP in the app (core test only), a changed host key and
   a keyboard-interactive question in the tab (same components and core
   path as the first-use key), Linux.
+- Files in a session window (#167 part 6). Core: `Layout::allows_view`,
+  `FILES_VIEW`; `Layout::open_view` in a session window accepts only
+  `files` (`NoViewTabs` otherwise), and `restore` keeps a `files` view in a
+  session window's layout and drops the others (a Files tab is not in
+  `KEPT_VIEWS`, so no layout saves one: restoring never connects).
+  `Windows::move_view(from, tab, to)` moves a view tab to another window's
+  layout (a new tab there; the source window closes if it was its last): a
+  view the target window may not show is `LayoutError::ViewStaysInMain(tab,
+  view)` ("… shows preferences, which only the main window shows"), one it
+  shows already `ViewAlreadyOpen`, a session tab `NotAView`; what the tab
+  holds does not move (the destination page opens its own connection, the
+  source page closes its own after its questions). No interface or shell
+  command calls it yet: the interface says a Files tab does not move.
+  `Windows::report_files(window, tab, transfers, unsaved)` keeps what each
+  Files tab would lose (only a Files tab, else `NotFiles`; not part of the
+  revision; dropped with the tab, the window, a reset);
+  `files_activity(window)` and `files_activity_in_session_windows()` add it
+  up (`FilesActivity { transfers, edits }`, `is_idle`).
+  `Windows::close_session_window_files()` closes every Files tab of the
+  session windows (windows left empty close: returned first, then the ones
+  that stay), and `close_workspace_sessions` calls it first, so a workspace
+  switch closes them with the sessions (`WorkspaceClosed.changed` lists the
+  windows that lost only a Files tab). A session window with a Files tab is
+  not emptied by its last session moving out (`move_session`, `close_sessions`).
+  Shell: `files_open` and `files_close_host` take the calling window as the
+  browser's owner (`FileBrowsers::set_owner`, `close_host_of`; a closing tab
+  leaves another window's browsers on the host alone), the session window's
+  `Destroyed` calls `close_owner`, `layout_reset` and `layout_restore` close the
+  main window's browsers only (`close_owner(MAIN)`); `files_activity { tab,
+  transfers, unsaved }` (calling window) and `session_windows_files` →
+  `{ transfers, edits }`. Interface (`SessionWindow.svelte`): `viewTabs`,
+  `sessionTabs` (session tabs only: dock, live and move logic never see a
+  Files tab), a `.slot.view[data-view-slot=files]` per Files tab with
+  `Lazy`/`loadFilesTab` (`[data-view-active]`, as in App), `openFiles(host)`
+  (reads `currentWorkspace()` into `inventory`, `followProfiles`/
+  `refreshProfiles`, then `layout_edit` `openView`; the `onfiles` of each
+  session tab), `closeTab` of a Files tab asks with `ConfirmClose` `files`
+  over its pane (`closingFiles`), an effect reports each tab's transfers and
+  unsaved text to the core (`reportFilesActivity`), and the window's close
+  request counts them with the live sessions: `ConfirmCloseWindow` takes
+  `transfers` and `edits` (`[data-close-window-transfers=n]`,
+  `[data-close-window-edits=n]`, `[data-close-window-files]` the line naming
+  them; with no live session it is "Close this window?" with Cancel (focused)
+  and Close `[data-close-window=close]`, no Dock back); Dock back that leaves
+  only Files tabs closes the window with them. The main window's quit and
+  switch questions add `filesInSessionWindows()` to their transfers and
+  edits. Tests: `tests/windows_files.rs`, `tests/file_tab_transfers.rs`
+  (two tabs on one host share the limit; owners), `src/SessionWindowFiles.test.ts`,
+  `src/lib/ConfirmCloseWindow.test.ts`; smoke in `filesTab` ("from a session
+  window": the tab opens in that window, a dropped upload, `hold sftp`
+  with the close question naming 1 transfer, Cancel, release, Dock back).
+  Every switch of workspace calls `session_windows_close_files` (main only;
+  `closeSessionWindowFiles`, after the question and the open, Keep or not).
+  Known: a session window's title keeps the last session's name while a
+  Files tab is shown.
 - WebView2 kept off the network (#115, #135). Every window (`main`,
   `open_detached`, `session_windows.rs`) is built with
   `.additional_browser_args(WEBVIEW_ARGUMENTS)` (`src-tauri/src/lib.rs`:

@@ -3,7 +3,7 @@
 //!
 //! [`Windows`] holds a [`Layout`] per window: the main window's (always
 //! there, [`WindowId::MAIN`]) and one per session window, which shows no
-//! view tabs. A tab id is unique within its window's layout only, so a
+//! view tabs but Files (#167). A tab id is unique within its window's layout only, so a
 //! group member is named by window and tab ([`Member`]).
 //!
 //! The multi-send group belongs to the app (#35, #83): typing in a member
@@ -29,7 +29,7 @@ use std::ops::{Deref, DerefMut};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Layout, LayoutError, PaneId, TabId};
+use super::{Layout, LayoutError, PaneId, TabId, TabKind, FILES_VIEW};
 use crate::paste::PasteSafety;
 use crate::session::{MultiSendSessions, SessionId, Transport};
 
@@ -113,6 +113,25 @@ pub struct Windows {
     /// Where the sessions in the group are published for the session
     /// manager (#111), once [`Windows::share_group_with`] gave it.
     shared: Option<MultiSendSessions>,
+    /// What each Files tab has that closing it would lose, as its page
+    /// told (#167).
+    files: HashMap<Member, (usize, bool)>,
+}
+
+/// What Files tabs have that closing them would lose (#167): transfers
+/// running or waiting, and tabs holding text edited and not saved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct FilesActivity {
+    pub transfers: usize,
+    /// How many Files tabs have unsaved text.
+    pub edits: usize,
+}
+
+impl FilesActivity {
+    /// Whether closing would lose nothing.
+    pub fn is_idle(&self) -> bool {
+        self.transfers == 0 && self.edits == 0
+    }
 }
 
 /// The terminal used last (#86): where snippets from the main window's
@@ -212,10 +231,16 @@ impl DerefMut for LayoutMut<'_> {
 impl Drop for LayoutMut<'_> {
     fn drop(&mut self) {
         let window = self.window;
-        let Windows { layouts, group, .. } = &mut *self.windows;
+        let Windows {
+            layouts,
+            group,
+            files,
+            ..
+        } = &mut *self.windows;
         let layout = &layouts[&window];
         let closed =
             |member: &Member| member.window == window && layout.tab_kind(member.tab).is_none();
+        files.retain(|member, _| !closed(member));
         if group.forget(closed) {
             self.windows.group_changed();
         }
@@ -239,6 +264,7 @@ impl Windows {
             shared: None,
             snapshots: HashMap::new(),
             last_used: None,
+            files: HashMap::new(),
         }
     }
 
@@ -840,6 +866,137 @@ impl Windows {
         Ok(moved)
     }
 
+    /// Moves the view tab `tab` of the window `from` to the window `to`
+    /// (#167), where it becomes a new tab at the end of the active pane,
+    /// shown; returns its id there. Only a Files tab may go to a session
+    /// window; the others are refused with the reason
+    /// ([`LayoutError::ViewStaysInMain`]), as is a view the other window
+    /// already shows, a session tab, the same window or an unknown one,
+    /// changing nothing. What the tab holds does not move: the page of `to`
+    /// opens its own connection, and the page of `from` closes its own (after
+    /// asking about its transfers and unsaved text). A session window left
+    /// without a tab closes.
+    pub fn move_view(
+        &mut self,
+        from: WindowId,
+        tab: TabId,
+        to: WindowId,
+    ) -> Result<TabId, LayoutError> {
+        let source = self.existing(from)?;
+        source.find_tab(tab)?;
+        let view = match source.tab_kind(tab) {
+            Some(TabKind::View(view)) => view.clone(),
+            _ => return Err(LayoutError::NotAView(tab)),
+        };
+        let target = self.existing(to)?;
+        if from == to {
+            return Err(LayoutError::SameWindow);
+        }
+        if !target.allows_view(&view) {
+            return Err(LayoutError::ViewStaysInMain(tab, view.view));
+        }
+        if target.view_tab(&view).is_some() {
+            return Err(LayoutError::ViewAlreadyOpen);
+        }
+        let moved = self
+            .layouts
+            .get_mut(&to)
+            .expect("checked above")
+            .open_view(view)?;
+        self.layout_mut(from)
+            .expect("checked above")
+            .close_tab(tab)?;
+        if from != WindowId::MAIN && self.emptied(from) {
+            self.close_window(from)?;
+        }
+        Ok(moved)
+    }
+
+    /// Records what the Files tab `tab` of `window` has that closing it
+    /// would lose: `transfers` running or waiting, and whether it holds
+    /// text edited and not saved (#167). Not part of what the interface is
+    /// sent, so no revision changes. Forgotten when the tab closes.
+    pub fn report_files(
+        &mut self,
+        window: WindowId,
+        tab: TabId,
+        transfers: usize,
+        unsaved: bool,
+    ) -> Result<(), LayoutError> {
+        let layout = self.existing(window)?;
+        layout.find_tab(tab)?;
+        match layout.tab_kind(tab) {
+            Some(TabKind::View(view)) if view.view == FILES_VIEW => {}
+            _ => return Err(LayoutError::NotFiles(tab)),
+        }
+        if transfers == 0 && !unsaved {
+            self.files.remove(&Member { window, tab });
+        } else {
+            self.files
+                .insert(Member { window, tab }, (transfers, unsaved));
+        }
+        Ok(())
+    }
+
+    /// What `window`'s Files tabs have that closing them would lose.
+    pub fn files_activity(&self, window: WindowId) -> FilesActivity {
+        self.activity_where(|member| member.window == window)
+    }
+
+    /// What the Files tabs of every session window have that closing them
+    /// would lose: the main window's page counts its own.
+    pub fn files_activity_in_session_windows(&self) -> FilesActivity {
+        self.activity_where(|member| member.window != WindowId::MAIN)
+    }
+
+    fn activity_where(&self, wanted: impl Fn(&Member) -> bool) -> FilesActivity {
+        self.files.iter().filter(|(member, _)| wanted(member)).fold(
+            FilesActivity::default(),
+            |sum, (_, &(transfers, unsaved))| FilesActivity {
+                transfers: sum.transfers + transfers,
+                edits: sum.edits + usize::from(unsaved),
+            },
+        )
+    }
+
+    /// Closes every Files tab of the session windows (#167: their
+    /// workspace was switched away from; a host id means nothing in
+    /// another). A session window left without a tab closes: those are
+    /// returned first, then the windows that lost a tab and stay.
+    pub fn close_session_window_files(&mut self) -> (Vec<WindowId>, Vec<WindowId>) {
+        let tabs: Vec<Member> = self
+            .layouts
+            .iter()
+            .filter(|(&window, _)| window != WindowId::MAIN)
+            .flat_map(|(&window, layout)| {
+                layout
+                    .kinds
+                    .iter()
+                    .filter(
+                        |(_, kind)| matches!(kind, TabKind::View(view) if view.view == FILES_VIEW),
+                    )
+                    .map(move |(&tab, _)| Member { window, tab })
+            })
+            .collect();
+        let mut closed = Vec::new();
+        let mut changed = Vec::new();
+        for member in tabs {
+            let Some(mut layout) = self.layout_mut(member.window) else {
+                continue;
+            };
+            if layout.close_tab(member.tab).is_err() {
+                continue;
+            }
+            drop(layout);
+            if self.emptied(member.window) && self.close_window(member.window).is_ok() {
+                closed.push(member.window);
+            } else if !changed.contains(&member.window) {
+                changed.push(member.window);
+            }
+        }
+        (closed, changed)
+    }
+
     /// Keeps `snapshot` (what the window giving it up showed) for the
     /// session tab `tab` of the session window `window`, until its page
     /// takes the session (#84).
@@ -962,6 +1119,7 @@ impl Windows {
     /// Drops every member and session of `window`.
     fn forget_window(&mut self, window: WindowId) {
         self.snapshots.retain(|member, _| member.window != window);
+        self.files.retain(|member, _| member.window != window);
         if self.group.forget(|member| member.window == window) {
             self.group_changed();
         }

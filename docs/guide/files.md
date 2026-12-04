@@ -17,8 +17,15 @@ for a login.
 
 **Files** on a host's details sheet, in the tree's context menu and in a
 session's menu (or its tab's menu) opens a tab named "Files" and the
-host's name, beside the terminals, in the main window. Asked from a
-session window, it opens in the main window.
+host's name, beside the terminals, in the window you asked in. Asked from
+a session window (its session's menu, or its tab's menu), the tab opens in
+that window, with the same local pane, editor, permissions, settings and
+transfers as in the main window. Closing a session window (or quitting the
+app) while its Files tab has transfers running or text edited and not saved
+asks first, as closing the tab does. Two Files tabs to one host, one in each
+window, are two connections that share the host's limit of transfers at once
+(see **At once**). A Files tab is not kept when you save a layout, and
+switching workspace closes the Files tabs of every window, whichever way you answer about the sessions.
 
 The tab makes a connection of its own, the way a terminal would: the
 host's credential profile, its jump hosts, its legacy-crypto setting and
@@ -711,4 +718,7 @@ Which device platforms and versions this was tried on is in the
   the size and lands in the same second as you opened the file is not seen.
   Permissions of a file are kept
   by the transfer engine where the device says them, never edited here.
-- No change of permissions. A Files tab lives in the main window only.
+- **Two Files tabs to one host share its limit, not its lists.** The
+  host's transfers at once are counted together, but each tab lists, and
+  closing it cancels, only the transfers it started. A Files tab does not move to another window: close it and
+  open it in the one you want.

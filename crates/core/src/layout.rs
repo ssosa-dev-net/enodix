@@ -14,7 +14,8 @@
 //! and what it is about. A view is open at most once: opening it again
 //! shows its tab. View tabs move, split and close like session tabs, but
 //! never join the multi-send group nor show a session. A session window's
-//! layout ([`Layout::for_session_window`]) holds session tabs only.
+//! layout ([`Layout::for_session_window`]) holds session tabs and Files
+//! tabs ([`FILES_VIEW`]) only.
 //!
 //! The app's windows each have a layout, kept together in [`Windows`] with
 //! the one multi-send group that spans them (#83).
@@ -45,8 +46,8 @@ pub use saved::{
     Restored, RestoredTab, SavedLayout, SavedNode, SavedPane, SavedProtocol, SavedTab, KEPT_VIEWS,
 };
 pub use windows::{
-    GroupPasteMembers, GroupPasteRefused, InputOrigin, LayoutMut, Member, Released, Taken, Used,
-    WindowId, WindowView, Windows,
+    FilesActivity, GroupPasteMembers, GroupPasteRefused, InputOrigin, LayoutMut, Member, Released,
+    Taken, Used, WindowId, WindowView, Windows,
 };
 
 /// A tab, unique for the life of its [`Layout`].
@@ -173,8 +174,19 @@ pub enum LayoutError {
     /// A local shell shows the user's own computer, not a device (#22).
     #[error("the tab {0} shows a local shell, which never joins the multi-send group")]
     NeverJoins(TabId),
-    #[error("a session window shows no view tabs")]
+    #[error("a session window shows no view tabs but Files")]
     NoViewTabs,
+    /// A view tab that only the main window shows is asked to move to a
+    /// session window (#167).
+    #[error("the tab {0} shows {1}, which only the main window shows")]
+    ViewStaysInMain(TabId, String),
+    /// The window already shows that view: one tab each (#167).
+    #[error("the window already shows that view")]
+    ViewAlreadyOpen,
+    #[error("the tab {0} shows a session, not a view")]
+    NotAView(TabId),
+    #[error("the tab {0} does not show Files")]
+    NotFiles(TabId),
     #[error("there is no window {0}")]
     NoSuchWindow(WindowId),
     #[error("the main window cannot be closed")]
@@ -220,10 +232,15 @@ pub struct Layout {
     revision: u64,
     #[serde(skip)]
     next_id: u64,
-    /// Whether view tabs open here: not in a session window.
+    /// Whether every view tab opens here: not in a session window, which
+    /// shows only the Files tab ([`FILES_VIEW`]).
     #[serde(skip)]
     views: bool,
 }
+
+/// The one view a session window shows besides sessions (#167): a host's
+/// files, with a connection of its own.
+pub const FILES_VIEW: &str = "files";
 
 impl Default for Layout {
     fn default() -> Self {
@@ -248,7 +265,8 @@ impl Layout {
         }
     }
 
-    /// One empty pane, for a session window: view tabs are refused.
+    /// One empty pane, for a session window: view tabs are refused, except
+    /// the Files tab.
     pub fn for_session_window() -> Self {
         Self {
             views: false,
@@ -256,9 +274,15 @@ impl Layout {
         }
     }
 
-    /// Whether view tabs open in this layout (not a session window's).
+    /// Whether every view tab opens in this layout (not a session window's).
     pub fn shows_views(&self) -> bool {
         self.views
+    }
+
+    /// Whether `view` may have a tab here: any in the main window, only
+    /// Files in a session window.
+    pub fn allows_view(&self, view: &View) -> bool {
+        self.views || view.view == FILES_VIEW
     }
 
     pub fn root(&self) -> &Node {
@@ -362,10 +386,10 @@ impl Layout {
     }
 
     /// Shows `view`: its tab if it is open (that pane becomes active),
-    /// else a new tab at the end of the active pane. Refused in a session
-    /// window.
+    /// else a new tab at the end of the active pane. A session window
+    /// refuses every view but Files.
     pub fn open_view(&mut self, view: View) -> Result<TabId, LayoutError> {
-        if !self.views {
+        if !self.allows_view(&view) {
             return Err(LayoutError::NoViewTabs);
         }
         if let Some(tab) = self.view_tab(&view) {

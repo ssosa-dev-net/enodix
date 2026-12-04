@@ -1,6 +1,6 @@
 //! The layouts of the app's windows and the one multi-send group that spans
 //! them (#83): each window's tabs and panes are its own, a session window
-//! shows no view tabs, and the group routes input by session whichever
+//! shows no view tabs but Files, and the group routes input by session whichever
 //! window a member is in.
 
 use enodix_core::layout::{

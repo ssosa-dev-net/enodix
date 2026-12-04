@@ -22,7 +22,6 @@ use tauri::ipc::Channel;
 use tauri::State;
 
 use super::{calling_window, with_open_profiles, Prompted, Shell, WebviewWindow};
-use enodix_core::layout::WindowId;
 
 /// The open browsers, and the trusted host keys they check against (the
 /// sessions' own).
@@ -34,7 +33,9 @@ pub(super) struct FileTabs {
 /// Opens a browser on the open workspace's host `host`: with its stored
 /// profile, or with `credentials` the user typed. It starts in `folder`
 /// (a reconnect's), else in the host's platform file folder, else in the
-/// login's folder. Its events arrive on `on_event`. Main window only.
+/// login's folder. Its events arrive on `on_event`. The browser belongs to
+/// the calling window (the main one or a session window, #167): closing that
+/// window's tab leaves another window's tab to the same host alone.
 #[tauri::command]
 pub(super) async fn files_open(
     window: WebviewWindow,
@@ -45,9 +46,7 @@ pub(super) async fn files_open(
     folder: Option<String>,
     on_event: Channel<BrowserEvent>,
 ) -> Result<BrowserId, String> {
-    if calling_window(&window)? != WindowId::MAIN {
-        return Err("the Files tab opens in the main window".into());
-    }
+    let owner = calling_window(&window)?;
     // A lock while the login is read keeps nothing of it (#96).
     let as_of = files.browsers.locks();
     let (target, moves) = with_open_profiles(&shell, |profiles| {
@@ -86,6 +85,7 @@ pub(super) async fn files_open(
         moves,
         as_of,
     );
+    files.browsers.set_owner(id, owner.0);
     tauri::async_runtime::spawn(async move {
         while let Some(event) = events.recv().await {
             if on_event.send(event).is_err() {
@@ -137,10 +137,12 @@ pub(super) fn files_close(files: State<'_, FileTabs>, id: BrowserId) {
 /// the closing connection, on the runtime.)
 #[tauri::command]
 pub(super) async fn files_close_host(
+    window: WebviewWindow,
     files: State<'_, FileTabs>,
     host: HostId,
 ) -> Result<(), String> {
-    files.browsers.close_host(host.as_str());
+    let owner = calling_window(&window)?;
+    files.browsers.close_host_of(host.as_str(), owner.0);
     Ok(())
 }
 
